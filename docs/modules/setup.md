@@ -88,7 +88,7 @@ Reading it as "nothing watched" would give a finished title an entry that the fi
 The owned records are grouped into titles by `tasks::group_owned`, the grouping `tasks::group_owned_by_tmdb` uses.
 When that read fails, all four return the error, and nothing is planned or written.
 A table read as empty would make every title look unowned or every finished show look unfinished, and a finished show given an entry with no `counts_from` would start leaving after the first list maintenance.
-Setup reads nothing a Trakt setup stored: the `trakt_tokens` and `wanted` tables, which a database from that build can still hold, are left as they are until the schema step that drops them.
+Setup reads nothing a Trakt setup stored: the step to schema v10 deletes the `trakt_tokens` and `wanted` tables that build filled.
 Because all four go through `plan`, the table, the finished titles screen, the summary and the commit agree.
 
 - A title in the library goes on exactly the lists of its row, or of its suggestion when the draft has no valid row for it.

@@ -237,28 +237,46 @@ impl TorrentRecord {
             Files::Unread { quality, .. } => quality
                 .as_ref()
                 .filter(|_| self.only_title_is(kind, tmdb_id)),
-            Files::Read(files) => {
-                let copy = match kind {
-                    MediaKind::Movie => self.film_copy(tmdb_id),
-                    MediaKind::Series => {
-                        let beside_the_show = Placement::Nothing {
-                            beside: Some(TitleRef { kind, tmdb_id }),
-                        };
-                        self.episode_files(tmdb_id)
-                            .into_iter()
-                            .map(|(_, _, f)| f)
-                            .max_by_key(|f| f.bytes)
-                            .or_else(|| {
-                                files
-                                    .iter()
-                                    .filter(|f| f.placement == beside_the_show)
-                                    .max_by_key(|f| f.bytes)
-                            })
-                    }
-                };
-                copy?.quality.as_ref()
-            }
+            Files::Read(files) => self
+                .quality_files(kind, tmdb_id)
+                .into_iter()
+                .map(|i| &files[i])
+                .max_by_key(|f| f.bytes)?
+                .quality
+                .as_ref(),
         }
+    }
+
+    /// The read files, by their index, whose largest gives the copy of the title its quality
+    /// ([`Self::quality_of`]): those placed as the film, or on the show's episodes; for a show with
+    /// no file placed on its episodes (rule 42), the files beside it. None while the files are
+    /// unread. The store writes a copy's quality to every one of them.
+    pub(crate) fn quality_files(&self, kind: MediaKind, tmdb_id: u64) -> Vec<usize> {
+        let files = self.read_files();
+        let indexes = |wanted: &dyn Fn(&Placement) -> bool| -> Vec<usize> {
+            (0..files.len())
+                .filter(|&i| wanted(&files[i].placement))
+                .collect()
+        };
+        // As `film_copy` and `episode_files` read them: a placement on no episode supplies none.
+        let placed = indexes(&|p| match (kind, p) {
+            (MediaKind::Movie, Placement::Film { tmdb_id: id }) => *id == tmdb_id,
+            (
+                MediaKind::Series,
+                Placement::Episodes {
+                    tmdb_id: id,
+                    episodes,
+                },
+            ) => *id == tmdb_id && !episodes.is_empty(),
+            _ => false,
+        });
+        if !placed.is_empty() || kind == MediaKind::Movie {
+            return placed;
+        }
+        let beside_the_show = Placement::Nothing {
+            beside: Some(TitleRef { kind, tmdb_id }),
+        };
+        indexes(&|p| *p == beside_the_show)
     }
 
     /// Whether it holds a file DMM could not place (rule 31): one placed on nothing that belongs
@@ -884,6 +902,36 @@ mod tests {
             rec.quality_of(MediaKind::Movie, 1396),
             Some(&quality(1080, 6000))
         );
+    }
+
+    /// `quality_files` names the files `quality_of` reads the copy's quality from, which the store
+    /// writes a quality to: a file placed on no episode supplies none, so a show whose only such
+    /// file sits with files beside it reads the files beside it, as `episode_files` does.
+    #[test]
+    fn quality_files_names_the_files_quality_of_reads() {
+        let rec = added_directly(
+            vec![show(1396, "Breaking Bad", "2008")],
+            vec![
+                FileRecord {
+                    placement: Placement::Episodes {
+                        tmdb_id: 1396,
+                        episodes: Vec::new(),
+                    },
+                    quality: Some(quality(2160, 9000)),
+                    ..beside("BB/Extras.mkv", 9_000, MediaKind::Series, 1396)
+                },
+                FileRecord {
+                    quality: Some(quality(720, 3000)),
+                    ..beside("BB/Pilot.mkv", 2_000, MediaKind::Series, 1396)
+                },
+            ],
+        );
+        assert_eq!(rec.quality_files(MediaKind::Series, 1396), vec![1]);
+        assert_eq!(
+            rec.quality_of(MediaKind::Series, 1396),
+            Some(&quality(720, 3000))
+        );
+        assert!(rec.episode_files(1396).is_empty());
     }
 
     #[test]

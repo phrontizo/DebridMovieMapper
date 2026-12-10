@@ -2890,12 +2890,6 @@ mod tests {
                 "added when they started watching it",
             ),
             (
-                3,
-                EntryOrigin::Trakt,
-                "added when DMM was set up",
-                "added when DMM was set up",
-            ),
-            (
                 4,
                 EntryOrigin::Setup,
                 "added when DMM was set up",

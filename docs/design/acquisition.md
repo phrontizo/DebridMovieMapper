@@ -15,7 +15,7 @@ A candidate whose materialise *fails* (provider "already queued", or an add whos
 `observe` monitors Pending torrents each scan tick: stall detection (no progress for `STALL_TIMEOUT_SECS`), deferred probe retry (up to `MAX_VERIFY_ATTEMPTS`), and fail-and-reacquire.
 The re-acquire is skipped for a title that is leaving (it has a leaving time: on no list, waiting for its removal), judged from that title's own leaving time; the rejected copy is deleted and blacklisted either way.
 When that time cannot be read, a title some user lists is still replaced, since a listed title is never leaving, and a title nobody lists, or one whose lists cannot be read either, is not (`docs/modules/acquire.md`).
-The `authoritative_ids` table overrides filename identification for engine-owned torrents; the `blacklist` table prevents re-adding rejected hashes.
+The title a fetched torrent's record was fetched for (`Store::authoritative_meta`) overrides filename identification for engine-owned torrents; the `blacklist` table prevents re-adding rejected hashes.
 
 ## SP3 — Optimistic-add + asynchronous reconcile (always-on robustness + daily quality)
 

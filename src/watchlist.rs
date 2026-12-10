@@ -23,9 +23,8 @@ use tracing::{info, warn};
 pub enum EntryOrigin {
     Ui,
     StartedWatching,
-    /// Made at setup from a list a Trakt setup stored, by a build before setup lost its Trakt step.
-    /// Nothing makes one now; it is read as `Setup`.
-    Trakt,
+    /// Made at setup. An entry a Trakt setup carried over was stored as `Trakt` before schema 10,
+    /// whose step rewrote it as this.
     Setup,
     DirectAdd,
 }
@@ -211,7 +210,7 @@ pub(crate) fn has_started(watch: Option<&TitleWatch>) -> bool {
 ///
 /// 1. At least one of `entries` is for the title; entries for other titles are ignored.
 /// 2. None of the title's entries is kept forever.
-/// 3. Every one of them was made at setup (`Setup` or `Trakt`), and its user has finished the title
+/// 3. Every one of them was made at setup (`Setup`), and its user has finished the title
 ///    by their whole watch history ([`crate::users::finished_by_history`], the judgement a Jellyfin
 ///    link makes), whatever the entry's `added_at` and `counts_from`.
 /// 4. No user in `users` who does not list it is partway through it: [`has_started`] it and not
@@ -236,11 +235,9 @@ pub(crate) fn offered_as_finished<'w>(
         .filter(|e| &e.media_type == media_type && e.tmdb_id == *id)
         .collect();
     let listers_finished = !listed.is_empty()
-        && listed.iter().all(|e| {
-            !e.keep_forever
-                && matches!(e.origin, EntryOrigin::Setup | EntryOrigin::Trakt)
-                && finished(&e.user_id)
-        });
+        && listed
+            .iter()
+            .all(|e| !e.keep_forever && e.origin == EntryOrigin::Setup && finished(&e.user_id));
     listers_finished
         && users
             .iter()
@@ -1117,14 +1114,9 @@ mod tests {
     #[test]
     fn a_title_is_offered_when_its_one_lister_made_at_setup_played_the_film_before_the_entry() {
         // Played at 150, entry made at 500 and counting from then: the list rules count no play.
-        for origin in [EntryOrigin::Setup, EntryOrigin::Trakt] {
-            let e = entry_made("u1", MediaType::Movie, 1, origin);
-            assert!(!movie_entry_finished(&e, Some(&played_film())));
-            assert!(
-                film_offered(&[e], &[("u1", played_film())], &["u1"]),
-                "{origin:?}"
-            );
-        }
+        let e = entry_made("u1", MediaType::Movie, 1, EntryOrigin::Setup);
+        assert!(!movie_entry_finished(&e, Some(&played_film())));
+        assert!(film_offered(&[e], &[("u1", played_film())], &["u1"]));
         // Not played at all, it is not offered.
         let e = entry_made("u1", MediaType::Movie, 1, EntryOrigin::Setup);
         assert!(!film_offered(&[e], &[], &["u1"]));
@@ -1134,7 +1126,7 @@ mod tests {
     fn a_title_is_not_offered_when_one_of_two_listers_has_not_finished_it() {
         let entries = [
             entry_made("u1", MediaType::Movie, 1, EntryOrigin::Setup),
-            entry_made("u2", MediaType::Movie, 1, EntryOrigin::Trakt),
+            entry_made("u2", MediaType::Movie, 1, EntryOrigin::Setup),
         ];
         let mut partway = TitleWatch::default();
         partway.apply(item(0, 0, false, 600, Some(150)));

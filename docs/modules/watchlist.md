@@ -1,8 +1,8 @@
 # `watchlist.rs`
 
 The record types for per-user watchlists.
-`EntryOrigin` says how an entry got onto a list: `Ui`, `StartedWatching`, `Trakt`, `Setup` or `DirectAdd`.
-Nothing makes a `Trakt` entry now: an earlier build's setup made one from a stored Trakt list, and it is read as `Setup`.
+`EntryOrigin` says how an entry got onto a list: `Ui`, `StartedWatching`, `Setup` or `DirectAdd`.
+An earlier build's setup made a `Trakt` entry from a stored Trakt list; the v9 to v10 step rewrites each such entry as `Setup`, and the variant is gone (rule 53).
 `ListEntry` is one title on one user's list: the user id, the media type and TMDB id, `added_at`, the origin, `keep_forever` and an optional `counts_from` time.
 `LeftRecord` notes that a user's entry left, with the time and a `LeftReason` of `Removed` or `Finished`.
 `ListChange` is one change to the lists: `Add`, `Remove`, `SetKeep` or `RemoveFinished`.
@@ -38,7 +38,7 @@ It offers a title when all of these hold:
 
 1. At least one of the entries it is given is for the title; entries for other titles are ignored.
 2. None of the title's entries is kept forever.
-3. Every one of them was made at setup (`Setup` or `Trakt`), and its user has finished the title by their whole watch history, whatever the entry's `added_at` and `counts_from`.
+3. Every one of them was made at setup (`Setup`), and its user has finished the title by their whole watch history, whatever the entry's `added_at` and `counts_from`.
 4. No user who does not list the title is partway through it: has started it (`has_started`) and has not finished it.
 
 "Finished" is `users::finished_by_history`, the judgement a Jellyfin link makes: a film the user has played, whenever that was, or a show `show_probably_finished` judges done from its title record.

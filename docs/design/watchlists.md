@@ -14,8 +14,8 @@ A movie and a show can share a numeric id, so every key carries the type.
 
 A watchlist entry (`watchlist::ListEntry`) belongs to one user and one title.
 It records when it was added, how it got there, a "keep forever" mark and an optional `counts_from` time.
-`EntryOrigin` names how it got there: `Ui`, `StartedWatching`, `Trakt` (carried over from a Trakt setup by an earlier build's setup), `Setup` or `DirectAdd`.
-Nothing writes `EntryOrigin::Trakt` now: setup makes `Setup` entries only, and the pages say of a `Trakt` entry what they say of a `Setup` one, "added when DMM was set up".
+`EntryOrigin` names how it got there: `Ui`, `StartedWatching`, `Setup` or `DirectAdd`.
+An entry an earlier build's setup carried over from a Trakt setup had the origin `Trakt`, which the step to schema v10 rewrote as `Setup`, so the pages say of it "added when DMM was set up".
 The page for a title says "added here" for every `Ui` entry, because an admin can add to another user's list and the entry does not record who added it.
 
 A person who signs in lands on their own list, My watchlist, and so does the admin who has just finished setup.
@@ -79,7 +79,7 @@ A user who finishes a title in one sitting without it on their list gets no entr
 
 Which plays an entry counts depends on how it was made, and differs between films and shows.
 
-An entry made at setup (origin `Setup` or `Trakt`), by an add in the UI ("Put back" included) or by a direct add gets `counts_from` set to the moment it was made when `watchlist::counts_as_finished` judges its user to have finished the title already.
+An entry made at setup (origin `Setup`), by an add in the UI ("Put back" included) or by a direct add gets `counts_from` set to the moment it was made when `watchlist::counts_as_finished` judges its user to have finished the title already.
 That is a played film, a show `show_probably_finished` judges done from its title record, or a show whose record cannot say (none, no status, or no episode count) of which the user has watched a regular episode.
 An entry made by started watching (`StartedWatching`) never gets a `counts_from`.
 A Jellyfin link sets none either: it takes off the entries the history shows finished (see "Users and sign-in").
@@ -112,7 +112,7 @@ A title is offered when all of these hold (`watchlist::offered_as_finished`):
 
 1. At least one user lists it.
 2. No entry for it is kept forever.
-3. Every entry for it was made at setup (`Setup` or `Trakt`), and its user has finished the title by their whole watch history, whatever the entry's `counts_from` and `added_at`.
+3. Every entry for it was made at setup (`Setup`), and its user has finished the title by their whole watch history, whatever the entry's `counts_from` and `added_at`.
 4. No user who does not list it is partway through it, that is, has started it and not finished it.
 
 "Finished" here is the judgement a Jellyfin link makes (`users::finished_by_history`): a film the user has played, or a show that has ended with at least as many regular episodes watched as TMDB lists.
@@ -368,11 +368,11 @@ For a finished show of which the library holds only some episodes, the service t
 Setup refuses to show the library step or to confirm while Jellyfin cannot be read for a linked user, or while the library cannot be read from the database.
 The confirmation is bound to the summary it was drawn from, and asks the admin to look again when the choices changed in the meantime.
 It holds the Jellyfin gate from its reading of what the linked users have watched to its write, so a change to another Jellyfin server waits for it, and it writes nothing when the users were linked on another server than the one in use.
-The `trakt_tokens` and `wanted` tables a Trakt setup filled are left as they are, before the confirmation and after it, until the schema step that drops them.
+The `trakt_tokens` and `wanted` tables a Trakt setup filled are gone: the step to schema v10 deletes them.
 
 ## Tables
 
-`store.rs` holds the tables (schema v9, see `docs/design/database.md`).
+`store.rs` holds the tables (schema v10, see `docs/design/database.md`).
 
 | Table | Holds |
 |---|---|
@@ -386,6 +386,7 @@ The `trakt_tokens` and `wanted` tables a Trakt setup filled are left as they are
 | `titles` | the cached `TitleRecord` of a title, from TMDB, with a stored IMDB id kept when TMDB has none, such as one an earlier build's setup imported |
 | `fetch_misses` | a `FetchMiss` per movie or episode slot |
 | `removed_hashes` | the time the reconcile job removed each hash, for a day |
+| `torrents` | the `TorrentRecord` of each torrent in the library, by hash: how it arrived and the titles its files are copies of, which say what the library holds |
 
 A title has a `leaving` row only while no user lists it; a title nobody lists that never had an entry, such as one in the library before setup, has none, and is never removed.
 The `users`, `watchlist`, `list_left`, `leaving` and `watch_state` tables exist nowhere else.

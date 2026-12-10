@@ -958,7 +958,7 @@ The box is headed so on every title, one the library does not hold included (fin
 Each gives the day the entry was added once, and how it got there (`listed_since` and `origin_text`, in `pages/watchlist.rs`): the viewer's line reads "On your list since 21 Nov, added here.", and another user's "On Jo's list since 21 Nov, added when they started watching it. 3 of 10 watched.", which adds that user's progress (`model::progress_text`).
 The viewer's line leaves out their progress, which has its line under the kind line.
 In place of "added here" a line can end "added when you started watching it", "added when DMM was set up" or "because it was added at the debrid service".
-An entry a Trakt setup carried over (`EntryOrigin::Trakt`) was made at setup too, and ends "added when DMM was set up" (rule 59 of the torrent-holds-files design).
+An entry a Trakt setup carried over was made at setup too: the step to schema v10 rewrote its origin as `Setup`, so it ends "added when DMM was set up" (rules 53 and 59 of the torrent-holds-files design).
 "Added here" names nobody, because an admin can add an entry to another user's list and the entry does not record who added it.
 `origin_text` takes whose entry it is (`Whose`): for another user's entry the page says "added when they started watching it", and every other ending is the same.
 Then comes one line per user whose entry left in the last seven days, newest first.

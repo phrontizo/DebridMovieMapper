@@ -3010,7 +3010,7 @@ mod tests {
         list(&l.store, &sam, MediaType::Show, 5, false).await;
         // In the library with no title record: named as its copy was identified.
         hold(&l.store, MediaType::Movie, 3).await;
-        // A torrent the library could not identify.
+        // A torrent the library could not identify, shown under its own name.
         let meta = MediaMetadata {
             title: "Some Unknown Thing".into(),
             year: None,
@@ -3018,7 +3018,11 @@ mod tests {
             external_id: None,
         };
         l.store
-            .put_matches(vec![("id-x".into(), info(&hash(99), "x.mkv"), meta)])
+            .put_matches(vec![(
+                "id-x".into(),
+                info(&hash(99), "Some Unknown Thing.mkv"),
+                meta,
+            )])
             .await
             .unwrap();
 

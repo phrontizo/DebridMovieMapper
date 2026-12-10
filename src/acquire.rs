@@ -4074,11 +4074,11 @@ mod tests {
             provides: vec![],
             quality: None,
         };
+        let mut other_title = req();
+        other_title.tmdb_id = 99;
+        other_title.metadata.external_id = Some("tmdb:99".into());
         let other = OwnedRecord {
-            request: AcquireRequest {
-                tmdb_id: 99,
-                ..req()
-            },
+            request: other_title,
             ..mirror.clone()
         };
         for (rec, this_title) in [(mirror, true), (other, false)] {

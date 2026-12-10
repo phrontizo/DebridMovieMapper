@@ -1220,7 +1220,7 @@ async fn household_of(jellyfin: bool) -> Scenario {
     )
     .await;
     list(&store, &alex, &listed, EntryOrigin::Ui, false, ago(10)).await;
-    list(&store, &jo, &listed, EntryOrigin::Trakt, false, ago(12)).await;
+    list(&store, &jo, &listed, EntryOrigin::Setup, false, ago(12)).await;
     list(
         &store,
         &james,

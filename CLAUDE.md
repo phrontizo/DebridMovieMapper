@@ -51,7 +51,7 @@ The crate is a binary (`main.rs`) and a library (`mapper.rs` is the lib root). `
 
 On a WebDAV read, `dav_fs.rs` resolves the file's `FileLocator` to a CDN URL (`provider.resolve_url`) and proxies the bytes through a read-ahead buffer. When the resolve returns `AppError::Unavailable`, or the CDN keeps answering 5xx, a synchronous instant repair (`repair.rs`, bounded to 30 s) re-adds the torrent by hash. Only those two fail over to repair: a 401/403 or a 429 on resolve fails the read.
 
-State is an embedded redb database (`metadata.db`). All access goes through `store.rs` (`Store`); modules never open transactions inline. The `owned_hashes`, `authoritative_ids`, `selection`, `users`, `watchlist`, `list_left`, `leaving`, `watch_state` and `ui_settings` tables are authoritative and exist nowhere else.
+State is an embedded redb database (`metadata.db`). All access goes through `store.rs` (`Store`); modules never open transactions inline. The `torrents` (one `TorrentRecord` per torrent), `selection`, `users`, `watchlist`, `list_left`, `leaving`, `watch_state` and `ui_settings` tables are authoritative and exist nowhere else. A start on a schema v9 file saves a copy as `<DB_PATH>.v9` and converts it in one step (`docs/design/database.md`).
 
 The modules, by area (`docs/architecture.md` has a table of what each holds):
 
@@ -61,7 +61,7 @@ The modules, by area (`docs/architecture.md` has a table of what each holds):
 - Acquisition and upgrades: `scraper.rs`, `release.rs`, `probe.rs`, `acquire.rs`, `selection.rs`, `upgrade.rs`, `fetch_pacing.rs`, `account_move.rs`
 - Watchlists, users and the UI: `wanted.rs`, `watchlist.rs`, `watch_state.rs`, `titles.rs`, `users.rs`, `auth.rs`, `setup.rs`, `ui/`
 - Jellyfin: `jellyfin_client.rs`, `jellyfin_sync.rs`, `jellyfin_move.rs`
-- Shared: `store.rs` (schema v9), `torrents.rs`, `schema_v10.rs`, `error.rs`, `mapper.rs`, and the test-only `test_log.rs` and `test_loopback.rs`
+- Shared: `store.rs` (schema v10), `torrents.rs`, `schema_v10.rs`, `error.rs`, `mapper.rs`, and the test-only `test_log.rs` and `test_loopback.rs`
 
 ## Where the detail lives
 

@@ -2,12 +2,12 @@ use crate::error::AppError;
 use crate::fetch_pacing::FetchMiss;
 use crate::rd_client::TorrentInfo;
 use crate::titles::TitleRecord;
-use crate::torrents::Origin;
+use crate::torrents::{Files, HeldTitle, Origin, TorrentRecord};
 use crate::users::{SessionRecord, UserRecord};
 use crate::vfs::MediaMetadata;
 use crate::watch_state::{TitleWatch, WatchUpdate};
 use crate::watchlist::{LeftRecord, ListChange, ListEntry};
-use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, TableHandle};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::{error, info, warn};
@@ -33,24 +33,36 @@ use tracing::{error, info, warn};
 /// - v8→v9: additive (the users, sessions, ui_settings, watchlist, list_left, leaving, watch_state,
 ///   titles, fetch_misses and removed_hashes tables, for the watchlists and the web UI); no
 ///   migration step.
-pub const SCHEMA_VERSION: u64 = 9;
+/// - v9→v10: one record per torrent (`torrents`, a `TorrentRecord` per hash) takes the place of
+///   `owned_hashes`, `authoritative_ids` and the identifications in `matches`, whose listings go to
+///   `torrent_infos`; the Trakt tables, the `Trakt` origin of a list entry and the `MoviePack`
+///   blacklist rows go, and a stored account move records each release's origin. One step
+///   converts everything in the transaction that stamps the version ([`Store::convert_v9`]), after
+///   `open` has saved a copy of the old file ([`save_copy`]).
+pub const SCHEMA_VERSION: u64 = 10;
 
 /// The shape of every JSON-valued table: a string key mapping to serde_json bytes.
 type BytesTable = TableDefinition<'static, &'static str, &'static [u8]>;
 
-/// TMDB identification cache: torrent id -> serde_json((TorrentInfo, MediaMetadata)).
-/// Same name + value encoding as the pre-Store inline table, so existing databases
-/// load unchanged.
-const MATCHES_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("matches");
 /// Internal metadata (schema version, etc.).
 const META_TABLE: TableDefinition<&str, u64> = TableDefinition::new("meta");
 const SCHEMA_VERSION_KEY: &str = "schema_version";
 /// `meta` key of the episode naming the VFS last served ([`Store::served_episode_names`]).
 const SERVED_EPISODE_NAMES_KEY: &str = "served_episode_names";
-/// Per-hash acquisition spec + status: infohash -> serde_json(OwnedRecord).
-const OWNED_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("owned_hashes");
-/// Authoritative identification override: infohash -> serde_json(MediaMetadata).
-const AUTH_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("authoritative_ids");
+/// The record of each torrent the library holds or shows: lowercased infohash ->
+/// serde_json(TorrentRecord).
+const TORRENTS_TABLE: BytesTable = TableDefinition::new("torrents");
+/// What the scan caches of a listed torrent: the provider's torrent id -> serde_json(TorrentInfo).
+const TORRENT_INFOS_TABLE: BytesTable = TableDefinition::new("torrent_infos");
+/// The tables of a version 9 file that only the steps read, and the version 10 step deletes:
+/// the owned records (infohash -> an owned record with its provenance), the identifications the
+/// engine chose (infohash -> serde_json(MediaMetadata)), the scan's cache (torrent id ->
+/// serde_json((TorrentInfo, MediaMetadata))) and the two tables a Trakt build filled.
+const V9_OWNED_TABLE: BytesTable = TableDefinition::new("owned_hashes");
+const V9_AUTH_TABLE: BytesTable = TableDefinition::new("authoritative_ids");
+const V9_MATCHES_TABLE: BytesTable = TableDefinition::new("matches");
+const V9_TRAKT_TOKENS_TABLE: BytesTable = TableDefinition::new("trakt_tokens");
+const V9_WANTED_TABLE: BytesTable = TableDefinition::new("wanted");
 /// Blacklisted (media_type, tmdb_id, hash) triples: "<m|s>|tmdbid|hash" -> serde_json({reason, at}).
 /// The media-type discriminator is required because TMDB movie and TV id-spaces are independent,
 /// so a hash rejected for the movie with id N must NOT also suppress the unrelated SHOW with id N
@@ -272,35 +284,26 @@ fn titles_only_listed_by(
         .collect())
 }
 
-/// The `title_key` of every title with an owned record in `owned`, the owned table. A table or row
-/// read that fails fails the call, since an owned record left unread would make its title look
-/// unowned. A row that is read but will not deserialise is logged under `label` and skipped, as
-/// `all_owned` skips it, so its title counts as unowned here as it does everywhere else.
+/// The `title_key` of every title a counting record in `torrents`, the records' table, holds (rule
+/// 5): every title of a torrent that holds several. A record that is only shown names none. A
+/// table or row read that fails fails the call, since a record left unread would make its titles
+/// look unowned. A row that is read but does not decode is logged by its key under `label` and
+/// skipped, as `all_owned` skips it, so its titles count as unowned here as they do everywhere
+/// else.
 fn owned_title_keys(
-    owned: &impl ReadableTable<&'static str, &'static [u8]>,
+    torrents: &impl ReadableTable<&'static str, &'static [u8]>,
     label: &str,
 ) -> Result<std::collections::HashSet<String>, redb::Error> {
-    #[derive(serde::Deserialize)]
-    struct OwnedKeyReq {
-        kind: crate::scraper::MediaKind,
-        tmdb_id: u64,
-    }
-    #[derive(serde::Deserialize)]
-    struct OwnedKeyView {
-        request: OwnedKeyReq,
-    }
     let mut keys = std::collections::HashSet::new();
-    for row in owned.iter()? {
+    for row in torrents.iter()? {
         let (k, v) = row?;
-        match serde_json::from_slice::<OwnedKeyView>(v.value()) {
-            Ok(view) => {
-                keys.insert(title_key(
-                    &media_kind_to_type(view.request.kind),
-                    view.request.tmdb_id,
-                ));
+        match serde_json::from_slice::<TorrentRecord>(v.value()) {
+            Ok(rec) if rec.counts() => {
+                keys.extend(rec.title_keys().iter().map(|(mt, id)| title_key(mt, *id)));
             }
-            Err(e) => error!(
-                "{label}: owned row {} failed to deserialise (skipped): {e}",
+            Ok(_) => {}
+            Err(_) => error!(
+                "{label}: torrents row {} does not decode (skipped)",
                 k.value()
             ),
         }
@@ -361,16 +364,16 @@ pub struct LinkCommitted {
     pub leaving: usize,
 }
 
-/// [`RemovalPreview`] of `user`, read from `entries` (the watchlist table) and `owned` (the owned
-/// table). [`Store::remove_user`] and [`Store::titles_leaving_if_removed`] share it, so the removal
-/// and its preview agree.
+/// [`RemovalPreview`] of `user`, read from `entries` (the watchlist table) and `torrents` (the
+/// records' table). [`Store::remove_user`] and [`Store::titles_leaving_if_removed`] share it, so the
+/// removal and its preview agree.
 fn removal_preview(
     entries: &impl ReadableTable<&'static str, &'static [u8]>,
-    owned: &impl ReadableTable<&'static str, &'static [u8]>,
+    torrents: &impl ReadableTable<&'static str, &'static [u8]>,
     user: &str,
 ) -> Result<RemovalPreview, redb::Error> {
     let only_theirs = titles_only_listed_by(entries, user)?;
-    let owned = owned_title_keys(owned, "removal_preview")?;
+    let owned = owned_title_keys(torrents, "removal_preview")?;
     let (leaving, not_in_library) = only_theirs
         .into_iter()
         .partition(|(mt, id)| owned.contains(&title_key(mt, *id)));
@@ -711,15 +714,19 @@ fn apply_list_changes_in(
     Ok(taken_off)
 }
 
-// The record types below, from `AcquireRequest` through `OwnedRecord`, are stored as JSON rows, as
-// are the record types of `watchlist.rs`, `users.rs`, `setup.rs`, `watch_state.rs` and `titles.rs`,
-// and the `matches` rows (`rd_client::TorrentInfo` with `vfs::MediaMetadata`). A new enum variant,
-// or a new field without `#[serde(default)]`, in any of them needs a schema version step
-// (`SCHEMA_VERSION` and `run_migrations`). An earlier build cannot read a row holding a variant it
-// does not know, so a rollback past it would leave rows that build skips or fails on; the build
-// that adds a required field cannot read the rows written before it, so its step must fill it in.
+// These types are stored as JSON rows: the torrent's record of `torrents.rs` (`TorrentRecord` with
+// `HeldTitle`, `FetchedFor`, `Files`, `FileRecord`, `Placement`, `TitleRef` and `Origin`), with
+// `OwnedStatus` and `release::QualitySummary` inside it; `StagingIntent` and `SelectionEntry` below;
+// the record types of `watchlist.rs`, `users.rs`, `setup.rs`, `watch_state.rs`, `titles.rs` and
+// `account_move.rs`, where `AcquireRequest` sits inside a move's item; and the `torrent_infos`
+// rows (`rd_client::TorrentInfo`). A new enum variant, or a new field without `#[serde(default)]`,
+// in any of them needs a schema version step (`SCHEMA_VERSION` and `run_migrations`). An earlier
+// build cannot read a row holding a variant it does not know, so a rollback past it would leave rows
+// that build skips or fails on; the build that adds a required field cannot read the rows written
+// before it, so its step must fill it in.
 
-/// The persisted "what to acquire" spec (also used by `acquire.rs`). Stored in `owned_hashes`
+/// The persisted "what to acquire" spec (also used by `acquire.rs`): the request of a copy as the
+/// per-title view gives it (`OwnedRecord`), and what a stored account move asks the new account for,
 /// so `observe` can re-acquire a title after a stall/failure without external context.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AcquireRequest {
@@ -777,64 +784,13 @@ pub enum OwnedStatus {
     Verified,
 }
 
-/// The version 9 shape of how a copy arrived, which the file keeps while the stored records have
-/// their version 9 shape: a `provenance` object that lists who asked for the copy. In memory only
-/// the fact that remains is held, as an [`Origin`]. A row with a `Watchlist` or an `InProgress`
-/// entry was fetched by DMM; a row with `Manual` only, no entry or no key was added directly.
-/// It is `pub(crate)` because `account_move::MoveItem` stores its origin in the same shape.
-pub(crate) mod v9_provenance {
-    use crate::torrents::Origin;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    #[derive(Serialize, Deserialize)]
-    enum Entry {
-        Manual,
-        Watchlist { user: String },
-        InProgress { user: String },
-    }
-
-    #[derive(Serialize, Deserialize)]
-    struct Shape {
-        entries: Vec<Entry>,
-    }
-
-    /// What a row with no `provenance` key reads as.
-    pub fn missing() -> Origin {
-        Origin::AddedDirectly
-    }
-
-    pub fn serialize<S: Serializer>(origin: &Origin, serializer: S) -> Result<S::Ok, S::Error> {
-        let entries = match origin {
-            Origin::Fetched => vec![Entry::Watchlist {
-                user: String::new(),
-            }],
-            Origin::AddedDirectly => Vec::new(),
-        };
-        Shape { entries }.serialize(serializer)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Origin, D::Error> {
-        let shape = Shape::deserialize(deserializer)?;
-        let fetched = shape
-            .entries
-            .iter()
-            .any(|e| matches!(e, Entry::Watchlist { .. } | Entry::InProgress { .. }));
-        Ok(if fetched {
-            Origin::Fetched
-        } else {
-            Origin::AddedDirectly
-        })
-    }
-}
-
+/// A torrent as one title's copy (rule 5): the view [`TorrentRecord::copy_of`] gives of a record,
+/// which the store's per-title calls ([`Store::all_owned`], [`Store::get_owned`] and the others)
+/// read and write. It is not stored: [`Store::put_owned`] writes the record of a torrent that
+/// holds the one title it names, with its files unread ([`TorrentRecord::single_title`]).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct OwnedRecord {
     pub request: AcquireRequest,
-    #[serde(
-        rename = "provenance",
-        with = "v9_provenance",
-        default = "v9_provenance::missing"
-    )]
     pub origin: Origin,
     pub added_at: u64,
     pub status: OwnedStatus,
@@ -846,14 +802,15 @@ pub struct OwnedRecord {
     /// show's owned-episode set (kills season-pack churn). On a SHOW record an EMPTY set means
     /// coverage UNKNOWN, not "supplies nothing": a mirror record whose file names `parse_se_all`
     /// could not decode. `acquire::supplies_request` treats such a copy as covering, dedup never
-    /// removes it, and `set_provides_if_empty` fills it once its files decode.
+    /// removes it, and `set_provides_if_empty` fills it once its files decode. A record whose
+    /// files are read gives the episodes its files are placed on, sorted.
     #[serde(default)]
     pub provides: Vec<(u32, u32)>,
     /// Quality snapshot of the chosen release, for upgrade comparison. `None` on pre-SP3 records and
     /// on account-mirror records written before quality capture or for an over-ceiling file (both
     /// re-derived by `tasks::backfill_owned_quality`). Earlier builds also wrote `None` for a mirror
     /// record whose torrent listed no video file; `tasks::record_mirror_owned` now drops such a
-    /// record (`Verified`, empty provenance, no `provides`) and doesn't mirror the torrent until its
+    /// record (`Verified`, added directly, no `provides`) and doesn't mirror the torrent until its
     /// files are back. A record left `None` because its torrent has no video file to re-derive from
     /// (e.g. an older show record with `provides`) ranks unknown-lowest.
     #[serde(default)]
@@ -923,7 +880,7 @@ impl SetupTable {
 
     fn definition(self) -> BytesTable {
         match self {
-            SetupTable::Owned => OWNED_TABLE,
+            SetupTable::Owned => TORRENTS_TABLE,
             SetupTable::Titles => TITLES_TABLE,
         }
     }
@@ -933,9 +890,10 @@ impl SetupTable {
 enum OpenFailure {
     /// The file is genuinely damaged/unreadable (bad magic, truncated, redb repair aborted) — safe
     /// to move aside and recreate. NOT lossless: the old file is kept as `<path>.corrupt`, but the
-    /// recreated DB starts without the stored provenance, selections and blacklist
-    /// (only the `matches` cache and the `upgrade_checks` cursor regenerate). Forward migrations
-    /// bring an older OUR-schema DB up to date instead of discarding it.
+    /// recreated DB starts without the authoritative tables `docs/design/database.md` lists (the
+    /// records of how each torrent arrived, the selections, the users and their lists among them);
+    /// the listing cache, the blacklist and the `upgrade_checks` cursor regenerate. Forward
+    /// migrations bring an older OUR-schema DB up to date instead of discarding it.
     Corrupt(String),
     /// A transient/operational failure: another instance holds the lock, the path is not writable,
     /// disk is full, etc. — OR an INTACT database that this binary cannot safely use but must not
@@ -946,6 +904,51 @@ enum OpenFailure {
     /// fails startup and lets the operator fix the underlying condition (back up / migrate / roll
     /// the binary forward) instead.
     Transient(String),
+    /// The v9→v10 step failed (ruling 20): the file is left at the version it held, start-up
+    /// fails, and the message (from [`step_failure`]) names no path.
+    Step(String),
+}
+
+/// Why [`Store::ensure_schema`] failed.
+enum SchemaError {
+    /// The transaction of the v9→v10 step failed. Whatever redb calls the error, it is never taken
+    /// for a damaged file (ruling 20).
+    Step(redb::Error),
+    /// Anything else, which [`schema_failure`] classifies.
+    Other(redb::Error),
+}
+
+impl SchemaError {
+    fn into_redb(self) -> redb::Error {
+        match self {
+            SchemaError::Step(e) | SchemaError::Other(e) => e,
+        }
+    }
+}
+
+/// What the v9→v10 step did, logged once the stamp has committed.
+struct StepSummary {
+    owned: usize,
+    carried: usize,
+    slots_rewritten: usize,
+}
+
+/// What a start whose v9→v10 step failed says (ruling 20): the database was not converted, it is
+/// left at the version it held, and where the copy saved before the step is. It names no path,
+/// which can hold what its owner would not share.
+fn step_failure(version: u64, e: &redb::Error) -> String {
+    let copy = if version > 0 {
+        format!(
+            " The copy saved before the step is beside it, named after it with `.v{version}` \
+             added (the one with the highest number, when there are several)."
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "The database could not be converted from schema v{version} to v{SCHEMA_VERSION} ({e}). \
+         It is left at schema v{version}, as it was.{copy}"
+    )
 }
 
 /// `true` for an I/O error kind that means the *file* is malformed/truncated (corruption we can
@@ -978,6 +981,254 @@ fn unique_backup_path(path: &str) -> Option<String> {
     None
 }
 
+/// How many copies of one version [`save_copy`] keeps apart: `<path>.v<N>` and `.1` up to `.999`.
+const MAX_COPIES: usize = 1000;
+
+/// Rules 47 and ruling 19: save a copy of the file at `path`, which holds schema `version`, beside
+/// it before the step that brings it to [`SCHEMA_VERSION`] writes anything. The first copy is
+/// `<path>.v<version>`; a copy an earlier attempt saved is kept as it is, and when the file's rows
+/// differ from the newest copy's ([`same_rows`]), the file is saved too, under the next number
+/// (`<path>.v<version>.1`, then `.2`), so the copy with the highest number is the newest. A file
+/// whose rows are the newest copy's is not saved again. A copy is written as `<name>.tmp`, synced
+/// and then renamed, so a copy under its final name is always whole. A name taken by something
+/// that is not a file fails the save. On `Err` no copy is made, the `.tmp` file is removed, and the
+/// file at `path` is untouched. Nothing deletes a copy.
+fn save_copy(path: &str, version: u64) -> std::io::Result<()> {
+    let base = format!("{path}.v{version}");
+    let name = |n: usize| match n {
+        0 => base.clone(),
+        n => format!("{base}.{n}"),
+    };
+    let mut newest = None;
+    for n in 0..MAX_COPIES {
+        let copy = name(n);
+        let at = std::path::Path::new(&copy);
+        if at.exists() {
+            if !at.is_file() {
+                return Err(std::io::Error::other(format!(
+                    "{copy} is in the way of the copy, and is not a file"
+                )));
+            }
+            newest = Some(n);
+        }
+    }
+    let next = match newest {
+        Some(n) if same_rows(path, &name(n)) => return Ok(()),
+        Some(n) => n + 1,
+        None => 0,
+    };
+    if next >= MAX_COPIES {
+        return Err(std::io::Error::other(format!(
+            "every name from {base} to {base}.{} is taken",
+            MAX_COPIES - 1
+        )));
+    }
+    write_copy(path, &name(next))
+}
+
+/// Copy the file at `path` to `copy` through `<copy>.tmp`: copied, synced, renamed, and the
+/// directory synced where the platform allows it. On `Err` the `.tmp` file is removed.
+fn write_copy(path: &str, copy: &str) -> std::io::Result<()> {
+    let tmp = format!("{copy}.tmp");
+    let saved = (|| {
+        std::fs::copy(path, &tmp)?;
+        std::fs::File::open(&tmp)?.sync_all()?;
+        std::fs::rename(&tmp, copy)?;
+        // Make the rename itself durable where the platform lets a directory be synced.
+        let dir = std::path::Path::new(copy)
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."));
+        if let Ok(dir) = std::fs::File::open(dir) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+    if saved.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    saved
+}
+
+/// Whether the redb files at `a` and `b` hold the same tables with the same rows, each read
+/// without writing to it. Their bytes cannot tell: redb rewrites a file's header and allocator
+/// state whenever it opens and closes it, so a file that was only opened since its copy was saved
+/// differs from the copy byte for byte. A file that cannot be opened this way (one not closed
+/// cleanly, or not a database), or a table of a type the store never keeps, reads as different.
+fn same_rows(a: &str, b: &str) -> bool {
+    type Rows = Vec<(Vec<u8>, Vec<u8>)>;
+    fn table_rows(txn: &redb::ReadTransaction, name: &str) -> Option<Rows> {
+        let json: TableDefinition<&str, &[u8]> = TableDefinition::new(name);
+        if let Ok(table) = txn.open_table(json) {
+            return table
+                .iter()
+                .ok()?
+                .map(|row| {
+                    let (k, v) = row.ok()?;
+                    Some((k.value().as_bytes().to_vec(), v.value().to_vec()))
+                })
+                .collect();
+        }
+        let integers: TableDefinition<&str, u64> = TableDefinition::new(name);
+        txn.open_table(integers)
+            .ok()?
+            .iter()
+            .ok()?
+            .map(|row| {
+                let (k, v) = row.ok()?;
+                Some((
+                    k.value().as_bytes().to_vec(),
+                    v.value().to_le_bytes().to_vec(),
+                ))
+            })
+            .collect()
+    }
+    let read = |path: &str| -> Option<std::collections::BTreeMap<String, Rows>> {
+        let db = redb::ReadOnlyDatabase::open(path).ok()?;
+        let txn = db.begin_read().ok()?;
+        let names: Vec<String> = txn
+            .list_tables()
+            .ok()?
+            .map(|t| t.name().to_string())
+            .collect();
+        names
+            .into_iter()
+            .map(|name| {
+                let rows = table_rows(&txn, &name)?;
+                Some((name, rows))
+            })
+            .collect()
+    };
+    matches!((read(a), read(b)), (Some(x), Some(y)) if x == y)
+}
+
+/// The JSON of a row the v9→v10 step writes. A value that does not encode fails the step, so the
+/// file stays at version 9 rather than lose the row.
+fn step_encode<T: serde::Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, redb::Error> {
+    serde_json::to_vec(value).map_err(|e| {
+        redb::Error::Io(std::io::Error::other(format!(
+            "a row of the v10 step does not encode: {e}"
+        )))
+    })
+}
+
+/// Whether a removal mark made at `removed_at` keeps the v9→v10 step from carrying the torrent's
+/// identification at `now` (ruling 16): while a listing fetched now could still show the deleted
+/// torrent, as `tasks::record_mirror_owned` counts a mark against the time of its listing.
+fn removal_refuses(now: u64, removed_at: u64) -> bool {
+    now <= removed_at.saturating_add(crate::upgrade::STAGING_LISTING_LAG_SECS)
+}
+
+/// Of the cached listings of one hash, the one the v9→v10 step places the torrent's files from:
+/// the first that lists a video file that can be shown, else the first.
+fn listing_of(
+    candidates: Option<&Vec<(TorrentInfo, MediaMetadata)>>,
+) -> Option<&(TorrentInfo, MediaMetadata)> {
+    let candidates = candidates?;
+    candidates
+        .iter()
+        .find(|(info, _)| !crate::vfs::emittable_video_files(info).is_empty())
+        .or_else(|| candidates.first())
+}
+
+/// The kind and TMDB id of a record's primary title ([`TorrentRecord::primary`]).
+fn primary_key(rec: &TorrentRecord) -> Option<(crate::scraper::MediaKind, u64)> {
+    rec.primary().map(|t| (t.kind, t.tmdb_id))
+}
+
+/// A record as the copy of its primary title, which the per-title calls read
+/// ([`Store::get_owned`]). `None` for a record that holds no title or is only shown.
+fn primary_copy(rec: &TorrentRecord) -> Option<OwnedRecord> {
+    let (kind, tmdb_id) = primary_key(rec)?;
+    rec.copy_of(kind, tmdb_id)
+}
+
+/// The read files of `rec` that give the copy of its primary title its quality
+/// ([`TorrentRecord::quality_files`]), by their index: the files a per-title call writes a quality
+/// to. None while the files are unread, or when the record holds no title.
+fn primary_quality_files(rec: &TorrentRecord) -> Vec<usize> {
+    primary_key(rec)
+        .map(|(kind, tmdb_id)| rec.quality_files(kind, tmdb_id))
+        .unwrap_or_default()
+}
+
+/// The record [`Store::put_matches`] carries for the torrent `info` lists, identified as
+/// `metadata`: [`crate::schema_v10::carry_unowned`]'s, except that a listing that shows no video
+/// file keeps the title it was identified as, with its files unread, so the identification is not
+/// lost while the debrid service lists no file. Such a record is only shown, as `carry_unowned`
+/// makes a record of an identified torrent.
+fn carried_record(info: &TorrentInfo, metadata: &MediaMetadata) -> TorrentRecord {
+    let rec = crate::schema_v10::carry_unowned(info, metadata);
+    match crate::schema_v10::held_title_of(metadata) {
+        Some(title) if rec.titles.is_empty() => TorrentRecord {
+            titles: vec![title],
+            files: Files::Unread {
+                episodes: Vec::new(),
+                quality: None,
+            },
+            ..rec
+        },
+        _ => rec,
+    }
+}
+
+/// The identification a cached listing is shown under: the primary title of its torrent's record
+/// ([`TorrentRecord::primary`]), else, for a torrent with no record or one that holds no title,
+/// what a TMDB search that finds nothing gives ([`crate::identification::fallback_metadata`]).
+fn identification_of(info: &TorrentInfo, rec: Option<&TorrentRecord>) -> MediaMetadata {
+    rec.and_then(TorrentRecord::primary)
+        .map(HeldTitle::metadata)
+        .unwrap_or_else(|| crate::identification::fallback_metadata(info))
+}
+
+/// Each cached listing of `infos`, by torrent id, with its identification ([`identification_of`])
+/// from `records`, the records by lowercased hash.
+fn paired_with_identifications(
+    infos: Vec<(String, TorrentInfo)>,
+    records: &HashMap<String, TorrentRecord>,
+) -> Vec<(String, (TorrentInfo, MediaMetadata))> {
+    infos
+        .into_iter()
+        .map(|(id, info)| {
+            let rec = records.get(&info.hash.to_ascii_lowercase());
+            let metadata = identification_of(&info, rec);
+            (id, (info, metadata))
+        })
+        .collect()
+}
+
+/// Where the v9→v10 step fails while a test sets [`CUT_THE_STEP_SHORT`].
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepCut {
+    /// Once [`Store::convert_v9`] has written the records.
+    Records,
+    /// Once the whole step has run and deleted the old tables, before the stamp commits.
+    Stamp,
+}
+
+/// Where the test-only switch cuts the step short, and the function that makes its error.
+#[cfg(test)]
+type StepCutWith = (StepCut, fn() -> redb::Error);
+
+#[cfg(test)]
+thread_local! {
+    /// While set, the v9→v10 step on this thread fails at the point it names, with the error its
+    /// function makes, as a step cut short by a crash, a full disk or a page that cannot be read
+    /// would.
+    static CUT_THE_STEP_SHORT: std::cell::Cell<Option<StepCutWith>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The error [`CUT_THE_STEP_SHORT`] makes the step fail with at `at`, if it names that point.
+#[cfg(test)]
+fn cut_short(at: StepCut) -> Result<(), redb::Error> {
+    match CUT_THE_STEP_SHORT.with(std::cell::Cell::get) {
+        Some((cut, error)) if cut == at => Err(error()),
+        _ => Ok(()),
+    }
+}
+
 /// Classify a `Database::create`/open error. Only a positive *corruption* signal moves the file
 /// aside; lock contention (another instance), permission/disk I/O errors, and unknown future
 /// variants are treated as transient so a healthy database is never silently discarded.
@@ -1001,9 +1252,9 @@ fn db_open_failure(e: redb::DatabaseError) -> OpenFailure {
         // Everything else is transient (fail startup, keep the file). In particular
         // `UpgradeRequired` is an INTACT database in an OLDER on-disk format (e.g. after a redb
         // dependency bump across a format boundary): moving it aside would silently drop the
-        // non-regenerable authoritative tables (owned/wanted/trakt_tokens/selection), violating the
-        // "never silently dropped" contract — so we fail loudly and let the operator back up /
-        // migrate rather than lose data.
+        // non-regenerable authoritative tables (torrents/selection/users/watchlist and the rest),
+        // violating the "never silently dropped" contract — so we fail loudly and let the operator
+        // back up / migrate rather than lose data.
         _ => false,
     };
     if corrupt {
@@ -1076,7 +1327,9 @@ impl Store {
     /// *transient/incompatible* failure — another instance holds the lock, the path is not writable,
     /// disk full, an older or NEWER redb on-disk format, OR a schema written by a NEWER build of this
     /// app (e.g. after a rollback) — leaves the file intact and fails startup instead, because
-    /// discarding a possibly-intact database would lose non-regenerable authoritative data.
+    /// discarding a possibly-intact database would lose non-regenerable authoritative data. So does
+    /// a failure of the v9→v10 step, whatever redb calls it (ruling 20): the file is left at the
+    /// version it held, and the error says where the copy saved before the step is.
     /// Synchronous — called once at startup.
     pub fn open(path: &str) -> Result<Self, AppError> {
         let db = match Self::try_open(path) {
@@ -1094,6 +1347,7 @@ impl Store {
                      possibly-intact database."
                 )));
             }
+            Err(OpenFailure::Step(message)) => return Err(AppError::Config(message)),
         };
         Ok(Store {
             db: Arc::new(db),
@@ -1116,7 +1370,7 @@ impl Store {
                 version, SCHEMA_VERSION
             )));
         }
-        Self::ensure_schema(&db, version).map_err(AppError::Db)?;
+        Self::ensure_schema(&db, version).map_err(|e| AppError::Db(e.into_redb()))?;
         Ok(Store {
             db,
             local_staging: LocalStaging::default(),
@@ -1137,7 +1391,32 @@ impl Store {
     /// Open the file and bring its schema to the current version. Returns an
     /// [`OpenFailure`] classifying *why* it failed so the caller can decide between
     /// recovering (move aside) and refusing to discard an intact database.
+    ///
+    /// A file at an older version (1 to 9) is closed and copied beside itself first ([`save_copy`],
+    /// rule 47), then opened again for the steps. When the copy cannot be made, the open fails as
+    /// transient and the file is left as it was.
     fn try_open(path: &str) -> Result<Database, OpenFailure> {
+        let (mut db, mut version) = Self::open_versioned(path)?;
+        if (1..SCHEMA_VERSION).contains(&version) {
+            drop(db);
+            save_copy(path, version).map_err(|e| {
+                OpenFailure::Transient(format!(
+                    "a copy of the schema v{version} file could not be saved as \
+                     {path}.v{version} before it is brought to v{SCHEMA_VERSION} ({e}); the file \
+                     is left as it was"
+                ))
+            })?;
+            (db, version) = Self::open_versioned(path)?;
+        }
+        Self::ensure_schema(&db, version).map_err(|e| match e {
+            SchemaError::Step(e) => OpenFailure::Step(step_failure(version, &e)),
+            SchemaError::Other(e) => schema_failure("schema init failed", e),
+        })?;
+        Ok(db)
+    }
+
+    /// Open the file and read its schema version, refusing one written by a newer build.
+    fn open_versioned(path: &str) -> Result<(Database, u64), OpenFailure> {
         // redb `assert!`s rather than returning an error on some damaged files (a header that is
         // intact but records a layout longer than the file, e.g. after an interrupted copy, or a
         // damaged page-size field). Catch that panic and classify it as corruption so `open` moves
@@ -1156,7 +1435,7 @@ impl Store {
         if version > SCHEMA_VERSION {
             // A DB written by a NEWER build of this app (e.g. after rolling a bad deploy back to an
             // older binary) is INTACT and full of non-regenerable authoritative data
-            // (owned/wanted/trakt_tokens/selection). Moving it aside would silently discard that —
+            // (torrents/selection/users/watchlist). Moving it aside would silently discard that —
             // exactly the loss the `UpgradeRequired` (older redb on-disk format) path already refuses
             // — so treat it as transient and FAIL STARTUP, letting the operator roll the binary
             // forward or restore, rather than recreate an empty DB. The test constructor
@@ -1167,8 +1446,7 @@ impl Store {
                  schema v{version} or newer, or back up and remove {path}."
             )));
         }
-        Self::ensure_schema(&db, version).map_err(|e| schema_failure("schema init failed", e))?;
-        Ok(db)
+        Ok((db, version))
     }
 
     /// Read the stored schema version. Returns 0 when the database has no `meta`
@@ -1188,25 +1466,70 @@ impl Store {
 
     /// Ensure required tables exist, run any pending migrations, and stamp the
     /// current schema version. Idempotent.
-    fn ensure_schema(db: &Database, version: u64) -> Result<(), redb::Error> {
+    fn ensure_schema(db: &Database, version: u64) -> Result<(), SchemaError> {
         // Version 0 is a fresh file or one from before versioning (1.0.x); only the second has
         // tables already.
-        let unversioned = version == 0 && db.begin_read()?.list_tables()?.next().is_some();
+        let unversioned = (|| -> Result<bool, redb::Error> {
+            Ok(version == 0 && db.begin_read()?.list_tables()?.next().is_some())
+        })()
+        .map_err(SchemaError::Other)?;
         if version < SCHEMA_VERSION {
-            Self::run_migrations(db, version)?;
+            Self::run_migrations(db, version).map_err(SchemaError::Other)?;
         }
         // INVARIANT: migrations commit in their own transaction(s) BEFORE the version stamp below,
         // so a crash between the two re-runs `run_migrations` on the next boot. Every migration step
         // MUST therefore be idempotent (all four current steps are: the `3..5` `wanted` clear, the `<6`
         // `upgrade_checks` clear and the `<7` `blacklist` clear, each `t.retain(|_,_| false)`, and the
         // `1..8` unverified-flag backfill, which only ever sets a flag).
-        // A future non-idempotent migration must instead fold its work into the same write txn that
-        // stamps `SCHEMA_VERSION` (below) so the two commit atomically.
+        // A non-idempotent migration folds its work into the same write txn that stamps
+        // `SCHEMA_VERSION` (`open_tables_and_stamp`) so the two commit atomically, as the v9→v10
+        // step does. A failure of that transaction while a file of an earlier version is
+        // converted is the step's (ruling 20), never taken for a damaged file.
+        let converts = version < SCHEMA_VERSION && (version > 0 || unversioned);
+        let summary = Self::open_tables_and_stamp(db, version).map_err(|e| {
+            if converts {
+                SchemaError::Step(e)
+            } else {
+                SchemaError::Other(e)
+            }
+        })?;
+        // An earlier versioned build cannot use a database stamped with a newer schema (from
+        // `cb14e0d` on it refuses to start; before that it moves the file aside as corrupt), so
+        // say when this one was moved on.
+        if unversioned {
+            info!("The database had no schema version; it is now at schema v{SCHEMA_VERSION}");
+        } else if (1..SCHEMA_VERSION).contains(&version) {
+            info!("Migrated the database from schema v{version} to v{SCHEMA_VERSION}");
+        }
+        if let Some(step) = summary {
+            info!(
+                "store: the v10 step recorded {} owned torrent(s), carried {} identification(s) \
+                 with no owned record and rewrote {} film slot(s)",
+                step.owned, step.carried, step.slots_rewritten
+            );
+        }
+        Ok(())
+    }
+
+    /// The write transaction that creates every table that is absent and, for a file at an earlier
+    /// version, runs the v9→v10 step ([`Self::convert_v9`]) and stamps [`SCHEMA_VERSION`]: the
+    /// step commits with the stamp or not at all. Returns what the step did, if it ran.
+    fn open_tables_and_stamp(
+        db: &Database,
+        version: u64,
+    ) -> Result<Option<StepSummary>, redb::Error> {
         let write_txn = db.begin_write()?;
-        {
-            write_txn.open_table(MATCHES_TABLE)?; // create if absent
-            write_txn.open_table(OWNED_TABLE)?; // create if absent
-            write_txn.open_table(AUTH_TABLE)?; // create if absent
+        let summary = {
+            let summary = if version < SCHEMA_VERSION {
+                let summary = Self::convert_v9(&write_txn)?;
+                #[cfg(test)]
+                cut_short(StepCut::Stamp)?;
+                summary
+            } else {
+                None
+            };
+            write_txn.open_table(TORRENTS_TABLE)?; // create if absent
+            write_txn.open_table(TORRENT_INFOS_TABLE)?; // create if absent
             write_txn.open_table(BLACKLIST_TABLE)?; // create if absent
             write_txn.open_table(SELECTION_TABLE)?; // create if absent
             write_txn.open_table(UPGRADE_CHECKS_TABLE)?; // create if absent
@@ -1230,22 +1553,16 @@ impl Store {
             if version < SCHEMA_VERSION {
                 meta.insert(SCHEMA_VERSION_KEY, &SCHEMA_VERSION)?;
             }
-        }
+            summary
+        };
         write_txn.commit()?;
-        // An earlier versioned build cannot use a database stamped with a newer schema (from
-        // `cb14e0d` on it refuses to start; before that it moves the file aside as corrupt), so
-        // say when this one was moved on.
-        if unversioned {
-            info!("The database had no schema version; it is now at schema v{SCHEMA_VERSION}");
-        } else if (1..SCHEMA_VERSION).contains(&version) {
-            info!("Migrated the database from schema v{version} to v{SCHEMA_VERSION}");
-        }
-        Ok(())
+        Ok(summary)
     }
 
     /// Apply forward migrations from `from_version` up to `SCHEMA_VERSION`. The v1→v2 and v2→v3
     /// steps are no-ops: the new tables (owned_hashes/authoritative_ids/blacklist for v2;
-    /// trakt_tokens/wanted for v3) are additive, and `ensure_schema` creates the v2 ones lazily.
+    /// trakt_tokens/wanted for v3) are additive, and the v9→v10 step deletes all of them but the
+    /// blacklist, which `ensure_schema` creates.
     /// Future non-additive migrations add steps here, keyed on `from_version`, before the version
     /// stamp is written.
     /// v3→v4: additive (selection, upgrade_checks tables; OwnedRecord.provides/quality serde defaults).
@@ -1271,14 +1588,14 @@ impl Store {
     /// v8→v9: additive (the users, sessions, ui_settings, watchlist, list_left, leaving,
     /// watch_state, titles, fetch_misses and removed_hashes tables), created by `ensure_schema`; no
     /// step here.
+    /// v9→v10: [`Self::convert_v9`], which `ensure_schema` runs inside the transaction that stamps
+    /// the version, since it is not idempotent.
     fn run_migrations(db: &Database, from_version: u64) -> Result<(), redb::Error> {
         if (3..5).contains(&from_version) {
             let write_txn = db.begin_write()?;
             {
-                // Opening creates the table if absent; clearing then is a harmless no-op. No
-                // accessor reads `wanted` any more, so the step names it here.
-                let wanted: BytesTable = TableDefinition::new("wanted");
-                let mut t = write_txn.open_table(wanted)?;
+                // Opening creates the table if absent; clearing then is a harmless no-op.
+                let mut t = write_txn.open_table(V9_WANTED_TABLE)?;
                 t.retain(|_, _| false)?;
             }
             write_txn.commit()?;
@@ -1308,8 +1625,9 @@ impl Store {
     }
 
     /// The v7→v8 step (see [`Self::run_migrations`]): set `quality.unverified` on every owned record
-    /// served (by any `selection` entry) from a file the probe can't read. Undecodable rows are left
-    /// untouched — the typed accessors already skip them.
+    /// served (by any `selection` entry) from a file the probe can't read. The rows are read as JSON,
+    /// since they keep their version 9 shape until the v9→v10 step converts them. A row that is not
+    /// JSON is left untouched, and so is one with no quality object.
     fn flag_unverifiable_selected_owned(db: &Database) -> Result<(), redb::Error> {
         let write_txn = db.begin_write()?;
         {
@@ -1327,7 +1645,7 @@ impl Store {
             }
             drop(sel);
             if !unverifiable.is_empty() {
-                let mut owned = write_txn.open_table(OWNED_TABLE)?;
+                let mut owned = write_txn.open_table(V9_OWNED_TABLE)?;
                 let mut updates: Vec<(String, Vec<u8>)> = Vec::new();
                 for row in owned.iter()? {
                     let (k, v) = row?;
@@ -1335,11 +1653,13 @@ impl Store {
                     if !unverifiable.contains(&hash.to_ascii_lowercase()) {
                         continue;
                     }
-                    let Ok(mut rec) = serde_json::from_slice::<OwnedRecord>(v.value()) else {
+                    let Ok(mut rec) = serde_json::from_slice::<serde_json::Value>(v.value()) else {
                         continue;
                     };
-                    match rec.quality.as_mut() {
-                        Some(q) if !q.unverified => q.unverified = true,
+                    match rec.get_mut("quality").and_then(|q| q.as_object_mut()) {
+                        Some(q) if q.get("unverified") != Some(&serde_json::Value::Bool(true)) => {
+                            q.insert("unverified".into(), serde_json::Value::Bool(true));
+                        }
                         _ => continue, // unknown quality (nothing to flag) or already flagged
                     }
                     if let Ok(bytes) = serde_json::to_vec(&rec) {
@@ -1359,6 +1679,279 @@ impl Store {
         }
         write_txn.commit()?;
         Ok(())
+    }
+
+    /// The v9→v10 step (rules 46 to 55), in `txn`, the transaction that stamps the version: a crash
+    /// at any point leaves the file at version 9, and the step runs again from the start. The rows
+    /// are read in their version 9 shape and converted by `schema_v10`:
+    ///
+    /// - every listing of the scan's cache (`matches`) goes to `torrent_infos` without its
+    ///   identification;
+    /// - every owned record becomes its torrent's record ([`crate::schema_v10::convert_owned`]),
+    ///   fetched when its provenance names a list or its hash has an `authoritative_ids` row, with
+    ///   its files placed from the cached listing of its hash (of two listings of one hash, the one
+    ///   that lists a video file that can be shown);
+    /// - every identification with no owned record is carried
+    ///   ([`crate::schema_v10::carry_unowned`]), except one the account mirror would refuse
+    ///   (ruling 16): its torrent lists no video file that can be shown, or its hash has an open
+    ///   staging intent or a recent removal mark;
+    /// - a film's `selection` slot that names a file other than the film's copy names the copy;
+    /// - a list entry from Trakt becomes one from setup, the `MoviePack` blacklist rows go, and a
+    ///   stored account move records each release's origin;
+    /// - `owned_hashes`, `authoritative_ids`, `matches`, `trakt_tokens` and `wanted` are deleted.
+    ///
+    /// A row that does not decode is left out, as version 9 could not read it either (ruling 11),
+    /// and is logged by its key only. Returns what it did, which `ensure_schema` logs once the
+    /// stamp has committed; `None` for a database without the old tables (a new one), which is left
+    /// as it is.
+    fn convert_v9(txn: &redb::WriteTransaction) -> Result<Option<StepSummary>, redb::Error> {
+        let present: std::collections::HashSet<String> =
+            txn.list_tables()?.map(|t| t.name().to_string()).collect();
+        let has = |def: BytesTable| present.contains(def.name());
+        let old_tables = [
+            V9_OWNED_TABLE,
+            V9_AUTH_TABLE,
+            V9_MATCHES_TABLE,
+            V9_TRAKT_TOKENS_TABLE,
+            V9_WANTED_TABLE,
+        ];
+        if !old_tables.iter().any(|def| has(*def)) {
+            return Ok(None);
+        }
+
+        // The scan's cache: each listing goes to `torrent_infos`, and its identification is kept
+        // here, by lowercased hash, for the records below.
+        let mut listings: HashMap<String, Vec<(TorrentInfo, MediaMetadata)>> = HashMap::new();
+        if has(V9_MATCHES_TABLE) {
+            let mut infos = txn.open_table(TORRENT_INFOS_TABLE)?;
+            for row in txn.open_table(V9_MATCHES_TABLE)?.iter()? {
+                let (k, v) = row?;
+                match serde_json::from_slice::<(TorrentInfo, MediaMetadata)>(v.value()) {
+                    Ok((info, metadata)) => {
+                        infos.insert(k.value(), step_encode(&info)?.as_slice())?;
+                        listings
+                            .entry(info.hash.to_ascii_lowercase())
+                            .or_default()
+                            .push((info, metadata));
+                    }
+                    Err(_) => warn!(
+                        "store: matches row {} does not decode (left out)",
+                        k.value()
+                    ),
+                }
+            }
+        }
+        let mut authoritative = std::collections::HashSet::new();
+        if has(V9_AUTH_TABLE) {
+            for row in txn.open_table(V9_AUTH_TABLE)?.iter()? {
+                let (k, v) = row?;
+                if serde_json::from_slice::<MediaMetadata>(v.value()).is_ok() {
+                    authoritative.insert(k.value().to_ascii_lowercase());
+                } else {
+                    warn!(
+                        "store: authoritative_ids row {} does not decode (read as no row)",
+                        k.value()
+                    );
+                }
+            }
+        }
+
+        // Rules 48 to 50: the owned records, then the identifications no owned record names.
+        let mut records: std::collections::BTreeMap<String, TorrentRecord> = Default::default();
+        let mut owned = 0usize;
+        if has(V9_OWNED_TABLE) {
+            for row in txn.open_table(V9_OWNED_TABLE)?.iter()? {
+                let (k, v) = row?;
+                let hash = k.value().to_ascii_lowercase();
+                let converted = serde_json::from_slice::<serde_json::Value>(v.value())
+                    .ok()
+                    .and_then(|row| {
+                        let info = listing_of(listings.get(&hash)).map(|(info, _)| info);
+                        crate::schema_v10::convert_owned(&row, authoritative.contains(&hash), info)
+                    });
+                match converted {
+                    Some(rec) => {
+                        records.insert(hash, rec);
+                        owned += 1;
+                    }
+                    None => warn!(
+                        "store: owned_hashes row {} does not decode (left out)",
+                        k.value()
+                    ),
+                }
+            }
+        }
+        // Ruling 16: the account mirror's refusals that rule 7 keeps. A hash with an open staging
+        // intent, or one the reconcile job removed within the listing's lag of now, gets no carried
+        // record, and neither does a torrent whose listing shows no video file: the scan and the
+        // staging sweep deal with them as they do today. A removal mark counts as
+        // `tasks::record_mirror_owned` counts one against the time of its listing, with now in
+        // place of that time.
+        let now = crate::now_unix_secs();
+        let mut refused = std::collections::HashSet::new();
+        if present.contains(STAGING_TABLE.name()) {
+            for row in txn.open_table(STAGING_TABLE)?.iter()? {
+                let (k, _) = row?;
+                refused.insert(k.value().to_ascii_lowercase());
+            }
+        }
+        if present.contains(REMOVED_HASHES_TABLE.name()) {
+            for row in txn.open_table(REMOVED_HASHES_TABLE)?.iter()? {
+                let (k, at) = row?;
+                if removal_refuses(now, at.value()) {
+                    refused.insert(k.value().to_ascii_lowercase());
+                }
+            }
+        }
+        let mut carried = 0usize;
+        for (hash, candidates) in &listings {
+            if hash.is_empty() || records.contains_key(hash) || refused.contains(hash) {
+                continue;
+            }
+            match listing_of(Some(candidates)) {
+                Some((info, metadata)) if !crate::vfs::emittable_video_files(info).is_empty() => {
+                    records.insert(
+                        hash.clone(),
+                        crate::schema_v10::carry_unowned(info, metadata),
+                    );
+                    carried += 1;
+                }
+                _ => {}
+            }
+        }
+        {
+            let mut torrents = txn.open_table(TORRENTS_TABLE)?;
+            for (hash, rec) in &records {
+                torrents.insert(hash.as_str(), step_encode(rec)?.as_slice())?;
+            }
+        }
+        #[cfg(test)]
+        cut_short(StepCut::Records)?;
+
+        // Rule 51: a film's slot names the film's copy in its torrent.
+        let slots_rewritten = {
+            let mut selection = txn.open_table(SELECTION_TABLE)?;
+            let mut rewrites = Vec::new();
+            for row in selection.iter()? {
+                let (k, v) = row?;
+                let Some(tmdb_id) = k
+                    .value()
+                    .strip_prefix("m|")
+                    .and_then(|id| id.parse::<u64>().ok())
+                else {
+                    continue;
+                };
+                let Ok(entry) = serde_json::from_slice::<SelectionEntry>(v.value()) else {
+                    warn!(
+                        "store: selection row {} does not decode (left as it is)",
+                        k.value()
+                    );
+                    continue;
+                };
+                let Some(rec) = records.get(&entry.hash.to_ascii_lowercase()) else {
+                    continue;
+                };
+                match crate::schema_v10::film_slot_path(rec, tmdb_id) {
+                    Some(path) if path != entry.file_path => rewrites.push((
+                        k.value().to_string(),
+                        SelectionEntry {
+                            file_path: path,
+                            ..entry
+                        },
+                    )),
+                    _ => {}
+                }
+            }
+            for (slot, entry) in &rewrites {
+                selection.insert(slot.as_str(), step_encode(entry)?.as_slice())?;
+            }
+            rewrites.len()
+        };
+
+        // Rule 53: an entry from Trakt is one made at setup.
+        {
+            let mut entries = txn.open_table(WATCHLIST_TABLE)?;
+            let mut rewrites = Vec::new();
+            for row in entries.iter()? {
+                let (k, v) = row?;
+                match serde_json::from_slice::<serde_json::Value>(v.value()) {
+                    Ok(entry) => {
+                        if let Some(entry) = crate::schema_v10::convert_list_entry(&entry) {
+                            rewrites.push((k.value().to_string(), step_encode(&entry)?));
+                        }
+                    }
+                    Err(_) => warn!(
+                        "store: watchlist row {} does not decode (left as it is)",
+                        k.value()
+                    ),
+                }
+            }
+            for (key, bytes) in &rewrites {
+                entries.insert(key.as_str(), bytes.as_slice())?;
+            }
+        }
+
+        // Rule 54: the `MoviePack` rows of the blacklist go.
+        {
+            let mut blacklist = txn.open_table(BLACKLIST_TABLE)?;
+            let mut movie_packs = Vec::new();
+            for row in blacklist.iter()? {
+                let (k, v) = row?;
+                if serde_json::from_slice::<serde_json::Value>(v.value())
+                    .is_ok_and(|row| crate::schema_v10::is_movie_pack_row(&row))
+                {
+                    movie_packs.push(k.value().to_string());
+                }
+            }
+            for key in &movie_packs {
+                blacklist.remove(key.as_str())?;
+            }
+        }
+
+        // Rule 55: a stored account move records each release's origin. Its value is the state's
+        // JSON text inside a JSON string, as `set_ui_setting` stores it.
+        {
+            let mut ui = txn.open_table(UI_SETTINGS_TABLE)?;
+            let stored = ui
+                .get(crate::account_move::MOVE_KEY)?
+                .map(|v| v.value().to_vec());
+            if let Some(stored) = stored {
+                let text = serde_json::from_slice::<String>(&stored).ok();
+                let converted = text
+                    .as_deref()
+                    .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+                    .and_then(|state| crate::schema_v10::convert_move(&state));
+                match converted {
+                    Some(state) => {
+                        let row = step_encode(&state.to_string())?;
+                        ui.insert(crate::account_move::MOVE_KEY, row.as_slice())?;
+                    }
+                    None => {
+                        // Left as it is, version 10 reads it as `account_move::load_state` does.
+                        let reads = if text.as_deref().is_some_and(|text| {
+                            serde_json::from_str::<crate::account_move::MoveState>(text).is_ok()
+                        }) {
+                            "it still decodes, so its waiting releases are read as added directly"
+                        } else {
+                            "it does not decode, so it reads as no move"
+                        };
+                        warn!(
+                            "store: the stored state of the account move does not convert and \
+                             is left as it is: {reads}"
+                        );
+                    }
+                }
+            }
+        }
+
+        for def in old_tables {
+            txn.delete_table(def)?;
+        }
+        Ok(Some(StepSummary {
+            owned,
+            carried,
+            slots_rewritten,
+        }))
     }
 
     /// Move an unusable (genuinely corrupt) database aside to `<path>.corrupt` (or `<path>.corrupt.<n>`
@@ -1386,16 +1979,122 @@ impl Store {
             info!("Moved aside unusable database to {}", backup);
         }
         let db = Database::create(path).map_err(|e| AppError::Db(e.into()))?;
-        Self::ensure_schema(&db, 0).map_err(AppError::Db)?;
+        Self::ensure_schema(&db, 0).map_err(|e| AppError::Db(e.into_redb()))?;
         Ok(db)
     }
 
-    /// Load every cached identification. Mirrors the previous startup load: entries
-    /// that fail to deserialise are skipped rather than failing the whole load.
+    // ── the listing cache (`torrent_infos`) ───────────────────────────────────
+
+    /// Every cached listing, by the provider's torrent id. A read failure is logged and reads as
+    /// none; a row that does not decode is logged by its key and skipped.
+    pub async fn load_all_infos(&self) -> HashMap<String, TorrentInfo> {
+        let db = self.db.clone();
+        let r = tokio::task::spawn_blocking(move || {
+            Self::scan_json::<TorrentInfo>(&db, TORRENT_INFOS_TABLE, "torrent_infos")
+                .into_iter()
+                .collect()
+        })
+        .await;
+        Self::join_or_default("load_all_infos", r)
+    }
+
+    /// The cached listing of the torrent `id`.
+    pub async fn get_info(&self, id: String) -> Option<TorrentInfo> {
+        self.get_json(TORRENT_INFOS_TABLE, id, "get_info").await
+    }
+
+    /// Cache listings by torrent id, in one write transaction. A listing that does not encode is
+    /// logged and skipped.
+    pub async fn put_infos(&self, infos: Vec<(String, TorrentInfo)>) -> Result<(), AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
+            let txn = db.begin_write()?;
+            {
+                let mut table = txn.open_table(TORRENT_INFOS_TABLE)?;
+                for (id, info) in &infos {
+                    match serde_json::to_vec(info) {
+                        Ok(bytes) => {
+                            table.insert(id.as_str(), bytes.as_slice())?;
+                        }
+                        Err(e) => error!("Failed to serialise the listing of {id}: {e}"),
+                    }
+                }
+            }
+            txn.commit()?;
+            Ok(())
+        })
+        .await;
+        Self::flatten_join(result)
+    }
+
+    /// Remove cached listings by torrent id.
+    pub async fn remove_infos(&self, ids: Vec<String>) -> Result<(), AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
+            let txn = db.begin_write()?;
+            {
+                let mut table = txn.open_table(TORRENT_INFOS_TABLE)?;
+                for id in &ids {
+                    table.remove(id.as_str())?;
+                }
+            }
+            txn.commit()?;
+            Ok(())
+        })
+        .await;
+        Self::flatten_join(result)
+    }
+
+    /// Atomically remove the listing of `old_id` and cache `info` as `new_id`'s (a repair's
+    /// replacement). The listing is encoded before the transaction opens, so a failure writes
+    /// nothing.
+    pub async fn replace_info(
+        &self,
+        old_id: String,
+        new_id: String,
+        info: TorrentInfo,
+    ) -> Result<(), AppError> {
+        let bytes = serde_json::to_vec(&info)
+            .map_err(|e| AppError::Task(format!("serialise the listing of {new_id}: {e}")))?;
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
+            let txn = db.begin_write()?;
+            {
+                let mut table = txn.open_table(TORRENT_INFOS_TABLE)?;
+                table.remove(old_id.as_str())?;
+                table.insert(new_id.as_str(), bytes.as_slice())?;
+            }
+            txn.commit()?;
+            Ok(())
+        })
+        .await;
+        Self::flatten_join(result)
+    }
+
+    // ── the identifications, over the listing cache and the records ───────────
+
+    /// Every cached listing with the identification it is shown under ([`identification_of`]).
+    /// A read failure is logged and reads as none; a row that does not decode is logged by its key
+    /// and skipped.
     pub async fn load_all_matches(&self) -> HashMap<String, (TorrentInfo, MediaMetadata)> {
         let db = self.db.clone();
         let r = tokio::task::spawn_blocking(move || {
-            Self::scan_json::<(TorrentInfo, MediaMetadata)>(&db, MATCHES_TABLE, "matches")
+            // One read transaction, so each listing is paired with its record as they stood
+            // together.
+            let txn = match db.begin_read() {
+                Ok(txn) => txn,
+                Err(e) => {
+                    error!("load_all_matches: begin_read failed: {e}");
+                    return HashMap::new();
+                }
+            };
+            let infos =
+                Self::scan_json_in::<TorrentInfo>(&txn, TORRENT_INFOS_TABLE, "torrent_infos");
+            let records: HashMap<String, TorrentRecord> =
+                Self::scan_json_in::<TorrentRecord>(&txn, TORRENTS_TABLE, "torrents")
+                    .into_iter()
+                    .collect();
+            paired_with_identifications(infos, &records)
                 .into_iter()
                 .collect()
         })
@@ -1403,7 +2102,7 @@ impl Store {
         Self::join_or_default("load_all_matches", r)
     }
 
-    /// Every cached identification, by torrent id, as [`Store::load_all_matches`] reads them,
+    /// Every cached listing with its identification, as [`Store::load_all_matches`] reads them,
     /// except that a read that fails is the error rather than none. A row that does not decode is
     /// logged by its key and skipped. A move to another debrid account reads it to leave out the
     /// copies that hold several films (`account_move::plan`), which an unread cache would let
@@ -1414,22 +2113,27 @@ impl Store {
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || {
             let txn = db.begin_read().map_err(db_err)?;
-            decoded_rows::<(TorrentInfo, MediaMetadata)>(&txn, MATCHES_TABLE, "matches")
+            let infos = decoded_rows::<TorrentInfo>(&txn, TORRENT_INFOS_TABLE, "torrent_infos")?;
+            let records: HashMap<String, TorrentRecord> =
+                decoded_rows::<TorrentRecord>(&txn, TORRENTS_TABLE, "torrents")?
+                    .into_iter()
+                    .collect();
+            Ok(paired_with_identifications(infos, &records))
         })
         .await;
         Self::flatten_join_app(result)
     }
 
-    /// Whether the identification cache holds any entry. The scan loop keeps the cache through a run
-    /// of wholesale-empty provider listings and drops it only once it accepts the account as empty,
-    /// so the reconciler treats an empty listing as suspect while this is `true`. A read failure is
+    /// Whether the listing cache holds any entry. The scan loop keeps the cache through a run of
+    /// wholesale-empty provider listings and drops it only once it accepts the account as empty, so
+    /// the reconciler treats an empty listing as suspect while this is `true`. A read failure is
     /// logged and reads as `true` (suspect: the reconciler then holds back rather than acting).
     pub async fn has_matches(&self) -> bool {
         let db = self.db.clone();
         let r = tokio::task::spawn_blocking(move || {
             let read = || -> Result<bool, redb::Error> {
                 let txn = db.begin_read()?;
-                let table = txn.open_table(MATCHES_TABLE)?;
+                let table = txn.open_table(TORRENT_INFOS_TABLE)?;
                 let any = table.first()?.is_some();
                 Ok(any)
             };
@@ -1445,57 +2149,57 @@ impl Store {
         })
     }
 
-    /// Look up a single cached identification by torrent id.
+    /// The cached listing of the torrent `id` with its identification ([`identification_of`]).
     pub async fn get_match(&self, id: String) -> Option<(TorrentInfo, MediaMetadata)> {
-        self.get_json(MATCHES_TABLE, id, "get_match").await
+        let info = self.get_info(id).await?;
+        let rec = match info.hash.is_empty() {
+            true => None,
+            false => self.get_torrent(info.hash.clone()).await,
+        };
+        let metadata = identification_of(&info, rec.as_ref());
+        Some((info, metadata))
     }
 
-    /// Batch-insert identifications. Serialises with the same encoding as before; an
-    /// entry that fails to serialise is logged and skipped (matching prior behaviour).
+    /// Cache each listing by its torrent id, and give a torrent that has no record one carried
+    /// from its identification ([`crate::schema_v10::carry_unowned`]: shown only when identified,
+    /// counting for nothing), so the torrent keeps its title once the scan reads the cache again.
+    /// One write transaction. A listing or record that does not encode is logged and skipped.
     pub async fn put_matches(
         &self,
         entries: Vec<(String, TorrentInfo, MediaMetadata)>,
     ) -> Result<(), AppError> {
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
-            let write_txn = db.begin_write()?;
-            {
-                let mut table = write_txn.open_table(MATCHES_TABLE)?;
-                for (id, info, metadata) in &entries {
-                    match serde_json::to_vec(&(info, metadata)) {
-                        Ok(bytes) => {
-                            table.insert(id.as_str(), bytes.as_slice())?;
-                        }
-                        Err(e) => error!("Failed to serialise match {}: {}", id, e),
+            let txn = db.begin_write()?;
+            for (id, info, metadata) in &entries {
+                match serde_json::to_vec(info) {
+                    Ok(bytes) => {
+                        txn.open_table(TORRENT_INFOS_TABLE)?
+                            .insert(id.as_str(), bytes.as_slice())?;
+                    }
+                    Err(e) => {
+                        error!("Failed to serialise the listing of {id}: {e}");
+                        continue;
                     }
                 }
+                Self::carry_if_unrecorded(&txn, info, metadata)?;
             }
-            write_txn.commit()?;
+            txn.commit()?;
             Ok(())
         })
         .await;
         Self::flatten_join(result)
     }
 
-    /// Remove cached identifications by torrent id.
+    /// Remove cached listings by torrent id. The torrents' records stay.
     pub async fn remove_matches(&self, ids: Vec<String>) -> Result<(), AppError> {
-        let db = self.db.clone();
-        let result = tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
-            let write_txn = db.begin_write()?;
-            {
-                let mut table = write_txn.open_table(MATCHES_TABLE)?;
-                for id in &ids {
-                    table.remove(id.as_str())?;
-                }
-            }
-            write_txn.commit()?;
-            Ok(())
-        })
-        .await;
-        Self::flatten_join(result)
+        self.remove_infos(ids).await
     }
 
-    /// Atomically remove `old_id` and insert `new_id` (repair-replacement remap).
+    /// Atomically remove the listing of `old_id` and cache `info` as `new_id`'s (a repair's
+    /// replacement), giving a torrent with no record one carried from `metadata`, as
+    /// [`Store::put_matches`] does. Encoded before the transaction opens, so a failure writes
+    /// nothing.
     pub async fn replace_match(
         &self,
         old_id: String,
@@ -1503,35 +2207,60 @@ impl Store {
         info: TorrentInfo,
         metadata: MediaMetadata,
     ) -> Result<(), AppError> {
-        // Serialise BEFORE opening the transaction: a serialisation failure must not
-        // leave the old entry removed with no replacement (partial-write data loss).
-        // This mirrors the pre-Store behaviour, where a to_vec failure skipped the
-        // whole remove+insert.
-        let bytes = match serde_json::to_vec(&(&info, &metadata)) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                // A serialise failure means NOTHING is written — return Err rather than a phantom
-                // Ok (which would report a persistence success that never happened, contradicting
-                // `flatten_join`'s contract). Unreachable in practice (plain structs), but consistent.
-                error!("Failed to serialise replacement match {}: {}", new_id, e);
-                return Err(AppError::Task(format!(
-                    "serialise replacement match {new_id}: {e}"
-                )));
-            }
-        };
+        let bytes = serde_json::to_vec(&info)
+            .map_err(|e| AppError::Task(format!("serialise the listing of {new_id}: {e}")))?;
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
-            let write_txn = db.begin_write()?;
+            let txn = db.begin_write()?;
             {
-                let mut table = write_txn.open_table(MATCHES_TABLE)?;
+                let mut table = txn.open_table(TORRENT_INFOS_TABLE)?;
                 table.remove(old_id.as_str())?;
                 table.insert(new_id.as_str(), bytes.as_slice())?;
             }
-            write_txn.commit()?;
+            Self::carry_if_unrecorded(&txn, &info, &metadata)?;
+            txn.commit()?;
             Ok(())
         })
         .await;
         Self::flatten_join(result)
+    }
+
+    /// In `txn`: record the torrent `info` lists as carried from `metadata` ([`carried_record`])
+    /// when it has no record, or one the store itself carried from an earlier identification (only
+    /// shown and naming nothing it was fetched for, or holding no title). So a new identification
+    /// replaces the one carried before, as version 9 replaced a cached identification: a torrent
+    /// identified again once its files are back takes its new title, and the account mirror can
+    /// adopt it. A record that counts, and one a fetch or [`Store::put_authoritative`] wrote, is
+    /// left as it is, and so is one that does not decode. A listing with no hash names no torrent
+    /// and gets none. A record that does not encode is logged and skipped.
+    fn carry_if_unrecorded(
+        txn: &redb::WriteTransaction,
+        info: &TorrentInfo,
+        metadata: &MediaMetadata,
+    ) -> Result<(), redb::Error> {
+        let hash = info.hash.to_ascii_lowercase();
+        if hash.is_empty() {
+            return Ok(());
+        }
+        let mut torrents = txn.open_table(TORRENTS_TABLE)?;
+        let recorded = match torrents.get(hash.as_str())? {
+            None => false,
+            Some(stored) => {
+                !serde_json::from_slice::<TorrentRecord>(stored.value()).is_ok_and(|rec| {
+                    rec.titles.is_empty() || (!rec.counts() && rec.fetched_for.is_none())
+                })
+            }
+        };
+        if recorded {
+            return Ok(());
+        }
+        match serde_json::to_vec(&carried_record(info, metadata)) {
+            Ok(bytes) => {
+                torrents.insert(hash.as_str(), bytes.as_slice())?;
+            }
+            Err(e) => error!("Failed to serialise the record of {hash}: {e}"),
+        }
+        Ok(())
     }
 
     /// Flatten a `spawn_blocking` join result, preserving the success value `T`: a redb error maps to
@@ -1576,8 +2305,8 @@ impl Store {
 
     /// Log a read error (with `ctx`) and map it to `None`, so a point-lookup accessor distinguishes a
     /// genuine miss (`Ok(None)`) from a transient begin_read/open_table/get/deserialise failure that a
-    /// bare `.ok()` would silently swallow — a false "absent" on an authoritative table (owned/wanted/
-    /// tokens/selection) can drive a duplicate acquire or a wrong lifecycle decision. Mirrors the
+    /// bare `.ok()` would silently swallow — a false "absent" on an authoritative table (torrents/
+    /// selection/users) can drive a duplicate acquire or a wrong lifecycle decision. Mirrors the
     /// per-row logging the `all_*` scans already do. Logged as `{label} {stage}: {e}`.
     fn read_or_log<T, E: std::fmt::Display>(
         label: &str,
@@ -1596,9 +2325,9 @@ impl Store {
     /// Collapse a read accessor's `spawn_blocking` join result: a JoinError (the blocking task
     /// panicked or was cancelled) is logged under `label` and the caller gets the empty/zero
     /// default, so a failed read can be told apart from a genuinely empty one in the logs. Most of
-    /// these accessors read authoritative, non-regenerable tables (owned/wanted/selection/
-    /// trakt_tokens/blacklist), where an undiagnosed empty read can drive mass re-acquire or wrong
-    /// lifecycle decisions.
+    /// these accessors read authoritative, non-regenerable tables (torrents/selection/watchlist) or
+    /// the blacklist, where an undiagnosed empty read can drive mass re-acquire or wrong lifecycle
+    /// decisions.
     fn join_or_default<T: Default>(label: &str, r: Result<T, tokio::task::JoinError>) -> T {
         r.unwrap_or_else(|e| {
             error!("{label}: blocking read task failed: {e:?}");
@@ -1614,15 +2343,25 @@ impl Store {
         db: &Database,
         def: BytesTable,
         label: &str,
-        mut visit: impl FnMut(&str, &[u8]),
+        visit: impl FnMut(&str, &[u8]),
     ) -> bool {
-        let txn = match db.begin_read() {
-            Ok(t) => t,
+        match db.begin_read() {
+            Ok(txn) => Self::scan_rows_in(&txn, def, label, visit),
             Err(e) => {
                 error!("{label}: begin_read failed: {e}");
-                return false;
+                false
             }
-        };
+        }
+    }
+
+    /// [`Self::scan_rows`] inside the read transaction `txn`, so that several tables are read as
+    /// one view.
+    fn scan_rows_in(
+        txn: &redb::ReadTransaction,
+        def: BytesTable,
+        label: &str,
+        mut visit: impl FnMut(&str, &[u8]),
+    ) -> bool {
         let table = match txn.open_table(def) {
             Ok(t) => t,
             Err(e) => {
@@ -1653,8 +2392,23 @@ impl Store {
         def: BytesTable,
         label: &str,
     ) -> Vec<(String, T)> {
+        match db.begin_read() {
+            Ok(txn) => Self::scan_json_in(&txn, def, label),
+            Err(e) => {
+                error!("{label}: begin_read failed: {e}");
+                Vec::new()
+            }
+        }
+    }
+
+    /// [`Self::scan_json`] inside the read transaction `txn`.
+    fn scan_json_in<T: serde::de::DeserializeOwned>(
+        txn: &redb::ReadTransaction,
+        def: BytesTable,
+        label: &str,
+    ) -> Vec<(String, T)> {
         let mut out = Vec::new();
-        Self::scan_rows(db, def, label, |k, v| {
+        Self::scan_rows_in(txn, def, label, |k, v| {
             match serde_json::from_slice::<T>(v) {
                 Ok(rec) => out.push((k.to_string(), rec)),
                 Err(e) => error!("{label} row {k} failed to deserialise (skipped): {e}"),
@@ -1778,51 +2532,61 @@ impl Store {
         Self::join_or_default(label, r)
     }
 
-    // ── owned_hashes accessors ────────────────────────────────────────────────
+    // ── torrent records (`torrents`) ──────────────────────────────────────────
 
-    pub async fn put_owned(&self, hash: String, rec: OwnedRecord) -> Result<(), AppError> {
-        // Normalise the key to lowercase so the owned table is case-consistent regardless of caller
-        // (the mirror lowercases; the scraper emits lowercase infohashes). This makes the exact-match
-        // get/put/remove and `put_owned_if_absent`'s atomic dedup caller-proof — a differently-cased
+    /// Write the record of the torrent `hash`, replacing any record it has.
+    pub async fn put_torrent(&self, hash: String, rec: TorrentRecord) -> Result<(), AppError> {
+        // Normalise the key to lowercase so the table is case-consistent regardless of caller (the
+        // mirror lowercases; the scraper emits lowercase infohashes). This makes the exact-match
+        // get/put/remove and `put_torrent_if_absent`'s atomic dedup caller-proof — a differently-cased
         // write can never produce a duplicate record for one physical torrent.
         let hash = hash.to_ascii_lowercase();
-        self.put_json(OWNED_TABLE, hash, &rec, "OwnedRecord").await
+        self.put_json(TORRENTS_TABLE, hash, &rec, "TorrentRecord")
+            .await
     }
 
-    /// Insert an owned record ONLY if none exists for `hash`, atomically in one write transaction.
-    /// Returns `true` if it wrote, `false` if a record was already present (left intact). The account
-    /// mirror uses this so a concurrent `engine.acquire` (a separate scheduler task) that wrote a
-    /// provenance-bearing record for the same hash can't be clobbered by the mirror's empty-provenance
-    /// write — the check-and-insert is a single transaction, closing the `get_owned`→`put_owned` race.
-    pub async fn put_owned_if_absent(
+    /// Write the record of the torrent `hash` ONLY if it has none, or has one that is only shown
+    /// (rule 7) while `rec` counts, atomically in one write transaction. Returns `true` if it wrote,
+    /// `false` if a record was already there (left intact; one that does not decode is there too).
+    /// The account mirror uses this so a concurrent `engine.acquire` (a separate scheduler task)
+    /// that recorded the same hash can't be clobbered by the mirror's write — the check-and-insert
+    /// is a single transaction, closing the `get_torrent`→`put_torrent` race.
+    pub async fn put_torrent_if_absent(
         &self,
         hash: String,
-        rec: OwnedRecord,
+        rec: TorrentRecord,
     ) -> Result<bool, AppError> {
-        let hash = hash.to_ascii_lowercase(); // case-normalised key (see put_owned)
+        let hash = hash.to_ascii_lowercase(); // case-normalised key (see put_torrent)
         let bytes = match serde_json::to_vec(&rec) {
             Ok(b) => b,
             Err(e) => {
                 // Return Err rather than Ok(false): `false` means "already present → left intact" to
                 // the caller, which is semantically WRONG for "serialise failed, nothing happened".
-                error!("Failed to serialise OwnedRecord for {}: {}", hash, e);
+                error!("Failed to serialise TorrentRecord for {}: {}", hash, e);
                 return Err(AppError::Task(format!(
-                    "serialise OwnedRecord for {hash}: {e}"
+                    "serialise TorrentRecord for {hash}: {e}"
                 )));
             }
         };
+        let counts = rec.counts();
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<bool, redb::Error> {
             let txn = db.begin_write()?;
             let wrote = {
-                let mut table = txn.open_table(OWNED_TABLE)?;
-                // `.is_some()` drops the read guard before the `&mut` insert below.
-                if table.get(hash.as_str())?.is_some() {
-                    false
-                } else {
+                let mut table = txn.open_table(TORRENTS_TABLE)?;
+                // Read into an owned answer so the guard is dropped before the `&mut` insert.
+                let writes = match table.get(hash.as_str())? {
+                    None => true,
+                    Some(stored) => {
+                        counts
+                            && serde_json::from_slice::<TorrentRecord>(stored.value())
+                                .is_ok_and(|stored| !stored.counts())
+                    }
+                };
+                if writes {
                     table.insert(hash.as_str(), bytes.as_slice())?;
-                    true
                 }
+                writes
             };
             txn.commit()?;
             Ok(wrote)
@@ -1831,205 +2595,351 @@ impl Store {
         Self::flatten_join(result)
     }
 
-    pub async fn get_owned(&self, hash: String) -> Option<OwnedRecord> {
-        let hash = hash.to_ascii_lowercase(); // case-normalised key (see put_owned)
-        self.get_json(OWNED_TABLE, hash, "get_owned").await
+    /// The record of the torrent `hash`. `None` both for no record and for one that cannot be read
+    /// or decoded, which is logged.
+    pub async fn get_torrent(&self, hash: String) -> Option<TorrentRecord> {
+        let hash = hash.to_ascii_lowercase(); // case-normalised key (see put_torrent)
+        self.get_json(TORRENTS_TABLE, hash, "get_torrent").await
     }
 
-    /// Mark the owned record for `hash` `Verified`, as one read-modify-write transaction: its
-    /// `provides` replaced by `provides` when given (a series), and its quality snapshot (if any)
-    /// marked cached with `unverified` stamped on it. Returns the record's quality as written, or
-    /// `None` when there is no record — so a record removed concurrently (dedup, a reconcile
-    /// removal, a reap) is never written back. A record that won't deserialise is an `Err` (left
-    /// untouched), so `observe` learns the change did not land instead of believing it did.
+    /// Every record with its hash. A read failure is logged and reads as none; a row that does not
+    /// decode is logged by its key and skipped.
+    pub async fn all_torrents(&self) -> Vec<(String, TorrentRecord)> {
+        let db = self.db.clone();
+        // `torrents` is authoritative + non-regenerable: a silently-dropped row becomes an
+        // invisible torrent (duplicate re-acquire / lost origin / remove churn), so every read
+        // and deserialise failure is logged (`scan_json`).
+        let r = tokio::task::spawn_blocking(move || {
+            Self::scan_json::<TorrentRecord>(&db, TORRENTS_TABLE, "torrents")
+        })
+        .await;
+        Self::join_or_default("all_torrents", r)
+    }
+
+    /// Every record, as [`Store::all_torrents`] reads them, except that a transaction, table or row
+    /// read that fails fails the call instead of reading as no records: a caller that fetches or
+    /// changes lists from what is owned must not take an unread library for an empty one. A row
+    /// that is read but does not decode is skipped and logged by its key.
+    pub async fn try_all_torrents(&self) -> Result<Vec<(String, TorrentRecord)>, AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let txn = db.begin_read().map_err(db_err)?;
+            decoded_rows::<TorrentRecord>(&txn, TORRENTS_TABLE, "torrents")
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
+    /// Read, change and write the record of the torrent `hash` in one write transaction: `f`
+    /// changes it and returns whether to write it. `Ok(false)` when there is no record (none is
+    /// made) or `f` wrote nothing. A record that does not decode is an `Err`, left as it is.
+    pub async fn update_torrent(
+        &self,
+        hash: String,
+        f: impl FnOnce(&mut TorrentRecord) -> bool + Send + 'static,
+    ) -> Result<bool, AppError> {
+        let hash = hash.to_ascii_lowercase(); // case-normalised key (see put_torrent)
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            Self::update_json::<TorrentRecord>(&db, TORRENTS_TABLE, &hash, "update_torrent", f)
+                .map(|outcome| outcome == Some(true))
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
+    /// Drop the record of the torrent `hash` and every `selection` slot whose entry names the hash
+    /// (case-insensitively), in ONE write transaction. Returns the slots it removed. The slots are
+    /// matched inside the transaction, so a slot that a concurrent upgrade swap or selection
+    /// repoint moved to another copy after the caller's snapshot is left alone (deleting it by key
+    /// would make the episode unmanaged, and nothing re-creates a slot). On `Err` nothing changed,
+    /// so a caller that keeps the hash for a retry never leaves a slot serving a forgotten record.
+    /// A missing record is `Ok` (whatever slots still name the hash are removed). A selection row
+    /// that won't deserialise is left in place.
+    pub async fn forget_torrent(&self, hash: String) -> Result<Vec<String>, AppError> {
+        let hash = hash.to_ascii_lowercase(); // case-normalised key (see put_torrent)
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<Vec<String>, redb::Error> {
+            let txn = db.begin_write()?;
+            let slots = Self::forget_torrent_in(&txn, &hash)?;
+            txn.commit()?;
+            Ok(slots)
+        })
+        .await;
+        Self::flatten_join(result)
+    }
+
+    // ── the per-title calls, over the records ─────────────────────────────────
+    //
+    // A torrent read as one title's copy ([`OwnedRecord`], rule 5), for the modules that still
+    // work title by title: the copies of every record, the copy of a record's primary title, and
+    // writes of a record that holds one title with its files unread.
+
+    /// Write the record of a torrent that holds the one title `rec` names, with its files unread
+    /// ([`TorrentRecord::single_title`]), replacing any record the torrent has.
+    pub async fn put_owned(&self, hash: String, rec: OwnedRecord) -> Result<(), AppError> {
+        self.put_torrent(hash, TorrentRecord::single_title(&rec))
+            .await
+    }
+
+    /// [`Store::put_owned`] ONLY if the torrent has no record, or one that is only shown, as
+    /// [`Store::put_torrent_if_absent`] decides. Returns `true` if it wrote.
+    pub async fn put_owned_if_absent(
+        &self,
+        hash: String,
+        rec: OwnedRecord,
+    ) -> Result<bool, AppError> {
+        self.put_torrent_if_absent(hash, TorrentRecord::single_title(&rec))
+            .await
+    }
+
+    /// The torrent `hash` as a copy of its primary title ([`TorrentRecord::primary`]). `None` for
+    /// no record, one that is only shown, and one that holds no title.
+    pub async fn get_owned(&self, hash: String) -> Option<OwnedRecord> {
+        self.get_torrent(hash)
+            .await
+            .and_then(|rec| primary_copy(&rec))
+    }
+
+    /// Mark the record of the torrent `hash` `Verified`, as one read-modify-write transaction. While
+    /// its files are unread, its episodes are replaced by `provides` when given (a series) and its
+    /// quality (if any) is marked cached with `unverified` stamped on it; once they are read, the
+    /// quality of every copy of its primary title is marked so. Returns the quality of the primary
+    /// title's copy as written, or `None` when there is no record, or one that is only shown and so
+    /// no copy (rule 7), which is left as it is — so a record removed
+    /// concurrently (dedup, a reconcile removal, a reap) is never written back. A record that won't
+    /// deserialise is an `Err` (left untouched), so `observe` learns the change did not land
+    /// instead of believing it did.
     pub async fn mark_verified_if_present(
         &self,
         hash: String,
         provides: Option<Vec<(u32, u32)>>,
         unverified: bool,
     ) -> Result<Option<Option<crate::release::QualitySummary>>, AppError> {
-        let hash = hash.to_ascii_lowercase(); // case-normalised key (see put_owned)
+        let hash = hash.to_ascii_lowercase(); // case-normalised key (see put_torrent)
         let db = self.db.clone();
         type Written = Option<Option<crate::release::QualitySummary>>;
         let result = tokio::task::spawn_blocking(move || -> Result<Written, AppError> {
             let mut quality = None;
-            let outcome = Self::update_json::<OwnedRecord>(
+            let outcome = Self::update_json::<TorrentRecord>(
                 &db,
-                OWNED_TABLE,
+                TORRENTS_TABLE,
                 &hash,
                 "mark_verified_if_present",
                 |rec| {
-                    rec.status = OwnedStatus::Verified;
-                    if let Some(p) = provides {
-                        rec.provides = p;
+                    if !rec.counts() {
+                        return false;
                     }
-                    if let Some(q) = rec.quality.as_mut() {
+                    rec.status = OwnedStatus::Verified;
+                    let mark = |q: &mut crate::release::QualitySummary| {
                         q.mark_cached();
                         q.unverified = unverified;
+                    };
+                    let copies = primary_quality_files(rec);
+                    match &mut rec.files {
+                        Files::Unread {
+                            episodes,
+                            quality: q,
+                        } => {
+                            if let Some(p) = provides {
+                                *episodes = p;
+                            }
+                            if let Some(q) = q.as_mut() {
+                                mark(q);
+                            }
+                        }
+                        Files::Read(files) => {
+                            for i in copies {
+                                if let Some(q) = files[i].quality.as_mut() {
+                                    mark(q);
+                                }
+                            }
+                        }
                     }
-                    quality = rec.quality.clone();
+                    quality = primary_key(rec)
+                        .and_then(|(kind, tmdb_id)| rec.quality_of(kind, tmdb_id))
+                        .cloned();
                     true
                 },
             )?;
-            Ok(outcome.map(|_| quality))
+            // A record that does not count is no copy: as with no record, nothing is written.
+            Ok((outcome == Some(true)).then_some(quality))
         })
         .await;
         Self::flatten_join_app(result)
     }
 
-    /// Fill the TMDB language fields of the owned record for `hash` that are still unset, as one
-    /// read-modify-write transaction that touches no other field: `request.spoken_languages =
-    /// Some(spoken)` only if it is `None` (never fetched), and `request.original_language =
-    /// original_language` only if it is `None` (an account-mirror record never had one). So the upgrade
-    /// pass's one-time TMDB backfill can't clobber a concurrent `observe`/acquire update to the same
-    /// record, overwrite a list that was already fetched, or replace a recorded original language.
-    /// Returns `true` if it wrote; `false` when nothing was unset (or nothing to fill) or the record
-    /// is missing (never resurrected).
+    /// Fill the TMDB language fields of the primary title the record of the torrent `hash` holds
+    /// that are still unset, as one read-modify-write transaction that touches no other field:
+    /// `spoken_languages = Some(spoken)` only if it is `None` (never fetched), and
+    /// `original_language = original_language` only if it is `None` (an account-mirror record
+    /// never had one). So the upgrade pass's one-time TMDB backfill can't clobber a concurrent
+    /// `observe`/acquire update to the same record, overwrite a list that was already fetched, or
+    /// replace a recorded original language. Returns `true` if it wrote; `false` when nothing was
+    /// unset (or nothing to fill), or the record is missing (never resurrected) or only shown.
     pub async fn backfill_title_languages_if_unset(
         &self,
         hash: String,
         original_language: Option<String>,
         spoken: Vec<String>,
     ) -> Result<bool, AppError> {
-        let hash = hash.to_ascii_lowercase(); // case-normalised key (see put_owned)
-        let db = self.db.clone();
-        let result = tokio::task::spawn_blocking(move || -> Result<bool, AppError> {
-            let outcome = Self::update_json::<OwnedRecord>(
-                &db,
-                OWNED_TABLE,
-                &hash,
-                "backfill_title_languages_if_unset",
-                |rec| {
-                    let mut changed = false;
-                    if rec.request.spoken_languages.is_none() {
-                        rec.request.spoken_languages = Some(spoken);
-                        changed = true;
-                    }
-                    if rec.request.original_language.is_none() && original_language.is_some() {
-                        rec.request.original_language = original_language;
-                        changed = true;
-                    }
-                    changed
-                },
-            )?;
-            Ok(outcome == Some(true))
+        self.update_primary_title(hash, "backfill_title_languages_if_unset", move |title| {
+            let mut changed = false;
+            if title.spoken_languages.is_none() {
+                title.spoken_languages = Some(spoken);
+                changed = true;
+            }
+            if title.original_language.is_none() && original_language.is_some() {
+                title.original_language = original_language;
+                changed = true;
+            }
+            changed
         })
-        .await;
-        Self::flatten_join_app(result)
+        .await
     }
 
-    /// Set the `quality` of the owned record for `hash` ONLY if it has none (`None`), as one
-    /// read-modify-write transaction that touches no other field — so the quality backfill (which
-    /// re-derives a missing quality from the torrent's file name) can never overwrite a recorded
-    /// quality or clobber a concurrent `observe`/upgrade write to another field. Returns `true` if it
-    /// wrote; `false` when a quality was already recorded or the record is missing (never resurrected).
+    /// Set the quality of the copy the record of the torrent `hash` holds of its primary title
+    /// ONLY where it has none (`None`): the unread quality, or that of every file placed as a copy
+    /// of the title. One read-modify-write transaction that touches no other field — so the quality
+    /// backfill (which re-derives a missing quality from the torrent's file name) can never
+    /// overwrite a recorded quality or clobber a concurrent `observe`/upgrade write to another
+    /// field. Returns `true` if it wrote; `false` when a quality was already recorded, or the
+    /// record is missing (never resurrected) or only shown.
     pub async fn set_quality_if_unset(
         &self,
         hash: String,
         quality: crate::release::QualitySummary,
     ) -> Result<bool, AppError> {
-        let hash = hash.to_ascii_lowercase(); // case-normalised key (see put_owned)
-        let db = self.db.clone();
-        let result = tokio::task::spawn_blocking(move || -> Result<bool, AppError> {
-            let outcome = Self::update_json::<OwnedRecord>(
-                &db,
-                OWNED_TABLE,
-                &hash,
-                "set_quality_if_unset",
-                |rec| {
-                    if rec.quality.is_none() {
-                        rec.quality = Some(quality);
-                        true
-                    } else {
-                        false
-                    }
-                },
-            )?;
-            Ok(outcome == Some(true))
+        self.update_copy_quality(hash, "set_quality_if_unset", false, move |stored| {
+            stored.is_none().then(|| quality.clone())
         })
-        .await;
-        Self::flatten_join_app(result)
+        .await
     }
 
-    /// Replace the `quality` of the `Verified` owned record for `hash` with `quality` ONLY while it
-    /// still equals `expected`, as one read-modify-write transaction that touches no other field: a
-    /// compare-and-set, so the quality backfill's re-derivation of an older record's untagged axes
-    /// never clobbers a quality `observe`, an upgrade swap or another backfill wrote meanwhile.
-    /// Returns `true` if it wrote; `false` when the record is missing (never resurrected), not
-    /// `Verified`, or holds another quality.
+    /// Replace the quality of the copy the `Verified` record of the torrent `hash` holds of its
+    /// primary title with `quality` ONLY where it still equals `expected` (the unread quality, or
+    /// that of each file placed as a copy of the title), as one read-modify-write transaction that
+    /// touches no other field: a compare-and-set, so the quality backfill's re-derivation of an
+    /// older record's untagged axes never clobbers a quality `observe`, an upgrade swap or another
+    /// backfill wrote meanwhile. Returns `true` if it wrote; `false` when the record is missing
+    /// (never resurrected), only shown, not `Verified`, or holds another quality.
     pub async fn replace_quality_if_eq(
         &self,
         hash: String,
         expected: crate::release::QualitySummary,
         quality: crate::release::QualitySummary,
     ) -> Result<bool, AppError> {
-        let hash = hash.to_ascii_lowercase(); // case-normalised key (see put_owned)
+        self.update_copy_quality(hash, "replace_quality_if_eq", true, move |stored| {
+            (stored == Some(&expected)).then(|| quality.clone())
+        })
+        .await
+    }
+
+    /// The body of [`Store::set_quality_if_unset`] and [`Store::replace_quality_if_eq`]: in one
+    /// read-modify-write transaction, each quality of the primary title's copy for which `with`
+    /// gives a new one takes it. With `verified_only`, a record that is not `Verified` is left
+    /// alone.
+    async fn update_copy_quality(
+        &self,
+        hash: String,
+        ctx: &'static str,
+        verified_only: bool,
+        with: impl Fn(Option<&crate::release::QualitySummary>) -> Option<crate::release::QualitySummary>
+            + Send
+            + 'static,
+    ) -> Result<bool, AppError> {
+        let hash = hash.to_ascii_lowercase(); // case-normalised key (see put_torrent)
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<bool, AppError> {
-            let outcome = Self::update_json::<OwnedRecord>(
-                &db,
-                OWNED_TABLE,
-                &hash,
-                "replace_quality_if_eq",
-                |rec| {
-                    if rec.status == OwnedStatus::Verified
-                        && rec.quality.as_ref() == Some(&expected)
-                    {
-                        rec.quality = Some(quality);
-                        true
-                    } else {
-                        false
+            let outcome =
+                Self::update_json::<TorrentRecord>(&db, TORRENTS_TABLE, &hash, ctx, |rec| {
+                    if !rec.counts() || (verified_only && rec.status != OwnedStatus::Verified) {
+                        return false;
                     }
-                },
-            )?;
+                    let copies = primary_quality_files(rec);
+                    let mut changed = false;
+                    let mut take = |q: &mut Option<crate::release::QualitySummary>| {
+                        if let Some(new) = with(q.as_ref()) {
+                            *q = Some(new);
+                            changed = true;
+                        }
+                    };
+                    match &mut rec.files {
+                        Files::Unread { quality, .. } => take(quality),
+                        Files::Read(files) => {
+                            for i in copies {
+                                take(&mut files[i].quality);
+                            }
+                        }
+                    }
+                    changed
+                })?;
             Ok(outcome == Some(true))
         })
         .await;
         Self::flatten_join_app(result)
     }
 
-    /// Set `request.imdb_id` of the owned record for `hash` ONLY while it is empty, as one
-    /// read-modify-write transaction that touches no other field. The account mirror writes an empty
-    /// id when TMDB's `external_ids` lookup fails transiently, and nothing else would ever fill it
-    /// (the hash stays owned, so the mirror never revisits it): the scan loop's daily backfill uses
-    /// this so it can't overwrite a recorded id or clobber a concurrent write to another field.
-    /// Returns `true` if it wrote; `false` when an id is already recorded or the record is missing
-    /// (never resurrected).
+    /// Set the IMDB id of the primary title the record of the torrent `hash` holds ONLY while it is
+    /// empty, as one read-modify-write transaction that touches no other field. The account mirror
+    /// writes an empty id when TMDB's `external_ids` lookup fails transiently, and nothing else
+    /// would ever fill it (the hash stays owned, so the mirror never revisits it): the scan loop's
+    /// daily backfill uses this so it can't overwrite a recorded id or clobber a concurrent write to
+    /// another field. Returns `true` if it wrote; `false` when an id is already recorded, or the
+    /// record is missing (never resurrected) or only shown.
     pub async fn set_imdb_id_if_empty(
         &self,
         hash: String,
         imdb_id: String,
     ) -> Result<bool, AppError> {
-        let hash = hash.to_ascii_lowercase(); // case-normalised key (see put_owned)
+        self.update_primary_title(hash, "set_imdb_id_if_empty", move |title| {
+            if title.imdb_id.is_empty() {
+                title.imdb_id = imdb_id;
+                true
+            } else {
+                false
+            }
+        })
+        .await
+    }
+
+    /// One read-modify-write transaction on the record of the torrent `hash`: `f` changes the
+    /// [`HeldTitle`] of its primary title and returns whether it changed it. `Ok(false)` when there
+    /// is no record (none is made), it holds no title, or `f` changed nothing.
+    async fn update_primary_title(
+        &self,
+        hash: String,
+        ctx: &'static str,
+        f: impl FnOnce(&mut HeldTitle) -> bool + Send + 'static,
+    ) -> Result<bool, AppError> {
+        let hash = hash.to_ascii_lowercase(); // case-normalised key (see put_torrent)
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<bool, AppError> {
-            let outcome = Self::update_json::<OwnedRecord>(
-                &db,
-                OWNED_TABLE,
-                &hash,
-                "set_imdb_id_if_empty",
-                |rec| {
-                    if rec.request.imdb_id.is_empty() {
-                        rec.request.imdb_id = imdb_id;
-                        true
-                    } else {
-                        false
-                    }
-                },
-            )?;
+            let outcome =
+                Self::update_json::<TorrentRecord>(&db, TORRENTS_TABLE, &hash, ctx, |rec| {
+                    let Some((kind, tmdb_id)) = primary_key(rec).filter(|_| rec.counts()) else {
+                        return false;
+                    };
+                    rec.titles
+                        .iter_mut()
+                        .find(|t| t.kind == kind && t.tmdb_id == tmdb_id)
+                        .is_some_and(f)
+                })?;
             Ok(outcome == Some(true))
         })
         .await;
         Self::flatten_join_app(result)
     }
 
-    /// Set `provides` of the owned record for `hash` to `provides` ONLY while the record is a
-    /// `Verified` show record whose `provides` is empty, as one read-modify-write transaction that
-    /// touches no other field. The account mirror writes a show's `provides` once, from the file
-    /// names it could decode then, and never rewrites an existing record: the scan loop's provides
-    /// backfill uses this to heal a record whose files now decode, without overwriting a recorded set
-    /// or a `Pending` record's (`observe` settles that one). Returns `true` if it wrote; `false` for
-    /// an empty `provides`, any other record, or a missing one (never resurrected).
+    /// Set the episodes the record of the torrent `hash` supplies to `provides` ONLY while it is a
+    /// `Verified` record of a show whose files are unread and whose episodes are empty, as one
+    /// read-modify-write transaction that touches no other field. The account mirror writes a
+    /// show's episodes once, from the file names it could decode then, and never rewrites an
+    /// existing record: the scan loop's provides backfill uses this to heal a record whose files
+    /// now decode, without overwriting a recorded set or a `Pending` record's (`observe` settles
+    /// that one). A record whose files are read gives the episodes they are placed on, and is left
+    /// alone. Returns `true` if it wrote; `false` for an empty `provides`, any other record (one
+    /// that is only shown among them), or a missing one (never resurrected).
     pub async fn set_provides_if_empty(
         &self,
         hash: String,
@@ -2038,76 +2948,52 @@ impl Store {
         if provides.is_empty() {
             return Ok(false);
         }
-        let hash = hash.to_ascii_lowercase(); // case-normalised key (see put_owned)
-        let db = self.db.clone();
-        let result = tokio::task::spawn_blocking(move || -> Result<bool, AppError> {
-            let outcome = Self::update_json::<OwnedRecord>(
-                &db,
-                OWNED_TABLE,
-                &hash,
-                "set_provides_if_empty",
-                |rec| {
-                    if rec.request.kind == crate::scraper::MediaKind::Series
-                        && rec.status == OwnedStatus::Verified
-                        && rec.provides.is_empty()
-                    {
-                        rec.provides = provides;
-                        true
-                    } else {
-                        false
-                    }
-                },
-            )?;
-            Ok(outcome == Some(true))
+        self.update_torrent(hash, move |rec| {
+            let a_show = matches!(
+                primary_key(rec),
+                Some((crate::scraper::MediaKind::Series, _))
+            );
+            let verified = rec.status == OwnedStatus::Verified && rec.counts();
+            match &mut rec.files {
+                Files::Unread { episodes, .. } if a_show && verified && episodes.is_empty() => {
+                    *episodes = provides;
+                    true
+                }
+                _ => false,
+            }
         })
-        .await;
-        Self::flatten_join_app(result)
+        .await
     }
 
+    /// Remove the record of the torrent `hash`.
     pub async fn remove_owned(&self, hash: String) -> Result<(), AppError> {
-        let hash = hash.to_ascii_lowercase(); // case-normalised key (see put_owned)
-        self.remove_key(OWNED_TABLE, hash).await
+        let hash = hash.to_ascii_lowercase(); // case-normalised key (see put_torrent)
+        self.remove_key(TORRENTS_TABLE, hash).await
     }
 
-    /// Drop everything the store holds for an owned `hash` in ONE write transaction: its owned
-    /// record, its authoritative identification, and every `selection` slot whose entry names the
-    /// hash (case-insensitively). Returns the slots it removed. The slots are matched inside the
-    /// transaction, so a slot that a concurrent upgrade swap or selection repoint moved to another
-    /// copy after the caller's snapshot is left alone (deleting it by key would make the episode
-    /// unmanaged, and nothing re-creates a slot). On `Err` nothing changed, so a caller that keeps
-    /// the hash for a retry never leaves a slot serving a forgotten record. A missing record is
-    /// `Ok` (whatever slots still name the hash are removed). A selection row that won't
-    /// deserialise is left in place.
+    /// [`Store::forget_torrent`]: the record of the torrent `hash` and every slot that names it, in
+    /// one write transaction.
     pub async fn forget_owned(&self, hash: String) -> Result<Vec<String>, AppError> {
-        let hash = hash.to_ascii_lowercase(); // case-normalised key (see put_owned)
-        let db = self.db.clone();
-        let result = tokio::task::spawn_blocking(move || -> Result<Vec<String>, redb::Error> {
-            let txn = db.begin_write()?;
-            let slots = Self::forget_owned_in(&txn, &hash)?;
-            txn.commit()?;
-            Ok(slots)
-        })
-        .await;
-        Self::flatten_join(result)
+        self.forget_torrent(hash).await
     }
 
-    /// [`Store::forget_owned`] and [`Store::mark_hashes_removed`] for one `hash` in ONE write
+    /// [`Store::forget_torrent`] and [`Store::mark_hashes_removed`] for one `hash` in ONE write
     /// transaction: the reconcile job's removal of a copy whose delete has succeeded. The account
     /// mirror therefore always finds the record or the mark, never neither. On `Err` nothing
-    /// changed: the record, its identification and slots stay, and no mark is written, so the next
-    /// run tries the title again.
+    /// changed: the record and its slots stay, and no mark is written, so the next run tries the
+    /// title again.
     pub async fn mark_removed_and_forget(
         &self,
         hash: String,
         at: u64,
     ) -> Result<Vec<String>, AppError> {
-        let hash = hash.to_ascii_lowercase(); // case-normalised key (see put_owned)
+        let hash = hash.to_ascii_lowercase(); // case-normalised key (see put_torrent)
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<Vec<String>, redb::Error> {
             let txn = db.begin_write()?;
             txn.open_table(REMOVED_HASHES_TABLE)?
                 .insert(hash.as_str(), at)?;
-            let slots = Self::forget_owned_in(&txn, &hash)?;
+            let slots = Self::forget_torrent_in(&txn, &hash)?;
             txn.commit()?;
             Ok(slots)
         })
@@ -2115,13 +3001,12 @@ impl Store {
         Self::flatten_join(result)
     }
 
-    /// The body of [`Store::forget_owned`] inside `txn`, for a lowercased `hash`.
-    fn forget_owned_in(
+    /// The body of [`Store::forget_torrent`] inside `txn`, for a lowercased `hash`.
+    fn forget_torrent_in(
         txn: &redb::WriteTransaction,
         hash: &str,
     ) -> Result<Vec<String>, redb::Error> {
-        txn.open_table(OWNED_TABLE)?.remove(hash)?;
-        txn.open_table(AUTH_TABLE)?.remove(hash)?;
+        txn.open_table(TORRENTS_TABLE)?.remove(hash)?;
         let mut selection = txn.open_table(SELECTION_TABLE)?;
         let mut slots = Vec::new();
         for row in selection.iter()? {
@@ -2138,47 +3023,30 @@ impl Store {
         Ok(slots)
     }
 
+    /// Every copy the records give ([`crate::torrents::copies`]): one per title a counting record
+    /// holds, so a torrent of several titles appears once per title. A read failure is logged and
+    /// reads as none; a row that does not decode is logged by its key and skipped.
     pub async fn all_owned(&self) -> Vec<(String, OwnedRecord)> {
-        let db = self.db.clone();
-        // owned_hashes is authoritative + non-regenerable: a silently-dropped row becomes an
-        // invisible torrent (duplicate re-acquire / lost provenance / remove churn), so every read
-        // and deserialise failure is logged (`scan_json`).
-        let r = tokio::task::spawn_blocking(move || {
-            Self::scan_json::<OwnedRecord>(&db, OWNED_TABLE, "owned_hashes")
-        })
-        .await;
-        Self::join_or_default("all_owned", r)
+        crate::torrents::copies(&self.all_torrents().await)
     }
 
-    /// Every owned record, as [`Store::all_owned`] reads them, except that a transaction, table or
-    /// row read that fails fails the call instead of reading as no records: a caller that fetches
-    /// or changes lists from what is owned must not take an unread library for an empty one. A row
-    /// that is read but does not decode is skipped and logged by its key, as `all_owned` skips it.
+    /// Every copy, as [`Store::all_owned`] gives them, except that a transaction, table or row read
+    /// that fails fails the call instead of reading as no copies: a caller that fetches or changes
+    /// lists from what is owned must not take an unread library for an empty one. A row that is
+    /// read but does not decode is skipped and logged by its key, as `all_owned` skips it.
     pub async fn try_all_owned(&self) -> Result<Vec<(String, OwnedRecord)>, AppError> {
-        let db = self.db.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            let txn = db.begin_read().map_err(db_err)?;
-            decoded_rows::<OwnedRecord>(&txn, OWNED_TABLE, "owned_hashes")
-        })
-        .await;
-        Self::flatten_join_app(result)
+        Ok(crate::torrents::copies(&self.try_all_torrents().await?))
     }
 
-    /// Whether the library holds a copy: any row in `owned_hashes`, one that does not decode
-    /// included. A read that fails is the error, never `false`, so a caller deciding whether a
-    /// change of debrid account moves anything never takes an unread library for an empty one.
+    /// Whether the library holds a copy: a record that gives one, or a row that does not decode. A
+    /// read that fails is the error, never `false`, so a caller deciding whether a change of debrid
+    /// account moves anything never takes an unread library for an empty one.
     pub async fn has_owned(&self) -> Result<bool, AppError> {
-        let db = self.db.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            let txn = db.begin_read().map_err(db_err)?;
-            let table = txn.open_table(OWNED_TABLE).map_err(db_err)?;
-            Ok(!table.is_empty().map_err(db_err)?)
-        })
-        .await;
-        Self::flatten_join_app(result)
+        let (hashes, unreadable) = self.try_owned_hashes().await?;
+        Ok(!hashes.is_empty() || unreadable > 0)
     }
 
-    /// The hash of every owned record that decodes, and how many rows of `owned_hashes` do not,
+    /// The hash of every record that gives a copy, and how many rows of `torrents` do not decode,
     /// read in one transaction, for `Connections::library_in`, which counts a row that does not
     /// decode as a copy the new account does not hold. A read that fails fails the call. A row that
     /// does not decode is logged by its key, as `try_all_owned` logs it.
@@ -2186,18 +3054,23 @@ impl Store {
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || {
             let txn = db.begin_read().map_err(db_err)?;
-            let table = txn.open_table(OWNED_TABLE).map_err(db_err)?;
+            let table = txn.open_table(TORRENTS_TABLE).map_err(db_err)?;
             let (mut hashes, mut unreadable) = (Vec::new(), 0);
             for row in table.iter().map_err(db_err)? {
                 let (k, v) = row.map_err(db_err)?;
-                if serde_json::from_slice::<OwnedRecord>(v.value()).is_ok() {
-                    hashes.push(k.value().to_string());
-                } else {
-                    error!(
-                        "owned_hashes row {} does not decode (counted as not held)",
-                        k.value()
-                    );
-                    unreadable += 1;
+                match serde_json::from_slice::<TorrentRecord>(v.value()) {
+                    Ok(rec) => {
+                        if !rec.copies().is_empty() {
+                            hashes.push(k.value().to_string());
+                        }
+                    }
+                    Err(_) => {
+                        error!(
+                            "torrents row {} does not decode (counted as not held)",
+                            k.value()
+                        );
+                        unreadable += 1;
+                    }
                 }
             }
             Ok((hashes, unreadable))
@@ -2206,29 +3079,96 @@ impl Store {
         Self::flatten_join_app(result)
     }
 
-    // ── authoritative_ids accessors ───────────────────────────────────────────
-
+    /// Record that DMM chose `meta`'s title for the torrent `hash`, as the version 9
+    /// `authoritative_ids` row did, in the torrent's record (`fetched_for`, rule 13), in one write
+    /// transaction. A record that holds the title and names nothing it was fetched for names it,
+    /// its origin and its view unchanged: the record of a copy a fetch wrote already names it, and
+    /// one a re-acquire or an account move wrote for a copy added directly gains it. A hash with no
+    /// record, or with one that holds no title (as `put_matches` carries for an unmatched torrent),
+    /// gets one that is only shown (rule 7) and holds the title as fetched for it,
+    /// so [`Store::authoritative_meta`] answers as the row did. A record made this way is only shown
+    /// until `put_owned_if_absent` (or `put_owned`) writes a copy's record over it. A record that
+    /// does not decode is left as it is, and a `meta` with no TMDB id names no title, so nothing is
+    /// written for it. This call exists only until the fetch and the upgrade write their own
+    /// records with the title they fetched for.
     pub async fn put_authoritative(
         &self,
         hash: String,
         meta: crate::vfs::MediaMetadata,
     ) -> Result<(), AppError> {
-        let hash = hash.to_ascii_lowercase(); // case-normalised key (see put_owned)
-        self.put_json(AUTH_TABLE, hash, &meta, "authoritative metadata")
-            .await
+        let Some(title) = crate::schema_v10::held_title_of(&meta) else {
+            return Ok(());
+        };
+        let (kind, tmdb_id) = (title.kind, title.tmdb_id);
+        let fetched_for = crate::torrents::FetchedFor {
+            kind,
+            tmdb_id,
+            season: None,
+            episode: None,
+        };
+        let shown = TorrentRecord {
+            origin: Origin::Fetched,
+            added_at: crate::now_unix_secs(),
+            status: OwnedStatus::Pending,
+            fetched_for: Some(fetched_for),
+            shown_only: true,
+            titles: vec![title],
+            files: Files::Unread {
+                episodes: Vec::new(),
+                quality: None,
+            },
+        };
+        let hash = hash.to_ascii_lowercase(); // case-normalised key (see put_torrent)
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<(), AppError> {
+            let txn = db.begin_write().map_err(db_err)?;
+            {
+                let mut table = txn.open_table(TORRENTS_TABLE).map_err(db_err)?;
+                let stored = table
+                    .get(hash.as_str())
+                    .map_err(db_err)?
+                    .map(|v| v.value().to_vec());
+                let rec = match stored {
+                    None => Some(shown),
+                    Some(bytes) => match serde_json::from_slice::<TorrentRecord>(&bytes) {
+                        Ok(rec) if rec.titles.is_empty() => Some(shown),
+                        Ok(mut rec) => {
+                            if rec.fetched_for.is_none() && rec.holds(kind, tmdb_id) {
+                                rec.fetched_for = Some(fetched_for);
+                            }
+                            Some(rec)
+                        }
+                        Err(_) => None,
+                    },
+                };
+                if let Some(rec) = rec {
+                    let bytes = serde_json::to_vec(&rec).map_err(json_err)?;
+                    table
+                        .insert(hash.as_str(), bytes.as_slice())
+                        .map_err(db_err)?;
+                }
+            }
+            txn.commit().map_err(db_err)?;
+            Ok(())
+        })
+        .await;
+        Self::flatten_join_app(result)
     }
 
+    /// The title DMM chose for the torrent `hash`, as the tree names it: the metadata of the
+    /// [`HeldTitle`] its record's `fetched_for` names (rule 13), whatever its origin. `None` for no
+    /// record, one that names nothing it was fetched for (the account mirror's), and one that does
+    /// not hold the title it names. A record [`Store::put_authoritative`] made for a hash with none
+    /// answers too, and is only shown until `put_owned_if_absent` writes a copy's record over it.
+    /// This call exists only until the fetch and the upgrade write their own records, and the scan
+    /// reads the title from the record itself.
     pub async fn authoritative_meta(&self, hash: String) -> Option<crate::vfs::MediaMetadata> {
-        let hash = hash.to_ascii_lowercase(); // case-normalised key (see put_owned)
-        self.get_json(AUTH_TABLE, hash, "authoritative_meta").await
-    }
-
-    /// Test-only: production drops an authoritative id together with its owned record and slots
-    /// ([`Store::forget_owned`]).
-    #[cfg(test)]
-    pub async fn remove_authoritative(&self, hash: String) -> Result<(), AppError> {
-        let hash = hash.to_ascii_lowercase(); // case-normalised key (see put_owned)
-        self.remove_key(AUTH_TABLE, hash).await
+        let rec = self.get_torrent(hash).await?;
+        let fetched_for = rec.fetched_for?;
+        rec.titles
+            .iter()
+            .find(|t| t.kind == fetched_for.kind && t.tmdb_id == fetched_for.tmdb_id)
+            .map(HeldTitle::metadata)
     }
 
     // ── blacklist accessors ───────────────────────────────────────────────────
@@ -2670,13 +3610,13 @@ impl Store {
         Self::flatten_join(result)
     }
 
-    /// Clears the leaving time and the fetch misses of every title that has a leaving time and no
-    /// owned record at all, in one write transaction. Returns the titles it cleared, sorted. Fails,
-    /// changing nothing, when the owned table cannot be read.
+    /// Clears the leaving time and the fetch misses of every title that has a leaving time and that
+    /// no counting record holds ([`owned_title_keys`]), in one write transaction. Returns the
+    /// titles it cleared, sorted. Fails, changing nothing, when the records cannot be read.
     ///
-    /// Any storage error on the owned table fails the call: an owned record left unread would make
-    /// its title look unowned. A row that is read but will not deserialise is logged and skipped,
-    /// as `all_owned` skips it, so its title counts as unowned here as it does everywhere else.
+    /// Any storage error on the records' table fails the call: a record left unread would make its
+    /// titles look unowned. A row that is read but will not deserialise is logged and skipped, as
+    /// `all_owned` skips it, so its titles count as unowned here as they do everywhere else.
     pub async fn clear_leaving_where_unowned(
         &self,
     ) -> Result<Vec<(crate::vfs::MediaType, u64)>, AppError> {
@@ -2686,7 +3626,7 @@ impl Store {
                 let txn = db.begin_write()?;
                 let cleared = {
                     let owned = owned_title_keys(
-                        &txn.open_table(OWNED_TABLE)?,
+                        &txn.open_table(TORRENTS_TABLE)?,
                         "clear_leaving_where_unowned",
                     )?;
                     let mut leaving = txn.open_table(LEAVING_TABLE)?;
@@ -2918,14 +3858,14 @@ impl Store {
     /// those in the library start leaving, and those not in it are no longer fetched
     /// ([`RemovalPreview`]). It shares its selection with [`Store::remove_user`]
     /// ([`removal_preview`]), so the two agree. It writes nothing, and fails when the `watchlist`
-    /// or the owned table cannot be read, so an unread list never reads as nothing leaving.
+    /// or the records' table cannot be read, so an unread list never reads as nothing leaving.
     pub async fn titles_leaving_if_removed(&self, id: String) -> Result<RemovalPreview, AppError> {
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<_, redb::Error> {
             let txn = db.begin_read()?;
             removal_preview(
                 &txn.open_table(WATCHLIST_TABLE)?,
-                &txn.open_table(OWNED_TABLE)?,
+                &txn.open_table(TORRENTS_TABLE)?,
                 &id,
             )
         })
@@ -3321,8 +4261,9 @@ impl Store {
         Self::flatten_join(result)
     }
 
-    /// Delete, in one write transaction, every title record nothing names: no owned record, no
-    /// list entry, no left record, no leaving time and no fetch miss is for that title. A record
+    /// Delete, in one write transaction, every title record nothing names: no counting torrent
+    /// record holds the title, and no list entry, no left record, no leaving time and no fetch miss
+    /// is for it. A record
     /// that holds an IMDB id is kept, since it may be the only copy of an id setup imported, and
     /// so is one that does not decode. Every table is read in the same transaction, and a read
     /// that fails fails the call with nothing deleted. Returns how many records it deleted. The
@@ -3333,7 +4274,7 @@ impl Store {
             let txn = db.begin_write()?;
             let pruned = {
                 let mut named =
-                    owned_title_keys(&txn.open_table(OWNED_TABLE)?, "prune_unnamed_titles")?;
+                    owned_title_keys(&txn.open_table(TORRENTS_TABLE)?, "prune_unnamed_titles")?;
                 // The watchlist and left keys are `<user id>|<title key>`.
                 for def in [WATCHLIST_TABLE, LIST_LEFT_TABLE] {
                     for row in txn.open_table(def)?.iter()? {
@@ -3561,7 +4502,7 @@ impl Store {
                 // Read before anything is removed, by the selection the preview uses.
                 let preview = removal_preview(
                     &txn.open_table(WATCHLIST_TABLE)?,
-                    &txn.open_table(OWNED_TABLE)?,
+                    &txn.open_table(TORRENTS_TABLE)?,
                     &id,
                 )?;
                 let started: std::collections::BTreeSet<(crate::vfs::MediaType, u64)> = preview
@@ -3669,9 +4610,11 @@ impl Store {
             }
             let taken_off = apply_list_changes_in(&txn, commit.removals, commit.now)?;
             let leaving = {
-                let owned =
-                    owned_title_keys(&txn.open_table(OWNED_TABLE).map_err(db_err)?, "commit_link")
-                        .map_err(db_err)?;
+                let owned = owned_title_keys(
+                    &txn.open_table(TORRENTS_TABLE).map_err(db_err)?,
+                    "commit_link",
+                )
+                .map_err(db_err)?;
                 let leaving_rows = txn.open_table(LEAVING_TABLE).map_err(db_err)?;
                 let mut leaving = 0;
                 for (media_type, tmdb_id) in &taken_off {
@@ -3924,11 +4867,11 @@ impl Store {
         Self::flatten_join_app(result)
     }
 
-    /// Test helper: write `bytes` as the `owned_hashes` row of `key`, as they are.
+    /// Test helper: write `bytes` as the `torrents` row of `key`, as they are.
     #[cfg(test)]
     pub(crate) fn put_raw_owned_row(&self, key: &str, bytes: &[u8]) {
         let txn = self.db.begin_write().unwrap();
-        txn.open_table(OWNED_TABLE)
+        txn.open_table(TORRENTS_TABLE)
             .unwrap()
             .insert(key, bytes)
             .unwrap();
@@ -4125,8 +5068,8 @@ impl Store {
         }
     }
 
-    /// What first-start setup plans from: the owned records and the title records, in one read
-    /// transaction, so they are one view.
+    /// What first-start setup plans from: the copies the records give and the title records, in
+    /// one read transaction, so they are one view.
     ///
     /// A transaction, table or row read that fails fails the whole call: setup must not plan from
     /// part of a table, since a title missing from it would look unowned or unfinished. A row that
@@ -4142,7 +5085,11 @@ impl Store {
     /// thread and capture what it logs.
     fn setup_snapshot_in(db: &Database) -> Result<SetupSnapshot, AppError> {
         let txn = db.begin_read().map_err(db_err)?;
-        let owned = decoded_rows::<OwnedRecord>(&txn, OWNED_TABLE, "owned_hashes")?;
+        let owned = crate::torrents::copies(&decoded_rows::<TorrentRecord>(
+            &txn,
+            TORRENTS_TABLE,
+            "torrents",
+        )?);
         let titles = decoded_rows::<TitleRecord>(&txn, TITLES_TABLE, "titles")?
             .into_iter()
             .filter_map(|(k, rec)| match parse_title_key(&k) {
@@ -4162,7 +5109,7 @@ impl Store {
         let txn = self.db.begin_write().unwrap();
         txn.delete_table(table.definition()).unwrap();
         let name = match table {
-            SetupTable::Owned => "owned_hashes",
+            SetupTable::Owned => "torrents",
             SetupTable::Titles => "titles",
         };
         let other: TableDefinition<&str, u64> = TableDefinition::new(name);
@@ -4171,7 +5118,8 @@ impl Store {
     }
 
     /// Test helper: write `bytes` under `key` in the JSON table named `table`, creating it, for a
-    /// table no accessor opens, such as `trakt_tokens` or `wanted`, which a Trakt setup filled.
+    /// table no accessor opens, such as `trakt_tokens` or `wanted`, which a Trakt setup filled
+    /// and the version 10 step deletes.
     #[cfg(test)]
     pub(crate) fn put_raw_row(&self, table: &str, key: &str, bytes: &[u8]) {
         let txn = self.db.begin_write().unwrap();
@@ -4408,41 +5356,23 @@ impl Store {
     /// when a title leaves the library (the removal of a title nobody lists, dedup deletion,
     /// downgrade prune) — so
     /// like the append-only `blacklist` it needs a bound over a deployment's lifetime. Called ~daily
-    /// from the scan loop. The keep-set is derived from the current owned set exactly as the upgrade
-    /// job stamps the cursor (`title_key(media_type, tmdb_id)`). Returns rows removed.
+    /// from the scan loop. The keep-set is every title a counting record holds
+    /// ([`owned_title_keys`]), keyed exactly as the upgrade job stamps the cursor
+    /// (`title_key(media_type, tmdb_id)`). Returns rows removed.
     pub async fn prune_upgrade_checks_not_owned(&self) -> usize {
         let db = self.db.clone();
-        // Build the keep-set reading ONLY request.kind + request.tmdb_id from each owned row (via a
-        // minimal serde view), not the full OwnedRecord — this runs ~daily over the whole owned
-        // table, whose provenance/provides/quality blobs are irrelevant to the cursor key.
         let keep: Option<std::collections::HashSet<String>> = {
             let db = db.clone();
             let r = tokio::task::spawn_blocking(move || {
-                #[derive(serde::Deserialize)]
-                struct OwnedKeyReq {
-                    kind: crate::scraper::MediaKind,
-                    tmdb_id: u64,
-                }
-                #[derive(serde::Deserialize)]
-                struct OwnedKeyView {
-                    request: OwnedKeyReq,
-                }
-                let mut keep = std::collections::HashSet::new();
-                // A row-read error (logged by `scan_rows`) or a deserialise error omits that row from
-                // the keep-set, pruning its title's cursor (regenerable) — logged, not silent.
-                let read =
-                    Self::scan_rows(&db, OWNED_TABLE, "prune_upgrade_checks: owned", |_, v| {
-                        match serde_json::from_slice::<OwnedKeyView>(v) {
-                            Ok(view) => {
-                                let media_type = media_kind_to_type(view.request.kind);
-                                keep.insert(title_key(&media_type, view.request.tmdb_id));
-                            }
-                            Err(e) => {
-                                error!("prune_upgrade_checks: owned row deserialise failed: {e}")
-                            }
-                        }
-                    });
-                read.then_some(keep)
+                // A row that does not decode is logged and names no title, pruning its titles'
+                // cursors (regenerable); a read that fails reads as no keep-set.
+                let read = || -> Result<_, redb::Error> {
+                    let txn = db.begin_read()?;
+                    owned_title_keys(&txn.open_table(TORRENTS_TABLE)?, "prune_upgrade_checks")
+                };
+                read()
+                    .inspect_err(|e| error!("prune_upgrade_checks: the records' read failed: {e}"))
+                    .ok()
             })
             .await;
             Self::join_or_default("prune_upgrade_checks: owned keep-set", r)
@@ -4687,12 +5617,12 @@ impl Store {
     /// Begin a move to another debrid account (rules 31 and 36 of the settings design), in ONE
     /// write transaction: store `state` as the move's state (`account_move::MOVE_KEY`) and
     /// `settings` as the settings record, each encoded as `set_ui_setting` encodes a value, and
-    /// forget what the store keeps for the old account alone. That is every owned record with its
-    /// authoritative identification and selection slots, the open staging intents (and this
-    /// process's notes of them, dropped once the transaction commits), the removal marks, the stored
-    /// identifications (`matches`, keyed by the old account's ids) and the searches that found
-    /// nothing. The users and their sessions, lists and watch state, the leaving times, the title
-    /// records, the blacklist and the upgrade cursor are kept. On `Err` nothing changed.
+    /// forget what the store keeps for the old account alone. That is every torrent's record with
+    /// the selection slots, the open staging intents (and this process's notes of them, dropped once
+    /// the transaction commits), the removal marks, the cached listings (`torrent_infos`, keyed by
+    /// the old account's ids) and the searches that found nothing. The users and their sessions,
+    /// lists and watch state, the leaving times, the title records, the blacklist and the upgrade
+    /// cursor are kept. On `Err` nothing changed.
     pub async fn begin_account_move(
         &self,
         state: crate::account_move::MoveState,
@@ -4712,11 +5642,10 @@ impl Store {
                 ui.insert(crate::settings::SETTINGS_KEY, settings_row.as_slice())?;
             }
             for table in [
-                OWNED_TABLE,
-                AUTH_TABLE,
+                TORRENTS_TABLE,
                 SELECTION_TABLE,
                 STAGING_TABLE,
-                MATCHES_TABLE,
+                TORRENT_INFOS_TABLE,
                 FETCH_MISSES_TABLE,
             ] {
                 txn.open_table(table)?.retain(|_, _| false)?;
@@ -4996,6 +5925,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::torrents::FileRecord;
     use crate::vfs::MediaType;
     use crate::watchlist::LeftReason;
     use redb::backends::InMemoryBackend;
@@ -5033,16 +5963,205 @@ mod tests {
         }
     }
 
+    /// A film identified as `title`, TMDB id 1, as the scan stores an identification.
+    fn identified(title: &str) -> MediaMetadata {
+        MediaMetadata {
+            external_id: Some("tmdb:1".to_string()),
+            ..movie(title)
+        }
+    }
+
+    /// A listing of torrent `id` that holds one film, `name`, under the hash `hash`.
+    fn info_of_film(id: &str, hash: &str, name: &str) -> TorrentInfo {
+        TorrentInfo {
+            hash: hash.to_string(),
+            files: vec![crate::rd_client::TorrentFile {
+                id: 1,
+                path: format!("{name}.2023.1080p.mkv"),
+                bytes: 2_000_000_000,
+                selected: 1,
+            }],
+            ..info(id)
+        }
+    }
+
+    /// Rule 52: the listing is cached, and the torrent, which has no record, gets one carried from
+    /// its identification, so the identification comes back with the listing.
     #[tokio::test]
     async fn put_then_get_round_trips() {
         let store = Store::in_memory();
         store
-            .put_matches(vec![("t1".to_string(), info("t1"), movie("Movie"))])
+            .put_matches(vec![(
+                "t1".to_string(),
+                info_of_film("t1", "h1", "Movie"),
+                identified("Movie"),
+            )])
             .await
             .unwrap();
         let got = store.get_match("t1".to_string()).await.expect("present");
         assert_eq!(got.0.id, "t1");
         assert_eq!(got.1.title, "Movie");
+        assert_eq!(got.1, identified("Movie"));
+        assert!(store.get_torrent("h1".into()).await.unwrap().shown_only);
+    }
+
+    /// Rule 52: the cache holds no identification. A listing is paired with the primary title of
+    /// its torrent's record, else with what a TMDB search that finds nothing gives; `put_matches`
+    /// leaves a record that is there as it is.
+    #[tokio::test]
+    async fn a_cached_listing_is_shown_under_its_records_title_or_its_own_name() {
+        let store = Store::in_memory();
+        let owned = OwnedRecord {
+            request: req("tt1", 27205),
+            origin: Origin::Fetched,
+            added_at: 1,
+            status: OwnedStatus::Verified,
+            provides: vec![],
+            quality: None,
+        };
+        store.put_owned("h1".into(), owned.clone()).await.unwrap();
+        let unmatched = info_of_film("t2", "h2", "Home.Video");
+        store
+            .put_matches(vec![
+                (
+                    "t1".to_string(),
+                    info_of_film("t1", "H1", "Other"),
+                    identified("Other"),
+                ),
+                ("t2".to_string(), unmatched.clone(), movie("Home Video")),
+            ])
+            .await
+            .unwrap();
+        let record_title = MediaMetadata {
+            external_id: Some("tmdb:27205".into()),
+            ..movie("Title")
+        };
+        assert_eq!(store.get_match("t1".into()).await.unwrap().1, record_title);
+        assert_eq!(
+            store.get_match("t2".into()).await.unwrap().1,
+            crate::identification::fallback_metadata(&unmatched)
+        );
+        let all = store.load_all_matches().await;
+        assert_eq!(all["t1"].1, record_title);
+        let tried = store.try_all_matches().await.unwrap();
+        assert_eq!(tried.len(), 2);
+        assert_eq!(
+            store.get_torrent("h1".into()).await,
+            Some(TorrentRecord::single_title(&owned)),
+            "a record that is there is left as it is"
+        );
+        // The unmatched torrent's record holds no title and counts, as the mirror would leave it.
+        let rec = store.get_torrent("h2".into()).await.unwrap();
+        assert!(rec.titles.is_empty() && rec.counts());
+        // A listing that shows no video file keeps the title it was identified as.
+        let fileless = TorrentInfo {
+            hash: "h3".into(),
+            ..info("t3")
+        };
+        store
+            .put_matches(vec![("t3".to_string(), fileless, identified("Film"))])
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_match("t3".into()).await.unwrap().1,
+            identified("Film")
+        );
+        assert!(store.get_torrent("h3".into()).await.unwrap().shown_only);
+        // Identified later, as when its files come back, it is carried again under its title.
+        store
+            .put_matches(vec![(
+                "t2".to_string(),
+                unmatched,
+                identified("Home Video"),
+            )])
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_match("t2".into()).await.unwrap().1,
+            identified("Home Video")
+        );
+        assert!(store.get_torrent("h2".into()).await.unwrap().shown_only);
+    }
+
+    /// Rule 16, as version 9 did it: a new identification replaces the one the store carried for a
+    /// torrent, so the title a torrent listed with no file gets once its files are back is the one
+    /// kept. A record that counts, or one a fetch or `put_authoritative` wrote, is never replaced
+    /// this way.
+    #[tokio::test]
+    async fn a_new_identification_replaces_the_one_the_store_carried() {
+        let store = Store::in_memory();
+        let fileless = TorrentInfo {
+            hash: "h1".into(),
+            ..info("t1")
+        };
+        let guessed = identified("Guessed");
+        store
+            .put_matches(vec![("t1".into(), fileless, guessed.clone())])
+            .await
+            .unwrap();
+        assert_eq!(store.get_match("t1".into()).await.unwrap().1, guessed);
+        let show = MediaMetadata {
+            title: "The Show".into(),
+            year: None,
+            media_type: MediaType::Show,
+            external_id: Some("tmdb:2".into()),
+        };
+        store
+            .put_matches(vec![(
+                "t1".into(),
+                info_of_film("t1", "h1", "The.Show.S01E01"),
+                show.clone(),
+            )])
+            .await
+            .unwrap();
+        assert_eq!(store.get_match("t1".into()).await.unwrap().1, show);
+        let again = MediaMetadata {
+            external_id: Some("tmdb:3".into()),
+            ..show.clone()
+        };
+        store
+            .put_matches(vec![(
+                "t1".into(),
+                info_of_film("t1", "h1", "The.Show.S01E01"),
+                again.clone(),
+            )])
+            .await
+            .unwrap();
+        assert_eq!(store.get_match("t1".into()).await.unwrap().1, again);
+
+        // A copy's record and the record `put_authoritative` makes are left as they are.
+        let owned = OwnedRecord {
+            request: req("tt1", 27205),
+            origin: Origin::AddedDirectly,
+            added_at: 1,
+            status: OwnedStatus::Verified,
+            provides: vec![],
+            quality: None,
+        };
+        store.put_owned("h2".into(), owned.clone()).await.unwrap();
+        let chosen = identified("Chosen");
+        store
+            .put_authoritative("h3".into(), chosen.clone())
+            .await
+            .unwrap();
+        for (id, hash) in [("t2", "h2"), ("t3", "h3")] {
+            store
+                .put_matches(vec![(
+                    id.into(),
+                    info_of_film(id, hash, "Other"),
+                    MediaMetadata {
+                        external_id: Some("tmdb:4".into()),
+                        ..movie("Other")
+                    },
+                )])
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            store.get_torrent("h2".into()).await,
+            Some(TorrentRecord::single_title(&owned))
+        );
+        assert_eq!(store.get_match("t3".into()).await.unwrap().1, chosen);
     }
 
     #[tokio::test]
@@ -5134,8 +6253,8 @@ mod tests {
                 .unwrap(),
         );
         {
-            let i = info("leg");
-            let m = movie("Legacy");
+            let i = info_of_film("leg", "hleg", "Legacy");
+            let m = identified("Legacy");
             let bytes = serde_json::to_vec(&(&i, &m)).unwrap();
             let txn = db.begin_write().unwrap();
             {
@@ -5179,6 +6298,14 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.path);
             let _ = std::fs::remove_file(self.corrupt_path());
+            for version in 0..SCHEMA_VERSION {
+                for copy in std::iter::once(format!("{}.v{version}", self.path))
+                    .chain((1..5).map(|n| format!("{}.v{version}.{n}", self.path)))
+                {
+                    let _ = std::fs::remove_file(format!("{copy}.tmp"));
+                    let _ = std::fs::remove_file(copy);
+                }
+            }
         }
     }
 
@@ -5400,8 +6527,8 @@ mod tests {
         let tmp = TempDb::new("unversioned");
         {
             let db = Database::create(&tmp.path).unwrap();
-            let i = info("keep");
-            let m = movie("Keep");
+            let i = info_of_film("keep", "hkeep", "Keep");
+            let m = identified("Keep");
             let bytes = serde_json::to_vec(&(&i, &m)).unwrap();
             let txn = db.begin_write().unwrap();
             {
@@ -5422,7 +6549,7 @@ mod tests {
         );
         assert_eq!(
             Store::read_version(&store.db).unwrap(),
-            9,
+            10,
             "it is stamped with the current schema"
         );
         assert!(
@@ -5463,7 +6590,7 @@ mod tests {
         };
         let (logs, again) = open_logs("migrated", &stamped(7));
         assert!(
-            logs.contains("Migrated the database from schema v7 to v9"),
+            logs.contains("Migrated the database from schema v7 to v10"),
             "{logs}"
         );
         assert!(!again.contains("schema v"), "already current: {again}");
@@ -5480,7 +6607,7 @@ mod tests {
             txn.commit().unwrap();
         });
         assert!(
-            logs.contains("The database had no schema version; it is now at schema v9"),
+            logs.contains("The database had no schema version; it is now at schema v10"),
             "{logs}"
         );
 
@@ -5611,6 +6738,14 @@ mod tests {
         }
     }
 
+    /// [`req`] for a show, which supplies the episodes a copy is given (a film supplies none).
+    fn show_req(imdb: &str, tmdb: u64) -> AcquireRequest {
+        AcquireRequest {
+            kind: MediaKind::Series,
+            ..req(imdb, tmdb)
+        }
+    }
+
     #[tokio::test]
     async fn owned_round_trip_and_status_update() {
         let store = Store::in_memory();
@@ -5672,6 +6807,540 @@ mod tests {
         );
     }
 
+    /// The per-title calls over the records: `put_owned` writes the record of a torrent that holds
+    /// its one title with its files unread, `get_owned` and `all_owned` give the copy back as it was
+    /// written, and `mark_verified_if_present` settles it as it settled a stored copy: the status,
+    /// the episodes it is given, and its quality marked cached. On a record whose files are read it
+    /// marks the quality of every copy of the primary title, and the episodes come from the files.
+    #[tokio::test]
+    async fn the_per_title_calls_round_trip_a_single_title_record() {
+        use crate::torrents::fixtures::{beside, episode_file, fetched, film, film_file, show};
+        let store = Store::in_memory();
+        let as_json = |r: &OwnedRecord| serde_json::to_value(r).unwrap();
+        let unsettled = crate::release::QualitySummary {
+            cached: false,
+            ..quality_at(1080, 5000)
+        };
+        let pack = OwnedRecord {
+            request: AcquireRequest {
+                season: Some(1),
+                episode: Some(1),
+                ..request_for(MediaKind::Series, 1396, "Breaking Bad")
+            },
+            origin: Origin::Fetched,
+            added_at: 100,
+            status: OwnedStatus::Pending,
+            provides: vec![(1, 1)],
+            quality: Some(unsettled.clone()),
+        };
+        store.put_owned("PACK".into(), pack.clone()).await.unwrap();
+        assert_eq!(
+            store.get_torrent("pack".into()).await,
+            Some(TorrentRecord::single_title(&pack))
+        );
+        assert_eq!(
+            store.get_owned("pack".into()).await.map(|r| as_json(&r)),
+            Some(as_json(&pack))
+        );
+        let all: Vec<(String, serde_json::Value)> = store
+            .all_owned()
+            .await
+            .iter()
+            .map(|(h, r)| (h.clone(), as_json(r)))
+            .collect();
+        assert_eq!(all, vec![("pack".to_string(), as_json(&pack))]);
+
+        let written = store
+            .mark_verified_if_present("pack".into(), Some(vec![(1, 1), (1, 2)]), true)
+            .await
+            .unwrap()
+            .expect("present");
+        let settled = store.get_owned("pack".into()).await.unwrap();
+        assert_eq!(settled.status, OwnedStatus::Verified);
+        assert_eq!(settled.provides, vec![(1, 1), (1, 2)]);
+        let q = settled.quality.clone().unwrap();
+        assert!(q.cached && q.unverified, "{q:?}");
+        assert_eq!(written, Some(q));
+        assert_eq!(
+            serde_json::to_value(&settled.request).unwrap(),
+            serde_json::to_value(&pack.request).unwrap()
+        );
+
+        // Files read: the show's episode file is marked, the file beside it and the other title's
+        // copy keep their quality, and the episodes given are not the files'.
+        let bb = show(1396, "Breaking Bad", "2008");
+        let with_q = |f: FileRecord| FileRecord {
+            quality: Some(unsettled.clone()),
+            ..f
+        };
+        let read = TorrentRecord {
+            status: OwnedStatus::Pending,
+            ..fetched(
+                &bb,
+                vec![bb.clone(), film(37724, "Skyfall", "2012")],
+                vec![
+                    with_q(episode_file("BB/S01E01.mkv", 2 * GB, 1396, &[(1, 1)])),
+                    with_q(beside("BB/Special.mkv", GB, MediaKind::Series, 1396)),
+                    with_q(film_file("Skyfall.mkv", 9 * GB, 37724)),
+                ],
+            )
+        };
+        store.put_torrent("read".into(), read).await.unwrap();
+        let written = store
+            .mark_verified_if_present("read".into(), Some(vec![(9, 9)]), false)
+            .await
+            .unwrap()
+            .expect("present");
+        let mut marked = unsettled.clone();
+        marked.mark_cached();
+        assert_eq!(written, Some(marked.clone()));
+        let rec = store.get_torrent("read".into()).await.unwrap();
+        assert_eq!(rec.status, OwnedStatus::Verified);
+        let qualities: Vec<Option<crate::release::QualitySummary>> = match &rec.files {
+            Files::Read(files) => files.iter().map(|f| f.quality.clone()).collect(),
+            Files::Unread { .. } => panic!("the files stay read"),
+        };
+        assert_eq!(
+            qualities,
+            vec![
+                Some(marked),
+                Some(unsettled.clone()),
+                Some(unsettled.clone())
+            ]
+        );
+        assert_eq!(
+            store.get_owned("read".into()).await.unwrap().provides,
+            vec![(1, 1)]
+        );
+    }
+
+    /// Rule 5: a torrent that holds several titles gives one copy per title, each under its hash.
+    #[tokio::test]
+    async fn all_owned_gives_one_copy_per_title_of_a_set() {
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        let store = Store::in_memory();
+        let set = added_directly(
+            vec![
+                film(37724, "Skyfall", "2012"),
+                film(10764, "Quantum of Solace", "2008"),
+            ],
+            vec![
+                film_file("Bond/Skyfall.mkv", 9 * GB, 37724),
+                film_file("Bond/Quantum.of.Solace.mkv", 7 * GB, 10764),
+            ],
+        );
+        store.put_torrent("BOND".into(), set).await.unwrap();
+        let keys = |copies: Vec<(String, OwnedRecord)>| -> Vec<(String, u64)> {
+            copies
+                .into_iter()
+                .map(|(h, r)| (h, r.request.tmdb_id))
+                .collect()
+        };
+        let both = vec![("bond".to_string(), 37724), ("bond".to_string(), 10764)];
+        assert_eq!(keys(store.all_owned().await), both);
+        assert_eq!(keys(store.try_all_owned().await.unwrap()), both);
+        assert_eq!(
+            store
+                .get_owned("bond".into())
+                .await
+                .unwrap()
+                .request
+                .tmdb_id,
+            37724,
+            "the copy of its first title, as it was added directly"
+        );
+        assert!(store.has_owned().await.unwrap());
+        assert_eq!(
+            store.try_owned_hashes().await.unwrap(),
+            (vec!["bond".to_string()], 0)
+        );
+    }
+
+    /// Rule 7: a record that is only shown is no title's copy: no per-title call gives it.
+    #[tokio::test]
+    async fn a_record_that_is_only_shown_is_in_no_view() {
+        use crate::torrents::fixtures::{fetched, film, film_file};
+        let store = Store::in_memory();
+        let skyfall = film(37724, "Skyfall", "2012");
+        let shown = TorrentRecord {
+            shown_only: true,
+            ..fetched(
+                &skyfall,
+                vec![skyfall.clone()],
+                vec![film_file("Skyfall.mkv", 9 * GB, 37724)],
+            )
+        };
+        store
+            .put_torrent("shown".into(), shown.clone())
+            .await
+            .unwrap();
+        assert_eq!(store.get_torrent("shown".into()).await, Some(shown));
+        assert!(store.all_owned().await.is_empty());
+        assert!(store.try_all_owned().await.unwrap().is_empty());
+        assert!(store.get_owned("shown".into()).await.is_none());
+        assert!(!store.has_owned().await.unwrap());
+        assert_eq!(store.try_owned_hashes().await.unwrap(), (vec![], 0));
+        assert!(store.setup_snapshot().await.unwrap().owned.is_empty());
+    }
+
+    /// Rule 7: a record that is only shown gives way to one that counts, through
+    /// `put_owned_if_absent` as through `put_torrent_if_absent`; one that counts, or one that is
+    /// only shown, is left as it is.
+    #[tokio::test]
+    async fn put_owned_if_absent_writes_over_a_record_that_is_only_shown() {
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        let store = Store::in_memory();
+        let shown = TorrentRecord {
+            shown_only: true,
+            ..added_directly(
+                vec![film(37724, "Skyfall", "2012")],
+                vec![film_file("Skyfall.mkv", 9 * GB, 37724)],
+            )
+        };
+        let copy = copy_of(
+            request_for(MediaKind::Movie, 37724, "Skyfall"),
+            Origin::AddedDirectly,
+        );
+        store.put_torrent("h".into(), shown.clone()).await.unwrap();
+        assert!(!store
+            .put_torrent_if_absent("h".into(), shown.clone())
+            .await
+            .unwrap());
+        assert!(store
+            .put_owned_if_absent("H".into(), copy.clone())
+            .await
+            .unwrap());
+        assert_eq!(
+            store.get_torrent("h".into()).await,
+            Some(TorrentRecord::single_title(&copy))
+        );
+        let fetched = OwnedRecord {
+            origin: Origin::Fetched,
+            ..copy.clone()
+        };
+        assert!(!store
+            .put_owned_if_absent("h".into(), fetched)
+            .await
+            .unwrap());
+        assert_eq!(
+            store.get_owned("h".into()).await.unwrap().origin,
+            Origin::AddedDirectly
+        );
+    }
+
+    /// Three records whose files are read, settled and added directly, none of whose files has a
+    /// quality yet, each with which of its files are its title's copy: a film with a smaller file
+    /// beside it, a show with files on two episodes and a larger special beside it, and a show
+    /// whose files all sit beside it (rule 42), which are then its copy.
+    fn read_records() -> Vec<(&'static str, TorrentRecord, Vec<bool>)> {
+        use crate::torrents::fixtures::{
+            added_directly, beside, episode_file, film, film_file, show,
+        };
+        vec![
+            (
+                "film",
+                added_directly(
+                    vec![film(37724, "Skyfall", "2012")],
+                    vec![
+                        film_file("Skyfall.mkv", 9 * GB, 37724),
+                        beside("Skyfall.Extra.mkv", GB, MediaKind::Movie, 37724),
+                    ],
+                ),
+                vec![true, false],
+            ),
+            (
+                "episodes",
+                added_directly(
+                    vec![show(1396, "Breaking Bad", "2008")],
+                    vec![
+                        episode_file("BB.S01E01.mkv", 2 * GB, 1396, &[(1, 1)]),
+                        episode_file("BB.S01E02.mkv", GB, 1396, &[(1, 2)]),
+                        beside("BB.Special.mkv", 3 * GB, MediaKind::Series, 1396),
+                    ],
+                ),
+                vec![true, true, false],
+            ),
+            (
+                "beside",
+                added_directly(
+                    vec![show(68595, "Planet Earth II", "2016")],
+                    vec![
+                        beside("Islands.mkv", 2 * GB, MediaKind::Series, 68595),
+                        beside("Mountains.mkv", GB, MediaKind::Series, 68595),
+                    ],
+                ),
+                vec![true, true],
+            ),
+        ]
+    }
+
+    /// The quality of each of a record's files.
+    fn file_qualities(rec: &TorrentRecord) -> Vec<Option<crate::release::QualitySummary>> {
+        match &rec.files {
+            Files::Read(files) => files.iter().map(|f| f.quality.clone()).collect(),
+            Files::Unread { .. } => panic!("the files stay read"),
+        }
+    }
+
+    /// `rec` with every file of quality `q`.
+    fn every_file_of(mut rec: TorrentRecord, q: &crate::release::QualitySummary) -> TorrentRecord {
+        if let Files::Read(files) = &mut rec.files {
+            for f in files {
+                f.quality = Some(q.clone());
+            }
+        }
+        rec
+    }
+
+    /// The qualities `copy` gives the copy files and `other` the rest.
+    fn by_mask(
+        mask: &[bool],
+        copy: &crate::release::QualitySummary,
+        other: Option<&crate::release::QualitySummary>,
+    ) -> Vec<Option<crate::release::QualitySummary>> {
+        mask.iter()
+            .map(|&c| {
+                if c {
+                    Some(copy.clone())
+                } else {
+                    other.cloned()
+                }
+            })
+            .collect()
+    }
+
+    /// On read files, `set_quality_if_unset` gives the quality to every file that is the title's
+    /// copy and to no other, and the view then reads it; a second call writes nothing.
+    #[tokio::test]
+    async fn set_quality_if_unset_fills_the_copy_files_of_a_read_record() {
+        let store = Store::in_memory();
+        let q = quality_at(1080, 6000);
+        for (hash, rec, mask) in read_records() {
+            store.put_torrent(hash.into(), rec).await.unwrap();
+            assert!(
+                store
+                    .set_quality_if_unset(hash.into(), q.clone())
+                    .await
+                    .unwrap(),
+                "{hash}"
+            );
+            let rec = store.get_torrent(hash.into()).await.unwrap();
+            assert_eq!(file_qualities(&rec), by_mask(&mask, &q, None), "{hash}");
+            assert_eq!(
+                store.get_owned(hash.into()).await.unwrap().quality,
+                Some(q.clone())
+            );
+            assert!(
+                !store
+                    .set_quality_if_unset(hash.into(), q.clone())
+                    .await
+                    .unwrap(),
+                "{hash}"
+            );
+        }
+    }
+
+    /// On read files, `replace_quality_if_eq` replaces the quality of every file that is the
+    /// title's copy and still holds the expected one, and of no other; a stale expectation and a
+    /// `Pending` record write nothing.
+    #[tokio::test]
+    async fn replace_quality_if_eq_replaces_the_copy_files_of_a_read_record() {
+        let store = Store::in_memory();
+        let (old, new) = (quality_at(0, 6000), quality_at(2160, 6000));
+        for (hash, rec, mask) in read_records() {
+            let rec = every_file_of(rec, &old);
+            store.put_torrent(hash.into(), rec.clone()).await.unwrap();
+            assert!(!store
+                .replace_quality_if_eq(hash.into(), new.clone(), new.clone())
+                .await
+                .unwrap());
+            assert!(store
+                .replace_quality_if_eq(hash.into(), old.clone(), new.clone())
+                .await
+                .unwrap());
+            let stored = store.get_torrent(hash.into()).await.unwrap();
+            assert_eq!(
+                file_qualities(&stored),
+                by_mask(&mask, &new, Some(&old)),
+                "{hash}"
+            );
+            assert_eq!(
+                store.get_owned(hash.into()).await.unwrap().quality,
+                Some(new.clone())
+            );
+
+            let pending = format!("{hash}-pending");
+            let rec = TorrentRecord {
+                status: OwnedStatus::Pending,
+                ..rec
+            };
+            store
+                .put_torrent(pending.clone(), rec.clone())
+                .await
+                .unwrap();
+            assert!(!store
+                .replace_quality_if_eq(pending.clone(), old.clone(), new.clone())
+                .await
+                .unwrap());
+            assert_eq!(store.get_torrent(pending).await, Some(rec));
+        }
+    }
+
+    /// On read files, `mark_verified_if_present` settles the record and marks the quality of every
+    /// file that is the title's copy, and of no other; the episodes it is given do not change the
+    /// files', and it returns the quality the view reads.
+    #[tokio::test]
+    async fn mark_verified_if_present_marks_the_copy_files_of_a_read_record() {
+        let store = Store::in_memory();
+        let unsettled = crate::release::QualitySummary {
+            cached: false,
+            ..quality_at(1080, 5000)
+        };
+        let mut marked = unsettled.clone();
+        marked.mark_cached();
+        marked.unverified = true;
+        for (hash, rec, mask) in read_records() {
+            let rec = TorrentRecord {
+                status: OwnedStatus::Pending,
+                ..every_file_of(rec, &unsettled)
+            };
+            store.put_torrent(hash.into(), rec).await.unwrap();
+            let provides = store.get_owned(hash.into()).await.unwrap().provides;
+            let written = store
+                .mark_verified_if_present(hash.into(), Some(vec![(9, 9)]), true)
+                .await
+                .unwrap()
+                .expect("present");
+            assert_eq!(written, Some(marked.clone()), "{hash}");
+            let stored = store.get_torrent(hash.into()).await.unwrap();
+            assert_eq!(stored.status, OwnedStatus::Verified);
+            assert_eq!(
+                file_qualities(&stored),
+                by_mask(&mask, &marked, Some(&unsettled)),
+                "{hash}"
+            );
+            assert_eq!(
+                store.get_owned(hash.into()).await.unwrap().provides,
+                provides
+            );
+        }
+    }
+
+    /// On read files, the episodes come from the placements: `set_provides_if_empty` writes
+    /// nothing, on a show with episode files and on one whose files all sit beside it.
+    #[tokio::test]
+    async fn set_provides_if_empty_leaves_a_read_record_alone() {
+        let store = Store::in_memory();
+        for (hash, rec, _) in read_records() {
+            store.put_torrent(hash.into(), rec.clone()).await.unwrap();
+            assert!(!store
+                .set_provides_if_empty(hash.into(), vec![(1, 1), (1, 2)])
+                .await
+                .unwrap());
+            assert_eq!(store.get_torrent(hash.into()).await, Some(rec), "{hash}");
+        }
+    }
+
+    /// On a read record, `set_imdb_id_if_empty` fills the empty IMDB id of the title the record
+    /// holds, and nothing else; a second call writes nothing.
+    #[tokio::test]
+    async fn set_imdb_id_if_empty_fills_the_title_of_a_read_record() {
+        let store = Store::in_memory();
+        for (hash, mut rec, _) in read_records() {
+            rec.titles[0].imdb_id = String::new();
+            store.put_torrent(hash.into(), rec.clone()).await.unwrap();
+            assert!(store
+                .set_imdb_id_if_empty(hash.into(), "tt0000001".into())
+                .await
+                .unwrap());
+            rec.titles[0].imdb_id = "tt0000001".into();
+            assert_eq!(store.get_torrent(hash.into()).await, Some(rec), "{hash}");
+            assert!(!store
+                .set_imdb_id_if_empty(hash.into(), "tt0000002".into())
+                .await
+                .unwrap());
+        }
+    }
+
+    /// On a read record, `backfill_title_languages_if_unset` fills the unset languages of the
+    /// title the record holds, and nothing else; a second call writes nothing.
+    #[tokio::test]
+    async fn backfill_title_languages_if_unset_fills_the_title_of_a_read_record() {
+        let store = Store::in_memory();
+        for (hash, mut rec, _) in read_records() {
+            rec.titles[0].original_language = None;
+            rec.titles[0].spoken_languages = None;
+            store.put_torrent(hash.into(), rec.clone()).await.unwrap();
+            assert!(store
+                .backfill_title_languages_if_unset(
+                    hash.into(),
+                    Some("ja".into()),
+                    vec!["ja".into()]
+                )
+                .await
+                .unwrap());
+            rec.titles[0].original_language = Some("ja".into());
+            rec.titles[0].spoken_languages = Some(vec!["ja".into()]);
+            assert_eq!(store.get_torrent(hash.into()).await, Some(rec), "{hash}");
+            assert!(!store
+                .backfill_title_languages_if_unset(hash.into(), Some("en".into()), vec![])
+                .await
+                .unwrap());
+        }
+    }
+
+    /// The per-title calls write nothing to a record that is only shown, which is no title's copy
+    /// (rule 7), and say so: version 9 had no owned record there.
+    #[tokio::test]
+    async fn the_per_title_calls_change_nothing_on_a_record_that_is_only_shown() {
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        let store = Store::in_memory();
+        let q = quality_at(1080, 6000);
+        let mut title = film(37724, "Skyfall", "2012");
+        title.imdb_id = String::new();
+        title.original_language = None;
+        let unset = TorrentRecord {
+            shown_only: true,
+            status: OwnedStatus::Pending,
+            ..added_directly(vec![title], vec![film_file("Skyfall.mkv", 9 * GB, 37724)])
+        };
+        let set = TorrentRecord {
+            status: OwnedStatus::Verified,
+            ..every_file_of(unset.clone(), &q)
+        };
+        store
+            .put_torrent("unset".into(), unset.clone())
+            .await
+            .unwrap();
+        store.put_torrent("set".into(), set.clone()).await.unwrap();
+
+        assert_eq!(
+            store
+                .mark_verified_if_present("unset".into(), None, false)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(!store
+            .set_quality_if_unset("unset".into(), q.clone())
+            .await
+            .unwrap());
+        assert!(!store
+            .replace_quality_if_eq("set".into(), q.clone(), quality_at(2160, 8000))
+            .await
+            .unwrap());
+        assert!(!store
+            .set_imdb_id_if_empty("unset".into(), "tt1074638".into())
+            .await
+            .unwrap());
+        assert!(!store
+            .backfill_title_languages_if_unset("unset".into(), Some("en".into()), vec![])
+            .await
+            .unwrap());
+        assert_eq!(store.get_torrent("unset".into()).await, Some(unset));
+        assert_eq!(store.get_torrent("set".into()).await, Some(set));
+    }
+
     #[tokio::test]
     async fn owned_accessors_are_case_insensitive_on_the_hash_key() {
         // The owned table is keyed case-insensitively: a mixed-case write is found by a lowercase
@@ -5709,21 +7378,35 @@ mod tests {
         assert!(store.get_owned("abcdef".into()).await.is_none());
     }
 
+    /// Rules 13 and 52: the title a torrent was fetched for is read from its record, by a hash of
+    /// either case, and goes with the record: a provider-cased write must be found, and forgotten,
+    /// by the lowercase key, so a removal can never leave a stale identification override behind.
     #[tokio::test]
     async fn authoritative_accessors_are_case_insensitive_on_the_hash_key() {
-        // Like the owned table: a provider-cased write must be found, and removed, by the lowercase
-        // owned key, so a removal can never leave a stale identification override behind.
         let store = Store::in_memory();
+        let rec = OwnedRecord {
+            request: req("tt1", 27205),
+            origin: Origin::Fetched,
+            added_at: 1,
+            status: OwnedStatus::Pending,
+            provides: vec![],
+            quality: None,
+        };
+        store.put_owned("ABC".into(), rec).await.unwrap();
         store
             .put_authoritative("ABC".into(), movie("A"))
             .await
             .unwrap();
+        let fetched_for = MediaMetadata {
+            external_id: Some("tmdb:27205".into()),
+            ..movie("Title")
+        };
         assert_eq!(
             store.authoritative_meta("abc".into()).await,
-            Some(movie("A")),
+            Some(fetched_for),
             "a lowercase read must find an upper-case write"
         );
-        store.remove_authoritative("AbC".into()).await.unwrap();
+        store.forget_owned("AbC".into()).await.unwrap();
         assert!(store.authoritative_meta("abc".into()).await.is_none());
         assert!(store.authoritative_meta("ABC".into()).await.is_none());
     }
@@ -5734,11 +7417,11 @@ mod tests {
         // the change did not land), NOT commit-and-return-Ok while the record silently stays as it
         // was; and the raw row is left untouched.
         let store = Store::in_memory();
-        let raw: &[u8] = b"not a valid OwnedRecord";
+        let raw: &[u8] = b"not a valid TorrentRecord";
         {
             let txn = store.db.begin_write().unwrap();
             {
-                let mut t = txn.open_table(OWNED_TABLE).unwrap();
+                let mut t = txn.open_table(TORRENTS_TABLE).unwrap();
                 t.insert("bad", raw).unwrap();
             }
             txn.commit().unwrap();
@@ -5751,11 +7434,11 @@ mod tests {
             "a corrupt owned record must yield Err, got: {res:?}"
         );
         let txn = store.db.begin_read().unwrap();
-        let t = txn.open_table(OWNED_TABLE).unwrap();
+        let t = txn.open_table(TORRENTS_TABLE).unwrap();
         assert_eq!(t.get("bad").unwrap().unwrap().value(), raw);
     }
 
-    /// `has_owned` is whether any owned record is stored: none in a new store, one after a
+    /// `has_owned` is whether any record gives a copy: none in a new store, one after a
     /// `put_owned`, none again once it is removed. A row that does not decode still counts, since
     /// it is still a copy the library holds.
     #[tokio::test]
@@ -5776,9 +7459,9 @@ mod tests {
         assert!(!store.has_owned().await.unwrap());
         {
             let txn = store.db.begin_write().unwrap();
-            txn.open_table(OWNED_TABLE)
+            txn.open_table(TORRENTS_TABLE)
                 .unwrap()
-                .insert("bad", b"not an OwnedRecord".as_slice())
+                .insert("bad", b"not a TorrentRecord".as_slice())
                 .unwrap();
             txn.commit().unwrap();
         }
@@ -5787,16 +7470,16 @@ mod tests {
 
     #[tokio::test]
     async fn all_owned_skips_a_corrupt_row_and_keeps_good_rows() {
-        // owned_hashes is authoritative + non-regenerable: one un-deserialisable row must NOT abort
+        // torrents is authoritative + non-regenerable: one un-deserialisable row must NOT abort
         // iteration (that would make the WHOLE library invisible → mass duplicate re-acquire). It is
         // skipped; the good rows survive.
         let store = Store::in_memory();
-        // Inject a garbage row directly into the owned table.
+        // Inject a garbage row directly into the records' table.
         {
             let txn = store.db.begin_write().unwrap();
             {
-                let mut t = txn.open_table(OWNED_TABLE).unwrap();
-                t.insert("bad", b"this is not a valid OwnedRecord".as_slice())
+                let mut t = txn.open_table(TORRENTS_TABLE).unwrap();
+                t.insert("bad", b"this is not a valid TorrentRecord".as_slice())
                     .unwrap();
             }
             txn.commit().unwrap();
@@ -5932,23 +7615,88 @@ mod tests {
         );
     }
 
+    /// Rules 13 and 52: the title DMM chose for a torrent is in its record. A fetch's record names
+    /// it; one added directly names it once `put_authoritative` gives its title, its origin
+    /// unchanged; the account mirror's names none; and a hash with no record gets a record that is
+    /// only shown, which no per-title call gives as a copy.
     #[tokio::test]
     async fn authoritative_round_trip() {
         let store = Store::in_memory();
-        store
-            .put_authoritative("h1".to_string(), movie("Auth"))
-            .await
-            .unwrap();
-        assert_eq!(
+        let mut fetched = req("tt1", 27205);
+        fetched.metadata.title = "Auth".into();
+        let auth = MediaMetadata {
+            external_id: Some("tmdb:27205".into()),
+            ..movie("Auth")
+        };
+        for (hash, origin) in [
+            ("h1", Origin::Fetched),
+            ("h2", Origin::AddedDirectly),
+            ("h4", Origin::AddedDirectly),
+        ] {
+            let rec = OwnedRecord {
+                request: fetched.clone(),
+                origin,
+                added_at: 1,
+                status: OwnedStatus::Verified,
+                provides: vec![],
+                quality: None,
+            };
+            store.put_owned(hash.into(), rec).await.unwrap();
+        }
+        for hash in ["h1", "h2", "h3"] {
             store
-                .authoritative_meta("h1".to_string())
+                .put_authoritative(hash.into(), auth.clone())
                 .await
-                .unwrap()
-                .title,
-            "Auth"
+                .unwrap();
+        }
+        for hash in ["h1", "h2", "h3"] {
+            assert_eq!(
+                store
+                    .authoritative_meta(hash.to_string())
+                    .await
+                    .unwrap()
+                    .title,
+                "Auth",
+                "{hash}"
+            );
+        }
+        assert_eq!(
+            store.get_owned("h2".into()).await.unwrap().origin,
+            Origin::AddedDirectly
         );
-        store.remove_authoritative("h1".to_string()).await.unwrap();
-        assert!(store.authoritative_meta("h1".to_string()).await.is_none());
+        assert!(store.authoritative_meta("h4".to_string()).await.is_none());
+        assert!(store.get_owned("h3".into()).await.is_none());
+        assert!(store.get_torrent("h3".into()).await.unwrap().shown_only);
+        assert!(store.all_owned().await.iter().all(|(h, _)| h != "h3"));
+        // A listing with no video file is carried holding the title it was identified as, and an
+        // unmatched one holding none; either takes the title DMM chose.
+        for (hash, identified_as) in [("h5", auth.clone()), ("h6", movie("Home Video"))] {
+            let fileless = TorrentInfo {
+                hash: hash.into(),
+                ..info(hash)
+            };
+            store
+                .put_matches(vec![(hash.into(), fileless, identified_as)])
+                .await
+                .unwrap();
+            assert!(
+                store.authoritative_meta(hash.to_string()).await.is_none(),
+                "{hash}"
+            );
+            store
+                .put_authoritative(hash.into(), auth.clone())
+                .await
+                .unwrap();
+            assert_eq!(
+                store
+                    .authoritative_meta(hash.to_string())
+                    .await
+                    .unwrap()
+                    .title,
+                "Auth",
+                "{hash}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -6217,8 +7965,8 @@ mod tests {
                 // matches row
                 let mdef: TableDefinition<&str, &[u8]> = TableDefinition::new("matches");
                 let mut t = txn.open_table(mdef).unwrap();
-                let i = info("m2");
-                let m = movie("KeptV2");
+                let i = info_of_film("m2", "hm2", "KeptV2");
+                let m = identified("KeptV2");
                 t.insert("m2", serde_json::to_vec(&(&i, &m)).unwrap().as_slice())
                     .unwrap();
 
@@ -6233,8 +7981,7 @@ mod tests {
                     provides: vec![],
                     quality: None,
                 };
-                ot.insert("hash2", serde_json::to_vec(&rec).unwrap().as_slice())
-                    .unwrap();
+                ot.insert("hash2", v9_owned_row(&rec).as_slice()).unwrap();
 
                 // version stamp as v2
                 let vdef: TableDefinition<&str, u64> = TableDefinition::new("meta");
@@ -6312,15 +8059,20 @@ mod tests {
                     provides: vec![],
                     quality: None,
                 };
-                ot.insert("hash4", serde_json::to_vec(&rec).unwrap().as_slice())
-                    .unwrap();
+                ot.insert("hash4", v9_owned_row(&rec).as_slice()).unwrap();
 
                 let vdef: TableDefinition<&str, u64> = TableDefinition::new("meta");
                 let mut v = txn.open_table(vdef).unwrap();
                 v.insert("schema_version", &4u64).unwrap();
             }
             txn.commit().unwrap();
+            // The v4→v5 step, on its own: the v9→v10 step drops the table afterwards (rule 53).
+            Store::run_migrations(&db, 4).unwrap();
         }
+        assert!(
+            wanted_keys(&tmp.path).is_empty(),
+            "legacy wanted rows must be cleared on the v4→v5 migration"
+        );
         let store = Store::open(&tmp.path).unwrap();
 
         assert_eq!(
@@ -6333,9 +8085,10 @@ mod tests {
             "valid v4 DB must not be moved aside"
         );
         drop(store);
+        let (tables, _) = tables_and_version(&tmp.path);
         assert!(
-            wanted_keys(&tmp.path).is_empty(),
-            "legacy wanted rows must be cleared on the v4→v5 migration"
+            !tables.contains(&"wanted".to_string()),
+            "the v9→v10 step drops the table"
         );
     }
 
@@ -6363,15 +8116,20 @@ mod tests {
                     provides: vec![],
                     quality: None,
                 };
-                ot.insert("hash3", serde_json::to_vec(&rec).unwrap().as_slice())
-                    .unwrap();
+                ot.insert("hash3", v9_owned_row(&rec).as_slice()).unwrap();
 
                 let vdef: TableDefinition<&str, u64> = TableDefinition::new("meta");
                 let mut v = txn.open_table(vdef).unwrap();
                 v.insert("schema_version", &3u64).unwrap();
             }
             txn.commit().unwrap();
+            // The v3 ladder's own steps: the v9→v10 step drops the table afterwards (rule 53).
+            Store::run_migrations(&db, 3).unwrap();
         }
+        assert!(
+            wanted_keys(&tmp.path).is_empty(),
+            "legacy wanted rows must be cleared on the v3→current migration"
+        );
         let store = Store::open(&tmp.path).unwrap();
 
         assert_eq!(
@@ -6384,9 +8142,10 @@ mod tests {
             "valid v3 DB must not be moved aside"
         );
         drop(store);
+        let (tables, _) = tables_and_version(&tmp.path);
         assert!(
-            wanted_keys(&tmp.path).is_empty(),
-            "legacy wanted rows must be cleared on the v3→current migration"
+            !tables.contains(&"wanted".to_string()),
+            "the v9→v10 step drops the table"
         );
     }
 
@@ -6411,8 +8170,7 @@ mod tests {
                     provides: vec![],
                     quality: None,
                 };
-                ot.insert("hash9", serde_json::to_vec(&rec).unwrap().as_slice())
-                    .unwrap();
+                ot.insert("hash9", v9_owned_row(&rec).as_slice()).unwrap();
                 let vdef: TableDefinition<&str, u64> = TableDefinition::new("meta");
                 txn.open_table(vdef)
                     .unwrap()
@@ -6461,8 +8219,7 @@ mod tests {
                     provides: vec![],
                     quality: None,
                 };
-                ot.insert("hash5", serde_json::to_vec(&rec).unwrap().as_slice())
-                    .unwrap();
+                ot.insert("hash5", v9_owned_row(&rec).as_slice()).unwrap();
 
                 let vdef: TableDefinition<&str, u64> = TableDefinition::new("meta");
                 let mut v = txn.open_table(vdef).unwrap();
@@ -6525,8 +8282,7 @@ mod tests {
                     provides: vec![],
                     quality: None,
                 };
-                ot.insert("hash4", serde_json::to_vec(&rec).unwrap().as_slice())
-                    .unwrap();
+                ot.insert("hash4", v9_owned_row(&rec).as_slice()).unwrap();
 
                 let vdef: TableDefinition<&str, u64> = TableDefinition::new("meta");
                 let mut v = txn.open_table(vdef).unwrap();
@@ -6583,8 +8339,7 @@ mod tests {
                     provides: vec![],
                     quality: None,
                 };
-                ot.insert("hash6", serde_json::to_vec(&rec).unwrap().as_slice())
-                    .unwrap();
+                ot.insert("hash6", v9_owned_row(&rec).as_slice()).unwrap();
 
                 let vdef: TableDefinition<&str, u64> = TableDefinition::new("meta");
                 let mut v = txn.open_table(vdef).unwrap();
@@ -6657,7 +8412,8 @@ mod tests {
                         quality,
                     };
                     // Encode as a genuine v7 row: no `unverified` key in the quality snapshot.
-                    let mut v = serde_json::to_value(&rec).unwrap();
+                    let mut v: serde_json::Value =
+                        serde_json::from_slice(&v9_owned_row(&rec)).unwrap();
                     if let Some(q) = v.get_mut("quality").and_then(|q| q.as_object_mut()) {
                         q.remove("unverified");
                     }
@@ -6729,7 +8485,1160 @@ mod tests {
         drop(store);
         let db = Database::create(&tmp.path).unwrap();
         assert_eq!(Store::read_version(&db).unwrap(), SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 9);
+        assert_eq!(SCHEMA_VERSION, 10);
+    }
+
+    /// An `owned_hashes` row as version 9 wrote it: `rec` with a `provenance` in place of its
+    /// origin, a watchlist entry for a copy DMM fetched and none for one added directly.
+    fn v9_owned_row(rec: &OwnedRecord) -> Vec<u8> {
+        let mut row = serde_json::to_value(rec).unwrap();
+        let fields = row.as_object_mut().unwrap();
+        fields.remove("origin");
+        let entries = match rec.origin {
+            Origin::Fetched => serde_json::json!([{"Watchlist": {"user": "a0a0a0a0a0a0a0a0"}}]),
+            Origin::AddedDirectly => serde_json::json!([]),
+        };
+        fields.insert(
+            "provenance".into(),
+            serde_json::json!({ "entries": entries }),
+        );
+        serde_json::to_vec(&row).unwrap()
+    }
+
+    /// Write `bytes` under `key` in the JSON table named `table` of `txn`.
+    fn put_raw_in(txn: &redb::WriteTransaction, table: &str, key: &str, bytes: &[u8]) {
+        let def: TableDefinition<&str, &[u8]> = TableDefinition::new(table);
+        txn.open_table(def).unwrap().insert(key, bytes).unwrap();
+    }
+
+    /// Write a version 9 file at `path`: what `fill` writes, raw, and the stamp 9.
+    fn write_v9_file(path: &str, fill: impl FnOnce(&redb::WriteTransaction)) {
+        let db = Database::create(path).unwrap();
+        let txn = db.begin_write().unwrap();
+        fill(&txn);
+        let vdef: TableDefinition<&str, u64> = TableDefinition::new("meta");
+        txn.open_table(vdef)
+            .unwrap()
+            .insert("schema_version", &9u64)
+            .unwrap();
+        txn.commit().unwrap();
+    }
+
+    /// The names of the tables of the closed file at `path`, sorted, and its schema version.
+    fn tables_and_version(path: &str) -> (Vec<String>, u64) {
+        let db = Database::create(path).unwrap();
+        let mut names: Vec<String> = db
+            .begin_read()
+            .unwrap()
+            .list_tables()
+            .unwrap()
+            .map(|t| t.name().to_string())
+            .collect();
+        names.sort();
+        (names, Store::read_version(&db).unwrap())
+    }
+
+    /// The raw rows of the JSON table named `table` of the closed file at `path`, by key.
+    fn raw_rows(path: &str, table: &str) -> Vec<(String, Vec<u8>)> {
+        let db = Database::create(path).unwrap();
+        let txn = db.begin_read().unwrap();
+        let def: TableDefinition<&str, &[u8]> = TableDefinition::new(table);
+        let rows = txn
+            .open_table(def)
+            .unwrap()
+            .iter()
+            .unwrap()
+            .map(|r| {
+                let (k, v) = r.unwrap();
+                (k.value().to_string(), v.value().to_vec())
+            })
+            .collect();
+        rows
+    }
+
+    /// A listing of the torrent `id` with `hash` as the debrid service gives it: every file
+    /// selected, and no Real-Debrid links, as TorBox lists one.
+    fn listing(id: &str, hash: &str, files: &[(&str, u64)]) -> TorrentInfo {
+        TorrentInfo {
+            id: id.to_string(),
+            hash: hash.to_string(),
+            filename: id.to_string(),
+            status: "downloaded".to_string(),
+            files: (1u32..)
+                .zip(files)
+                .map(|(id, (path, bytes))| crate::rd_client::TorrentFile {
+                    id,
+                    path: path.to_string(),
+                    bytes: *bytes,
+                    selected: 1,
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn quality_at(resolution: u16, source_tier: i64) -> crate::release::QualitySummary {
+        crate::release::QualitySummary {
+            cached: true,
+            source_tier,
+            resolution,
+            score: 10,
+            unverified: false,
+        }
+    }
+
+    /// A request for the `kind` title `tmdb_id` named `title`, with an IMDB id and languages.
+    fn request_for(kind: MediaKind, tmdb_id: u64, title: &str) -> AcquireRequest {
+        AcquireRequest {
+            imdb_id: format!("tt{tmdb_id:07}"),
+            tmdb_id,
+            kind,
+            season: None,
+            episode: None,
+            original_language: Some("en".into()),
+            spoken_languages: Some(vec!["en".into()]),
+            metadata: MediaMetadata {
+                title: title.into(),
+                year: Some("2001".into()),
+                media_type: match kind {
+                    MediaKind::Movie => MediaType::Movie,
+                    MediaKind::Series => MediaType::Show,
+                },
+                external_id: Some(format!("tmdb:{tmdb_id}")),
+            },
+        }
+    }
+
+    fn copy_of(request: AcquireRequest, origin: Origin) -> OwnedRecord {
+        OwnedRecord {
+            request,
+            origin,
+            added_at: 100,
+            status: OwnedStatus::Verified,
+            provides: vec![],
+            quality: None,
+        }
+    }
+
+    const SKYFALL_EXTRA: &str = "Skyfall.2012.1080p/Skyfall.Alternate.Opening.mkv";
+    const SKYFALL_FEATURE: &str = "Skyfall.2012.1080p/Skyfall.2012.1080p.BluRay.mkv";
+    const BB_DOUBLE: &str = "Breaking.Bad.S01/Breaking.Bad.S01E01E02.mkv";
+    const BB_THIRD: &str = "Breaking.Bad.S01/Breaking.Bad.S01E03.mkv";
+    const BB_SPECIAL: &str = "Breaking.Bad.S01/Breaking.Bad.Original.Minisodes.mkv";
+    const FRIEREN_12: &str = "[SubsPlease] Sousou no Frieren - 12 (1080p) [8A1F33C2].mkv";
+    const GB: u64 = 1_000_000_000;
+
+    /// Rules 46 to 55 and ruling 16: one step converts a version 9 file. Each owned record becomes
+    /// its torrent's record, placed from its cached listing or carried unread; an identification
+    /// with no owned record is carried unless the mirror would refuse it; a film's slot names the
+    /// film's copy; a Trakt entry is one from setup; the `MoviePack` rows go; a stored move records
+    /// its releases' origin; the five old tables go; and the file is stamped 10.
+    #[tokio::test]
+    async fn migrates_a_v9_file_to_torrent_records() {
+        use crate::torrents::fixtures::{beside, episode_file, film_file};
+        use crate::torrents::{FetchedFor, Files};
+        let tmp = TempDb::new("migrate_v9_v10");
+        let now = crate::now_unix_secs();
+        let skyfall = request_for(MediaKind::Movie, 37724, "Skyfall");
+        let pack = AcquireRequest {
+            season: Some(1),
+            episode: Some(1),
+            ..request_for(MediaKind::Series, 1396, "Breaking Bad")
+        };
+        let frieren = AcquireRequest {
+            imdb_id: String::new(),
+            original_language: None,
+            spoken_languages: None,
+            ..request_for(MediaKind::Series, 209867, "Frieren")
+        };
+        let matrix = request_for(MediaKind::Movie, 603, "The Matrix");
+        let reloaded = request_for(MediaKind::Movie, 604, "The Matrix Reloaded");
+        let thrones = request_for(MediaKind::Series, 1399, "Game of Thrones");
+        let (q_film, q_pack, q_frieren) = (
+            quality_at(1080, 6000),
+            quality_at(1080, 5000),
+            quality_at(1080, 4000),
+        );
+        let move_item = serde_json::json!({
+            "hash": "moved",
+            "request": skyfall,
+            "provenance": {"entries": [{"Watchlist": {"user": "a0a0a0a0a0a0a0a0"}}]},
+            "provides": [],
+            "quality": null,
+            "on_no_list": false,
+            "failed_adds": 0
+        });
+        let move_state = serde_json::json!({"waiting": [move_item], "brought_over": 2});
+        write_v9_file(&tmp.path, |txn| {
+            let owned = [
+                (
+                    "film",
+                    OwnedRecord {
+                        quality: Some(q_film.clone()),
+                        ..copy_of(skyfall.clone(), Origin::Fetched)
+                    },
+                ),
+                (
+                    "pack",
+                    OwnedRecord {
+                        provides: vec![(1, 1), (1, 2), (1, 3)],
+                        quality: Some(q_pack.clone()),
+                        ..copy_of(pack.clone(), Origin::Fetched)
+                    },
+                ),
+                (
+                    "frieren",
+                    OwnedRecord {
+                        quality: Some(q_frieren.clone()),
+                        ..copy_of(frieren.clone(), Origin::AddedDirectly)
+                    },
+                ),
+                (
+                    "nolist",
+                    OwnedRecord {
+                        provides: vec![(2, 1)],
+                        ..copy_of(thrones.clone(), Origin::Fetched)
+                    },
+                ),
+            ];
+            for (hash, rec) in &owned {
+                put_raw_in(txn, "owned_hashes", hash, &v9_owned_row(rec));
+            }
+            // A `Manual` record, and one a title being watched asked for.
+            for (hash, request, provenance) in [
+                (
+                    "manual",
+                    &matrix,
+                    serde_json::json!({"entries": ["Manual"]}),
+                ),
+                (
+                    "inprog",
+                    &reloaded,
+                    serde_json::json!({"entries": [{"InProgress": {"user": "a0a0a0a0a0a0a0a0"}}]}),
+                ),
+            ] {
+                let mut row: serde_json::Value = serde_json::from_slice(&v9_owned_row(&copy_of(
+                    request.clone(),
+                    Origin::Fetched,
+                )))
+                .unwrap();
+                row["provenance"] = provenance;
+                put_raw_in(
+                    txn,
+                    "owned_hashes",
+                    hash,
+                    &serde_json::to_vec(&row).unwrap(),
+                );
+            }
+            for hash in ["film", "pack", "nolist"] {
+                put_raw_in(
+                    txn,
+                    "authoritative_ids",
+                    hash,
+                    &serde_json::to_vec(&skyfall.metadata).unwrap(),
+                );
+            }
+            // Rule 48: three rows with an empty provenance. A replacement DMM fetched for a copy
+            // added directly has an authoritative row (stored under its hash in upper case); a
+            // copy added directly has none; and one has a row that does not decode.
+            for (hash, tmdb_id) in [("replaced", 605), ("direct", 606), ("badauth", 607)] {
+                let rec = copy_of(
+                    request_for(MediaKind::Movie, tmdb_id, "Added"),
+                    Origin::AddedDirectly,
+                );
+                put_raw_in(txn, "owned_hashes", hash, &v9_owned_row(&rec));
+            }
+            put_raw_in(
+                txn,
+                "authoritative_ids",
+                "REPLACED",
+                &serde_json::to_vec(&request_for(MediaKind::Movie, 605, "Added").metadata).unwrap(),
+            );
+            put_raw_in(txn, "authoritative_ids", "badauth", b"not metadata");
+            let video = |name: &str| vec![(name.to_string(), 2 * GB)];
+            let listings: Vec<(TorrentInfo, MediaMetadata)> = vec![
+                (
+                    listing(
+                        "T-film",
+                        "film",
+                        &[(SKYFALL_EXTRA, 400_000_000), (SKYFALL_FEATURE, 9 * GB)],
+                    ),
+                    skyfall.metadata.clone(),
+                ),
+                (
+                    listing(
+                        "T-pack",
+                        "pack",
+                        &[
+                            (BB_DOUBLE, 2 * GB),
+                            (BB_THIRD, GB),
+                            (BB_SPECIAL, 300_000_000),
+                        ],
+                    ),
+                    pack.metadata.clone(),
+                ),
+                (
+                    listing("T-frieren", "frieren", &[(FRIEREN_12, GB)]),
+                    frieren.metadata.clone(),
+                ),
+                (
+                    listing("T-manual", "manual", &[("The.Matrix.1999.mkv", 2 * GB)]),
+                    matrix.metadata.clone(),
+                ),
+            ]
+            .into_iter()
+            .chain(
+                [
+                    ("T-unowned", "unowned", video("Unowned.Film.2001.mkv")),
+                    (
+                        "T-novideo",
+                        "novideo",
+                        vec![("No.Video.2001.rar".to_string(), 2 * GB)],
+                    ),
+                    ("T-removed", "removed", video("Removed.Film.2001.mkv")),
+                    ("T-removedlong", "removedlong", video("Long.Gone.2001.mkv")),
+                    ("T-staged", "staged", video("Staged.Film.2001.mkv")),
+                ]
+                .into_iter()
+                .map(|(id, hash, files)| {
+                    let files: Vec<(&str, u64)> =
+                        files.iter().map(|(p, b)| (p.as_str(), *b)).collect();
+                    (
+                        listing(id, hash, &files),
+                        request_for(MediaKind::Movie, 999, "Unowned Film").metadata,
+                    )
+                }),
+            )
+            .collect();
+            for (info, metadata) in &listings {
+                put_raw_in(
+                    txn,
+                    "matches",
+                    &info.id,
+                    &serde_json::to_vec(&(info, metadata)).unwrap(),
+                );
+            }
+            let removed: TableDefinition<&str, u64> = TableDefinition::new("removed_hashes");
+            let mut removed = txn.open_table(removed).unwrap();
+            removed.insert("removed", now).unwrap();
+            removed.insert("removedlong", 1).unwrap();
+            drop(removed);
+            put_raw_in(
+                txn,
+                "staging",
+                "staged",
+                br#"{"torrent_id":"T-staged","started_at":5}"#,
+            );
+            for (slot, hash, path) in [
+                ("m|37724", "film", SKYFALL_EXTRA),
+                ("e|1396|1|1", "pack", BB_DOUBLE),
+                ("m|604", "inprog", "Reloaded.mkv"),
+            ] {
+                let entry = SelectionEntry {
+                    hash: hash.into(),
+                    file_path: path.into(),
+                };
+                put_raw_in(txn, "selection", slot, &serde_json::to_vec(&entry).unwrap());
+            }
+            for (key, tmdb_id, media_type, origin) in [
+                ("a0a0a0a0a0a0a0a0|m|37724", 37724, "Movie", "Trakt"),
+                ("a0a0a0a0a0a0a0a0|s|1396", 1396, "Show", "Ui"),
+            ] {
+                let entry = serde_json::json!({
+                    "user_id": "a0a0a0a0a0a0a0a0",
+                    "media_type": media_type,
+                    "tmdb_id": tmdb_id,
+                    "added_at": 7,
+                    "origin": origin,
+                    "keep_forever": false,
+                    "counts_from": null
+                });
+                put_raw_in(txn, "watchlist", key, &serde_json::to_vec(&entry).unwrap());
+            }
+            for (hash, reason) in [("aaa", "MoviePack"), ("bbb", "WrongTitle")] {
+                let row = serde_json::json!({"reason": reason, "at": now});
+                put_raw_in(
+                    txn,
+                    "blacklist",
+                    &format!("m|37724|{hash}"),
+                    &serde_json::to_vec(&row).unwrap(),
+                );
+            }
+            put_raw_in(
+                txn,
+                "ui_settings",
+                crate::account_move::MOVE_KEY,
+                &serde_json::to_vec(&move_state.to_string()).unwrap(),
+            );
+            put_raw_in(txn, "trakt_tokens", "sam", br#"{"access":"a"}"#);
+            put_raw_in(txn, "wanted", "sam|m|1", &wanted_row_bytes("sam", 1));
+        });
+
+        let mut opened = None;
+        let logs = crate::test_log::capture(tracing::Level::WARN, || {
+            opened = Some(Store::open(&tmp.path).unwrap());
+        });
+        let store = opened.unwrap();
+
+        // Rule 48: the authoritative row makes a copy with an empty provenance fetched, for the
+        // title its request names; without it, or with one that does not decode, it was added
+        // directly.
+        let rec = store.get_torrent("replaced".into()).await.unwrap();
+        assert_eq!(rec.origin, Origin::Fetched);
+        assert_eq!(
+            rec.fetched_for,
+            Some(FetchedFor {
+                kind: MediaKind::Movie,
+                tmdb_id: 605,
+                season: None,
+                episode: None,
+            })
+        );
+        for hash in ["direct", "badauth"] {
+            let rec = store.get_torrent(hash.into()).await.unwrap();
+            assert_eq!(
+                (rec.origin, rec.fetched_for),
+                (Origin::AddedDirectly, None),
+                "{hash}"
+            );
+        }
+        assert!(
+            logs.contains("authoritative_ids row badauth does not decode"),
+            "{logs}"
+        );
+
+        // A fetched film: its largest video is the copy, with the row's quality.
+        assert_eq!(
+            store.get_torrent("film".into()).await,
+            Some(TorrentRecord {
+                origin: Origin::Fetched,
+                added_at: 100,
+                status: OwnedStatus::Verified,
+                fetched_for: Some(FetchedFor {
+                    kind: MediaKind::Movie,
+                    tmdb_id: 37724,
+                    season: None,
+                    episode: None,
+                }),
+                shown_only: false,
+                titles: vec![HeldTitle::from_request(&skyfall)],
+                files: Files::Read(vec![
+                    beside(SKYFALL_EXTRA, 400_000_000, MediaKind::Movie, 37724),
+                    FileRecord {
+                        quality: Some(q_film.clone()),
+                        ..film_file(SKYFALL_FEATURE, 9 * GB, 37724)
+                    },
+                ]),
+            })
+        );
+        // A show pack: each file on its episodes, the special beside the show.
+        let rec = store.get_torrent("pack".into()).await.unwrap();
+        assert_eq!(
+            rec.fetched_for,
+            Some(FetchedFor {
+                kind: MediaKind::Series,
+                tmdb_id: 1396,
+                season: Some(1),
+                episode: Some(1),
+            })
+        );
+        assert_eq!(
+            rec.files,
+            Files::Read(vec![
+                FileRecord {
+                    quality: Some(q_pack.clone()),
+                    ..episode_file(BB_DOUBLE, 2 * GB, 1396, &[(1, 1), (1, 2)])
+                },
+                FileRecord {
+                    quality: Some(q_pack.clone()),
+                    ..episode_file(BB_THIRD, GB, 1396, &[(1, 3)])
+                },
+                beside(BB_SPECIAL, 300_000_000, MediaKind::Series, 1396),
+            ])
+        );
+        // A hand-added copy whose file has no code: the file is read as a fetched copy's is.
+        let rec = store.get_torrent("frieren".into()).await.unwrap();
+        assert_eq!((rec.origin, rec.fetched_for), (Origin::AddedDirectly, None));
+        assert_eq!(
+            rec.files,
+            Files::Read(vec![FileRecord {
+                quality: Some(q_frieren.clone()),
+                ..episode_file(FRIEREN_12, GB, 209867, &[(1, 12)])
+            }])
+        );
+        assert_eq!(
+            store.get_owned("frieren".into()).await.unwrap().provides,
+            vec![(1, 12)]
+        );
+        // `Manual` is added directly; a title being watched asked for its copy, so DMM fetched it.
+        let rec = store.get_torrent("manual".into()).await.unwrap();
+        assert_eq!((rec.origin, rec.fetched_for), (Origin::AddedDirectly, None));
+        assert_eq!(
+            rec.files,
+            Files::Read(vec![film_file("The.Matrix.1999.mkv", 2 * GB, 603)])
+        );
+        let rec = store.get_torrent("inprog".into()).await.unwrap();
+        assert_eq!(rec.origin, Origin::Fetched);
+        assert_eq!(
+            rec.files,
+            Files::Unread {
+                episodes: vec![],
+                quality: None
+            }
+        );
+        // With no cached listing, the record keeps its title and episodes, its files unread.
+        let rec = store.get_torrent("nolist".into()).await.unwrap();
+        assert_eq!(rec.titles, vec![HeldTitle::from_request(&thrones)]);
+        assert_eq!(
+            rec.files,
+            Files::Unread {
+                episodes: vec![(2, 1)],
+                quality: None
+            }
+        );
+        // An identification with no owned record is carried, shown only; one the mirror would
+        // refuse is not, though its listing is cached.
+        for hash in ["unowned", "removedlong"] {
+            let rec = store.get_torrent(hash.into()).await.unwrap();
+            assert!(rec.shown_only, "{hash}");
+            assert_eq!(rec.origin, Origin::AddedDirectly, "{hash}");
+            assert!(rec.holds(MediaKind::Movie, 999), "{hash}");
+        }
+        for hash in ["novideo", "removed", "staged"] {
+            assert_eq!(store.get_torrent(hash.into()).await, None, "{hash}");
+        }
+        let mut cached: Vec<String> = store.load_all_infos().await.into_keys().collect();
+        cached.sort();
+        assert_eq!(
+            cached,
+            [
+                "T-film",
+                "T-frieren",
+                "T-manual",
+                "T-novideo",
+                "T-pack",
+                "T-removed",
+                "T-removedlong",
+                "T-staged",
+                "T-unowned"
+            ]
+        );
+        let mut owned: Vec<String> = store
+            .all_owned()
+            .await
+            .into_iter()
+            .map(|(h, _)| h)
+            .collect();
+        owned.sort();
+        assert_eq!(
+            owned,
+            [
+                "badauth", "direct", "film", "frieren", "inprog", "manual", "nolist", "pack",
+                "replaced"
+            ]
+        );
+        // The film's slot names its copy; the other slots are as they were.
+        let slot = |s: &str| {
+            let store = store.clone();
+            let s = s.to_string();
+            async move { store.get_selection(s).await.unwrap().file_path }
+        };
+        assert_eq!(slot("m|37724").await, SKYFALL_FEATURE);
+        assert_eq!(slot("e|1396|1|1").await, BB_DOUBLE);
+        assert_eq!(slot("m|604").await, "Reloaded.mkv");
+        // The Trakt entry is one made at setup; the other entry is as it was.
+        let origins: Vec<(u64, crate::watchlist::EntryOrigin)> = store
+            .all_list_entries()
+            .await
+            .into_iter()
+            .map(|e| (e.tmdb_id, e.origin))
+            .collect();
+        assert_eq!(
+            origins,
+            [
+                (37724, crate::watchlist::EntryOrigin::Setup),
+                (1396, crate::watchlist::EntryOrigin::Ui)
+            ]
+        );
+        // The `MoviePack` row went, the other stayed.
+        assert_eq!(
+            store.all_blacklisted_hashes().await,
+            std::collections::HashSet::from(["bbb".to_string()])
+        );
+        // The stored move records its release's origin.
+        let state = crate::account_move::load_state(&store)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.waiting.len(), 1);
+        assert_eq!(state.waiting[0].hash, "moved");
+        assert_eq!(state.waiting[0].origin, Origin::Fetched);
+        assert_eq!(state.brought_over, 2);
+        let row: String = serde_json::from_slice(
+            &store
+                .raw_ui_setting_row(crate::account_move::MOVE_KEY)
+                .unwrap(),
+        )
+        .unwrap();
+        let row: serde_json::Value = serde_json::from_str(&row).unwrap();
+        assert_eq!(row["waiting"][0]["origin"], "Fetched");
+        assert!(row["waiting"][0].get("provenance").is_none(), "{row}");
+
+        drop(store);
+        let (tables, version) = tables_and_version(&tmp.path);
+        assert_eq!(version, 10);
+        for gone in [
+            "owned_hashes",
+            "authoritative_ids",
+            "matches",
+            "trakt_tokens",
+            "wanted",
+        ] {
+            assert!(!tables.contains(&gone.to_string()), "{gone}: {tables:?}");
+        }
+        for kept in ["torrents", "torrent_infos"] {
+            assert!(tables.contains(&kept.to_string()), "{kept}: {tables:?}");
+        }
+    }
+
+    /// A small version 9 file at `path`: a fetched film with its authoritative row and its cached
+    /// listing, and a Trakt row.
+    fn write_small_v9_file(path: &str) {
+        let film = request_for(MediaKind::Movie, 37724, "Skyfall");
+        write_v9_file(path, |txn| {
+            put_raw_in(
+                txn,
+                "owned_hashes",
+                "film",
+                &v9_owned_row(&copy_of(film.clone(), Origin::Fetched)),
+            );
+            put_raw_in(
+                txn,
+                "authoritative_ids",
+                "film",
+                &serde_json::to_vec(&film.metadata).unwrap(),
+            );
+            let info = listing("T1", "film", &[(SKYFALL_FEATURE, 9 * GB)]);
+            put_raw_in(
+                txn,
+                "matches",
+                "T1",
+                &serde_json::to_vec(&(&info, &film.metadata)).unwrap(),
+            );
+            put_raw_in(txn, "trakt_tokens", "sam", br#"{"access":"a"}"#);
+        });
+    }
+
+    /// The rows of the version 9 tables of the closed file at `path`.
+    fn old_rows(path: &str) -> Vec<Vec<(String, Vec<u8>)>> {
+        [
+            "owned_hashes",
+            "authoritative_ids",
+            "matches",
+            "trakt_tokens",
+        ]
+        .into_iter()
+        .map(|t| raw_rows(path, t))
+        .collect()
+    }
+
+    /// `Store::open` of `path` with the step cut short at `at` by `error`, and what it logged.
+    fn open_cut_short(
+        path: &str,
+        at: StepCut,
+        error: fn() -> redb::Error,
+    ) -> (Result<Store, AppError>, String) {
+        let mut opened = None;
+        CUT_THE_STEP_SHORT.with(|cut| cut.set(Some((at, error))));
+        let logs = crate::test_log::capture(tracing::Level::INFO, || {
+            opened = Some(Store::open(path));
+        });
+        CUT_THE_STEP_SHORT.with(|cut| cut.set(None));
+        (opened.unwrap(), logs)
+    }
+
+    fn cut_by_io() -> redb::Error {
+        redb::Error::Io(std::io::Error::other("the step was cut short"))
+    }
+
+    fn cut_by_damage() -> redb::Error {
+        redb::Error::Corrupted("a page of the file could not be read".into())
+    }
+
+    /// Rules 46 and 20: a start whose step failed failed with a message that says the database was
+    /// not converted, names no path, and points at the saved copy; the file is still at version 9
+    /// with every old row and no new table, and nothing was moved aside.
+    fn assert_the_step_failed(
+        tmp: &TempDb,
+        opened: Result<Store, AppError>,
+        before: &[Vec<(String, Vec<u8>)>],
+    ) {
+        match opened {
+            Err(AppError::Config(message)) => {
+                assert!(message.contains("could not be converted"), "{message}");
+                assert!(message.contains(".v9"), "{message}");
+                assert!(!message.contains(&tmp.path), "{message}");
+            }
+            Err(e) => panic!("the start fails as a configuration error: {e}"),
+            Ok(_) => panic!("the start fails"),
+        }
+        assert!(
+            !std::path::Path::new(&tmp.corrupt_path()).exists(),
+            "nothing is moved aside"
+        );
+        let (tables, version) = tables_and_version(&tmp.path);
+        assert_eq!(version, 9);
+        assert!(!tables.contains(&"torrents".to_string()), "{tables:?}");
+        assert_eq!(old_rows(&tmp.path), before, "every old row is still there");
+    }
+
+    /// Rule 46 and Review focus 4: a step that fails after it has written records leaves the file
+    /// at version 9 with every old row, and the next open converts it, saving no second copy of a
+    /// file whose rows did not change (ruling 19).
+    #[tokio::test]
+    async fn a_step_cut_short_leaves_a_version_9_file() {
+        let tmp = TempDb::new("cut_short");
+        write_small_v9_file(&tmp.path);
+        let before = old_rows(&tmp.path);
+
+        let (opened, _) = open_cut_short(&tmp.path, StepCut::Records, cut_by_io);
+        assert_the_step_failed(&tmp, opened, &before);
+
+        let mut opened = None;
+        let logs = crate::test_log::capture(tracing::Level::INFO, || {
+            opened = Some(Store::open(&tmp.path).unwrap());
+        });
+        assert!(
+            logs.contains("the v10 step recorded 1 owned torrent(s)"),
+            "{logs}"
+        );
+        let store = opened.unwrap();
+        assert_eq!(
+            store.get_owned("film".into()).await.unwrap().origin,
+            Origin::Fetched
+        );
+        drop(store);
+        assert_eq!(tables_and_version(&tmp.path).1, 10);
+        assert!(std::path::Path::new(&format!("{}.v9", tmp.path)).is_file());
+        assert!(!std::path::Path::new(&format!("{}.v9.1", tmp.path)).exists());
+    }
+
+    /// Ruling 20: an error inside the step that redb reports as a damaged file still fails the
+    /// start and leaves the file as it was: the file is not moved aside, and no empty database is
+    /// made in its place.
+    #[test]
+    fn an_error_inside_the_step_is_never_taken_for_a_damaged_file() {
+        let tmp = TempDb::new("step_damage");
+        write_small_v9_file(&tmp.path);
+        let before = old_rows(&tmp.path);
+        let (opened, _) = open_cut_short(&tmp.path, StepCut::Records, cut_by_damage);
+        assert_the_step_failed(&tmp, opened, &before);
+    }
+
+    /// Ruling 20: a version 9 table the step cannot read (here `matches` holds integers) fails the
+    /// start, and the file is left at version 9 with its rows.
+    #[test]
+    fn a_table_the_step_cannot_read_fails_the_start_and_keeps_the_file() {
+        let tmp = TempDb::new("step_unreadable");
+        write_small_v9_file(&tmp.path);
+        {
+            let db = Database::create(&tmp.path).unwrap();
+            let txn = db.begin_write().unwrap();
+            let matches: TableDefinition<&str, &[u8]> = TableDefinition::new("matches");
+            txn.delete_table(matches).unwrap();
+            let integers: TableDefinition<&str, u64> = TableDefinition::new("matches");
+            txn.open_table(integers).unwrap().insert("T1", 1).unwrap();
+            txn.commit().unwrap();
+        }
+        let before: Vec<_> = ["owned_hashes", "authoritative_ids", "trakt_tokens"]
+            .into_iter()
+            .map(|t| raw_rows(&tmp.path, t))
+            .collect();
+
+        let opened = Store::open(&tmp.path);
+
+        match opened {
+            Err(AppError::Config(message)) => {
+                assert!(message.contains("could not be converted"), "{message}");
+                assert!(!message.contains(&tmp.path), "{message}");
+            }
+            Err(e) => panic!("the start fails as a configuration error: {e}"),
+            Ok(_) => panic!("the start fails"),
+        }
+        assert!(!std::path::Path::new(&tmp.corrupt_path()).exists());
+        assert_eq!(tables_and_version(&tmp.path).1, 9);
+        let after: Vec<_> = ["owned_hashes", "authoritative_ids", "trakt_tokens"]
+            .into_iter()
+            .map(|t| raw_rows(&tmp.path, t))
+            .collect();
+        assert_eq!(after, before);
+    }
+
+    /// Rule 46: a step that fails after it has rewritten the rows and deleted the old tables, just
+    /// before the stamp, still leaves every old table and row, and logs no summary of a conversion
+    /// that did not happen.
+    #[test]
+    fn a_step_that_fails_once_it_has_run_leaves_the_old_tables() {
+        let tmp = TempDb::new("step_stamp");
+        write_small_v9_file(&tmp.path);
+        let before = old_rows(&tmp.path);
+        let (opened, logs) = open_cut_short(&tmp.path, StepCut::Stamp, cut_by_io);
+        assert_the_step_failed(&tmp, opened, &before);
+        assert!(!logs.contains("the v10 step recorded"), "{logs}");
+    }
+
+    /// Review focus 4: of two cached listings of one hash, the step places the record's files from
+    /// the one that lists a video file, whichever comes first.
+    #[tokio::test]
+    async fn when_two_cached_listings_share_a_hash_the_one_that_lists_a_video_is_used() {
+        use crate::torrents::fixtures::film_file;
+        let tmp = TempDb::new("two_listings");
+        let film = request_for(MediaKind::Movie, 37724, "Skyfall");
+        write_v9_file(&tmp.path, |txn| {
+            put_raw_in(
+                txn,
+                "owned_hashes",
+                "film",
+                &v9_owned_row(&copy_of(film.clone(), Origin::Fetched)),
+            );
+            // A lapsed listing that lists no file, under the id that sorts first.
+            for info in [
+                listing("A-lapsed", "film", &[]),
+                listing("B-whole", "film", &[(SKYFALL_FEATURE, 9 * GB)]),
+            ] {
+                put_raw_in(
+                    txn,
+                    "matches",
+                    &info.id,
+                    &serde_json::to_vec(&(&info, &film.metadata)).unwrap(),
+                );
+            }
+        });
+        let store = Store::open(&tmp.path).unwrap();
+        assert_eq!(
+            store.get_torrent("film".into()).await.unwrap().files,
+            Files::Read(vec![film_file(SKYFALL_FEATURE, 9 * GB, 37724)])
+        );
+        assert_eq!(store.load_all_infos().await.len(), 2);
+    }
+
+    /// Ruling 11 and Review focus 4: a row that does not decode is left out of the step and logged
+    /// by its key alone, and every other row is converted.
+    #[test]
+    fn a_row_that_does_not_decode_is_left_out_and_the_rest_is_converted() {
+        let tmp = TempDb::new("undecodable_rows");
+        let film = request_for(MediaKind::Movie, 37724, "Skyfall");
+        write_v9_file(&tmp.path, |txn| {
+            put_raw_in(
+                txn,
+                "owned_hashes",
+                "good",
+                &v9_owned_row(&copy_of(film.clone(), Origin::Fetched)),
+            );
+            put_raw_in(txn, "owned_hashes", "notjson", b"secret-text");
+            put_raw_in(txn, "owned_hashes", "noshape", br#"{"secret":"text"}"#);
+            put_raw_in(txn, "matches", "T-bad", b"secret-text");
+            let info = listing("T-good", "good", &[(SKYFALL_FEATURE, 9 * GB)]);
+            put_raw_in(
+                txn,
+                "matches",
+                "T-good",
+                &serde_json::to_vec(&(&info, &film.metadata)).unwrap(),
+            );
+            put_raw_in(txn, "selection", "m|424242", b"secret-text");
+        });
+        let logs = crate::test_log::capture(tracing::Level::WARN, || {
+            Store::open(&tmp.path).unwrap();
+        });
+        for key in ["notjson", "noshape", "T-bad", "selection row m|424242"] {
+            assert!(logs.contains(key), "{key}: {logs}");
+        }
+        assert!(
+            !logs.contains("secret"),
+            "a row is logged by its key only: {logs}"
+        );
+        let torrents: Vec<String> = raw_rows(&tmp.path, "torrents")
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(torrents, ["good"]);
+        let infos: Vec<String> = raw_rows(&tmp.path, "torrent_infos")
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(infos, ["T-good"]);
+    }
+
+    /// Rule 55: a stored move the step cannot convert is left as it is and logged with how
+    /// version 10 reads it: one whose releases still decode reads with each release added
+    /// directly, and one that does not decode reads as no move.
+    #[test]
+    fn a_stored_move_the_step_cannot_convert_is_logged_with_how_it_reads() {
+        let unknown_entry = serde_json::json!({
+            "waiting": [{"hash": "m1", "provenance": {"entries": ["Trakt"]}}],
+        })
+        .to_string();
+        for (state, reads) in [
+            (unknown_entry.as_str(), "read as added directly"),
+            ("not a move", "reads as no move"),
+        ] {
+            let tmp = TempDb::new("move_unconverted");
+            write_v9_file(&tmp.path, |txn| {
+                put_raw_in(
+                    txn,
+                    "ui_settings",
+                    crate::account_move::MOVE_KEY,
+                    &serde_json::to_vec(state).unwrap(),
+                );
+                put_raw_in(txn, "trakt_tokens", "sam", br#"{"access":"a"}"#);
+            });
+            let logs = crate::test_log::capture(tracing::Level::WARN, || {
+                Store::open(&tmp.path).unwrap();
+            });
+            assert!(logs.contains("account move"), "{state}: {logs}");
+            assert!(logs.contains(reads), "{state}: {logs}");
+            let row: String = serde_json::from_slice(
+                &raw_rows(&tmp.path, "ui_settings")
+                    .into_iter()
+                    .find(|(k, _)| k == crate::account_move::MOVE_KEY)
+                    .unwrap()
+                    .1,
+            )
+            .unwrap();
+            assert_eq!(row, state, "left as it is");
+        }
+    }
+
+    /// Ruling 16 and Review focus 4: of two cached listings of an identification no owned record
+    /// names, the step carries the one that lists a video file, whichever comes first.
+    #[tokio::test]
+    async fn a_carried_identification_is_placed_from_the_listing_that_lists_a_video() {
+        use crate::torrents::fixtures::film_file;
+        let tmp = TempDb::new("carried_listings");
+        let film = request_for(MediaKind::Movie, 999, "Unowned Film");
+        write_v9_file(&tmp.path, |txn| {
+            for info in [
+                listing("A-lapsed", "unowned", &[]),
+                listing("B-whole", "unowned", &[(SKYFALL_FEATURE, 9 * GB)]),
+            ] {
+                put_raw_in(
+                    txn,
+                    "matches",
+                    &info.id,
+                    &serde_json::to_vec(&(&info, &film.metadata)).unwrap(),
+                );
+            }
+        });
+        let store = Store::open(&tmp.path).unwrap();
+        let rec = store.get_torrent("unowned".into()).await.unwrap();
+        assert!(rec.shown_only);
+        assert_eq!(
+            rec.files,
+            Files::Read(vec![film_file(SKYFALL_FEATURE, 9 * GB, 999)])
+        );
+    }
+
+    /// Ruling 16: a removal mark keeps the step from carrying an identification while a listing
+    /// fetched now could still show the removed torrent, up to and including the listing's lag,
+    /// and no longer.
+    #[test]
+    fn a_removal_mark_refuses_within_the_listings_lag_and_no_longer() {
+        let lag = crate::upgrade::STAGING_LISTING_LAG_SECS;
+        let now = 1_765_000_000;
+        assert!(removal_refuses(now, now));
+        assert!(removal_refuses(now, now - lag));
+        assert!(!removal_refuses(now, now - lag - 1));
+        assert!(
+            removal_refuses(now, now + 5),
+            "a mark from a clock ahead of this one"
+        );
+    }
+
+    /// Rule 47: the step's file is copied beside it first, as `<path>.v9`, which opens as the
+    /// version 9 file with its old rows.
+    #[tokio::test]
+    async fn the_old_file_is_copied_before_the_step() {
+        let tmp = TempDb::new("copied");
+        let film = request_for(MediaKind::Movie, 37724, "Skyfall");
+        let row = v9_owned_row(&copy_of(film, Origin::Fetched));
+        write_v9_file(&tmp.path, |txn| {
+            put_raw_in(txn, "owned_hashes", "film", &row);
+        });
+        Store::open(&tmp.path).unwrap();
+        let copy = format!("{}.v9", tmp.path);
+        assert!(!std::path::Path::new(&format!("{copy}.tmp")).exists());
+        let (tables, version) = tables_and_version(&copy);
+        assert_eq!(version, 9);
+        assert!(!tables.contains(&"torrents".to_string()), "{tables:?}");
+        assert_eq!(
+            raw_rows(&copy, "owned_hashes"),
+            vec![("film".to_string(), row)]
+        );
+    }
+
+    /// Rule 47: a copy an earlier attempt saved is kept as it is.
+    #[test]
+    fn a_copy_from_an_earlier_attempt_is_kept() {
+        let tmp = TempDb::new("copy_kept");
+        write_v9_file(&tmp.path, |_| {});
+        let copy = format!("{}.v9", tmp.path);
+        std::fs::write(&copy, b"an earlier copy").unwrap();
+        Store::open(&tmp.path).unwrap();
+        assert_eq!(std::fs::read(&copy).unwrap(), b"an earlier copy");
+        assert_eq!(tables_and_version(&tmp.path).1, 10);
+    }
+
+    /// Add an owned row under `hash` to the version 9 file at `path`, as a version 9 build that ran
+    /// on it after an earlier attempt of the step would.
+    fn add_v9_row(path: &str, hash: &str, tmdb_id: u64) {
+        let db = Database::create(path).unwrap();
+        let txn = db.begin_write().unwrap();
+        let row = v9_owned_row(&copy_of(
+            request_for(MediaKind::Movie, tmdb_id, "Later"),
+            Origin::AddedDirectly,
+        ));
+        put_raw_in(&txn, "owned_hashes", hash, &row);
+        txn.commit().unwrap();
+    }
+
+    /// Ruling 19: a file whose rows changed since the copy an earlier attempt saved is saved too,
+    /// under the next free name, and the earlier copy is left as it was.
+    #[test]
+    fn a_file_that_changed_since_the_copy_is_saved_beside_it() {
+        let tmp = TempDb::new("copy_changed");
+        write_small_v9_file(&tmp.path);
+        let copy = format!("{}.v9", tmp.path);
+        std::fs::copy(&tmp.path, &copy).unwrap();
+        add_v9_row(&tmp.path, "later", 700);
+        let earlier = std::fs::read(&copy).unwrap();
+
+        Store::open(&tmp.path).unwrap();
+
+        assert_eq!(
+            std::fs::read(&copy).unwrap(),
+            earlier,
+            "the earlier copy is untouched"
+        );
+        let newer = format!("{}.v9.1", tmp.path);
+        assert!(!std::path::Path::new(&format!("{newer}.tmp")).exists());
+        let keys: Vec<String> = raw_rows(&newer, "owned_hashes")
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(keys, ["film", "later"]);
+        assert_eq!(tables_and_version(&newer).1, 9);
+        assert_eq!(
+            raw_rows(&copy, "owned_hashes")
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect::<Vec<_>>(),
+            ["film"]
+        );
+    }
+
+    /// Ruling 19: a second change after two copies is saved under the number after the highest.
+    #[test]
+    fn a_second_changed_file_is_saved_as_the_next_copy() {
+        let tmp = TempDb::new("copy_changed_twice");
+        write_small_v9_file(&tmp.path);
+        let (first, second) = (format!("{}.v9", tmp.path), format!("{}.v9.1", tmp.path));
+        std::fs::copy(&tmp.path, &first).unwrap();
+        add_v9_row(&tmp.path, "later", 700);
+        std::fs::copy(&tmp.path, &second).unwrap();
+        add_v9_row(&tmp.path, "latest", 701);
+        let kept = (
+            std::fs::read(&first).unwrap(),
+            std::fs::read(&second).unwrap(),
+        );
+
+        Store::open(&tmp.path).unwrap();
+
+        assert_eq!(
+            (
+                std::fs::read(&first).unwrap(),
+                std::fs::read(&second).unwrap()
+            ),
+            kept
+        );
+        let keys: Vec<String> = raw_rows(&format!("{}.v9.2", tmp.path), "owned_hashes")
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(keys, ["film", "later", "latest"]);
+    }
+
+    /// Rule 47: when the copy cannot be made (a directory stands in its place), the start fails and
+    /// the file is left as it was, its version, tables and rows, with no half-written copy beside
+    /// it. (Opening the file to read its version rewrites redb's own header, so its bytes are not
+    /// compared.)
+    #[test]
+    fn when_the_copy_cannot_be_made_the_start_fails_and_the_file_is_untouched() {
+        let tmp = TempDb::new("copy_fails");
+        let film = request_for(MediaKind::Movie, 37724, "Skyfall");
+        write_v9_file(&tmp.path, |txn| {
+            put_raw_in(
+                txn,
+                "owned_hashes",
+                "film",
+                &v9_owned_row(&copy_of(film, Origin::Fetched)),
+            );
+        });
+        let copy = format!("{}.v9", tmp.path);
+        std::fs::create_dir(&copy).unwrap();
+        let before = (
+            tables_and_version(&tmp.path),
+            raw_rows(&tmp.path, "owned_hashes"),
+        );
+
+        let opened = Store::open(&tmp.path);
+
+        let _ = std::fs::remove_dir(&copy);
+        assert!(
+            matches!(opened, Err(AppError::Config(_))),
+            "the start fails"
+        );
+        let after = (
+            tables_and_version(&tmp.path),
+            raw_rows(&tmp.path, "owned_hashes"),
+        );
+        assert_eq!(after, before, "the file is untouched");
+        assert_eq!(after.0 .1, 9);
+        assert!(!std::path::Path::new(&format!("{copy}.tmp")).exists());
+        assert!(!std::path::Path::new(&tmp.corrupt_path()).exists());
+    }
+
+    /// A new database is made at version 10 with the new tables, and no copy is saved.
+    #[test]
+    fn a_new_database_starts_at_version_10_with_no_copy() {
+        let tmp = TempDb::new("new_v10");
+        Store::open(&tmp.path).unwrap();
+        let (tables, version) = tables_and_version(&tmp.path);
+        assert_eq!(version, 10);
+        for table in ["torrents", "torrent_infos"] {
+            assert!(tables.contains(&table.to_string()), "{table}: {tables:?}");
+        }
+        for gone in [
+            "owned_hashes",
+            "authoritative_ids",
+            "matches",
+            "trakt_tokens",
+            "wanted",
+        ] {
+            assert!(!tables.contains(&gone.to_string()), "{gone}: {tables:?}");
+        }
+        let dir = std::path::Path::new(&tmp.path).parent().unwrap();
+        let name = std::path::Path::new(&tmp.path)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let copies: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|f| f.starts_with(&format!("{name}.v")))
+            .collect();
+        assert!(copies.is_empty(), "{copies:?}");
     }
 
     fn user_fixture(id: &str, name: &str, role: crate::users::Role) -> UserRecord {
@@ -7383,6 +10292,57 @@ mod tests {
         assert_eq!(st.all_leaving().await, vec![(MediaType::Show, 1, 100)]);
     }
 
+    /// Rule 5: `owned_title_keys` names every title a counting record holds, so the calls that read
+    /// it count each title of a set as in the library; a record that is only shown names none.
+    #[tokio::test]
+    async fn owned_title_keys_names_every_title_a_torrent_holds() {
+        use crate::torrents::fixtures::{added_directly, episode_file, film, film_file, show};
+        let st = Store::in_memory();
+        let set = added_directly(
+            vec![
+                film(37724, "Skyfall", "2012"),
+                show(1396, "Breaking Bad", "2008"),
+            ],
+            vec![
+                film_file("Skyfall.mkv", 9 * GB, 37724),
+                episode_file("BB/S01E01.mkv", 2 * GB, 1396, &[(1, 1)]),
+            ],
+        );
+        let shown = TorrentRecord {
+            shown_only: true,
+            ..added_directly(
+                vec![film(10764, "Quantum of Solace", "2008")],
+                vec![film_file("Quantum.mkv", 7 * GB, 10764)],
+            )
+        };
+        st.put_torrent("set".into(), set).await.unwrap();
+        st.put_torrent("shown".into(), shown).await.unwrap();
+        let keys = {
+            let txn = st.db.begin_read().unwrap();
+            owned_title_keys(&txn.open_table(TORRENTS_TABLE).unwrap(), "test").unwrap()
+        };
+        assert_eq!(
+            keys,
+            ["m|37724", "s|1396"]
+                .into_iter()
+                .map(String::from)
+                .collect::<std::collections::HashSet<_>>()
+        );
+        leaving_at_100(
+            &st,
+            &[
+                (MediaType::Movie, 37724),
+                (MediaType::Show, 1396),
+                (MediaType::Movie, 10764),
+            ],
+        )
+        .await;
+        assert_eq!(
+            st.clear_leaving_where_unowned().await.unwrap(),
+            vec![(MediaType::Movie, 10764)]
+        );
+    }
+
     /// `try_all_leaving` returns what `all_leaving` returns, and fails on a row whose key names no
     /// title, which `all_leaving` skips.
     #[tokio::test]
@@ -8023,7 +10983,7 @@ mod tests {
                 };
                 txn.open_table(odef)
                     .unwrap()
-                    .insert("h8", serde_json::to_vec(&rec).unwrap().as_slice())
+                    .insert("h8", v9_owned_row(&rec).as_slice())
                     .unwrap();
                 // What a Trakt build at v8 held too, which nothing reads now.
                 let wdef: TableDefinition<&str, &[u8]> = TableDefinition::new("wanted");
@@ -8050,14 +11010,13 @@ mod tests {
         assert!(store.all_users().await.is_empty());
         drop(store);
         let db = Database::create(&tmp.path).unwrap();
-        assert_eq!(Store::read_version(&db).unwrap(), 9);
+        assert_eq!(Store::read_version(&db).unwrap(), 10);
     }
 
-    /// Rule 53: until the step that drops them, a database stamped 9 that still holds the tables a
-    /// Trakt setup filled opens, and nothing reads, writes or empties them, finishing setup
-    /// included.
+    /// Rule 53: a database stamped 9 that still holds the tables a Trakt setup filled opens, the
+    /// step drops them, and setup finishes without them.
     #[tokio::test]
-    async fn a_database_that_still_holds_the_trakt_tables_opens_and_leaves_them() {
+    async fn a_database_that_still_holds_the_trakt_tables_opens_without_them() {
         let tmp = TempDb::new("trakt_tables_left");
         let tokens = br#"{"access":"a","refresh":"r","expires_at":0,"username":"sam"}"#;
         let row = br#"{"user":"sam-trakt","tmdb_id":1,"media_type":"Movie",
@@ -8087,21 +11046,19 @@ mod tests {
             .await
             .unwrap());
         drop(store);
-        let db = Database::create(&tmp.path).unwrap();
-        assert_eq!(Store::read_version(&db).unwrap(), 9);
-        let txn = db.begin_read().unwrap();
+        let (names, version) = tables_and_version(&tmp.path);
+        assert_eq!(version, 10);
+        for (name, _, _) in tables {
+            assert!(!names.contains(&name.to_string()), "{name}: {names:?}");
+        }
+        // The copy beside it keeps them as they were.
+        let copy = format!("{}.v9", tmp.path);
         for (name, key, bytes) in tables {
-            let def: TableDefinition<&str, &[u8]> = TableDefinition::new(name);
-            let table = txn.open_table(def).unwrap();
-            let rows: Vec<(String, Vec<u8>)> = table
-                .iter()
-                .unwrap()
-                .map(|r| {
-                    let (k, v) = r.unwrap();
-                    (k.value().to_string(), v.value().to_vec())
-                })
-                .collect();
-            assert_eq!(rows, vec![(key.to_string(), bytes.to_vec())], "{name}");
+            assert_eq!(
+                raw_rows(&copy, name),
+                vec![(key.to_string(), bytes.to_vec())],
+                "{name}"
+            );
         }
     }
 
@@ -8135,8 +11092,7 @@ mod tests {
                     provides: vec![],
                     quality: None,
                 };
-                ot.insert("hash3b", serde_json::to_vec(&rec).unwrap().as_slice())
-                    .unwrap();
+                ot.insert("hash3b", v9_owned_row(&rec).as_slice()).unwrap();
 
                 let vdef: TableDefinition<&str, u64> = TableDefinition::new("meta");
                 let mut v = txn.open_table(vdef).unwrap();
@@ -8185,19 +11141,23 @@ mod tests {
                 v.insert("schema_version", &5u64).unwrap();
             }
             txn.commit().unwrap();
+            // The v5 ladder's own steps: the v9→v10 step drops the table afterwards (rule 53),
+            // and the copy of the file keeps it.
+            Store::run_migrations(&db, 5).unwrap();
         }
-        let store = Store::open(&tmp.path).unwrap();
-        assert!(
-            !std::path::Path::new(&tmp.corrupt_path()).exists(),
-            "valid v5 DB must not be moved aside"
-        );
-        drop(store);
         let all = wanted_keys(&tmp.path);
         assert_eq!(
             all,
             ["alice|m|777"],
             "a new-format wanted row in a v5 DB must survive migration to current"
         );
+        let store = Store::open(&tmp.path).unwrap();
+        assert!(
+            !std::path::Path::new(&tmp.corrupt_path()).exists(),
+            "valid v5 DB must not be moved aside"
+        );
+        drop(store);
+        assert_eq!(wanted_keys(&format!("{}.v5", tmp.path)), ["alice|m|777"]);
     }
 
     #[tokio::test]
@@ -8209,8 +11169,8 @@ mod tests {
             {
                 let mdef: TableDefinition<&str, &[u8]> = TableDefinition::new("matches");
                 let mut t = txn.open_table(mdef).unwrap();
-                let i = info("m1");
-                let m = movie("Kept");
+                let i = info_of_film("m1", "hm1", "Kept");
+                let m = identified("Kept");
                 t.insert("m1", serde_json::to_vec(&(&i, &m)).unwrap().as_slice())
                     .unwrap();
                 let vdef: TableDefinition<&str, u64> = TableDefinition::new("meta");
@@ -8224,6 +11184,18 @@ mod tests {
             store.get_match("m1".to_string()).await.unwrap().1.title,
             "Kept"
         );
+        // A fetch's record names the title it was fetched for.
+        let mut new = req("tt2", 2);
+        new.metadata.title = "New".into();
+        let fetched = OwnedRecord {
+            request: new,
+            origin: Origin::Fetched,
+            added_at: 1,
+            status: OwnedStatus::Pending,
+            provides: vec![],
+            quality: None,
+        };
+        store.put_owned("h".to_string(), fetched).await.unwrap();
         store
             .put_authoritative("h".to_string(), movie("New"))
             .await
@@ -8251,11 +11223,11 @@ mod tests {
         );
     }
 
-    // ── how a copy arrived, on OwnedRecord tests ──────────────────────────────
+    // ── how a copy arrived, as the v9→v10 step reads an owned row ─────────────
 
-    /// Old-schema records (with `"source"` key, no `"provenance"` key) must decode as
-    /// `Origin::AddedDirectly`: a copy nobody is recorded as having asked for.
-    /// The decode must be invariant to the old string's value, not just the literal `"manual"`.
+    /// Old-schema records (with `"source"` key, no `"provenance"` key) are read by the step as
+    /// added directly: a copy nobody is recorded as having asked for (rule 48). The reading must be
+    /// invariant to the old string's value, not just the literal `"manual"`.
     #[tokio::test]
     async fn old_encoding_decodes_to_added_directly() {
         let old = serde_json::json!({
@@ -8264,18 +11236,18 @@ mod tests {
             "added_at": 100,
             "status": "Pending",
         });
-        let decoded: OwnedRecord = serde_json::from_value(old).unwrap();
+        let decoded = crate::schema_v10::convert_owned(&old, false, None).unwrap();
         assert_eq!(decoded.origin, Origin::AddedDirectly);
         assert_eq!(decoded.status, OwnedStatus::Pending);
 
-        // An arbitrary old "source" value must also decode as added directly: the field is ignored.
+        // An arbitrary old "source" value must also read as added directly: the field is ignored.
         let old_arbitrary = serde_json::json!({
             "request": serde_json::to_value(req("tt1", 27205)).unwrap(),
             "source": "test",
             "added_at": 100,
             "status": "Pending",
         });
-        let decoded2: OwnedRecord = serde_json::from_value(old_arbitrary).unwrap();
+        let decoded2 = crate::schema_v10::convert_owned(&old_arbitrary, false, None).unwrap();
         assert_eq!(decoded2.origin, Origin::AddedDirectly);
     }
 
@@ -8317,7 +11289,7 @@ mod tests {
     async fn backfill_title_languages_if_unset_fills_only_unset_fields() {
         let store = Store::in_memory();
         let mut legacy = OwnedRecord {
-            request: req("tt1", 27205),
+            request: show_req("tt1", 27205),
             origin: Origin::Fetched,
             added_at: 100,
             status: OwnedStatus::Pending,
@@ -8473,7 +11445,7 @@ mod tests {
     async fn set_imdb_id_if_empty_fills_only_an_empty_imdb_id() {
         let store = Store::in_memory();
         let rec = OwnedRecord {
-            request: req("", 603),
+            request: show_req("", 603),
             origin: Origin::AddedDirectly,
             added_at: 100,
             status: OwnedStatus::Verified,
@@ -8539,7 +11511,7 @@ mod tests {
             unverified: false,
         };
         let rec = OwnedRecord {
-            request: req("tt1", 27205),
+            request: show_req("tt1", 27205),
             origin: Origin::AddedDirectly,
             added_at: 100,
             status: OwnedStatus::Verified,
@@ -8595,7 +11567,7 @@ mod tests {
     async fn set_quality_if_unset_fills_only_a_missing_quality() {
         let store = Store::in_memory();
         let rec = OwnedRecord {
-            request: req("tt1", 27205),
+            request: show_req("tt1", 27205),
             origin: Origin::AddedDirectly,
             added_at: 100,
             status: OwnedStatus::Verified,
@@ -8746,8 +11718,8 @@ mod tests {
         );
     }
 
-    /// A row that names a user's watchlist or in-progress title as the reason reads as fetched,
-    /// whichever other entries it holds (rule 2).
+    /// A version 9 row that names a user's watchlist or in-progress title as the reason is read by
+    /// the step as fetched, whichever other entries it holds (rules 2 and 48).
     #[test]
     fn a_v9_row_with_a_watchlist_or_an_in_progress_entry_reads_as_fetched() {
         for entries in [
@@ -8761,12 +11733,13 @@ mod tests {
                 "added_at": 1,
                 "status": "Verified",
             });
-            let decoded: OwnedRecord = serde_json::from_value(row).unwrap();
+            let decoded = crate::schema_v10::convert_owned(&row, false, None).unwrap();
             assert_eq!(decoded.origin, Origin::Fetched, "{entries}");
         }
     }
 
-    /// A row with `Manual` only, no entry or no key reads as added directly (rule 2).
+    /// A version 9 row with `Manual` only, no entry or no key is read by the step as added
+    /// directly (rules 2 and 48).
     #[test]
     fn a_v9_row_with_manual_or_no_provenance_reads_as_added_directly() {
         let request = serde_json::to_value(req("tt1", 27205)).unwrap();
@@ -8783,14 +11756,16 @@ mod tests {
             if let Some(p) = &provenance {
                 row["provenance"] = p.clone();
             }
-            let decoded: OwnedRecord = serde_json::from_value(row).unwrap();
+            let decoded = crate::schema_v10::convert_owned(&row, false, None).unwrap();
             assert_eq!(decoded.origin, Origin::AddedDirectly, "{provenance:?}");
         }
     }
 
-    /// The bytes stay in the version 9 shape: a `provenance` key, no `origin` key.
-    #[test]
-    fn a_record_is_written_in_the_v9_shape() {
+    /// Rule 52: the record is stored, with its origin under its own name; the version 9 shape,
+    /// a `provenance` key, is gone.
+    #[tokio::test]
+    async fn a_record_is_written_with_its_origin() {
+        let store = Store::in_memory();
         let mut rec = OwnedRecord {
             request: req("tt1", 27205),
             origin: Origin::Fetched,
@@ -8799,16 +11774,16 @@ mod tests {
             provides: vec![],
             quality: None,
         };
-        let fetched = serde_json::to_value(&rec).unwrap();
-        assert!(fetched.get("origin").is_none());
-        assert_eq!(
-            fetched["provenance"],
-            serde_json::json!({"entries": [{"Watchlist": {"user": ""}}]})
-        );
-        rec.origin = Origin::AddedDirectly;
-        let direct = serde_json::to_value(&rec).unwrap();
-        assert!(direct.get("origin").is_none());
-        assert_eq!(direct["provenance"], serde_json::json!({"entries": []}));
+        for (hash, origin) in [("h1", Origin::Fetched), ("h2", Origin::AddedDirectly)] {
+            rec.origin = origin;
+            store.put_owned(hash.into(), rec.clone()).await.unwrap();
+            let txn = store.db.begin_read().unwrap();
+            let table = txn.open_table(TORRENTS_TABLE).unwrap();
+            let row: serde_json::Value =
+                serde_json::from_slice(table.get(hash).unwrap().unwrap().value()).unwrap();
+            assert_eq!(row["origin"], serde_json::to_value(origin).unwrap());
+            assert!(row.get("provenance").is_none(), "{row}");
+        }
     }
 
     /// Each origin survives a put and a get through the store.
@@ -8836,7 +11811,7 @@ mod tests {
     async fn owned_record_provides_and_quality_round_trip() {
         let store = Store::in_memory();
         let rec = OwnedRecord {
-            request: req("tt1", 1396),
+            request: show_req("tt1", 1396),
             origin: Origin::AddedDirectly,
             added_at: 100,
             status: OwnedStatus::Pending,
@@ -8865,7 +11840,7 @@ mod tests {
     async fn mark_verified_if_present_never_resurrects_a_removed_record() {
         let store = Store::in_memory();
         let rec = OwnedRecord {
-            request: req("tt1", 1396),
+            request: show_req("tt1", 1396),
             origin: Origin::AddedDirectly,
             added_at: 100,
             status: OwnedStatus::Pending,
@@ -8890,7 +11865,7 @@ mod tests {
         let q = got.quality.unwrap();
         assert!(q.cached && q.unverified, "{q:?}");
         assert_eq!(written, Some(q));
-        // A movie keeps its `provides`.
+        // Settled with no episodes given, a copy keeps its own.
         store.put_owned("h2".into(), rec).await.unwrap();
         store
             .mark_verified_if_present("h2".into(), None, false)
@@ -8913,7 +11888,8 @@ mod tests {
         assert!(store.get_owned("h1".into()).await.is_none());
     }
 
-    /// An old OwnedRecord JSON (no `provides`/`quality` keys) decodes with empty/None defaults.
+    /// An old owned row (no `provides`/`quality` keys) is read by the step with empty/None
+    /// defaults.
     #[test]
     fn owned_record_old_encoding_defaults_provides_and_quality() {
         let old = serde_json::json!({
@@ -8922,7 +11898,8 @@ mod tests {
             "added_at": 1,
             "status": "Verified",
         });
-        let decoded: OwnedRecord = serde_json::from_value(old).unwrap();
+        let converted = crate::schema_v10::convert_owned(&old, false, None).unwrap();
+        let decoded = converted.copy_of(MediaKind::Movie, 27205).unwrap();
         assert!(decoded.provides.is_empty());
         assert!(decoded.quality.is_none());
     }
@@ -8952,15 +11929,16 @@ mod tests {
         assert!(store.get_selection(slot).await.is_none());
     }
 
-    /// An owned record of `hash` (a Verified movie), its authoritative id, and a selection slot per
-    /// `(slot, entry hash)` pair, for the `forget_owned` tests.
+    /// An owned record of `hash` (a Verified movie DMM fetched, so it names the title it was
+    /// fetched for), and a selection slot per `(slot, entry hash)` pair, for the `forget_owned`
+    /// tests.
     async fn seed_forget_fixture(store: &Store, hash: &str, slots: &[(&str, &str)]) {
         store
             .put_owned(
                 hash.into(),
                 OwnedRecord {
                     request: req("tt1", 1),
-                    origin: Origin::AddedDirectly,
+                    origin: Origin::Fetched,
                     added_at: 1,
                     status: OwnedStatus::Verified,
                     provides: vec![],
@@ -8987,9 +11965,10 @@ mod tests {
         }
     }
 
-    /// `forget_owned` drops the owned row, the authoritative id and every selection slot that
-    /// still names the hash (matched case-insensitively) in one transaction. A slot naming another
-    /// hash is left alone, so a slot an upgrade swap repointed after the caller's snapshot survives.
+    /// `forget_owned` drops the record, with the title it was fetched for, and every selection slot
+    /// that still names the hash (matched case-insensitively) in one transaction. A slot naming
+    /// another hash is left alone, so a slot an upgrade swap repointed after the caller's snapshot
+    /// survives.
     #[tokio::test]
     async fn forget_owned_removes_the_record_its_identification_and_its_slots_only() {
         let store = Store::in_memory();
@@ -8999,6 +11978,7 @@ mod tests {
             &[("e|1|1|1", "ABC"), ("e|1|1|2", "abc"), ("e|1|1|3", "other")],
         )
         .await;
+        assert!(store.authoritative_meta("abc".into()).await.is_some());
         let mut slots = store.forget_owned("AbC".into()).await.unwrap();
         slots.sort();
         assert_eq!(slots, vec!["e|1|1|1".to_string(), "e|1|1|2".to_string()]);
@@ -9015,8 +11995,8 @@ mod tests {
         assert!(store.forget_owned("abc".into()).await.unwrap().is_empty());
     }
 
-    /// A failed commit leaves all three tables as they were, so a caller that keeps the hash for a
-    /// retry never sees a record without its slots (or slots without their record).
+    /// A failed commit leaves the record and the slots as they were, so a caller that keeps the hash
+    /// for a retry never sees a record without its slots (or slots without their record).
     #[tokio::test]
     async fn forget_owned_failed_commit_changes_nothing() {
         let (store, switch) = crate::store::fail_writes::fail_after_arm_store();
@@ -9029,9 +12009,56 @@ mod tests {
         assert!(store.get_owned("abc".into()).await.is_some());
         assert_eq!(
             store.authoritative_meta("abc".into()).await,
-            Some(movie("A"))
+            Some(MediaMetadata {
+                external_id: Some("tmdb:1".into()),
+                ..movie("Title")
+            })
         );
         assert_eq!(store.get_selection("m|1".into()).await.unwrap().hash, "abc");
+    }
+
+    /// Forgetting a torrent of several titles removes its record and the slots of each of its
+    /// titles that name it, and only those.
+    #[tokio::test]
+    async fn forgetting_a_torrent_removes_every_slot_that_names_it() {
+        use crate::torrents::fixtures::{added_directly, episode_file, film, film_file, show};
+        let store = Store::in_memory();
+        let set = added_directly(
+            vec![
+                film(37724, "Skyfall", "2012"),
+                show(1396, "Breaking Bad", "2008"),
+            ],
+            vec![
+                film_file("Skyfall.mkv", 9 * GB, 37724),
+                episode_file("BB/S01E01.mkv", 2 * GB, 1396, &[(1, 1)]),
+            ],
+        );
+        store.put_torrent("SET".into(), set).await.unwrap();
+        for (slot, hash, path) in [
+            ("m|37724", "SET", "Skyfall.mkv"),
+            ("e|1396|1|1", "set", "BB/S01E01.mkv"),
+            ("e|1396|1|2", "other", "BB/S01E02.mkv"),
+        ] {
+            store
+                .put_selection(
+                    slot.into(),
+                    SelectionEntry {
+                        hash: hash.into(),
+                        file_path: path.into(),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let mut slots = store.forget_torrent("set".into()).await.unwrap();
+        slots.sort();
+        assert_eq!(slots, vec!["e|1396|1|1".to_string(), "m|37724".to_string()]);
+        assert_eq!(store.get_torrent("set".into()).await, None);
+        assert_eq!(
+            store.get_selection("e|1396|1|2".into()).await.unwrap().hash,
+            "other"
+        );
+        assert!(store.forget_torrent("set".into()).await.unwrap().is_empty());
     }
 
     #[tokio::test]

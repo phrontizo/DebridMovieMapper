@@ -2,12 +2,12 @@
 
 The record of one torrent, the placements of its video files, and the view of a torrent as one title's copy.
 The rule numbers are those of the design `docs/superpowers/specs/2026-12-08-torrent-holds-files-design.md`.
-No module stores or reads `TorrentRecord` yet: the stored records are still the per-title `OwnedRecord` rows of `owned_hashes` (`store.md`).
+The store keeps one `TorrentRecord` per torrent in its `torrents` table, and gives the modules that still work title by title the view of a record as one title's copy, `OwnedRecord`, through its per-title calls (`store.md`).
 
 `Origin` says how a torrent arrived (rule 2).
 `Fetched` is a torrent DMM fetched for a title on a list, or to replace a copy of one.
 `AddedDirectly` is one a user added at the debrid service, which the account mirror recorded.
-`OwnedRecord` holds it in place of provenance (`store.md`).
+The record and its view, `OwnedRecord`, hold it in place of provenance (`store.md`).
 
 ## The record
 
@@ -40,6 +40,7 @@ While the files are unread it gives the `Unread` episodes, and only when the sho
 `quality_of` gives the quality of a film's copy, or of the largest file placed on a show's episodes.
 When no file is placed on a show's episodes, it gives the quality of the largest file placed beside the show.
 Such a torrent is a copy of unknown coverage (rule 42), which keeps the quality the account mirror reads from its largest file (`tasks::mirror_quality`).
+`quality_files` names, by index, the files `quality_of` chooses from, and the store's quality calls write to those same files, so the quality written and the quality read cannot part ways (`quality_files_names_the_files_quality_of_reads`).
 A file beside a film gives the film no quality.
 While the files are unread it gives the `Unread` quality, again only for the record's one title.
 `holds_unplaced_file` is the test of rule 31: a file placed on nothing that names no title or names a show.

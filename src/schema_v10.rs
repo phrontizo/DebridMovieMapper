@@ -164,7 +164,7 @@ fn beside_title(kind: MediaKind, tmdb_id: u64) -> Placement {
 /// IMDB id or languages; the torrent holds it when it lists a video file (rule 5). An
 /// identification with no TMDB id gives no title, and each file is a copy of nothing.
 pub fn placed_as_v9(info: &TorrentInfo, metadata: &MediaMetadata) -> Placed {
-    let Some(tmdb_id) = vfs::tmdb_id_of(metadata) else {
+    let Some(title) = held_title_of(metadata) else {
         let files = vfs::emittable_video_files(info)
             .into_iter()
             .map(|f| FileRecord {
@@ -179,18 +179,6 @@ pub fn placed_as_v9(info: &TorrentInfo, metadata: &MediaMetadata) -> Placed {
             files,
         };
     };
-    let title = HeldTitle {
-        kind: match metadata.media_type {
-            MediaType::Movie => MediaKind::Movie,
-            MediaType::Show => MediaKind::Series,
-        },
-        tmdb_id,
-        title: metadata.title.clone(),
-        year: metadata.year.clone(),
-        imdb_id: String::new(),
-        original_language: None,
-        spoken_languages: None,
-    };
     let files = place_by_v9_reading(info, &title, None);
     let titles = if files.is_empty() {
         Vec::new()
@@ -198,6 +186,24 @@ pub fn placed_as_v9(info: &TorrentInfo, metadata: &MediaMetadata) -> Placed {
         vec![title]
     };
     Placed { titles, files }
+}
+
+/// The title a stored identification names, as a record holds it: its name, year and TMDB id, with
+/// no IMDB id or languages, which an identification does not hold. `None` for an identification
+/// with no TMDB id.
+pub fn held_title_of(metadata: &MediaMetadata) -> Option<HeldTitle> {
+    Some(HeldTitle {
+        kind: match metadata.media_type {
+            MediaType::Movie => MediaKind::Movie,
+            MediaType::Show => MediaKind::Series,
+        },
+        tmdb_id: vfs::tmdb_id_of(metadata)?,
+        title: metadata.title.clone(),
+        year: metadata.year.clone(),
+        imdb_id: String::new(),
+        original_language: None,
+        spoken_languages: None,
+    })
 }
 
 /// Rule 36, for a torrent in the account: more than one of the files the debrid service holds of

@@ -3,7 +3,8 @@
 The rows of a version 9 database read as version 10 records.
 The functions take the stored JSON, and the `TorrentInfo` and `MediaMetadata` of a stored identification, and return what version 10 keeps.
 They touch no table, and only `carry_unowned` reads the clock.
-The tree reads each stored identification through `placed_as_v9` (`vfs.md`), and the schema step from version 9 to version 10 will call the rest.
+The schema step from version 9 to version 10 (`Store::convert_v9`, `store.md`) calls them, and the store's `put_matches` and `replace_match` call `carry_unowned` for a torrent that has no record.
+The tree reads each identification the scan pairs with a listing through `placed_as_v9` (`vfs.md`).
 The rule numbers are those of the design `docs/superpowers/specs/2026-12-08-torrent-holds-files-design.md`.
 
 ## An owned record
@@ -31,7 +32,8 @@ When no file of a show's torrent is placed on an episode, the files beside the s
 Such a torrent is a copy of unknown coverage (rule 42), and version 9 gave it the quality of its largest file.
 
 `placed_as_v9` does the same for a stored identification.
-Its title has the identification's name, year and TMDB id, and no IMDB id or languages.
+Its title is `held_title_of` the identification: its name, year and TMDB id, and no IMDB id or languages.
+The store uses it too, for the title it keeps for an identified listing with no video file (`Store::put_matches`) and for the title `put_authoritative` writes.
 The torrent holds the title when it lists a video file (rule 5).
 An identification with no TMDB id gives no title, and each of its files is a copy of nothing, beside no title.
 

@@ -106,7 +106,7 @@ DMM needs a debrid provider token and a TMDB key to do anything. Setup's connect
 | `TORBOX_API_KEY`             | Once\*   | -              | Your TorBox API token                                                |
 | `TMDB_API_KEY`               | Once     | -              | Your TMDB (The Movie Database) API key                               |
 | `SCAN_INTERVAL_SECS`         | Once     | 60             | Interval between torrent library scans in seconds (minimum: 10, runs immediately on startup) |
-| `DB_PATH`                    | Every start | `metadata.db`  | Path to the redb database file. If the file is genuinely corrupt/unreadable (bad header, truncated, redb repair aborted), it is automatically moved aside to `<DB_PATH>.corrupt` (or `<DB_PATH>.corrupt.<n>` if that name already exists) and recreated, so a corrupt file never crash-loops DMM. The old file is kept, but the new database starts without the users, watchlists, watch state, acquisition history (provenance) and chosen copies, and setup runs again. Its settings are seeded from the environment again, which may no longer hold them, and the file moved aside can still hold the old settings, with the tokens, the keys, the release search address (which can hold the provider token) and the proxy address (which can hold a user name and a password). A DB written by a **newer** build, an **older or newer** redb on-disk format, or a transient/operational error (permission/lock/disk) instead **fails startup**, leaving the intact file in place rather than discarding its non-regenerable authoritative tables. |
+| `DB_PATH`                    | Every start | `metadata.db`  | Path to the redb database file. If the file is genuinely corrupt/unreadable (bad header, truncated, redb repair aborted), it is automatically moved aside to `<DB_PATH>.corrupt` (or `<DB_PATH>.corrupt.<n>` if that name already exists) and recreated, so a corrupt file never crash-loops DMM. The old file is kept, but the new database starts without the users, watchlists, watch state, acquisition history (how each torrent arrived) and chosen copies, and setup runs again. Its settings are seeded from the environment again, which may no longer hold them, and the file moved aside can still hold the old settings, with the tokens, the keys, the release search address (which can hold the provider token) and the proxy address (which can hold a user name and a password). A DB written by a **newer** build, an **older or newer** redb on-disk format, or a transient/operational error (permission/lock/disk) instead **fails startup**, leaving the intact file in place rather than discarding its non-regenerable authoritative tables. |
 | `PORT`                       | Every start | 8080           | WebDAV server listen port                                            |
 | `CDN_FIRST_READ_MB`          | Once     | 8              | Size (MB) of the FIRST read-ahead fetch when a media file is opened — front-loads the container header + early index so a player's open/ffprobe burst needs fewer cold CDN round-trips before playback starts. Later reads use the normal 2 MB window. Clamped to 2–16 MB; set `2` to disable the enlargement. |
 | `EPISODE_FILE_NAMES`         | Once     | `canonical`    | How episode files are named in the library. `canonical` names each one from the episode DMM reads it as, `Show (Year) - S01E02.mkv` (`S01E01-E02` for a double episode), so every media server and player reads the same episode: Kodi's default rules otherwise read more episodes out of an episode title (an extra titled `Inside the Episode: S2 E1` as episode S02E01 too, `S03E03.4-5-1` as three episodes). Copies of an episode share the name, so one is shown. `original` keeps the torrents' own file names. A file DMM can't number keeps its own name either way. Changing it renames every episode file: your media server sees them as new files, and Kodi, which tracks watched state by file path, loses its watched marks unless it syncs them (for example through a Kodi add-on that syncs watched state). The default is `canonical`, so upgrading from a version without this setting renames your episode files once; set `original` before upgrading to keep the old names. A change renames nothing while anything in the library has been read in the last `UPGRADE_IDLE_SECS`, or in the first `UPGRADE_IDLE_SECS` after DMM starts, so a file that is playing keeps its name; the first scan after that renames the files and tells Jellyfin about every renamed folder. |
@@ -500,10 +500,22 @@ Without Jellyfin DMM learns of no new plays, so nothing goes on a list by being 
 Lists still change when you add or remove a title, and when someone adds a title at the debrid service (see above).
 Jellyfin's Webhook plugin makes DMM pick up a change at once, as the [Jellyfin Webhook Plugin](#jellyfin-webhook-plugin) section describes.
 
+## Upgrading from an earlier v2 build
+
+The first start of this version converts the database to schema version 10, which keeps one record per torrent with what each of its files is a copy of, and logs "Migrated the database from schema v9 to v10".
+Before it changes anything, it saves a copy of the file beside it, named after the schema version the file had: `metadata.db.v9` for a v2 build with the web UI, which is `/data/metadata.db.v9` in the Docker volume.
+The step converts the whole file or none of it. When it fails, DMM does not start, says so in its log, and leaves the file at schema version 9 as it was; the next start runs the step again.
+When the copy cannot be written, for instance on a full disk, DMM does not start either and leaves the file as it was.
+A copy saved by an earlier start is kept. When the file has changed since then, say because you went back to the earlier build for a while, the next start saves it again as `metadata.db.v9.1`, then `.v9.2`, so the copy with the highest number is the newest.
+An earlier build refuses to start on the converted file, so the newest copy is the way back to it: stop DMM and move that copy into the file's place, rather than copy it. Nothing is lost by moving it, since a later start of this version saves the file again before it converts it.
+DMM never deletes a copy. Delete them yourself once this version runs as you want and you will not go back.
+Like the database, every copy holds the settings, with the tokens, keys and addresses.
+
 ## Upgrading from v1
 
 Copy `metadata.db` before you upgrade, and keep the copy.
-The first start of this version adds its tables to the file and stamps it with schema version 9, logging "The database had no schema version; it is now at schema v9", so the copy is the one record of the database as 1.x left it.
+The first start of this version adds its tables to the file and stamps it with schema version 10, logging "The database had no schema version; it is now at schema v10", so the copy is the one record of the database as 1.x left it.
+A 1.x file has no schema version, so DMM saves no copy of it itself.
 
 A v1 database opens under this version, and the upgrade itself removes nothing.
 DMM starts with no users and no lists, so the web UI shows setup.
@@ -538,13 +550,13 @@ This version reads only `DB_PATH`, `PORT`, `RUST_LOG`, `UI_ALLOWED_HOSTS`, `RESE
 An earlier v2 build synced users' Trakt watchlists and removed titles by Trakt's watch history.
 That integration is gone, and DMM never contacts Trakt.
 
-Copy `metadata.db` before you upgrade, and keep the copy.
-The first start of this version stamps the file with schema version 9 and logs "Migrated the database from schema v8 to v9" (or from the version your build had).
+Before it changes anything, the first start of this version saves a copy of `metadata.db` beside it as `metadata.db.v<N>`, where N is the schema version your build had (`metadata.db.v8` for one from 11 July 2026 on), as [Upgrading from an earlier v2 build](#upgrading-from-an-earlier-v2-build) describes.
+It then stamps the file with schema version 10 and logs "Migrated the database from schema v8 to v10" (or from the version your build had).
 A build that used Trakt then can't use the file: one from 11 July 2026 on (late schema v7, and v8) refuses to start on it, and an earlier one (schema v3 to early v7) takes it for a corrupt file, moves it to `metadata.db.corrupt` and starts with an empty database.
-The copy is the only way back to that build.
+The newest copy is the only way back to that build, so keep it.
 
 Your database may still hold the Trakt names that build stored, with their tokens, lists and watched episodes.
-This version does not read them, and leaves them in the file as they are.
+This version does not read them: the first start deletes them from the file, and the copy keeps them.
 Setup has no step for them: the library step's table decides who lists each title the library holds, and a title on a Trakt list that the library does not hold is not listed at all.
 Add such a title on the search page once setup is finished.
 What a user has watched comes from Jellyfin alone, for the users you link to a Jellyfin account.

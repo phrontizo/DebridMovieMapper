@@ -854,7 +854,7 @@ pub(crate) fn origin_text(entry: &ListEntry, whose: Whose) -> String {
     match entry.origin {
         EntryOrigin::Ui => "added here".to_string(),
         EntryOrigin::StartedWatching => format!("added when {who} started watching it"),
-        EntryOrigin::Trakt | EntryOrigin::Setup => "added when DMM was set up".to_string(),
+        EntryOrigin::Setup => "added when DMM was set up".to_string(),
         EntryOrigin::DirectAdd => "because it was added at the debrid service".to_string(),
     }
 }
@@ -2312,7 +2312,7 @@ mod tests {
             &f.sam,
             MediaType::Movie,
             3,
-            EntryOrigin::Trakt,
+            EntryOrigin::Setup,
             true,
         )
         .await;
@@ -3379,16 +3379,6 @@ mod tests {
             .contains("color: var(--text)"));
     }
 
-    /// Rule 59: an entry a Trakt setup carried over reads as one made at setup, for its own user
-    /// and for another.
-    #[test]
-    fn an_entry_from_trakt_reads_added_when_dmm_was_set_up() {
-        let e = entry(EntryOrigin::Trakt, NOV_2);
-        for whose in [Whose::Yours, Whose::Theirs] {
-            assert_eq!(origin_text(&e, whose), "added when DMM was set up");
-        }
-    }
-
     #[test]
     fn origin_and_progress_texts() {
         assert_eq!(
@@ -3421,11 +3411,6 @@ mod tests {
                 EntryOrigin::StartedWatching,
                 "added when you started watching it",
                 "added when they started watching it",
-            ),
-            (
-                EntryOrigin::Trakt,
-                "added when DMM was set up",
-                "added when DMM was set up",
             ),
             (
                 EntryOrigin::Setup,

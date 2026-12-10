@@ -23,7 +23,7 @@ The watchlist lifecycle removes a copy the user added like any other copy of its
 A mirror copy is removed with its title when the title leaves its last list: once it has been on no list for `REMOVAL_DELAY_SECS`, the reconcile job removes every copy of it, mirror and engine alike (`tasks::plan_reconcile_ops`, through the idle-gated `execute_remove`).
 A title on any list is never removed by the lifecycle, however much of it anyone has watched.
 A film with a multi-film copy is exempt as a whole, single-film copies included (a show's season pack is not such a copy, so a show held as one leaves like any other), and so is any title while a copy of it present in the provider listing has no persisted identification, since that copy might hold several films.
-A copy with `Manual` provenance (legacy records only) is removed with its title as well, and dedup, the upgrade engine and setup treat it like any other copy.
+A copy version 9 recorded with `Manual` provenance became one added directly at the step to schema v10, so it is removed with its title as well, and dedup, the upgrade engine and setup treat it like any other copy.
 `docs/design/watchlists.md` has the rules.
 A mirror copy can also be removed by the duplicate-dedup pass, where it competes on quality like any engine copy, by the upgrade engine superseding it with a better release, and by `observe`'s dead-status reap (`fail_and_reacquire`, Real-Debrid statuses only, not idle-gated since the torrent can't be streamed; a movie is replaced, a mirror show record is not).
 

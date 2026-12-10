@@ -693,17 +693,11 @@ mod tests {
         let name = "<script>alert(1)</script>";
         hold(&f.store, MediaType::Movie, 1).await;
         title(&f.store, MediaType::Movie, 1, name, None).await;
-        // An unmatched item's own name is escaped as well.
-        let meta = crate::vfs::MediaMetadata {
-            title: "<img src=x onerror=alert(2)>".into(),
-            year: None,
-            media_type: MediaType::Movie,
-            external_id: None,
-        };
-        f.store
-            .put_matches(vec![("id-u".into(), info(&hash(9), "u.mkv"), meta)])
-            .await
-            .unwrap();
+        // The name of a title the library holds with no record of the title, as its copy was
+        // identified, is escaped as well.
+        let mut held = record(MediaType::Movie, 9, crate::store::OwnedStatus::Verified);
+        held.request.metadata.title = "<img src=x onerror=alert(2)>".into();
+        f.store.put_owned(hash(9), held).await.unwrap();
         list(&f.store, &f.sam, MediaType::Movie, 1, false).await;
         let (_, body) = f.get("/ui/library").await;
         assert!(!body.contains(name), "{body}");
@@ -714,6 +708,35 @@ mod tests {
         assert!(!body.contains("<img src=x"), "{body}");
         assert!(
             body.contains("&lt;img src=x onerror=alert(2)&gt;"),
+            "{body}"
+        );
+    }
+
+    /// An unmatched item is named from its torrent's own name (`identification::fallback_metadata`),
+    /// and that name is escaped too.
+    #[tokio::test]
+    async fn an_unmatched_items_own_name_is_escaped() {
+        let f = fixture(None).await;
+        let listing = info(&hash(9), "Home <i>Video</i> Tape.mkv");
+        let shown = crate::identification::fallback_metadata(&listing).title;
+        assert!(
+            shown.contains("<i>"),
+            "the fallback keeps the markup: {shown}"
+        );
+        let unmatched = crate::vfs::MediaMetadata {
+            title: shown.clone(),
+            year: None,
+            media_type: MediaType::Movie,
+            external_id: None,
+        };
+        f.store
+            .put_matches(vec![("id-u".into(), listing, unmatched)])
+            .await
+            .unwrap();
+        let (_, body) = f.get("/ui/library").await;
+        assert!(!body.contains(&shown), "{body}");
+        assert!(
+            body.contains(&shown.replace('<', "&lt;").replace('>', "&gt;")),
             "{body}"
         );
     }

@@ -129,11 +129,6 @@ impl RunGate {
 pub struct MoveItem {
     pub hash: String,
     pub request: AcquireRequest,
-    #[serde(
-        rename = "provenance",
-        with = "crate::store::v9_provenance",
-        default = "crate::store::v9_provenance::missing"
-    )]
     pub origin: Origin,
     pub provides: Vec<(u32, u32)>,
     pub quality: Option<crate::release::QualitySummary>,
@@ -1224,10 +1219,11 @@ mod tests {
         assert_eq!(back.several_films_left, 0);
     }
 
-    /// A stored item keeps the version 9 shape: a `provenance` key and no `origin` key, and an
-    /// item written by an earlier build reads back as `Fetched` or `AddedDirectly` by its entries.
+    /// Rule 55: a stored item records its origin under its own name, and reads back with it; one
+    /// stored without an origin reads as added directly. A version 9 item's `provenance` is
+    /// converted by the schema step (`schema_v10::convert_move`).
     #[tokio::test]
-    async fn a_stored_item_keeps_writing_a_provenance_key() {
+    async fn a_stored_item_writes_its_origin() {
         let store = Store::in_memory();
         let state = MoveState {
             waiting: vec![
@@ -1249,22 +1245,19 @@ mod tests {
         let text: String = serde_json::from_slice(&row).unwrap();
         let raw: serde_json::Value = serde_json::from_str(&text).unwrap();
         for item in raw["waiting"].as_array().unwrap() {
-            assert!(item.get("origin").is_none(), "{item}");
+            assert!(item.get("provenance").is_none(), "{item}");
         }
-        assert_eq!(
-            raw["waiting"][0]["provenance"],
-            serde_json::json!({"entries": [{"Watchlist": {"user": ""}}]})
-        );
-        assert_eq!(
-            raw["waiting"][1]["provenance"],
-            serde_json::json!({"entries": []})
-        );
+        assert_eq!(raw["waiting"][0]["origin"], "Fetched");
+        assert_eq!(raw["waiting"][1]["origin"], "AddedDirectly");
+        let back = load_state(&store).await.unwrap().unwrap();
+        let origins: Vec<Origin> = back.waiting.iter().map(|i| i.origin).collect();
+        assert_eq!(origins, [Origin::Fetched, Origin::AddedDirectly]);
 
-        let legacy = r#"{"waiting":[
-            {"hash":"a","provenance":{"entries":[{"Watchlist":{"user":"u"}}]}},
-            {"hash":"b","provenance":{"entries":["Manual"]}},
+        let stored = r#"{"waiting":[
+            {"hash":"a","origin":"Fetched"},
+            {"hash":"b","origin":"AddedDirectly"},
             {"hash":"c"}]}"#;
-        store.set_ui_setting(MOVE_KEY, legacy.into()).await.unwrap();
+        store.set_ui_setting(MOVE_KEY, stored.into()).await.unwrap();
         let back = load_state(&store).await.unwrap().unwrap();
         let origins: Vec<Origin> = back.waiting.iter().map(|i| i.origin).collect();
         assert_eq!(
