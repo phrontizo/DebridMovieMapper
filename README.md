@@ -606,7 +606,6 @@ The engine works from DMM's own identification of each torrent, and nothing re-i
 Each pass covers every owned title (`UPGRADE_BUDGET_PER_TICK` can cap it), with these exceptions:
 
 - A title DMM is still settling waits. While one particular copy of it (the first by infohash) is still downloading or being checked, the whole title is skipped, so a show with one pending episode gets no upgrades until that episode settles.
-- Titles added through the removed `--acquire` command are never upgraded.
 - A title with nothing left in your account is skipped (see above) and takes no place under the cap.
 - A title with a copy being streamed is skipped for that pass and tried again on the next (see the end of this section).
 - A film with a copy that holds several films is never upgraded.
