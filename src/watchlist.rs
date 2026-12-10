@@ -421,8 +421,10 @@ pub async fn maintain_lists(store: &Store, now: u64) -> Result<usize, AppError> 
     Ok(planned + given)
 }
 
-/// Adds each of `titles`, the titles the account mirror found new to the library, to the
-/// designated user's list with origin [`EntryOrigin::DirectAdd`], unless the title is already on
+/// Adds each of `titles`, the titles new to the library that the torrents the account mirror
+/// recorded as added directly hold (every title of each, rule 26 of the design
+/// `docs/superpowers/specs/2026-12-08-torrent-holds-files-design.md`), to the designated user's
+/// list with origin [`EntryOrigin::DirectAdd`], unless the title is already on
 /// any user's list or has a leaving time. A title with a leaving time is one nobody lists, on its
 /// way out. A completed removal clears the leaving time in the same reconcile run, so a copy the
 /// user adds back after it does go on the list. It reads the lists through

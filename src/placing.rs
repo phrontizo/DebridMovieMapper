@@ -4,6 +4,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -56,11 +57,18 @@ pub enum Placing {
 /// them is placed on or beside: a known title as the record stores it (rule 8), a title a search
 /// found with no IMDB id or languages, and the title of `fetched` with the request's. A new file
 /// has no quality, and the caller gives it one.
+///
+/// `tmdb_down` is a circuit breaker the caller shares among its placings, as each failed search
+/// spends the whole TMDB retry budget: a search that fails sets it, and while it is set the placing
+/// gives [`Placing::TmdbUnavailable`] at the first group it would search, asking TMDB nothing. A
+/// placing that searches nothing still runs: one whose files are all known, the group of the file
+/// a fetch checked, and a weak file too small to be a film.
 pub async fn place_torrent(
     info: &TorrentInfo,
     fetched: Option<&AcquireRequest>,
     known: &Placed,
     tmdb: &TmdbClient,
+    tmdb_down: &AtomicBool,
 ) -> Placing {
     if info.files.is_empty() {
         return Placing::Done(known.clone());
@@ -90,13 +98,17 @@ pub async fn place_torrent(
         let title = match target {
             Some((req, checked)) if group.contains(&checked) => Some(HeldTitle::from_request(req)),
             _ if one_group => {
+                if tmdb_down.load(Ordering::Relaxed) {
+                    return Placing::TmdbUnavailable;
+                }
                 let (metadata, failed) = track_search_failures(identify_torrent(info, tmdb)).await;
                 if failed {
+                    tmdb_down.store(true, Ordering::Relaxed);
                     return Placing::TmdbUnavailable;
                 }
                 held_title(&metadata, fetched)
             }
-            _ => match identify_group(info, group, *search, &mut searched, tmdb).await {
+            _ => match identify_group(info, group, *search, &mut searched, tmdb, tmdb_down).await {
                 Identification::Identified(metadata) => held_title(&metadata, fetched),
                 Identification::NoMatch => None,
                 Identification::Unavailable => return Placing::TmdbUnavailable,
@@ -334,13 +346,16 @@ fn whole_name(name: &str) -> Option<SharedName> {
 /// [`identification_name`] (ruling 17); a smaller weak file not at all. On no match only the
 /// largest file's bare name is tried: the torrent's name would place the group on whatever the
 /// whole torrent is called. `searched` keeps what each name gave, by what [`clean_name`] reads
-/// from it and the show guess, so the torrent's groups search one name once.
+/// from it and the show guess, so the torrent's groups search one name once. A name it would
+/// search while `tmdb_down` is set gives [`Identification::Unavailable`] unasked, and a search
+/// that fails sets it ([`place_torrent`]).
 async fn identify_group(
     info: &TorrentInfo,
     group: &[usize],
     search: Search,
     searched: &mut HashMap<(TitleKey, bool), Identification>,
     tmdb: &TmdbClient,
+    tmdb_down: &AtomicBool,
 ) -> Identification {
     let group_files: Vec<TorrentFile> = group.iter().map(|&i| info.files[i].clone()).collect();
     let Some(largest) = group_files.iter().max_by_key(|f| f.bytes) else {
@@ -362,7 +377,13 @@ async fn identify_group(
         let found = match searched.get(&read) {
             Some(found) => found.clone(),
             None => {
+                if tmdb_down.load(Ordering::Relaxed) {
+                    return Identification::Unavailable;
+                }
                 let found = identify_name(&name, &group_files, tmdb).await;
+                if matches!(found, Identification::Unavailable) {
+                    tmdb_down.store(true, Ordering::Relaxed);
+                }
                 searched.insert(read, found.clone());
                 found
             }
@@ -635,7 +656,7 @@ mod tests {
 
     /// The files of `info` placed with nothing placed before and nothing fetched.
     async fn placed(info: &TorrentInfo, tmdb: &TmdbClient) -> Placed {
-        match place_torrent(info, None, &nothing_placed(), tmdb).await {
+        match place_torrent(info, None, &nothing_placed(), tmdb, &AtomicBool::new(false)).await {
             Placing::Done(placed) => placed,
             Placing::TmdbUnavailable => panic!("{}: a TMDB search failed", info.filename),
         }
@@ -1103,7 +1124,14 @@ mod tests {
         let wanted = request(MediaKind::Movie, 10193, "Toy Story 3", "2010", None);
         assert_eq!(target_path(&set, &wanted).as_deref(), Some(THIRD));
         assert_eq!(
-            place_torrent(&set, Some(&wanted), &nothing_placed(), &tmdb).await,
+            place_torrent(
+                &set,
+                Some(&wanted),
+                &nothing_placed(),
+                &tmdb,
+                &AtomicBool::new(false)
+            )
+            .await,
             Placing::Done(Placed {
                 titles: vec![HeldTitle::from_request(&wanted)],
                 files: vec![
@@ -1130,7 +1158,7 @@ mod tests {
         let set = torrent("Toy.Story.Collection", &[(SECOND, 9 * GB), (THIRD, 7 * GB)]);
         assert_eq!(target_path(&set, &wanted).as_deref(), Some(THIRD));
         assert_eq!(
-            place_torrent(&set, Some(&wanted), &known, &tmdb).await,
+            place_torrent(&set, Some(&wanted), &known, &tmdb, &AtomicBool::new(false)).await,
             Placing::Done(Placed {
                 titles: known.titles.clone(),
                 files: vec![
@@ -1157,7 +1185,7 @@ mod tests {
         let info = torrent("Toy.Story.3", &[(HD, 7 * GB), (UHD, 20 * GB)]);
         assert_eq!(target_path(&info, &wanted).as_deref(), Some(UHD));
         assert_eq!(
-            place_torrent(&info, Some(&wanted), &known, &tmdb).await,
+            place_torrent(&info, Some(&wanted), &known, &tmdb, &AtomicBool::new(false)).await,
             Placing::Done(Placed {
                 titles: known.titles.clone(),
                 files: vec![
@@ -1832,7 +1860,14 @@ mod tests {
             )],
         );
         assert_eq!(
-            place_torrent(&misnamed, Some(&wanted), &nothing_placed(), &tmdb).await,
+            place_torrent(
+                &misnamed,
+                Some(&wanted),
+                &nothing_placed(),
+                &tmdb,
+                &AtomicBool::new(false)
+            )
+            .await,
             Placing::Done(Placed {
                 titles: vec![HeldTitle::from_request(&wanted)],
                 files: vec![film_file(
@@ -1854,7 +1889,14 @@ mod tests {
             ],
         );
         assert_eq!(
-            place_torrent(&pack, Some(&wanted), &nothing_placed(), &tmdb).await,
+            place_torrent(
+                &pack,
+                Some(&wanted),
+                &nothing_placed(),
+                &tmdb,
+                &AtomicBool::new(false)
+            )
+            .await,
             Placing::Done(Placed {
                 titles: vec![HeldTitle::from_request(&wanted)],
                 files: vec![
@@ -1885,7 +1927,14 @@ mod tests {
             ],
         );
         assert_eq!(
-            place_torrent(&set, Some(&wanted), &nothing_placed(), &tmdb).await,
+            place_torrent(
+                &set,
+                Some(&wanted),
+                &nothing_placed(),
+                &tmdb,
+                &AtomicBool::new(false)
+            )
+            .await,
             Placing::Done(Placed {
                 titles: vec![skyfall(), HeldTitle::from_request(&wanted)],
                 files: vec![
@@ -1918,7 +1967,14 @@ mod tests {
         );
         assert_eq!(name_groups(&set).len(), 2);
         assert_eq!(
-            place_torrent(&set, None, &nothing_placed(), &tmdb).await,
+            place_torrent(
+                &set,
+                None,
+                &nothing_placed(),
+                &tmdb,
+                &AtomicBool::new(false)
+            )
+            .await,
             Placing::TmdbUnavailable
         );
         // The first group was identified before the second one's search failed.
@@ -1933,8 +1989,53 @@ mod tests {
             )],
         );
         assert_eq!(
-            place_torrent(&one, None, &nothing_placed(), &tmdb).await,
+            place_torrent(
+                &one,
+                None,
+                &nothing_placed(),
+                &tmdb,
+                &AtomicBool::new(false)
+            )
+            .await,
             Placing::TmdbUnavailable
+        );
+    }
+
+    /// Rule 15 with the circuit breaker a caller shares among its placings, in a torrent of several
+    /// groups: while it is set, the first group that needs a search makes the whole placing
+    /// `TmdbUnavailable` and TMDB is not asked, and a search that fails in a later group sets it.
+    #[tokio::test]
+    async fn the_breaker_stops_and_is_set_by_the_groups_of_a_set() {
+        let (server, tmdb) = tmdb(&[SKYFALL], &["Quantum of Solace"]).await;
+        let set = torrent(
+            "Bond.Collection",
+            &[
+                ("Bond.Collection/Skyfall.2012.1080p.mkv", 9 * GB),
+                ("Bond.Collection/Quantum.of.Solace.2008.1080p.mkv", 7 * GB),
+            ],
+        );
+        assert_eq!(name_groups(&set).len(), 2);
+
+        let down = AtomicBool::new(true);
+        assert_eq!(
+            place_torrent(&set, None, &nothing_placed(), &tmdb, &down).await,
+            Placing::TmdbUnavailable
+        );
+        assert_eq!(
+            searches(&server),
+            Vec::<String>::new(),
+            "TMDB was not asked"
+        );
+
+        let down = AtomicBool::new(false);
+        assert_eq!(
+            place_torrent(&set, None, &nothing_placed(), &tmdb, &down).await,
+            Placing::TmdbUnavailable
+        );
+        assert!(searches(&server).contains(&"Quantum of Solace".to_string()));
+        assert!(
+            down.load(Ordering::Relaxed),
+            "the second group's failed search sets the breaker"
         );
     }
 
@@ -1959,7 +2060,7 @@ mod tests {
         };
 
         assert_eq!(
-            place_torrent(&info, None, &known, &tmdb).await,
+            place_torrent(&info, None, &known, &tmdb, &AtomicBool::new(false)).await,
             Placing::Done(known.clone())
         );
         assert_eq!(searches(&server), Vec::<String>::new());
@@ -1980,7 +2081,7 @@ mod tests {
         };
 
         assert_eq!(
-            place_torrent(&lapsed, None, &known, &tmdb).await,
+            place_torrent(&lapsed, None, &known, &tmdb, &AtomicBool::new(false)).await,
             Placing::Done(known.clone())
         );
         assert_eq!(searches(&server), Vec::<String>::new());
@@ -2007,14 +2108,14 @@ mod tests {
             file.selected = 0;
         }
         assert_eq!(
-            place_torrent(&unselected, None, &known, &tmdb).await,
+            place_torrent(&unselected, None, &known, &tmdb, &AtomicBool::new(false)).await,
             Placing::Done(known.clone())
         );
 
         // One of the two can be served and the other cannot: both stay.
         unselected.files[0].selected = 1;
         assert_eq!(
-            place_torrent(&unselected, None, &known, &tmdb).await,
+            place_torrent(&unselected, None, &known, &tmdb, &AtomicBool::new(false)).await,
             Placing::Done(known.clone())
         );
         assert_eq!(searches(&server), Vec::<String>::new());
@@ -2047,7 +2148,7 @@ mod tests {
             &[(PACK_E01, 1_200_000_000), (PACK_E03, 1_300_000_000)],
         );
         assert_eq!(
-            place_torrent(&info, None, &known, &tmdb).await,
+            place_torrent(&info, None, &known, &tmdb, &AtomicBool::new(false)).await,
             Placing::Done(Placed {
                 titles: vec![stored_show(11, "Some Show", "2019")],
                 files: vec![first, episode_file(PACK_E03, 1_300_000_000, 11, &[(1, 3)])],
@@ -2070,7 +2171,7 @@ mod tests {
         for (new, bytes) in [(SD, 3 * GB), (UHD, 20 * GB)] {
             let info = torrent("Skyfall.2012", &[(HD, 9 * GB), (new, bytes)]);
             assert_eq!(
-                place_torrent(&info, None, &known, &tmdb).await,
+                place_torrent(&info, None, &known, &tmdb, &AtomicBool::new(false)).await,
                 Placing::Done(Placed {
                     titles: known.titles.clone(),
                     files: vec![
@@ -2111,7 +2212,7 @@ mod tests {
         let mut files = known.files.clone();
         files.push(film_file(BOND_CASINO, 8 * GB, 36557));
         assert_eq!(
-            place_torrent(&info, None, &known, &tmdb).await,
+            place_torrent(&info, None, &known, &tmdb, &AtomicBool::new(false)).await,
             Placing::Done(Placed { titles, files })
         );
         let searched = searches(&server);
@@ -2145,7 +2246,7 @@ mod tests {
         let mut files = known.files.clone();
         files.push(film_file(EXTRA_FILM, 9 * GB, 37724));
         assert_eq!(
-            place_torrent(&info, None, &known, &tmdb).await,
+            place_torrent(&info, None, &known, &tmdb, &AtomicBool::new(false)).await,
             Placing::Done(Placed {
                 titles: vec![stored_show(11, "Some Show", "2019"), skyfall()],
                 files,

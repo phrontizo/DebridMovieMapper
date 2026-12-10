@@ -51,7 +51,8 @@ A smaller file of a film, shown beside the film's copy, does not count, and nor 
 ## The per-title view
 
 `copy_of` is the torrent as a copy of one title it holds (rule 5), in the shape of an `OwnedRecord`.
-Its request is built from the `HeldTitle`, with `tmdb:<id>` as the external id, and with the season and episode of `fetched_for` when that names the same title.
+Its request is built from the `HeldTitle`, with `tmdb:<id>` as the external id, and with the season and episode of `fetched_for` when that names the same title (`request_for`).
+The scan places a fetched torrent's files with the same request, which `request_for` gives whether the record counts or not, so placing and `observe` pick the same checked file (rule 34).
 Its `provides` is `episodes_of` for a show and empty for a film, and its quality is `quality_of`.
 It has the record's origin, time of recording and status.
 `copy_of` gives nothing for a title the record does not hold, nor for a record that does not count.

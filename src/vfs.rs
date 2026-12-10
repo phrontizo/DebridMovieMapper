@@ -2227,10 +2227,9 @@ fn is_aspect_ratio(s: &str, season: &regex::Match<'_>) -> bool {
 }
 
 /// Map a torrent's SELECTED video files to `(season, episode, file_path)` by their episode codes
-/// ([`parse_se_all`]: the `SxxEyy`, `NxM`, separated and dash-concatenated forms). `pub(crate)` for
-/// the account mirror (`tasks::record_mirror_owned`) and `tasks::backfill_owned_provides`, which
-/// read episode codes only. `observe` and the upgrade engine's staging sites read
-/// [`show_episode_files`], which adds the code-less mapping.
+/// ([`parse_se_all`]: the `SxxEyy`, `NxM`, separated and dash-concatenated forms), episode codes
+/// only. `observe` and the upgrade engine's staging sites read [`show_episode_files`], which adds
+/// the code-less mapping.
 ///
 /// Each episode appears once, from the FIRST file (in provider file order) that carries it: a pack
 /// holding one episode twice (per-language folders, two resolutions) is title-checked and probed on

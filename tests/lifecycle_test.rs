@@ -761,12 +761,14 @@ async fn run_watchlist(kind: ProviderKind, provider_token: String, label: &str) 
             titles: Vec::new(),
             files: Vec::new(),
         };
-        let placed = match place_torrent(&infos[0], Some(&request), &unread, &tmdb).await {
-            Placing::Done(placed) => placed,
-            Placing::TmdbUnavailable => {
-                panic!("[{label}] placing Sintel's copy {hash} asked TMDB, which failed")
-            }
-        };
+        let tmdb_down = std::sync::atomic::AtomicBool::new(false);
+        let placed =
+            match place_torrent(&infos[0], Some(&request), &unread, &tmdb, &tmdb_down).await {
+                Placing::Done(placed) => placed,
+                Placing::TmdbUnavailable => {
+                    panic!("[{label}] placing Sintel's copy {hash} asked TMDB, which failed")
+                }
+            };
         assert!(
             placed
                 .files

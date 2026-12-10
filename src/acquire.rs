@@ -3863,7 +3863,7 @@ mod tests {
             &st,
             &tmdb,
             &prefs(),
-            &[(info, meta())],
+            &crate::tasks::test_support::shown_as_identified(vec![(info, meta())]),
             crate::now_unix_secs(),
             &|| false,
         )

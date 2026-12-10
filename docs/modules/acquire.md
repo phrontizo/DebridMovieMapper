@@ -57,7 +57,7 @@ A part of a total (`Doc.2of4.mkv`) is also mapped in season 1 when nothing names
 If a mapped episode is also named by another selected video file, no code-less file is mapped.
 Such a file is title-checked on its path, and the release is verified with `provides` listing every episode its files map to and a slot on the requested episode's file.
 Still rejected as `EpisodeMissing` after `ACQUIRE_DEAD_TIMEOUT_SECS`, even mid-download: a multi-file pack of absolute numbers with no explicit season, an absolute number past season 1, and a pack whose code-less file names an episode another file also names.
-The account mirror and `backfill_owned_provides` still read episode codes only.
+The scan places the files of every torrent, a hand-added one included, with the code-less mapping too (`schema_v10::show_placements`, rule 12).
 Dedup (`holds_codeless_video`, and its coverage check through `tasks::accounted_codeless_files`), the upgrade engine's staging sites and the VFS selection gate read the code-less mapping too (see `docs/modules/tasks.md`).
 `TmdbTitleValidator` identifies the file by its name, or, when the name carries no title of its own (`identification::names_a_title`: `E09 - Title.mkv`, `S01E05.mkv`, `05.mkv`), by the nearest enclosing directory that names one (season, part and disc folders are skipped, and so are `Series N`, `Staffel N` and other season-folder spellings), else the torrent name, which `TitleValidator::validate` and `AcquisitionEngine::validate_title` take (`acquire::torrent_name_of`: `filename`, else `original_filename`).
 The rule is `identification::identification_name`, which `identification::identify_torrent` uses too.

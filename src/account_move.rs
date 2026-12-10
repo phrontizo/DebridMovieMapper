@@ -2663,10 +2663,10 @@ mod tests {
             &store,
             &app.tmdb_client,
             &app.config.get().acquisition.prefs,
-            &[(
+            &crate::tasks::test_support::shown_as_identified(vec![(
                 film_info("held"),
                 owned(MediaKind::Movie, 3, None, &[]).request.metadata,
-            )],
+            )]),
             crate::now_unix_secs(),
             &|| false,
         )

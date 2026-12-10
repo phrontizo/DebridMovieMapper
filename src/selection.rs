@@ -16,7 +16,6 @@ use crate::rd_client::TorrentInfo;
 use crate::read_activity::ReadActivity;
 use crate::store::{OwnedRecord, OwnedStatus, SelectionEntry, Store};
 use crate::torrents::{FileRecord, Placement, TorrentRecord};
-use crate::vfs::MediaMetadata;
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -676,20 +675,21 @@ pub(crate) fn parse_slot(slot: &str) -> Option<SlotKey> {
 /// only while the slot is still absent ([`Store::create_selection_if_absent`]), a repoint only while
 /// the slot still holds what was planned from ([`Store::repoint_selection_if`]), so a slot the
 /// upgrade engine or `observe` wrote, or dedup cleared, since the plan is left alone. Torrents hidden
-/// by repair are not candidates, and a wholesale-empty listing plans nothing. Returns how many slots
-/// were created or moved; the VFS shows the change on the next scan tick.
+/// by repair are not candidates, and a wholesale-empty listing plans nothing. `current` is what the
+/// scan tick shows, of which only each torrent's listing is read. Returns how many slots were
+/// created or moved; the VFS shows the change on the next scan tick.
 pub async fn repoint_to_better_copies(
     store: &Store,
     read_activity: &ReadActivity,
     idle_window: Duration,
     hidden_ids: &HashSet<String>,
-    current: &[(TorrentInfo, MediaMetadata)],
+    current: &[crate::vfs::ShownTorrent],
     rules: RepointRules,
     prefs: &crate::config::QualityPrefs,
 ) -> usize {
     let present: Vec<&TorrentInfo> = current
         .iter()
-        .map(|(info, _)| info)
+        .map(|shown| &shown.info)
         .filter(|info| !hidden_ids.contains(&info.id))
         .collect();
     if present.is_empty() {
@@ -1640,7 +1640,7 @@ mod tests {
     }
 
     /// A two-copy show where the better copy holds no slot, as the executor tests' fixture.
-    async fn better_copy_fixture() -> (Store, Vec<(TorrentInfo, MediaMetadata)>) {
+    async fn better_copy_fixture() -> (Store, Vec<crate::vfs::ShownTorrent>) {
         let store = Store::in_memory();
         let meta = rec(MediaKind::Series, 7, vec![], None).request.metadata;
         let mut pack = info("pack", &[("Show.S01E01.BluRay.mkv", 1)]);
@@ -1671,7 +1671,13 @@ mod tests {
             .put_selection(episode_slot(7, 1, 1), sel("pack", "Show.S01E01.BluRay.mkv"))
             .await
             .unwrap();
-        (store, vec![(pack, meta.clone()), (remux, meta)])
+        (
+            store,
+            crate::tasks::test_support::shown_as_identified(vec![
+                (pack, meta.clone()),
+                (remux, meta),
+            ]),
+        )
     }
 
     #[tokio::test]

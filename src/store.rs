@@ -795,15 +795,15 @@ pub struct OwnedRecord {
     pub added_at: u64,
     pub status: OwnedStatus,
     /// (season, episode) pairs this hash supplies. Single-episode ⇒ one pair; season pack ⇒ the
-    /// full set; movie ⇒ empty. Written by `observe` (from the resolved files), by the account
-    /// mirror and `tasks::backfill_owned_provides` (via [`Store::set_provides_if_empty`]), and by
-    /// the upgrade engine's `record_staged`; a `Pending` acquisition lists only the requested
+    /// full set; movie ⇒ empty. Written by `observe` (from the resolved files) and by the upgrade
+    /// engine's `record_staged`, and given by the episodes the scan places a torrent's files on;
+    /// a `Pending` acquisition lists only the requested
     /// episode until `observe` records the full set. The union across a show's hashes is the
     /// show's owned-episode set (kills season-pack churn). On a SHOW record an EMPTY set means
     /// coverage UNKNOWN, not "supplies nothing": a mirror record whose file names `parse_se_all`
     /// could not decode. `acquire::supplies_request` treats such a copy as covering, dedup never
-    /// removes it, and `set_provides_if_empty` fills it once its files decode. A record whose
-    /// files are read gives the episodes its files are placed on, sorted.
+    /// removes it, and the scan places its files once it reads them. A record whose files are
+    /// read gives the episodes its files are placed on, sorted.
     #[serde(default)]
     pub provides: Vec<(u32, u32)>,
     /// Quality snapshot of the chosen release, for upgrade comparison. `None` on pre-SP3 records and
@@ -2667,6 +2667,100 @@ impl Store {
         })
         .await;
         Self::flatten_join(result)
+    }
+
+    /// Place the files of the torrent `hash`, whose record holds them unread (rules 6, 13 and 50),
+    /// as `placed` places them, in one read-modify-write transaction. The record takes `placed`'s
+    /// titles, a title it held keeping what the record stores of it (its IMDB id and languages),
+    /// and its files are read. When the record held a quality for its one title, each file that
+    /// gives the copy of that title its quality ([`TorrentRecord::quality_files`]) takes it, so the
+    /// copy keeps the quality its fetch or the schema step recorded; otherwise the copies keep the
+    /// quality `placed` gives them. How the torrent arrived, its status, `fetched_for` and
+    /// `shown_only` stay as they are. Returns whether it wrote: `false` when there is no record or
+    /// its files are read already.
+    pub async fn place_unread(
+        &self,
+        hash: String,
+        placed: crate::torrents::Placed,
+    ) -> Result<bool, AppError> {
+        self.update_torrent(hash, move |rec| {
+            let Files::Unread { quality, .. } = &rec.files else {
+                return false;
+            };
+            let held = match (rec.titles.as_slice(), quality) {
+                ([only], Some(quality)) => Some((only.kind, only.tmdb_id, quality.clone())),
+                _ => None,
+            };
+            let crate::torrents::Placed { titles, files } = placed;
+            rec.titles = titles
+                .into_iter()
+                .map(|title| {
+                    rec.titles
+                        .iter()
+                        .find(|t| t.kind == title.kind && t.tmdb_id == title.tmdb_id)
+                        .cloned()
+                        .unwrap_or(title)
+                })
+                .collect();
+            rec.files = Files::Read(files);
+            if let Some((kind, tmdb_id, quality)) = held {
+                let copies = rec.quality_files(kind, tmdb_id);
+                if let Files::Read(files) = &mut rec.files {
+                    for i in copies {
+                        files[i].quality = Some(quality.clone());
+                    }
+                }
+            }
+            true
+        })
+        .await
+    }
+
+    /// Write into the record of the torrent `hash`, whose files are read, what placing its file
+    /// list read again under rule 16 gave (`placed`), in one read-modify-write transaction against
+    /// the record as it is then. `placed` was worked out from an earlier read of the record, so a
+    /// file it holds that the record still holds keeps the record's `FileRecord`, and a title both
+    /// hold keeps what the record stores of it: a quality or a language written since that read
+    /// survives, and only the files and titles the re-read added or dropped change. Returns whether
+    /// it wrote: `false` when there is no record, its files are unread, or nothing changed.
+    pub async fn replace_files(
+        &self,
+        hash: String,
+        placed: crate::torrents::Placed,
+    ) -> Result<bool, AppError> {
+        self.update_torrent(hash, move |rec| {
+            let Files::Read(stored) = &rec.files else {
+                return false;
+            };
+            let crate::torrents::Placed { titles, files } = placed;
+            let files: Vec<crate::torrents::FileRecord> = files
+                .into_iter()
+                .map(|file| {
+                    stored
+                        .iter()
+                        .find(|s| s.path == file.path)
+                        .cloned()
+                        .unwrap_or(file)
+                })
+                .collect();
+            let titles: Vec<HeldTitle> = titles
+                .into_iter()
+                .map(|title| {
+                    rec.titles
+                        .iter()
+                        .find(|t| t.kind == title.kind && t.tmdb_id == title.tmdb_id)
+                        .cloned()
+                        .unwrap_or(title)
+                })
+                .collect();
+            if files == *stored && titles == rec.titles {
+                return false;
+            }
+            rec.titles = titles;
+            rec.files = Files::Read(files);
+            true
+        })
+        .await
     }
 
     // ── the per-title calls, over the records ─────────────────────────────────
@@ -7339,6 +7433,77 @@ mod tests {
             .unwrap());
         assert_eq!(store.get_torrent("unset".into()).await, Some(unset));
         assert_eq!(store.get_torrent("set".into()).await, Some(set));
+    }
+
+    /// Rule 16: `replace_files` writes what a re-read of the file list gave over what the record
+    /// holds when it writes, not over what the scan read before it placed the files. A quality and
+    /// a title's languages written in between survive, and only the files and titles the re-read
+    /// adds or drops change.
+    #[tokio::test]
+    async fn replace_files_keeps_what_was_written_since_the_scan_read_the_record() {
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        let store = Store::in_memory();
+        let skyfall = FileRecord {
+            quality: Some(quality_at(0, 6_000)),
+            ..film_file("Bond/Skyfall.mkv", 9 * GB, 37724)
+        };
+        let gone = film_file("Bond/Gone.mkv", 2 * GB, 646);
+        let read = added_directly(
+            vec![film(37724, "Skyfall", "2012"), film(646, "Dr. No", "1962")],
+            vec![skyfall.clone(), gone],
+        );
+        store.put_torrent("h".into(), read).await.unwrap();
+
+        // The scan reads the record; the re-read lists a new film and no longer the old one.
+        let known = store
+            .get_torrent("h".into())
+            .await
+            .unwrap()
+            .placed()
+            .unwrap();
+        let quantum = FileRecord {
+            quality: Some(quality_at(720, 3_000)),
+            ..film_file("Bond/Quantum.mkv", 4 * GB, 10764)
+        };
+        let placed = crate::torrents::Placed {
+            titles: vec![
+                known.titles[0].clone(),
+                film(10764, "Quantum of Solace", "2008"),
+            ],
+            files: vec![known.files[0].clone(), quantum.clone()],
+        };
+        // Meanwhile the quality backfill heals Skyfall's copy, and the upgrade pass fills its
+        // languages.
+        assert!(store
+            .replace_quality_if_eq("h".into(), quality_at(0, 6_000), quality_at(1080, 6_000))
+            .await
+            .unwrap());
+        assert!(store
+            .backfill_title_languages_if_unset("h".into(), Some("en".into()), vec!["en".into()])
+            .await
+            .unwrap());
+
+        assert!(store.replace_files("h".into(), placed).await.unwrap());
+        let rec = store.get_torrent("h".into()).await.unwrap();
+        assert_eq!(
+            rec.files,
+            Files::Read(vec![
+                FileRecord {
+                    quality: Some(quality_at(1080, 6_000)),
+                    ..skyfall
+                },
+                quantum,
+            ])
+        );
+        let titles: Vec<(u64, Option<Vec<String>>)> = rec
+            .titles
+            .iter()
+            .map(|t| (t.tmdb_id, t.spoken_languages.clone()))
+            .collect();
+        assert_eq!(
+            titles,
+            vec![(37724, Some(vec!["en".to_string()])), (10764, None)]
+        );
     }
 
     #[tokio::test]

@@ -305,22 +305,8 @@ impl TorrentRecord {
         if !self.counts() {
             return None;
         }
-        let title = self.titles.iter().find(|t| t.is(kind, tmdb_id))?;
-        let (season, episode) = match self.fetched_for {
-            Some(f) if f.kind == kind && f.tmdb_id == tmdb_id => (f.season, f.episode),
-            _ => (None, None),
-        };
         Some(OwnedRecord {
-            request: AcquireRequest {
-                imdb_id: title.imdb_id.clone(),
-                tmdb_id,
-                kind,
-                season,
-                episode,
-                original_language: title.original_language.clone(),
-                spoken_languages: title.spoken_languages.clone(),
-                metadata: title.metadata(),
-            },
+            request: self.request_for(kind, tmdb_id)?,
             origin: self.origin,
             added_at: self.added_at,
             status: self.status,
@@ -329,6 +315,29 @@ impl TorrentRecord {
                 MediaKind::Series => self.episodes_of(tmdb_id),
             },
             quality: self.quality_of(kind, tmdb_id).cloned(),
+        })
+    }
+
+    /// The request for a title it holds, with the IMDB id and languages it holds for the title,
+    /// naming the season and episode of [`fetched_for`](Self::fetched_for) when that names the
+    /// same title: the request of [`copy_of`](Self::copy_of), and the one the scan places a
+    /// fetched torrent's files for, so both pick the same checked file (rule 34). Whether the
+    /// record counts plays no part. `None` when it does not hold the title.
+    pub(crate) fn request_for(&self, kind: MediaKind, tmdb_id: u64) -> Option<AcquireRequest> {
+        let title = self.titles.iter().find(|t| t.is(kind, tmdb_id))?;
+        let (season, episode) = match self.fetched_for {
+            Some(f) if f.kind == kind && f.tmdb_id == tmdb_id => (f.season, f.episode),
+            _ => (None, None),
+        };
+        Some(AcquireRequest {
+            imdb_id: title.imdb_id.clone(),
+            tmdb_id,
+            kind,
+            season,
+            episode,
+            original_language: title.original_language.clone(),
+            spoken_languages: title.spoken_languages.clone(),
+            metadata: title.metadata(),
         })
     }
 
@@ -1012,6 +1021,44 @@ mod tests {
         assert!(copies(&[("abc".to_string(), rec.clone())]).is_empty());
         // The tree still shows it.
         assert_eq!(rec.placed().map(|p| p.files.len()), Some(1));
+    }
+
+    /// A record that is only shown still names the request its files are placed for, the one its
+    /// copy gives once it counts.
+    #[test]
+    fn a_record_that_is_only_shown_still_names_its_request() {
+        let bb = show(1396, "Breaking Bad", "2008");
+        let fetched_bb = TorrentRecord {
+            fetched_for: Some(FetchedFor {
+                kind: MediaKind::Series,
+                tmdb_id: 1396,
+                season: Some(1),
+                episode: Some(2),
+            }),
+            ..fetched(
+                &bb,
+                vec![bb.clone()],
+                vec![episode_file("BB/S01E02.mkv", 2_000, 1396, &[(1, 2)])],
+            )
+        };
+        let shown = TorrentRecord {
+            shown_only: true,
+            ..fetched_bb.clone()
+        };
+        let request = shown
+            .request_for(MediaKind::Series, 1396)
+            .expect("a request");
+        assert_eq!((request.season, request.episode), (Some(1), Some(2)));
+        assert_eq!(request.imdb_id, bb.imdb_id);
+        assert_eq!(request.original_language, bb.original_language);
+        assert_eq!(request.metadata, bb.metadata());
+        assert!(shown.copy_of(MediaKind::Series, 1396).is_none());
+        let counted = fetched_bb.copy_of(MediaKind::Series, 1396).unwrap().request;
+        assert_eq!(
+            serde_json::to_value(&counted).unwrap(),
+            serde_json::to_value(&request).unwrap()
+        );
+        assert!(shown.request_for(MediaKind::Movie, 1396).is_none());
     }
 
     /// Rule 7: a torrent of which DMM could place no file has a record, and the tree shows it, but

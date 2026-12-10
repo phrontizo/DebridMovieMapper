@@ -1,15 +1,15 @@
 use crate::acquire::AcquisitionEngine;
 use crate::app_state::AppState;
 use crate::error::AppError;
-use crate::identification::identify_torrent;
+use crate::placing::Placing;
 use crate::provider::DebridProvider;
 use crate::rd_client::Torrent;
 use crate::repair::RepairManager;
 use crate::scraper::MediaKind;
 use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus, Store};
 use crate::tmdb_client::TmdbClient;
-use crate::torrents::Origin;
-use crate::vfs::{DebridVfs, MediaMetadata, MediaType};
+use crate::torrents::{Files, HeldTitle, Origin, Placed, TorrentRecord};
+use crate::vfs::{DebridVfs, MediaMetadata, MediaType, ShownTorrent};
 use crate::wanted::Lister;
 use futures_util::StreamExt;
 use std::collections::HashMap;
@@ -19,53 +19,21 @@ use std::time::Duration;
 use tokio::sync::RwLock;
 use tracing::{debug, error, info, warn};
 
-/// Resolve a torrent's metadata: an authoritative `hash -> MediaMetadata` (recorded by the
-/// acquisition engine for content we chose) wins over filename-based TMDB identification.
-/// The hash is lowercased to match the engine's lowercased keys. Also reports whether a TMDB search
-/// FAILED during the identification (see [`identification_is_cacheable`]).
-async fn resolve_metadata(
-    store: &Store,
-    tmdb_client: &TmdbClient,
-    info: &crate::rd_client::TorrentInfo,
-) -> (MediaMetadata, bool) {
-    match store
-        .authoritative_meta(info.hash.to_ascii_lowercase())
-        .await
-    {
-        Some(m) => (m, false),
-        None => {
-            crate::tmdb_client::track_search_failures(identify_torrent(info, tmdb_client)).await
-        }
-    }
-}
-
-/// Whether an identification may be cached (persisted, and remembered for the session): unless a
-/// TMDB search FAILED during it (an outage, not "no match"). A failed search always yields the
-/// unidentified fallback (`external_id: None`; `identify_name` gives no verdict once one fails), and
-/// caching that would leave the torrent unidentified for as long as it stays listed (nothing
-/// re-identifies a cached match), so the account mirror would never record it as owned and the
-/// reconciler could acquire a duplicate. It is shown under its fallback title and identified again
-/// after [`TMDB_RETRY_AFTER`]. A genuine no-match is cached like any identification.
-fn identification_is_cacheable(tmdb_failed: bool) -> bool {
-    !tmdb_failed
-}
-
-/// How long a torrent left unidentified by a TMDB outage waits before it is identified again. Every
-/// attempt during an outage spends the TMDB retry budget (~2.5 min per search stage), so retrying it
-/// on every scan tick would stall the scan loop for the length of the outage. Within one tick, the
-/// first such failure also stops the tick's other file-less refreshes and identifications from
-/// trying TMDB ([`resolve_metadata_unless_tmdb_down`]), so a tick costs one retry budget however
-/// many are due. A file-less torrent whose files are back but that TMDB could not identify waits
-/// this long too ([`refresh_fileless_infos`]).
+/// How long a torrent whose files a TMDB outage left unplaced waits before they are placed again
+/// (rule 15). Every attempt during an outage spends the TMDB retry budget (~2.5 min per search
+/// stage), so retrying it on every scan tick would stall the scan loop for the length of the
+/// outage. Within one tick, the first such failure also stops the tick's other placings from
+/// asking TMDB (the breaker [`crate::placing::place_torrent`] takes), so a tick costs one retry
+/// budget however many are due. A torrent whose files are back after it listed none, but that
+/// TMDB could not place, waits this long too ([`refresh_fileless_infos`]).
 const TMDB_RETRY_AFTER: Duration = Duration::from_secs(15 * 60);
 
 /// How long the scan loop waits, after a fetch that still found none, before asking the provider
-/// again for the files of a `downloaded` torrent whose cached identification lists no emittable
-/// video file (see `scan_tick`). TorBox can report a finished torrent with no files (a lapsed
-/// entry, or a transient `files: null`), and the identification is otherwise fetched once per
-/// torrent id and kept for good, so the torrent would stay out of the VFS, and out of the account
-/// mirror, after its files came back. An hour keeps an account of genuinely lapsed entries to a few
-/// requests a minute.
+/// again for the files of a `downloaded` torrent whose cached listing shows no emittable video file
+/// (see `scan_tick`). TorBox can report a finished torrent with no files (a lapsed entry, or a
+/// transient `files: null`), and the listing is otherwise fetched once per torrent id and kept for
+/// good, so the torrent's files would never be placed or shown after they came back. An hour keeps
+/// an account of genuinely lapsed entries to a few requests a minute.
 const INFO_REFRESH_AFTER: Duration = Duration::from_secs(60 * 60);
 
 /// How long after the scan loop first notices such a torrent (in this process: the schedule is
@@ -78,62 +46,216 @@ const FIRST_INFO_REFRESH_AFTER: Duration = Duration::from_secs(5 * 60);
 /// lapsed entries never holds a tick up for long.
 const MAX_INFO_REFRESHES_PER_TICK: usize = 10;
 
-/// Identify one torrent the scan loop has no identification for: its info from the provider, then
-/// [`resolve_metadata`]. Returns `(info, metadata, tmdb_failed)`.
-///
-/// Per-tick circuit breaker: once a refresh or identification this tick came out unidentified
-/// because TMDB was unreachable, `tmdb_down` is set, and every later torrent of the batch skips
-/// TMDB ([`resolve_metadata_unless_tmdb_down`]) — only an
-/// authoritative identification (a store read) is still looked up; anything else comes back as its
-/// fallback with `tmdb_failed` set, so the caller shows it under that title and retries it after
-/// [`TMDB_RETRY_AFTER`] like any TMDB-failed one. A failed identification spends the whole TMDB
-/// retry budget (minutes), and the batch is sequential, so without this a tick with N due retries
-/// took N times that — and with enough of them every retry was due again by the next tick, keeping
-/// the scan loop (and `observe`) in identification for the whole outage. `prior` is the fallback a
-/// due retry was already shown under (kept); a new torrent gets
-/// [`crate::identification::fallback_metadata`], the identification a TMDB no-match yields, so its
-/// title doesn't change when TMDB later answers with no match.
-async fn identify_new_torrent(
-    provider: &dyn DebridProvider,
-    tmdb: &TmdbClient,
-    store: &Store,
-    id: &str,
-    prior: Option<MediaMetadata>,
-    tmdb_down: &std::sync::atomic::AtomicBool,
-) -> Result<(crate::rd_client::TorrentInfo, MediaMetadata, bool), reqwest::Error> {
-    let info = provider.get_torrent_info(id).await?;
-    match resolve_metadata_unless_tmdb_down(store, tmdb, &info, tmdb_down).await {
-        Some((metadata, tmdb_failed)) => Ok((info, metadata, tmdb_failed)),
-        None => {
-            let metadata = prior.unwrap_or_else(|| crate::identification::fallback_metadata(&info));
-            Ok((info, metadata, true))
+/// What a torrent whose files have not been placed holds: no title and no file.
+fn nothing_placed() -> Placed {
+    Placed {
+        titles: Vec::new(),
+        files: Vec::new(),
+    }
+}
+
+/// The name the tree shows a torrent under while none of its listed files is placed on a title or
+/// beside one (`ShownTorrent::fallback`): its record's primary title ([`TorrentRecord::primary`]),
+/// else what a TMDB search that finds nothing gives the torrent
+/// ([`crate::identification::fallback_metadata`]), so its folder is not renamed when TMDB answers.
+fn fallback_of(
+    info: &crate::rd_client::TorrentInfo,
+    record: Option<&TorrentRecord>,
+) -> MediaMetadata {
+    record
+        .and_then(TorrentRecord::primary)
+        .map(HeldTitle::metadata)
+        .unwrap_or_else(|| crate::identification::fallback_metadata(info))
+}
+
+/// Rule 4: each file of `record` that gives a title's copy its quality
+/// ([`TorrentRecord::quality_files`]), that `known` does not hold and that has no quality yet,
+/// takes the quality of its own file ([`mirror_quality`]). Those are the files placed as the film
+/// or on the show's episodes, and the files beside a show none of whose files is placed on an
+/// episode (ruling 15), as the conversion of a version 9 record gives them a quality. A record
+/// whose files are unread has none.
+fn give_new_copies_quality(
+    info: &crate::rd_client::TorrentInfo,
+    record: &mut TorrentRecord,
+    known: &Placed,
+    prefs: &crate::config::QualityPrefs,
+) {
+    let known: std::collections::HashSet<&str> =
+        known.files.iter().map(|f| f.path.as_str()).collect();
+    let copies: std::collections::BTreeSet<usize> = record
+        .titles
+        .iter()
+        .flat_map(|t| record.quality_files(t.kind, t.tmdb_id))
+        .collect();
+    let Files::Read(files) = &mut record.files else {
+        return;
+    };
+    for i in copies {
+        let copy = &mut files[i];
+        if copy.quality.is_some() || known.contains(copy.path.as_str()) {
+            continue;
+        }
+        if let Some(file) = info.files.iter().find(|f| f.path == copy.path) {
+            copy.quality = Some(mirror_quality(info, file, prefs));
         }
     }
 }
 
-/// [`resolve_metadata`] behind a tick's TMDB circuit breaker (`tmdb_down`, shared by the tick's
-/// file-less refreshes and its identification batch): once it is set, only an authoritative
-/// identification is looked up (a store read), and anything else comes back `None` without asking
-/// TMDB. A TMDB search that fails sets it. Otherwise the metadata and whether a TMDB search failed
-/// during it, as [`resolve_metadata`] returns them.
-async fn resolve_metadata_unless_tmdb_down(
-    store: &Store,
-    tmdb: &TmdbClient,
+/// What a scan tick places torrents' files with: the store that holds their records, TMDB, the
+/// quality preferences a new copy's quality is read under, the tick's TMDB circuit breaker
+/// (`tmdb_down`, which [`crate::placing::place_torrent`] reads and sets) and the hashes DMM removed
+/// within the listing's lag ([`removed_since`]).
+struct Placer<'a> {
+    store: &'a Store,
+    tmdb: &'a TmdbClient,
+    prefs: &'a crate::config::QualityPrefs,
+    tmdb_down: &'a std::sync::atomic::AtomicBool,
+    removed_lately: &'a std::collections::HashSet<String>,
+}
+
+/// Rule 9 for one listed torrent whose files are to be placed, with rules 13 and 16. Its files are
+/// placed with the request its record's `fetched_for` names (`TorrentRecord::request_for`, the
+/// request `observe` checks the fetch by) and with what is known of them as `known`: the record's
+/// placements, else what the scan remembers placing of a torrent with no record (`remembered`). A
+/// record then takes what placing gave, each new copy with the quality of its own file
+/// ([`give_new_copies_quality`]): one whose files were unread through [`Store::place_unread`], its
+/// status unchanged, and one whose files are read through [`Store::replace_files`], which writes
+/// only a change. A torrent with no record is left to the account mirror, and one that DMM removed
+/// within the listing's lag is not placed afresh (ruling 9): what the scan remembers of it comes
+/// back as it is. `None` when TMDB could not be asked, a search having failed now or earlier in the
+/// tick ([`Placing::TmdbUnavailable`]); nothing is written then.
+async fn place_listed(
+    placer: &Placer<'_>,
     info: &crate::rd_client::TorrentInfo,
-    tmdb_down: &std::sync::atomic::AtomicBool,
-) -> Option<(MediaMetadata, bool)> {
-    use std::sync::atomic::Ordering;
-    if tmdb_down.load(Ordering::Relaxed) {
-        return store
-            .authoritative_meta(info.hash.to_ascii_lowercase())
+    record: Option<&TorrentRecord>,
+    remembered: Option<&Placed>,
+) -> Option<Placed> {
+    if record.is_none()
+        && placer
+            .removed_lately
+            .contains(&info.hash.to_ascii_lowercase())
+    {
+        return Some(remembered.cloned().unwrap_or_else(nothing_placed));
+    }
+    let request = record.and_then(|rec| {
+        let wanted = rec.fetched_for?;
+        rec.request_for(wanted.kind, wanted.tmdb_id)
+    });
+    let known = match record {
+        Some(rec) => rec.placed().unwrap_or_else(nothing_placed),
+        None => remembered.cloned().unwrap_or_else(nothing_placed),
+    };
+    let Placing::Done(placed) = crate::placing::place_torrent(
+        info,
+        request.as_ref(),
+        &known,
+        placer.tmdb,
+        placer.tmdb_down,
+    )
+    .await
+    else {
+        return None;
+    };
+    let Some(rec) = record else {
+        return Some(placed);
+    };
+    // The record as it holds the placing, so its copies are read as the store will read them.
+    let mut placed_record = TorrentRecord {
+        origin: rec.origin,
+        added_at: rec.added_at,
+        status: rec.status,
+        fetched_for: rec.fetched_for,
+        shown_only: rec.shown_only,
+        titles: placed.titles.clone(),
+        files: Files::Read(placed.files.clone()),
+    };
+    give_new_copies_quality(info, &mut placed_record, &known, placer.prefs);
+    let placed = placed_record.placed().unwrap_or(placed);
+    let hash = info.hash.to_ascii_lowercase();
+    let written = if rec.files_read() {
+        placer
+            .store
+            .replace_files(hash.clone(), placed.clone())
             .await
-            .map(|m| (m, false));
+    } else {
+        placer
+            .store
+            .place_unread(hash.clone(), placed.clone())
+            .await
+    };
+    if let Err(e) = written {
+        warn!("scan: recording the placed files of {} failed: {}", hash, e);
     }
-    let (metadata, tmdb_failed) = resolve_metadata(store, tmdb, info).await;
-    if !identification_is_cacheable(tmdb_failed) {
-        tmdb_down.store(true, Ordering::Relaxed);
-    }
-    Some((metadata, tmdb_failed))
+    Some(placed)
+}
+
+/// How a scan tick shows a listed `downloaded` torrent whose listing it holds, before anything
+/// asks TMDB ([`listed_torrent`]).
+enum Listed {
+    /// As it is: from its record, from what the scan remembers of it, or with nothing placed.
+    Shown(Box<ShownTorrent>),
+    /// Its files are to be placed ([`place_listed`]).
+    ToPlace,
+    /// Not shown (ruling 9).
+    Hidden,
+}
+
+/// Rules 6, 7 and 9 for a listed torrent whose listing is `info`. A record whose files are read
+/// shows them, and nothing asks TMDB. A record whose files are unread has them placed, as has a
+/// torrent with no record whose placing the scan does not remember (`remembered`). A torrent whose
+/// listing shows no video file is shown with nothing placed, and placed once its files are back
+/// ([`refresh_fileless_infos`]). A torrent with no record that DMM removed within the listing's
+/// lag (`removed_lately`, [`removed_since`]) is never placed afresh: it is shown only while the
+/// scan remembers it.
+fn listed_torrent(
+    info: crate::rd_client::TorrentInfo,
+    record: Option<&TorrentRecord>,
+    remembered: Option<&Placed>,
+    removed_lately: bool,
+) -> Listed {
+    let fileless = crate::vfs::emittable_video_files(&info).is_empty();
+    let placed = match (record, remembered) {
+        (Some(rec), _) => match rec.placed() {
+            Some(placed) => placed,
+            None if fileless => nothing_placed(),
+            None => return Listed::ToPlace,
+        },
+        (None, Some(placed)) if removed_lately || !placed.files.is_empty() => placed.clone(),
+        (None, None) if removed_lately => return Listed::Hidden,
+        (None, _) if fileless => nothing_placed(),
+        (None, _) => return Listed::ToPlace,
+    };
+    Listed::Shown(Box::new(ShownTorrent {
+        fallback: fallback_of(&info, record),
+        info,
+        placed,
+    }))
+}
+
+/// What became of a torrent of a scan tick's batch, whose listing the tick read or whose files it
+/// placed.
+enum Read {
+    /// Shown, with its files placed or, when its listing shows no video file, with none placed.
+    Shown(ShownTorrent),
+    /// TMDB could not be asked: shown with nothing placed, under its fallback, and placed again
+    /// after [`TMDB_RETRY_AFTER`] (rule 15).
+    TmdbUnavailable(ShownTorrent),
+    /// Not shown (ruling 9).
+    Hidden,
+}
+
+/// The hashes the reconcile job removed at or after `listing_at`, the time a scan tick asked for
+/// its listing, or at most [`MIRROR_REMOVAL_LAG_SECS`] before it (`Store::removed_hashes`): that
+/// listing may predate the delete, or lag it (TorBox's lags by tens of seconds), so a torrent it
+/// shows may already be gone.
+async fn removed_since(store: &Store, listing_at: u64) -> std::collections::HashSet<String> {
+    store
+        .removed_hashes()
+        .await
+        .into_iter()
+        .filter(|(_, at)| listing_at <= at.saturating_add(MIRROR_REMOVAL_LAG_SECS))
+        .map(|(hash, _)| hash)
+        .collect()
 }
 
 /// Blacklist entries older than this are pruned (the table is otherwise append-only). A rejected
@@ -169,8 +291,8 @@ const MIN_EMPTY_DURATION: Duration = Duration::from_secs(10 * 60);
 /// Whether this tick's provider listing is a suspect wholesale-empty one: `observe`, the mirror
 /// reaper and the selection repoint already distrust a spurious empty-but-OK listing (a provider
 /// glitch), and acting on it would empty the VFS (every title vanishes from WebDAV and Jellyfin is
-/// told the whole library was deleted), drop the identification cache (the next good tick
-/// re-identifies the whole library through TMDB) and make every owned title read as lapsed. So
+/// told the whole library was deleted), drop the listing cache (the next good tick asks the debrid
+/// service for every torrent's files again) and make every owned title read as lapsed. So
 /// while torrents were known (`known > 0`), an empty listing is accepted only once it has been seen
 /// [`EMPTY_LISTINGS_BEFORE_TRUSTED`] times in a row (`consecutive_empty` counts this one) AND the
 /// listing has been empty for at least [`MIN_EMPTY_DURATION`] (`empty_for`, measured from the first
@@ -242,30 +364,42 @@ pub async fn run_scan_loop(app: AppState, mut shutdown: tokio::sync::watch::Rece
     }
 }
 
-/// The scan loop's state at start-up, or after a change of account: the persisted identifications,
-/// with the VFS pre-populated from them ([`prepopulate_vfs`]) in the episode naming the previous
-/// process served, which the state keeps as the naming served (`ScanState::served_names`). With
-/// nothing persisted the tree is left as it is and no naming is served yet. The count of account
-/// changes is read before the identifications, so a change that lands meanwhile is found at the
-/// next tick.
+/// The scan loop's state at start-up, or after a change of account: the cached listings, each with
+/// the placements its torrent's record holds (none for a record whose files are unread, or a
+/// torrent with no record), with the VFS pre-populated from them ([`prepopulate_vfs`]) in the
+/// episode naming the previous process served, which the state keeps as the naming served
+/// (`ScanState::served_names`). With nothing cached the tree is left as it is and no naming is
+/// served yet. The count of account changes is read before the listings, so a change that lands
+/// meanwhile is found at the next tick.
 async fn start_scan_state(app: &AppState) -> ScanState {
     let account_changes = app.connections.account_changes();
-    let persisted: HashMap<String, (crate::rd_client::TorrentInfo, MediaMetadata)> =
-        app.store.load_all_matches().await;
+    let infos = app.store.load_all_infos().await;
+    let records: HashMap<String, TorrentRecord> =
+        app.store.all_torrents().await.into_iter().collect();
+    let mut persisted: HashMap<String, (crate::rd_client::TorrentInfo, Placed)> = HashMap::new();
+    let mut shown = Vec::with_capacity(infos.len());
+    for (id, info) in infos {
+        let record = records.get(&info.hash.to_ascii_lowercase());
+        let placed = record
+            .and_then(TorrentRecord::placed)
+            .unwrap_or_else(nothing_placed);
+        shown.push(ShownTorrent {
+            fallback: fallback_of(&info, record),
+            info: info.clone(),
+            placed: placed.clone(),
+        });
+        persisted.insert(id, (info, placed));
+    }
     let mut served_names = None;
     if !persisted.is_empty() {
         info!(
-            "Loaded {} persistent matches from database.",
+            "Loaded {} cached torrent listings from the database.",
             persisted.len()
         );
         // Pre-populate the VFS from persisted data so the first scan's diff
         // only captures genuinely new/changed content, not the entire library.
-        let persisted_data: Vec<_> = persisted.values().cloned().collect();
-        served_names = prepopulate_vfs(app, &persisted_data).await;
-        info!(
-            "Pre-populated VFS with {} persisted entries",
-            persisted_data.len()
-        );
+        served_names = prepopulate_vfs(app, &shown).await;
+        info!("Pre-populated VFS with {} persisted entries", shown.len());
     }
     ScanState {
         served_names,
@@ -276,17 +410,13 @@ async fn start_scan_state(app: &AppState) -> ScanState {
 
 /// What the scan loop carries from one [`scan_tick`] to the next.
 struct ScanState {
-    /// Identifications by torrent id (the persisted ones are loaded at start-up).
-    seen_torrents: HashMap<String, (crate::rd_client::TorrentInfo, MediaMetadata)>,
-    /// Torrents left unidentified by a TMDB outage (not cached, see `identification_is_cacheable`):
-    /// their fallback identification and when to try TMDB again.
-    tmdb_retry: HashMap<
-        String,
-        (
-            tokio::time::Instant,
-            (crate::rd_client::TorrentInfo, MediaMetadata),
-        ),
-    >,
+    /// What the scan last showed of each listed torrent, by torrent id: its listing and what its
+    /// files are placed on (the cached listings and the records' placements are loaded at
+    /// start-up).
+    seen_torrents: HashMap<String, (crate::rd_client::TorrentInfo, Placed)>,
+    /// Torrents whose files a TMDB outage left unplaced, of which nothing is recorded or cached
+    /// (rule 15): their listing and when to place their files again.
+    tmdb_retry: HashMap<String, (tokio::time::Instant, crate::rd_client::TorrentInfo)>,
     /// When the last daily prune tick started, `None` before the first: the start-up tick is one,
     /// and the next is the first tick that starts a day or more after it by the clock
     /// ([`PRUNE_EVERY`]), whatever the scan interval did meanwhile.
@@ -304,10 +434,10 @@ struct ScanState {
     /// hashes), waiting for the next trusted listing to confirm they are gone before the reaper
     /// drops them (see [`reap_absent_mirror_owned`]). Taken by that next listing.
     reap_candidates: Option<std::collections::HashSet<String>>,
-    /// Listed `downloaded` torrents whose cached identification lists no emittable video file, by
-    /// torrent id: when to fetch their files again ([`FIRST_INFO_REFRESH_AFTER`] after one is first
+    /// Listed `downloaded` torrents whose cached listing shows no emittable video file, by torrent
+    /// id: when to fetch their files again ([`FIRST_INFO_REFRESH_AFTER`] after one is first
     /// noticed, then [`INFO_REFRESH_AFTER`] after a fetch that fails or still finds none, or
-    /// [`TMDB_RETRY_AFTER`] after one whose files are back but that TMDB could not identify).
+    /// [`TMDB_RETRY_AFTER`] after one whose files are back but that TMDB could not place).
     info_refresh: HashMap<String, tokio::time::Instant>,
     /// The episode naming the tree was last built in: by the start-up pre-populate
     /// ([`start_scan_state`]), then by each VFS update of a tick ([`update_tick_vfs`]). `None`
@@ -334,7 +464,7 @@ struct ScanState {
 }
 
 impl ScanState {
-    fn new(seen_torrents: HashMap<String, (crate::rd_client::TorrentInfo, MediaMetadata)>) -> Self {
+    fn new(seen_torrents: HashMap<String, (crate::rd_client::TorrentInfo, Placed)>) -> Self {
         Self {
             seen_torrents,
             tmdb_retry: HashMap::new(),
@@ -356,8 +486,8 @@ impl ScanState {
 
 /// The episode naming a scan tick builds the tree in (rule 21 of the settings design). The tick's
 /// first VFS update decides it ([`update_tick_vfs`]), so the idle check comes right before the
-/// build that would rename: after the listing, `observe`, the sweeps and the identifications, or,
-/// when the listing holds more than ten new entries, after the first ten of them, since the tick
+/// build that would rename: after the listing, `observe`, the sweeps and the placings, or, when
+/// the listing holds more than ten torrents to place, after the first ten of them, since the tick
 /// builds after every ten. Every later update of the tick uses the same answer, unless the build
 /// that decided it failed: the next build then decides again. A tick that ends before any build
 /// decides nothing. It is the configured `EPISODE_FILE_NAMES`, unless the tree is served in the other
@@ -425,7 +555,7 @@ async fn update_tick_vfs(
     state: &mut ScanState,
     config: &crate::config::Config,
     tick_names: &mut Option<crate::vfs::EpisodeNames>,
-    current_data: &[(crate::rd_client::TorrentInfo, MediaMetadata)],
+    current_data: &[ShownTorrent],
 ) {
     let names = match *tick_names {
         Some(names) => names,
@@ -475,31 +605,28 @@ async fn update_tick_vfs(
 const PRUNE_EVERY: Duration = Duration::from_secs(86_400);
 
 /// Fetch again the files of the listed `downloaded` torrents in `fileless` (index into
-/// `current_data`, torrent id), whose cached identification lists no emittable video file, once
-/// each is due ([`FIRST_INFO_REFRESH_AFTER`] after it is first noticed, then [`INFO_REFRESH_AFTER`]
-/// after every fetch that fails or still finds none; at most [`MAX_INFO_REFRESHES_PER_TICK`] per
-/// tick). A fresh file list that holds an emittable video file replaces the cached one, in this
-/// tick's data, the scan state and the persisted `matches` cache. The torrent is identified again
-/// from it ([`resolve_metadata`]): the cached identification was made with no files, so it went by
-/// the torrent name alone and guessed a film (a show pack's episode codes were not there to see).
-/// An engine copy keeps its authoritative identification. The tick's TMDB circuit breaker
-/// (`tmdb_down`, [`resolve_metadata_unless_tmdb_down`]) is shared with the identification batch
-/// that follows, so an outage costs one retry budget per tick. A refresh TMDB could not identify
-/// (its search failed, or the breaker was already set) changes nothing and is tried again after
-/// [`TMDB_RETRY_AFTER`]: keeping the torrent-name identification with the fresh files would make it
-/// permanent, since nothing identifies a torrent with files again. Until then the torrent stays out
-/// of the VFS and the mirror, as it was while file-less. The account mirror adopts a refreshed
-/// torrent from its fresh list (it never adopts one with no video file). A fetch that fails or still
-/// lists none changes nothing either: a cached list is never swapped for an empty one. Torrents no
-/// longer listed, or whose files came back, are forgotten.
+/// `current_data`, torrent id), whose cached listing shows no emittable video file, once each is
+/// due ([`FIRST_INFO_REFRESH_AFTER`] after it is first noticed, then [`INFO_REFRESH_AFTER`] after
+/// every fetch that fails or still finds none; at most [`MAX_INFO_REFRESHES_PER_TICK`] per tick).
+/// A fresh file list that holds an emittable video file replaces the cached one, in this tick's
+/// data, the scan state and the listing cache, and the torrent's files are placed from it (rule 16,
+/// [`place_listed`]): a record keeps the placements it holds and a file new to it is placed, a
+/// record whose files are unread has them placed, and the account mirror records a torrent with no
+/// record from what was placed. The tick's TMDB circuit breaker (`tmdb_down`, which
+/// [`crate::placing::place_torrent`] reads and sets) is shared with the placings that follow, so
+/// an outage costs one retry budget per tick. A refresh TMDB could not place changes nothing and
+/// is tried again after [`TMDB_RETRY_AFTER`]; until then the torrent shows nothing, as it did
+/// while it listed no file. A fetch that fails or still lists none changes nothing either: a
+/// cached list is never swapped for an empty one, and a record keeps its placements. A torrent
+/// with no record that DMM removed within the listing's lag stays due and is not fetched until the
+/// lag has passed, so its files are not placed afresh (ruling 9). Torrents no longer listed, or
+/// whose files came back, are forgotten.
 async fn refresh_fileless_infos(
     provider: &dyn DebridProvider,
-    store: &Store,
-    tmdb: &TmdbClient,
+    placer: &Placer<'_>,
     state: &mut ScanState,
-    current_data: &mut [(crate::rd_client::TorrentInfo, MediaMetadata)],
+    current_data: &mut [ShownTorrent],
     fileless: Vec<(usize, String)>,
-    tmdb_down: &std::sync::atomic::AtomicBool,
 ) {
     let now = tokio::time::Instant::now();
     let mut next = HashMap::new();
@@ -516,34 +643,38 @@ async fn refresh_fileless_infos(
             next.insert(id, due);
             continue;
         }
+        // Ruling 9: a torrent with no record that DMM removed within the listing's lag is not
+        // placed afresh; it stays due, and is refreshed once the lag has passed.
+        let hash = current_data[idx].info.hash.to_ascii_lowercase();
+        if placer.removed_lately.contains(&hash)
+            && placer.store.get_torrent(hash.clone()).await.is_none()
+        {
+            next.insert(id, due);
+            continue;
+        }
         fetched += 1;
         match provider.get_torrent_info(&id).await {
             Ok(fresh) if !crate::vfs::emittable_video_files(&fresh).is_empty() => {
-                let metadata = match resolve_metadata_unless_tmdb_down(
-                    store, tmdb, &fresh, tmdb_down,
-                )
-                .await
-                {
-                    Some((metadata, tmdb_failed)) if identification_is_cacheable(tmdb_failed) => {
-                        metadata
-                    }
-                    _ => {
-                        warn!(
-                            "scan: torrent {} ({}) lists its files again, but TMDB is unreachable; identifying it in {}s",
-                            id,
-                            fresh.filename,
-                            TMDB_RETRY_AFTER.as_secs()
-                        );
-                        next.insert(id, now + TMDB_RETRY_AFTER);
-                        continue;
-                    }
+                let record = placer.store.get_torrent(fresh.hash.clone()).await;
+                let remembered = state.seen_torrents.get(&id).map(|(_, placed)| placed);
+                let Some(placed) = place_listed(placer, &fresh, record.as_ref(), remembered).await
+                else {
+                    warn!(
+                        "scan: torrent {} ({}) lists its files again, but TMDB is unreachable; placing them in {}s",
+                        id,
+                        fresh.filename,
+                        TMDB_RETRY_AFTER.as_secs()
+                    );
+                    next.insert(id, now + TMDB_RETRY_AFTER);
+                    continue;
                 };
                 info!(
-                    "scan: torrent {} ({}) lists its files again; refreshing its cached identification",
+                    "scan: torrent {} ({}) lists its files again; placing them",
                     id, fresh.filename
                 );
-                if let Err(e) = store
-                    .put_matches(vec![(id.clone(), fresh.clone(), metadata.clone())])
+                if let Err(e) = placer
+                    .store
+                    .put_infos(vec![(id.clone(), fresh.clone())])
                     .await
                 {
                     warn!(
@@ -551,10 +682,15 @@ async fn refresh_fileless_infos(
                         id, e
                     );
                 }
+                let shown = ShownTorrent {
+                    fallback: fallback_of(&fresh, record.as_ref()),
+                    info: fresh,
+                    placed,
+                };
                 state
                     .seen_torrents
-                    .insert(id, (fresh.clone(), metadata.clone()));
-                current_data[idx] = (fresh, metadata);
+                    .insert(id, (shown.info.clone(), shown.placed.clone()));
+                current_data[idx] = shown;
             }
             Ok(_) => {
                 debug!("scan: torrent {} still lists no video file", id);
@@ -571,8 +707,10 @@ async fn refresh_fileless_infos(
 
 /// How a [`scan_tick`] ended.
 enum TickEnd {
-    /// Shutdown was requested during the identity reads (nothing was recorded) or during
-    /// identification (the progress so far was saved).
+    /// Shutdown was requested during the identity reads (nothing was recorded) or while the tick
+    /// placed files. The listings read so far are cached, and a record whose files were unread has
+    /// them placed, but the account mirror never ran, so the placings of torrents with no record
+    /// are lost, and the next start places them again.
     Shutdown,
     /// The service was not ready (no provider or no TMDB key: nothing ran), the listing failed
     /// (nothing after it ran), it was a suspect wholesale-empty one (only `observe` ran), or a
@@ -580,22 +718,22 @@ enum TickEnd {
     Skipped,
     /// The library was refreshed from this tick's listing: what the VFS was built from.
     #[cfg_attr(not(test), allow(dead_code))]
-    Done(Vec<(crate::rd_client::TorrentInfo, MediaMetadata)>),
+    Done(Vec<ShownTorrent>),
 }
 
 /// The hashes among `open` (staging intents open when the tick started or still open after the
-/// sweep, lowercased) that are not yet recorded as owned with an authoritative identification: the
-/// torrents the scan loop keeps out of its library until they are (see `scan_tick`). An intent
-/// whose hash is recorded only lost its clear (or was closed by `record_staged` meanwhile), so that
-/// torrent is shown as usual.
+/// sweep, lowercased) whose record gives no copy of a title yet (`Store::get_owned`, as the staging
+/// sweep reads it): the torrents the scan loop keeps out of its library until they are recorded
+/// (see `scan_tick`). A record that is only shown, as one made for a torrent still being staged,
+/// does not count. An intent whose hash is recorded only lost its clear (or was closed by
+/// `record_staged` meanwhile), so that torrent is shown as usual.
 async fn staging_unrecorded(
     store: &Store,
     open: &std::collections::HashSet<String>,
 ) -> std::collections::HashSet<String> {
     let mut out = std::collections::HashSet::new();
     for hash in open {
-        let recorded = store.get_owned(hash.clone()).await.is_some()
-            && store.authoritative_meta(hash.clone()).await.is_some();
+        let recorded = store.get_owned(hash.clone()).await.is_some();
         if !recorded {
             out.insert(hash.clone());
         }
@@ -735,8 +873,9 @@ async fn record_missing_identity(
 }
 
 /// One scan tick: list the provider, resolve pending acquisitions (`observe`), and — on a trusted
-/// listing — sweep abandoned staging intents, identify new torrents, rebuild the VFS, mirror (and
-/// put the titles new to the library on the designated user's list), dedup, repoint selections and
+/// listing — sweep abandoned staging intents, place the files of the torrents no record holds
+/// placed, rebuild the VFS, mirror (and put the titles new to the library on the designated
+/// user's list), dedup, repoint selections and
 /// run the daily maintenance. Until first-start setup is finished the tick fetches nothing and
 /// removes nothing from the library: the engine's fetching is off, and the same-hash duplicate
 /// deletion and dedup's removals are skipped. The staging sweep, and `observe`'s deletion of a
@@ -746,11 +885,11 @@ async fn record_missing_identity(
 /// while no provider or no TMDB key is set, the tick does nothing more and is `Skipped`
 /// (`Connections::ready_to_run`, which logs the change once). Otherwise it takes its configuration
 /// snapshot, and its first VFS update decides the one episode naming every update of the tick
-/// builds in ([`tick_episode_names`]); with more than ten new entries in the listing, that update
-/// comes after the first ten identifications, and one whose build fails leaves the next to decide.
+/// builds in ([`tick_episode_names`]); with more than ten torrents to place in the listing, that
+/// update comes after the first ten placings, and one whose build fails leaves the next to decide.
 /// It also keeps `AppState::first_scan` until the first read is done: how many of the listing's
-/// torrents are identified, whether the listing failed, and, once a tick has listed the account,
-/// tried to identify everything it holds and run the account mirror, that the read is done.
+/// torrents are checked, whether the listing failed, and, once a tick has listed the account,
+/// tried to place everything it holds and run the account mirror, that the read is done.
 async fn scan_tick(
     app: &AppState,
     state: &mut ScanState,
@@ -936,10 +1075,10 @@ async fn scan_tick(
     .await;
     let torrents = drop_hashes(torrents, &swept.deleted);
     // A torrent whose staging intent is open is a candidate being staged or acquired (or one whose
-    // rejection delete failed), not yet recorded: nothing has checked it, and no authoritative
-    // identification names it yet. Keep it out of this tick's VFS, identification and mirror so it
-    // is never shown (in place of the copy it may replace) or identified from its file name and
-    // cached for good; the tick after it is recorded identifies it through the authoritative entry.
+    // rejection delete failed), not yet recorded: nothing has checked it, and no record names the
+    // title it was fetched for yet. Keep it out of this tick's VFS, placing and mirror so it is
+    // never shown (in place of the copy it may replace) or placed from its file names and recorded
+    // for good; the tick after it is recorded places its files for the title it was fetched for.
     // An intent open before the listing counts even if it has been closed since: a candidate
     // discarded while `observe` ran is deleted, and showing it would let a read re-add it through
     // instant repair. Observe still sees the full listing, and dedup deletes a removed hash under
@@ -987,151 +1126,224 @@ async fn scan_tick(
         }
     }
 
-    let mut current_data = Vec::new();
-    let mut to_identify = Vec::new();
-    // Due TMDB retries: the fallback each was shown under (kept while TMDB stays down,
-    // see `identify_new_torrent`) and its index in `current_data`, where it stays until
-    // its new result replaces it — so the checkpoint VFS builds below never drop it
-    // (which would tell Jellyfin it was deleted, then re-added).
-    let mut retry_fallbacks: HashMap<String, MediaMetadata> = HashMap::new();
+    // What each listed torrent is shown as comes from its record, read once here: a record whose
+    // files are read is shown as it is, and only the files of the others are placed.
+    let records: HashMap<String, TorrentRecord> = store.all_torrents().await.into_iter().collect();
+    let removed_lately = removed_since(store, listing_at).await;
+    // The tick's TMDB circuit breaker: set by the first placing whose TMDB search failed, after
+    // which no placing of the tick that would search asks TMDB again.
+    let tmdb_down = std::sync::atomic::AtomicBool::new(false);
+    let placer = Placer {
+        store,
+        tmdb: tmdb_client,
+        prefs: &config.acquisition.prefs,
+        tmdb_down: &tmdb_down,
+        removed_lately: &removed_lately,
+    };
+    let mut current_data: Vec<ShownTorrent> = Vec::new();
+    // The torrents whose files are to be placed, each with its listing when the tick holds it.
+    let mut to_place: Vec<(Torrent, Option<crate::rd_client::TorrentInfo>)> = Vec::new();
+    // Due TMDB retries: their index in `current_data`, where each is shown with nothing placed
+    // until its new result replaces it — so the checkpoint VFS builds below never drop it (which
+    // would tell Jellyfin it was deleted, then re-added).
     let mut retry_slots: HashMap<String, usize> = HashMap::new();
-    // Cached identifications listing no emittable video file, with their index in `current_data`.
+    // Listings that show no emittable video file, with their index in `current_data`.
     let mut fileless: Vec<(usize, String)> = Vec::new();
     for torrent in &deduped_torrents {
-        if torrent.status == "downloaded" {
-            if let Some(data) = state.seen_torrents.get(&torrent.id) {
-                if crate::vfs::emittable_video_files(&data.0).is_empty() {
-                    fileless.push((current_data.len(), torrent.id.clone()));
-                }
-                current_data.push(data.clone());
-            } else if let Some(old_id) = repair_replacements.get(&torrent.id) {
-                // This torrent is a repair replacement — reuse old identification
-                if let Some((old_info, old_metadata)) = state.seen_torrents.get(old_id) {
-                    info!(
-                        "Reusing identification for repair replacement {} → {} ({})",
-                        old_id, torrent.id, old_info.filename
+        if torrent.status != "downloaded" {
+            continue;
+        }
+        let (info, remembered) = if let Some((retry_at, info)) = state.tmdb_retry.get(&torrent.id) {
+            // A TMDB outage left its files unplaced: it is shown as its record holds it, or with
+            // nothing placed, and placed again once it is due.
+            let record = records.get(&info.hash.to_ascii_lowercase());
+            let shown = ShownTorrent {
+                fallback: fallback_of(info, record),
+                info: info.clone(),
+                placed: record
+                    .and_then(TorrentRecord::placed)
+                    .unwrap_or_else(nothing_placed),
+            };
+            if tokio::time::Instant::now() >= *retry_at {
+                retry_slots.insert(torrent.id.clone(), current_data.len());
+                to_place.push(((*torrent).clone(), Some(info.clone())));
+            }
+            current_data.push(shown);
+            continue;
+        } else if let Some((info, placed)) = state.seen_torrents.get(&torrent.id) {
+            (info.clone(), Some(placed.clone()))
+        } else if let Some(old_id) = repair_replacements.get(&torrent.id) {
+            // A repair replacement: the same hash under a new id. Its files are read again and
+            // placed with what is known of them (rule 16), so nothing placed is placed again.
+            let Some(old_placed) = state.seen_torrents.get(old_id).map(|(_, p)| p.clone()) else {
+                info!(
+                    "Repair replacement old_id {} not found in seen_torrents, placing the files of {} afresh",
+                    old_id, torrent.id
+                );
+                to_place.push(((*torrent).clone(), None));
+                continue;
+            };
+            let new_info = match provider.get_torrent_info(&torrent.id).await {
+                Ok(new_info) => new_info,
+                Err(e) => {
+                    // Fully recovered this same tick (placed afresh below), so this is a warning,
+                    // not an error.
+                    warn!(
+                        "Failed to get info for repair replacement {}: {}, placing its files afresh",
+                        torrent.id, e
                     );
-                    let metadata = old_metadata.clone();
-                    // Get fresh torrent info for the new ID
-                    match provider.get_torrent_info(&torrent.id).await {
-                        Ok(new_info) => {
-                            if let Err(e) = store
-                                .replace_match(
-                                    old_id.clone(),
-                                    torrent.id.clone(),
-                                    new_info.clone(),
-                                    metadata.clone(),
-                                )
-                                .await
-                            {
-                                error!("Failed to persist repair replacement to database: {}", e);
-                            }
-                            state
-                                .seen_torrents
-                                .insert(torrent.id.clone(), (new_info.clone(), metadata.clone()));
-                            current_data.push((new_info, metadata));
-                        }
-                        Err(e) => {
-                            // Fully recovered this same tick (queued for re-identification
-                            // below), so this is a warning, not an error.
-                            warn!("Failed to get info for repair replacement {}: {}, falling back to re-identification", torrent.id, e);
-                            to_identify.push((*torrent).clone());
-                        }
-                    }
-                } else {
-                    // Old ID not in seen_torrents (edge case), fall back to normal identification
-                    info!("Repair replacement old_id {} not found in seen_torrents, re-identifying {}", old_id, torrent.id);
-                    to_identify.push((*torrent).clone());
+                    to_place.push(((*torrent).clone(), None));
+                    continue;
                 }
-            } else if let Some((_, data)) = state
-                .tmdb_retry
-                .get(&torrent.id)
-                .filter(|(retry_at, _)| tokio::time::Instant::now() < *retry_at)
+            };
+            info!(
+                "Keeping the placements of repair replacement {} → {} ({})",
+                old_id, torrent.id, new_info.filename
+            );
+            if let Err(e) = store
+                .replace_info(old_id.clone(), torrent.id.clone(), new_info.clone())
+                .await
             {
-                // Unidentified during a TMDB outage: keep showing it under its fallback
-                // title until it is due for another try.
-                current_data.push(data.clone());
-            } else {
-                let cached = store.get_match(torrent.id.clone()).await;
-
-                if let Some(data) = cached {
-                    if crate::vfs::emittable_video_files(&data.0).is_empty() {
-                        fileless.push((current_data.len(), torrent.id.clone()));
+                error!("Failed to persist repair replacement to database: {}", e);
+            }
+            let record = records.get(&new_info.hash.to_ascii_lowercase());
+            let placed = match place_listed(&placer, &new_info, record, Some(&old_placed)).await {
+                Some(placed) => placed,
+                // TMDB could not place a file new to the torrent: the known ones keep their
+                // placements. A record whose files are unread is placed again once TMDB may
+                // answer.
+                None => match record {
+                    Some(rec) if !rec.files_read() => {
+                        state.tmdb_retry.insert(
+                            torrent.id.clone(),
+                            (
+                                tokio::time::Instant::now() + TMDB_RETRY_AFTER,
+                                new_info.clone(),
+                            ),
+                        );
+                        current_data.push(ShownTorrent {
+                            fallback: fallback_of(&new_info, record),
+                            info: new_info,
+                            placed: nothing_placed(),
+                        });
+                        continue;
                     }
-                    state.seen_torrents.insert(torrent.id.clone(), data.clone());
-                    current_data.push(data);
-                } else {
-                    if let Some((_, data)) = state.tmdb_retry.get(&torrent.id) {
-                        retry_fallbacks.insert(torrent.id.clone(), data.1.clone());
-                        retry_slots.insert(torrent.id.clone(), current_data.len());
-                        current_data.push(data.clone());
-                    }
-                    to_identify.push((*torrent).clone());
+                    Some(rec) => rec.placed().unwrap_or(old_placed),
+                    None => old_placed,
+                },
+            };
+            if crate::vfs::emittable_video_files(&new_info).is_empty() {
+                fileless.push((current_data.len(), torrent.id.clone()));
+            }
+            state
+                .seen_torrents
+                .insert(torrent.id.clone(), (new_info.clone(), placed.clone()));
+            current_data.push(ShownTorrent {
+                fallback: fallback_of(&new_info, record),
+                info: new_info,
+                placed,
+            });
+            continue;
+        } else {
+            match store.get_info(torrent.id.clone()).await {
+                Some(info) => (info, None),
+                None => {
+                    to_place.push(((*torrent).clone(), None));
+                    continue;
                 }
             }
+        };
+        let hash = info.hash.to_ascii_lowercase();
+        match listed_torrent(
+            info.clone(),
+            records.get(&hash),
+            remembered.as_ref(),
+            removed_lately.contains(&hash),
+        ) {
+            Listed::Shown(shown) => {
+                if crate::vfs::emittable_video_files(&shown.info).is_empty() {
+                    fileless.push((current_data.len(), torrent.id.clone()));
+                }
+                state.seen_torrents.insert(
+                    torrent.id.clone(),
+                    (shown.info.clone(), shown.placed.clone()),
+                );
+                current_data.push(*shown);
+            }
+            Listed::ToPlace => to_place.push(((*torrent).clone(), Some(info))),
+            Listed::Hidden => {}
         }
     }
 
     // Until the first read is done, how far it has got: every `downloaded` torrent the listing
-    // shows, of which all but those still to identify are checked already. Each identification
-    // tried counts as checked, whether TMDB named it or not.
+    // shows, of which all but those still to place are checked already. Each placing tried counts
+    // as checked, whether TMDB placed anything or not.
     let first_read = !app.first_scan.is_done();
     if first_read {
-        let shown = current_data.len() + to_identify.len() - retry_slots.len();
+        let shown = current_data.len() + to_place.len() - retry_slots.len();
         app.first_scan.total.store(shown, Ordering::SeqCst);
         app.first_scan
             .checked
-            .store(shown - to_identify.len(), Ordering::SeqCst);
+            .store(shown - to_place.len(), Ordering::SeqCst);
     }
 
-    // The tick's TMDB circuit breaker: set by the first refresh or identification whose TMDB search
-    // failed, after which neither asks TMDB again this tick.
-    let tmdb_down = Arc::new(std::sync::atomic::AtomicBool::new(false));
     refresh_fileless_infos(
         provider.as_ref(),
-        store,
-        tmdb_client,
+        &placer,
         state,
         &mut current_data,
         fileless,
-        &tmdb_down,
     )
     .await;
 
-    if !to_identify.is_empty() {
-        let new_total = to_identify.len();
-        info!("Identifying {} new torrents...", new_total);
-        let mut stream = futures_util::stream::iter(to_identify)
-            .map(|torrent| {
-                let provider = provider.clone();
-                let tmdb_client = tmdb_client.clone();
-                let store = store.clone();
-                let tmdb_down = tmdb_down.clone();
-                let prior = retry_fallbacks.get(&torrent.id).cloned();
-                async move {
-                    identify_new_torrent(
-                        provider.as_ref(),
-                        &tmdb_client,
-                        &store,
-                        &torrent.id,
-                        prior,
-                        &tmdb_down,
-                    )
-                    .await
-                    .map(|(info, metadata, tmdb_failed)| (torrent.id, info, metadata, tmdb_failed))
-                }
+    if !to_place.is_empty() {
+        let new_total = to_place.len();
+        info!("Placing the files of {} new torrents...", new_total);
+        let (records, removed_lately, placer) = (&records, &removed_lately, &placer);
+        let mut stream = futures_util::stream::iter(to_place)
+            .map(|(torrent, info)| async move {
+                let info = match info {
+                    Some(info) => info,
+                    None => provider.get_torrent_info(&torrent.id).await?,
+                };
+                let hash = info.hash.to_ascii_lowercase();
+                let record = records.get(&hash);
+                let read = match listed_torrent(
+                    info.clone(),
+                    record,
+                    None,
+                    removed_lately.contains(&hash),
+                ) {
+                    Listed::Shown(shown) => Read::Shown(*shown),
+                    Listed::Hidden => Read::Hidden,
+                    Listed::ToPlace => {
+                        let fallback = fallback_of(&info, record);
+                        match place_listed(placer, &info, record, None).await {
+                            Some(placed) => Read::Shown(ShownTorrent {
+                                info,
+                                placed,
+                                fallback,
+                            }),
+                            None => Read::TmdbUnavailable(ShownTorrent {
+                                info,
+                                placed: nothing_placed(),
+                                fallback,
+                            }),
+                        }
+                    }
+                };
+                Ok::<_, reqwest::Error>((torrent.id, read))
             })
             .buffer_unordered(1);
 
         let mut processed_new = 0;
-        // Batch pending DB writes: (id, torrent info, metadata)
-        let mut pending_db_writes: Vec<(String, crate::rd_client::TorrentInfo, MediaMetadata)> =
-            Vec::new();
+        // Batch pending DB writes: (id, torrent info)
+        let mut pending_db_writes: Vec<(String, crate::rd_client::TorrentInfo)> = Vec::new();
 
         while let Some(result) = tokio::select! {
             result = stream.next() => result,
             _ = shutdown.changed() => {
-                info!("Scan task: shutdown during identification, saving progress");
+                info!("Scan task: shutdown while placing files, saving the listings read so far");
                 // Flush pending writes before shutting down
                 if !pending_db_writes.is_empty() {
                     flush_db_writes(store, &mut pending_db_writes).await;
@@ -1146,40 +1358,51 @@ async fn scan_tick(
             }
             processed_new += 1;
             if first_read {
-                app.first_scan.checked.fetch_add(1, Ordering::SeqCst);
-            }
-            match result {
-                Ok((id, info, metadata, tmdb_failed)) => {
-                    // A due retry replaces the fallback it was shown under in place.
-                    let slot = retry_slots.get(&id).copied();
-                    if identification_is_cacheable(tmdb_failed) {
-                        state.tmdb_retry.remove(&id);
-                        pending_db_writes.push((id.clone(), info.clone(), metadata.clone()));
-                        state
-                            .seen_torrents
-                            .insert(id, (info.clone(), metadata.clone()));
-                    } else {
-                        warn!(
-                            "TMDB unreachable while identifying {} ({}); showing it as \"{}\" and retrying in {}s",
-                            id,
-                            info.filename,
-                            metadata.title,
-                            TMDB_RETRY_AFTER.as_secs()
-                        );
-                        state.tmdb_retry.insert(
-                            id,
-                            (
-                                tokio::time::Instant::now() + TMDB_RETRY_AFTER,
-                                (info.clone(), metadata.clone()),
-                            ),
-                        );
-                    }
-                    match slot {
-                        Some(i) => current_data[i] = (info, metadata),
-                        None => current_data.push((info, metadata)),
-                    }
+                // A torrent the tick does not show (ruling 9) leaves the count of those it shows.
+                if matches!(result, Ok((_, Read::Hidden))) {
+                    app.first_scan.total.fetch_sub(1, Ordering::SeqCst);
+                } else {
+                    app.first_scan.checked.fetch_add(1, Ordering::SeqCst);
                 }
-                Err(e) => error!("Failed to identify torrent: {}", e),
+            }
+            let shown = match result {
+                Ok((id, Read::Shown(shown))) => {
+                    state.tmdb_retry.remove(&id);
+                    pending_db_writes.push((id.clone(), shown.info.clone()));
+                    state
+                        .seen_torrents
+                        .insert(id.clone(), (shown.info.clone(), shown.placed.clone()));
+                    Some((id, shown))
+                }
+                Ok((id, Read::TmdbUnavailable(shown))) => {
+                    warn!(
+                        "TMDB unreachable while placing the files of {} ({}); showing it as \"{}\" and placing them in {}s",
+                        id,
+                        shown.info.filename,
+                        shown.fallback.title,
+                        TMDB_RETRY_AFTER.as_secs()
+                    );
+                    state.tmdb_retry.insert(
+                        id.clone(),
+                        (
+                            tokio::time::Instant::now() + TMDB_RETRY_AFTER,
+                            shown.info.clone(),
+                        ),
+                    );
+                    Some((id, shown))
+                }
+                Ok((_, Read::Hidden)) => None,
+                Err(e) => {
+                    error!("Failed to read the files of a torrent: {}", e);
+                    None
+                }
+            };
+            // A due retry replaces what it was shown as in place.
+            if let Some((id, shown)) = shown {
+                match retry_slots.get(&id) {
+                    Some(&i) => current_data[i] = shown,
+                    None => current_data.push(shown),
+                }
             }
             if processed_new % 10 == 0 || processed_new == new_total {
                 // Flush batched DB writes at each progress checkpoint
@@ -1187,7 +1410,7 @@ async fn scan_tick(
                     flush_db_writes(store, &mut pending_db_writes).await;
                 }
                 info!(
-                    "Progress: {}/{} new torrents identified",
+                    "Progress: {}/{} new torrents placed",
                     processed_new, new_total
                 );
                 update_tick_vfs(app, state, &config, &mut names, &current_data).await;
@@ -1200,14 +1423,14 @@ async fn scan_tick(
         return TickEnd::Skipped;
     }
 
-    // Account-mirror: record every identified present torrent the engine doesn't already
-    // track as an owned record (empty provenance — owned + upgradeable, not a protected
-    // manual class), so the reconciler sees the user's pre-existing library (no duplicate
-    // re-acquire; season-pack episodes count owned). A title it brings into the library goes on
-    // the designated user's list (once setup is finished, and unless it is listed or leaving). It
-    // stops before its next TMDB lookup once a switch waits, and the tick then ends, as at the
-    // other checkpoints, after the titles it did bring in are put on a list; the next tick adopts
-    // the rest.
+    // Account-mirror: record every present torrent with no record whose files the tick placed, as
+    // added directly (rule 7), so the reconciler sees the user's pre-existing library (no duplicate
+    // re-acquire; season-pack episodes count owned), and make count a torrent that was only shown
+    // whose hash is not blacklisted. Every title such a torrent brings into the library
+    // goes on the designated user's list (rule 26; once setup is finished, and unless it is listed
+    // or leaving). It stops before its next TMDB lookup once a switch waits, and the tick then
+    // ends, as at the other checkpoints, after the titles it did bring in are put on a list; the
+    // next tick records the rest.
     let gate = app.run_gate.clone();
     let mirror = record_mirror_owned(
         store,
@@ -1247,13 +1470,19 @@ async fn scan_tick(
     // The torrents the instant repair hides (Broken/Failed): never served, so dedup never keeps
     // one in place of a playable copy and the repoint never moves a slot onto one.
     let hidden_ids = repair_manager.hidden_torrent_ids().await;
+    // Dedup reads the listing of each torrent the tick shows, and nothing of the name it is shown
+    // under.
+    let shown_listings: Vec<(crate::rd_client::TorrentInfo, MediaMetadata)> = current_data
+        .iter()
+        .map(|shown| (shown.info.clone(), shown.fallback.clone()))
+        .collect();
     dedup_owned(
         app,
         &config,
         &torrents,
         &hidden_ids,
-        &multi_feature_hashes(current_data.iter().map(|(info, _)| info)),
-        &current_data,
+        &multi_feature_hashes(current_data.iter().map(|shown| &shown.info)),
+        &shown_listings,
         config.dedup_remove_duplicates && setup_finished,
     )
     .await;
@@ -1383,7 +1612,7 @@ async fn scan_tick(
     // Remove stale entries from redb to prevent them from reloading on restart
     if !stale_ids.is_empty() {
         info!("Removing {} stale entries from database", stale_ids.len());
-        if let Err(e) = store.remove_matches(stale_ids).await {
+        if let Err(e) = store.remove_infos(stale_ids).await {
             error!("Failed to remove stale entries from database: {}", e);
         }
     }
@@ -1452,26 +1681,27 @@ fn stale_ids<V>(
         .collect()
 }
 
-/// Flush a batch of pending DB writes via the Store. Clears `pending_writes`.
+/// Flush a batch of pending listing writes to the listing cache (`Store::put_infos`), by torrent
+/// id. Clears `pending_writes`.
 async fn flush_db_writes(
     store: &Store,
-    pending_writes: &mut Vec<(String, crate::rd_client::TorrentInfo, MediaMetadata)>,
+    pending_writes: &mut Vec<(String, crate::rd_client::TorrentInfo)>,
 ) {
     if pending_writes.is_empty() {
         return;
     }
     let writes = std::mem::take(pending_writes);
     let count = writes.len();
-    if let Err(e) = store.put_matches(writes).await {
+    if let Err(e) = store.put_infos(writes).await {
         error!(
-            "Failed to persist {} torrent identifications to database: {}",
+            "Failed to persist {} torrent listings to database: {}",
             count, e
         );
     }
 }
 
-/// Pre-populate the VFS from the persisted identifications, so the first scan's diff holds only
-/// what changed. It is built in the episode naming the previous process served
+/// Pre-populate the VFS from the cached listings and the records' placements, so the first scan's
+/// diff holds only what changed. It is built in the episode naming the previous process served
 /// (`Store::served_episode_names`), else in the torrents' own names, which every version before
 /// `EPISODE_FILE_NAMES` served: when the naming changes, the diff of the scan that applies the
 /// change ([`tick_episode_names`]) then holds every renamed folder and Jellyfin is told about them.
@@ -1479,7 +1709,7 @@ async fn flush_db_writes(
 /// as it was.
 async fn prepopulate_vfs(
     app: &AppState,
-    persisted_data: &[(crate::rd_client::TorrentInfo, MediaMetadata)],
+    persisted_data: &[ShownTorrent],
 ) -> Option<crate::vfs::EpisodeNames> {
     let names = app
         .store
@@ -1519,23 +1749,23 @@ pub(crate) async fn empty_vfs(app: &AppState) {
     .await;
 }
 
-/// Build the VFS from `current_data` (less the torrents a repair hides) and swap it in, recording
-/// the episode naming it serves, and, when it changed, tell `jellyfin` (the client the caller took
-/// from the holder, if any) which files did. Returns the changes, or `None` when the build failed
-/// and the previous tree was kept.
+/// Build the VFS from `current_data`, each torrent with its placements (less the torrents a repair
+/// hides), and swap it in, recording the episode naming it serves, and, when it changed, tell
+/// `jellyfin` (the client the caller took from the holder, if any) which files did. Returns the
+/// changes, or `None` when the build failed and the previous tree was kept.
 async fn update_vfs(
     vfs: &Arc<RwLock<DebridVfs>>,
-    current_data: &[(crate::rd_client::TorrentInfo, MediaMetadata)],
+    current_data: &[ShownTorrent],
     repair_manager: &Arc<RepairManager>,
     jellyfin: Option<Arc<crate::jellyfin_client::JellyfinClient>>,
     store: &Store,
     names: crate::vfs::EpisodeNames,
 ) -> Option<Vec<crate::vfs::VfsChange>> {
     let hidden_ids = repair_manager.hidden_torrent_ids().await;
-    let filtered: Vec<_> = current_data
+    let filtered: Vec<ShownTorrent> = current_data
         .iter()
-        .filter(|(torrent_info, _)| !hidden_ids.contains(&torrent_info.id))
-        .map(|(torrent_info, metadata)| (torrent_info.clone(), metadata.clone()))
+        .filter(|shown| !hidden_ids.contains(&shown.info.id))
+        .cloned()
         .collect();
     // SP3: resolve the live-selection map so build() shows the managed release per slot.
     let selection: crate::vfs::SelectionMap = store.all_selection().await.into_iter().collect();
@@ -1545,7 +1775,7 @@ async fn update_vfs(
     // the build — only the cheap diff+swap below is.) A panic in the build task is logged and this
     // update is skipped, keeping the previous VFS rather than tearing down the scan.
     let new_vfs = match tokio::task::spawn_blocking(move || {
-        DebridVfs::build_with(filtered, &selection, names)
+        DebridVfs::build_placed(filtered, &selection, names)
     })
     .await
     {
@@ -1588,44 +1818,27 @@ pub(crate) fn media_type_of(kind: MediaKind) -> MediaType {
     }
 }
 
-/// Inverse of [`media_type_of`]: the VFS `MediaType` → scraper `MediaKind`.
-fn kind_of(media_type: &MediaType) -> MediaKind {
-    match media_type {
-        MediaType::Movie => MediaKind::Movie,
-        MediaType::Show => MediaKind::Series,
-    }
-}
-
-/// The quality of an owned torrent, derived from its representative video file's name — the largest
-/// one the VFS serves ([`crate::vfs::emittable_video_files`]: selected, with a link where
-/// Real-Debrid pairs them) — for an account-mirror copy, which has no scraped release to snapshot,
-/// and for the backfill of older records that have none ([`backfill_owned_quality`]) — with every
-/// axis the file name leaves untagged filled from the TORRENT name (an axis the file name tags
-/// wins). `None` only when there is no such video file: the account mirror never adopts such a
-/// torrent (a lapsed TorBox entry, or one listed with `files: null`; [`record_mirror_owned`]), and
-/// an older record whose file names are unknown stays unknown-lowest, so a playable copy is never
-/// removed in its favour. Every axis neither name tags is recorded as 0 — UNKNOWN, the lowest at
-/// its resolution (see [`crate::release::is_unknown_quality`]), so a known cached release may
-/// replace it. A file ABOVE the resolution ceiling keeps its real resolution
+/// The quality of `file`, a video file of `info`, as a copy that has no scraped release to snapshot
+/// (rule 4): a copy the scan places in a torrent added directly, a copy new to a torrent's record,
+/// and the backfill of older records that have none ([`largest_file_quality`]). It is read from the
+/// file's name, with every axis the name leaves untagged filled from the TORRENT name (an axis the
+/// file name tags wins). Every axis neither name tags is recorded as 0 — UNKNOWN, the lowest at its
+/// resolution (see [`crate::release::is_unknown_quality`]), so a known cached release may replace
+/// it. A file ABOVE the resolution ceiling keeps its real resolution
 /// ([`QualitySummary::of_owned`]): recording it as `None` would make it read as unknown-lowest,
 /// whereas it must stay under the corrective-downgrade rules (`ALLOW_RESOLUTION_DOWNGRADE`).
 ///
-/// A recorded summary is flagged `unverified` iff the representative file isn't MKV/MP4 — a
-/// container the probe can never read (e.g. `.avi`), so the upgrade pass may replace it with an
-/// equal-quality checked copy. A mirrored MKV/MP4 was never probed either, but is assumed fine:
-/// flagging every mirror copy would churn the whole library through the upgrade pass.
+/// A summary is flagged `unverified` iff the file isn't MKV/MP4 — a container the probe can never
+/// read (e.g. `.avi`), so the upgrade pass may replace it with an equal-quality checked copy. A
+/// mirrored MKV/MP4 was never probed either, but is assumed fine: flagging every mirror copy would
+/// churn the whole library through the upgrade pass.
 ///
 /// [`QualitySummary::of_owned`]: crate::release::QualitySummary::of_owned
 fn mirror_quality(
     info: &crate::rd_client::TorrentInfo,
+    file: &crate::rd_client::TorrentFile,
     prefs: &crate::config::QualityPrefs,
-) -> Option<crate::release::QualitySummary> {
-    // The largest file the VFS actually serves: an unselected file (a Real-Debrid multi-version
-    // torrent can list a bigger 2160p/REMUX file it never selected) is never shown, so its quality
-    // must not stand for the copy.
-    let file = crate::vfs::emittable_video_files(info)
-        .into_iter()
-        .max_by_key(|f| f.bytes)?;
+) -> crate::release::QualitySummary {
     let name = file
         .path
         .rsplit('/')
@@ -1671,12 +1884,29 @@ fn mirror_quality(
     let mut summary = crate::release::QualitySummary::of_owned(&r, prefs);
     // `r.container` is `Container::from_name` of the file name parsed above.
     summary.unverified = !r.container.is_verifiable();
-    Some(summary)
+    summary
+}
+
+/// The quality of the largest video file of `info` the VFS serves
+/// ([`crate::vfs::emittable_video_files`]: selected, with a link where Real-Debrid pairs them), as
+/// [`mirror_quality`] reads it: what [`backfill_owned_quality`] derives an older record's quality
+/// from. An unselected file (a Real-Debrid multi-version torrent can list a bigger 2160p/REMUX file
+/// it never selected) is never shown, so its quality must not stand for the copy. `None` when there
+/// is no such video file: an older record whose file names are unknown stays unknown-lowest, so a
+/// playable copy is never removed in its favour.
+fn largest_file_quality(
+    info: &crate::rd_client::TorrentInfo,
+    prefs: &crate::config::QualityPrefs,
+) -> Option<crate::release::QualitySummary> {
+    let file = crate::vfs::emittable_video_files(info)
+        .into_iter()
+        .max_by_key(|f| f.bytes)?;
+    Some(mirror_quality(info, file, prefs))
 }
 
 /// Re-derive the quality of owned records that have NONE (`quality: None` — account-mirror copies
 /// recorded before their quality was captured, or recorded `None` for sitting above the ceiling)
-/// from their torrent's representative file ([`mirror_quality`]), for every record whose torrent is
+/// from their torrent's largest file ([`largest_file_quality`]), for every record whose torrent is
 /// in `infos`. Without it such a copy reads as unknown-lowest — and an over-ceiling one would be
 /// treated as unknown instead of staying under the corrective-downgrade rules. Only `Verified`
 /// records are touched (a `Pending` one gets its quality from `observe`), and only where the store
@@ -1727,7 +1957,7 @@ pub(crate) async fn backfill_owned_quality(
         if !(missing.contains(&hash) || stored.is_some()) || !seen.insert(hash.clone()) {
             continue;
         }
-        let Some(q) = mirror_quality(info, prefs) else {
+        let Some(q) = largest_file_quality(info, prefs) else {
             continue; // no video file → nothing to derive
         };
         let written = match stored {
@@ -1761,69 +1991,6 @@ pub(crate) async fn backfill_owned_quality(
     if filled > 0 {
         info!(
             "quality: derived the quality of {} owned record(s) from their file names",
-            filled
-        );
-    }
-    filled
-}
-
-/// Re-derive the episodes of owned show records whose `provides` is EMPTY from their torrent's
-/// selected video files ([`crate::vfs::episode_files`]), for every record whose torrent is in
-/// `infos`. The account mirror writes a show's `provides` once, from the files it could decode then,
-/// and never rewrites an existing record, so a record whose file names the episode parser could not
-/// decode when it was written (e.g. `NxM` codes before `vfs::parse_se_all` learned them), or one
-/// written without `provides` by an older build, would otherwise cover nothing for good: the
-/// episode monitor then plans every aired episode it holds again on every run (each one a scrape
-/// and a provider listing that `acquire` answers with the very same pack). `infos` carries the file
-/// lists cached when each torrent was first identified (`seen_torrents` / the `matches` cache, not
-/// re-fetched while the torrent id stays listed, except a list with no emittable video file, which
-/// `refresh_fileless_infos` fetches again until its files are back), so this heals names the parser
-/// has since learned, records whose match was re-identified, and an engine record captured from a
-/// listing with no files once its files are back; until then `monitor_episodes`' `AssumedCoverage`
-/// covers for it. Only `Verified` show records are touched (a `Pending` one's `provides` is
-/// `observe`'s to settle), and only while the store still has an empty `provides`
-/// ([`Store::set_provides_if_empty`] — atomic, never overwrites). Run by the scan loop's
-/// account-mirror pass. Returns how many were filled.
-pub(crate) async fn backfill_owned_provides(
-    store: &Store,
-    owned: &[(String, OwnedRecord)],
-    infos: &[&crate::rd_client::TorrentInfo],
-) -> usize {
-    let missing: std::collections::HashSet<String> = owned
-        .iter()
-        .filter(|(_, r)| {
-            r.request.kind == MediaKind::Series
-                && r.status == OwnedStatus::Verified
-                && r.provides.is_empty()
-        })
-        .map(|(h, _)| h.to_ascii_lowercase())
-        .collect();
-    if missing.is_empty() {
-        return 0;
-    }
-    let mut filled = 0usize;
-    let mut seen = std::collections::HashSet::new();
-    for info in infos {
-        let hash = info.hash.to_ascii_lowercase();
-        if !missing.contains(&hash) || !seen.insert(hash.clone()) {
-            continue;
-        }
-        let provides: Vec<(u32, u32)> = crate::vfs::episode_files(info)
-            .into_iter()
-            .map(|(s, e, _)| (s, e))
-            .collect();
-        if provides.is_empty() {
-            continue; // still nothing decodable → coverage stays unknown
-        }
-        match store.set_provides_if_empty(hash.clone(), provides).await {
-            Ok(true) => filled += 1,
-            Ok(false) => {}
-            Err(e) => warn!("provides backfill for {} failed: {}", hash, e),
-        }
-    }
-    if filled > 0 {
-        info!(
-            "provides: derived the episodes of {} owned show record(s) from their file names",
             filled
         );
     }
@@ -2060,64 +2227,70 @@ pub(crate) fn multi_feature_hashes<'a>(
         .collect()
 }
 
-/// Record every identified, present provider torrent the engine doesn't already track as an
-/// **owned record** (the "account mirror"). This makes the reconciler aware of the user's
-/// pre-existing library so it never re-acquires a title that is already present (the duplicate fix)
-/// and so a season pack's episodes count as owned (kills `monitor_episodes` churn).
+/// Record every present torrent of `current_data` that has no record and whose files the scan
+/// placed, as a torrent **added directly** (the "account mirror", rule 7): `Verified`, holding every
+/// title a file of it is placed on or beside, each copy with the quality of its own file (rule 4,
+/// [`mirror_quality`]). A torrent of which no file could be placed is recorded the same way with no
+/// title. This makes the reconciler aware of the user's pre-existing library so it never
+/// re-acquires a title that is already present (the duplicate fix) and so a season pack's episodes
+/// count as owned (kills `monitor_episodes` churn).
 ///
-/// There is **no protected "manual" class**: a mirrored torrent is recorded with **empty
-/// provenance** (no `Manual` entry), so it is owned exactly like an engine-acquired title — eligible
-/// for the daily quality-upgrade / consolidation path, and kept or removed by the watchlist
-/// lifecycle like any other copy of its title. The IMDB id is resolved from TMDB so the
-/// upgrade engine (IMDB-keyed) can actually re-scrape it; a per-title cache avoids repeat lookups in
-/// a pass. A resolution failure is non-fatal — the record is still written, but with an empty
-/// `imdb_id` it is then kept yet NOT upgrade/re-acquire-eligible (both need an IMDB id) until the
-/// scan loop's daily [`backfill_missing_imdb_ids`] fills it; TMDB lookup failures are rare/transient
-/// and playback still works via on-read repair, so this degrades gracefully rather than failing the
-/// mirror.
+/// There is **no protected "manual" class**: a torrent added directly is owned exactly like a
+/// fetched one — eligible for the daily quality-upgrade / consolidation path, and kept or removed
+/// by the watchlist lifecycle like any other copy of its titles. The IMDB id of each title is
+/// resolved from TMDB so the upgrade engine (IMDB-keyed) can actually re-scrape it; a per-title
+/// cache avoids repeat lookups in a pass. A resolution failure is non-fatal — the record is still
+/// written, but with an empty `imdb_id` the title is then kept yet NOT upgrade/re-acquire-eligible
+/// (both need an IMDB id) until the scan loop's daily [`backfill_missing_imdb_ids`] fills it; TMDB
+/// lookup failures are rare/transient and playback still works via on-read repair, so this degrades
+/// gracefully rather than failing the mirror.
 ///
-/// Never overwrites an existing record (`put_owned_if_absent`): a hash the engine already owns (or
-/// a previously-recorded mirror hash) is left untouched, so an in-flight `Pending` acquisition or an
-/// engine record's provenance/`provides` is never clobbered. There are three exceptions: a record
-/// with NO quality gets it from its file names, and a `Verified` empty-provenance record whose
-/// quality leaves a resolution or source tier untagged that its file names now tag has that
-/// quality healed, by compare-and-set and keeping its `unverified` flag (both
-/// [`backfill_owned_quality`]); and a `Verified` show record with an EMPTY `provides`, engine
-/// records included, gets the episodes its file names now decode to ([`backfill_owned_provides`]).
-/// It never adopts a hash the engine has blacklisted (for any title) or one with an open staging
-/// intent (an upgrade candidate or an acquisition being added, or cut off mid-add, before it was
-/// checked or recorded). It does remove records: a phantom — a `Verified` empty-provenance record
-/// adopted no later than its hash's newest non-"Dead" blacklist entry — is reaped together with its
-/// authoritative id and selection slots. Nor does it adopt a torrent whose cached info lists no
-/// emittable video file (a lapsed TorBox entry, or one first seen with `files: null`): nothing could
-/// be played from it, yet its record would count its title as owned and available. Such a record an
-/// earlier build wrote (`Verified`, empty provenance, no quality, no `provides`) is dropped, and
-/// the torrent is adopted once its files are back. `provides` for a show is the SE-parsed set of
-/// its selected video files (a movie's is empty); `quality` is derived from the representative
-/// (largest) video file via [`mirror_quality`].
+/// Never overwrites a record that counts (`Store::put_torrent_if_absent`): a hash the engine
+/// already owns (or a previously-recorded mirror hash) is left untouched, so an in-flight `Pending`
+/// acquisition or a fetched record's origin and placements are never clobbered. A record with NO
+/// quality gets it from its file names, and a `Verified` record added directly whose quality leaves
+/// a resolution or source tier untagged that its file names now tag has that quality healed, by
+/// compare-and-set and keeping its `unverified` flag (both [`backfill_owned_quality`]).
+/// A hash the engine has blacklisted (for any title) is recorded as only shown (rule 7): shown,
+/// counting for nothing, with no IMDB lookup. A record only shown, whose files are read, starts to
+/// count while its hash is not blacklisted (one whose blacklisting has lapsed, and one never
+/// blacklisted, which the schema step carried or `Store::put_authoritative` wrote), and its titles
+/// are looked up and reported as the mirror's new records are (step 6 of the scan). It never records, nor makes count, a hash with an
+/// open staging intent (an upgrade candidate or an acquisition being added, or cut off mid-add,
+/// before it was checked or recorded). It does remove records: a phantom — a `Verified`
+/// empty-provenance record adopted no later than its hash's newest non-"Dead" blacklist entry — is
+/// reaped together with its authoritative id and selection slots. Nor does it record a torrent
+/// whose cached info lists no emittable video file (a lapsed TorBox entry, or one first seen with
+/// `files: null`): nothing could be played from it, yet its record would count its titles as owned
+/// and available. Such a record an earlier build wrote (`Verified`, empty provenance, no quality, no
+/// `provides`) is dropped, and the torrent is recorded once its files are back and placed. A
+/// torrent with no record whose files a TMDB outage left unplaced shows nothing placed, and is
+/// recorded once they are placed.
 /// The IMDB lookup stops for the rest of a pass at the first transient TMDB failure (a TMDB outage
 /// would otherwise cost every new title a full retry budget, inline in the scan loop); the records
 /// it skips get an empty id, filled by the daily [`backfill_missing_imdb_ids`].
 ///
-/// Nor does it adopt a hash the reconcile job removed at or after `listing_at`, the time the scan
-/// tick asked for the listing behind `current_data`, or at most [`MIRROR_REMOVAL_LAG_SECS`]
-/// before it: that listing may predate the delete, or lag it.
+/// Nor does it record, or make count, a hash the reconcile job removed at or after `listing_at`,
+/// the time the scan tick asked for the listing behind `current_data`, or at most
+/// [`MIRROR_REMOVAL_LAG_SECS`] before it ([`removed_since`]): that listing may predate the delete,
+/// or lag it.
 ///
 /// It asks `stop` before each TMDB lookup. The scan tick passes whether a switch to another debrid
 /// account waits for the run gate, since the first pass over an account that holds hundreds of
 /// titles asks TMDB once for each, at least 100 ms apart. When `stop` says so, the pass records
 /// nothing more and says it stopped ([`MirrorPass::stopped`]); what it recorded stays, and the next
-/// pass adopts the rest.
+/// pass records the rest.
 ///
 /// Returns the titles this pass brought into the library ([`MirrorPass::new_titles`]), in the order
-/// it first recorded each: a title it wrote a new record for that had no owned record in the pass's
-/// snapshot. A title with several new copies is reported once, and a new copy of a title already
-/// owned is not reported.
+/// it first recorded each: every title of a torrent added directly it recorded, or made count, that
+/// had no copy in the pass's snapshot (rule 26). A title held by several new torrents is reported
+/// once, a title already owned is not reported, and neither is a title of a fetched torrent's
+/// record that starts to count (rule 27).
 pub(crate) async fn record_mirror_owned(
     store: &Store,
     tmdb: &TmdbClient,
     prefs: &crate::config::QualityPrefs,
-    current_data: &[(crate::rd_client::TorrentInfo, MediaMetadata)],
+    current_data: &[ShownTorrent],
     listing_at: u64,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> MirrorPass {
@@ -2139,34 +2312,27 @@ pub(crate) async fn record_mirror_owned(
         .into_iter()
         .map(|(h, _)| h)
         .collect();
-    // Snapshot the owned-hash set in ONE read transaction up front, rather than a separate
-    // `get_owned` per present torrent (N sequential redb round-trips every scan tick — costly for a
-    // large library). Each provider torrent has a unique hash, so this pass never inserts a hash it
-    // would also need to re-check, making the snapshot safe for the whole pass.
-    let all_owned = store.all_owned().await;
-    let owned: std::collections::HashSet<String> = all_owned
+    // Snapshot the records in ONE read transaction up front, rather than a separate `get_torrent`
+    // per present torrent (N sequential redb round-trips every scan tick — costly for a large
+    // library). Each provider torrent has a unique hash, so this pass never writes a hash it would
+    // also need to re-check, making the snapshot safe for the whole pass.
+    let records = store.all_torrents().await;
+    let recorded_by_hash: HashMap<&str, &TorrentRecord> = records
         .iter()
-        .map(|(h, _)| h.to_ascii_lowercase())
+        .map(|(hash, rec)| (hash.as_str(), rec))
         .collect();
+    let all_owned = crate::torrents::copies(&records);
     // The titles in the library when the pass began, and then also those it has reported, so a
     // title is reported at most once and never for another copy of something already owned.
     let mut known_titles: std::collections::HashSet<(MediaType, u64)> = all_owned
         .iter()
         .map(|(_, rec)| (media_type_of(rec.request.kind), rec.request.tmdb_id))
         .collect();
-    // Hashes the reconcile job removed after, or at most the provider's listing lag before,
-    // `listing_at`: the listing may predate the delete, or lag it (TorBox's lags by tens of
-    // seconds), so a torrent it shows may already be gone. A user who adds the same torrent back is
-    // adopted at most that lag later. `execute_remove` writes the mark in the transaction that
-    // forgets the record, and this is read after the owned snapshot, so a removed hash whose record
-    // is missing from the snapshot is already marked here.
-    let removed_since_listing: std::collections::HashSet<String> = store
-        .removed_hashes()
-        .await
-        .into_iter()
-        .filter(|(_, at)| listing_at <= at.saturating_add(MIRROR_REMOVAL_LAG_SECS))
-        .map(|(hash, _)| hash)
-        .collect();
+    // A user who adds a removed torrent back is recorded at most the listing's lag later.
+    // `execute_remove` writes the mark in the transaction that forgets the record, and this is read
+    // after the snapshot, so a removed hash whose record is missing from the snapshot is already
+    // marked here.
+    let removed_since_listing = removed_since(store, listing_at).await;
     // Hashes the engine has REJECTED (wrong title / bad audio / corrupt / multi-pack / dead). Never
     // re-adopt one as a mirror copy: a torrent that `observe`/upgrade-staging rejected (and
     // blacklisted) but couldn't immediately delete — or that a concurrent scan caught mid-staging —
@@ -2245,8 +2411,8 @@ pub(crate) async fn record_mirror_owned(
     // record, or one that holds anything, is left alone).
     let fileless: std::collections::HashSet<String> = current_data
         .iter()
-        .filter(|(i, _)| crate::vfs::emittable_video_files(i).is_empty())
-        .map(|(i, _)| i.hash.to_ascii_lowercase())
+        .filter(|shown| crate::vfs::emittable_video_files(&shown.info).is_empty())
+        .map(|shown| shown.info.hash.to_ascii_lowercase())
         .collect();
     for (h, rec) in &all_owned {
         if rec.status == OwnedStatus::Verified
@@ -2270,155 +2436,160 @@ pub(crate) async fn record_mirror_owned(
     // Records already owned with NO quality (mirrored before quality capture existed, or recorded
     // `None` for being above the ceiling) get it re-derived from their file names, so the dedup pass
     // that follows this one in the scan tick ranks them by what they really are.
-    let infos: Vec<&crate::rd_client::TorrentInfo> = current_data.iter().map(|(i, _)| i).collect();
+    let infos: Vec<&crate::rd_client::TorrentInfo> =
+        current_data.iter().map(|shown| &shown.info).collect();
     backfill_owned_quality(store, prefs, &all_owned, &infos).await;
-    // Likewise a show record with an empty `provides` whose files now decode to episodes, so the
-    // episode monitor counts them as covered.
-    backfill_owned_provides(store, &all_owned, &infos).await;
-    let mut recorded = 0usize;
-    for (info, metadata) in current_data {
-        let Some(tmdb_id) = crate::vfs::tmdb_id_of(metadata) else {
-            continue;
-        };
+    let (mut recorded, mut recorded_shown_only, mut counting) = (0usize, 0usize, 0usize);
+    'torrents: for shown in current_data {
+        let info = &shown.info;
         let hash = info.hash.to_ascii_lowercase();
         if hash.is_empty() {
             continue;
         }
-        // Engine-owned OR already-mirrored → leave untouched (idempotent; never clobber an
-        // in-flight Pending acquisition or an engine record's provenance/provides/quality).
-        if owned.contains(&hash) {
+        // A record that counts, or one whose files are unread (the scan places those), is left
+        // intact: never clobber an in-flight Pending acquisition or a fetched record. A record that
+        // is only shown starts to count while its hash is not blacklisted (step 6).
+        let only_shown = match recorded_by_hash.get(hash.as_str()) {
+            None => None,
+            Some(rec) if rec.shown_only && rec.files_read() => Some(*rec),
+            Some(_) => continue,
+        };
+        if only_shown.is_some() && blacklisted.contains(&hash) {
             continue;
         }
-        // Engine-rejected → never re-adopt (see `blacklisted` above).
-        if blacklisted.contains(&hash) {
-            continue;
-        }
-        // Removed since this listing was fetched, or too shortly before it → not adopted from it
-        // (see `removed_since_listing`). A listing fetched after the lag window adopts it if the
+        // Removed since this listing was fetched, or too shortly before it → not recorded from it
+        // (see `removed_since_listing`). A listing fetched after the lag window records it if the
         // torrent is really there.
         if removed_since_listing.contains(&hash) {
             debug!(
                 "mirror: {} ({}) was removed after this listing was fetched or within its lag; not recording it from it",
-                hash, metadata.title
+                hash, info.filename
             );
             continue;
         }
-        // An upgrade candidate or an acquisition being added (or cut off mid-add) → never adopt
+        // An upgrade candidate or an acquisition being added (or cut off mid-add) → never recorded
         // (see `staging`).
         if staging.contains(&hash) {
             continue;
         }
-        // No video file to play (see `fileless` above) → not adopted until its files are back:
-        // unowned, its title is acquired as missing, while `acquire` and the upgrade engine still
+        // No video file to play (see `fileless` above) → not recorded until its files are back:
+        // unowned, its titles are acquired as missing, while `acquire` and the upgrade engine still
         // never add a hash already in the account.
         if fileless.contains(&hash) {
             debug!(
                 "mirror: {} ({}) lists no video file; not recording it until its files are back",
-                hash, metadata.title
+                hash, info.filename
             );
             continue;
         }
-        let media_type = metadata.media_type.clone();
-        let kind = kind_of(&media_type);
-        let provides: Vec<(u32, u32)> = match kind {
-            MediaKind::Series => crate::vfs::episode_files(info)
-                .into_iter()
-                .map(|(s, e, _)| (s, e))
-                .collect(),
-            MediaKind::Movie => Vec::new(),
-        };
-        // Said once the copy is recorded, so a pass that stops before it says nothing of it.
-        let several_films = kind == MediaKind::Movie && is_multi_feature_collection(info);
-        // Best-effort IMDB resolution (cached per title) so the upgrade engine can re-scrape it.
-        // Cache a DEFINITIVE answer (a real id, a confirmed "no IMDB id", or a permanent 4xx). A
-        // TRANSIENT failure is not cached: it records "" for this torrent and stops TMDB lookups for
-        // the rest of the pass (circuit breaker, as identification and the IMDB backfill have) —
-        // every remaining new title would otherwise spend the whole TMDB retry budget during an
-        // outage. The empty ids are filled by the daily `backfill_missing_imdb_ids`.
-        let cached = imdb_cache.get(&(media_type.clone(), tmdb_id)).cloned();
-        if cached.is_none() && !tmdb_unavailable && stop() {
-            stopped = true;
-            break;
+        // A torrent whose files a TMDB outage left unplaced shows nothing placed, and is recorded
+        // once they are placed (rule 15).
+        if only_shown.is_none() && shown.placed.files.is_empty() {
+            continue;
         }
-        let imdb_id = match cached {
-            Some(cached) => cached,
-            None if tmdb_unavailable => String::new(),
-            None => match tmdb.external_imdb_id(tmdb_id, media_type.clone()).await {
-                Ok(opt) => {
-                    let resolved = opt.unwrap_or_default();
-                    imdb_cache.insert((media_type.clone(), tmdb_id), resolved.clone());
-                    resolved
-                }
-                Err(e) if crate::tmdb_client::error_is_permanent(&e) => {
-                    debug!(
-                        "mirror: IMDB resolution for tmdb {} failed permanently ({}); recording none",
-                        tmdb_id, e
-                    );
-                    imdb_cache.insert((media_type.clone(), tmdb_id), String::new());
-                    String::new()
-                }
-                Err(e) => {
-                    debug!(
-                        "mirror: IMDB resolution for tmdb {} failed transiently ({}); not asking TMDB again this pass",
-                        tmdb_id, e
-                    );
-                    tmdb_unavailable = true;
-                    String::new()
-                }
-            },
+        // Engine-rejected → recorded only shown, so it counts for nothing (rule 7; see
+        // `blacklisted` above).
+        let shown_only = only_shown.is_none() && blacklisted.contains(&hash);
+        let titles = match only_shown {
+            Some(rec) => &rec.titles,
+            None => &shown.placed.titles,
         };
-        let rec = OwnedRecord {
-            request: AcquireRequest {
-                imdb_id,
-                tmdb_id,
-                kind,
-                season: None,
-                episode: None,
-                // Neither TMDB language is fetched here: the upgrade pass backfills both (only-if-unset)
-                // from one TMDB `details` call on the title's next visit.
-                original_language: None,
-                spoken_languages: None,
-                metadata: metadata.clone(),
-            },
-            // Added directly: owned + upgradeable, NOT a protected manual class. It marks a copy
-            // added to the library directly; the lifecycle keeps or removes it with its title.
-            origin: Origin::AddedDirectly,
-            added_at: now,
-            status: OwnedStatus::Verified,
-            provides,
-            // Derived from the representative (largest) video file so the record is comparable on
-            // the dedup/upgrade/consolidation paths: an untagged axis is recorded as unknown (the
-            // lowest quality), an over-ceiling file keeps its real resolution. `None` only when there
-            // is no video file.
-            quality: mirror_quality(info, prefs),
+        // Best-effort IMDB resolution (cached per title) so the upgrade engine can re-scrape each
+        // title. Neither TMDB language is fetched here: the upgrade pass backfills both
+        // (only-if-unset) from one TMDB `details` call on the title's next visit.
+        let mut imdb_ids: HashMap<(MediaType, u64), String> = HashMap::new();
+        if !shown_only {
+            for title in titles.iter().filter(|t| t.imdb_id.is_empty()) {
+                let key = (media_type_of(title.kind), title.tmdb_id);
+                let cached = imdb_cache.get(&key).cloned();
+                if cached.is_none() && !tmdb_unavailable && stop() {
+                    stopped = true;
+                    break 'torrents;
+                }
+                let imdb_id = match cached {
+                    Some(cached) => cached,
+                    None => {
+                        mirror_imdb_id(tmdb, &mut imdb_cache, &mut tmdb_unavailable, key.clone())
+                            .await
+                    }
+                };
+                imdb_ids.insert(key, imdb_id);
+            }
+        }
+        let (origin, written) = match only_shown {
+            Some(rec) => (
+                rec.origin,
+                store
+                    .update_torrent(hash.clone(), move |stored| {
+                        if !stored.shown_only {
+                            return false;
+                        }
+                        stored.shown_only = false;
+                        fill_imdb_ids(&mut stored.titles, &imdb_ids);
+                        true
+                    })
+                    .await,
+            ),
+            None => {
+                let mut placed = shown.placed.clone();
+                fill_imdb_ids(&mut placed.titles, &imdb_ids);
+                let mut rec = TorrentRecord {
+                    // Added directly: owned + upgradeable, NOT a protected manual class; the
+                    // lifecycle keeps or removes it with its titles.
+                    origin: Origin::AddedDirectly,
+                    added_at: now,
+                    status: OwnedStatus::Verified,
+                    fetched_for: None,
+                    shown_only,
+                    titles: placed.titles,
+                    files: Files::Read(placed.files),
+                };
+                give_new_copies_quality(info, &mut rec, &nothing_placed(), prefs);
+                // Write ONLY if no record that counts exists, ATOMICALLY: the per-title TMDB lookup
+                // above is an await point, so a concurrent `engine.acquire` (separate scheduler task)
+                // could have written a fetched record for this hash since the snapshot was taken. A
+                // check-then-blind write leaves a race window between the two transactions;
+                // `put_torrent_if_absent` does the check-and-insert in one transaction, so the
+                // mirror can never relabel a fetched copy as one added directly.
+                (
+                    Origin::AddedDirectly,
+                    store.put_torrent_if_absent(hash.clone(), rec).await,
+                )
+            }
         };
-        // Write ONLY if no record exists, ATOMICALLY: the per-title TMDB lookup above is an await
-        // point, so a concurrent `engine.acquire` (separate scheduler task) could have written a
-        // provenance-bearing record for this hash since the snapshot was taken. A check-then-blind-
-        // `put_owned` leaves a race window between the two transactions; `put_owned_if_absent` does the
-        // check-and-insert in one transaction, so the mirror can never clobber real provenance with an
-        // empty one (which would silently relabel an engine-acquired copy as one added directly).
-        match store.put_owned_if_absent(hash.clone(), rec).await {
+        match written {
             Ok(true) => {
-                recorded += 1;
-                if several_films {
-                    info!(
-                        "mirror: {} ({}) holds several films; recorded as tmdb {}'s copy, never deduped or upgraded",
-                        hash, metadata.title, tmdb_id
-                    );
+                match only_shown {
+                    Some(_) => counting += 1,
+                    None if shown_only => recorded_shown_only += 1,
+                    None => recorded += 1,
                 }
-                if known_titles.insert((media_type.clone(), tmdb_id)) {
-                    new_titles.push((media_type, tmdb_id));
+                if !shown_only && origin == Origin::AddedDirectly {
+                    for title in titles {
+                        let key = (media_type_of(title.kind), title.tmdb_id);
+                        if known_titles.insert(key.clone()) {
+                            new_titles.push(key);
+                        }
+                    }
                 }
             }
-            Ok(false) => {} // a record already exists for this hash — leave it intact
-            Err(e) => warn!("mirror: failed to record owned {}: {}", hash, e),
+            Ok(false) => {} // a record that counts exists for this hash — leave it intact
+            Err(e) => warn!("mirror: failed to record {}: {}", hash, e),
         }
     }
     if recorded > 0 {
+        info!("mirror: recorded {} torrent(s) added directly", recorded);
+    }
+    if recorded_shown_only > 0 {
         info!(
-            "mirror: recorded {} pre-existing torrent(s) as owned",
-            recorded
+            "mirror: recorded {} blacklisted torrent(s) as only shown, counting for nothing",
+            recorded_shown_only
+        );
+    }
+    if counting > 0 {
+        info!(
+            "mirror: {} torrent(s) that were only shown now count, as their hashes are not blacklisted",
+            counting
         );
     }
     MirrorPass {
@@ -2427,10 +2598,62 @@ pub(crate) async fn record_mirror_owned(
     }
 }
 
+/// The IMDB id of the title `key` for a record the account mirror writes or makes count, from
+/// TMDB's external ids. A DEFINITIVE answer is kept in `cache` for the rest of the pass: an id, or
+/// an empty id for a confirmed "no IMDB id" or a permanent 4xx. A TRANSIENT failure gives an empty
+/// id that is not kept and sets `unavailable`, after which the pass asks TMDB nothing more (a
+/// circuit breaker, as the placing and the IMDB backfill have): every remaining new title would
+/// otherwise spend the whole TMDB retry budget during an outage. The daily
+/// [`backfill_missing_imdb_ids`] fills an empty id.
+async fn mirror_imdb_id(
+    tmdb: &TmdbClient,
+    cache: &mut HashMap<(MediaType, u64), String>,
+    unavailable: &mut bool,
+    key: (MediaType, u64),
+) -> String {
+    if *unavailable {
+        return String::new();
+    }
+    let (media_type, tmdb_id) = key.clone();
+    match tmdb.external_imdb_id(tmdb_id, media_type).await {
+        Ok(found) => {
+            let resolved = found.unwrap_or_default();
+            cache.insert(key, resolved.clone());
+            resolved
+        }
+        Err(e) if crate::tmdb_client::error_is_permanent(&e) => {
+            debug!(
+                "mirror: IMDB resolution for tmdb {} failed permanently ({}); recording none",
+                tmdb_id, e
+            );
+            cache.insert(key, String::new());
+            String::new()
+        }
+        Err(e) => {
+            debug!(
+                "mirror: IMDB resolution for tmdb {} failed transiently ({}); not asking TMDB again this pass",
+                tmdb_id, e
+            );
+            *unavailable = true;
+            String::new()
+        }
+    }
+}
+
+/// Give each of `titles` that has no IMDB id the one `ids` holds for it.
+fn fill_imdb_ids(titles: &mut [HeldTitle], ids: &HashMap<(MediaType, u64), String>) {
+    for title in titles.iter_mut().filter(|t| t.imdb_id.is_empty()) {
+        if let Some(id) = ids.get(&(media_type_of(title.kind), title.tmdb_id)) {
+            title.imdb_id = id.clone();
+        }
+    }
+}
+
 /// What a pass of the account mirror did ([`record_mirror_owned`]).
 #[derive(Debug, Default)]
 pub(crate) struct MirrorPass {
-    /// The titles the pass brought into the library.
+    /// Every title of every torrent added directly that the pass recorded, or made count, that was
+    /// new to the library, each once, in the order the pass first recorded it.
     pub(crate) new_titles: Vec<(MediaType, u64)>,
     /// Whether the pass stopped before its end because `stop` said so.
     pub(crate) stopped: bool,
@@ -4409,6 +4632,22 @@ pub(crate) mod test_support {
         store.mark_setup_finished(1).await.unwrap();
     }
 
+    /// Each listing of `identified` as a scan shows it once it is identified as its title: its
+    /// files placed for that one title as version 9 read them (`schema_v10::placed_as_v9`), and
+    /// shown under that title while none is placed.
+    pub(crate) fn shown_as_identified(
+        identified: Vec<(crate::rd_client::TorrentInfo, crate::vfs::MediaMetadata)>,
+    ) -> Vec<crate::vfs::ShownTorrent> {
+        identified
+            .into_iter()
+            .map(|(info, metadata)| crate::vfs::ShownTorrent {
+                placed: crate::schema_v10::placed_as_v9(&info, &metadata),
+                info,
+                fallback: metadata,
+            })
+            .collect()
+    }
+
     /// [`engine_before_setup`] over a `store` whose first-start setup is finished, as the jobs it
     /// drives expect outside the tests of the setup gate.
     pub(super) async fn test_engine(
@@ -4731,8 +4970,10 @@ mod tests {
     use super::*;
     use crate::rd_client::Torrent;
 
-    /// A pass of the account mirror that nothing stops ([`record_mirror_owned`]): the titles it
-    /// brought into the library, for this module's tests that never stop a pass.
+    /// A pass of the account mirror that nothing stops ([`record_mirror_owned`]) over
+    /// `current_data`, each listing shown as identified as its title
+    /// ([`test_support::shown_as_identified`]): the titles it brought into the library, for this
+    /// module's tests that never stop a pass.
     async fn mirror_pass_new_titles(
         store: &Store,
         tmdb: &TmdbClient,
@@ -4740,7 +4981,8 @@ mod tests {
         current_data: &[(crate::rd_client::TorrentInfo, MediaMetadata)],
         listing_at: u64,
     ) -> Vec<(MediaType, u64)> {
-        super::record_mirror_owned(store, tmdb, prefs, current_data, listing_at, &|| false)
+        let shown = super::test_support::shown_as_identified(current_data.to_vec());
+        super::record_mirror_owned(store, tmdb, prefs, &shown, listing_at, &|| false)
             .await
             .new_titles
     }
@@ -4854,96 +5096,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn authoritative_metadata_overrides_identification() {
-        use crate::store::Store;
-        use crate::vfs::{MediaMetadata, MediaType};
-        let store = Store::in_memory();
-        let meta = MediaMetadata {
-            title: "Authoritative".into(),
-            year: Some("2020".into()),
-            media_type: MediaType::Movie,
-            external_id: Some("tmdb:99".into()),
-        };
-        store
-            .put_authoritative("hash".to_string(), meta.clone())
-            .await
-            .unwrap();
-        let tmdb = TmdbClient::offline().await;
-        let info = crate::rd_client::TorrentInfo {
-            hash: "HASH".into(),
-            filename: "totally.unrelated.name.mkv".into(),
-            ..Default::default()
-        };
-        let (got, tmdb_failed) = resolve_metadata(&store, &tmdb, &info).await;
-        assert_eq!(got.title, "Authoritative");
-        assert_eq!(got.external_id.as_deref(), Some("tmdb:99"));
-        assert!(!tmdb_failed, "the authoritative entry needs no TMDB search");
-    }
-
-    /// A loopback "TMDB" that answers every request `200 {"results":[]}`: every search is a genuine
-    /// no-match.
-    async fn spawn_empty_results_tmdb() -> String {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
-                tokio::spawn(async move {
-                    let mut buf = Vec::new();
-                    let mut chunk = [0u8; 4096];
-                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                        match sock.read(&mut chunk).await {
-                            Ok(0) | Err(_) => return,
-                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                        }
-                    }
-                    let body = r#"{"results":[]}"#;
-                    let reply = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = sock.write_all(reply.as_bytes()).await;
-                });
-            }
-        });
-        format!("http://{addr}")
-    }
-
-    /// A torrent that comes out unidentified because TMDB could not be reached must not be cached as
-    /// unidentified for good (it would never be identified again while listed); a genuine no-match
-    /// is cached like any identification.
-    #[tokio::test]
-    async fn an_identification_during_a_tmdb_outage_is_not_cacheable() {
-        let store = Store::in_memory();
-        let info = crate::rd_client::TorrentInfo {
-            hash: "h".into(),
-            filename: "Zzqx.mkv".into(),
-            files: vec![crate::rd_client::TorrentFile {
-                id: 0,
-                path: "Zzqx.mkv".into(),
-                bytes: 100,
-                selected: 1,
-            }],
-            ..Default::default()
-        };
-
-        // Every search fails (404): TMDB unreachable.
-        let down = TmdbClient::offline().await;
-        let (meta, tmdb_failed) = resolve_metadata(&store, &down, &info).await;
-        assert!(meta.external_id.is_none());
-        assert!(tmdb_failed);
-        assert!(!identification_is_cacheable(tmdb_failed));
-
-        // Every search answers "no results": a genuine no-match.
-        let empty =
-            TmdbClient::with_base_url("k".into(), spawn_empty_results_tmdb().await).unwrap();
-        let (meta, tmdb_failed) = resolve_metadata(&store, &empty, &info).await;
-        assert!(meta.external_id.is_none());
-        assert!(!tmdb_failed);
-        assert!(identification_is_cacheable(tmdb_failed));
-    }
-
-    #[tokio::test]
     async fn group_owned_uses_provides_for_episode_set() {
         use crate::scraper::MediaKind;
         use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus, Store};
@@ -5006,18 +5158,22 @@ mod tests {
             ..Default::default()
         };
         let res_tier = |q: &crate::release::QualitySummary| (q.resolution, q.source_tier);
+        // The quality of the one file of a torrent holding `path`.
+        let quality = |path: &str| {
+            let info = info(path);
+            mirror_quality(&info, &info.files[0], &prefs)
+        };
         // Untagged filename → recorded, unknown on both axes (unknown = lowest quality, so any known
         // cached release may replace it).
-        let untagged = mirror_quality(&info("The Matrix (1999).mkv"), &prefs).expect("recorded");
+        let untagged = quality("The Matrix (1999).mkv");
         assert_eq!(res_tier(&untagged), (0, 0));
         assert!(crate::release::is_unknown_quality(&untagged, 1080));
         // Resolution tagged but no source → recorded with the known axis, still unknown.
-        let partial = mirror_quality(&info("Movie.1080p.mkv"), &prefs).expect("recorded");
+        let partial = quality("Movie.1080p.mkv");
         assert_eq!(res_tier(&partial), (1080, 0));
         assert!(crate::release::is_unknown_quality(&partial, 1080));
         // Both resolution and source tagged → known.
-        let q = mirror_quality(&info("Movie.2020.1080p.BluRay.x264.mkv"), &prefs)
-            .expect("a fully-tagged file yields a comparable quality");
+        let q = quality("Movie.2020.1080p.BluRay.x264.mkv");
         assert!(q.cached);
         assert_eq!(q.resolution, 1080);
         assert!(q.source_tier > 0);
@@ -5025,25 +5181,20 @@ mod tests {
         // ABOVE the ceiling → its real resolution is recorded (it used to be dropped to `None`, which
         // would now read as unknown-lowest): never unknown, so only a gated corrective downgrade can
         // replace it — whatever its source tier.
-        let over =
-            mirror_quality(&info("Movie.2020.2160p.WEB-DL.x265.mkv"), &prefs).expect("recorded");
+        let over = quality("Movie.2020.2160p.WEB-DL.x265.mkv");
         assert_eq!(res_tier(&over), (2160, 3_000));
-        let over_untagged =
-            mirror_quality(&info("Some.Show.S04E08.2160p.WEBMux.HDR.HEVC.mkv"), &prefs)
-                .expect("recorded");
+        let over_untagged = quality("Some.Show.S04E08.2160p.WEBMux.HDR.HEVC.mkv");
         assert_eq!(over_untagged.resolution, 2160);
         assert!(!crate::release::is_unknown_quality(&over, 1080));
         assert!(!crate::release::is_unknown_quality(&over_untagged, 1080));
         // A mirrored MKV/MP4 was never probed but is assumed fine (flagging every mirror copy would
         // churn the whole library through the upgrade pass) → not flagged.
         assert!(!q.unverified, "a mirrored .mkv is not flagged unverified");
-        let mp4 = mirror_quality(&info("Movie.2020.1080p.BluRay.x264.mp4"), &prefs)
-            .expect("a fully-tagged .mp4 yields a comparable quality");
+        let mp4 = quality("Movie.2020.1080p.BluRay.x264.mp4");
         assert!(!mp4.unverified, "a mirrored .mp4 is not flagged unverified");
         // A container the probe can never read (`.avi`) IS flagged, so the upgrade pass replaces it
         // with a checked copy.
-        let avi = mirror_quality(&info("Movie.2020.1080p.BluRay.x264.avi"), &prefs)
-            .expect("a fully-tagged .avi yields a comparable quality");
+        let avi = quality("Movie.2020.1080p.BluRay.x264.avi");
         assert!(avi.unverified, "a mirrored .avi must be flagged unverified");
         // No video file at all → None (nothing to serve, nothing to compare).
         let no_video = crate::rd_client::TorrentInfo {
@@ -5056,14 +5207,15 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert!(mirror_quality(&no_video, &prefs).is_none());
+        assert!(largest_file_quality(&no_video, &prefs).is_none());
     }
 
-    /// The quality comes from the file the VFS actually serves: an UNSELECTED file (a Real-Debrid
-    /// multi-version torrent where only the 1080p file is selected) is never the representative,
-    /// however large, and a torrent whose only video file is unselected has no quality.
+    /// The quality the backfill reads comes from the file the VFS actually serves: an UNSELECTED
+    /// file (a Real-Debrid multi-version torrent where only the 1080p file is selected) is never the
+    /// largest file, however large, and a torrent whose only video file is unselected has no
+    /// quality.
     #[test]
-    fn mirror_quality_ignores_unselected_files() {
+    fn largest_file_quality_ignores_unselected_files() {
         let prefs = crate::config::AcquisitionConfig::default().prefs; // 1080p ceiling
         let file = |id: u32, path: &str, bytes: u64, selected: u32| crate::rd_client::TorrentFile {
             id,
@@ -5079,7 +5231,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let q = mirror_quality(&info, &prefs).expect("the selected file is recorded");
+        let q = largest_file_quality(&info, &prefs).expect("the selected file is recorded");
         assert_eq!(
             q.resolution, 1080,
             "the served file, not the larger unselected one"
@@ -5089,7 +5241,7 @@ mod tests {
             files: vec![file(0, "Movie.2010.2160p.REMUX.mkv", 60_000_000_000, 0)],
             ..Default::default()
         };
-        assert!(mirror_quality(&only_unselected, &prefs).is_none());
+        assert!(largest_file_quality(&only_unselected, &prefs).is_none());
     }
 
     /// Episode files are often untagged while the TORRENT name carries the quality ("Show (S02)
@@ -5115,15 +5267,16 @@ mod tests {
         let web = crate::release::Source::Web.tier_score();
         let bluray = crate::release::Source::BluRay.tier_score();
         let hdtv = crate::release::Source::Hdtv.tier_score();
+        // The quality of the one file, `path`, of a torrent named `torrent`.
+        let quality = |torrent: &str, path: &str| {
+            let info = info(torrent, path);
+            mirror_quality(&info, &info.files[0], &prefs)
+        };
 
-        let both = mirror_quality(
-            &info(
-                "Example Show (2019) S02 (1080p NF WEB-DL x265)",
-                "Example Show (2019) - S02E01.mkv",
-            ),
-            &prefs,
-        )
-        .expect("recorded");
+        let both = quality(
+            "Example Show (2019) S02 (1080p NF WEB-DL x265)",
+            "Example Show (2019) - S02E01.mkv",
+        );
         assert_eq!(
             res_tier(&both),
             (1080, web),
@@ -5131,47 +5284,34 @@ mod tests {
         );
         assert!(!crate::release::is_unknown_quality(&both, 1080));
 
-        let tier_only = mirror_quality(
-            &info(
-                "Another Show Temporada 3 [BluRay 1080p]",
-                "AS.S03E01.1080p.mkv",
-            ),
-            &prefs,
-        )
-        .expect("recorded");
+        let tier_only = quality(
+            "Another Show Temporada 3 [BluRay 1080p]",
+            "AS.S03E01.1080p.mkv",
+        );
         assert_eq!(
             res_tier(&tier_only),
             (1080, bluray),
             "the tier comes from the torrent"
         );
 
-        let file_wins = mirror_quality(
-            &info(
-                "Show S01 1080p BluRay x264",
-                "Show.S01E01.720p.HDTV.x264.mkv",
-            ),
-            &prefs,
-        )
-        .expect("recorded");
+        let file_wins = quality(
+            "Show S01 1080p BluRay x264",
+            "Show.S01E01.720p.HDTV.x264.mkv",
+        );
         assert_eq!(
             res_tier(&file_wins),
             (720, hdtv),
             "axes the file name tags are never overridden"
         );
 
-        let over = mirror_quality(
-            &info("The Show S04 2160p WEB", "The Show - S04E01.mkv"),
-            &prefs,
-        )
-        .expect("recorded");
+        let over = quality("The Show S04 2160p WEB", "The Show - S04E01.mkv");
         assert_eq!(
             over.resolution, 2160,
             "an over-ceiling torrent name is honoured"
         );
         assert!(!crate::release::is_unknown_quality(&over, 1080));
 
-        let neither =
-            mirror_quality(&info("The Show", "The Show - S01E01.mkv"), &prefs).expect("recorded");
+        let neither = quality("The Show", "The Show - S01E01.mkv");
         assert_eq!(
             res_tier(&neither),
             (0, 0),
@@ -5506,123 +5646,6 @@ mod tests {
         );
     }
 
-    /// A show record whose `provides` is empty (written from file names the episode parser could not
-    /// decode then, such as `NxM` codes) gets its `provides` re-derived from the listed torrent's
-    /// files by the mirror pass, so the episode monitor counts its episodes as
-    /// covered instead of re-planning them every run. A `Pending` record (`observe` settles its
-    /// `provides`) and a record that already lists episodes are left alone.
-    #[tokio::test]
-    async fn record_mirror_owned_backfills_an_empty_provides_of_an_existing_show_record() {
-        use crate::scraper::MediaKind;
-        let store = Store::in_memory();
-        let base = dedup_rec(MediaKind::Series, 1396, vec![], Some(1));
-        for (h, status, provides) in [
-            ("hempty", OwnedStatus::Verified, vec![]),
-            ("hpending", OwnedStatus::Pending, vec![]),
-            ("hknown", OwnedStatus::Verified, vec![(1, 1)]),
-        ] {
-            store
-                .put_owned(
-                    h.into(),
-                    OwnedRecord {
-                        status,
-                        provides,
-                        ..base.clone()
-                    },
-                )
-                .await
-                .unwrap();
-        }
-        let show = MediaMetadata {
-            title: "Show".into(),
-            year: None,
-            media_type: MediaType::Show,
-            external_id: Some("tmdb:1396".into()),
-        };
-        let pack = |hash: &str| crate::rd_client::TorrentInfo {
-            hash: hash.to_ascii_uppercase(),
-            files: ["Show.S01E01.1080p.WEB.mkv", "Show.S01E02.1080p.WEB.mkv"]
-                .iter()
-                .enumerate()
-                .map(|(i, path)| crate::rd_client::TorrentFile {
-                    id: i as u32,
-                    path: format!("Show.S01/{path}"),
-                    bytes: 1_000_000_000,
-                    selected: 1,
-                })
-                .collect(),
-            ..Default::default()
-        };
-        let data: Vec<_> = ["hempty", "hpending", "hknown"]
-            .iter()
-            .map(|h| (pack(h), show.clone()))
-            .collect();
-        let tmdb = TmdbClient::offline().await; // never called: every hash is already owned
-        let prefs = crate::config::AcquisitionConfig::default().prefs;
-        mirror_pass_new_titles(&store, &tmdb, &prefs, &data, crate::now_unix_secs()).await;
-        let provides = |h: &str| {
-            let store = store.clone();
-            let h = h.to_string();
-            async move { store.get_owned(h).await.unwrap().provides }
-        };
-        assert_eq!(provides("hempty").await, vec![(1, 1), (1, 2)]);
-        assert!(provides("hpending").await.is_empty(), "observe settles it");
-        assert_eq!(provides("hknown").await, vec![(1, 1)], "never overwritten");
-    }
-
-    /// A pack mirrored while the episode parser could not read its `NxM` file names
-    /// (`Show - 2x05 - Title.mkv`) was recorded with an empty `provides`; now that `parse_se_all`
-    /// reads that form, the mirror pass heals it from the listed files.
-    #[tokio::test]
-    async fn record_mirror_owned_heals_a_pack_mirrored_with_nxm_file_names() {
-        use crate::scraper::MediaKind;
-        let store = Store::in_memory();
-        store
-            .put_owned(
-                "hnxm".into(),
-                dedup_rec(MediaKind::Series, 1396, vec![], Some(1)),
-            )
-            .await
-            .unwrap();
-        let info = crate::rd_client::TorrentInfo {
-            hash: "HNXM".into(),
-            files: [
-                "Show - 2x05 - First Title.mkv",
-                "Show - 2x06 - Second Title.mkv",
-            ]
-            .iter()
-            .enumerate()
-            .map(|(i, path)| crate::rd_client::TorrentFile {
-                id: i as u32,
-                path: format!("Show Season 2/{path}"),
-                bytes: 1_000_000_000,
-                selected: 1,
-            })
-            .collect(),
-            ..Default::default()
-        };
-        let show = MediaMetadata {
-            title: "Show".into(),
-            year: None,
-            media_type: MediaType::Show,
-            external_id: Some("tmdb:1396".into()),
-        };
-        let tmdb = TmdbClient::offline().await; // never called: the hash is already owned
-        let prefs = crate::config::AcquisitionConfig::default().prefs;
-        mirror_pass_new_titles(
-            &store,
-            &tmdb,
-            &prefs,
-            &[(info, show)],
-            crate::now_unix_secs(),
-        )
-        .await;
-        assert_eq!(
-            store.get_owned("hnxm".into()).await.unwrap().provides,
-            vec![(2, 5), (2, 6)]
-        );
-    }
-
     #[test]
     fn season_aired_filters_sorts_and_dedups() {
         // Pure helper feeding the consolidation/prune gate (`season_aired.iter().all(...)`): it must
@@ -5641,19 +5664,16 @@ mod tests {
         assert!(season_aired(&[], 1).is_empty(), "empty input yields empty");
     }
 
-    /// The scan loop's per-tick TMDB circuit breaker: once one identification finds TMDB
-    /// unreachable, the rest of the batch never asks it again (each attempt costs the whole retry
-    /// budget). They come back as TMDB-failed fallbacks — a due retry keeps the title it was shown
-    /// under, a new torrent gets a name-derived one — and an authoritative identification (a store
-    /// read) still resolves.
+    /// The scan loop's per-tick TMDB circuit breaker (rule 15): once one placing finds TMDB
+    /// unreachable, no later placing of the tick that would search asks it again (each attempt
+    /// costs the whole retry budget); each comes back unplaced, to be placed again later. A fetched
+    /// torrent's checked file needs no search (rule 13), so it is still placed.
     #[tokio::test]
-    async fn identification_stops_asking_tmdb_once_it_is_down() {
-        use crate::provider::MockProvider;
+    async fn placing_stops_asking_tmdb_once_it_is_down() {
         use std::sync::atomic::{AtomicBool, Ordering};
         // Every TMDB request fails (an unrouted path is a 404, answered at once).
         let server = crate::test_loopback::routes::spawn(Vec::new()).await;
         let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
-        let store = mirror_test_store();
         let info = |id: &str, name: &str| crate::rd_client::TorrentInfo {
             id: id.into(),
             hash: format!("h{id}"),
@@ -5667,65 +5687,52 @@ mod tests {
             }],
             ..Default::default()
         };
-        let provider = MockProvider {
-            torrent_info_by_id: [
-                ("t1", "First.Film.2010.1080p"),
-                ("t2", "Second.Film.2012.1080p"),
-                ("t3", "Third.Film.2014.1080p"),
-                ("t4", "Fourth.Film.2016.1080p"),
-            ]
-            .into_iter()
-            .map(|(id, name)| (id.to_string(), info(id, name)))
-            .collect(),
-            ..Default::default()
+        let fourth = AcquireRequest {
+            imdb_id: "tt0000004".into(),
+            tmdb_id: 4,
+            kind: MediaKind::Movie,
+            season: None,
+            episode: None,
+            original_language: None,
+            spoken_languages: None,
+            metadata: MediaMetadata {
+                title: "Fourth Film".into(),
+                year: Some("2016".into()),
+                media_type: MediaType::Movie,
+                external_id: Some("tmdb:4".into()),
+            },
         };
-        let engine_meta = MediaMetadata {
-            title: "Fourth Film".into(),
-            year: Some("2016".into()),
-            media_type: MediaType::Movie,
-            external_id: Some("tmdb:4".into()),
-        };
-        store
-            .put_authoritative("ht4".into(), engine_meta.clone())
-            .await
-            .unwrap();
         let down = AtomicBool::new(false);
+        let nothing = nothing_placed();
 
-        let (_, first, failed) = identify_new_torrent(&provider, &tmdb, &store, "t1", None, &down)
-            .await
-            .unwrap();
-        assert!(failed && first.external_id.is_none());
+        let first = info("t1", "First.Film.2010.1080p");
+        let placing = crate::placing::place_torrent(&first, None, &nothing, &tmdb, &down).await;
+        assert_eq!(placing, Placing::TmdbUnavailable);
         assert!(down.load(Ordering::Relaxed), "the breaker trips");
         let asked = server.requests().len();
         assert!(asked > 0, "the first torrent did ask TMDB");
 
-        let (_, second, failed) = identify_new_torrent(&provider, &tmdb, &store, "t2", None, &down)
-            .await
-            .unwrap();
-        assert!(failed, "reported TMDB-failed, so it is retried later");
-        assert!(second.external_id.is_none());
-        assert!(second.title.contains("Second"), "{}", second.title);
-
-        let shown = MediaMetadata {
-            title: "Shown As".into(),
-            year: None,
-            media_type: MediaType::Movie,
-            external_id: None,
-        };
-        let (_, third, failed) =
-            identify_new_torrent(&provider, &tmdb, &store, "t3", Some(shown.clone()), &down)
-                .await
-                .unwrap();
-        assert!(failed);
-        assert_eq!(third, shown, "a due retry keeps its fallback");
-
-        let (_, fourth, failed) = identify_new_torrent(&provider, &tmdb, &store, "t4", None, &down)
-            .await
-            .unwrap();
-        assert!(!failed);
+        let second = info("t2", "Second.Film.2012.1080p");
+        let placing = crate::placing::place_torrent(&second, None, &nothing, &tmdb, &down).await;
         assert_eq!(
-            fourth, engine_meta,
-            "an authoritative identification needs no TMDB"
+            placing,
+            Placing::TmdbUnavailable,
+            "unplaced, so it is placed again later"
+        );
+
+        let fetched = info("t4", "Fourth.Film.2016.1080p");
+        let Placing::Done(placed) =
+            crate::placing::place_torrent(&fetched, Some(&fourth), &nothing, &tmdb, &down).await
+        else {
+            panic!("a fetched torrent's checked file needs no TMDB");
+        };
+        assert_eq!(
+            placed
+                .files
+                .iter()
+                .map(|f| &f.placement)
+                .collect::<Vec<_>>(),
+            [&crate::torrents::Placement::Film { tmdb_id: 4 }]
         );
 
         assert_eq!(
@@ -5735,12 +5742,12 @@ mod tests {
         );
     }
 
-    /// While TMDB is down a new torrent is shown under the title a TMDB no-match would give it
-    /// (`identification::fallback_metadata`), so its folder isn't renamed once TMDB answers: a
-    /// torrent named after its season folder is shown as the show its files name.
+    /// While TMDB is down a new torrent is shown with nothing placed, under the title a TMDB
+    /// no-match would give it (`identification::fallback_metadata`), so its folder isn't renamed
+    /// once TMDB answers: a torrent named after its season folder is shown as the show its files
+    /// name. A torrent with a record is shown under the record's title.
     #[tokio::test]
     async fn a_torrent_tmdb_could_not_be_asked_about_shows_its_no_match_title() {
-        use crate::provider::MockProvider;
         use std::sync::atomic::AtomicBool;
         let server = crate::test_loopback::routes::spawn(Vec::new()).await;
         let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
@@ -5765,19 +5772,18 @@ mod tests {
             ],
             ..Default::default()
         };
-        let provider = MockProvider {
-            torrent_info_by_id: [("t1".to_string(), info.clone())].into_iter().collect(),
-            ..Default::default()
-        };
         let down = AtomicBool::new(true); // TMDB already found down this tick
-        let (_, shown, failed) =
-            identify_new_torrent(&provider, &tmdb, &mirror_test_store(), "t1", None, &down)
-                .await
-                .unwrap();
-        assert!(failed);
+        let placing =
+            crate::placing::place_torrent(&info, None, &nothing_placed(), &tmdb, &down).await;
+        assert_eq!(placing, Placing::TmdbUnavailable);
+        assert!(server.requests().is_empty(), "TMDB was not asked");
+        let shown = fallback_of(&info, None);
         assert_eq!(shown, crate::identification::fallback_metadata(&info));
         assert_eq!(shown.title, "Some Show");
-        assert!(server.requests().is_empty(), "TMDB was not asked");
+
+        let show = crate::torrents::fixtures::show(1396, "Breaking Bad", "2008");
+        let recorded = crate::torrents::fixtures::added_directly(vec![show.clone()], vec![]);
+        assert_eq!(fallback_of(&info, Some(&recorded)), show.metadata());
     }
 
     fn mirror_test_store() -> Store {
@@ -5947,11 +5953,11 @@ mod tests {
         let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
         let store = mirror_test_store();
         let prefs = crate::config::AcquisitionConfig::default().prefs;
-        let current = vec![
+        let current = super::test_support::shown_as_identified(vec![
             mirror_movie("aaa", 603),
             mirror_movie("bbb", 604),
             mirror_movie("ccc", 605),
-        ];
+        ]);
 
         let waits = || server.hits("/movie/603/external_ids") > 0;
         let pass = super::record_mirror_owned(
@@ -5985,69 +5991,6 @@ mod tests {
             pass.new_titles,
             [(MediaType::Movie, 604), (MediaType::Movie, 605)]
         );
-    }
-
-    /// R5 of the residual review: the line that says a copy holds several films and was recorded as
-    /// one film's copy is logged only for a copy the pass records. A pass that stops before it logs
-    /// no such line, and the pass that records it logs the line once.
-    #[tokio::test]
-    async fn the_mirror_logs_a_copy_of_several_films_only_once_it_records_it() {
-        use crate::test_loopback::routes::{spawn, Reply};
-        let server = spawn(vec![(
-            "/movie/610/external_ids?api_key=k",
-            Reply::json(r#"{"imdb_id":"tt0000610"}"#),
-        )])
-        .await;
-        let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
-        let store = mirror_test_store();
-        let prefs = crate::config::AcquisitionConfig::default().prefs;
-        let (mut info, metadata) = mirror_movie("ccc", 610);
-        info.files = ["Film.One.1999.mkv", "Film.Two.2001.mkv"]
-            .into_iter()
-            .zip(0u32..)
-            .map(|(path, id)| crate::rd_client::TorrentFile {
-                id,
-                path: path.into(),
-                bytes: crate::acquire::FEATURE_MIN_BYTES,
-                selected: 1,
-            })
-            .collect();
-        assert!(is_multi_feature_collection(&info));
-        let current = vec![(info, metadata)];
-        let line = "holds several films";
-
-        let (pass, logs) = crate::test_log::capture_async(
-            tracing::Level::INFO,
-            super::record_mirror_owned(
-                &store,
-                &tmdb,
-                &prefs,
-                &current,
-                crate::now_unix_secs(),
-                &|| true,
-            ),
-        )
-        .await;
-        assert!(pass.stopped);
-        assert!(store.get_owned("ccc".into()).await.is_none());
-        assert!(!logs.contains(line), "a copy not recorded: {logs}");
-
-        let (pass, logs) = crate::test_log::capture_async(
-            tracing::Level::INFO,
-            super::record_mirror_owned(
-                &store,
-                &tmdb,
-                &prefs,
-                &current,
-                crate::now_unix_secs(),
-                &|| false,
-            ),
-        )
-        .await;
-        assert!(!pass.stopped);
-        assert!(store.get_owned("ccc".into()).await.is_some());
-        assert_eq!(logs.matches(line).count(), 1, "{logs}");
-        assert!(logs.contains("recorded as tmdb 610's copy"), "{logs}");
     }
 
     /// A permanent TMDB answer (a 404 for one title) is no outage: the next title is still looked up.
@@ -6687,6 +6630,134 @@ mod tests {
         assert!(
             store.get_owned("hother".into()).await.is_some(),
             "a torrent with no intent is still mirrored"
+        );
+    }
+
+    /// `record`, with Skyfall's one file read, as only shown, and the torrent `hash` as the scan
+    /// shows it.
+    fn only_shown_skyfall(
+        hash: &str,
+        record: crate::torrents::TorrentRecord,
+    ) -> (crate::torrents::TorrentRecord, ShownTorrent) {
+        let info = crate::rd_client::TorrentInfo {
+            hash: hash.into(),
+            files: vec![crate::rd_client::TorrentFile {
+                id: 0,
+                path: "Skyfall.2012.mkv".into(),
+                bytes: 100,
+                selected: 1,
+            }],
+            ..Default::default()
+        };
+        let record = crate::torrents::TorrentRecord {
+            shown_only: true,
+            files: crate::torrents::Files::Read(vec![crate::torrents::fixtures::film_file(
+                "Skyfall.2012.mkv",
+                100,
+                37724,
+            )]),
+            ..record
+        };
+        let shown = ShownTorrent {
+            placed: record.placed().unwrap(),
+            fallback: crate::identification::fallback_metadata(&info),
+            info,
+        };
+        (record, shown)
+    }
+
+    /// Skyfall, added directly and settled.
+    fn skyfall_added_directly() -> crate::torrents::TorrentRecord {
+        use crate::torrents::fixtures::{added_directly, film};
+        added_directly(vec![film(37724, "Skyfall", "2012")], vec![])
+    }
+
+    /// One pass of the account mirror over `shown`, its listing fetched at `listing_at`.
+    async fn mirror_pass(store: &Store, shown: &ShownTorrent, listing_at: u64) -> MirrorPass {
+        let tmdb = TmdbClient::offline().await;
+        let prefs = crate::config::AcquisitionConfig::default().prefs;
+        super::record_mirror_owned(
+            store,
+            &tmdb,
+            &prefs,
+            std::slice::from_ref(shown),
+            listing_at,
+            &|| false,
+        )
+        .await
+    }
+
+    /// Ruling 16: a record that is only shown does not start to count while its hash has an open
+    /// staging intent, as the layer's `put_authoritative` makes one for a torrent being staged: the
+    /// staging sweep must still be able to delete that torrent. It counts once the intent is gone.
+    #[tokio::test]
+    async fn a_record_that_is_only_shown_does_not_count_while_its_hash_is_staged() {
+        let store = mirror_test_store();
+        let (record, shown) = only_shown_skyfall("hshown", skyfall_added_directly());
+        store.put_torrent("hshown".into(), record).await.unwrap();
+        store
+            .claim_staging_intent("hshown".into(), 1)
+            .await
+            .unwrap();
+
+        let pass = mirror_pass(&store, &shown, crate::now_unix_secs()).await;
+        assert!(pass.new_titles.is_empty());
+        assert!(store.get_torrent("hshown".into()).await.unwrap().shown_only);
+        assert!(store.get_owned("hshown".into()).await.is_none());
+
+        store.clear_staging_intent("hshown".into()).await.unwrap();
+        let pass = mirror_pass(&store, &shown, crate::now_unix_secs()).await;
+        assert_eq!(pass.new_titles, [(MediaType::Movie, 37724)]);
+        assert!(!store.get_torrent("hshown".into()).await.unwrap().shown_only);
+        assert!(store.get_owned("hshown".into()).await.is_some());
+    }
+
+    /// Ruling 16: a record that is only shown does not start to count while its hash has a removal
+    /// mark within the listing's lag, which a listing fetched that soon may still show. A listing
+    /// fetched after the lag makes it count.
+    #[tokio::test]
+    async fn a_record_that_is_only_shown_does_not_count_while_its_hash_was_just_removed() {
+        let store = mirror_test_store();
+        let (record, shown) = only_shown_skyfall("hshown", skyfall_added_directly());
+        store.put_torrent("hshown".into(), record).await.unwrap();
+        store
+            .mark_hashes_removed(vec!["hshown".into()], 500)
+            .await
+            .unwrap();
+
+        let pass = mirror_pass(&store, &shown, 500 + MIRROR_REMOVAL_LAG_SECS).await;
+        assert!(pass.new_titles.is_empty());
+        assert!(store.get_torrent("hshown".into()).await.unwrap().shown_only);
+
+        let pass = mirror_pass(&store, &shown, 500 + MIRROR_REMOVAL_LAG_SECS + 1).await;
+        assert_eq!(pass.new_titles, [(MediaType::Movie, 37724)]);
+        assert!(!store.get_torrent("hshown".into()).await.unwrap().shown_only);
+    }
+
+    /// A fetched record that is only shown, as `put_authoritative` makes one for a hash with no
+    /// record, starts to count as it is once its hash is not blacklisted, staged or just removed:
+    /// still fetched and `Pending`, for `observe` to check. Its title goes on no list (rule 27).
+    #[tokio::test]
+    async fn a_fetched_record_that_is_only_shown_starts_to_count_as_it_is_and_lists_nothing() {
+        use crate::torrents::fixtures::{fetched, film};
+        let store = mirror_test_store();
+        let skyfall = film(37724, "Skyfall", "2012");
+        let pending = crate::torrents::TorrentRecord {
+            status: OwnedStatus::Pending,
+            ..fetched(&skyfall, vec![skyfall.clone()], vec![])
+        };
+        let (record, shown) = only_shown_skyfall("hfetched", pending);
+        store.put_torrent("hfetched".into(), record).await.unwrap();
+
+        let pass = mirror_pass(&store, &shown, crate::now_unix_secs()).await;
+        assert!(pass.new_titles.is_empty(), "{:?}", pass.new_titles);
+        let rec = store.get_torrent("hfetched".into()).await.unwrap();
+        assert!(!rec.shown_only);
+        assert_eq!(rec.origin, Origin::Fetched);
+        assert_eq!(rec.status, OwnedStatus::Pending);
+        assert_eq!(
+            store.get_owned("hfetched".into()).await.unwrap().status,
+            OwnedStatus::Pending
         );
     }
 
@@ -9232,6 +9303,72 @@ mod reconcile_wanted_tests {
                 due: vec![(MediaType::Movie, 27205)],
             }],
             "gone from the account: its record goes"
+        );
+    }
+
+    /// The removal waits for a torrent's files to be read (above), and reading them is the scan
+    /// tick's: a tick places the files of the engine's own listed copy from the request it was
+    /// fetched for, with no TMDB search (rule 13), so once its title has been leaving past its
+    /// delay the next plan removes the torrent. The live lifecycle test runs no scan tick and
+    /// places the copy itself; this is the hand-off it stands in for.
+    #[tokio::test]
+    async fn a_scan_tick_places_a_fetched_copy_so_its_leaving_title_is_removed() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = mem_store();
+        let mut record = owned_record(5, MediaKind::Movie, Origin::Fetched);
+        record.status = OwnedStatus::Verified;
+        store.put_owned("h5".into(), record).await.unwrap();
+        let file = "Film.2001.1080p.BluRay.mkv";
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            torrents: vec![torrent("t5", "h5")],
+            torrent_info_by_id: HashMap::from([(
+                "t5".to_string(),
+                crate::rd_client::TorrentInfo {
+                    id: "t5".into(),
+                    hash: "h5".into(),
+                    filename: file.into(),
+                    status: "downloaded".into(),
+                    files: vec![crate::rd_client::TorrentFile {
+                        id: 0,
+                        path: file.into(),
+                        bytes: 2_000_000_000,
+                        selected: 1,
+                    }],
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        });
+        let app = super::test_support::test_app(store.clone(), provider, None, false).await;
+        leaving(&store, (MediaType::Movie, 5), 0).await;
+        let listed = [torrent("t5", "h5")];
+        assert_eq!(
+            plan_reconcile_ops(&store, &listed, 10_000_000, 604_800)
+                .await
+                .unwrap(),
+            vec![],
+            "due, but its files are unread"
+        );
+
+        let mut state = ScanState::new(HashMap::new());
+        assert!(matches!(
+            scan_tick(&app, &mut state, &mut shutdown).await,
+            TickEnd::Done(_)
+        ));
+        let placed = store.get_torrent("h5".into()).await.unwrap().placed();
+        assert_eq!(
+            placed.map(|p| p.files.into_iter().map(|f| f.placement).collect::<Vec<_>>()),
+            Some(vec![crate::torrents::Placement::Film { tmdb_id: 5 }]),
+            "the tick places the copy's file as the film it was fetched for"
+        );
+        assert_eq!(
+            plan_reconcile_ops(&store, &listed, 10_000_000, 604_800)
+                .await
+                .unwrap(),
+            vec![ReconcileOp::Remove {
+                hash: "h5".into(),
+                due: vec![(MediaType::Movie, 5)],
+            }]
         );
     }
 
@@ -14389,16 +14526,64 @@ mod scan_tick_tests {
         }
     }
 
-    fn ids(data: &[(TorrentInfo, MediaMetadata)]) -> Vec<String> {
-        data.iter().map(|(i, _)| i.id.clone()).collect()
+    fn ids(data: &[ShownTorrent]) -> Vec<String> {
+        data.iter().map(|shown| shown.info.id.clone()).collect()
     }
 
-    fn done(end: TickEnd) -> Vec<(TorrentInfo, MediaMetadata)> {
+    fn done(end: TickEnd) -> Vec<ShownTorrent> {
         match end {
             TickEnd::Done(data) => data,
             TickEnd::Skipped => panic!("tick skipped"),
             TickEnd::Shutdown => panic!("tick shut down"),
         }
+    }
+
+    /// The title a torrent the tick shows is shown under: the first title a file of it is placed on
+    /// or beside, else its fallback.
+    fn shown_as(shown: &ShownTorrent) -> MediaMetadata {
+        shown
+            .placed
+            .titles
+            .first()
+            .map(crate::torrents::HeldTitle::metadata)
+            .unwrap_or_else(|| shown.fallback.clone())
+    }
+
+    /// What an earlier process that showed `info` (torrent `id`) as identified as `metadata` left in
+    /// `store`: the listing in the cache, and the torrent's record, added directly, with its files
+    /// placed for that title as version 9 read them.
+    async fn left_by_an_earlier_process(
+        store: &Store,
+        id: &str,
+        info: TorrentInfo,
+        metadata: &MediaMetadata,
+    ) {
+        let crate::torrents::Placed { titles, files } =
+            crate::schema_v10::placed_as_v9(&info, metadata);
+        let record = crate::torrents::TorrentRecord {
+            origin: Origin::AddedDirectly,
+            added_at: 1,
+            status: OwnedStatus::Verified,
+            fetched_for: None,
+            shown_only: false,
+            titles,
+            files: crate::torrents::Files::Read(files),
+        };
+        store.put_torrent(info.hash.clone(), record).await.unwrap();
+        store.put_infos(vec![(id.to_string(), info)]).await.unwrap();
+    }
+
+    /// A scan state that has shown each listing of `seen` (by torrent id) as identified as its
+    /// title ([`test_support::shown_as_identified`]).
+    fn state_knowing(seen: HashMap<String, (TorrentInfo, MediaMetadata)>) -> ScanState {
+        ScanState::new(
+            seen.into_iter()
+                .map(|(id, (info, metadata))| {
+                    let placed = crate::schema_v10::placed_as_v9(&info, &metadata);
+                    (id, (info, placed))
+                })
+                .collect(),
+        )
     }
 
     /// A restart pre-populates the VFS in the episode naming the previous process served, which the
@@ -14423,16 +14608,13 @@ mod scan_tick_tests {
             media_type: MediaType::Show,
             external_id: Some("tmdb:5".into()),
         };
-        let data = vec![(
+        let data = super::test_support::shown_as_identified(vec![(
             info("t1", "h1", &[("P/Some.Show.S01E01.1080p.WEB.mkv", 1)]),
             show,
-        )];
+        )]);
         let served =
             |vfs: &DebridVfs| crate::vfs::test_support::season_file_names(vfs, "Season 01");
-        async fn scan(
-            state: &AppState,
-            data: &[(TorrentInfo, MediaMetadata)],
-        ) -> Vec<crate::vfs::VfsChange> {
+        async fn scan(state: &AppState, data: &[ShownTorrent]) -> Vec<crate::vfs::VfsChange> {
             update_vfs(
                 &state.vfs,
                 data,
@@ -14515,7 +14697,7 @@ mod scan_tick_tests {
 
     /// A scan state that has identified episode 1 (`t1`) of [`some_show`].
     fn knows_episode_1() -> ScanState {
-        ScanState::new(HashMap::from([(
+        state_knowing(HashMap::from([(
             "t1".to_string(),
             (show_episode(1), some_show()),
         )]))
@@ -14560,9 +14742,8 @@ mod scan_tick_tests {
         });
         let app = app(store.clone(), provider, None, false).await;
         let mut state = knows_episode_1();
-        state
-            .seen_torrents
-            .insert("t3".into(), (film, movie_meta(3)));
+        let placed = crate::schema_v10::placed_as_v9(&film, &movie_meta(3));
+        state.seen_torrents.insert("t3".into(), (film, placed));
         done(scan_tick(&app, &mut state, &mut shutdown).await);
         assert_eq!(served_season_01(&app).await, season_01(Canonical, &[1]));
 
@@ -14646,10 +14827,7 @@ mod scan_tick_tests {
         use crate::vfs::EpisodeNames::{Canonical, Original};
         let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
         let store = Store::in_memory();
-        store
-            .put_matches(vec![("t1".into(), show_episode(1), some_show())])
-            .await
-            .unwrap();
+        left_by_an_earlier_process(&store, "t1", show_episode(1), &some_show()).await;
         store.record_served_episode_names(Original).await.unwrap();
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
             torrents: vec![listed("t1", "h1")],
@@ -14691,7 +14869,7 @@ mod scan_tick_tests {
         let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
         let store = Store::in_memory();
         store
-            .put_matches(vec![("t9".into(), info("t9", "h9", &[]), movie_meta(9))])
+            .put_infos(vec![("t9".into(), info("t9", "h9", &[]))])
             .await
             .unwrap();
         store.record_served_episode_names(Original).await.unwrap();
@@ -14842,10 +15020,7 @@ mod scan_tick_tests {
         use crate::vfs::EpisodeNames::{Canonical, Original};
         let (tx, mut shutdown) = tokio::sync::watch::channel(false);
         let store = Store::in_memory();
-        store
-            .put_matches(vec![("t1".into(), show_episode(1), some_show())])
-            .await
-            .unwrap();
+        left_by_an_earlier_process(&store, "t1", show_episode(1), &some_show()).await;
         store.record_served_episode_names(Canonical).await.unwrap();
         let provider: Arc<dyn DebridProvider> = Arc::new(ShutsDownDuringIdentification {
             inner: MockProvider {
@@ -15098,7 +15273,7 @@ mod scan_tick_tests {
         // The tree is served in canonical names, and the change waits for no one yet.
         let built = update_vfs(
             &app.vfs,
-            &[(show_episode(1), some_show())],
+            &super::test_support::shown_as_identified(vec![(show_episode(1), some_show())]),
             &app.repair_manager,
             None,
             &store,
@@ -15329,7 +15504,7 @@ mod scan_tick_tests {
         let app = app(Store::in_memory(), provider, None, false).await;
 
         // Three in a row within ten minutes: still suspect.
-        let mut state = ScanState::new(known());
+        let mut state = state_knowing(known());
         for _ in 0..3 {
             let end = scan_tick(&app, &mut state, &mut shutdown).await;
             assert!(matches!(end, TickEnd::Skipped));
@@ -15348,7 +15523,7 @@ mod scan_tick_tests {
         );
 
         // Ten minutes but only two in a row: still suspect; the third is trusted.
-        let mut state = ScanState::new(known());
+        let mut state = state_knowing(known());
         let end = scan_tick(&app, &mut state, &mut shutdown).await;
         assert!(matches!(end, TickEnd::Skipped));
         state.first_empty_at = tokio::time::Instant::now().checked_sub(MIN_EMPTY_DURATION);
@@ -15384,17 +15559,17 @@ mod scan_tick_tests {
         });
         let app = app(store.clone(), provider, None, false).await;
         store
-            .put_matches(vec![("t1".into(), info("t1", "h1", &[]), movie_meta(1))])
+            .put_infos(vec![("t1".into(), info("t1", "h1", &[]))])
             .await
             .unwrap();
         let seen = HashMap::from([
             ("t1".to_string(), (info("t1", "h1", &[]), movie_meta(1))),
             ("t2".to_string(), (kept.clone(), movie_meta(2))),
         ]);
-        let mut state = ScanState::new(seen);
+        let mut state = state_knowing(seen);
 
         let first = done(scan_tick(&app, &mut state, &mut shutdown).await);
-        assert!(first[0].0.files.is_empty(), "not due yet");
+        assert!(first[0].info.files.is_empty(), "not due yet");
         assert!(
             store.get_owned("h1".into()).await.is_none(),
             "no video file: not mirrored"
@@ -15410,16 +15585,13 @@ mod scan_tick_tests {
         *state.info_refresh.get_mut("t1").unwrap() = tokio::time::Instant::now();
         let before = tokio::time::Instant::now();
         let waiting = done(scan_tick(&app, &mut state, &mut shutdown).await);
-        assert!(waiting[0].0.files.is_empty(), "still file-less this tick");
+        assert!(
+            waiting[0].info.files.is_empty(),
+            "still file-less this tick"
+        );
         assert!(state.seen_torrents["t1"].0.files.is_empty());
         assert!(
-            store
-                .get_match("t1".into())
-                .await
-                .unwrap()
-                .0
-                .files
-                .is_empty(),
+            store.get_info("t1".into()).await.unwrap().files.is_empty(),
             "the cached entry is left as it was"
         );
         assert!(store.get_owned("h1".into()).await.is_none(), "not mirrored");
@@ -15437,16 +15609,16 @@ mod scan_tick_tests {
         *state.info_refresh.get_mut("t1").unwrap() = tokio::time::Instant::now();
         let second = done(scan_tick(&app, &mut state, &mut shutdown).await);
         let paths = |i: &TorrentInfo| i.files.iter().map(|f| f.path.clone()).collect::<Vec<_>>();
-        assert_eq!(paths(&second[0].0), paths(&full));
-        assert_eq!(second[0].1, movie_meta(1));
+        assert_eq!(paths(&second[0].info), paths(&full));
+        assert_eq!(shown_as(&second[0]), movie_meta(1));
         assert_eq!(
-            paths(&second[1].0),
+            paths(&second[1].info),
             paths(&kept),
             "a cached list with files is kept"
         );
         assert_eq!(paths(&state.seen_torrents["t1"].0), paths(&full));
         assert_eq!(
-            paths(&store.get_match("t1".into()).await.unwrap().0),
+            paths(&store.get_info("t1".into()).await.unwrap()),
             paths(&full),
             "persisted"
         );
@@ -15493,7 +15665,7 @@ mod scan_tick_tests {
         app.tmdb_client =
             Arc::new(TmdbClient::with_base_url("k".into(), tmdb.base_url.clone()).unwrap());
         let seen = HashMap::from([("t1".to_string(), (info("t1", "h1", &[]), movie_meta(1)))]);
-        let mut state = ScanState::new(seen);
+        let mut state = state_knowing(seen);
         state
             .info_refresh
             .insert("t1".into(), tokio::time::Instant::now());
@@ -15569,30 +15741,195 @@ mod scan_tick_tests {
             state
                 .info_refresh
                 .insert("t1".into(), tokio::time::Instant::now());
-            let mut data = vec![(info("t1", "h1", &[]), film.clone())];
+            let mut data = vec![ShownTorrent {
+                info: info("t1", "h1", &[]),
+                placed: nothing_placed(),
+                fallback: film.clone(),
+            }];
+            let prefs = crate::config::AcquisitionConfig::default().prefs;
+            let down = std::sync::atomic::AtomicBool::new(false);
+            let removed_lately = std::collections::HashSet::new();
+            let placer = Placer {
+                store: &store,
+                tmdb: &tmdb,
+                prefs: &prefs,
+                tmdb_down: &down,
+                removed_lately: &removed_lately,
+            };
             refresh_fileless_infos(
                 &provider,
-                &store,
-                &tmdb,
+                &placer,
                 &mut state,
                 &mut data,
                 vec![(0, "t1".into())],
-                &std::sync::atomic::AtomicBool::new(false),
             )
             .await;
-            assert_eq!(data[0].0.files.len(), 2, "the fresh file list");
+            assert_eq!(data[0].info.files.len(), 2, "the fresh file list");
+            let shown = shown_as(&data[0]);
             if authoritative {
-                assert_eq!(data[0].1, film, "an engine copy keeps its identification");
+                assert_eq!(shown, film, "an engine copy keeps its identification");
+                assert_eq!(
+                    store.get_torrent("h1".into()).await.unwrap().placed(),
+                    Some(data[0].placed.clone()),
+                    "its record holds the placements"
+                );
             } else {
-                assert_eq!(data[0].1.media_type, MediaType::Show);
-                assert_eq!(data[0].1.external_id.as_deref(), Some("tmdb:11"));
+                assert_eq!(shown.media_type, MediaType::Show);
+                assert_eq!(shown.external_id.as_deref(), Some("tmdb:11"));
+                assert_eq!(
+                    state.seen_torrents["t1"].1, data[0].placed,
+                    "remembered for the account mirror to record"
+                );
             }
             assert_eq!(
-                store.get_match("t1".into()).await.unwrap().1,
-                data[0].1,
+                store.get_info("t1".into()).await.unwrap().files.len(),
+                2,
                 "persisted"
             );
         }
+    }
+
+    /// Rule 15 under the tick's TMDB circuit breaker: once a placing of the tick has found TMDB
+    /// unreachable, a torrent whose placing would search is neither placed nor recorded, and TMDB
+    /// is not asked again. One whose placing needs no search is placed and recorded: a record whose
+    /// every listed file is known, a fetched torrent whose checked file takes the fetched title
+    /// (rule 13), and a set whose only new file is too small to be a film, placed on nothing
+    /// without a search (ruling 17).
+    #[tokio::test]
+    async fn with_tmdb_down_only_a_placing_that_needs_no_search_is_placed() {
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        use crate::torrents::{FileRecord, Placement};
+        // Every TMDB request fails (an unrouted path is a 404, answered at once).
+        let server = crate::test_loopback::routes::spawn(Vec::new()).await;
+        let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
+        let store = Store::in_memory();
+        let prefs = crate::config::AcquisitionConfig::default().prefs;
+        let down = std::sync::atomic::AtomicBool::new(true);
+        let removed_lately = std::collections::HashSet::new();
+        let placer = Placer {
+            store: &store,
+            tmdb: &tmdb,
+            prefs: &prefs,
+            tmdb_down: &down,
+            removed_lately: &removed_lately,
+        };
+
+        // Added directly, its files unread: placing them searches.
+        store
+            .put_owned("hneed".into(), movie_record(3, OwnedStatus::Verified, 1080))
+            .await
+            .unwrap();
+        let need = info("tneed", "hneed", &[("Film.Three.2001.1080p.mkv", 2 * GB)]);
+        // Fetched for film 4, its files unread: the checked file is the film's copy unasked.
+        let mut fetched = movie_record(4, OwnedStatus::Pending, 1080);
+        fetched.origin = Origin::Fetched;
+        store.put_owned("hfetched".into(), fetched).await.unwrap();
+        let fetched_info = info(
+            "tfetched",
+            "hfetched",
+            &[("Film.Four.2001.1080p.mkv", 2 * GB)],
+        );
+        // A set whose two films are placed, listed with only those files, and again with a small
+        // making-of too.
+        let (skyfall, quantum, making_of) = (
+            "Bond.Collection/Skyfall (2012).mkv",
+            "Bond.Collection/Quantum of Solace (2008).mkv",
+            "Bond.Collection/Making Of.mkv",
+        );
+        let set = added_directly(
+            vec![
+                film(37724, "Skyfall", "2012"),
+                film(10764, "Quantum of Solace", "2008"),
+            ],
+            vec![
+                film_file(skyfall, 9 * GB, 37724),
+                film_file(quantum, 8 * GB, 10764),
+            ],
+        );
+        store
+            .put_torrent("hknown".into(), set.clone())
+            .await
+            .unwrap();
+        store
+            .put_torrent("hextra".into(), set.clone())
+            .await
+            .unwrap();
+        let known_info = named(
+            "tknown",
+            "hknown",
+            "Bond.Collection",
+            &[(skyfall, 9 * GB), (quantum, 8 * GB)],
+        );
+        let extra_info = named(
+            "textra",
+            "hextra",
+            "Bond.Collection",
+            &[
+                (skyfall, 9 * GB),
+                (quantum, 8 * GB),
+                (making_of, 300_000_000),
+            ],
+        );
+        let record = |hash: &'static str| store.get_torrent(hash.into());
+
+        let rec = record("hneed").await.unwrap();
+        assert_eq!(place_listed(&placer, &need, Some(&rec), None).await, None);
+        assert!(
+            !record("hneed").await.unwrap().files_read(),
+            "nothing is written for a torrent TMDB could not be asked about"
+        );
+
+        let rec = record("hfetched").await.unwrap();
+        let placed = place_listed(&placer, &fetched_info, Some(&rec), None)
+            .await
+            .expect("a fetched torrent's checked file needs no search");
+        assert_eq!(
+            placed
+                .files
+                .iter()
+                .map(|f| &f.placement)
+                .collect::<Vec<_>>(),
+            [&Placement::Film { tmdb_id: 4 }]
+        );
+        let recorded = record("hfetched").await.unwrap().placed().expect("read");
+        assert_eq!(
+            recorded
+                .files
+                .iter()
+                .map(|f| (&f.path, &f.placement))
+                .collect::<Vec<_>>(),
+            placed
+                .files
+                .iter()
+                .map(|f| (&f.path, &f.placement))
+                .collect::<Vec<_>>(),
+            "its record holds the placements"
+        );
+
+        let rec = record("hknown").await.unwrap();
+        assert_eq!(
+            place_listed(&placer, &known_info, Some(&rec), None).await,
+            set.placed(),
+            "every listed file is known"
+        );
+        assert_eq!(record("hknown").await, Some(set.clone()));
+
+        let rec = record("hextra").await.unwrap();
+        let placed = place_listed(&placer, &extra_info, Some(&rec), None)
+            .await
+            .expect("a making-of too small to be a film is placed on nothing unasked");
+        assert_eq!(
+            placed.files.last(),
+            Some(&FileRecord {
+                path: making_of.into(),
+                bytes: 300_000_000,
+                placement: Placement::Nothing { beside: None },
+                quality: None,
+            })
+        );
+        assert_eq!(record("hextra").await.unwrap().placed(), Some(placed));
+
+        assert!(server.requests().is_empty(), "TMDB was not asked");
     }
 
     /// The refresh schedule: a torrent first noticed is asked about after
@@ -15617,10 +15954,23 @@ mod scan_tick_tests {
         let fileless = || ids.iter().cloned().enumerate().collect::<Vec<_>>();
         let mut data: Vec<_> = ids
             .iter()
-            .map(|id| (info(id, id, &[]), movie_meta(1)))
+            .map(|id| ShownTorrent {
+                info: info(id, id, &[]),
+                placed: nothing_placed(),
+                fallback: movie_meta(1),
+            })
             .collect();
         let mut state = ScanState::new(HashMap::new());
         let down = std::sync::atomic::AtomicBool::new(false);
+        let prefs = crate::config::AcquisitionConfig::default().prefs;
+        let removed_lately = std::collections::HashSet::new();
+        let placer = Placer {
+            store: &store,
+            tmdb: &tmdb,
+            prefs: &prefs,
+            tmdb_down: &down,
+            removed_lately: &removed_lately,
+        };
         // A fetched torrent is asked again an hour on; one not fetched keeps its due time.
         let backed_off = |state: &ScanState, since: tokio::time::Instant| {
             state
@@ -15632,16 +15982,7 @@ mod scan_tick_tests {
 
         // First noticed: none is fetched yet, each is due after the short first delay.
         let start = tokio::time::Instant::now();
-        refresh_fileless_infos(
-            &provider,
-            &store,
-            &tmdb,
-            &mut state,
-            &mut data,
-            fileless(),
-            &down,
-        )
-        .await;
+        refresh_fileless_infos(&provider, &placer, &mut state, &mut data, fileless()).await;
         for id in &ids {
             let due = state.info_refresh[id];
             assert!(due >= start + FIRST_INFO_REFRESH_AFTER && due < start + INFO_REFRESH_AFTER);
@@ -15652,16 +15993,7 @@ mod scan_tick_tests {
         for due in state.info_refresh.values_mut() {
             *due = now;
         }
-        refresh_fileless_infos(
-            &provider,
-            &store,
-            &tmdb,
-            &mut state,
-            &mut data,
-            fileless(),
-            &down,
-        )
-        .await;
+        refresh_fileless_infos(&provider, &placer, &mut state, &mut data, fileless()).await;
         assert_eq!(backed_off(&state, now), MAX_INFO_REFRESHES_PER_TICK);
         assert_eq!(
             state
@@ -15673,19 +16005,10 @@ mod scan_tick_tests {
             "the rest are still due"
         );
         assert!(
-            data.iter().all(|(i, _)| i.files.is_empty()),
+            data.iter().all(|shown| shown.info.files.is_empty()),
             "a failed or still-empty fetch keeps the cached list"
         );
-        refresh_fileless_infos(
-            &provider,
-            &store,
-            &tmdb,
-            &mut state,
-            &mut data,
-            fileless(),
-            &down,
-        )
-        .await;
+        refresh_fileless_infos(&provider, &placer, &mut state, &mut data, fileless()).await;
         assert_eq!(
             backed_off(&state, now),
             n,
@@ -15725,14 +16048,14 @@ mod scan_tick_tests {
         let first = done(scan_tick(&app, &mut state, &mut shutdown).await);
         assert_eq!(ids(&first), vec!["t0", "t1", "t2"]);
         assert!(state.tmdb_retry.contains_key("t1"));
-        let fallback = first[1].1.clone();
+        let fallback = shown_as(&first[1]);
         assert_eq!(fallback.external_id, None);
 
         // Its retry is due (TMDB still down): replaced in place.
         state.tmdb_retry.get_mut("t1").unwrap().0 = tokio::time::Instant::now();
         let second = done(scan_tick(&app, &mut state, &mut shutdown).await);
         assert_eq!(ids(&second), vec!["t0", "t1", "t2"]);
-        assert_eq!(second[1].1, fallback);
+        assert_eq!(shown_as(&second[1]), fallback);
         assert!(state.tmdb_retry.contains_key("t1"), "retried again later");
     }
 
@@ -15785,7 +16108,7 @@ mod scan_tick_tests {
                 ..Default::default()
             });
             let app = app(store.clone(), provider, None, true).await;
-            let mut state = ScanState::new(seen);
+            let mut state = state_knowing(seen);
             done(scan_tick(&app, &mut state, &mut shutdown).await);
             if collection {
                 assert!(deleted.lock().unwrap().is_empty(), "the collection is kept");
@@ -15829,7 +16152,7 @@ mod scan_tick_tests {
             ..Default::default()
         });
         let app = app(store.clone(), provider, None, false).await;
-        let mut state = ScanState::new(seen);
+        let mut state = state_knowing(seen);
         let data = done(scan_tick(&app, &mut state, &mut shutdown).await);
         assert_eq!(*deleted.lock().unwrap(), vec!["tcut".to_string()]);
         assert_eq!(ids(&data), vec!["tkeep"]);
@@ -15880,7 +16203,7 @@ mod scan_tick_tests {
         );
         assert!(!state.seen_torrents.contains_key("tstage"));
         assert!(!state.tmdb_retry.contains_key("tstage"));
-        assert!(store.get_match("tstage".into()).await.is_none());
+        assert!(store.get_info("tstage".into()).await.is_none());
         assert!(
             store.get_owned("hstage".into()).await.is_none(),
             "not mirrored"
@@ -15902,9 +16225,9 @@ mod scan_tick_tests {
         let data = done(scan_tick(&app, &mut state, &mut shutdown).await);
         let staged = data
             .iter()
-            .find(|(i, _)| i.id == "tstage")
+            .find(|shown| shown.info.id == "tstage")
             .expect("shown once recorded");
-        assert_eq!(staged.1, movie_meta(27205));
+        assert_eq!(shown_as(staged), movie_meta(27205));
     }
 
     /// A provider whose listing is `inner`'s, after which the upgrade job discards the candidate
@@ -15996,7 +16319,7 @@ mod scan_tick_tests {
         assert_eq!(ids(&data), vec!["tkeep"]);
         assert!(!state.seen_torrents.contains_key("tstage"));
         assert!(!state.tmdb_retry.contains_key("tstage"));
-        assert!(store.get_match("tstage".into()).await.is_none());
+        assert!(store.get_info("tstage".into()).await.is_none());
         assert!(store.get_owned("hstage".into()).await.is_none());
     }
 
@@ -16029,16 +16352,24 @@ mod scan_tick_tests {
         app.repair_manager
             .restore_repair_replacements(HashMap::from([("tnew".to_string(), "told".to_string())]))
             .await;
-        let mut state = ScanState::new(seen);
+        let mut state = state_knowing(seen);
         assert!(matches!(
             scan_tick(&app, &mut state, &mut shutdown).await,
             TickEnd::Skipped
         ));
         let data = done(scan_tick(&app, &mut state, &mut shutdown).await);
         assert_eq!(ids(&data), vec!["tnew"]);
-        assert_eq!(data[0].1, movie_meta(5), "the old identification is reused");
         assert_eq!(
-            store.get_match("tnew".into()).await.map(|(_, m)| m),
+            shown_as(&data[0]),
+            movie_meta(5),
+            "the old placements are reused"
+        );
+        assert!(store.get_info("tnew".into()).await.is_some());
+        assert_eq!(
+            store
+                .get_owned("hrep".into())
+                .await
+                .map(|copy| copy.request.metadata),
             Some(movie_meta(5))
         );
         assert!(!state.tmdb_retry.contains_key("tnew"));
@@ -16589,7 +16920,7 @@ mod scan_tick_tests {
             listings: Mutex::new(VecDeque::from([Err(())])),
         });
         let app = app(store.clone(), provider, None, false).await;
-        let mut state = ScanState::new(seen);
+        let mut state = state_knowing(seen);
         assert!(matches!(
             scan_tick(&app, &mut state, &mut shutdown).await,
             TickEnd::Skipped
@@ -16654,7 +16985,7 @@ mod scan_tick_tests {
                 listings: Mutex::new(VecDeque::from([Ok(without), Ok(second)])),
             });
             let app = app(store.clone(), provider, None, false).await;
-            let mut state = ScanState::new(seen);
+            let mut state = state_knowing(seen);
             done(scan_tick(&app, &mut state, &mut shutdown).await);
             assert!(
                 store.get_owned("hblip".into()).await.is_some(),
@@ -16741,7 +17072,7 @@ mod scan_tick_tests {
             deleted: deleted.clone(),
             ..Default::default()
         });
-        (provider, deleted, ScanState::new(seen))
+        (provider, deleted, state_knowing(seen))
     }
 
     /// The ids deleted so far, sorted, once the same-hash deletion the tick spawned has had its
@@ -17115,7 +17446,7 @@ mod scan_tick_tests {
             } else {
                 super::test_support::app_before_setup(store.clone(), provider, None, false).await
             };
-            let mut state = ScanState::new(seen);
+            let mut state = state_knowing(seen);
 
             done(scan_tick(&app, &mut state, &mut shutdown).await);
 
@@ -17143,6 +17474,1143 @@ mod scan_tick_tests {
                 vec![]
             };
             assert_eq!(entries, expected, "{setup}");
+        }
+    }
+
+    const GB: u64 = 1_000_000_000;
+
+    /// A title the loopback TMDB knows: the search (`movie` or `tv`) and the query that find it,
+    /// its TMDB id, its title and its first release date.
+    type Known = (&'static str, &'static str, u64, &'static str, &'static str);
+
+    const SKYFALL: Known = ("movie", "Skyfall", 37724, "Skyfall", "2012-10-25");
+    const QUANTUM: Known = (
+        "movie",
+        "Quantum of Solace",
+        10764,
+        "Quantum of Solace",
+        "2008-10-30",
+    );
+    const CASINO_ROYALE: Known = (
+        "movie",
+        "Casino Royale",
+        36557,
+        "Casino Royale",
+        "2006-11-14",
+    );
+    const INCEPTION: Known = ("movie", "Inception", 27205, "Inception", "2010-07-15");
+    const SOME_SHOW: Known = ("tv", "Some Show", 11, "Some Show", "2019-04-06");
+
+    /// TMDB on loopback, as the scan asks it. A search for the query of a title it knows finds that
+    /// title and any other search finds nothing, but a search for a query in `failing` fails with a
+    /// 404, as one does for a rejected key. The external ids of a title give `tt` and its TMDB id.
+    struct LoopbackTmdb {
+        server: Loopback,
+        failing: Arc<Mutex<Vec<String>>>,
+        client: Arc<TmdbClient>,
+    }
+
+    impl LoopbackTmdb {
+        async fn knowing(known: &[Known]) -> LoopbackTmdb {
+            let known = known.to_vec();
+            let failing = Arc::new(Mutex::new(Vec::<String>::new()));
+            let fails = failing.clone();
+            let server = serve_fn(move |request| {
+                let target = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or_default();
+                let (path, params) = target.split_once('?').unwrap_or((target, ""));
+                if let Some(kind) = path.strip_prefix("/search/") {
+                    let query = form_urlencoded::parse(params.as_bytes())
+                        .find(|(key, _)| key == "query")
+                        .map(|(_, query)| query.into_owned())
+                        .unwrap_or_default();
+                    if fails.lock().unwrap().contains(&query) {
+                        return Reply::json(404, r#"{"status_code":34}"#);
+                    }
+                    let results: Vec<String> = known
+                        .iter()
+                        .filter(|(k, q, ..)| *k == kind && *q == query)
+                        .map(|(_, _, id, title, date)| {
+                            format!(
+                                r#"{{"id":{id},"title":"{title}","release_date":"{date}","popularity":30.0,"vote_count":900,"vote_average":8.0}}"#
+                            )
+                        })
+                        .collect();
+                    return Reply::json(200, format!(r#"{{"results":[{}]}}"#, results.join(",")));
+                }
+                let id = path
+                    .strip_suffix("/external_ids")
+                    .and_then(|p| p.rsplit('/').next())
+                    .and_then(|id| id.parse::<u64>().ok());
+                match id {
+                    Some(id) => Reply::json(200, format!(r#"{{"imdb_id":"tt{id:07}"}}"#)),
+                    None => Reply::json(404, "{}"),
+                }
+            })
+            .await;
+            let client =
+                Arc::new(TmdbClient::with_base_url("k".into(), server.base.clone()).unwrap());
+            LoopbackTmdb {
+                server,
+                failing,
+                client,
+            }
+        }
+
+        /// The query of each search it was sent, in the order they arrived.
+        fn searches(&self) -> Vec<String> {
+            self.server
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|request| {
+                    let target = request.lines().next()?.split_whitespace().nth(1)?;
+                    let (path, params) = target.split_once('?')?;
+                    path.strip_prefix("/search/")?;
+                    form_urlencoded::parse(params.as_bytes())
+                        .find(|(key, _)| key == "query")
+                        .map(|(_, query)| query.into_owned())
+                })
+                .collect()
+        }
+
+        fn forget_requests(&self) {
+            self.server.requests.lock().unwrap().clear();
+        }
+    }
+
+    /// A test app over `store` and `provider` that asks `tmdb`.
+    async fn scanning(
+        store: &Store,
+        provider: impl DebridProvider + 'static,
+        tmdb: &LoopbackTmdb,
+    ) -> AppState {
+        let mut app = app(store.clone(), Arc::new(provider), None, false).await;
+        app.tmdb_client = tmdb.client.clone();
+        app
+    }
+
+    /// Torrent `id` (hash `hash`) named `name`, holding `files`.
+    fn named(id: &str, hash: &str, name: &str, files: &[(&str, u64)]) -> TorrentInfo {
+        TorrentInfo {
+            filename: name.into(),
+            original_filename: name.into(),
+            ..info(id, hash, files)
+        }
+    }
+
+    /// Make `admin1` the only admin, the designated user who gets the titles added directly.
+    async fn with_designated_user(store: &Store) {
+        store
+            .put_user(crate::users::UserRecord {
+                id: "admin1".into(),
+                name: "admin1".into(),
+                role: crate::users::Role::Admin,
+                password_hash: None,
+                jellyfin_user_id: None,
+                jellyfin_username: None,
+                created_at: 1,
+                tracking_since: None,
+                credentials_version: 0,
+            })
+            .await
+            .unwrap();
+    }
+
+    /// The titles on a list, sorted, each with its user and how it went on the list.
+    async fn list_entries(store: &Store) -> Vec<(String, u64, crate::watchlist::EntryOrigin)> {
+        let mut entries: Vec<_> = store
+            .all_list_entries()
+            .await
+            .into_iter()
+            .map(|e| (e.user_id, e.tmdb_id, e.origin))
+            .collect();
+        entries.sort_by_key(|(user, id, _)| (user.clone(), *id));
+        entries
+    }
+
+    /// Each file of `rec` with its placement, in the record's order; none while its files are
+    /// unread.
+    fn placements(
+        rec: &crate::torrents::TorrentRecord,
+    ) -> Vec<(String, crate::torrents::Placement)> {
+        match &rec.files {
+            crate::torrents::Files::Read(files) => files
+                .iter()
+                .map(|f| (f.path.clone(), f.placement.clone()))
+                .collect(),
+            crate::torrents::Files::Unread { .. } => Vec::new(),
+        }
+    }
+
+    fn film_placement(tmdb_id: u64) -> crate::torrents::Placement {
+        crate::torrents::Placement::Film { tmdb_id }
+    }
+
+    /// The names of the folders under `top` (`Movies` or `Shows`) of `app`'s tree.
+    async fn folders(app: &AppState, top: &str) -> Vec<String> {
+        crate::vfs::test_support::names_in(&*app.vfs.read().await, top)
+    }
+
+    const SKYFALL_FILE: &str = "Bond.Collection.1080p/Skyfall.2012.1080p.BluRay.x264.mkv";
+    const QUANTUM_FILE: &str = "Bond.Collection.1080p/Quantum.of.Solace.2008.720p.WEB.x264.mkv";
+    const CASINO_ROYALE_FILE: &str =
+        "Bond.Collection.1080p/Casino.Royale.2006.2160p.BluRay.x265.mkv";
+
+    /// A set of three films added at the debrid service directly (`tset`, hash `hset`).
+    fn bond_set() -> TorrentInfo {
+        named(
+            "tset",
+            "hset",
+            "Bond.Collection.1080p",
+            &[
+                (SKYFALL_FILE, 9 * GB),
+                (QUANTUM_FILE, 4 * GB),
+                (CASINO_ROYALE_FILE, 20 * GB),
+            ],
+        )
+    }
+
+    /// The listing of `infos`, each `downloaded`, with each one's file list.
+    fn listing_of(infos: &[TorrentInfo]) -> MockProvider {
+        MockProvider {
+            torrents: infos.iter().map(|i| listed(&i.id, &i.hash)).collect(),
+            torrent_info_by_id: infos.iter().map(|i| (i.id.clone(), i.clone())).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// Rules 9, 10 and 26: a torrent of three films added directly is placed file by file, one
+    /// search per film, and recorded as holding the three. Each film has a folder of its own, and
+    /// each goes on the designated user's list.
+    #[tokio::test]
+    async fn a_hand_added_set_gets_a_placement_per_film_and_each_title_goes_to_the_designated_user()
+    {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        with_designated_user(&store).await;
+        let tmdb = LoopbackTmdb::knowing(&[SKYFALL, QUANTUM, CASINO_ROYALE]).await;
+        let app = scanning(&store, listing_of(&[bond_set()]), &tmdb).await;
+        let mut state = ScanState::new(HashMap::new());
+
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+
+        let rec = store.get_torrent("hset".into()).await.expect("recorded");
+        assert_eq!(rec.origin, Origin::AddedDirectly);
+        assert_eq!(rec.status, OwnedStatus::Verified);
+        assert!(!rec.shown_only);
+        let titles: Vec<(u64, &str, &str)> = rec
+            .titles
+            .iter()
+            .map(|t| (t.tmdb_id, t.title.as_str(), t.imdb_id.as_str()))
+            .collect();
+        assert_eq!(
+            titles,
+            vec![
+                (37724, "Skyfall", "tt0037724"),
+                (10764, "Quantum of Solace", "tt0010764"),
+                (36557, "Casino Royale", "tt0036557"),
+            ]
+        );
+        assert_eq!(
+            placements(&rec),
+            vec![
+                (SKYFALL_FILE.to_string(), film_placement(37724)),
+                (QUANTUM_FILE.to_string(), film_placement(10764)),
+                (CASINO_ROYALE_FILE.to_string(), film_placement(36557)),
+            ]
+        );
+        let mut searched = tmdb.searches();
+        searched.dedup();
+        assert_eq!(searched, ["Skyfall", "Quantum of Solace", "Casino Royale"]);
+
+        let movies = folders(&app, "Movies").await;
+        for id in [37724, 10764, 36557] {
+            assert!(
+                movies
+                    .iter()
+                    .any(|f| f.ends_with(&format!("[tmdbid-{id}]"))),
+                "{id}: {movies:?}"
+            );
+        }
+        use crate::watchlist::EntryOrigin::DirectAdd;
+        assert_eq!(
+            list_entries(&store).await,
+            vec![
+                ("admin1".to_string(), 10764, DirectAdd),
+                ("admin1".to_string(), 36557, DirectAdd),
+                ("admin1".to_string(), 37724, DirectAdd),
+            ]
+        );
+    }
+
+    /// Rule 20: a torrent of one title added directly is recorded as the account mirror recorded
+    /// it before the model changed: its copy has the request, the episodes and the quality of its
+    /// largest file, which the mirror wrote then.
+    #[tokio::test]
+    async fn a_hand_added_torrent_of_one_title_is_recorded_as_before() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        let tmdb = LoopbackTmdb::knowing(&[INCEPTION, SOME_SHOW]).await;
+        let film = named(
+            "tfilm",
+            "hfilm",
+            "Inception.2010.1080p.BluRay.x264",
+            &[
+                (
+                    "Inception.2010.1080p.BluRay.x264/Inception.2010.1080p.BluRay.x264.mkv",
+                    9 * GB,
+                ),
+                (
+                    "Inception.2010.1080p.BluRay.x264/Sample/inception.sample.mkv",
+                    50_000_000,
+                ),
+            ],
+        );
+        let pack = named(
+            "tpack",
+            "hpack",
+            "Some.Show.S01.1080p.WEB-DL.x265",
+            &[
+                ("Some.Show.S01.1080p.WEB-DL.x265/Some.Show.S01E02.mkv", GB),
+                (
+                    "Some.Show.S01.1080p.WEB-DL.x265/Some.Show.S01E01.mkv",
+                    2 * GB,
+                ),
+                ("Some.Show.S01.1080p.WEB-DL.x265/Some.Show.S01E03.mkv", GB),
+            ],
+        );
+        let app = scanning(&store, listing_of(&[film.clone(), pack.clone()]), &tmdb).await;
+        let mut state = ScanState::new(HashMap::new());
+
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+
+        let prefs = &app.config.get().acquisition.prefs;
+        for (hash, info, kind, tmdb_id, title, year, provides) in [
+            (
+                "hfilm",
+                &film,
+                MediaKind::Movie,
+                27205,
+                "Inception",
+                "2010",
+                vec![],
+            ),
+            (
+                "hpack",
+                &pack,
+                MediaKind::Series,
+                11,
+                "Some Show",
+                "2019",
+                vec![(1, 1), (1, 2), (1, 3)],
+            ),
+        ] {
+            let copy = store.get_owned(hash.into()).await.expect(hash);
+            let req = &copy.request;
+            assert_eq!(
+                (req.imdb_id.as_str(), req.tmdb_id, req.kind),
+                (format!("tt{tmdb_id:07}").as_str(), tmdb_id, kind),
+                "{hash}"
+            );
+            assert_eq!((req.season, req.episode), (None, None), "{hash}");
+            assert_eq!(req.original_language, None, "{hash}");
+            assert_eq!(req.spoken_languages, None, "{hash}");
+            assert_eq!(req.metadata.title, title, "{hash}");
+            assert_eq!(req.metadata.year.as_deref(), Some(year), "{hash}");
+            assert_eq!(req.metadata.media_type, media_type_of(kind), "{hash}");
+            assert_eq!(
+                req.metadata.external_id,
+                Some(format!("tmdb:{tmdb_id}")),
+                "{hash}"
+            );
+            assert_eq!(copy.origin, Origin::AddedDirectly, "{hash}");
+            assert_eq!(copy.status, OwnedStatus::Verified, "{hash}");
+            let mut episodes = copy.provides.clone();
+            episodes.sort_unstable();
+            assert_eq!(episodes, provides, "{hash}");
+            assert_eq!(copy.quality, largest_file_quality(info, prefs), "{hash}");
+        }
+    }
+
+    /// Rule 4: the films of a set each have the quality of their own file, not that of the set's
+    /// largest file.
+    #[tokio::test]
+    async fn the_films_of_a_set_each_get_the_quality_of_their_own_file() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        let tmdb = LoopbackTmdb::knowing(&[SKYFALL, QUANTUM, CASINO_ROYALE]).await;
+        let app = scanning(&store, listing_of(&[bond_set()]), &tmdb).await;
+        let mut state = ScanState::new(HashMap::new());
+
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+
+        let mut qualities: Vec<(u64, Option<(u16, i64)>)> = store
+            .all_owned()
+            .await
+            .into_iter()
+            .map(|(_, copy)| {
+                (
+                    copy.request.tmdb_id,
+                    copy.quality.map(|q| (q.resolution, q.source_tier)),
+                )
+            })
+            .collect();
+        qualities.sort_unstable();
+        use crate::release::Source;
+        assert_eq!(
+            qualities,
+            vec![
+                (10764, Some((720, Source::Web.tier_score()))),
+                (36557, Some((2160, Source::BluRay.tier_score()))),
+                (37724, Some((1080, Source::BluRay.tier_score()))),
+            ]
+        );
+    }
+
+    /// Rule 7: a torrent of which no file can be placed gets a record that holds no title, and the
+    /// tree shows it under its own name. It is no title's copy.
+    #[tokio::test]
+    async fn a_torrent_of_which_nothing_can_be_placed_gets_a_record_with_no_title_and_is_shown() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        with_designated_user(&store).await;
+        let tmdb = LoopbackTmdb::knowing(&[]).await;
+        let home = named(
+            "thome",
+            "hhome",
+            "Holiday.Videos",
+            &[("Holiday.Videos/Day.One.mp4", 2 * GB)],
+        );
+        let app = scanning(&store, listing_of(std::slice::from_ref(&home)), &tmdb).await;
+        let mut state = ScanState::new(HashMap::new());
+
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+
+        let rec = store.get_torrent("hhome".into()).await.expect("recorded");
+        assert_eq!(rec.origin, Origin::AddedDirectly);
+        assert!(rec.counts());
+        assert!(rec.titles.is_empty());
+        assert_eq!(
+            placements(&rec),
+            vec![(
+                "Holiday.Videos/Day.One.mp4".to_string(),
+                crate::torrents::Placement::Nothing { beside: None },
+            )]
+        );
+        assert!(store.get_owned("hhome".into()).await.is_none());
+        assert!(store.all_owned().await.is_empty());
+        assert!(list_entries(&store).await.is_empty());
+        let fallback = crate::identification::fallback_metadata(&home);
+        let top = match fallback.media_type {
+            MediaType::Movie => "Movies",
+            MediaType::Show => "Shows",
+        };
+        let shown = folders(&app, top).await;
+        assert!(
+            shown.iter().any(|f| f.starts_with(&fallback.title)),
+            "{fallback:?}: {shown:?}"
+        );
+    }
+
+    /// Bad Audio was found on a release of Casino Royale, and somebody added the same torrent back
+    /// at the debrid service. Skyfall's file is what it holds.
+    async fn a_blacklisted_film_added_back(store: &Store) -> (LoopbackTmdb, AppState) {
+        with_designated_user(store).await;
+        store
+            .blacklist_add(
+                MediaKind::Movie,
+                36557,
+                "hback".into(),
+                "BadAudio",
+                crate::now_unix_secs(),
+            )
+            .await
+            .unwrap();
+        let tmdb = LoopbackTmdb::knowing(&[SKYFALL]).await;
+        let back = named(
+            "tback",
+            "hback",
+            "Skyfall.2012.1080p.BluRay.x264",
+            &[(
+                "Skyfall.2012.1080p.BluRay.x264/Skyfall.2012.1080p.BluRay.x264.mkv",
+                9 * GB,
+            )],
+        );
+        let app = scanning(store, listing_of(&[back]), &tmdb).await;
+        (tmdb, app)
+    }
+
+    /// Rule 7: a hash blacklisted for any title that was added back by hand is shown, and counts
+    /// for nothing: its record is only shown, no title's copy, and puts nothing on a list.
+    #[tokio::test]
+    async fn a_blacklisted_hash_added_back_is_shown_and_counts_for_nothing() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        let (_tmdb, app) = a_blacklisted_film_added_back(&store).await;
+        let mut state = ScanState::new(HashMap::new());
+
+        for _ in 0..2 {
+            done(scan_tick(&app, &mut state, &mut shutdown).await);
+            let rec = store.get_torrent("hback".into()).await.expect("recorded");
+            assert!(rec.shown_only);
+            assert_eq!(
+                placements(&rec),
+                vec![(
+                    "Skyfall.2012.1080p.BluRay.x264/Skyfall.2012.1080p.BluRay.x264.mkv".to_string(),
+                    film_placement(37724),
+                )]
+            );
+            assert!(store.get_owned("hback".into()).await.is_none());
+            assert!(store.all_owned().await.is_empty());
+            assert!(list_entries(&store).await.is_empty());
+            let movies = folders(&app, "Movies").await;
+            assert!(
+                movies.iter().any(|f| f.ends_with("[tmdbid-37724]")),
+                "{movies:?}"
+            );
+        }
+    }
+
+    /// Rule 7, step 6 of the scan: once the hash's blacklisting has lapsed, the torrent counts,
+    /// and the title it holds goes on the designated user's list, as the mirror's adoption did.
+    #[tokio::test]
+    async fn it_counts_once_its_blacklisting_has_lapsed() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        let (_tmdb, app) = a_blacklisted_film_added_back(&store).await;
+        let mut state = ScanState::new(HashMap::new());
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        assert!(
+            store
+                .get_torrent("hback".into())
+                .await
+                .expect("recorded")
+                .shown_only
+        );
+
+        store
+            .prune_blacklist_before(crate::now_unix_secs() + 1)
+            .await;
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+
+        let rec = store.get_torrent("hback".into()).await.expect("recorded");
+        assert!(!rec.shown_only);
+        let copy = store.get_owned("hback".into()).await.expect("a copy");
+        assert_eq!(copy.request.tmdb_id, 37724);
+        assert_eq!(copy.request.imdb_id, "tt0037724");
+        assert_eq!(
+            list_entries(&store).await,
+            vec![(
+                "admin1".to_string(),
+                37724,
+                crate::watchlist::EntryOrigin::DirectAdd
+            )]
+        );
+    }
+
+    /// Rule 15 and review focus 2: TMDB fails half way through a set. Nothing is recorded, not
+    /// even the film its search found, and the set is shown under the name taken from the
+    /// torrent. Once TMDB answers again and the retry is due, the set is placed and recorded.
+    #[tokio::test]
+    async fn a_tmdb_outage_records_nothing_and_shows_the_torrent_from_memory() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        let tmdb = LoopbackTmdb::knowing(&[SKYFALL, QUANTUM, CASINO_ROYALE]).await;
+        tmdb.failing
+            .lock()
+            .unwrap()
+            .push("Quantum of Solace".into());
+        let set = bond_set();
+        let app = scanning(&store, listing_of(std::slice::from_ref(&set)), &tmdb).await;
+        let mut state = ScanState::new(HashMap::new());
+
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        assert!(
+            tmdb.searches().contains(&"Skyfall".to_string()),
+            "{:?}",
+            tmdb.searches()
+        );
+        assert!(
+            store.get_torrent("hset".into()).await.is_none(),
+            "nothing recorded"
+        );
+        assert!(state.tmdb_retry.contains_key("tset"), "tried again later");
+        let fallback = crate::identification::fallback_metadata(&set);
+        let top = match fallback.media_type {
+            MediaType::Movie => "Movies",
+            MediaType::Show => "Shows",
+        };
+        let shown = folders(&app, top).await;
+        assert!(
+            shown.iter().any(|f| f.starts_with(&fallback.title)),
+            "{fallback:?}: {shown:?}"
+        );
+        assert!(
+            !folders(&app, "Movies")
+                .await
+                .iter()
+                .any(|f| f.contains("tmdbid")),
+            "no film of the set is shown placed"
+        );
+
+        // TMDB answers again; the next tick before the retry is due asks it nothing.
+        tmdb.failing.lock().unwrap().clear();
+        tmdb.forget_requests();
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        assert!(tmdb.searches().is_empty(), "{:?}", tmdb.searches());
+        assert!(store.get_torrent("hset".into()).await.is_none());
+
+        state.tmdb_retry.get_mut("tset").unwrap().0 = tokio::time::Instant::now();
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        let rec = store.get_torrent("hset".into()).await.expect("recorded");
+        assert_eq!(
+            rec.titles.iter().map(|t| t.tmdb_id).collect::<Vec<_>>(),
+            vec![37724, 10764, 36557]
+        );
+        assert!(!state.tmdb_retry.contains_key("tset"));
+    }
+
+    /// The request of a film DMM fetched: Inception, with its IMDB id and languages.
+    fn inception_request() -> AcquireRequest {
+        AcquireRequest {
+            imdb_id: "tt1375666".into(),
+            tmdb_id: 27205,
+            kind: MediaKind::Movie,
+            season: None,
+            episode: None,
+            original_language: Some("en".into()),
+            spoken_languages: Some(vec!["en".into(), "ja".into()]),
+            metadata: MediaMetadata {
+                title: "Inception".into(),
+                year: Some("2010".into()),
+                media_type: MediaType::Movie,
+                external_id: Some("tmdb:27205".into()),
+            },
+        }
+    }
+
+    fn fetched_quality() -> crate::release::QualitySummary {
+        crate::release::QualitySummary {
+            cached: true,
+            source_tier: 6_000,
+            resolution: 1080,
+            score: 140,
+            unverified: false,
+        }
+    }
+
+    /// Rules 6 and 13: a torrent DMM fetched for Inception is placed when the scan first sees it
+    /// complete. Its file is Inception's copy whatever its name says, with no search, and keeps
+    /// the quality the fetch recorded. It stays `Pending` while `observe` has not settled it.
+    #[tokio::test]
+    async fn a_fetched_torrent_is_placed_when_first_seen_complete_and_stays_pending() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        let req = inception_request();
+        store
+            .put_owned(
+                "hfetch".into(),
+                OwnedRecord {
+                    request: req.clone(),
+                    origin: Origin::Fetched,
+                    added_at: crate::now_unix_secs(),
+                    status: OwnedStatus::Pending,
+                    provides: vec![],
+                    quality: Some(fetched_quality()),
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .put_authoritative("hfetch".into(), req.metadata.clone())
+            .await
+            .unwrap();
+        const FILE: &str = "Some.Other.Name.2010.1080p/Some.Other.Name.2010.1080p.mkv";
+        let fetched = named(
+            "tfetch",
+            "hfetch",
+            "Some.Other.Name.2010.1080p",
+            &[(FILE, 9 * GB)],
+        );
+        let tmdb = LoopbackTmdb::knowing(&[]).await;
+        let app = scanning(&store, listing_of(&[fetched]), &tmdb).await;
+        let mut state = ScanState::new(HashMap::new());
+
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+
+        assert!(tmdb.searches().is_empty(), "{:?}", tmdb.searches());
+        let rec = store.get_torrent("hfetch".into()).await.expect("recorded");
+        assert_eq!(rec.status, OwnedStatus::Pending);
+        assert_eq!(rec.origin, Origin::Fetched);
+        assert_eq!(
+            placements(&rec),
+            vec![(FILE.to_string(), film_placement(27205))]
+        );
+        let copy = store.get_owned("hfetch".into()).await.expect("a copy");
+        assert_eq!(copy.request.imdb_id, "tt1375666");
+        assert_eq!(copy.request.spoken_languages, req.spoken_languages);
+        assert_eq!(copy.quality, Some(fetched_quality()));
+        let movies = folders(&app, "Movies").await;
+        assert!(
+            movies.iter().any(|f| f.ends_with("[tmdbid-27205]")),
+            "{movies:?}"
+        );
+    }
+
+    /// Rule 50: a record the schema step carried with its files unread is placed the first time the
+    /// scan reads its files. The title it held keeps its IMDB id, its copies take the quality it
+    /// held, and its episodes become the ones its files are placed on.
+    #[tokio::test]
+    async fn an_unread_record_is_placed_when_its_files_are_first_read() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        store
+            .put_owned(
+                "hpack".into(),
+                OwnedRecord {
+                    request: AcquireRequest {
+                        imdb_id: "tt9999911".into(),
+                        tmdb_id: 11,
+                        kind: MediaKind::Series,
+                        season: None,
+                        episode: None,
+                        original_language: Some("en".into()),
+                        spoken_languages: None,
+                        metadata: MediaMetadata {
+                            title: "Some Show".into(),
+                            year: Some("2019".into()),
+                            media_type: MediaType::Show,
+                            external_id: Some("tmdb:11".into()),
+                        },
+                    },
+                    origin: Origin::AddedDirectly,
+                    added_at: 1,
+                    status: OwnedStatus::Verified,
+                    provides: vec![(1, 1)],
+                    quality: Some(fetched_quality()),
+                },
+            )
+            .await
+            .unwrap();
+        let pack = named(
+            "tpack",
+            "hpack",
+            "Some.Show.S01.720p",
+            &[
+                ("Some.Show.S01.720p/Some.Show.S01E01.720p.mkv", GB),
+                ("Some.Show.S01.720p/Some.Show.S01E02.720p.mkv", GB),
+                ("Some.Show.S01.720p/Some.Show.S01E03.720p.mkv", GB),
+            ],
+        );
+        let tmdb = LoopbackTmdb::knowing(&[SOME_SHOW]).await;
+        let app = scanning(&store, listing_of(&[pack]), &tmdb).await;
+        let mut state = ScanState::new(HashMap::new());
+
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+
+        let rec = store.get_torrent("hpack".into()).await.expect("recorded");
+        assert!(rec.files_read());
+        assert_eq!(rec.status, OwnedStatus::Verified);
+        let copy = store.get_owned("hpack".into()).await.expect("a copy");
+        assert_eq!(copy.request.imdb_id, "tt9999911");
+        assert_eq!(copy.provides, vec![(1, 1), (1, 2), (1, 3)]);
+        assert_eq!(copy.quality, Some(fetched_quality()));
+        assert_eq!(
+            crate::vfs::test_support::season_file_names(&*app.vfs.read().await, "Season 01").len(),
+            3
+        );
+    }
+
+    /// Rule 50 for the selection planners, which read only records whose files are read: a tick
+    /// places two copies of a show carried with their files unread before it plans the slots, so
+    /// the episode both hold gets its slot on the better copy in that same tick.
+    #[tokio::test]
+    async fn a_tick_places_unread_records_before_the_selection_planners_read_them() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        let pack = |resolution: u16| OwnedRecord {
+            request: AcquireRequest {
+                imdb_id: "tt9999911".into(),
+                tmdb_id: 11,
+                kind: MediaKind::Series,
+                season: None,
+                episode: None,
+                original_language: Some("en".into()),
+                spoken_languages: None,
+                metadata: MediaMetadata {
+                    title: "Some Show".into(),
+                    year: Some("2019".into()),
+                    media_type: MediaType::Show,
+                    external_id: Some("tmdb:11".into()),
+                },
+            },
+            origin: Origin::AddedDirectly,
+            added_at: 1,
+            status: OwnedStatus::Verified,
+            provides: vec![(1, 1)],
+            quality: Some(crate::release::QualitySummary {
+                cached: true,
+                source_tier: 6_000,
+                resolution,
+                score: 1,
+                unverified: false,
+            }),
+        };
+        store.put_owned("h720".into(), pack(720)).await.unwrap();
+        store.put_owned("h1080".into(), pack(1080)).await.unwrap();
+        let low = named(
+            "t720",
+            "h720",
+            "Some.Show.S01.720p",
+            &[
+                ("Some.Show.S01.720p/Some.Show.S01E01.720p.mkv", GB),
+                ("Some.Show.S01.720p/Some.Show.S01E02.720p.mkv", GB),
+            ],
+        );
+        let high = named(
+            "t1080",
+            "h1080",
+            "Some.Show.S01.1080p",
+            &[
+                ("Some.Show.S01.1080p/Some.Show.S01E01.1080p.mkv", 2 * GB),
+                ("Some.Show.S01.1080p/Some.Show.S01E03.1080p.mkv", 2 * GB),
+            ],
+        );
+        let tmdb = LoopbackTmdb::knowing(&[SOME_SHOW]).await;
+        let app = scanning(&store, listing_of(&[low, high]), &tmdb).await;
+        let mut state = ScanState::new(HashMap::new());
+
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+
+        for hash in ["h720", "h1080"] {
+            assert!(store.get_torrent(hash.into()).await.unwrap().files_read());
+        }
+        assert_eq!(
+            store
+                .get_selection(crate::store::episode_slot(11, 1, 1))
+                .await
+                .map(|slot| (slot.hash, slot.file_path)),
+            Some((
+                "h1080".to_string(),
+                "Some.Show.S01.1080p/Some.Show.S01E01.1080p.mkv".to_string()
+            )),
+            "the episode both copies hold is served from the better one"
+        );
+    }
+
+    /// A start reads the placements back from the records: the tree a restart serves is the tree
+    /// the scan built, and its first tick asks TMDB nothing.
+    #[tokio::test]
+    async fn a_restart_shows_the_same_tree_and_asks_tmdb_nothing() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        let tmdb = LoopbackTmdb::knowing(&[SKYFALL, QUANTUM, CASINO_ROYALE, SOME_SHOW]).await;
+        let pack = named(
+            "tpack",
+            "hpack",
+            "Some.Show.S01.720p",
+            &[
+                ("Some.Show.S01.720p/Some.Show.S01E01.720p.mkv", GB),
+                ("Some.Show.S01.720p/Some.Show.S01E02.720p.mkv", GB),
+            ],
+        );
+        let first = scanning(&store, listing_of(&[bond_set(), pack.clone()]), &tmdb).await;
+        let mut state = ScanState::new(HashMap::new());
+        done(scan_tick(&first, &mut state, &mut shutdown).await);
+        assert!(!tmdb.searches().is_empty());
+        let built = first.vfs.read().await.root.clone();
+
+        tmdb.forget_requests();
+        let restarted = scanning(&store, listing_of(&[bond_set(), pack]), &tmdb).await;
+        let mut state = start_scan_state(&restarted).await;
+        assert_eq!(restarted.vfs.read().await.root, built, "pre-populated");
+        done(scan_tick(&restarted, &mut state, &mut shutdown).await);
+        assert_eq!(restarted.vfs.read().await.root, built);
+        assert!(tmdb.searches().is_empty(), "{:?}", tmdb.searches());
+    }
+
+    /// A listing that is `first` until `after()` returns, then `then`, with each torrent's file
+    /// list from `infos`.
+    fn relisted(
+        infos: &[TorrentInfo],
+        first: &[&TorrentInfo],
+        then: &[&TorrentInfo],
+    ) -> ListingSeq {
+        let listing =
+            |infos: &[&TorrentInfo]| infos.iter().map(|i| listed(&i.id, &i.hash)).collect();
+        ListingSeq {
+            inner: MockProvider {
+                torrents: listing(then),
+                torrent_info_by_id: infos.iter().map(|i| (i.id.clone(), i.clone())).collect(),
+                ..Default::default()
+            },
+            listings: Mutex::new(VecDeque::from([Ok(listing(first))])),
+        }
+    }
+
+    /// The set as a repair re-added it, under the new id `tnew`, its files listed as `files`.
+    fn repaired_set(files: &[(&str, u64)]) -> TorrentInfo {
+        named("tnew", "hset", "Bond.Collection.1080p", files)
+    }
+
+    /// Review focus 1: a repair re-adds the set under a new id. The replacement is shown with the
+    /// placements the record holds, and nothing is searched again.
+    #[tokio::test]
+    async fn a_repair_replacement_keeps_its_placements() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        let tmdb = LoopbackTmdb::knowing(&[SKYFALL, QUANTUM, CASINO_ROYALE]).await;
+        let set = bond_set();
+        let replacement = repaired_set(&[
+            (SKYFALL_FILE, 9 * GB),
+            (QUANTUM_FILE, 4 * GB),
+            (CASINO_ROYALE_FILE, 20 * GB),
+        ]);
+        let app = scanning(
+            &store,
+            relisted(
+                &[set.clone(), replacement.clone()],
+                &[&set],
+                &[&replacement],
+            ),
+            &tmdb,
+        )
+        .await;
+        let mut state = ScanState::new(HashMap::new());
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        let placed = store.get_torrent("hset".into()).await.expect("recorded");
+        assert!(placed.files_read());
+        let movies = folders(&app, "Movies").await;
+
+        tmdb.forget_requests();
+        app.repair_manager
+            .restore_repair_replacements(HashMap::from([("tnew".to_string(), "tset".to_string())]))
+            .await;
+        let data = done(scan_tick(&app, &mut state, &mut shutdown).await);
+        assert_eq!(ids(&data), vec!["tnew"]);
+        assert!(tmdb.searches().is_empty(), "{:?}", tmdb.searches());
+        assert_eq!(store.get_torrent("hset".into()).await, Some(placed));
+        assert_eq!(folders(&app, "Movies").await, movies);
+    }
+
+    /// Review focus 1: a repair re-adds the set while TorBox lists no file of it, as a lapsed entry
+    /// does. The record keeps every placement. Once the files are listed again they are shown as
+    /// before, and nothing is searched.
+    #[tokio::test]
+    async fn a_lapsed_file_list_keeps_the_placements() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        let tmdb = LoopbackTmdb::knowing(&[SKYFALL, QUANTUM, CASINO_ROYALE]).await;
+        let set = bond_set();
+        let lapsed = repaired_set(&[]);
+        let app = scanning(
+            &store,
+            relisted(&[set.clone(), lapsed.clone()], &[&set], &[&lapsed]),
+            &tmdb,
+        )
+        .await;
+        let mut state = ScanState::new(HashMap::new());
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        let placed = store.get_torrent("hset".into()).await.expect("recorded");
+        assert!(placed.files_read());
+        let movies = folders(&app, "Movies").await;
+
+        tmdb.forget_requests();
+        app.repair_manager
+            .restore_repair_replacements(HashMap::from([("tnew".to_string(), "tset".to_string())]))
+            .await;
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        assert_eq!(store.get_torrent("hset".into()).await, Some(placed.clone()));
+
+        // The files are listed again, and the refresh of a torrent listing no video is due.
+        let back = repaired_set(&[
+            (SKYFALL_FILE, 9 * GB),
+            (QUANTUM_FILE, 4 * GB),
+            (CASINO_ROYALE_FILE, 20 * GB),
+        ]);
+        let app = AppState {
+            provider: Arc::new(listing_of(&[back])),
+            ..app
+        };
+        state
+            .info_refresh
+            .insert("tnew".into(), tokio::time::Instant::now());
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        assert!(tmdb.searches().is_empty(), "{:?}", tmdb.searches());
+        assert_eq!(store.get_torrent("hset".into()).await, Some(placed));
+        assert_eq!(folders(&app, "Movies").await, movies);
+    }
+
+    /// Review focus 1: a file the debrid service lists only after the torrent was placed is
+    /// placed when the list is read again: here a repair re-adds the set with a film more. Only
+    /// that film is searched; the files placed before keep their placements.
+    #[tokio::test]
+    async fn a_file_that_appears_later_is_placed_then() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        let tmdb = LoopbackTmdb::knowing(&[SKYFALL, QUANTUM, CASINO_ROYALE]).await;
+        let two = named(
+            "tset",
+            "hset",
+            "Bond.Collection.1080p",
+            &[(SKYFALL_FILE, 9 * GB), (QUANTUM_FILE, 4 * GB)],
+        );
+        let three = repaired_set(&[
+            (SKYFALL_FILE, 9 * GB),
+            (QUANTUM_FILE, 4 * GB),
+            (CASINO_ROYALE_FILE, 20 * GB),
+        ]);
+        let app = scanning(
+            &store,
+            relisted(&[two.clone(), three.clone()], &[&two], &[&three]),
+            &tmdb,
+        )
+        .await;
+        let mut state = ScanState::new(HashMap::new());
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        assert_eq!(
+            placements(&store.get_torrent("hset".into()).await.expect("recorded")),
+            vec![
+                (SKYFALL_FILE.to_string(), film_placement(37724)),
+                (QUANTUM_FILE.to_string(), film_placement(10764)),
+            ]
+        );
+
+        tmdb.forget_requests();
+        app.repair_manager
+            .restore_repair_replacements(HashMap::from([("tnew".to_string(), "tset".to_string())]))
+            .await;
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        let mut searched = tmdb.searches();
+        searched.dedup();
+        assert_eq!(searched, ["Casino Royale"]);
+        let rec = store.get_torrent("hset".into()).await.expect("recorded");
+        assert_eq!(
+            placements(&rec),
+            vec![
+                (SKYFALL_FILE.to_string(), film_placement(37724)),
+                (QUANTUM_FILE.to_string(), film_placement(10764)),
+                (CASINO_ROYALE_FILE.to_string(), film_placement(36557)),
+            ]
+        );
+        let movies = folders(&app, "Movies").await;
+        assert!(
+            movies.iter().any(|f| f.ends_with("[tmdbid-36557]")),
+            "{movies:?}"
+        );
+    }
+
+    /// Ruling 9: a torrent DMM removed that the listing still shows within its lag is not placed
+    /// afresh: no search, no record, and nothing shown of it.
+    #[tokio::test]
+    async fn a_torrent_dmm_just_removed_is_not_placed_afresh() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        store
+            .mark_hashes_removed(vec!["hset".into()], crate::now_unix_secs())
+            .await
+            .unwrap();
+        let tmdb = LoopbackTmdb::knowing(&[SKYFALL, QUANTUM, CASINO_ROYALE]).await;
+        let app = scanning(&store, listing_of(&[bond_set()]), &tmdb).await;
+        let mut state = ScanState::new(HashMap::new());
+
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+
+        assert!(tmdb.searches().is_empty(), "{:?}", tmdb.searches());
+        assert!(store.get_torrent("hset".into()).await.is_none());
+        assert!(folders(&app, "Movies").await.is_empty());
+        assert!(folders(&app, "Shows").await.is_empty());
+    }
+
+    /// Ruling 9 on the refresh of a listing with no video: the set DMM just removed listed no file
+    /// when the scan last read it, and lists its files again while the listing still shows it. Its
+    /// files are not placed afresh: no search, no record, and nothing of it is shown.
+    #[tokio::test]
+    async fn a_torrent_dmm_just_removed_is_not_placed_afresh_when_its_files_come_back() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        store
+            .mark_hashes_removed(vec!["hset".into()], crate::now_unix_secs())
+            .await
+            .unwrap();
+        let tmdb = LoopbackTmdb::knowing(&[SKYFALL, QUANTUM, CASINO_ROYALE]).await;
+        let app = scanning(&store, listing_of(&[bond_set()]), &tmdb).await;
+        let lapsed = named("tset", "hset", "Bond.Collection.1080p", &[]);
+        let mut state = ScanState::new(HashMap::from([(
+            "tset".to_string(),
+            (lapsed, nothing_placed()),
+        )]));
+        state
+            .info_refresh
+            .insert("tset".into(), tokio::time::Instant::now());
+
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+
+        assert!(tmdb.searches().is_empty(), "{:?}", tmdb.searches());
+        assert!(store.get_torrent("hset".into()).await.is_none());
+        assert!(folders(&app, "Movies").await.is_empty());
+        assert!(folders(&app, "Shows").await.is_empty());
+    }
+
+    /// Ruling 9 on a repair replacement: a repair re-adds the set DMM just removed, and the new id
+    /// lists a film more. Nothing is placed afresh: no search and no record, and the set is shown
+    /// as the scan remembers it.
+    #[tokio::test]
+    async fn a_repair_replacement_of_a_torrent_dmm_just_removed_is_not_placed_afresh() {
+        use crate::torrents::fixtures::{film, film_file};
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        store
+            .mark_hashes_removed(vec!["hset".into()], crate::now_unix_secs())
+            .await
+            .unwrap();
+        let tmdb = LoopbackTmdb::knowing(&[SKYFALL, QUANTUM, CASINO_ROYALE]).await;
+        let three = repaired_set(&[
+            (SKYFALL_FILE, 9 * GB),
+            (QUANTUM_FILE, 4 * GB),
+            (CASINO_ROYALE_FILE, 20 * GB),
+        ]);
+        let app = scanning(&store, listing_of(&[three]), &tmdb).await;
+        let two = named(
+            "tset",
+            "hset",
+            "Bond.Collection.1080p",
+            &[(SKYFALL_FILE, 9 * GB), (QUANTUM_FILE, 4 * GB)],
+        );
+        let remembered = crate::torrents::Placed {
+            titles: vec![
+                film(37724, "Skyfall", "2012"),
+                film(10764, "Quantum of Solace", "2008"),
+            ],
+            files: vec![
+                film_file(SKYFALL_FILE, 9 * GB, 37724),
+                film_file(QUANTUM_FILE, 4 * GB, 10764),
+            ],
+        };
+        let mut state = ScanState::new(HashMap::from([("tset".to_string(), (two, remembered))]));
+        app.repair_manager
+            .restore_repair_replacements(HashMap::from([("tnew".to_string(), "tset".to_string())]))
+            .await;
+
+        let data = done(scan_tick(&app, &mut state, &mut shutdown).await);
+
+        assert_eq!(ids(&data), vec!["tnew"]);
+        assert!(tmdb.searches().is_empty(), "{:?}", tmdb.searches());
+        assert!(store.get_torrent("hset".into()).await.is_none());
+        let movies = folders(&app, "Movies").await;
+        for (id, shown) in [(37724, true), (10764, true), (36557, false)] {
+            assert_eq!(
+                movies
+                    .iter()
+                    .any(|f| f.ends_with(&format!("[tmdbid-{id}]"))),
+                shown,
+                "{id}: {movies:?}"
+            );
         }
     }
 
@@ -17279,7 +18747,7 @@ mod scan_tick_tests {
             .unwrap();
         let film = info("t7", "h7", &[("Film.Seven.2001.mkv", 1)]);
         store
-            .put_matches(vec![("t7".into(), film.clone(), movie_meta(7))])
+            .put_infos(vec![("t7".into(), film.clone())])
             .await
             .unwrap();
         let deleted = Arc::new(Mutex::new(Vec::new()));
@@ -17297,7 +18765,7 @@ mod scan_tick_tests {
         });
         let app = super::test_support::test_app(store.clone(), provider, None, false).await;
         let seen = HashMap::from([("t7".to_string(), (film, movie_meta(7)))]);
-        let mut state = ScanState::new(seen);
+        let mut state = state_knowing(seen);
 
         done(scan_tick(&app, &mut state, &mut shutdown).await);
         assert_eq!(*deleted.lock().unwrap(), vec!["t7".to_string()], "removed");

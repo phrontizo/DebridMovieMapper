@@ -60,7 +60,7 @@ It then runs the safety net, which reads the entries and leaving times again and
 A hand-added set therefore puts every title it holds on the designated user's list, and a fetched title whose leaving time was never written goes there too.
 A title that is in the library only through torrents DMM fetched for other titles goes on nobody's list and gets no leaving time (rule 27), though a user who starts watching it gets it on their list by `plan_list_changes`.
 Because of that second read, a title whose last entry the planned changes took is leaving, and the safety net leaves it off.
-`assign_direct_adds` takes the titles the account mirror found new to the library and gives each to the designated user with origin `DirectAdd`, unless it is already on any user's list or has a leaving time.
+`assign_direct_adds` takes the titles new to the library that the torrents the account mirror recorded as added directly hold, every title of each (rule 26), and gives each to the designated user with origin `DirectAdd`, unless it is already on any user's list or has a leaving time.
 A title with a leaving time is one nobody lists, on its way out, so it is never put on a list here.
 A completed removal clears the leaving time in the same reconcile run, so a copy the user adds back afterwards does go on the list.
 Starting to watch is a separate rule: `plan_list_changes` puts a title a user starts on their list whether or not it is leaving, and the entry cancels the removal.

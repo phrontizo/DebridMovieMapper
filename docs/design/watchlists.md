@@ -196,6 +196,7 @@ The list rules, dedup, the upgrade engine and setup treat a copy with `Manual` p
 
 A torrent added to the debrid account outside the UI appears through the account mirror.
 When that brings a title into the library that was not there before, and the title is on no list and has no leaving time, it goes on the designated user's list with origin `DirectAdd` (`watchlist::assign_direct_adds`).
+Every title such a torrent holds goes there, so a torrent of 24 films added directly makes 24 entries (rule 26 of `docs/superpowers/specs/2026-12-08-torrent-holds-files-design.md`).
 The designated user is the user named by the `ui_settings` key `direct_add_user` (the constant `watchlist::DIRECT_ADD_USER`), or the admin created first when the key is absent or names a user who no longer exists.
 An admin changes it on the users page.
 A direct add of another copy of a title already in the library changes no list.

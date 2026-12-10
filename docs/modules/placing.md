@@ -1,7 +1,7 @@
 # `placing.rs`
 
 The placing of a torrent's video files, each on a film, on episodes of a show or on nothing, and the file a fetch checks.
-Nothing calls it yet; the scan and the fetch will.
+The scan tick calls `place_torrent` for every complete torrent whose files no record holds placed (`tasks.md`); the fetch will call it too.
 The rule numbers are those of the design `docs/superpowers/specs/2026-12-08-torrent-holds-files-design.md`, and the rulings those of the plan's header.
 
 ## Placing a torrent's files
@@ -10,6 +10,8 @@ The rule numbers are those of the design `docs/superpowers/specs/2026-12-08-torr
 It gives `Placing::Done` with every file and its placement and every title a file is placed on or beside, or `Placing::TmdbUnavailable` when a TMDB search failed (rule 15).
 A search that fails anywhere places nothing, so the caller records nothing and tries the torrent again later.
 The caller reads that from the result.
+It also takes a circuit breaker (`tmdb_down`) that the caller shares among its placings: a failed search sets it, and while it is set a placing gives `Placing::TmdbUnavailable` at the first group it would search, without asking TMDB.
+A placing that searches nothing is not stopped: one whose files are all known, the group of the file a fetch checked, and a weak file too small to be a film in a torrent of several groups.
 A torrent that is one group is searched inside a `tmdb_client::track_search_failures` scope of placing's own, so a scope the caller has open does not see that failure.
 
 ### What is kept
