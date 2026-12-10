@@ -62,8 +62,9 @@ cargo test --test jellyfin_live_test -- --ignored --show-output
 
 # Acquisition is driven by the watchlists in the database (the temporary --acquire CLI was removed
 # in SP2): the reconcile job fetches listed movies and the episode monitor the episodes of listed
-# shows. A title on no list is removed once its leaving time is REMOVAL_DELAY_SECS old, and one on
-# no list with no leaving time goes on the designated user's list. The account mirror, dedup, the
+# shows. A torrent is removed once a title it holds has been on no list for REMOVAL_DELAY_SECS and
+# no title it holds is kept, and a title a hand-added torrent holds that is on no list with no
+# leaving time goes on the designated user's list. The account mirror, dedup, the
 # selection repoint and the upgrade engine (unless UPGRADE_INTERVAL_SECS=0) act on what is already
 # in the account, and observe replaces a torrent Real-Debrid reports dead when its record names a
 # movie or an episode (a dead account-mirror show torrent, whose record names no episode, is
@@ -164,7 +165,7 @@ Do not commit if any test fails.
   It drives `observe` until that copy is `Verified` and takes the entry off the list.
   A run with a removal delay of 86,400 s then has to keep the copy: it stays owned and listed, and nothing is deleted.
   A last run with a removal delay of 0 (the `REMOVAL_DELAY_SECS` of `WatchlistRun::config`) deletes the copy.
-  A removing run deletes every listed torrent of each copy the store owns of a removed title, so the test never mirrors the account into its store and runs no scan tick, account mirror, dedup, upgrade or selection pass.
+  A removing run deletes every listed torrent whose record holds a title due for removal and no title that is kept, so the test never mirrors the account into its store and runs no scan tick, account mirror, dedup, upgrade or selection pass.
   Right before the removing run, a guard asserts that the store holds exactly one owned record (Sintel's, with the hash the first run fetched) and that the copy is listed under ids this run's adds returned.
   If the guard fails, the test panics before the removing run, and the cleanup deletes only Sintel's copies.
   Every call except the pre-clean's goes through `common::OwnAddsOnlyProvider`, which records the deletes it lets through and refuses to delete or select files on a torrent this run did not add.
@@ -180,9 +181,8 @@ Do not commit if any test fails.
   After the pre-clean, the run must handle that one release: it adds one torrent, Sintel is listed in the account and recorded as a copy still being checked (`Pending`), with no staging intent left open and the release still waiting for its check.
   The cleanup deletes every id the wrapper recorded, whatever a listing shows, then sweeps by Sintel's hash (`common::delete_added_then_sweep`); when it cannot confirm Sintel gone, including a recorded id none of whose deletes succeeded, it prints the usual `WARNING: live-test cleanup may have left a torrent behind` line.
   The test never starts a move, so it changes no record of the account's other copies, adds nothing but Sintel and deletes nothing but Sintel in its cleanup.
-  The reconcile job removes no title while a copy of it in the provider listing has no persisted identification, since that copy might hold several films, and only a scan tick writes one.
-  So the test writes, with `Store::put_matches`, the identification a tick would write for its own copy and for no other torrent.
-  The tick's side of that hand-off has its own unit test, `a_scan_tick_identifies_an_engine_copy_so_its_leaving_title_is_removed` in `src/tasks.rs`.
+  The reconcile job removes no torrent in the account whose files DMM has not read yet (`keeping::list_rule_removals`), and only a scan tick places them.
+  So the test places the files of its own copy and of no other torrent, as a tick would: `placing::place_torrent` with the request the copy was fetched for, which places the checked file on Sintel with no TMDB search, written with `Store::update_torrent`.
   The cleanup deletes by id the recorded torrents of the store's Sintel records, then sweeps the hashes of those records and the hash the first run fetched, since the removing run drops that copy's record.
   It never sweeps a record of another title.
   These tests take `LIVE_ACCOUNT` like the binary's other tests, so no other test adds or deletes Sintel in the account while they run.

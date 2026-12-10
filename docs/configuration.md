@@ -116,7 +116,7 @@ The first start writes the record whatever it lacks, so after a start that lacke
 
 - `REMOVAL_DELAY_SECS` (default `604800`, a week; `0` is allowed) — how long a title stays in the library after it left its last list.
   `0` removes it at the next reconcile run, once the library is idle.
-  A film whose copy holds several films is never removed (`docs/design/watchlists.md`).
+  A torrent is removed only whole, and a title that shares one with a title still on a list or in its delay stays with it (`docs/design/watchlists.md`).
   There is no upper limit; the reconcile core adds the delay with `checked_add` (`wanted::removal_due`), so a value too large to add is never due.
 - `FETCH_BUDGET_PER_RUN` (default `60`, minimum `1`) — the most searches, one per movie or episode, that one run of the reconcile job or of the episode monitor starts.
   Titles added in the UI go first, and the rest wait for a later run.

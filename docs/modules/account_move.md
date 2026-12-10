@@ -38,7 +38,7 @@ A task that panics answers as a save that failed, and the panic is logged at err
 A show request that names no episode, as an account-mirror season pack's does, names the first episode the copy supplies instead, since `observe` checks a show's copy by the file of its requested episode (`every_copy_becomes_an_item_except_those_of_a_leaving_title`).
 
 A film's copy whose release holds several films (more than one selected video of feature size, `tasks::multi_feature_hashes` over the stored identifications) is left out of the plan and counted (`Plan::several_films`).
-The account mirror records such a copy as one film's copy, and the rest of the service protects it: the watchlist rule exempts its film from removal, and the upgrade engine keeps it out of the movie path.
+The account mirror records such a copy as one film's copy, and the upgrade engine keeps it out of the movie path.
 Brought over, it would be added to the new account and checked there, and `observe` would reject it as a pack of several films, delete it there, blacklist it for the one recorded film and fetch a single film in its place, so the other films would leave the library.
 The move therefore adds nothing, deletes nothing, blacklists nothing and fetches nothing for such a copy, and it stays in the old account, which a move never deletes from.
 An admin can add it to the new account by hand, and the account mirror then takes it up as it takes up anything already in an account.

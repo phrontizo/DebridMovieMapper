@@ -9,8 +9,9 @@ At most one provider is active at a time: the one whose token the settings recor
 A web UI under `/ui`, on the same listener as the WebDAV tree, is where users sign in, search, and manage their watchlists, and where an admin manages users and runs first-start setup.
 The users' watchlists, kept in the service's own database, decide what the library holds.
 A listed movie the library lacks is fetched, and a listed show gets every aired regular episode that some listing user has not watched.
-A title on no list is leaving, and `REMOVAL_DELAY_SECS` (a week by default) after it left its last list the reconcile job removes every copy of it, whoever added it, unless it is a film one of whose copies holds several films, or a copy of it present in the provider listing is not identified yet.
-A title with no leaving time, such as one in a database where nobody has a list yet, is never removed.
+A title on no list is leaving, and `REMOVAL_DELAY_SECS` (a week by default) after it left its last list the reconcile job removes each torrent that holds it, whoever added it, unless the torrent also holds a title that is kept or is in the account with its files not read yet (`keeping.rs`).
+A torrent is removed only whole.
+A title with no leaving time, such as one in a database where nobody has a list yet, is never due for removal.
 The account mirror, dedup and the best-copy selection repoint run over everything already in the account, and so does the daily upgrade engine, except a title that is leaving.
 `observe` also still deletes and blacklists any owned torrent Real-Debrid reports as `magnet_error`/`dead`/`error`/`virus` (mirror and `Manual` records included, provided the record has an IMDB id) and replaces it with a freshly scraped release when the record names a movie or an episode and the title is known not to be leaving: it has no leaving time, or, when that time cannot be read, a user lists it.
 None of these fetches or removals happen before first-start setup is finished, apart from the two deletions the setup gate below names.
@@ -49,7 +50,8 @@ Each module has a page under `docs/modules/`, named after it.
 | `selection.rs` | Points `selection` slots at the best copy present |
 | `upgrade.rs` | Daily upgrade, corrective downgrade and season consolidation; staging and the staging-intent sweep |
 | `account_move.rs` | Moving the library to another debrid account: `start`, `run_once`, the move's state and the `RunGate` |
-| `wanted.rs` | Pure reconcile core: `reconcile_title` |
+| `wanted.rs` | Pure core of what the watchlist jobs fetch: `reconcile_title` |
+| `keeping.rs` | What keeps a torrent: `kept_titles`, `list_rule_removals`, `waiting_for_the_designated_user` |
 | `watchlist.rs` | List entries, list rules, `maintain_lists` |
 | `watch_state.rs` | Per-user watch state |
 | `fetch_pacing.rs` | Search budget and back-off |
@@ -97,7 +99,7 @@ The jobs:
   See `docs/modules/tasks.md`.
   Implemented in `tasks.rs`.
 - **Reconcile job** = `scheduler::reconcile_job` (every `WATCHLIST_SYNC_INTERVAL_SECS`, or at once on a nudge).
-  It applies the list rules (`watchlist::maintain_lists`), then `reconcile_wanted` fetches listed movies and removes every copy of a title nobody has listed for `REMOVAL_DELAY_SECS`, once the library is idle.
+  It applies the list rules (`watchlist::maintain_lists`), then `reconcile_wanted` fetches listed movies and, once the library is idle, removes each torrent that holds a title nobody has listed for `REMOVAL_DELAY_SECS` and no title that is kept (`keeping.rs`).
   Last, it starts a pass on its own task, one at a time, that fetches the record of each listed title whose record is missing or has no name (`scheduler::TitleNamer`), so a listed title is named on the cards without waiting for the scan loop's daily pass, unless TMDB refuses it permanently or answers without a name.
   The pass's wait on a slow TMDB holds up no run, though a run's own fetches still ask TMDB as they go, and a run that finds a pass still going starts none and has that pass take the lists once more before it ends.
 - **Episode monitor** = `monitor_episodes` (every `EPISODE_CHECK_INTERVAL_SECS`, or at once on a nudge).

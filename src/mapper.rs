@@ -20,6 +20,7 @@ pub mod identification;
 pub mod jellyfin_client;
 pub mod jellyfin_move;
 pub mod jellyfin_sync;
+pub mod keeping;
 pub mod placing;
 pub mod probe;
 pub mod provider;

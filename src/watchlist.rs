@@ -365,15 +365,20 @@ pub fn plan_list_changes(inp: &ListInputs<'_>, now: u64) -> Vec<ListChange> {
 pub const DIRECT_ADD_USER: &str = "direct_add_user";
 
 /// Applies the list rules at `now`: the changes [`plan_list_changes`] makes from the stored users,
-/// entries, left records and watch state over the owned titles, then the safety net, which gives
-/// every owned title that is on no list and has no leaving time to the designated user (as
-/// [`assign_direct_adds`] does). The safety net reads the lists again after the planned changes, so
-/// a title whose last entry those changes took is leaving and stays off.
+/// entries, left records and watch state over the titles in the library, then the safety net,
+/// which gives the designated user exactly the titles
+/// [`crate::keeping::waiting_for_the_designated_user`] names: those on no list and with no leaving
+/// time that a torrent added directly holds, or that a torrent DMM fetched was fetched for (rule 26
+/// of the torrent-holds-files design, and ruling 21 of its plan). A title that is in the library
+/// only through torrents DMM fetched for other titles goes on nobody's list (rule 27), though a
+/// user who starts watching it gets it on their list by the list rules.
+/// The safety net reads the lists again after the planned changes, so a title whose last entry
+/// those changes took is leaving and stays off.
 ///
-/// The owned titles are read through [`crate::tasks::try_group_owned_by_tmdb`], and both reads of
-/// the lists through [`Store::list_snapshot`]. When the owned read or the first list read fails it
-/// returns the error and writes nothing; when the second fails it returns the error after the
-/// planned changes, and the safety net writes nothing.
+/// The torrent records are read through [`Store::try_all_torrents`], and both reads of the lists
+/// through [`Store::list_snapshot`]. When the records' read or the first list read fails it returns
+/// the error and writes nothing; when the second fails it returns the error after the planned
+/// changes, and the safety net writes nothing.
 ///
 /// Returns how many changes it passed to the store. The store skips one that no longer matches
 /// (an `Add` for an entry that exists, a `RemoveFinished` for an entry changed since the read).
@@ -384,9 +389,11 @@ pub async fn maintain_lists(store: &Store, now: u64) -> Result<usize, AppError> 
     }
     // An unread library taken for an empty one would change the lists against nothing owned, so
     // the error goes back to the caller, which logs it and ends its run.
-    let in_library: BTreeSet<(MediaType, u64)> = crate::tasks::try_group_owned_by_tmdb(store)
-        .await?
-        .into_keys()
+    let records = store.try_all_torrents().await?;
+    let in_library: BTreeSet<(MediaType, u64)> = records
+        .iter()
+        .filter(|(_, rec)| rec.counts())
+        .flat_map(|(_, rec)| rec.title_keys())
         .collect();
     // A title missing from a partial read of the lists would look unlisted, so the lists are read
     // whole or not at all.
@@ -407,8 +414,10 @@ pub async fn maintain_lists(store: &Store, now: u64) -> Result<usize, AppError> 
     if planned > 0 {
         store.apply_list_changes(changes, now).await?;
     }
-    let titles: Vec<(MediaType, u64)> = in_library.into_iter().collect();
-    let given = give_to_designated_user(store, &titles, now).await?;
+    let given = give_to_designated_user(store, now, |listed, leaving| {
+        crate::keeping::waiting_for_the_designated_user(&records, listed, leaving)
+    })
+    .await?;
     Ok(planned + given)
 }
 
@@ -429,10 +438,17 @@ pub async fn assign_direct_adds(
     titles: &[(MediaType, u64)],
     now: u64,
 ) -> Result<usize, AppError> {
-    if store.setup_finished_at().await.is_none() {
+    if store.setup_finished_at().await.is_none() || titles.is_empty() {
         return Ok(0);
     }
-    give_to_designated_user(store, titles, now).await
+    give_to_designated_user(store, now, |listed, leaving| {
+        titles
+            .iter()
+            .filter(|t| !listed.contains(*t) && !leaving.contains_key(*t))
+            .cloned()
+            .collect()
+    })
+    .await
 }
 
 /// The designated user among `users`, given the stored [`DIRECT_ADD_USER`] value: the user it names
@@ -485,31 +501,19 @@ async fn already_finished(
     ))
 }
 
-/// [`assign_direct_adds`] without the setup check: an entry on the designated user's list for each
-/// of `titles` that no list holds and that has no leaving time.
+/// The body of [`assign_direct_adds`] and of the safety net of [`maintain_lists`]: an entry on the
+/// designated user's list for each title `waiting` picks, given the titles on a list and the
+/// leaving times as the lists read now.
 async fn give_to_designated_user(
     store: &Store,
-    titles: &[(MediaType, u64)],
     now: u64,
+    waiting: impl FnOnce(
+        &std::collections::HashSet<crate::keeping::TitleKey>,
+        &std::collections::HashMap<crate::keeping::TitleKey, u64>,
+    ) -> BTreeSet<crate::keeping::TitleKey>,
 ) -> Result<usize, AppError> {
-    if titles.is_empty() {
-        return Ok(0);
-    }
-    let lists = store.list_snapshot().await?;
-    let listed: BTreeSet<(MediaType, u64)> = lists
-        .entries
-        .into_iter()
-        .map(|e| (e.media_type, e.tmdb_id))
-        .collect();
-    let leaving: BTreeSet<(MediaType, u64)> = lists
-        .leaving
-        .into_iter()
-        .map(|(media_type, id, _)| (media_type, id))
-        .collect();
-    let unlisted: BTreeSet<&(MediaType, u64)> = titles
-        .iter()
-        .filter(|t| !listed.contains(*t) && !leaving.contains(*t))
-        .collect();
+    let (listed, leaving) = crate::keeping::listed_and_leaving(&store.list_snapshot().await?);
+    let unlisted = waiting(&listed, &leaving);
     if unlisted.is_empty() {
         return Ok(0);
     }
@@ -521,7 +525,7 @@ async fn give_to_designated_user(
         return Ok(0);
     };
     let mut changes = Vec::with_capacity(unlisted.len());
-    for (media_type, id) in unlisted {
+    for (media_type, id) in &unlisted {
         // A title whose watch state cannot be read waits: the safety net of a later list
         // maintenance gives it to the user once the state reads again.
         let finished = match already_finished(store, &user_id, media_type, *id).await {
@@ -1381,6 +1385,156 @@ mod tests {
             (1, 1, EntryOrigin::DirectAdd, "admin1")
         );
         assert_eq!(store.all_leaving().await, vec![(MediaType::Movie, 2, 100)]);
+    }
+
+    /// Skyfall (37724), a set DMM fetched for Skyfall that also holds Quantum of Solace (10764).
+    fn set_fetched_for_skyfall() -> crate::torrents::TorrentRecord {
+        use crate::torrents::fixtures::{fetched, film, film_file};
+        let skyfall = film(37724, "Skyfall", "2012");
+        fetched(
+            &skyfall,
+            vec![skyfall.clone(), film(10764, "Quantum of Solace", "2008")],
+            vec![
+                film_file("Skyfall.mkv", 8_000_000_000, 37724),
+                film_file("Quantum.mkv", 7_000_000_000, 10764),
+            ],
+        )
+    }
+
+    /// Rule 27: a film that is in the library only inside a set DMM fetched for another film goes
+    /// on nobody's list, and gets no leaving time.
+    #[tokio::test]
+    async fn a_title_that_only_came_along_goes_on_no_list_and_gets_no_leaving_time() {
+        let store = Store::in_memory();
+        finish_setup(&store).await;
+        store.put_user(admin("admin1", 1)).await.unwrap();
+        store
+            .put_torrent("set".into(), set_fetched_for_skyfall())
+            .await
+            .unwrap();
+        list(&store, "admin1", MediaType::Movie, 37724).await;
+
+        maintain_lists(&store, 500).await.unwrap();
+
+        assert_eq!(
+            entries(&store).await,
+            vec![("admin1".into(), MediaType::Movie, 37724, EntryOrigin::Ui)]
+        );
+        assert!(store.all_leaving().await.is_empty());
+    }
+
+    /// Ruling 21: a film DMM fetched that is on no list and has no leaving time goes to the
+    /// designated user, while a film that came along in the same set goes on nobody's list.
+    #[tokio::test]
+    async fn a_title_dmm_fetched_for_itself_that_is_on_no_list_waits_for_the_designated_user() {
+        let store = Store::in_memory();
+        finish_setup(&store).await;
+        store.put_user(admin("admin1", 1)).await.unwrap();
+        store
+            .put_torrent("set".into(), set_fetched_for_skyfall())
+            .await
+            .unwrap();
+
+        assert_eq!(maintain_lists(&store, 500).await.unwrap(), 1);
+
+        assert_eq!(
+            entries(&store).await,
+            vec![(
+                "admin1".into(),
+                MediaType::Movie,
+                37724,
+                EntryOrigin::DirectAdd
+            )]
+        );
+        assert!(store.all_leaving().await.is_empty());
+    }
+
+    /// Rule 26: a set added at the debrid service directly puts every title it holds on the
+    /// designated user's list.
+    #[tokio::test]
+    async fn every_title_of_a_hand_added_set_goes_to_the_designated_user() {
+        use crate::torrents::fixtures::{added_directly, episode_file, film, film_file, show};
+        let store = Store::in_memory();
+        finish_setup(&store).await;
+        store.put_user(admin("admin1", 1)).await.unwrap();
+        let set = added_directly(
+            vec![
+                film(37724, "Skyfall", "2012"),
+                film(10764, "Quantum of Solace", "2008"),
+                show(1396, "Breaking Bad", "2008"),
+            ],
+            vec![
+                film_file("Skyfall.mkv", 8_000_000_000, 37724),
+                film_file("Quantum.mkv", 7_000_000_000, 10764),
+                episode_file("BB/S01E01.mkv", 2_000_000_000, 1396, &[(1, 1)]),
+            ],
+        );
+        store.put_torrent("set".into(), set).await.unwrap();
+
+        assert_eq!(maintain_lists(&store, 500).await.unwrap(), 3);
+
+        assert_eq!(
+            entries(&store).await,
+            vec![
+                (
+                    "admin1".into(),
+                    MediaType::Movie,
+                    10764,
+                    EntryOrigin::DirectAdd
+                ),
+                (
+                    "admin1".into(),
+                    MediaType::Movie,
+                    37724,
+                    EntryOrigin::DirectAdd
+                ),
+                (
+                    "admin1".into(),
+                    MediaType::Show,
+                    1396,
+                    EntryOrigin::DirectAdd
+                ),
+            ]
+        );
+    }
+
+    /// Rule 27: a film that only came along is still in the library, so a user who starts
+    /// watching it gets it on their list by the existing rule.
+    #[tokio::test]
+    async fn starting_to_watch_a_title_that_came_along_puts_it_on_that_users_list() {
+        let store = Store::in_memory();
+        finish_setup(&store).await;
+        store.put_user(admin("admin1", 1)).await.unwrap();
+        store.put_user(user("u1", Some(100))).await.unwrap();
+        store
+            .put_torrent("set".into(), set_fetched_for_skyfall())
+            .await
+            .unwrap();
+        list(&store, "admin1", MediaType::Movie, 37724).await;
+        record_watch(
+            &store,
+            "u1",
+            MediaType::Movie,
+            10764,
+            item(0, 0, false, 600, Some(150)),
+        )
+        .await;
+
+        maintain_lists(&store, 500).await.unwrap();
+
+        assert_eq!(
+            entries(&store).await,
+            vec![
+                ("admin1".into(), MediaType::Movie, 37724, EntryOrigin::Ui),
+                (
+                    "u1".into(),
+                    MediaType::Movie,
+                    10764,
+                    EntryOrigin::StartedWatching
+                ),
+            ]
+        );
+        assert!(store.all_leaving().await.is_empty());
     }
 
     /// A direct add of a title another user lists changes no list. A title nobody lists does go on

@@ -409,10 +409,24 @@ pub(crate) struct Plan {
 }
 
 /// What the store holds that the plan reads: the library and the title records, from one read
-/// ([`Store::setup_snapshot`]). Fails when that read fails, so nothing is planned from a table
-/// read as empty.
+/// ([`Store::setup_snapshot`]). The library leaves out a title that is in it only through torrents
+/// DMM fetched for other titles ([`crate::keeping::only_came_along`], rule 27 of the
+/// torrent-holds-files design), read from the torrent records, so setup puts such a title on no
+/// list and gives it no leaving time. Fails when either read fails, so nothing is planned from a
+/// table read as empty.
 pub(crate) async fn gather(store: &Store) -> Result<SetupInputs, AppError> {
-    Ok(inputs_from(store.setup_snapshot().await?))
+    let mut inputs = inputs_from(store.setup_snapshot().await?);
+    // A second read: the snapshot carries copies, which cannot tell a title that only came along.
+    // A change between the two reads drops no title wrongly, since the filter is decided by the
+    // later read alone. While setup is open nothing is fetched, so no torrent DMM fetched is
+    // recorded between them; a title the snapshot has is dropped only when the records, read
+    // second, hold it only in torrents fetched for other titles. At worst a title that left the
+    // library between the reads keeps its row until the next request reads both again.
+    let records = store.try_all_torrents().await?;
+    inputs
+        .library
+        .retain(|title, _| !crate::keeping::only_came_along(&records, title));
+    Ok(inputs)
 }
 
 /// [`SetupInputs`] from the records of one read.
@@ -1203,6 +1217,37 @@ mod tests {
         assert_eq!(p.rows[0].choice, row(&[ADMIN], false));
         assert_eq!(p.entries.len(), 1);
         assert!(!p.entries[0].keep_forever && p.entries[0].user_id == ADMIN);
+    }
+
+    /// Rule 27 of the torrent-holds-files design: a film that is in the library only inside a set
+    /// DMM fetched for another film gets no row, so setup puts it on no list and gives it no
+    /// leaving time. The film the set was fetched for gets its row as any title does.
+    #[tokio::test]
+    async fn a_title_that_only_came_along_gets_no_row() {
+        use crate::torrents::fixtures::{fetched, film, film_file};
+        let store = Store::in_memory();
+        let skyfall = film(37724, "Skyfall", "2012");
+        let set = fetched(
+            &skyfall,
+            vec![skyfall.clone(), film(10764, "Quantum of Solace", "2008")],
+            vec![
+                film_file("Skyfall.mkv", 8_000_000_000, 37724),
+                film_file("Quantum.mkv", 7_000_000_000, 10764),
+            ],
+        );
+        store.put_torrent("set".into(), set).await.unwrap();
+
+        let inputs = gather(&store).await.unwrap();
+        assert_eq!(
+            inputs.library.keys().cloned().collect::<Vec<_>>(),
+            vec![(MediaType::Movie, 37724)]
+        );
+        let p = plan(&draft(vec![admin()]), &inputs, &SetupWatch::new(), 1000);
+        assert_eq!(
+            titles_of(&p.entries),
+            BTreeSet::from([(MediaType::Movie, 37724)])
+        );
+        assert!(p.leaving.is_empty());
     }
 
     // Notes ruling 8

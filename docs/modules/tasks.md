@@ -132,30 +132,34 @@ Until first-start setup is finished both return at once, before they list the pr
 Once either finds setup finished, it turns the engine's fetching on (`AcquisitionEngine::set_fetching_enabled`) before it plans, so a run nudged right after setup fetches without waiting for the next scan tick.
 Both work from each listed title's listers, sorted by user id, with each user's watched episodes from the stored watch state, filtered by the entry's `counts_from`.
 `plan_reconcile_ops` reads them through `group_listers_by_title`, and `monitor_episodes` builds the same with `listers_by_title` from one read of the entries and the watch state, which its finish check also uses.
-Both read the owned records through `try_group_owned_by_tmdb`, which fails when the owned table cannot be read where `group_owned_by_tmdb` reads it as empty.
+`plan_reconcile_ops` reads the torrent records once through `Store::try_all_torrents`, and `monitor_episodes` reads the copies through `try_group_owned_by_tmdb`; both fail when the table cannot be read, where `group_owned_by_tmdb` reads it as empty.
 On that failure `plan_reconcile_ops` returns the error, and each job logs it at warn and ends its run with nothing fetched or removed, since an unread library would make every listed title look unowned.
 The display paths keep `group_owned_by_tmdb`.
+A title's group (`group_owned`, over `torrents::copies`) holds every torrent that holds the title, so a film held only inside another title's torrent is in the library and neither job fetches it (rule 32 of the torrent-holds-files design).
 At the start of each run, once the listing is fetched and before it plans, `reconcile_wanted` calls `Store::clear_leaving_where_unowned`, which clears the leaving time and the fetch misses of every title that has a leaving time and no owned record at all, in one transaction.
 If that call fails, the run logs it at warn and ends there, fetching and removing nothing, since it cannot tell what is owned.
-After each title's removal the run calls it again, so a title whose removal completed loses its leaving time and fetch misses before the next removal starts, and a copy the user adds back while the run's other deletes go on is kept.
+After each torrent's removal the run calls it again, so a title whose last torrent went loses its leaving time and fetch misses before the next removal starts, and a copy the user adds back while the run's other deletes go on is kept.
 A failure of one of those calls is logged at warn, and the run goes on; a later call in the run, or the next run's first call, clears the title.
-`execute_remove` itself leaves the leaving time in place, and a removal it defers keeps both the record and the leaving time, so a later run removes the title again.
-The run plans its removals once, and each `ReconcileOp::Remove` carries the leaving time the plan saw.
-Just before a title's deletes, the run reads the lists again through `Store::list_snapshot` (`still_due_for_removal`).
-It removes the title only while it is still on no list with that same leaving time, so a title put back on a list while the run removes others is not deleted.
-When that read fails the title is skipped, with a warning, and a later run tries it again.
-Once a hash's delete has succeeded, `Store::mark_removed_and_forget` records it with the time and forgets its record in one transaction, which keeps the account mirror from adopting the deleted copy from a listing fetched before the delete.
+`execute_remove` itself leaves the leaving time in place, and a removal it defers keeps both the record and the leaving time, so a later run removes the torrent again.
+The run plans its removals once, and each `ReconcileOp::Remove` names one torrent and the titles it holds that the plan found due.
+Just before a torrent's deletes, the run reads the lists again through `Store::list_snapshot` and the records through `Store::try_all_torrents` (`still_due_for_removal`).
+It removes the torrent only while each of those titles is still on no list with a leaving time whose delay has run out at the run's time, and the list rule over what it read still names the torrent, so it holds no title that is kept.
+A torrent one of whose titles went back on a list while the run removes others is therefore not deleted, whether or not that title was one the plan found due.
+When either read fails the torrent is skipped, with a warning, and a later run tries it again.
+Once a torrent's deletes have succeeded, `Store::mark_removed_and_forget` records its hash with the time and forgets its record in one transaction, which keeps the account mirror from adopting the deleted torrent from a listing fetched before the delete.
 A mirror pass therefore always finds the record or the mark.
-When that write fails both stay as they were, the record and no mark, and the next run tries the title again.
+When that write fails both stay as they were, the record and no mark, and the next run tries the torrent again.
 So a copy the user adds back after a removal goes on the designated user's list once a listing fetched after the lag window shows it, and is not removed again.
 After a fetch returns `Acquired` or `Pending`, both jobs call `Store::set_leaving_if_unlisted` for its title (`start_leaving_if_unlisted_after_fetch`), and a failure is logged at warn.
 That catches a title whose last entry left while its fetch was under way: a start-of-run clear in between drops the leaving time that started, and the copy the fetch records would otherwise stay with no leaving time.
-`plan_reconcile_ops` runs `wanted::reconcile_title` over every listed or owned title and plans the reconcile job's ops.
-It fetches a listed movie the library lacks or has lost, and removes every copy of a title nobody lists, mirror and engine alike, once `REMOVAL_DELAY_SECS` have passed since its leaving time (`Store::all_leaving`).
-A title with no leaving time is never removed, so a database where nobody has a list yet plans nothing.
-A movie title with a multi-film copy (`multi_feature_hashes` of the persisted identifications) is never removed, its single-film copies included.
-The rule keeps movie titles only: a show's season pack also holds several large video files, but they are the show's own episodes, so a show held as a pack is removed like any other.
-Nor is a title while a copy of it that is in the provider listing has no persisted identification, since that copy might hold several films; once the scan loop identifies it, the title is removed on a later run if it is still due.
+`plan_reconcile_ops` runs `wanted::reconcile_title` over every listed title and plans the reconcile job's ops.
+It fetches a listed movie the library lacks or has lost.
+Its removals are the list rule's, torrent by torrent and each whole (`keeping::list_rule_removals`, rules 22 to 25 of the torrent-holds-files design).
+A torrent goes when it holds a title nobody lists whose leaving time (`Store::all_leaving`) is `REMOVAL_DELAY_SECS` old, and no title that is kept (`keeping::kept_titles`): one on a list, one still in its delay, or one waiting for the designated user.
+So a title nobody lists stays while a torrent that holds it is kept for another title, and a set DMM fetched for one film goes with that film, whatever else it holds.
+A torrent added directly or fetched goes the same way.
+A title with no leaving time is never due, so a database where nobody has a list yet plans no removal.
+A torrent in the account whose files DMM has not read yet is not removed; once it has left the account, its record goes with the title's removal.
 A fetch records the copy as `Origin::Fetched`, whoever lists the title.
 It takes its IMDB id from the first non-empty `request.imdb_id` of the title's owned group, else from its `titles` record, else from TMDB's `external_ids`.
 `monitor_episodes` reads each listed show's aired episodes from TMDB and fetches what `plan_episode_actions` plans for the show's listers.
@@ -187,10 +191,12 @@ When a show's fetch cannot be built (no IMDB id anywhere, or a TMDB failure), it
 A show with no IMDB id then spends nothing until its mark is due, a day and then a week later; one TMDB cannot answer for spends one search of the budget per run.
 Each job logs at debug how many fetches it started and how many the pacer deferred, and the monitor also logs how many entries it took off lists.
 `monitor_episodes` keeps an in-memory `AssumedCoverage` across its runs (created once by `scheduler::run`).
-When `acquire` answers an episode with `Acquired` naming a present `Verified` show copy whose `provides` is empty, later runs count that episode as covered by the copy instead of spending a scrape and a provider listing on it every run.
-An entry is dropped once its hash is missing from a trusted (non-suspect) listing, or its record is gone, unsettled or lists episodes; a restart asks once again.
+When `acquire` answers an episode with `Acquired` naming a torrent whose copy of the show is present, `Verified` and has an empty `provides`, later runs count that episode as covered by that torrent for that show instead of spending a scrape and a provider listing on it every run.
+An entry is kept per torrent and show, so a torrent that holds two shows answers for each separately.
+An entry is dropped once its hash is missing from a trusted (non-suspect) listing, or the torrent's copy of the show is gone, unsettled or lists episodes; a restart asks once again.
 The destructive `execute_remove` is **idle-gated** (`UPGRADE_IDLE_SECS`, like dedup/upgrade) so a lifecycle removal never interrupts an active stream, which matters in a multi-user household; a deferred removal is left intact and retried on a later run.
-It deletes every listed torrent of each hash, then records the hash as removed and drops the owned record with its authoritative id and selection slots in one transaction; a hash whose delete fails is not recorded.
+It deletes every listed torrent of the hash, then records the hash as removed and drops the record with its selection slots in one transaction; a torrent whose delete fails is not recorded.
+A torrent no longer in the account has nothing to delete, and only its record goes.
 The same daily maintenance step calls `titles::refresh_titles` for every owned and every listed title, without duplicates, and `Store::prune_sessions_before` to drop expired sessions.
 The backfill and the refresh are given the same `stop`, which holds while a switch to another debrid account waits (`account_move.md`).
 Once setup is finished, each reconcile run whose list rules succeed also starts a naming pass over the listed titles whose records have no name, or, while one is still going, has that pass take the lists once more (`scheduler.md`).

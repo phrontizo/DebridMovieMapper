@@ -119,7 +119,7 @@ On every screen that has "Back", it comes after the step's own button in the mar
 Every table of setup, the users step's as well as the library step's, sits in a box of its own (`.scroll`), so it could never make the page scroll sideways.
 Under 48 rem the users step's table and the library step's table are a box for each user or title (`stack`, under "Page frame" below), so nothing on them hides past the edge of the screen.
 Each cell of a user's box names its column ("Role", "Own password", "Jellyfin account").
-Every setup request reads what setup plans from first (`Store::setup_snapshot`, see `store.md`): the shows in the library, whose title records a watch reading fetches, come from it, and the library step, the finished titles screen and the confirmation plan from it again.
+Every setup request reads what setup plans from first (`setup::gather`: `Store::setup_snapshot` and the torrent records, see `setup.md`): the shows in the library, whose title records a watch reading fetches, come from it, and the library step, the finished titles screen and the confirmation plan from it again.
 When that read fails, every setup page answers 503 with "The library could not be read, and nothing has been changed." and a link to try again, and no POST writes anything.
 That covers the library and confirm steps, which plan from the read, and the admin and users steps too, which use nothing from it now: every setup request loads it the same way (`Setup::load`), and a step that needs none of it still answers 503 when it fails.
 Each POST but the confirmation redirects to `/ui/setup` when it is done, and a POST for a step the draft has not reached redirects there without changing anything.
@@ -688,8 +688,9 @@ For a film, when that try falls on a later day than the page's, by the clock `sh
 A show's never carries one: the episode monitor goes on to a show's episodes no search has missed yet, which it can search sooner than any of its misses says, so only a film's one miss is its next search (fix round 1, P-I1).
 A title in the library that is on no list, has no leaving time and is not a collection is `Listed` with "Being added to a list".
 That lasts until the next list maintenance gives the title to a user or starts it leaving.
+A title that only came along inside a torrent DMM fetched for another title keeps that status, since the list maintenance gives it to nobody (rule 27 of the torrent-holds-files design).
 The owned records and the identifications are read without a failure signal: when a read fails, it logs an error and returns nothing.
-Listed titles then show as "Waiting", and a collection that has a leaving time shows as leaving, although nothing removes a collection.
+Listed titles then show as "Waiting", and a collection that has a leaving time shows as leaving; the list rule removes its torrent once no title the torrent holds is kept (`keeping.md`).
 The viewer's watch state is read with a failure signal (`Store::watch_of_user`), which a row of theirs that does not decode sets off too, so a state that was not read is never taken for one with nothing watched.
 A copy is available when it is checked (`Verified`) and the provider listing still holds it, which the persisted identifications show.
 `model::reason_text` writes the sentence for each status, and the first name in a card's `lister_names` is the viewer's when they list the title.

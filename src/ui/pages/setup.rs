@@ -184,12 +184,11 @@ async fn load_draft(store: &Store) -> SetupDraft {
     })
 }
 
-/// What a setup request works from: the draft, the shows in the library from one read of what
-/// setup plans from (`Store::setup_snapshot`), and the configuration as it was when the request
-/// came in.
+/// What a setup request works from: the draft, the shows in the library as setup plans for them
+/// (`setup::gather`), and the configuration as it was when the request came in.
 struct Setup {
     draft: SetupDraft,
-    /// The TMDB ids of the shows in the library.
+    /// The TMDB ids of the shows in the library that setup gives a row.
     library_shows: BTreeSet<u64>,
     /// The request's one reading of the configuration (`ui::Ctx::config` for a signed-in page).
     config: Arc<Config>,
@@ -199,8 +198,9 @@ impl Setup {
     /// Fails when the read fails, so a watch reading never takes the shows in the library from a
     /// table read as empty.
     async fn load(ui: &UiService, config: Arc<Config>) -> Result<Self, AppError> {
-        let snapshot = ui.app.store.setup_snapshot().await?;
-        let library_shows = crate::tasks::group_owned(&snapshot.owned)
+        let library_shows = setup::gather(&ui.app.store)
+            .await?
+            .library
             .into_keys()
             .filter(|(media_type, _)| *media_type == MediaType::Show)
             .map(|(_, id)| id)

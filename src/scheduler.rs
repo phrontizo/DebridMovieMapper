@@ -8,8 +8,9 @@
 //!   acquisitions and, once setup is finished, dead torrents, and `dedup_owned` deletes redundant
 //!   copies only with `DEDUP_REMOVE_DUPLICATES` and setup finished.
 //! - **Reconcile task** = [`reconcile_job`]: applies the list rules (`watchlist::maintain_lists`),
-//!   then `reconcile_wanted` fetches listed movies and removes every copy of a title nobody has
-//!   listed for `REMOVAL_DELAY_SECS`, then a pass that fetches the listed titles' records that have
+//!   then `reconcile_wanted` fetches listed movies and removes each torrent that holds a title
+//!   nobody has listed for `REMOVAL_DELAY_SECS` and no title that is kept (`crate::keeping`), then
+//!   a pass that fetches the listed titles' records that have
 //!   no name is started on its own task ([`TitleNamer`]). Cadence: `WATCHLIST_SYNC_INTERVAL_SECS`,
 //!   or at once on a nudge (`AppState::reconcile_nudge`, [`periodic_or_nudged`]).
 //! - **Episode monitor task** = `monitor_episodes`: fetches the episodes of listed shows.
@@ -2356,7 +2357,16 @@ mod tests {
             provides: vec![],
             quality: None,
         };
-        store.put_owned("h1".into(), copy).await.unwrap();
+        // Its files are read: the list rule leaves a torrent in the account whose files are unread.
+        let read = crate::torrents::TorrentRecord {
+            files: crate::torrents::Files::Read(vec![crate::torrents::fixtures::film_file(
+                "Film.mkv",
+                800_000_000,
+                10,
+            )]),
+            ..crate::torrents::TorrentRecord::single_title(&copy)
+        };
+        store.put_torrent("h1".into(), read).await.unwrap();
         store
             .set_leaving_if_unlisted(vec![(MediaType::Movie, 10)], 0)
             .await

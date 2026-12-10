@@ -957,8 +957,8 @@ async fn read_library(
                 .iter()
                 .any(|(h, r)| r.status == OwnedStatus::Verified && present.contains(*h)),
             leaving_since: leaving.get(&key).copied(),
-            // A show's season pack holds several large files too, but only a movie title is kept
-            // for one (`tasks::plan_reconcile_ops`).
+            // A show's season pack holds several large files too, but only a movie title shows as
+            // a collection.
             has_collection_copy: key.0 == MediaType::Movie
                 && hashes.iter().any(|h| collections.contains(h)),
             missed: next_try.is_some(),

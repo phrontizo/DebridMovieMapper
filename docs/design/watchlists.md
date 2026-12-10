@@ -39,19 +39,23 @@ When the viewer's watch state cannot be read, no page says anything of their pro
 4. "Keep forever" stops an entry coming off by itself.
    Removing it in the UI still works.
 5. A title in the library that is on no list is leaving.
-   It is removed `REMOVAL_DELAY_SECS` after it left its last list (a week by default), whoever added its copies and whatever anyone's progress on it.
+   Its removal is due `REMOVAL_DELAY_SECS` after it left its last list (a week by default), whoever added its copies and whatever anyone's progress on it.
    Going back on any list cancels the removal.
 6. A torrent the service cannot identify has no title to list.
    It is left alone and shown as "Unmatched".
-7. A film with a copy that holds several films (`tasks::is_multi_feature_collection`) is never removed by rule 5, its single-film copies included.
-   The mirror records such a torrent as one film's copy, so removing that film would delete the others with it.
-   The rule holds for movie titles only: a show's season pack also holds several large video files, but they are its own episodes, so a show held as a pack leaves like any other show.
-   Any title, movie or show, is also kept while a copy of it in the provider listing has no persisted identification, since that copy might hold several films.
-   The library shows a collection as "Collection" in place of "Leaving".
+7. A torrent is removed only whole, and only when a title it holds is due by rule 5 and no title it holds is kept (rules 22 to 25 of the torrent-holds-files design, `keeping.rs`).
+   A title is kept while it is on a list, while its delay is still running, or while it waits to go on the designated user's list.
+   So a title nobody lists stays while a torrent that holds it is kept for another title, and a set fetched for one film goes with that film, whatever else it holds.
+   A torrent in the account whose files DMM has not read yet is not removed; once it has left the account, its record goes with the title's removal.
+   The library still shows a film whose copy holds several films as "Collection" in place of "Leaving".
 
 Rule 5 starts only from a title's last entry leaving.
-A title in the library that is on no list and has no leaving time is not leaving: the next list maintenance gives it to the designated user (see "Titles added to the library directly").
-A title with no leaving time is never removed.
+A title in the library that is on no list and has no leaving time is not leaving.
+It waits for the designated user when a torrent added directly holds it, and also when a torrent DMM fetched holds it as the title it was fetched for (ruling 21 of the torrent-holds-files plan).
+The next list maintenance gives a waiting title to the designated user (see "Titles added to the library directly"), and until then it is kept.
+Only a title that is in the library through torrents DMM fetched for other titles waits for nobody: it goes on nobody's list and gets no leaving time (rule 27 of the torrent-holds-files design).
+It can be played, and starting to watch it puts it on that user's list by rule 2, but it keeps no torrent.
+A title with no leaving time is never due, so nothing removes a torrent for it.
 
 ### Where each rule is implemented
 
@@ -61,9 +65,10 @@ A title with no leaving time is never removed.
 | Applying list changes, keeping the leaving table right | `Store::apply_list_changes`, `Store::remove_user` |
 | Started and finished movies, and the safety net | `watchlist::maintain_lists`, run by the reconcile job and after each Jellyfin sync |
 | A finished show coming off a list | `tasks::monitor_episodes` (`take_finished_listers_off`) |
-| What to fetch and what to remove for a title | `wanted::reconcile_title`, `tasks::plan_reconcile_ops` |
+| What to fetch for a title | `wanted::reconcile_title`, `tasks::plan_reconcile_ops` |
+| Which titles are kept and which torrents go | `keeping::kept_titles`, `keeping::list_rule_removals`, `tasks::plan_reconcile_ops` |
 | The removal itself | `tasks::reconcile_wanted`, through the idle-gated `execute_remove` |
-| The multi-film exemption | `TitleView::exempt_from_removal`, set from `tasks::multi_feature_hashes` |
+| Which titles go to the designated user | `keeping::waiting_for_the_designated_user`, read by `watchlist::maintain_lists` |
 | Which titles the "Finished titles" screen offers | `watchlist::offered_as_finished`, used by `ui/pages/finished.rs` and `setup::finished_rows` |
 
 ### Starting to watch
@@ -169,14 +174,14 @@ An earlier build's setup carried the IMDB id stored with each Trakt row over to 
 
 ### Removal
 
-Removal deletes every copy of the title, engine-acquired and account-mirror alike, through `execute_remove`.
+Removal deletes a torrent whole, fetched or added directly, through `execute_remove`, once it holds a title whose removal is due and no title that is kept (rule 7).
 It is idle-gated (`ReadActivity::all_idle`), so a removal never interrupts a stream, and a deferred removal is retried on a later run.
 A suspect provider listing plans no removal.
 The list rules read the lists through `Store::list_snapshot`, which fails on any table or row it cannot read, so an unreadable list never makes a title look unlisted.
 When that read or a write of the rules fails, the reconcile job logs it and ends the run before it removes anything, and a failed clearing of leaving times does the same (`docs/modules/scheduler.md`, `docs/modules/tasks.md`).
-A read of the owned records that fails also ends the run, with a warn, as it does the episode monitor's and the list rules' (`tasks::try_group_owned_by_tmdb`).
-Just before a title's deletes the run reads the lists again (`tasks::still_due_for_removal`), and skips a title put back on a list since it planned, or one whose lists cannot be read.
-Once a hash's delete has succeeded, one write records it in `removed_hashes` and forgets its owned record (`Store::mark_removed_and_forget`); when that write fails, both stay and the title is tried again.
+A read of the torrent records that fails also ends the run, with a warn, as it does the episode monitor's and the list rules' (`Store::try_all_torrents`).
+Just before a torrent's deletes the run reads the lists and the records again (`tasks::still_due_for_removal`), and skips a torrent one of whose titles went back on a list since it planned, or one whose lists or records cannot be read.
+Once a torrent's deletes have succeeded, one write records its hash in `removed_hashes` and forgets its record (`Store::mark_removed_and_forget`); when that write fails, both stay and the torrent is tried again.
 The account mirror refuses a removed hash in a listing fetched before the removal or up to 10 minutes after it (`listing_at <= removed_at + MIRROR_REMOVAL_LAG_SECS`), since the provider's listing can lag a delete.
 A copy the user adds back is therefore adopted at most that much later, goes on the designated user's list and is not removed again.
 
@@ -195,6 +200,8 @@ The designated user is the user named by the `ui_settings` key `direct_add_user`
 An admin changes it on the users page.
 A direct add of another copy of a title already in the library changes no list.
 A direct add whose user's watch state cannot be read skips that title with a warn, and the safety net in `maintain_lists` adds it on a later run.
+The safety net gives the designated user every title that is on no list, has no leaving time, and is held by a torrent added directly or by a torrent DMM fetched for that title (`keeping::waiting_for_the_designated_user`), so a hand-added set of 24 films makes 24 entries.
+It gives nothing for a title that only came along inside torrents DMM fetched for other titles.
 
 ## Watch state
 
@@ -268,7 +275,7 @@ A local password and a link to a Jellyfin account are optional attachments, and 
   The history counts as the truth: each entry of the user with no `counts_from` that is not kept forever, whose title the history shows finished, comes off at the link as finished, and its title starts leaving when nobody else lists it.
   A movie counts as finished when it was played, whenever that was, and a show when `show_probably_finished` judges it done from its stored title record; a show it cannot judge is left to the episode monitor.
   An entry with a `counts_from` was made on purpose for a title already finished, such as one kept at setup or added again in the UI, and is left to the normal rules, which count only the plays since then.
-  The users page then says how many entries came off and how many of their titles are in the library and now on no list, with the date their removal delay ends; a collection or a title with an unidentified copy is counted there although the reconcile job keeps it.
+  The users page then says how many entries came off and how many of their titles are in the library and now on no list, with the date their removal delay ends; a title that stays because a torrent holding it is kept for another title, or because its torrent's files are unread, is counted there although the reconcile job keeps it.
   Choosing the account a user already has only stores Jellyfin's current user name for it, with no reading.
 - At least one admin must have a local password, so a Jellyfin outage cannot lock everyone out.
   The last such admin cannot be removed or demoted, nor have their password cleared.

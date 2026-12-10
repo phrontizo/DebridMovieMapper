@@ -1,15 +1,14 @@
-//! The pure reconcile core of the watchlist lifecycle.
+//! The pure core of what the watchlist jobs fetch.
 //!
 //! These functions do no I/O: no store, no provider, no network, no clock, no async. The caller
-//! assembles one [`TitleView`] per title from the store and the provider listing, and passes the
-//! time in. [`reconcile_title`] returns what to fetch and what to remove. `tasks::plan_reconcile_ops`
-//! builds a view per movie and per show (movies fetched, both removed); `tasks::plan_episode_actions`
-//! builds one per listed show with its aired episodes (episodes fetched).
+//! assembles one [`TitleView`] per title from the store and the provider listing.
+//! [`reconcile_title`] returns what to fetch. `tasks::plan_reconcile_ops` builds a view per listed
+//! title (movies fetched); `tasks::plan_episode_actions` builds one per listed show with its aired
+//! episodes (episodes fetched).
 //!
-//! A title is kept while at least one user lists it. A title nobody lists has a leaving time, and
-//! is removed [`removal_due`] after it, every copy whoever added it. A film with a copy that holds
-//! several films is never removed, nor is any title while a copy of it in the provider listing is
-//! not yet identified (`exempt_from_removal`).
+//! A title nobody lists is fetched nothing. Its leaving time is due for removal [`removal_due`]
+//! after it, and the list rule removes the torrents that hold it, each whole, once none of their
+//! titles is kept (`crate::keeping`).
 
 use crate::vfs::MediaType;
 
@@ -27,8 +26,8 @@ pub struct Lister {
     pub ui_added_at: Option<u64>,
 }
 
-/// The title's owned group: every owned record of the title, engine-acquired and account-mirror
-/// alike, aggregated by the caller from `owned_hashes` and the provider listing.
+/// The title's owned group: every torrent that holds the title, whatever it was fetched for and
+/// however it arrived, aggregated by the caller from the torrent records and the provider listing.
 ///
 /// Shows (`tasks::plan_episode_actions`): availability is per episode. `owned_episodes` is every
 /// episode the group owns (the union of its records' `provides`); `covered_episodes` is the subset
@@ -42,8 +41,6 @@ pub struct Lister {
 /// empty.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Owned {
-    /// A representative hash of the group. The caller removes every hash of the group.
-    pub hash: String,
     pub available: bool, // false → no copy present or pending in the listing → fetch again
     pub owned_episodes: Vec<(u32, u32)>, // shows: every (season, episode) the group owns
     pub covered_episodes: Vec<(u32, u32)>, // shows: owned episodes a present/pending copy supplies
@@ -53,27 +50,22 @@ pub struct Owned {
 ///
 /// The view models one owned group per title: for a show held as several torrents, the caller
 /// aggregates every hash into a single [`Owned`] (`owned_episodes` and `covered_episodes` are
-/// unions across the group). Assembling one view per hash would plan one removal per copy and
-/// read a partly covered show as missing.
+/// unions across the group). Assembling one view per hash would read a partly covered show as
+/// missing.
 #[derive(Debug, Clone)]
 pub struct TitleView {
     pub tmdb_id: u64,
     pub media_type: MediaType,
-    /// Every user who lists the title (empty → nobody lists it, and it is leaving).
+    /// Every user who lists the title (empty → nobody lists it, and nothing is fetched for it).
     pub listers: Vec<Lister>,
     /// The title's owned group, or `None` if the library holds no copy.
     pub owned: Option<Owned>,
     /// Shows: the episodes aired as of now (from TMDB). The caller de-duplicates it, or a
     /// duplicate yields a duplicate fetch. Movies: ignored.
     pub aired_episodes: Vec<(u32, u32)>,
-    /// When the title left its last list. `None` → it has no leaving time and is never removed.
-    pub leaving_since: Option<u64>,
-    /// Never removed while set: the title is a film with a copy that holds several films, or a
-    /// copy of it in the provider listing is not yet identified.
-    pub exempt_from_removal: bool,
 }
 
-/// An action the reconciler asks the jobs to take.
+/// A fetch the reconciler asks the jobs to make.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     AcquireMovie {
@@ -83,11 +75,6 @@ pub enum Action {
         tmdb_id: u64,
         season: u32,
         episode: u32,
-    },
-    /// Remove the title. `hash` is the group's representative; the caller removes every copy.
-    Remove {
-        tmdb_id: u64,
-        hash: String,
     },
 }
 
@@ -120,30 +107,17 @@ fn episode_covered(title: &TitleView, e: &(u32, u32)) -> bool {
     }
 }
 
-/// Decide the actions for ONE title at `now`.
+/// Decide the fetches for ONE title.
 ///
-/// - Nobody lists it: remove it once it is owned, not exempt, and [`removal_due`]. Otherwise
-///   nothing.
+/// - Nobody lists it: nothing, whatever its leaving time says. Removal is the list rule's, torrent
+///   by torrent (`crate::keeping::list_rule_removals`).
 /// - A movie someone lists: fetch it when the library has no copy, or no copy is present.
 /// - A show someone lists: fetch each aired regular episode no present or pending copy covers,
 ///   except one every lister has watched. An episode the library owned is fetched even then when
 ///   any lister keeps the title forever.
-///
-/// A title with a lister is never removed, whatever its leaving time says.
-pub fn reconcile_title(title: &TitleView, now: u64, removal_delay_secs: u64) -> Vec<Action> {
+pub fn reconcile_title(title: &TitleView) -> Vec<Action> {
     if title.listers.is_empty() {
-        return match &title.owned {
-            Some(owned)
-                if !title.exempt_from_removal
-                    && removal_due(title.leaving_since, now, removal_delay_secs) =>
-            {
-                vec![Action::Remove {
-                    tmdb_id: title.tmdb_id,
-                    hash: owned.hash.clone(),
-                }]
-            }
-            _ => vec![],
-        };
+        return vec![];
     }
 
     match title.media_type {
@@ -207,10 +181,9 @@ mod tests {
         }
     }
 
-    /// The title's owned group, under the representative hash `h1`.
+    /// The title's owned group.
     fn owned(available: bool, owned_eps: Vec<(u32, u32)>, covered_eps: Vec<(u32, u32)>) -> Owned {
         Owned {
-            hash: "h1".to_string(),
             available,
             owned_episodes: owned_eps,
             covered_episodes: covered_eps,
@@ -224,8 +197,6 @@ mod tests {
             listers,
             owned,
             aired_episodes: vec![],
-            leaving_since: None,
-            exempt_from_removal: false,
         }
     }
 
@@ -241,8 +212,6 @@ mod tests {
             listers,
             owned,
             aired_episodes: aired.to_vec(),
-            leaving_since: None,
-            exempt_from_removal: false,
         }
     }
 
@@ -262,7 +231,7 @@ mod tests {
     fn listed_movie_not_owned_acquires() {
         let t = movie_title(1, vec![lister("a", &[])], None);
         assert_eq!(
-            reconcile_title(&t, 0, 604_800),
+            reconcile_title(&t),
             vec![Action::AcquireMovie { tmdb_id: 1 }]
         );
     }
@@ -270,7 +239,7 @@ mod tests {
     #[test]
     fn listed_movie_owned_and_available_does_nothing() {
         let t = movie_title(1, vec![lister("a", &[])], Some(owned(true, vec![], vec![])));
-        assert!(reconcile_title(&t, 0, 604_800).is_empty());
+        assert!(reconcile_title(&t).is_empty());
     }
 
     #[test]
@@ -281,7 +250,7 @@ mod tests {
             Some(owned(false, vec![], vec![])),
         );
         assert_eq!(
-            reconcile_title(&t, 0, 604_800),
+            reconcile_title(&t),
             vec![Action::AcquireMovie { tmdb_id: 1 }],
             "a lapsed copy is fetched again, watched or not"
         );
@@ -311,90 +280,23 @@ mod tests {
         );
     }
 
+    /// A title nobody lists is fetched nothing, owned or not, lapsed or not. Its removal is the
+    /// list rule's, torrent by torrent (`keeping.rs`).
     #[test]
-    fn an_unlisted_title_is_removed_only_once_the_delay_has_passed() {
-        let mut t = movie_title(1, vec![], Some(owned(true, vec![], vec![])));
-        t.leaving_since = Some(100);
-        assert!(reconcile_title(&t, 100 + 604_799, 604_800).is_empty());
-        assert_eq!(
-            reconcile_title(&t, 100 + 604_800, 604_800),
-            vec![Action::Remove {
-                tmdb_id: 1,
-                hash: "h1".into()
-            }]
-        );
-        assert_eq!(
-            reconcile_title(&t, 100, 0).len(),
-            1,
-            "a zero delay removes at once"
-        );
-    }
-
-    #[test]
-    fn an_unlisted_title_with_no_leaving_time_is_kept() {
+    fn an_unlisted_title_plans_nothing() {
         let movie = movie_title(1, vec![], Some(owned(true, vec![], vec![])));
-        assert!(reconcile_title(&movie, u64::MAX, 0).is_empty());
+        assert!(reconcile_title(&movie).is_empty());
+        let lapsed = movie_title(1, vec![], Some(owned(false, vec![], vec![])));
+        assert!(reconcile_title(&lapsed).is_empty());
         let show = show_title(
             2,
             vec![],
             Some(owned(true, vec![(1, 1)], vec![(1, 1)])),
-            &[(1, 1)],
-        );
-        assert!(reconcile_title(&show, u64::MAX, 0).is_empty());
-    }
-
-    #[test]
-    fn an_unlisted_title_that_is_not_owned_needs_nothing() {
-        let mut t = movie_title(1, vec![], None);
-        t.leaving_since = Some(0);
-        assert!(reconcile_title(&t, 10_000_000, 0).is_empty());
-    }
-
-    #[test]
-    fn an_exempt_title_is_never_removed() {
-        let mut t = show_title(
-            3,
-            vec![],
-            Some(owned(true, vec![(1, 1)], vec![(1, 1)])),
-            &[(1, 1)],
-        );
-        t.leaving_since = Some(100);
-        t.exempt_from_removal = true;
-        assert!(
-            reconcile_title(&t, 100 + 100 * 604_800, 604_800).is_empty(),
-            "exempt: kept long after the delay"
-        );
-        t.exempt_from_removal = false;
-        assert_eq!(
-            reconcile_title(&t, 100 + 100 * 604_800, 604_800),
-            vec![Action::Remove {
-                tmdb_id: 3,
-                hash: "h1".into()
-            }],
-            "the same title without the exemption is removed"
-        );
-    }
-
-    #[test]
-    fn a_listed_title_ignores_a_stale_leaving_time() {
-        let mut movie = movie_title(1, vec![lister("a", &[])], Some(owned(true, vec![], vec![])));
-        movie.leaving_since = Some(0);
-        assert!(
-            reconcile_title(&movie, 10_000_000, 0).is_empty(),
-            "listed, owned and available: nothing to do, and no removal"
-        );
-        let mut show = show_title(
-            2,
-            vec![lister("a", &[(1, 1)])],
-            Some(owned(true, vec![(1, 1)], vec![(1, 1)])),
             &[(1, 1), (1, 2)],
         );
-        show.leaving_since = Some(0);
-        assert_eq!(
-            reconcile_title(&show, 10_000_000, 0),
-            episodes(2, &[(1, 2)]),
-            "a listed show still fetches its missing episode and is not removed"
-        );
+        assert!(reconcile_title(&show).is_empty());
+        let not_owned = movie_title(1, vec![], None);
+        assert!(reconcile_title(&not_owned).is_empty());
     }
 
     // ── shows ─────────────────────────────────────────────────────────────────
@@ -408,7 +310,7 @@ mod tests {
             &[(0, 1), (1, 1), (1, 2), (1, 3)],
         );
         assert_eq!(
-            reconcile_title(&t, 0, 604_800),
+            reconcile_title(&t),
             vec![
                 Action::AcquireEpisode {
                     tmdb_id: 7,
@@ -432,7 +334,7 @@ mod tests {
             Some(owned(true, vec![(1, 3)], vec![(1, 3)])),
             &[(1, 1), (1, 2), (1, 3)],
         );
-        assert_eq!(reconcile_title(&t, 0, 604_800), episodes(7, &[(1, 2)]));
+        assert_eq!(reconcile_title(&t), episodes(7, &[(1, 2)]));
     }
 
     #[test]
@@ -444,7 +346,7 @@ mod tests {
             Some(owned(true, vec![(1, 1), (1, 2)], vec![(1, 1)])),
             &[(1, 1), (1, 2)],
         );
-        assert_eq!(reconcile_title(&t, 0, 604_800), episodes(7, &[(1, 2)]));
+        assert_eq!(reconcile_title(&t), episodes(7, &[(1, 2)]));
         // With no copy present at all, nothing counts as covered.
         let lapsed = show_title(
             7,
@@ -452,16 +354,13 @@ mod tests {
             Some(owned(false, vec![(1, 1), (1, 2)], vec![(1, 1), (1, 2)])),
             &[(1, 1), (1, 2)],
         );
-        assert_eq!(
-            reconcile_title(&lapsed, 0, 604_800),
-            episodes(7, &[(1, 1), (1, 2)])
-        );
+        assert_eq!(reconcile_title(&lapsed), episodes(7, &[(1, 1), (1, 2)]));
     }
 
     #[test]
     fn a_listed_show_never_fetches_specials() {
         let t = show_title(8, vec![lister("a", &[])], None, &[(0, 1), (0, 2), (1, 1)]);
-        assert_eq!(reconcile_title(&t, 0, 604_800), episodes(8, &[(1, 1)]));
+        assert_eq!(reconcile_title(&t), episodes(8, &[(1, 1)]));
     }
 
     #[test]
@@ -475,7 +374,7 @@ mod tests {
             &[(1, 1)],
         );
         assert_eq!(
-            reconcile_title(&t, 0, 604_800),
+            reconcile_title(&t),
             vec![Action::AcquireEpisode {
                 tmdb_id: 7,
                 season: 1,
@@ -494,11 +393,8 @@ mod tests {
         kept.keep_forever = true;
         let lapsed = || Some(owned(false, vec![(1, 1), (1, 2)], vec![]));
         let t = show_title(30, vec![kept, lister("b", &watched)], lapsed(), &watched);
-        assert_eq!(
-            reconcile_title(&t, 0, 604_800),
-            episodes(30, &[(1, 1), (1, 2)])
-        );
+        assert_eq!(reconcile_title(&t), episodes(30, &[(1, 1), (1, 2)]));
         let not_kept = show_title(30, vec![lister("a", &watched)], lapsed(), &watched);
-        assert!(reconcile_title(&not_kept, 0, 604_800).is_empty());
+        assert!(reconcile_title(&not_kept).is_empty());
     }
 }

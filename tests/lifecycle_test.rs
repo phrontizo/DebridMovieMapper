@@ -23,12 +23,14 @@ use debridmoviemapper::acquire::{
     AcquisitionEngine, HttpProber, Prober, TitleValidator, TmdbTitleValidator,
 };
 use debridmoviemapper::identification::identify_torrent;
+use debridmoviemapper::placing::{place_torrent, Placing};
 use debridmoviemapper::provider::{torrent_info_retrying_not_found, DebridProvider, ProviderKind};
 use debridmoviemapper::read_activity::ReadActivity;
 use debridmoviemapper::scraper::{MediaKind, Scraper, TorrentioScraper};
 use debridmoviemapper::store::{OwnedRecord, OwnedStatus, SetupCommit, Store};
 use debridmoviemapper::tasks::{reconcile_wanted, WatchlistRun};
 use debridmoviemapper::tmdb_client::TmdbClient;
+use debridmoviemapper::torrents::{Files, Placed, Placement};
 use debridmoviemapper::users::{Role, UserRecord};
 use debridmoviemapper::vfs::{DebridVfs, MediaType, VfsNode};
 use debridmoviemapper::watchlist::{new_entry, EntryOrigin, LeftReason, ListChange};
@@ -565,9 +567,9 @@ const ADMIN_ID: &str = "a1b2c3d4e5f60718";
 /// one admin, put Sintel on the admin's list, let `reconcile_wanted` fetch it and `observe` verify
 /// it, take the entry off, and let `reconcile_wanted` remove the copy with a removal delay of 0.
 ///
-/// The removing run deletes every listed torrent that carries an owned hash of a title whose
-/// removal is due (`tasks::plan_reconcile_ops`, `execute_remove`), and it takes the owned hashes
-/// from the store alone. So the store is new and empty, nothing mirrors the account into it (the
+/// The removing run deletes every listed torrent whose record holds a title whose removal is due
+/// and no title that is kept (`tasks::plan_reconcile_ops`, `execute_remove`), and it takes the
+/// records from the store alone. So the store is new and empty, nothing mirrors the account into it (the
 /// test runs no scan tick, account mirror, dedup, upgrade or selection pass), and a guard right
 /// before the removing run checks that the store holds the one Sintel copy the first run fetched
 /// and nothing else. Before the guard, a run with a removal delay of a day must delete nothing.
@@ -726,11 +728,11 @@ async fn run_watchlist(kind: ProviderKind, provider_token: String, label: &str) 
         );
         eprintln!("[{label}] observe verified it ✓");
 
-        // The reconcile job removes no title while a listed copy of it has no persisted
-        // identification, since that copy might hold several films (`plan_reconcile_ops`). The scan
-        // loop writes one for each listed torrent, but a scan tick also mirrors the account into the
-        // store, so this test writes only the identification a tick would write for its own copy:
-        // the torrent's info and the metadata the engine recorded when it added it.
+        // The reconcile job removes no torrent in the account whose files DMM has not read yet
+        // (`keeping::list_rule_removals`). The scan loop places a fetched torrent's files when it
+        // first sees it complete, but a scan tick also mirrors the account into the store, so this
+        // test places only its own copy's files, as a tick would: the file the fetch checked is a
+        // copy of the film it was fetched for, with no TMDB search (`placing::place_torrent`).
         let ids = common::poll_until_listed(
             || find_ids_by_hash(&provider, &hash),
             16,
@@ -738,7 +740,7 @@ async fn run_watchlist(kind: ProviderKind, provider_token: String, label: &str) 
         )
         .await
         .unwrap_or_else(|why| panic!("[{label}] the verified copy {hash} should be listed: {why}"));
-        let mut identifications = Vec::new();
+        let mut infos = Vec::new();
         for id in &ids {
             common::record_added_id(&added, id);
             let info = torrent_info_retrying_not_found(
@@ -748,16 +750,42 @@ async fn run_watchlist(kind: ProviderKind, provider_token: String, label: &str) 
             )
             .await
             .unwrap_or_else(|e| panic!("[{label}] get_torrent_info({id}) failed: {e}"));
-            let meta = match store.authoritative_meta(hash.clone()).await {
-                Some(m) => m,
-                None => identify_torrent(&info, &tmdb).await,
-            };
-            identifications.push((id.clone(), info, meta));
+            infos.push(info);
         }
-        store
-            .put_matches(identifications)
+        let request = store
+            .get_owned(hash.clone())
             .await
-            .expect("put_matches");
+            .unwrap_or_else(|| panic!("[{label}] Sintel's copy {hash} should have a record"))
+            .request;
+        let unread = Placed {
+            titles: Vec::new(),
+            files: Vec::new(),
+        };
+        let placed = match place_torrent(&infos[0], Some(&request), &unread, &tmdb).await {
+            Placing::Done(placed) => placed,
+            Placing::TmdbUnavailable => {
+                panic!("[{label}] placing Sintel's copy {hash} asked TMDB, which failed")
+            }
+        };
+        assert!(
+            placed
+                .files
+                .iter()
+                .any(|f| f.placement == Placement::Film { tmdb_id }),
+            "[{label}] a file of Sintel's copy {hash} should be placed as the film: {placed:?}"
+        );
+        let placed_files = store
+            .update_torrent(hash.clone(), move |rec| {
+                rec.titles = placed.titles;
+                rec.files = Files::Read(placed.files);
+                true
+            })
+            .await
+            .expect("update_torrent");
+        assert!(
+            placed_files,
+            "[{label}] Sintel's copy {hash} should still have its record"
+        );
 
         // 5. The entry comes off the list, and the title starts leaving.
         let left_at = debridmoviemapper::now_unix_secs();

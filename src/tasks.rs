@@ -2451,14 +2451,12 @@ pub(crate) enum ReconcileOp {
         /// The oldest `added_at` among the listers who added the title in the UI.
         ui_added_at: Option<u64>,
     },
-    /// Remove every copy of the title.
+    /// Remove one torrent, whole (rule 22): it holds the titles `due`, whose delay after leaving
+    /// their last list has run out, and no title that is kept ([`crate::keeping::list_rule_removals`]).
+    /// The run removes it only while that still holds ([`still_due_for_removal`]).
     Remove {
-        media_type: MediaType,
-        tmdb_id: u64,
-        hashes: Vec<String>,
-        /// The leaving time the plan saw. The run removes the title only while it is still on no
-        /// list with this leaving time ([`still_due_for_removal`]).
-        leaving_since: u64,
+        hash: String,
+        due: Vec<crate::keeping::TitleKey>,
     },
 }
 
@@ -2537,12 +2535,12 @@ pub(crate) async fn build_acquire_request(
     }))
 }
 
-/// An aggregated view of every owned record sharing a `tmdb_id`: all (lowercased) hashes, the
-/// union of owned `(season, episode)` pairs, and the `media_type` taken from the records'
-/// requests. Built by [`group_owned_by_tmdb`].
+/// An aggregated view of every copy of one title: all (lowercased) hashes, the union of owned
+/// `(season, episode)` pairs, and the `media_type` taken from the copies' requests. Built by
+/// [`group_owned_by_tmdb`].
 pub(crate) struct OwnedGroup {
-    /// Every copy of the title, engine-acquired and account-mirror alike, in hash order. A
-    /// removal takes all of them.
+    /// Every torrent that holds the title (rule 5), whatever title it was fetched for and however
+    /// it arrived, in hash order: a torrent of several titles is in each of their groups.
     pub hashes: Vec<String>,
     pub owned_episodes: Vec<(u32, u32)>,
     pub media_type: MediaType,
@@ -2563,9 +2561,9 @@ pub(crate) struct RecordCoverage {
     pub episodes: Vec<(u32, u32)>,
 }
 
-/// Group every owned record by its request's `tmdb_id` into an [`OwnedGroup`]. Shared by
-/// `plan_reconcile_ops` and `monitor_episodes` so the owned-grouping +
-/// per-title aggregation lives in exactly one place.
+/// Group every copy ([`Store::all_owned`]: one per title a counting record holds) by its title
+/// into an [`OwnedGroup`], through [`group_owned`], so the per-title aggregation lives in exactly
+/// one place.
 pub(crate) async fn group_owned_by_tmdb(
     store: &Store,
 ) -> std::collections::BTreeMap<(MediaType, u64), OwnedGroup> {
@@ -2573,17 +2571,18 @@ pub(crate) async fn group_owned_by_tmdb(
 }
 
 /// [`group_owned_by_tmdb`] over [`Store::try_all_owned`]: fails when the owned records cannot be
-/// read, where `group_owned_by_tmdb` reads them as none. The reconcile plan, the episode monitor
-/// and the list rules use it, since an unread library taken for an empty one would make every
-/// listed title look unowned. The display paths keep `group_owned_by_tmdb`.
+/// read, where `group_owned_by_tmdb` reads them as none. The episode monitor uses it, since an
+/// unread library taken for an empty one would make every aired episode look unowned. The display
+/// paths keep `group_owned_by_tmdb`.
 pub(crate) async fn try_group_owned_by_tmdb(
     store: &Store,
 ) -> Result<std::collections::BTreeMap<(MediaType, u64), OwnedGroup>, AppError> {
     Ok(group_owned(&store.try_all_owned().await?))
 }
 
-/// [`group_owned_by_tmdb`] over owned records already read, as `(hash, record)`. First-start
-/// setup groups the records of its one read (`Store::setup_snapshot`) with it.
+/// [`group_owned_by_tmdb`] over copies already read, as `(hash, copy)`. The reconcile plan groups
+/// the copies of its one read of the records with it, and first-start setup those of its snapshot
+/// (`Store::setup_snapshot`).
 pub(crate) fn group_owned(
     records: &[(String, OwnedRecord)],
 ) -> std::collections::BTreeMap<(MediaType, u64), OwnedGroup> {
@@ -2670,9 +2669,8 @@ pub(crate) struct DedupPlan {
 /// copy of that episode redundant. A copy whose files are known but carry no file for an episode
 /// doesn't cover it; one missing from `files` is judged by its record. Provenance is NOT a keep
 /// axis: a pre-existing account-mirror copy (empty provenance) competes on quality like any engine
-/// copy ("the whole point is to upgrade everything"). The watchlist lifecycle removes every copy
-/// of a title nobody lists, mirror and engine alike, so which copy survives dedup changes nothing
-/// there.
+/// copy ("the whole point is to upgrade everything"). The watchlist lifecycle removes a torrent
+/// whether DMM fetched it or it was added directly, so how a copy arrived changes nothing there.
 /// `MAX_RESOLUTION` plays no part: a copy above it is never ranked down for it, so dedup never
 /// trades resolution down (a corrective downgrade is the upgrade engine's job, under
 /// `ALLOW_RESOLUTION_DOWNGRADE`). A movie hash in `collections` is never removed (a multi-film
@@ -3203,30 +3201,33 @@ fn listers_by_title(
     by_title
 }
 
-/// The decision layer of the reconcile job: run `wanted::reconcile_title` over every listed or
-/// owned title (present in `torrents` = available) and return the `ReconcileOp`s. NO TMDB, NO
-/// engine.
+/// The decision layer of the reconcile job: the fetches `wanted::reconcile_title` plans for every
+/// listed title (present in `torrents` = available), then the list rule's removals, as
+/// `ReconcileOp`s. NO TMDB, NO engine.
 ///
-/// Movies are fetched and fetched again here, and movies and shows alike are removed: a title
-/// nobody lists is removed `removal_delay_secs` after its leaving time (`Store::all_leaving`),
-/// every copy of it (`OwnedGroup::hashes`), unless it is a movie one of whose copies is a
-/// multi-film collection (`multi_feature_hashes` of the persisted identifications) or a listed copy
-/// has no persisted identification yet. Show episodes are `monitor_episodes`'.
+/// Movies are fetched and fetched again here; show episodes are `monitor_episodes`'. A title's
+/// owned group holds every torrent that holds it, so a film held only inside another title's
+/// torrent is in the library and is not fetched (rule 32). Removal is per torrent, whole (rules 22
+/// to 25): a torrent goes when it holds a title nobody lists whose leaving time
+/// (`Store::all_leaving`) is `removal_delay_secs` old, and no title that is kept
+/// ([`crate::keeping::list_rule_removals`]). A torrent in the account whose files are unread stays.
 ///
-/// Fails when the owned records cannot be read ([`try_group_owned_by_tmdb`]): read as none, every
-/// listed movie would look unowned and be fetched again.
+/// Fails when the torrent records cannot be read ([`Store::try_all_torrents`]): read as none,
+/// every listed movie would look unowned and be fetched again.
 pub(crate) async fn plan_reconcile_ops(
     store: &Store,
     torrents: &[Torrent],
     now: u64,
     removal_delay_secs: u64,
 ) -> Result<Vec<ReconcileOp>, AppError> {
+    use crate::keeping::{kept_titles, list_rule_removals, titles_due, TitleKey};
     use crate::wanted::{reconcile_title, Action, Owned, TitleView};
-    use std::collections::{BTreeSet, HashSet};
+    use std::collections::HashSet;
 
     let listers_by = group_listers_by_title(store).await;
-    let owned_by = try_group_owned_by_tmdb(store).await?;
-    let leaving: HashMap<(MediaType, u64), u64> = store
+    let records = store.try_all_torrents().await?;
+    let owned_by = group_owned(&crate::torrents::copies(&records));
+    let leaving: HashMap<TitleKey, u64> = store
         .all_leaving()
         .await
         .into_iter()
@@ -3237,37 +3238,9 @@ pub(crate) async fn plan_reconcile_ops(
         .iter()
         .map(|t| t.hash.to_ascii_lowercase())
         .collect();
-    // A multi-film collection is recorded as ONE film's copy, yet holds others: removing that film
-    // would delete them too, so its whole movie title is exempt (as dedup and the upgrade engine
-    // skip such a torrent). A show's season pack also holds several large video files, but they are
-    // the show's own episodes, so the rule keeps movie titles only. Whether a copy is one is read
-    // from the persisted identifications. A listed copy with none yet (the scan loop hasn't
-    // identified it) might be one, so its title is kept until it is identified; an absent copy
-    // can't be deleted and doesn't count. Only a title with a leaving time can be removed, so with
-    // none the identifications aren't read.
-    let (collections, identified): (HashSet<String>, HashSet<String>) = if leaving.is_empty() {
-        (HashSet::new(), HashSet::new())
-    } else {
-        let matches = store.load_all_matches().await;
-        let identified = matches
-            .values()
-            .map(|(info, _)| info.hash.to_ascii_lowercase())
-            .collect();
-        (
-            multi_feature_hashes(matches.values().map(|(info, _)| info)),
-            identified,
-        )
-    };
-    let exempt = |key: &(MediaType, u64), g: &OwnedGroup| {
-        leaving.contains_key(key)
-            && g.hashes.iter().any(|h| {
-                (key.0 == MediaType::Movie && collections.contains(h))
-                    || (present.contains(h) && !identified.contains(h))
-            })
-    };
     // A wholesale-empty listing the scan loop hasn't accepted: every owned title counts as
     // available (no lapsed re-acquire), and no removal is planned — `execute_remove` can't delete a
-    // torrent it can't see, and dropping the record would orphan the torrent as a mirror copy.
+    // torrent it can't see, and dropping the record would orphan the torrent.
     let listing_suspect = listing_is_suspect(store, torrents).await;
     if listing_suspect {
         warn!(
@@ -3275,33 +3248,25 @@ pub(crate) async fn plan_reconcile_ops(
         );
     }
 
-    let mut keys: BTreeSet<(MediaType, u64)> = BTreeSet::new();
-    keys.extend(listers_by.keys().cloned());
-    keys.extend(owned_by.keys().cloned());
-
     let mut ops = Vec::new();
-    for key in keys {
+    for (key, listers) in &listers_by {
         let (media_type, tmdb_id) = key.clone();
-        let listers = listers_by.get(&key).map(Vec::as_slice).unwrap_or_default();
-        let owned_group = owned_by.get(&key);
+        let owned_group = owned_by.get(key);
 
         // available = ANY owned hash for this title is present in the listing. Show episodes are
         // the monitor's, so a show's view carries no aired episodes and plans no fetch here.
         let view = TitleView {
             tmdb_id,
-            media_type: media_type.clone(),
-            listers: listers.to_vec(),
+            media_type,
+            listers: listers.clone(),
             owned: owned_group.map(|g| Owned {
-                hash: g.hashes.first().cloned().unwrap_or_default(),
                 available: listing_suspect || g.hashes.iter().any(|h| present.contains(h)),
                 owned_episodes: Vec::new(),
                 covered_episodes: Vec::new(),
             }),
             aired_episodes: Vec::new(),
-            leaving_since: leaving.get(&key).copied(),
-            exempt_from_removal: owned_group.is_some_and(|g| exempt(&key, g)),
         };
-        for action in reconcile_title(&view, now, removal_delay_secs) {
+        for action in reconcile_title(&view) {
             match action {
                 Action::AcquireMovie { tmdb_id } => {
                     ops.push(ReconcileOp::Acquire {
@@ -3314,27 +3279,22 @@ pub(crate) async fn plan_reconcile_ops(
                         ui_added_at: listers.iter().filter_map(|l| l.ui_added_at).min(),
                     });
                 }
-                // Every copy of the title, whoever added it (`hash` is a representative). A
-                // removal is planned only from a leaving time.
-                Action::Remove { tmdb_id, .. } => {
-                    if let (Some(g), Some(&leaving_since)) = (owned_group, leaving.get(&key)) {
-                        let mut hashes = g.hashes.clone();
-                        hashes.sort();
-                        hashes.dedup();
-                        ops.push(ReconcileOp::Remove {
-                            media_type: media_type.clone(),
-                            tmdb_id,
-                            hashes,
-                            leaving_since,
-                        });
-                    }
-                }
                 Action::AcquireEpisode { .. } => {} // no aired episodes in this view
             }
         }
     }
-    if listing_suspect {
-        ops.retain(|o| !matches!(o, ReconcileOp::Remove { .. }));
+    if !listing_suspect {
+        let listed: HashSet<TitleKey> = listers_by.keys().cloned().collect();
+        let kept = kept_titles(&records, &listed, &leaving, now, removal_delay_secs);
+        let due = titles_due(&listed, &leaving, now, removal_delay_secs);
+        ops.extend(
+            list_rule_removals(&records, &kept, &due, &present)
+                .into_iter()
+                .map(|removal| ReconcileOp::Remove {
+                    hash: removal.hash,
+                    due: removal.due,
+                }),
+        );
     }
     Ok(ops)
 }
@@ -3348,120 +3308,124 @@ pub(crate) async fn listing_is_suspect(store: &Store, torrents: &[Torrent]) -> b
     torrents.is_empty() && store.has_matches().await
 }
 
-/// Whether the title a reconcile run planned to remove is still due, read again just before its
-/// deletes: on no user's list, with the leaving time `leaving_since` the plan saw. The plan was made
-/// before the run's earlier removals, and a user may have put the title back meanwhile (which
-/// clears its leaving time) or another job may have started it leaving again. The lists are read
-/// through [`Store::list_snapshot`], which fails on any table or row it cannot read; a failed read
-/// counts as not due, and is logged at warn.
+/// Whether the torrent `hash` a reconcile run planned to remove is still due, read again just
+/// before its deletes. The plan was made before the run's earlier removals: a user may have put a
+/// title of the torrent back on a list meanwhile (which clears its leaving time), or another job
+/// may have started one leaving again. It is due while every title in `due`, the titles the plan
+/// found due, is still on no list with a leaving time whose delay has run out at `now`, and the
+/// list rule, over the records and lists read now and the run's listing `present`, still names the
+/// torrent ([`crate::keeping::list_rule_removals`]), so no title it holds is kept. The lists are
+/// read through [`Store::list_snapshot`] and the records through [`Store::try_all_torrents`], each
+/// of which fails on what it cannot read; a failed read counts as not due, and is logged at warn.
 async fn still_due_for_removal(
     store: &Store,
-    media_type: &MediaType,
-    tmdb_id: u64,
-    leaving_since: u64,
+    hash: &str,
+    due: &[crate::keeping::TitleKey],
+    present: &std::collections::HashSet<String>,
+    now: u64,
+    removal_delay_secs: u64,
 ) -> bool {
-    match store.list_snapshot().await {
-        Ok(lists) => {
-            let listed = lists
-                .entries
-                .iter()
-                .any(|e| &e.media_type == media_type && e.tmdb_id == tmdb_id);
-            let same_leaving = lists
-                .leaving
-                .iter()
-                .any(|(m, id, since)| m == media_type && *id == tmdb_id && *since == leaving_since);
-            !listed && same_leaving
-        }
+    use crate::keeping::{kept_titles, list_rule_removals, listed_and_leaving, titles_due};
+    let lists = match store.list_snapshot().await {
+        Ok(lists) => lists,
         Err(e) => {
             warn!(
-                "reconcile: the lists could not be read again before removing {:?} {} ({}); not removing it this run",
-                media_type, tmdb_id, e
+                "reconcile: the lists could not be read again before removing {} ({}); not removing it this run",
+                hash, e
             );
-            false
+            return false;
         }
+    };
+    let records = match store.try_all_torrents().await {
+        Ok(records) => records,
+        Err(e) => {
+            warn!(
+                "reconcile: the torrent records could not be read again before removing {} ({}); not removing it this run",
+                hash, e
+            );
+            return false;
+        }
+    };
+    let (listed, leaving) = listed_and_leaving(&lists);
+    let due_now = titles_due(&listed, &leaving, now, removal_delay_secs);
+    if !due.iter().all(|title| due_now.contains(title)) {
+        return false;
     }
+    let kept = kept_titles(&records, &listed, &leaving, now, removal_delay_secs);
+    list_rule_removals(&records, &kept, &due_now, present)
+        .iter()
+        .any(|removal| removal.hash.eq_ignore_ascii_case(hash))
 }
 
-/// Execute a `Remove`: delete every torrent of each owned hash from the provider (matched
-/// case-insensitively in `torrents` — a same-hash duplicate is deleted too, or the next scan would
-/// re-mirror it as a new copy of the title being removed) and drop its `owned` record,
-/// authoritative identification and selection slots. Once a hash's delete has succeeded it is
-/// recorded as removed now in the transaction that forgets its record
-/// (`Store::mark_removed_and_forget`), so the account mirror does not adopt it from a listing
-/// fetched before the delete or within its lag; a hash whose removal is deferred or whose delete
-/// fails is not recorded, and one whose write fails keeps its record for the next run. Errors are
-/// logged, not fatal. NO TMDB — unit-testable.
+/// Execute a `Remove`: delete the torrent `hash` from the provider, every listed torrent of it
+/// (matched case-insensitively in `torrents` — a same-hash duplicate is deleted too, or the next
+/// scan would record it again as a new torrent), and drop its record and the selection slots that
+/// name it. A torrent no longer in the account has nothing to delete, and only its record goes.
+/// Once the deletes have succeeded the hash is recorded as removed now in the transaction that
+/// forgets its record (`Store::mark_removed_and_forget`), so the scan does not record it again from
+/// a listing fetched before the delete or within its lag; a removal that is deferred or whose
+/// delete fails records nothing, and one whose write fails keeps its record for the next run.
+/// `due` names the titles the removal is for, in the log. Errors are logged, not fatal. NO TMDB —
+/// unit-testable.
 async fn execute_remove(
     provider: &Arc<dyn DebridProvider>,
     torrents: &[Torrent],
     store: &Store,
     read_activity: &Arc<crate::read_activity::ReadActivity>,
     idle_window: Duration,
-    tmdb_id: u64,
-    hashes: &[String],
+    hash: &str,
+    due: &[crate::keeping::TitleKey],
 ) {
-    // Nothing to remove: skip even the idle check.
-    if hashes.is_empty() {
-        return;
-    }
     // Idle-gate the destructive removal so a lifecycle removal never interrupts an active stream
     // (consistent with dedup/upgrade) — important in a multi-user household, where a title one
     // member is still watching from the library must not be pulled from under them.
-    // Library-wide: if anything is being read, defer. The owned record is left intact, so the next
+    // Library-wide: if anything is being read, defer. The record is left intact, so the next
     // reconcile tick re-derives and retries the removal once idle.
     if !read_activity.all_idle(idle_window).await {
         debug!(
-            "reconcile: library not idle — deferring removal of tmdb {} to a later tick",
-            tmdb_id
+            "reconcile: library not idle — deferring the removal of {} to a later tick",
+            hash
         );
         return;
     }
-    // NOTE: on a delete failure we keep the owned record so the next reconcile tick retries — leaving
-    // it intact means the Remove op is re-derived and the torrent is retried instead of being
-    // silently orphaned on the provider.
-    let mut removed = 0usize;
-    for hash in hashes {
-        let mut delete_failed = false;
-        for t in torrents
-            .iter()
-            .filter(|t| t.hash.eq_ignore_ascii_case(hash))
-        {
-            if let Err(e) = provider.delete_torrent(&t.id).await {
-                warn!(
-                    "reconcile: delete_torrent {} (tmdb {}) failed: {}; will retry next tick",
-                    t.id, tmdb_id, e
-                );
-                delete_failed = true;
-            }
-        }
-        if delete_failed {
-            continue; // leave the owned record so the next reconcile retries
-        }
-        // The torrent is gone: mark the hash removed and drop the owned record, its authoritative
-        // identification and every selection slot that still names the hash, in one transaction
-        // (a slot a concurrent upgrade swap moved to another copy meanwhile is kept). The account
-        // mirror therefore always finds the record or the mark, and never adopts the deleted copy
-        // from a listing fetched before now. On failure all of them stay, for the next run's retry.
-        if let Err(e) = store
-            .mark_removed_and_forget(hash.clone(), crate::now_unix_secs())
-            .await
-        {
+    // NOTE: on a delete failure we keep the record so the next reconcile tick retries — leaving it
+    // intact means the Remove op is re-derived and the torrent is retried instead of being silently
+    // orphaned on the provider.
+    let mut delete_failed = false;
+    for t in torrents
+        .iter()
+        .filter(|t| t.hash.eq_ignore_ascii_case(hash))
+    {
+        if let Err(e) = provider.delete_torrent(&t.id).await {
             warn!(
-                "reconcile: recording the removal of {} (tmdb {}) and dropping its owned record failed: {}; left for retry",
-                hash, tmdb_id, e
+                "reconcile: delete_torrent {} ({}) failed: {}; will retry next tick",
+                t.id, hash, e
             );
-            continue;
+            delete_failed = true;
         }
-        removed += 1;
     }
-    if removed > 0 {
-        info!(
-            "reconcile: removed tmdb {} ({} owned cop{})",
-            tmdb_id,
-            removed,
-            if removed == 1 { "y" } else { "ies" }
+    if delete_failed {
+        return;
+    }
+    // The torrent is gone: mark the hash removed and drop its record and every selection slot that
+    // still names the hash, in one transaction (a slot a concurrent upgrade swap moved to another
+    // copy meanwhile is kept). The scan therefore always finds the record or the mark, and never
+    // records the deleted torrent again from a listing fetched before now. On failure all of them
+    // stay, for the next run's retry.
+    if let Err(e) = store
+        .mark_removed_and_forget(hash.to_string(), crate::now_unix_secs())
+        .await
+    {
+        warn!(
+            "reconcile: recording the removal of {} and dropping its record failed: {}; left for retry",
+            hash, e
         );
+        return;
     }
+    info!(
+        "reconcile: removed {}, which held {:?} on no list past the removal delay",
+        hash, due
+    );
 }
 
 /// How one fetch of [`execute_acquire`] ended.
@@ -3584,8 +3548,9 @@ async fn start_leaving_if_unlisted_after_fetch(
     }
 }
 
-/// The reconcile job: fetch the listed movies the library lacks or has lost, and remove every
-/// copy of a title nobody has listed for `REMOVAL_DELAY_SECS` (from `run.config`). Idempotent —
+/// The reconcile job: fetch the listed movies the library lacks or has lost, and remove each
+/// torrent that holds a title nobody has listed for `REMOVAL_DELAY_SECS` (from `run.config`) and no
+/// title that is kept ([`plan_reconcile_ops`]). Idempotent —
 /// re-derives every decision from the store + provider listing each call. Until first-start setup
 /// is finished it returns at once. A listing that cannot be fetched ends the run without action; a
 /// removal waits for an idle library (`execute_remove`) and is retried on a later run.
@@ -3678,34 +3643,29 @@ pub async fn reconcile_wanted(
     let (removals, mut acquires): (Vec<ReconcileOp>, Vec<ReconcileOp>) = ops
         .into_iter()
         .partition(|o| matches!(o, ReconcileOp::Remove { .. }));
+    let present: std::collections::HashSet<String> = torrents
+        .iter()
+        .map(|t| t.hash.to_ascii_lowercase())
+        .collect();
     for op in removals {
         if switch_waits(run.gate, "reconcile") {
             return;
         }
-        let ReconcileOp::Remove {
-            media_type,
-            tmdb_id,
-            hashes,
-            leaving_since,
-        } = op
-        else {
+        let ReconcileOp::Remove { hash, due } = op else {
             continue;
         };
-        // The plan is older than this run's earlier removals: a title put back on a list since, or
-        // one whose lists cannot be read now, is not removed.
-        if !still_due_for_removal(store, &media_type, tmdb_id, leaving_since).await {
+        // The plan is older than this run's earlier removals: a torrent one of whose titles went
+        // back on a list since, or whose lists or records cannot be read now, is not removed.
+        if !still_due_for_removal(store, &hash, &due, &present, run.now, removal_delay_secs).await {
             debug!(
-                "reconcile: {:?} {} is no longer due for removal; skipping it this run",
-                media_type, tmdb_id
+                "reconcile: {} is no longer due for removal; skipping it this run",
+                hash
             );
             continue;
         }
         debug!(
-            "reconcile: {:?} {} is on no list and its removal delay has passed; removing {} cop{}",
-            media_type,
-            tmdb_id,
-            hashes.len(),
-            if hashes.len() == 1 { "y" } else { "ies" }
+            "reconcile: {} holds {:?}, on no list past the removal delay, and no title that is kept; removing it",
+            hash, due
         );
         execute_remove(
             provider,
@@ -3713,13 +3673,13 @@ pub async fn reconcile_wanted(
             store,
             read_activity,
             idle_window,
-            tmdb_id,
-            &hashes,
+            &hash,
+            &due,
         )
         .await;
-        // When that removal completed, the title has no owned record left: clear its leaving time
-        // and fetch misses now, before the next removal, so a copy the user adds back while the
-        // run goes on is not removed with it on the next run.
+        // When that removal completed, a title it held that no other torrent holds has no record
+        // left: clear its leaving time and fetch misses now, before the next removal, so a copy the
+        // user adds back while the run goes on is not removed with it on the next run.
         match store.clear_leaving_where_unowned().await {
             Ok(cleared) if !cleared.is_empty() => debug!(
                 "reconcile: {} title(s) removed this run no longer leaving",
@@ -3727,8 +3687,8 @@ pub async fn reconcile_wanted(
             ),
             Ok(_) => {}
             Err(e) => warn!(
-                "reconcile: clearing the leaving time of {:?} {} after its removal failed ({}); the next run clears it",
-                media_type, tmdb_id, e
+                "reconcile: clearing the leaving times after the removal of {} failed ({}); the next run clears them",
+                hash, e
             ),
         }
     }
@@ -3932,70 +3892,82 @@ pub(crate) async fn aired_episodes(
 /// a record covers nothing in [`group_owned_by_tmdb`], so the episode monitor plans every aired
 /// episode it holds, while `acquire` assumes it supplies any episode Torrentio lists it under and
 /// answers `Acquired` with that same pack, adding nothing. Remembering those answers (lowercased
-/// hash → episodes) lets the next runs count the episodes as covered instead of spending a scrape
-/// and a provider listing on each one every run. In memory: a restart asks once again. An entry
-/// goes once its copy is no longer a present `Verified` show record with an empty `provides`
-/// ([`Self::retain_valid`]).
+/// hash and the show's TMDB id → episodes) lets the next runs count the episodes as covered for
+/// that show instead of spending a scrape and a provider listing on each one every run; a torrent
+/// that holds two shows answers for each separately. In memory: a restart asks once again. An entry
+/// goes once the torrent's copy of the show is no longer a present `Verified` copy with an empty
+/// `provides` ([`Self::retain_valid`]).
 #[derive(Debug, Default)]
 pub struct AssumedCoverage {
-    by_hash: std::sync::Mutex<HashMap<String, std::collections::BTreeSet<(u32, u32)>>>,
+    by_copy: std::sync::Mutex<EpisodesByCopy>,
+}
+
+/// Episodes, by the lowercased hash of a torrent and the TMDB id of a show it holds.
+type EpisodesByCopy = HashMap<(String, u64), std::collections::BTreeSet<(u32, u32)>>;
+
+/// Whether the torrent `hash` holds a `Verified` copy of the show `tmdb_id` whose episodes are
+/// unknown (its `provides` is empty, rule 42 of the torrent-holds-files design).
+async fn show_copy_of_unknown_coverage(store: &Store, hash: &str, tmdb_id: u64) -> bool {
+    store
+        .get_torrent(hash.to_string())
+        .await
+        .and_then(|rec| rec.copy_of(MediaKind::Series, tmdb_id))
+        .is_some_and(|copy| copy.status == OwnedStatus::Verified && copy.provides.is_empty())
 }
 
 impl AssumedCoverage {
-    fn lock(
-        &self,
-    ) -> std::sync::MutexGuard<'_, HashMap<String, std::collections::BTreeSet<(u32, u32)>>> {
-        self.by_hash
+    fn lock(&self) -> std::sync::MutexGuard<'_, EpisodesByCopy> {
+        self.by_copy
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Remember that the copy `hash` was found to supply `episode`.
-    fn note(&self, hash: &str, episode: (u32, u32)) {
+    /// Remember that the torrent `hash` was found to supply `episode` of the show `tmdb_id`.
+    fn note(&self, hash: &str, tmdb_id: u64, episode: (u32, u32)) {
         self.lock()
-            .entry(hash.to_ascii_lowercase())
+            .entry((hash.to_ascii_lowercase(), tmdb_id))
             .or_default()
             .insert(episode);
     }
 
-    /// Drop every entry whose copy is absent from `present` (unless the listing is `suspect`, which
-    /// proves nothing), or whose record is gone, unsettled or now lists its episodes.
+    /// Drop every entry whose torrent is absent from `present` (unless the listing is `suspect`,
+    /// which proves nothing), or whose copy of the show is gone, unsettled or now lists its
+    /// episodes.
     async fn retain_valid(
         &self,
         store: &Store,
         present: &std::collections::HashSet<String>,
         suspect: bool,
     ) {
-        let hashes: Vec<String> = self.lock().keys().cloned().collect();
+        let copies: Vec<(String, u64)> = self.lock().keys().cloned().collect();
         let mut stale = Vec::new();
-        for hash in hashes {
+        for (hash, tmdb_id) in copies {
             let valid = (suspect || present.contains(&hash))
-                && store.get_owned(hash.clone()).await.is_some_and(|r| {
-                    r.request.kind == MediaKind::Series
-                        && r.status == OwnedStatus::Verified
-                        && r.provides.is_empty()
-                });
+                && show_copy_of_unknown_coverage(store, &hash, tmdb_id).await;
             if !valid {
-                stale.push(hash);
+                stale.push((hash, tmdb_id));
             }
         }
         let mut map = self.lock();
-        for hash in stale {
-            map.remove(&hash);
+        for copy in stale {
+            map.remove(&copy);
         }
     }
 
-    /// Count the remembered episodes as supplied by their copy in its show's group (`coverage` and
-    /// `owned_episodes`).
+    /// Count the remembered episodes as supplied by their torrent in its show's group (`coverage`
+    /// and `owned_episodes`).
     fn apply(&self, owned_by: &mut std::collections::BTreeMap<(MediaType, u64), OwnedGroup>) {
         let map = self.lock();
         if map.is_empty() {
             return;
         }
-        for g in owned_by.values_mut() {
+        for ((media_type, tmdb_id), g) in owned_by.iter_mut() {
+            if *media_type != MediaType::Show {
+                continue;
+            }
             let mut added = false;
             for c in &mut g.coverage {
-                if let Some(eps) = map.get(&c.hash) {
+                if let Some(eps) = map.get(&(c.hash.clone(), *tmdb_id)) {
                     c.episodes.extend(eps.iter().copied());
                     c.episodes.sort_unstable();
                     c.episodes.dedup();
@@ -4014,7 +3986,7 @@ impl AssumedCoverage {
 /// Assemble the episode monitor's per-show fetch list — PURE (no I/O), so the `TitleView` assembly
 /// and `reconcile_title` are unit-testable without a live TMDB (which `monitor_episodes` otherwise
 /// needs to fetch the aired set). `monitor_episodes` fetches the aired set, calls this, then
-/// fetches the returned episodes. The view has no leaving time, so it never plans a removal.
+/// fetches the returned episodes. It plans fetches only.
 ///
 /// Availability is per EPISODE: an episode counts as covered only while a record that supplies it
 /// is present in the listing or still `Pending` (`observe` owns it until it settles, and it may not
@@ -4055,7 +4027,6 @@ fn plan_episode_actions(
             (true, eps)
         };
         Owned {
-            hash: g.hashes.first().cloned().unwrap_or_default(),
             available,
             owned_episodes: g.owned_episodes.clone(),
             covered_episodes,
@@ -4067,11 +4038,8 @@ fn plan_episode_actions(
         listers: listers.to_vec(),
         owned,
         aired_episodes: aired.pairs.clone(),
-        leaving_since: None,
-        exempt_from_removal: false,
     };
-    // No leaving time: the view can only plan fetches, whatever the clock says.
-    reconcile_title(&view, 0, 0)
+    reconcile_title(&view)
 }
 
 /// Filter aired pairs to one season's episode numbers (sorted+deduped). PURE — used by the SP3
@@ -4400,18 +4368,15 @@ pub async fn monitor_episodes(
                     break;
                 }
                 // `Acquired` names an owned copy that is present and assumed to supply the
-                // episode. A settled one whose `provides` is empty covers nothing in the grouping,
-                // so remember the answer instead of asking again next run.
+                // episode. A settled copy of this show whose `provides` is empty covers nothing in
+                // the grouping, so remember the answer instead of asking again next run.
                 Some(crate::acquire::AcquireOutcome::Acquired(hash)) => {
-                    let unknown_coverage = store.get_owned(hash.clone()).await.is_some_and(|r| {
-                        r.status == OwnedStatus::Verified && r.provides.is_empty()
-                    });
-                    if unknown_coverage {
+                    if show_copy_of_unknown_coverage(store, hash, tmdb_id).await {
                         debug!(
                             "monitor_episodes: tmdb {} S{:02}E{:02} counted as supplied by {} (its episodes are unknown)",
                             tmdb_id, season, episode, hash
                         );
-                        assumed.note(hash, (season, episode));
+                        assumed.note(hash, tmdb_id, (season, episode));
                     }
                 }
                 Some(_) => {}
@@ -8703,8 +8668,11 @@ mod reconcile_wanted_tests {
         );
     }
 
-    /// Persist the scan loop's identification of each `(torrent id, hash)` as a single film.
+    /// Stand in for a scan tick's reading of each `(torrent id, hash)`: persist its identification
+    /// as a single film, and place the files of the hash's record, one file for each title it
+    /// holds, so the list rule can judge the torrent while it is in the account (rule 25).
     async fn identify(store: &Store, torrents: &[(&str, &str)]) {
+        read_files(store, torrents).await;
         let rows = torrents
             .iter()
             .map(|(id, hash)| {
@@ -8731,6 +8699,61 @@ mod reconcile_wanted_tests {
             })
             .collect();
         store.put_matches(rows).await.unwrap();
+    }
+
+    /// Place the files of the record of each `(torrent id, hash)` as the scan would: one file for
+    /// each title the record holds, a film's on the film, a show's on the episodes its record
+    /// supplies (beside the show when it supplies none), each with the record's quality.
+    async fn read_files(store: &Store, torrents: &[(&str, &str)]) {
+        use crate::torrents::{FileRecord, Files, Placement, TitleRef};
+        for (_, hash) in torrents {
+            store
+                .update_torrent(hash.to_string(), |rec| {
+                    let Files::Unread { episodes, quality } = rec.files.clone() else {
+                        return false;
+                    };
+                    let files = rec
+                        .titles
+                        .iter()
+                        .map(|t| FileRecord {
+                            path: format!("{}.mkv", t.tmdb_id),
+                            bytes: 800_000_000,
+                            placement: match t.kind {
+                                MediaKind::Movie => Placement::Film { tmdb_id: t.tmdb_id },
+                                MediaKind::Series if episodes.is_empty() => Placement::Nothing {
+                                    beside: Some(TitleRef {
+                                        kind: t.kind,
+                                        tmdb_id: t.tmdb_id,
+                                    }),
+                                },
+                                MediaKind::Series => Placement::Episodes {
+                                    tmdb_id: t.tmdb_id,
+                                    episodes: episodes.clone(),
+                                },
+                            },
+                            quality: quality.clone(),
+                        })
+                        .collect();
+                    rec.files = Files::Read(files);
+                    true
+                })
+                .await
+                .unwrap();
+        }
+    }
+
+    /// A settled torrent DMM fetched for `for_title` that holds `titles`, one file of each placed
+    /// on it.
+    fn fetched_set(
+        for_title: &crate::torrents::HeldTitle,
+        titles: Vec<crate::torrents::HeldTitle>,
+    ) -> crate::torrents::TorrentRecord {
+        use crate::torrents::fixtures::{fetched, film_file};
+        let files = titles
+            .iter()
+            .map(|t| film_file(&format!("{}.mkv", t.title), 8_000_000_000, t.tmdb_id))
+            .collect();
+        fetched(for_title, titles, files)
     }
 
     // ── group_listers_by_title ─────────────────────
@@ -9025,185 +9048,190 @@ mod reconcile_wanted_tests {
             plan_reconcile_ops(&store, &torrents, 100 + 604_800, 604_800)
                 .await
                 .unwrap(),
-            vec![ReconcileOp::Remove {
-                media_type: MediaType::Movie,
-                tmdb_id: 1,
-                hashes: vec!["eng".into(), "mir".into()],
-                leaving_since: 100,
-            }]
+            vec![
+                ReconcileOp::Remove {
+                    hash: "eng".into(),
+                    due: vec![(MediaType::Movie, 1)],
+                },
+                ReconcileOp::Remove {
+                    hash: "mir".into(),
+                    due: vec![(MediaType::Movie, 1)],
+                },
+            ]
         );
     }
 
+    /// Rules 22 and 24: a film on no list past its delay is held by its own torrent and by a set
+    /// DMM fetched for another film that is listed. Its own torrent goes; the set holds a kept
+    /// title, so it stays, and the film with it.
     #[tokio::test]
-    async fn plan_never_removes_a_title_that_has_a_multi_film_copy() {
+    async fn a_single_copy_of_a_due_film_goes_while_the_set_that_also_holds_it_stays() {
+        use crate::torrents::fixtures::film;
         let store = mem_store();
-        // A mirrored collection recorded as film 1's copy, beside a single-film copy of it.
-        for hash in ["col", "one"] {
-            store
-                .put_owned(hash.into(), owned_record(1, MediaKind::Movie, mirror()))
-                .await
-                .unwrap();
-        }
-        let video = |path: &str| crate::rd_client::TorrentFile {
-            id: 0,
-            path: path.into(),
-            bytes: 800_000_000,
-            selected: 1,
-        };
+        let skyfall = film(37724, "Skyfall", "2012");
+        let quantum = film(10764, "Quantum of Solace", "2008");
         store
-            .put_matches(vec![(
-                "tcol".into(),
-                crate::rd_client::TorrentInfo {
-                    id: "tcol".into(),
-                    hash: "COL".into(),
-                    files: vec![
-                        video("Film.One.2001.1080p.mkv"),
-                        video("Film.Two.2002.1080p.mkv"),
-                    ],
-                    ..Default::default()
-                },
-                MediaMetadata {
-                    title: "Film One".into(),
-                    year: None,
-                    media_type: MediaType::Movie,
-                    external_id: Some("tmdb:1".into()),
-                },
-            )])
-            .await
-            .unwrap();
-        identify(&store, &[("tone", "one")]).await;
-        leaving(&store, (MediaType::Movie, 1), 100).await;
-        let torrents = vec![torrent("tcol", "col"), torrent("tone", "one")];
-        assert!(plan_reconcile_ops(&store, &torrents, 10_000_000, 604_800)
-            .await
-            .unwrap()
-            .is_empty());
-
-        // Without the collection's identification, while its torrent is still listed, nobody can
-        // tell whether it holds several films: the title is kept.
-        store.remove_matches(vec!["tcol".into()]).await.unwrap();
-        assert!(plan_reconcile_ops(&store, &torrents, 10_000_000, 604_800)
-            .await
-            .unwrap()
-            .is_empty());
-
-        // Gone from the listing as well, it can't be deleted and doesn't count: the title is
-        // removed, both records.
-        assert_eq!(
-            plan_reconcile_ops(&store, &[torrent("tone", "one")], 10_000_000, 604_800)
-                .await
-                .unwrap(),
-            vec![ReconcileOp::Remove {
-                media_type: MediaType::Movie,
-                tmdb_id: 1,
-                hashes: vec!["col".into(), "one".into()],
-                leaving_since: 100,
-            }]
-        );
-    }
-
-    /// A listed copy the scan loop hasn't identified yet may be a multi-film torrent, so its title
-    /// is not removed on this run; once the copy is identified as a single film, it is.
-    #[tokio::test]
-    async fn plan_keeps_a_title_while_a_listed_copy_is_unidentified() {
-        let store = mem_store();
-        store
-            .put_owned("new".into(), owned_record(5, MediaKind::Movie, mirror()))
-            .await
-            .unwrap();
-        leaving(&store, (MediaType::Movie, 5), 0).await;
-        let torrents = vec![torrent("tnew", "NEW")];
-        assert!(plan_reconcile_ops(&store, &torrents, 10_000_000, 604_800)
-            .await
-            .unwrap()
-            .is_empty());
-        identify(&store, &[("tnew", "NEW")]).await;
-        assert_eq!(
-            plan_reconcile_ops(&store, &torrents, 10_000_000, 604_800)
-                .await
-                .unwrap(),
-            vec![ReconcileOp::Remove {
-                media_type: MediaType::Movie,
-                tmdb_id: 5,
-                hashes: vec!["new".into()],
-                leaving_since: 0,
-            }]
-        );
-    }
-
-    /// The identification the removal waits for (above) is the scan tick's to store: a tick stores
-    /// the engine's own listed copy from the metadata the engine recorded when it added it, with no
-    /// TMDB search, so once the title has been leaving past its delay the next plan removes it. The
-    /// live watchlist test runs no scan tick and writes that identification itself; this is the
-    /// hand-off it stands in for.
-    #[tokio::test]
-    async fn a_scan_tick_identifies_an_engine_copy_so_its_leaving_title_is_removed() {
-        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
-        let store = mem_store();
-        let mut record = owned_record(5, MediaKind::Movie, Origin::Fetched);
-        record.status = OwnedStatus::Verified;
-        store.put_owned("h5".into(), record).await.unwrap();
-        // `acquire` records the copy's identification when it adds it.
-        store
-            .put_authoritative(
-                "h5".into(),
-                MediaMetadata {
-                    title: "Film".into(),
-                    year: Some("2001".into()),
-                    media_type: MediaType::Movie,
-                    external_id: Some("tmdb:5".into()),
-                },
+            .put_torrent(
+                "single".into(),
+                fetched_set(&skyfall, vec![skyfall.clone()]),
             )
             .await
             .unwrap();
-        let file = "Film.2001.1080p.BluRay.mkv";
-        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
-            torrents: vec![torrent("t5", "h5")],
-            torrent_info_by_id: HashMap::from([(
-                "t5".to_string(),
-                crate::rd_client::TorrentInfo {
-                    id: "t5".into(),
-                    hash: "h5".into(),
-                    filename: file.into(),
-                    status: "downloaded".into(),
-                    files: vec![crate::rd_client::TorrentFile {
-                        id: 0,
-                        path: file.into(),
-                        bytes: 2_000_000_000,
-                        selected: 1,
-                    }],
-                    ..Default::default()
-                },
-            )]),
-            ..Default::default()
-        });
-        let app = super::test_support::test_app(store.clone(), provider, None, false).await;
-        assert!(store.load_all_matches().await.is_empty());
-
-        let mut state = ScanState::new(HashMap::new());
-        assert!(matches!(
-            scan_tick(&app, &mut state, &mut shutdown).await,
-            TickEnd::Done(_)
-        ));
-        assert!(
-            store
-                .load_all_matches()
-                .await
-                .values()
-                .any(|(info, _)| info.hash.eq_ignore_ascii_case("h5")),
-            "the tick stores the engine copy's identification"
-        );
-        leaving(&store, (MediaType::Movie, 5), 0).await;
+        store
+            .put_torrent(
+                "set".into(),
+                fetched_set(&quantum, vec![quantum.clone(), skyfall]),
+            )
+            .await
+            .unwrap();
+        list(&store, "u1", MediaType::Movie, 10764, EntryOrigin::Ui, 5).await;
+        leaving(&store, (MediaType::Movie, 37724), 100).await;
+        let torrents = vec![torrent("t1", "single"), torrent("t2", "set")];
         assert_eq!(
-            plan_reconcile_ops(&store, &[torrent("t5", "h5")], 10_000_000, 604_800)
+            plan_reconcile_ops(&store, &torrents, 100 + 604_800, 604_800)
                 .await
                 .unwrap(),
             vec![ReconcileOp::Remove {
-                media_type: MediaType::Movie,
-                tmdb_id: 5,
-                hashes: vec!["h5".into()],
-                leaving_since: 0,
+                hash: "single".into(),
+                due: vec![(MediaType::Movie, 37724)],
             }]
+        );
+    }
+
+    /// Rules 24 and 27: a set DMM fetched for one film holds two more that only came along, on no
+    /// list and with no leaving time. They keep nothing, so the set goes with the film it was
+    /// fetched for once that film's delay has run out.
+    #[tokio::test]
+    async fn a_set_fetched_for_one_film_goes_with_that_film_whatever_else_it_holds() {
+        use crate::torrents::fixtures::film;
+        let store = mem_store();
+        let skyfall = film(37724, "Skyfall", "2012");
+        let titles = vec![
+            skyfall.clone(),
+            film(10764, "Quantum of Solace", "2008"),
+            film(206647, "Spectre", "2015"),
+        ];
+        store
+            .put_torrent("set".into(), fetched_set(&skyfall, titles))
+            .await
+            .unwrap();
+        leaving(&store, (MediaType::Movie, 37724), 100).await;
+        let torrents = vec![torrent("t1", "set")];
+        assert!(
+            plan_reconcile_ops(&store, &torrents, 100 + 604_799, 604_800)
+                .await
+                .unwrap()
+                .is_empty(),
+            "inside the delay"
+        );
+        assert_eq!(
+            plan_reconcile_ops(&store, &torrents, 100 + 604_800, 604_800)
+                .await
+                .unwrap(),
+            vec![ReconcileOp::Remove {
+                hash: "set".into(),
+                due: vec![(MediaType::Movie, 37724)],
+            }]
+        );
+    }
+
+    /// Rule 32: a listed film whose only copy sits in a set DMM fetched for another film is in the
+    /// library, so it is not fetched.
+    #[tokio::test]
+    async fn a_film_held_inside_another_titles_torrent_is_not_fetched() {
+        use crate::torrents::fixtures::film;
+        let store = mem_store();
+        let skyfall = film(37724, "Skyfall", "2012");
+        store
+            .put_torrent(
+                "set".into(),
+                fetched_set(
+                    &skyfall,
+                    vec![skyfall.clone(), film(10764, "Quantum of Solace", "2008")],
+                ),
+            )
+            .await
+            .unwrap();
+        list(&store, "u1", MediaType::Movie, 10764, EntryOrigin::Ui, 5).await;
+        assert_eq!(
+            plan_reconcile_ops(&store, &[torrent("t1", "set")], 100, 604_800)
+                .await
+                .unwrap(),
+            vec![]
+        );
+        assert!(
+            matches!(
+                plan_reconcile_ops(&store, &[], 100, 604_800)
+                    .await
+                    .unwrap()
+                    .as_slice(),
+                [ReconcileOp::Acquire { tmdb_id: 10764, .. }]
+            ),
+            "with the set gone from the account, the film is fetched again"
+        );
+    }
+
+    /// Review focus 5: a torrent whose files DMM has not read yet holds its title meanwhile. The
+    /// title is in the library, so it is not fetched again while it is listed, and the list rule
+    /// leaves the torrent alone while it is in the account. Once the torrent is gone, the title's
+    /// removal forgets the record.
+    #[tokio::test]
+    async fn a_title_whose_files_are_unread_is_in_the_library_and_is_not_fetched_again() {
+        let store = mem_store();
+        store
+            .put_owned(
+                "unread".into(),
+                owned_record(27205, MediaKind::Movie, Origin::Fetched),
+            )
+            .await
+            .unwrap();
+        assert!(!store
+            .get_torrent("unread".into())
+            .await
+            .unwrap()
+            .files_read());
+        list(&store, "u1", MediaType::Movie, 27205, EntryOrigin::Ui, 5).await;
+        let torrents = vec![torrent("t1", "unread")];
+        assert_eq!(
+            plan_reconcile_ops(&store, &torrents, 100, 604_800)
+                .await
+                .unwrap(),
+            vec![],
+            "listed and in the library: nothing to fetch"
+        );
+
+        store
+            .apply_list_changes(
+                vec![ListChange::Remove {
+                    user_id: "u1".into(),
+                    media_type: MediaType::Movie,
+                    tmdb_id: 27205,
+                    reason: crate::watchlist::LeftReason::Removed,
+                }],
+                100,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.all_leaving().await,
+            vec![(MediaType::Movie, 27205, 100)]
+        );
+        assert_eq!(
+            plan_reconcile_ops(&store, &torrents, 100 + 604_800, 604_800)
+                .await
+                .unwrap(),
+            vec![],
+            "due, but in the account with its files unread"
+        );
+        assert_eq!(
+            plan_reconcile_ops(&store, &[], 100 + 604_800, 604_800)
+                .await
+                .unwrap(),
+            vec![ReconcileOp::Remove {
+                hash: "unread".into(),
+                due: vec![(MediaType::Movie, 27205)],
+            }],
+            "gone from the account: its record goes"
         );
     }
 
@@ -9232,84 +9260,32 @@ mod reconcile_wanted_tests {
                 .await
                 .unwrap(),
             vec![ReconcileOp::Remove {
-                media_type: MediaType::Show,
-                tmdb_id: 11,
-                hashes: vec!["gone".into()],
-                leaving_since: 0,
+                hash: "gone".into(),
+                due: vec![(MediaType::Show, 11)],
             }],
             "the listed show is kept, and its episodes are the monitor's"
         );
     }
 
-    /// A season pack holds several large video files, as a collection of films does, but the
-    /// collection rule keeps only movie titles. A show on no list whose only copy is a pack of two
-    /// 1.5 GB episodes is removed once its delay has passed; a movie whose copy holds two
-    /// film-sized files is still kept.
+    /// A show on no list whose only copy is a season pack is removed once its delay has passed, as
+    /// is any torrent that holds a due title and no kept one (rule 24).
     #[tokio::test]
-    async fn plan_removes_an_unlisted_show_held_as_a_pack_and_keeps_a_movie_collection() {
+    async fn plan_removes_an_unlisted_show_held_as_a_pack() {
         let store = mem_store();
         let mut pack = owned_record(12, MediaKind::Series, mirror());
         pack.provides = vec![(1, 1), (1, 2)];
         store.put_owned("pack".into(), pack).await.unwrap();
-        store
-            .put_owned("col".into(), owned_record(13, MediaKind::Movie, mirror()))
-            .await
-            .unwrap();
-        let video = |path: &str| crate::rd_client::TorrentFile {
-            id: 0,
-            path: path.into(),
-            bytes: 1_500_000_000,
-            selected: 1,
-        };
-        let pack_info = crate::rd_client::TorrentInfo {
-            id: "tpack".into(),
-            hash: "pack".into(),
-            files: vec![
-                video("Show.S01E01.1080p.mkv"),
-                video("Show.S01E02.1080p.mkv"),
-            ],
-            ..Default::default()
-        };
-        let col_info = crate::rd_client::TorrentInfo {
-            id: "tcol".into(),
-            hash: "col".into(),
-            files: vec![
-                video("Film.One.2001.1080p.mkv"),
-                video("Film.Two.2002.1080p.mkv"),
-            ],
-            ..Default::default()
-        };
-        assert!(is_multi_feature_collection(&pack_info));
-        let meta = |title: &str, media_type: MediaType, id: u64| MediaMetadata {
-            title: title.into(),
-            year: None,
-            media_type,
-            external_id: Some(format!("tmdb:{id}")),
-        };
-        store
-            .put_matches(vec![
-                ("tpack".into(), pack_info, meta("Show", MediaType::Show, 12)),
-                (
-                    "tcol".into(),
-                    col_info,
-                    meta("Film One", MediaType::Movie, 13),
-                ),
-            ])
-            .await
-            .unwrap();
+        read_files(&store, &[("tpack", "pack")]).await;
         leaving(&store, (MediaType::Show, 12), 100).await;
-        leaving(&store, (MediaType::Movie, 13), 100).await;
-        let torrents = vec![torrent("tpack", "pack"), torrent("tcol", "col")];
+        let torrents = vec![torrent("tpack", "pack")];
 
         assert_eq!(
             plan_reconcile_ops(&store, &torrents, 100 + 604_800, 604_800)
                 .await
                 .unwrap(),
             vec![ReconcileOp::Remove {
-                media_type: MediaType::Show,
-                tmdb_id: 12,
-                hashes: vec!["pack".into()],
-                leaving_since: 100,
+                hash: "pack".into(),
+                due: vec![(MediaType::Show, 12)],
             }]
         );
     }
@@ -9416,7 +9392,7 @@ mod reconcile_wanted_tests {
         );
         assert!(
             ops.iter()
-                .any(|o| matches!(o, ReconcileOp::Remove { tmdb_id: 603, .. })),
+                .any(|o| matches!(o, ReconcileOp::Remove { hash, .. } if hash == "old")),
             "and removes the unlisted one: {ops:?}"
         );
     }
@@ -9760,8 +9736,8 @@ mod reconcile_wanted_tests {
         );
 
         let assumed = AssumedCoverage::default();
-        assumed.note("HPACK", (1, 1));
-        assumed.note("hpack", (1, 2));
+        assumed.note("HPACK", 100, (1, 1));
+        assumed.note("hpack", 100, (1, 2));
         assumed.retain_valid(&store, &present, false).await;
         let mut owned_by = group_owned_by_tmdb(&store).await;
         assumed.apply(&mut owned_by);
@@ -9775,13 +9751,55 @@ mod reconcile_wanted_tests {
         assert!(assumed.lock().is_empty());
 
         // Its episodes now known: the record speaks for itself.
-        assumed.note("hpack", (1, 1));
+        assumed.note("hpack", 100, (1, 1));
         store
             .set_provides_if_empty("hpack".into(), vec![(1, 1), (1, 2)])
             .await
             .unwrap();
         assumed.retain_valid(&store, &present, false).await;
         assert!(assumed.lock().is_empty());
+    }
+
+    /// A torrent that holds two shows, each of unknown coverage (rule 42). The episode `acquire`
+    /// found it to supply for one show counts as covered for that show only, and the remembered
+    /// answer is judged by the torrent's copy of that show.
+    #[tokio::test]
+    async fn an_episode_assumed_supplied_by_a_set_counts_for_its_own_show_only() {
+        use crate::torrents::fixtures::{added_directly, beside, show};
+        let store = mem_store();
+        store
+            .put_torrent(
+                "hset".into(),
+                added_directly(
+                    vec![show(100, "One", "2001"), show(200, "Two", "2002")],
+                    vec![
+                        beside("One/Special.mkv", 900_000_000, MediaKind::Series, 100),
+                        beside("Two/Special.mkv", 900_000_000, MediaKind::Series, 200),
+                    ],
+                ),
+            )
+            .await
+            .unwrap();
+        let listers = [lister("alice", &[])];
+        let present = present(&["hset"]);
+        let aired = complete(&[(1, 1), (1, 2)]);
+        let assumed = AssumedCoverage::default();
+        assumed.note("hset", 100, (1, 1));
+        assumed.retain_valid(&store, &present, false).await;
+        let mut owned_by = group_owned_by_tmdb(&store).await;
+        assumed.apply(&mut owned_by);
+        let acquires = |tmdb_id: u64| {
+            plan_episode_actions(
+                tmdb_id,
+                &listers,
+                owned_by.get(&(MediaType::Show, tmdb_id)),
+                &present,
+                &aired,
+                false,
+            )
+        };
+        assert_eq!(acquires(100), episodes(100, &[(1, 2)]));
+        assert_eq!(acquires(200), episodes(200, &[(1, 1), (1, 2)]));
     }
 
     // ── execute_remove (mem Store + MockProvider) ─────────────────────────────
@@ -9849,8 +9867,8 @@ mod reconcile_wanted_tests {
             &store,
             &idle,
             Duration::from_secs(300),
-            27205,
-            &["h1".to_string()],
+            "h1",
+            &[(MediaType::Movie, 27205)],
         )
         .await;
         assert!(store.get_owned("h1".into()).await.is_none());
@@ -9903,8 +9921,8 @@ mod reconcile_wanted_tests {
             &store,
             &activity,
             Duration::from_secs(300),
-            27205,
-            &["h1".to_string()],
+            "h1",
+            &[(MediaType::Movie, 27205)],
         )
         .await;
         assert!(
@@ -9952,8 +9970,8 @@ mod reconcile_wanted_tests {
             &store,
             &fresh,
             Duration::from_secs(300),
-            27205,
-            &["h1".to_string()],
+            "h1",
+            &[(MediaType::Movie, 27205)],
         )
         .await;
         assert!(
@@ -9989,8 +10007,8 @@ mod reconcile_wanted_tests {
             &store,
             &idle,
             Duration::from_secs(300),
-            27205,
-            &["h1".to_string()],
+            "h1",
+            &[(MediaType::Movie, 27205)],
         )
         .await;
         assert_eq!(
@@ -10047,8 +10065,8 @@ mod reconcile_wanted_tests {
             &store,
             &idle,
             Duration::from_secs(300),
-            27205,
-            &["h1".to_string()],
+            "h1",
+            &[(MediaType::Movie, 27205)],
         )
         .await;
         assert_eq!(
@@ -10099,8 +10117,8 @@ mod reconcile_wanted_tests {
             &store,
             &idle,
             Duration::from_secs(300),
-            27205,
-            &["h1".to_string()],
+            "h1",
+            &[(MediaType::Movie, 27205)],
         )
         .await;
         assert!(
@@ -10368,6 +10386,326 @@ mod reconcile_wanted_tests {
         assert!(store.get_owned("bbb".into()).await.is_some());
         assert!(store.all_leaving().await.is_empty());
         assert_eq!(store.all_list_entries().await.len(), 1);
+    }
+
+    /// One run plans two removals: a film's own torrent, and a set fetched for another film that
+    /// also holds a film which only came along. While the run deletes the first, a user lists the
+    /// film that came along. The set now holds a kept title, so the run does not delete it, though
+    /// the film it was fetched for is still due.
+    #[tokio::test]
+    async fn a_removal_is_called_off_when_a_title_of_the_torrent_went_back_on_a_list_meanwhile() {
+        use crate::torrents::fixtures::film;
+        let store = mem_store();
+        let skyfall = film(37724, "Skyfall", "2012");
+        let spectre = film(206647, "Spectre", "2015");
+        store
+            .put_torrent("aaa".into(), fetched_set(&skyfall, vec![skyfall.clone()]))
+            .await
+            .unwrap();
+        store
+            .put_torrent(
+                "set".into(),
+                fetched_set(
+                    &spectre,
+                    vec![spectre.clone(), film(10764, "Quantum of Solace", "2008")],
+                ),
+            )
+            .await
+            .unwrap();
+        leaving(&store, (MediaType::Movie, 37724), 1_000).await;
+        leaving(&store, (MediaType::Movie, 206647), 1_000).await;
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let listed_meanwhile = ListChange::Add(ListEntry {
+            user_id: "u1".into(),
+            media_type: MediaType::Movie,
+            tmdb_id: 10764,
+            added_at: 2_000,
+            origin: EntryOrigin::Ui,
+            keep_forever: false,
+            counts_from: None,
+        });
+        let provider: Arc<dyn DebridProvider> = Arc::new(ListsChangeOnDelete {
+            inner: MockProvider {
+                torrents: vec![torrent("t1", "aaa"), torrent("t2", "set")],
+                deleted: deleted.clone(),
+                ..Default::default()
+            },
+            store: store.clone(),
+            changes: std::sync::Mutex::new(Some(vec![listed_meanwhile])),
+        });
+        let tmdb = Arc::new(crate::tmdb_client::TmdbClient::offline().await);
+        let engine = super::test_support::test_engine(
+            provider.clone(),
+            store.clone(),
+            Arc::new(crate::scraper::MockScraper::default()),
+            None,
+            tmdb.clone(),
+        )
+        .await;
+        let idle = Arc::new(crate::read_activity::ReadActivity::without_startup_grace());
+        let run = WatchlistRun {
+            now: 1_000 + 604_800,
+            config: &super::test_support::default_config(),
+            gate: &crate::account_move::RunGate::default(),
+        };
+        assert_eq!(
+            plan_reconcile_ops(
+                &store,
+                &provider.get_torrents().await.unwrap(),
+                run.now,
+                604_800
+            )
+            .await
+            .unwrap(),
+            vec![
+                ReconcileOp::Remove {
+                    hash: "aaa".into(),
+                    due: vec![(MediaType::Movie, 37724)],
+                },
+                ReconcileOp::Remove {
+                    hash: "set".into(),
+                    due: vec![(MediaType::Movie, 206647)],
+                },
+            ],
+            "both are due when the run plans"
+        );
+
+        reconcile_wanted(
+            &engine,
+            &provider,
+            &tmdb,
+            &store,
+            &idle,
+            Duration::from_secs(300),
+            run,
+        )
+        .await;
+
+        assert_eq!(deleted.lock().unwrap().as_slice(), &["t1".to_string()]);
+        assert!(store.get_torrent("aaa".into()).await.is_none());
+        assert!(store.get_torrent("set".into()).await.is_some());
+        assert_eq!(
+            store.all_leaving().await,
+            vec![(MediaType::Movie, 206647, 1_000)],
+            "Spectre is still leaving, and stays while the set is kept for Quantum of Solace"
+        );
+    }
+
+    /// One run plans two removals. While it deletes the first, a user puts the second film back on
+    /// a list and takes it off again, which starts its delay afresh. The run does not delete the
+    /// second torrent: its film is no longer due.
+    #[tokio::test]
+    async fn a_title_put_back_and_taken_off_again_during_the_run_is_not_removed() {
+        let store = mem_store();
+        for (hash, id) in [("aaa", 1), ("bbb", 2)] {
+            store
+                .put_owned(hash.into(), owned_record(id, MediaKind::Movie, mirror()))
+                .await
+                .unwrap();
+            leaving(&store, (MediaType::Movie, id), 1_000).await;
+        }
+        identify(&store, &[("t1", "aaa"), ("t2", "bbb")]).await;
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let back_and_off = vec![
+            ListChange::Add(ListEntry {
+                user_id: "u1".into(),
+                media_type: MediaType::Movie,
+                tmdb_id: 2,
+                added_at: 2_000,
+                origin: EntryOrigin::Ui,
+                keep_forever: false,
+                counts_from: None,
+            }),
+            ListChange::Remove {
+                user_id: "u1".into(),
+                media_type: MediaType::Movie,
+                tmdb_id: 2,
+                reason: crate::watchlist::LeftReason::Removed,
+            },
+        ];
+        let provider: Arc<dyn DebridProvider> = Arc::new(ListsChangeOnDelete {
+            inner: MockProvider {
+                torrents: vec![torrent("t1", "aaa"), torrent("t2", "bbb")],
+                deleted: deleted.clone(),
+                ..Default::default()
+            },
+            store: store.clone(),
+            changes: std::sync::Mutex::new(Some(back_and_off)),
+        });
+        let tmdb = Arc::new(crate::tmdb_client::TmdbClient::offline().await);
+        let engine = super::test_support::test_engine(
+            provider.clone(),
+            store.clone(),
+            Arc::new(crate::scraper::MockScraper::default()),
+            None,
+            tmdb.clone(),
+        )
+        .await;
+        let idle = Arc::new(crate::read_activity::ReadActivity::without_startup_grace());
+        let run = WatchlistRun {
+            now: 1_000 + 604_800,
+            config: &super::test_support::default_config(),
+            gate: &crate::account_move::RunGate::default(),
+        };
+        assert_eq!(
+            plan_reconcile_ops(
+                &store,
+                &provider.get_torrents().await.unwrap(),
+                run.now,
+                604_800
+            )
+            .await
+            .unwrap()
+            .len(),
+            2,
+            "both are due when the run plans"
+        );
+
+        reconcile_wanted(
+            &engine,
+            &provider,
+            &tmdb,
+            &store,
+            &idle,
+            Duration::from_secs(300),
+            run,
+        )
+        .await;
+
+        assert_eq!(deleted.lock().unwrap().as_slice(), &["t1".to_string()]);
+        assert!(store.get_owned("bbb".into()).await.is_some());
+        assert_eq!(
+            store.all_leaving().await,
+            vec![(MediaType::Movie, 2, 2_000)],
+            "film 2 is leaving again, from when it came off"
+        );
+    }
+
+    /// A provider over `inner` whose first `delete_torrent` makes the torrent records unreadable
+    /// before it deletes.
+    struct RecordsUnreadableOnDelete {
+        inner: MockProvider,
+        store: Store,
+        broken: std::sync::atomic::AtomicBool,
+    }
+
+    impl std::fmt::Debug for RecordsUnreadableOnDelete {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("RecordsUnreadableOnDelete")
+                .finish_non_exhaustive()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DebridProvider for RecordsUnreadableOnDelete {
+        fn name(&self) -> &'static str {
+            "records-unreadable-on-delete"
+        }
+        async fn get_torrents(&self) -> Result<Vec<Torrent>, reqwest::Error> {
+            self.inner.get_torrents().await
+        }
+        async fn get_torrent_info(
+            &self,
+            id: &str,
+        ) -> Result<crate::rd_client::TorrentInfo, reqwest::Error> {
+            self.inner.get_torrent_info(id).await
+        }
+        async fn add_magnet(
+            &self,
+            magnet: &str,
+        ) -> Result<crate::rd_client::AddMagnetResponse, reqwest::Error> {
+            self.inner.add_magnet(magnet).await
+        }
+        async fn select_files(&self, t: &str, f: &str) -> Result<(), reqwest::Error> {
+            self.inner.select_files(t, f).await
+        }
+        async fn delete_torrent(&self, id: &str) -> Result<(), reqwest::Error> {
+            if !self.broken.swap(true, Ordering::SeqCst) {
+                self.store
+                    .make_setup_table_unreadable(crate::store::SetupTable::Owned);
+            }
+            self.inner.delete_torrent(id).await
+        }
+        async fn resolve_url(
+            &self,
+            l: &crate::provider::FileLocator,
+        ) -> Result<String, crate::error::AppError> {
+            self.inner.resolve_url(l).await
+        }
+        async fn invalidate(&self, l: &crate::provider::FileLocator) {
+            self.inner.invalidate(l).await
+        }
+    }
+
+    /// When the torrent records cannot be read again before a torrent's deletes, the torrent is
+    /// skipped: a table that cannot be read after the run's first delete stops every later
+    /// removal of the run.
+    #[tokio::test]
+    async fn a_failed_read_of_the_records_before_a_removal_removes_nothing() {
+        let store = mem_store();
+        for (hash, id) in [("aaa", 1), ("bbb", 2)] {
+            store
+                .put_owned(hash.into(), owned_record(id, MediaKind::Movie, mirror()))
+                .await
+                .unwrap();
+            leaving(&store, (MediaType::Movie, id), 1_000).await;
+        }
+        identify(&store, &[("t1", "aaa"), ("t2", "bbb")]).await;
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let provider: Arc<dyn DebridProvider> = Arc::new(RecordsUnreadableOnDelete {
+            inner: MockProvider {
+                torrents: vec![torrent("t1", "aaa"), torrent("t2", "bbb")],
+                deleted: deleted.clone(),
+                ..Default::default()
+            },
+            store: store.clone(),
+            broken: std::sync::atomic::AtomicBool::new(false),
+        });
+        let tmdb = Arc::new(crate::tmdb_client::TmdbClient::offline().await);
+        let engine = super::test_support::test_engine(
+            provider.clone(),
+            store.clone(),
+            Arc::new(crate::scraper::MockScraper::default()),
+            None,
+            tmdb.clone(),
+        )
+        .await;
+        let idle = Arc::new(crate::read_activity::ReadActivity::without_startup_grace());
+        let run = WatchlistRun {
+            now: 1_000 + 604_800,
+            config: &super::test_support::default_config(),
+            gate: &crate::account_move::RunGate::default(),
+        };
+        assert_eq!(
+            plan_reconcile_ops(
+                &store,
+                &provider.get_torrents().await.unwrap(),
+                run.now,
+                604_800
+            )
+            .await
+            .unwrap()
+            .len(),
+            2,
+            "both are due when the run plans"
+        );
+
+        reconcile_wanted(
+            &engine,
+            &provider,
+            &tmdb,
+            &store,
+            &idle,
+            Duration::from_secs(300),
+            run,
+        )
+        .await;
+
+        assert_eq!(
+            deleted.lock().unwrap().as_slice(),
+            &["t1".to_string()],
+            "the second torrent is not deleted"
+        );
     }
 
     /// When the lists cannot be read again before a title's deletes, the title is skipped: a row
@@ -11295,8 +11633,8 @@ mod reconcile_wanted_tests {
                 &store,
                 &idle,
                 Duration::from_secs(300),
-                1,
-                &["aaa".to_string()],
+                "aaa",
+                &[(MediaType::Movie, 1)],
             )
             .await;
 
@@ -13432,8 +13770,8 @@ mod dedup_owned_tests {
             &store,
             &idle,
             Duration::from_secs(300),
-            27205,
-            &["worse".to_string()],
+            "worse",
+            &[(MediaType::Movie, 27205)],
         )
         .await;
         assert!(store.get_owned("worse".into()).await.is_none(), "removed");
@@ -16920,6 +17258,19 @@ mod scan_tick_tests {
             .unwrap();
         store
             .put_owned("h7".into(), movie_record(7, OwnedStatus::Verified, 1080))
+            .await
+            .unwrap();
+        // Its files are read: the list rule leaves a torrent in the account whose files are unread.
+        store
+            .update_torrent("h7".into(), |rec| {
+                rec.files =
+                    crate::torrents::Files::Read(vec![crate::torrents::fixtures::film_file(
+                        "Film.Seven.2001.mkv",
+                        1,
+                        7,
+                    )]);
+                true
+            })
             .await
             .unwrap();
         store

@@ -54,9 +54,11 @@ A movie entry is removed when `movie_entry_finished` holds for it and it is not 
 Watch rows for unknown users are ignored, and the changes come back sorted by user id, media type and TMDB id.
 
 Two functions apply the rules to the store.
-`maintain_lists` reads the users, entries, left records and watch state, and applies what `plan_list_changes` returns over the owned titles (`tasks::try_group_owned_by_tmdb`).
-When the owned records cannot be read it returns the error and writes nothing, so an unread library never reads as an empty one.
-It then runs the safety net, which reads the entries and leaving times again and gives every owned title that is on no list and has no leaving time to the designated user.
+`maintain_lists` reads the users, entries, left records and watch state, and applies what `plan_list_changes` returns over the titles in the library: every title a counting torrent record holds (`Store::try_all_torrents`).
+When the records cannot be read it returns the error and writes nothing, so an unread library never reads as an empty one.
+It then runs the safety net, which reads the entries and leaving times again and gives the designated user exactly the titles `keeping::waiting_for_the_designated_user` names: those on no list and with no leaving time that a torrent added directly holds, or that a torrent DMM fetched was fetched for (rule 26 of the torrent-holds-files design, and ruling 21 of its plan).
+A hand-added set therefore puts every title it holds on the designated user's list, and a fetched title whose leaving time was never written goes there too.
+A title that is in the library only through torrents DMM fetched for other titles goes on nobody's list and gets no leaving time (rule 27), though a user who starts watching it gets it on their list by `plan_list_changes`.
 Because of that second read, a title whose last entry the planned changes took is leaving, and the safety net leaves it off.
 `assign_direct_adds` takes the titles the account mirror found new to the library and gives each to the designated user with origin `DirectAdd`, unless it is already on any user's list or has a leaving time.
 A title with a leaving time is one nobody lists, on its way out, so it is never put on a list here.
