@@ -66,6 +66,11 @@ The plan adds five rulings of its own:
 12. A setup draft stored at the Trakt step reads as the Library step.
 13. A fetched torrent whose files the scan has not placed yet is settled by `observe` with its files still unread, and the scan places them on its next tick.
 
+Two more were made while the plan was built, and they change what Task 4 produces:
+
+14. A record keeps in `fetched_for` the season and episode its stored request named, whatever its origin. `TorrentRecord::single_title` and `schema_v10::convert_owned` fill it when the origin is `Fetched`, and also whenever the request names a season or an episode; today only an account move writes such a request for a torrent added directly. Whether DMM fetched a torrent is read from `origin` alone, never from `fetched_for` being set.
+15. A show with no file placed on its episodes has the quality of the largest file placed beside it (rule 42). `quality_of` falls back to that file, and placing gives the files beside a show a quality when the torrent places none on an episode of it.
+
 ## Review focus
 
 The inputs most likely to bite, each pinned by a test in the task named:
@@ -233,12 +238,12 @@ Rules 1 to 5 and 8, as types and pure functions. Nothing reads them yet.
   - `film_copy(&self, tmdb_id: u64) -> Option<&FileRecord>`: the file placed as that film.
   - `episode_files(&self, tmdb_id: u64) -> Vec<(u32, u32, &FileRecord)>`, in file order, one entry per episode a file carries.
   - `episodes_of(&self, tmdb_id: u64) -> Vec<(u32, u32)>`: sorted and without repeats; for unread files, the `Unread` episodes when the record's one title is that show.
-  - `quality_of(&self, kind: MediaKind, tmdb_id: u64) -> Option<&QualitySummary>`: the film copy's, or the quality of the largest file placed on the show's episodes, or the `Unread` quality.
+  - `quality_of(&self, kind: MediaKind, tmdb_id: u64) -> Option<&QualitySummary>`: the film copy's, or the quality of the largest file placed on the show's episodes (when none is, of the largest file placed beside the show), or the `Unread` quality.
   - `holds_unplaced_file(&self) -> bool` (rule 31): a file placed on nothing with no title beside it, or beside a show. A file beside a film does not count.
   - `primary(&self) -> Option<&HeldTitle>`: the title it was fetched for when it holds it, else its first title.
   - `copy_of(&self, kind: MediaKind, tmdb_id: u64) -> Option<OwnedRecord>`: the view. `request` is built from the `HeldTitle`, with `season` and `episode` from `fetched_for` when that names the same title and `metadata.external_id` as `tmdb:<id>`; `provides` is `episodes_of` for a show and empty for a film; `quality` is `quality_of`.
   - `copies(&self) -> Vec<OwnedRecord>`: one per title in `titles` order, and none for a record that does not count.
-  - `TorrentRecord::single_title(rec: &OwnedRecord) -> TorrentRecord`: one title from the request, `Files::Unread { episodes: rec.provides, quality: rec.quality }`, and `fetched_for` from the request when the origin is `Fetched`.
+  - `TorrentRecord::single_title(rec: &OwnedRecord) -> TorrentRecord`: one title from the request, `Files::Unread { episodes: rec.provides, quality: rec.quality }`, and `fetched_for` from the request when the origin is `Fetched` or the request names a season or an episode.
   - `placed(&self) -> Option<Placed>`: the titles and files of a record whose files are read.
 
   Free functions: `copies(records: &[(String, TorrentRecord)]) -> Vec<(String, OwnedRecord)>` and `HeldTitle::from_request(req: &AcquireRequest) -> HeldTitle`, `HeldTitle::metadata(&self) -> MediaMetadata`.

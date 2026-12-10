@@ -60,6 +60,7 @@ Each module has a page under `docs/modules/`, named after it.
 | `jellyfin_move.rs` | The move to another Jellyfin server, and writing the stored watch state to a new server |
 | `ui/` | The web UI under `/ui` |
 | `jellyfin_client.rs` | Optional Jellyfin client |
+| `torrents.rs` | `TorrentRecord`: a torrent's record, the placements of its files and the view of it as one title's copy; `Origin` |
 | `store.rs` | `Store`: redb tables, schema v9 and migrations, typed accessors |
 | `error.rs` | `AppError` (`thiserror`) |
 | `mapper.rs` | Library root, `now_unix_secs()` |

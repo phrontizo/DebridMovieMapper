@@ -1,5 +1,11 @@
-//! How a copy came to be in the account: fetched by DMM, or added directly.
+//! The record of a torrent: how it arrived, the titles it holds and what each of its video files
+//! is a copy of, with the view of a torrent as one title's copy (`TorrentRecord::copy_of`).
 
+use crate::release::QualitySummary;
+use crate::scraper::MediaKind;
+use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus};
+use crate::tasks::media_type_of;
+use crate::vfs::{MediaMetadata, MediaType};
 use serde::{Deserialize, Serialize};
 
 /// How a copy came to be in the account: DMM fetched it, or somebody added it directly.
@@ -9,4 +15,1022 @@ pub enum Origin {
     Fetched,
     /// A user added it to the debrid account without DMM, and the account mirror recorded it.
     AddedDirectly,
+}
+
+/// A title, by its kind and TMDB id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TitleRef {
+    pub kind: MediaKind,
+    pub tmdb_id: u64,
+}
+
+/// A title a torrent holds, with what the tree and the engines need of it (rule 8).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldTitle {
+    pub kind: MediaKind,
+    pub tmdb_id: u64,
+    pub title: String,
+    pub year: Option<String>,
+    /// Empty when not known.
+    #[serde(default)]
+    pub imdb_id: String,
+    #[serde(default)]
+    pub original_language: Option<String>,
+    /// TMDB's spoken languages, as on [`AcquireRequest::spoken_languages`]: `None` until they have
+    /// been fetched.
+    #[serde(default)]
+    pub spoken_languages: Option<Vec<String>>,
+}
+
+/// The title, and for a show the episode, DMM fetched the torrent for (rule 6). For a torrent added
+/// directly, only the episode a stored request named: an account move writes one, so that
+/// `observe` checks a pack by the file of its first episode. Whether DMM fetched a torrent is read
+/// from [`TorrentRecord::origin`], never from this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchedFor {
+    pub kind: MediaKind,
+    pub tmdb_id: u64,
+    pub season: Option<u32>,
+    pub episode: Option<u32>,
+}
+
+/// What one video file of a torrent is a copy of (rule 3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Placement {
+    /// A copy of a film.
+    Film { tmdb_id: u64 },
+    /// A copy of one or more episodes of a show, as `(season, episode)`; never empty.
+    Episodes {
+        tmdb_id: u64,
+        episodes: Vec<(u32, u32)>,
+    },
+    /// A copy of nothing. `beside` names the title it is shown with when it belongs to one: a
+    /// smaller file of a film (rule 11), or a show's file that maps to no episode (rule 12).
+    Nothing {
+        #[serde(default)]
+        beside: Option<TitleRef>,
+    },
+}
+
+/// One video file of a torrent: a file that can be shown (`vfs::emittable_video_files`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileRecord {
+    /// The file's path inside the torrent, as the debrid service lists it.
+    pub path: String,
+    pub bytes: u64,
+    pub placement: Placement,
+    /// The quality of this file as a copy (rule 4); `None` when not known.
+    #[serde(default)]
+    pub quality: Option<QualitySummary>,
+}
+
+/// The video files of a torrent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Files {
+    /// Not read yet: what the torrent is taken to supply of its one title meanwhile (rules 6 and
+    /// 50).
+    Unread {
+        #[serde(default)]
+        episodes: Vec<(u32, u32)>,
+        #[serde(default)]
+        quality: Option<QualitySummary>,
+    },
+    /// Read and placed, in the order the debrid service lists them.
+    Read(Vec<FileRecord>),
+}
+
+/// The record of one torrent in the library, kept under its hash (rule 1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TorrentRecord {
+    pub origin: Origin,
+    /// When the record was written (unix seconds).
+    pub added_at: u64,
+    /// `Pending` until `observe` settles the torrent.
+    pub status: OwnedStatus,
+    /// What DMM fetched the torrent for, kept once it has settled. For a torrent added directly,
+    /// only the episode a stored request named (an account move writes one). Whether DMM fetched
+    /// the torrent is read from `origin`, never from this field.
+    #[serde(default)]
+    pub fetched_for: Option<FetchedFor>,
+    /// The torrent is shown and counts for nothing (rule 7): no rule fetches less because of it,
+    /// and none removes it.
+    #[serde(default)]
+    pub shown_only: bool,
+    /// The titles it holds (rule 5).
+    #[serde(default)]
+    pub titles: Vec<HeldTitle>,
+    pub files: Files,
+}
+
+/// What placing a torrent's files gives: the titles and the placed files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Placed {
+    pub titles: Vec<HeldTitle>,
+    pub files: Vec<FileRecord>,
+}
+
+impl HeldTitle {
+    /// The title a request names, with its IMDB id and languages.
+    pub fn from_request(req: &AcquireRequest) -> HeldTitle {
+        HeldTitle {
+            kind: req.kind,
+            tmdb_id: req.tmdb_id,
+            title: req.metadata.title.clone(),
+            year: req.metadata.year.clone(),
+            imdb_id: req.imdb_id.clone(),
+            original_language: req.original_language.clone(),
+            spoken_languages: req.spoken_languages.clone(),
+        }
+    }
+
+    /// The title as the tree names it, with `tmdb:<id>` as its external id.
+    pub fn metadata(&self) -> MediaMetadata {
+        MediaMetadata {
+            title: self.title.clone(),
+            year: self.year.clone(),
+            media_type: media_type_of(self.kind),
+            external_id: Some(format!("tmdb:{}", self.tmdb_id)),
+        }
+    }
+
+    fn is(&self, kind: MediaKind, tmdb_id: u64) -> bool {
+        self.kind == kind && self.tmdb_id == tmdb_id
+    }
+}
+
+impl TorrentRecord {
+    /// Whether the record counts for the library: it is not [`shown_only`](Self::shown_only).
+    pub fn counts(&self) -> bool {
+        !self.shown_only
+    }
+
+    /// Whether its files have been read and placed.
+    pub fn files_read(&self) -> bool {
+        matches!(self.files, Files::Read(_))
+    }
+
+    /// Whether it holds the title (rule 5).
+    pub fn holds(&self, kind: MediaKind, tmdb_id: u64) -> bool {
+        self.titles.iter().any(|t| t.is(kind, tmdb_id))
+    }
+
+    /// The titles it holds, as `(media type, TMDB id)`.
+    pub fn title_keys(&self) -> Vec<(MediaType, u64)> {
+        self.titles
+            .iter()
+            .map(|t| (media_type_of(t.kind), t.tmdb_id))
+            .collect()
+    }
+
+    /// The file placed as the film `tmdb_id`. Should several be, the largest is the copy (rule 11).
+    pub fn film_copy(&self, tmdb_id: u64) -> Option<&FileRecord> {
+        self.read_files()
+            .iter()
+            .filter(|f| f.placement == Placement::Film { tmdb_id })
+            .max_by_key(|f| f.bytes)
+    }
+
+    /// Every episode of the show `tmdb_id` a file is placed on, with that file, in file order: a
+    /// file that carries two episodes gives two entries.
+    pub fn episode_files(&self, tmdb_id: u64) -> Vec<(u32, u32, &FileRecord)> {
+        self.read_files()
+            .iter()
+            .flat_map(|f| {
+                let episodes: &[(u32, u32)] = match &f.placement {
+                    Placement::Episodes {
+                        tmdb_id: id,
+                        episodes,
+                    } if *id == tmdb_id => episodes.as_slice(),
+                    _ => &[],
+                };
+                episodes.iter().map(move |&(s, e)| (s, e, f))
+            })
+            .collect()
+    }
+
+    /// The episodes of the show `tmdb_id` the torrent supplies, sorted and without repeats. While
+    /// its files are unread, the `Unread` episodes when the show is its one title.
+    pub fn episodes_of(&self, tmdb_id: u64) -> Vec<(u32, u32)> {
+        let mut episodes: Vec<(u32, u32)> = match &self.files {
+            Files::Unread { episodes, .. } if self.only_title_is(MediaKind::Series, tmdb_id) => {
+                episodes.clone()
+            }
+            Files::Unread { .. } => Vec::new(),
+            Files::Read(_) => self
+                .episode_files(tmdb_id)
+                .into_iter()
+                .map(|(s, e, _)| (s, e))
+                .collect(),
+        };
+        episodes.sort_unstable();
+        episodes.dedup();
+        episodes
+    }
+
+    /// The quality of the title's copy: that of the film's copy, or of the largest file placed on
+    /// the show's episodes. A show with no file placed on its episodes is a copy of unknown
+    /// coverage (rule 42), and has the quality of the largest file placed beside it. A file beside
+    /// a film gives the film none. While its files are unread, the `Unread` quality when the title
+    /// is its one title.
+    pub fn quality_of(&self, kind: MediaKind, tmdb_id: u64) -> Option<&QualitySummary> {
+        match &self.files {
+            Files::Unread { quality, .. } => quality
+                .as_ref()
+                .filter(|_| self.only_title_is(kind, tmdb_id)),
+            Files::Read(files) => {
+                let copy = match kind {
+                    MediaKind::Movie => self.film_copy(tmdb_id),
+                    MediaKind::Series => {
+                        let beside_the_show = Placement::Nothing {
+                            beside: Some(TitleRef { kind, tmdb_id }),
+                        };
+                        self.episode_files(tmdb_id)
+                            .into_iter()
+                            .map(|(_, _, f)| f)
+                            .max_by_key(|f| f.bytes)
+                            .or_else(|| {
+                                files
+                                    .iter()
+                                    .filter(|f| f.placement == beside_the_show)
+                                    .max_by_key(|f| f.bytes)
+                            })
+                    }
+                };
+                copy?.quality.as_ref()
+            }
+        }
+    }
+
+    /// Whether it holds a file DMM could not place (rule 31): one placed on nothing that belongs
+    /// beside no title or beside a show. A smaller file of a film, beside the film's copy, is not
+    /// one.
+    pub fn holds_unplaced_file(&self) -> bool {
+        self.read_files().iter().any(|f| match f.placement {
+            Placement::Nothing { beside: None } => true,
+            Placement::Nothing { beside: Some(t) } => t.kind == MediaKind::Series,
+            Placement::Film { .. } | Placement::Episodes { .. } => false,
+        })
+    }
+
+    /// The title [`fetched_for`](Self::fetched_for) names when it holds that title, else its first
+    /// title.
+    pub fn primary(&self) -> Option<&HeldTitle> {
+        self.fetched_for
+            .and_then(|f| self.titles.iter().find(|t| t.is(f.kind, f.tmdb_id)))
+            .or_else(|| self.titles.first())
+    }
+
+    /// The torrent as a copy of one title it holds (rule 5), whose request names the season and
+    /// episode of [`fetched_for`](Self::fetched_for) when that names the same title. `None` when it
+    /// does not hold the title, or does not [count](Self::counts).
+    pub fn copy_of(&self, kind: MediaKind, tmdb_id: u64) -> Option<OwnedRecord> {
+        if !self.counts() {
+            return None;
+        }
+        let title = self.titles.iter().find(|t| t.is(kind, tmdb_id))?;
+        let (season, episode) = match self.fetched_for {
+            Some(f) if f.kind == kind && f.tmdb_id == tmdb_id => (f.season, f.episode),
+            _ => (None, None),
+        };
+        Some(OwnedRecord {
+            request: AcquireRequest {
+                imdb_id: title.imdb_id.clone(),
+                tmdb_id,
+                kind,
+                season,
+                episode,
+                original_language: title.original_language.clone(),
+                spoken_languages: title.spoken_languages.clone(),
+                metadata: title.metadata(),
+            },
+            origin: self.origin,
+            added_at: self.added_at,
+            status: self.status,
+            provides: match kind {
+                MediaKind::Movie => Vec::new(),
+                MediaKind::Series => self.episodes_of(tmdb_id),
+            },
+            quality: self.quality_of(kind, tmdb_id).cloned(),
+        })
+    }
+
+    /// One copy per title it holds, in the order of `titles`; none when it does not
+    /// [count](Self::counts).
+    pub fn copies(&self) -> Vec<OwnedRecord> {
+        self.titles
+            .iter()
+            .filter_map(|t| self.copy_of(t.kind, t.tmdb_id))
+            .collect()
+    }
+
+    /// The record of a torrent that holds the one title `rec` names, its files not read yet:
+    /// `Unread` holds `rec`'s episodes and quality. The request gives `fetched_for` when the copy
+    /// was fetched, and also when it names a season or an episode, so the copy of the title gives
+    /// back the request it was written with (a moved pack added directly is checked by the episode
+    /// its request names).
+    pub fn single_title(rec: &OwnedRecord) -> TorrentRecord {
+        let req = &rec.request;
+        let names_an_episode = req.season.is_some() || req.episode.is_some();
+        TorrentRecord {
+            origin: rec.origin,
+            added_at: rec.added_at,
+            status: rec.status,
+            fetched_for: (rec.origin == Origin::Fetched || names_an_episode).then_some(
+                FetchedFor {
+                    kind: req.kind,
+                    tmdb_id: req.tmdb_id,
+                    season: req.season,
+                    episode: req.episode,
+                },
+            ),
+            shown_only: false,
+            titles: vec![HeldTitle::from_request(req)],
+            files: Files::Unread {
+                episodes: rec.provides.clone(),
+                quality: rec.quality.clone(),
+            },
+        }
+    }
+
+    /// The titles and files of a record whose files are read.
+    pub fn placed(&self) -> Option<Placed> {
+        match &self.files {
+            Files::Read(files) => Some(Placed {
+                titles: self.titles.clone(),
+                files: files.clone(),
+            }),
+            Files::Unread { .. } => None,
+        }
+    }
+
+    /// Its read files; none while they are unread.
+    fn read_files(&self) -> &[FileRecord] {
+        match &self.files {
+            Files::Read(files) => files,
+            Files::Unread { .. } => &[],
+        }
+    }
+
+    /// Whether the title `kind` `tmdb_id` is its one title, so that `Unread` episodes and quality
+    /// are that title's.
+    fn only_title_is(&self, kind: MediaKind, tmdb_id: u64) -> bool {
+        matches!(self.titles.as_slice(), [only] if only.is(kind, tmdb_id))
+    }
+}
+
+/// Every copy the records give, each with its torrent's hash: a torrent that holds several titles
+/// appears once per title.
+pub fn copies(records: &[(String, TorrentRecord)]) -> Vec<(String, OwnedRecord)> {
+    records
+        .iter()
+        .flat_map(|(hash, rec)| rec.copies().into_iter().map(|c| (hash.clone(), c)))
+        .collect()
+}
+
+#[cfg(test)]
+pub(crate) mod fixtures {
+    use super::*;
+
+    pub(crate) fn film(tmdb_id: u64, title: &str, year: &str) -> HeldTitle {
+        held(MediaKind::Movie, tmdb_id, title, year)
+    }
+
+    pub(crate) fn show(tmdb_id: u64, title: &str, year: &str) -> HeldTitle {
+        held(MediaKind::Series, tmdb_id, title, year)
+    }
+
+    fn held(kind: MediaKind, tmdb_id: u64, title: &str, year: &str) -> HeldTitle {
+        HeldTitle {
+            kind,
+            tmdb_id,
+            title: title.to_string(),
+            year: Some(year.to_string()),
+            imdb_id: format!("tt{tmdb_id:07}"),
+            original_language: Some("en".to_string()),
+            spoken_languages: None,
+        }
+    }
+
+    pub(crate) fn film_file(path: &str, bytes: u64, tmdb_id: u64) -> FileRecord {
+        file(path, bytes, Placement::Film { tmdb_id })
+    }
+
+    pub(crate) fn episode_file(
+        path: &str,
+        bytes: u64,
+        tmdb_id: u64,
+        episodes: &[(u32, u32)],
+    ) -> FileRecord {
+        file(
+            path,
+            bytes,
+            Placement::Episodes {
+                tmdb_id,
+                episodes: episodes.to_vec(),
+            },
+        )
+    }
+
+    pub(crate) fn beside(path: &str, bytes: u64, kind: MediaKind, tmdb_id: u64) -> FileRecord {
+        file(
+            path,
+            bytes,
+            Placement::Nothing {
+                beside: Some(TitleRef { kind, tmdb_id }),
+            },
+        )
+    }
+
+    pub(crate) fn unplaced(path: &str, bytes: u64) -> FileRecord {
+        file(path, bytes, Placement::Nothing { beside: None })
+    }
+
+    fn file(path: &str, bytes: u64, placement: Placement) -> FileRecord {
+        FileRecord {
+            path: path.to_string(),
+            bytes,
+            placement,
+            quality: None,
+        }
+    }
+
+    /// A settled torrent added at the debrid service directly, its files read.
+    pub(crate) fn added_directly(titles: Vec<HeldTitle>, files: Vec<FileRecord>) -> TorrentRecord {
+        TorrentRecord {
+            origin: Origin::AddedDirectly,
+            added_at: 1_700_000_000,
+            status: OwnedStatus::Verified,
+            fetched_for: None,
+            shown_only: false,
+            titles,
+            files: Files::Read(files),
+        }
+    }
+
+    /// A settled torrent DMM fetched for `for_title`, its files read.
+    pub(crate) fn fetched(
+        for_title: &HeldTitle,
+        titles: Vec<HeldTitle>,
+        files: Vec<FileRecord>,
+    ) -> TorrentRecord {
+        TorrentRecord {
+            origin: Origin::Fetched,
+            fetched_for: Some(FetchedFor {
+                kind: for_title.kind,
+                tmdb_id: for_title.tmdb_id,
+                season: None,
+                episode: None,
+            }),
+            ..added_directly(titles, files)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixtures::*;
+    use super::*;
+
+    fn quality(resolution: u16, source_tier: i64) -> QualitySummary {
+        QualitySummary {
+            cached: true,
+            source_tier,
+            resolution,
+            score: 100,
+            unverified: false,
+        }
+    }
+
+    /// A whole `OwnedRecord` as JSON, for comparing two of them: `OwnedRecord` has no `PartialEq`,
+    /// and `MediaMetadata`'s compares only the TMDB id when both have one.
+    fn as_json(rec: &OwnedRecord) -> serde_json::Value {
+        serde_json::to_value(rec).unwrap()
+    }
+
+    #[test]
+    fn a_record_round_trips_through_json() {
+        let skyfall = film(37724, "Skyfall", "2012");
+        let read = TorrentRecord {
+            status: OwnedStatus::Pending,
+            fetched_for: Some(FetchedFor {
+                kind: MediaKind::Series,
+                tmdb_id: 1396,
+                season: Some(1),
+                episode: Some(2),
+            }),
+            shown_only: true,
+            ..fetched(
+                &skyfall,
+                vec![skyfall.clone(), show(1396, "Breaking Bad", "2008")],
+                vec![
+                    FileRecord {
+                        quality: Some(quality(1080, 6000)),
+                        ..film_file("Skyfall/Skyfall.mkv", 9_000, 37724)
+                    },
+                    beside("Skyfall/Extras.mkv", 800, MediaKind::Movie, 37724),
+                    episode_file("BB/S01E01E02.mkv", 2_000, 1396, &[(1, 1), (1, 2)]),
+                    beside("BB/Special.mkv", 500, MediaKind::Series, 1396),
+                    unplaced("Home.Video.mkv", 300),
+                ],
+            )
+        };
+        let unread = TorrentRecord {
+            files: Files::Unread {
+                episodes: vec![(2, 3)],
+                quality: Some(quality(720, 3000)),
+            },
+            ..added_directly(vec![show(1396, "Breaking Bad", "2008")], vec![])
+        };
+        for rec in [read, unread] {
+            let json = serde_json::to_string(&rec).unwrap();
+            let back: TorrentRecord = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, rec, "{json}");
+        }
+    }
+
+    #[test]
+    fn a_record_written_without_the_later_fields_reads_with_their_defaults() {
+        let rec: TorrentRecord = serde_json::from_str(
+            r#"{
+                "origin": "AddedDirectly",
+                "added_at": 1700000000,
+                "status": "Verified",
+                "files": {"Read": [
+                    {"path": "Home.Video.mkv", "bytes": 300, "placement": {"Nothing": {}}}
+                ]}
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(rec.fetched_for, None);
+        assert!(!rec.shown_only);
+        assert!(rec.titles.is_empty());
+        assert_eq!(
+            rec.files,
+            Files::Read(vec![unplaced("Home.Video.mkv", 300)])
+        );
+
+        let title: HeldTitle = serde_json::from_str(
+            r#"{"kind": "Movie", "tmdb_id": 37724, "title": "Skyfall", "year": "2012"}"#,
+        )
+        .unwrap();
+        assert_eq!(title.imdb_id, "");
+        assert_eq!(title.original_language, None);
+        assert_eq!(title.spoken_languages, None);
+
+        let unread: Files = serde_json::from_str(r#"{"Unread": {}}"#).unwrap();
+        assert_eq!(
+            unread,
+            Files::Unread {
+                episodes: vec![],
+                quality: None
+            }
+        );
+    }
+
+    #[test]
+    fn a_torrent_of_two_films_gives_a_copy_per_film() {
+        let skyfall = film(37724, "Skyfall", "2012");
+        let quantum = film(10764, "Quantum of Solace", "2008");
+        let rec = added_directly(
+            vec![skyfall.clone(), quantum.clone()],
+            vec![
+                film_file("Bond/Skyfall.mkv", 9_000, 37724),
+                film_file("Bond/Quantum.of.Solace.mkv", 7_000, 10764),
+            ],
+        );
+
+        assert!(rec.files_read());
+        let views = rec.copies();
+        assert_eq!(views.len(), 2);
+        for (view, title) in views.iter().zip([&skyfall, &quantum]) {
+            assert_eq!(view.request.kind, MediaKind::Movie);
+            assert_eq!(view.request.tmdb_id, title.tmdb_id);
+            assert_eq!(view.request.imdb_id, title.imdb_id);
+            assert_eq!(view.request.metadata.title, title.title);
+            assert_eq!(view.request.metadata.year, title.year);
+            assert_eq!(view.request.metadata.media_type, MediaType::Movie);
+            assert_eq!(
+                view.request.metadata.external_id,
+                Some(format!("tmdb:{}", title.tmdb_id))
+            );
+            assert_eq!(view.origin, Origin::AddedDirectly);
+            assert!(view.provides.is_empty());
+        }
+        assert_eq!(
+            rec.film_copy(10764).map(|f| f.path.as_str()),
+            Some("Bond/Quantum.of.Solace.mkv")
+        );
+        assert!(rec.holds(MediaKind::Movie, 10764));
+        assert!(!rec.holds(MediaKind::Series, 10764));
+        assert_eq!(
+            rec.title_keys(),
+            vec![(MediaType::Movie, 37724), (MediaType::Movie, 10764)]
+        );
+
+        let all = copies(&[("abc".to_string(), rec)]);
+        let keys: Vec<(&str, u64)> = all
+            .iter()
+            .map(|(hash, view)| (hash.as_str(), view.request.tmdb_id))
+            .collect();
+        assert_eq!(keys, vec![("abc", 37724), ("abc", 10764)]);
+    }
+
+    /// Rule 4: quality is recorded per copy, so the films of one torrent do not share the reading
+    /// of its largest file.
+    #[test]
+    fn each_film_has_the_quality_of_its_own_file() {
+        let rec = added_directly(
+            vec![
+                film(37724, "Skyfall", "2012"),
+                film(10764, "Quantum of Solace", "2008"),
+            ],
+            vec![
+                FileRecord {
+                    quality: Some(quality(2160, 8000)),
+                    ..film_file("Bond/Skyfall.mkv", 60_000, 37724)
+                },
+                FileRecord {
+                    quality: Some(quality(720, 3000)),
+                    ..film_file("Bond/Quantum.of.Solace.mkv", 2_000, 10764)
+                },
+            ],
+        );
+        assert_eq!(
+            rec.copy_of(MediaKind::Movie, 37724).unwrap().quality,
+            Some(quality(2160, 8000))
+        );
+        assert_eq!(
+            rec.copy_of(MediaKind::Movie, 10764).unwrap().quality,
+            Some(quality(720, 3000))
+        );
+    }
+
+    #[test]
+    fn the_view_of_a_single_title_torrent_equals_the_record_it_was_made_from() {
+        let skyfall = OwnedRecord {
+            request: AcquireRequest {
+                imdb_id: "tt1074638".to_string(),
+                tmdb_id: 37724,
+                kind: MediaKind::Movie,
+                season: None,
+                episode: None,
+                original_language: Some("en".to_string()),
+                spoken_languages: Some(vec!["en".to_string(), "tr".to_string()]),
+                metadata: MediaMetadata {
+                    title: "Skyfall".to_string(),
+                    year: Some("2012".to_string()),
+                    media_type: MediaType::Movie,
+                    external_id: Some("tmdb:37724".to_string()),
+                },
+            },
+            origin: Origin::Fetched,
+            added_at: 1_700_000_000,
+            status: OwnedStatus::Verified,
+            provides: vec![],
+            quality: Some(quality(1080, 6000)),
+        };
+        let pack = OwnedRecord {
+            request: AcquireRequest {
+                imdb_id: "tt0903747".to_string(),
+                tmdb_id: 1396,
+                kind: MediaKind::Series,
+                season: None,
+                episode: None,
+                original_language: Some("en".to_string()),
+                spoken_languages: None,
+                metadata: MediaMetadata {
+                    title: "Breaking Bad".to_string(),
+                    year: Some("2008".to_string()),
+                    media_type: MediaType::Show,
+                    external_id: Some("tmdb:1396".to_string()),
+                },
+            },
+            origin: Origin::AddedDirectly,
+            added_at: 1_700_000_100,
+            status: OwnedStatus::Verified,
+            provides: vec![(1, 1), (1, 2), (1, 3)],
+            quality: None,
+        };
+        let episode = OwnedRecord {
+            request: AcquireRequest {
+                season: Some(2),
+                episode: Some(5),
+                ..pack.request.clone()
+            },
+            origin: Origin::Fetched,
+            added_at: 1_700_000_200,
+            status: OwnedStatus::Pending,
+            provides: vec![(2, 5)],
+            quality: Some(quality(720, 3000)),
+        };
+        // A pack added directly that an account move brought over: its request names the pack's
+        // first episode, by which `observe` checks it.
+        let moved_pack = OwnedRecord {
+            request: AcquireRequest {
+                season: Some(1),
+                episode: Some(1),
+                ..pack.request.clone()
+            },
+            status: OwnedStatus::Pending,
+            ..pack.clone()
+        };
+
+        // A pack added directly whose request names no episode was fetched for nothing.
+        assert_eq!(TorrentRecord::single_title(&pack).fetched_for, None);
+        // A request added directly that names a season and no episode keeps the season.
+        let season_only = OwnedRecord {
+            request: AcquireRequest {
+                season: Some(2),
+                ..pack.request.clone()
+            },
+            ..pack.clone()
+        };
+        let season_view = TorrentRecord::single_title(&season_only)
+            .copy_of(MediaKind::Series, 1396)
+            .unwrap()
+            .request;
+        assert_eq!((season_view.season, season_view.episode), (Some(2), None));
+
+        for rec in [skyfall, pack, episode, moved_pack] {
+            let record = TorrentRecord::single_title(&rec);
+            assert!(!record.files_read());
+            assert_eq!(record.placed(), None);
+            let view = record
+                .copy_of(rec.request.kind, rec.request.tmdb_id)
+                .expect("a copy of its one title");
+            assert_eq!(as_json(&view), as_json(&rec));
+        }
+    }
+
+    #[test]
+    fn a_show_copy_provides_the_episodes_its_files_are_placed_on() {
+        let rec = added_directly(
+            vec![
+                show(1396, "Breaking Bad", "2008"),
+                show(1399, "Game of Thrones", "2011"),
+            ],
+            vec![
+                episode_file("BB/S01E03.mkv", 3_000, 1396, &[(1, 3)]),
+                FileRecord {
+                    quality: Some(quality(1080, 3000)),
+                    ..episode_file("BB/S01E01E02.mkv", 5_000, 1396, &[(1, 1), (1, 2)])
+                },
+                episode_file("BB/S01E03.720p.mkv", 1_000, 1396, &[(1, 3)]),
+                beside("BB/Pilot.Commentary.mkv", 9_000, MediaKind::Series, 1396),
+                episode_file("GoT/S01E04.mkv", 8_000, 1399, &[(1, 4)]),
+            ],
+        );
+
+        let view = rec.copy_of(MediaKind::Series, 1396).unwrap();
+        assert_eq!(view.provides, vec![(1, 1), (1, 2), (1, 3)]);
+        let by_file: Vec<(u32, u32, &str)> = rec
+            .episode_files(1396)
+            .into_iter()
+            .map(|(s, e, f)| (s, e, f.path.as_str()))
+            .collect();
+        assert_eq!(
+            by_file,
+            vec![
+                (1, 3, "BB/S01E03.mkv"),
+                (1, 1, "BB/S01E01E02.mkv"),
+                (1, 2, "BB/S01E01E02.mkv"),
+                (1, 3, "BB/S01E03.720p.mkv"),
+            ]
+        );
+        // The largest file placed on the show's episodes gives the copy its quality: neither the
+        // larger file beside the show nor the other show's file does.
+        assert_eq!(view.quality, Some(quality(1080, 3000)));
+    }
+
+    /// Rule 42: a show whose files are all placed beside it, with no episode read, is a copy of
+    /// unknown coverage, and it has the quality of its largest file, as such a copy has today.
+    #[test]
+    fn a_show_with_every_file_beside_it_has_the_quality_of_its_largest_file() {
+        let rec = added_directly(
+            vec![show(1396, "Breaking Bad", "2008")],
+            vec![
+                FileRecord {
+                    quality: Some(quality(720, 3000)),
+                    ..beside("BB/Pilot.mkv", 2_000, MediaKind::Series, 1396)
+                },
+                FileRecord {
+                    quality: Some(quality(1080, 6000)),
+                    ..beside("BB/Cats in the Bag.mkv", 3_000, MediaKind::Series, 1396)
+                },
+            ],
+        );
+        assert_eq!(
+            rec.quality_of(MediaKind::Series, 1396),
+            Some(&quality(1080, 6000))
+        );
+        let view = rec.copy_of(MediaKind::Series, 1396).unwrap();
+        assert!(view.provides.is_empty());
+        assert_eq!(view.quality, Some(quality(1080, 6000)));
+
+        // A file beside a film gives the film no quality.
+        let film_beside = added_directly(
+            vec![film(37724, "Skyfall", "2012")],
+            vec![FileRecord {
+                quality: Some(quality(1080, 6000)),
+                ..beside("Skyfall/Alternate.Cut.mkv", 900, MediaKind::Movie, 37724)
+            }],
+        );
+        assert_eq!(film_beside.quality_of(MediaKind::Movie, 37724), None);
+    }
+
+    /// Rule 42 in a torrent of several titles: each show whose files all sit beside it has the
+    /// quality of its own largest file, and a file beside a film with the show's TMDB id is not
+    /// one of them.
+    #[test]
+    fn each_show_with_every_file_beside_it_has_the_quality_of_its_own_largest_file() {
+        let rec = added_directly(
+            vec![
+                show(1396, "Breaking Bad", "2008"),
+                show(1399, "Game of Thrones", "2011"),
+                film(1396, "Same Number", "1998"),
+            ],
+            vec![
+                FileRecord {
+                    quality: Some(quality(720, 3000)),
+                    ..beside("BB/Pilot.mkv", 2_000, MediaKind::Series, 1396)
+                },
+                FileRecord {
+                    quality: Some(quality(1080, 3000)),
+                    ..beside("BB/Cats in the Bag.mkv", 3_000, MediaKind::Series, 1396)
+                },
+                FileRecord {
+                    quality: Some(quality(2160, 8000)),
+                    ..beside("GoT/Winter Is Coming.mkv", 6_000, MediaKind::Series, 1399)
+                },
+                FileRecord {
+                    quality: Some(quality(1080, 6000)),
+                    ..film_file("Same.Number.mkv", 9_000, 1396)
+                },
+                FileRecord {
+                    quality: Some(quality(480, 0)),
+                    ..beside("Same.Number.Extras.mkv", 8_000, MediaKind::Movie, 1396)
+                },
+            ],
+        );
+        assert_eq!(
+            rec.quality_of(MediaKind::Series, 1396),
+            Some(&quality(1080, 3000))
+        );
+        assert_eq!(
+            rec.quality_of(MediaKind::Series, 1399),
+            Some(&quality(2160, 8000))
+        );
+        assert_eq!(
+            rec.quality_of(MediaKind::Movie, 1396),
+            Some(&quality(1080, 6000))
+        );
+    }
+
+    #[test]
+    fn unread_files_supply_only_the_record_s_one_title() {
+        let pack = TorrentRecord {
+            files: Files::Unread {
+                episodes: vec![(1, 2), (1, 1), (1, 2)],
+                quality: Some(quality(1080, 3000)),
+            },
+            ..added_directly(vec![show(1396, "Breaking Bad", "2008")], vec![])
+        };
+        assert_eq!(pack.episodes_of(1396), vec![(1, 1), (1, 2)]);
+        assert_eq!(
+            pack.quality_of(MediaKind::Series, 1396),
+            Some(&quality(1080, 3000))
+        );
+        // Another show, or a film with the same TMDB id, gets nothing from it.
+        assert!(pack.episodes_of(1399).is_empty());
+        assert_eq!(pack.quality_of(MediaKind::Movie, 1396), None);
+
+        // Of two titles, neither is the one the `Unread` episodes and quality belong to.
+        let two = TorrentRecord {
+            titles: vec![
+                show(1396, "Breaking Bad", "2008"),
+                show(1399, "Game of Thrones", "2011"),
+            ],
+            ..pack.clone()
+        };
+        assert!(two.episodes_of(1396).is_empty());
+        assert_eq!(two.quality_of(MediaKind::Series, 1396), None);
+    }
+
+    /// Rule 31: a file DMM could not place is one placed on nothing that belongs beside no title or
+    /// beside a show; a smaller file of a film, beside the film's copy, is not one.
+    #[test]
+    fn a_file_beside_a_film_is_not_an_unplaced_file_and_one_beside_a_show_is() {
+        let skyfall = || film(37724, "Skyfall", "2012");
+        let skyfall_file = || film_file("Skyfall/Skyfall.mkv", 9_000, 37724);
+
+        let with_a_second_file = added_directly(
+            vec![skyfall()],
+            vec![
+                skyfall_file(),
+                beside("Skyfall/Alternate.Cut.mkv", 900, MediaKind::Movie, 37724),
+            ],
+        );
+        assert!(!with_a_second_file.holds_unplaced_file());
+
+        let with_a_special = added_directly(
+            vec![show(1396, "Breaking Bad", "2008")],
+            vec![
+                episode_file("BB/S01E01.mkv", 2_000, 1396, &[(1, 1)]),
+                beside("BB/Special.mkv", 900, MediaKind::Series, 1396),
+            ],
+        );
+        assert!(with_a_special.holds_unplaced_file());
+
+        let with_a_home_video = added_directly(
+            vec![skyfall()],
+            vec![skyfall_file(), unplaced("Home.Video.mkv", 300)],
+        );
+        assert!(with_a_home_video.holds_unplaced_file());
+    }
+
+    /// Rule 7: a torrent that counts for nothing is shown and is no title's copy.
+    #[test]
+    fn a_record_that_is_only_shown_gives_no_copy() {
+        let rec = TorrentRecord {
+            shown_only: true,
+            ..added_directly(
+                vec![film(37724, "Skyfall", "2012")],
+                vec![film_file("Skyfall/Skyfall.mkv", 9_000, 37724)],
+            )
+        };
+        assert!(!rec.counts());
+        assert!(rec.copies().is_empty());
+        assert!(rec.copy_of(MediaKind::Movie, 37724).is_none());
+        assert!(copies(&[("abc".to_string(), rec.clone())]).is_empty());
+        // The tree still shows it.
+        assert_eq!(rec.placed().map(|p| p.files.len()), Some(1));
+    }
+
+    /// Rule 7: a torrent of which DMM could place no file has a record, and the tree shows it, but
+    /// it is no title's copy.
+    #[test]
+    fn a_record_with_no_title_gives_no_copy() {
+        let rec = added_directly(vec![], vec![unplaced("Home.Video.mkv", 300)]);
+        assert!(rec.counts());
+        assert!(rec.copies().is_empty());
+        assert!(rec.primary().is_none());
+        assert!(copies(&[("abc".to_string(), rec.clone())]).is_empty());
+        // The tree still shows it.
+        assert_eq!(
+            rec.placed(),
+            Some(Placed {
+                titles: vec![],
+                files: vec![unplaced("Home.Video.mkv", 300)],
+            })
+        );
+    }
+
+    #[test]
+    fn the_primary_title_is_the_one_it_was_fetched_for() {
+        let skyfall = film(37724, "Skyfall", "2012");
+        let quantum = film(10764, "Quantum of Solace", "2008");
+        let both = vec![skyfall.clone(), quantum.clone()];
+        let files = vec![
+            film_file("Bond/Skyfall.mkv", 9_000, 37724),
+            film_file("Bond/Quantum.of.Solace.mkv", 7_000, 10764),
+        ];
+
+        let rec = fetched(&quantum, both.clone(), files.clone());
+        assert_eq!(rec.primary(), Some(&quantum));
+
+        // Added directly, or fetched for a title it does not hold: its first title.
+        assert_eq!(
+            added_directly(both.clone(), files.clone()).primary(),
+            Some(&skyfall)
+        );
+        let dr_no = film(646, "Dr. No", "1962");
+        assert_eq!(
+            fetched(&dr_no, both.clone(), files.clone()).primary(),
+            Some(&skyfall)
+        );
+
+        // Only the title it was fetched for carries the episode it was fetched for.
+        let bb = show(1396, "Breaking Bad", "2008");
+        let rec = TorrentRecord {
+            fetched_for: Some(FetchedFor {
+                kind: MediaKind::Series,
+                tmdb_id: 1396,
+                season: Some(1),
+                episode: Some(1),
+            }),
+            ..fetched(
+                &bb,
+                vec![skyfall.clone(), bb.clone()],
+                vec![
+                    film_file("Skyfall.mkv", 9_000, 37724),
+                    episode_file("BB/S01E01.mkv", 2_000, 1396, &[(1, 1)]),
+                ],
+            )
+        };
+        assert_eq!(rec.primary(), Some(&bb));
+        let episode = rec.copy_of(MediaKind::Series, 1396).unwrap().request;
+        assert_eq!((episode.season, episode.episode), (Some(1), Some(1)));
+        let other = rec.copy_of(MediaKind::Movie, 37724).unwrap().request;
+        assert_eq!((other.season, other.episode), (None, None));
+    }
 }
