@@ -24,7 +24,7 @@ They stay `Files::Unread`, with the row's `provides` and quality, when there is 
 
 `place_by_v9_reading` places the video files `vfs::emittable_video_files` lists, in the order the debrid service lists them, for one title.
 For a film the largest is the copy, and the others sit beside the film (rule 11).
-Of equally large files the last one listed is the copy, as the selection repoint and the account mirror take the largest.
+Of equally large files the last one listed is the copy, as version 9's selection repoint took the largest and the account mirror takes it.
 For a show, a file whose base name carries episode codes is a copy of every episode `vfs::parse_se_all` reads there, a file with none is a copy of the episode `vfs::codeless_episode_files` maps it to, and any other sits beside the show (rule 12).
 A hand-added copy therefore supplies the episodes its code-less files name, where version 9 read its episode codes alone.
 Each copy takes the quality it is given, and a file beside the title takes none.

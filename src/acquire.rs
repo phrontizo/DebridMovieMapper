@@ -8717,7 +8717,6 @@ mod tests {
         let st = run_pack_gate_probed(q(8_000, 1_000_000), q(8_000, 2_000_000), false).await;
         assert_eq!(slot(st.clone()).await, "hsingle", "an unchecked pack");
         // Nothing for the repoint planner to move back.
-        let owned = st.all_owned().await;
         let selection = st.all_selection().await;
         let single = TI {
             hash: "hsingle".into(),
@@ -8747,8 +8746,25 @@ mod tests {
             ],
             ..Default::default()
         };
+        // The scan has placed both copies' files by the time the repoint plans.
+        let records: Vec<(String, crate::torrents::TorrentRecord)> = st
+            .all_torrents()
+            .await
+            .into_iter()
+            .map(|(hash, record)| {
+                let info = if hash == "hsingle" { &single } else { &pack };
+                let title = record.titles[0].clone();
+                let quality = record.quality_of(title.kind, title.tmdb_id).cloned();
+                let files = crate::schema_v10::place_by_v9_reading(info, &title, quality.as_ref());
+                let record = crate::torrents::TorrentRecord {
+                    files: crate::torrents::Files::Read(files),
+                    ..record
+                };
+                (hash, record)
+            })
+            .collect();
         let plan = crate::selection::plan_selection_repoints(
-            &owned,
+            &records,
             &selection,
             &[&single, &pack],
             crate::selection::RepointRules {

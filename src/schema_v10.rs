@@ -110,8 +110,8 @@ pub fn place_by_v9_reading(
 }
 
 /// The placement of each of a film's `videos`: the largest is the copy, the last of equally large
-/// ones as the selection repoint and the account mirror take the largest, and the others sit
-/// beside the film.
+/// ones as version 9's selection repoint took the largest and the account mirror takes it, and the
+/// others sit beside the film.
 pub(crate) fn film_placements(videos: &[&TorrentFile], tmdb_id: u64) -> Vec<Placement> {
     let copy = videos
         .iter()

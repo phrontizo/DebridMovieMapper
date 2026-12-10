@@ -23,7 +23,7 @@ pub type SelectionMap = std::collections::HashMap<String, crate::store::Selectio
 /// forms (`S01E01E02`, `S01E01-E02`, `S01E01.E02`, Sonarr's "Extend" `S01E01-02`, its "Duplicate"
 /// `S01E01.S01E02` / `S01E01 - S01E02`, `1x01x02`, `1x01-1x02`, `1x01-02`), or the
 /// dash-concatenated absolute code (`Show - 409 - Title` → `[(4, 9)]`). Empty when no episode code
-/// is found. The first element is the file's FIRST code (`parse_se`).
+/// is found. The first element is the file's FIRST code.
 ///
 /// The VFS build uses every code for its selection gate (a double-episode file stays visible while
 /// any episode it carries is not served by another copy), and the first one for season placement.
@@ -310,12 +310,6 @@ fn is_channel_layout(number: &str, after: &[u8]) -> bool {
         && !after.get(2).is_some_and(u8::is_ascii_digit)
 }
 
-/// The FIRST episode code in a file name (`parse_se_all`'s first element): the file's season folder
-/// and the slot `episode_of_file` reports.
-fn parse_se(name: &str) -> Option<(u32, u32)> {
-    parse_se_all(name).into_iter().next()
-}
-
 /// The selected video files of `t` the VFS can actually EMIT (`emittable_video_files_with_links`).
 /// Every consumer that needs the VFS's view of a torrent's playable files reads this: the build's
 /// episode-slot check (`present_files`), `selection::plan_selection_repoints`, and the scan loop's
@@ -397,13 +391,6 @@ fn emittable_video_files_with_links(
     let links_empty = t.links.is_empty();
     selected_files_with_links(t)
         .filter(move |(f, link)| is_video_file(&f.path) && (links_empty || link.is_some()))
-}
-
-/// The first episode code in a file's basename: the episode whose season folder the build places
-/// it in. (The build's selection gate checks every code a multi-episode file carries, see
-/// `parse_se_all`.)
-pub(crate) fn episode_of_file(path: &str) -> Option<(u32, u32)> {
-    parse_se(path.rsplit('/').next().unwrap_or(path))
 }
 
 /// `true` the first time this process sees `(kind, torrent_id)`. `build` re-runs every scan tick, so
@@ -892,10 +879,20 @@ impl DebridVfs {
             let mut folder_inserted = false;
             match metadata.media_type {
                 MediaType::Movie => {
+                    // The torrents are tried by the bytes each holds of the film (rule 17): a
+                    // torrent of one title by its whole size, as the group is sorted above, and a
+                    // torrent of several titles by its copy of the film, so a large set does not win
+                    // over a larger single copy. Equal sizes by hash.
+                    torrents.sort_by(|a, b| {
+                        b.bytes_of_film()
+                            .cmp(&a.bytes_of_film())
+                            .then_with(|| a.info().hash.cmp(&b.info().hash))
+                    });
                     // SP3: prefer the managed-selection torrent (if present in this group); else the
-                    // largest (torrents are size-sorted). Then fall back to the next candidate that
-                    // actually yields a streamable video file, so a movie whose top choice is
-                    // archive-only (RAR/ZIP) doesn't vanish when a smaller streamable copy exists.
+                    // one that holds the most of the film (sorted just above). Then fall back to the
+                    // next candidate that actually yields a streamable video file, so a movie whose
+                    // top choice is archive-only (RAR/ZIP) doesn't vanish when a smaller streamable
+                    // copy exists.
                     // The folder shows that one torrent's copy of the film and the files beside it
                     // (rule 17), with its files placed on nothing when the film's copy is its
                     // largest placed file (rule 19), and none of its other films: a film of a set
@@ -904,9 +901,9 @@ impl DebridVfs {
                     // Unlike the episode path, this matches the selection by HASH only: the VFS
                     // does NOT enforce the stored `SelectionEntry.file_path` for a movie. That is
                     // safe because a torrent holds one copy of a film (rule 11), so the hash
-                    // identifies the file. The stored `file_path` still matters elsewhere:
-                    // `selection::plan_selection_repoints` ranks the served copy by it (`served_rank`)
-                    // and writes the movie's largest emittable file there. A stale episode selection
+                    // identifies the file. `selection::plan_selection_repoints` writes the film's
+                    // copy in the torrent there, and ranks a slot by that copy whatever file it
+                    // names, as this folder serves it. A stale episode selection
                     // falls back to every distinct file name (one per episode under canonical
                     // names), same-named copies resolving to the largest torrent; a movie has no
                     // such fallback within its selected torrent, so enforcing the path here would
@@ -1552,6 +1549,35 @@ struct GroupMember<'a> {
 impl<'a> GroupMember<'a> {
     fn info(&self) -> &'a TorrentInfo {
         &self.torrent.shown.info
+    }
+
+    /// The bytes it holds of the film whose folder it is in, by which the folder tries its
+    /// torrents (rule 17). A torrent that holds one title, or is shown by its fallback, counts with
+    /// its whole size, the order the tree has always used. A torrent that holds several titles
+    /// counts with its listed copy of the film (the largest listed file placed on the film), and
+    /// with nothing when it lists none.
+    fn bytes_of_film(&self) -> u64 {
+        let torrent = self.torrent;
+        match self.title {
+            Some(TitleRef {
+                kind: MediaKind::Movie,
+                tmdb_id,
+            }) if torrent.shown.placed.titles.len() > 1 => {
+                let copy = Placement::Film { tmdb_id };
+                emittable_video_files(&torrent.shown.info)
+                    .into_iter()
+                    .filter(|f| {
+                        torrent
+                            .placements
+                            .get(f.path.as_str())
+                            .is_some_and(|placement| **placement == copy)
+                    })
+                    .map(|f| f.bytes)
+                    .max()
+                    .unwrap_or(0)
+            }
+            _ => self.info().bytes,
+        }
     }
 
     /// The video files the folder shows, in the order the debrid service lists them: the files
@@ -3311,8 +3337,8 @@ mod tests {
     #[test]
     fn build_places_dash_coded_episode_in_correct_season_folder() {
         // A dash-concatenated absolute-code file ("Show - 409 - Title") must land in Season 04, not
-        // Season 01 — the season folder is derived via parse_se (which decodes the dash code), with
-        // SEASON_RE (which cannot) as a fallback only.
+        // Season 01 — the season folder is derived from the first code parse_se_all reads (it
+        // decodes the dash code), with SEASON_RE (which cannot) as a fallback only.
         let torrents = vec![(
             TorrentInfo {
                 id: "s1".to_string(),
@@ -4493,7 +4519,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_se_all_reads_every_episode_code_and_parse_se_the_first() {
+    fn parse_se_all_reads_every_episode_code_the_first_one_first() {
         assert_eq!(parse_se_all("Show.S04E09.1080p.mkv"), vec![(4, 9)]);
         assert_eq!(parse_se_all("Show.S01E01E02.mkv"), vec![(1, 1), (1, 2)]);
         assert_eq!(parse_se_all("Show.S01E01-E02.mkv"), vec![(1, 1), (1, 2)]);
@@ -4502,9 +4528,12 @@ mod tests {
         assert!(parse_se_all("Show - 2024 - Title.mkv").is_empty());
         assert!(parse_se_all("Show - 400 - Title.mkv").is_empty());
         assert!(parse_se_all("Movie.2009.1080p.BluRay.mkv").is_empty());
-        assert_eq!(parse_se("Show.S01E01E02.mkv"), Some((1, 1)));
-        assert_eq!(parse_se("Show - 409 - Title.mkv"), Some((4, 9)));
-        assert_eq!(parse_se("Movie.2009.mkv"), None);
+        assert_eq!(parse_se_all("Show.S01E01E02.mkv").first(), Some(&(1, 1)));
+        assert_eq!(
+            parse_se_all("Show - 409 - Title.mkv").first(),
+            Some(&(4, 9))
+        );
+        assert_eq!(parse_se_all("Movie.2009.mkv").first(), None);
     }
 
     #[test]
@@ -6603,7 +6632,7 @@ mod selection_tests {
     use super::*;
     use crate::rd_client::{TorrentFile, TorrentInfo};
     use crate::store::{episode_slot, movie_slot, SelectionEntry};
-    use crate::torrents::fixtures::{film, film_file};
+    use crate::torrents::fixtures::{beside, episode_file, film, film_file, show};
 
     fn movie_meta(tmdb: u64) -> MediaMetadata {
         MediaMetadata {
@@ -6808,7 +6837,8 @@ mod selection_tests {
     }
 
     /// Rule 17: with no slot, or one that names a torrent not listed, the largest copy is served.
-    /// The torrents that hold the film are tried largest first, as today, in either listing order.
+    /// The torrents that hold the film are tried by the bytes each holds of it, in either listing
+    /// order.
     #[test]
     fn with_no_slot_the_largest_copy_is_served() {
         for (single_bytes, served, copy) in [
@@ -6833,6 +6863,237 @@ mod selection_tests {
                     );
                 }
             }
+        }
+    }
+
+    /// A set of Skyfall and Quantum of Solace under `hash`, whose copies are `skyfall` and
+    /// `quantum` bytes. Its fallback names the torrent.
+    fn bond_pair(hash: &str, skyfall: u64, quantum: u64) -> ShownTorrent {
+        const SKYFALL_COPY: &str = "Bond/Skyfall.2012.mkv";
+        const QUANTUM_COPY: &str = "Bond/Quantum.of.Solace.2008.mkv";
+        ShownTorrent {
+            info: torrent_of(
+                hash,
+                hash,
+                &[(SKYFALL_COPY, skyfall), (QUANTUM_COPY, quantum)],
+            ),
+            placed: Placed {
+                titles: vec![
+                    film(37724, "Skyfall", "2012"),
+                    film(10764, "Quantum of Solace", "2008"),
+                ],
+                files: vec![
+                    film_file(SKYFALL_COPY, skyfall, 37724),
+                    film_file(QUANTUM_COPY, quantum, 10764),
+                ],
+            },
+            fallback: MediaMetadata {
+                title: "Bond Collection".into(),
+                year: None,
+                media_type: MediaType::Movie,
+                external_id: None,
+            },
+        }
+    }
+
+    const QUANTUM_FOLDER: &str = "Movies/Quantum of Solace [tmdbid-10764]";
+
+    /// Ruling 22: with no slot, a film's torrents are tried by the bytes each holds of the film, so
+    /// a single copy larger than a set's copy of the film is served, though the set is the larger
+    /// torrent. The set still serves its other film.
+    #[test]
+    fn with_no_slot_a_single_copy_larger_than_a_sets_copy_is_served() {
+        // `bond_set` is 16.4 GB and its copy of Skyfall 9 GB.
+        for selection in [
+            SelectionMap::new(),
+            skyfall_slot("h_gone", "Skyfall.2012.mkv"),
+        ] {
+            for listing in [
+                vec![bond_set(), single_skyfall(12 * GB)],
+                vec![single_skyfall(12 * GB), bond_set()],
+            ] {
+                let vfs = DebridVfs::build_placed(listing, &selection, EpisodeNames::Original);
+                assert_eq!(
+                    names_in(&vfs, SKYFALL_FOLDER),
+                    ["Skyfall.2012.2160p.mkv", "movie.nfo"]
+                );
+                assert_eq!(hashes_in(&vfs, SKYFALL_FOLDER), ["h_single"]);
+                assert_eq!(hashes_in(&vfs, QUANTUM_FOLDER), ["h_set"]);
+            }
+        }
+    }
+
+    /// Ruling 22: a set's copy of the film larger than a single copy's whole torrent is served, and
+    /// of two sets, the one that holds the larger copy of the film serves it, though its torrent is
+    /// the smaller.
+    #[test]
+    fn with_no_slot_a_sets_copy_larger_than_the_single_torrent_is_served() {
+        for listing in [
+            vec![bond_set(), single_skyfall(8 * GB)],
+            vec![single_skyfall(8 * GB), bond_set()],
+        ] {
+            let vfs =
+                DebridVfs::build_placed(listing, &SelectionMap::new(), EpisodeNames::Original);
+            assert_eq!(hashes_in(&vfs, SKYFALL_FOLDER), ["h_set", "h_set"]);
+        }
+
+        // A 30 GB set with a 4 GB Skyfall, and a 12 GB set with a 10 GB Skyfall.
+        for listing in [
+            vec![
+                bond_pair("h_big", 4 * GB, 26 * GB),
+                bond_pair("h_small", 10 * GB, 2 * GB),
+            ],
+            vec![
+                bond_pair("h_small", 10 * GB, 2 * GB),
+                bond_pair("h_big", 4 * GB, 26 * GB),
+            ],
+        ] {
+            let vfs =
+                DebridVfs::build_placed(listing, &SelectionMap::new(), EpisodeNames::Original);
+            assert_eq!(hashes_in(&vfs, SKYFALL_FOLDER), ["h_small"]);
+            assert_eq!(hashes_in(&vfs, QUANTUM_FOLDER), ["h_big"]);
+        }
+    }
+
+    /// Rule 20 under ruling 22: torrents that each hold one title are tried by their whole size, as
+    /// today, though the smaller one holds the larger copy, and equal sizes by hash.
+    #[test]
+    fn with_no_slot_torrents_of_one_title_are_tried_by_their_whole_size_as_today() {
+        // 10 GB: a 4 GB copy with two 3 GB cuts beside it. The 8 GB single is all copy.
+        const COPY: &str = "Skyfall/Skyfall.2012.1080p.mkv";
+        const CUTS: [&str; 2] = [
+            "Skyfall/Skyfall.2012.Alternate.Cut.mkv",
+            "Skyfall/Skyfall.2012.Extended.Cut.mkv",
+        ];
+        let with_cuts = || ShownTorrent {
+            info: torrent_of(
+                "cuts",
+                "h_cuts",
+                &[(COPY, 4 * GB), (CUTS[0], 3 * GB), (CUTS[1], 3 * GB)],
+            ),
+            placed: Placed {
+                titles: vec![film(37724, "Skyfall", "2012")],
+                files: vec![
+                    film_file(COPY, 4 * GB, 37724),
+                    beside(CUTS[0], 3 * GB, MediaKind::Movie, 37724),
+                    beside(CUTS[1], 3 * GB, MediaKind::Movie, 37724),
+                ],
+            },
+            fallback: movie_meta(37724),
+        };
+        for listing in [
+            vec![with_cuts(), single_skyfall(8 * GB)],
+            vec![single_skyfall(8 * GB), with_cuts()],
+        ] {
+            let vfs =
+                DebridVfs::build_placed(listing, &SelectionMap::new(), EpisodeNames::Original);
+            assert_eq!(
+                hashes_in(&vfs, SKYFALL_FOLDER),
+                ["h_cuts", "h_cuts", "h_cuts"]
+            );
+        }
+
+        let single = |hash: &str| ShownTorrent {
+            info: torrent_of(hash, hash, &[("Skyfall.2012.mkv", 8 * GB)]),
+            placed: Placed {
+                titles: vec![film(37724, "Skyfall", "2012")],
+                files: vec![film_file("Skyfall.2012.mkv", 8 * GB, 37724)],
+            },
+            fallback: movie_meta(37724),
+        };
+        for listing in [
+            vec![single("h_b"), single("h_a")],
+            vec![single("h_a"), single("h_b")],
+        ] {
+            let vfs =
+                DebridVfs::build_placed(listing, &SelectionMap::new(), EpisodeNames::Original);
+            assert_eq!(hashes_in(&vfs, SKYFALL_FOLDER), ["h_a"]);
+        }
+    }
+
+    /// A set and a single that hold the same bytes of the film are tried by hash, as two torrents of
+    /// equal size are, in either listing order.
+    #[test]
+    fn with_no_slot_equal_bytes_of_the_film_go_by_hash() {
+        // The set holds a 9 GB copy of Skyfall in an 11 GB torrent; the single is 9 GB.
+        for (set_hash, served) in [("h_aset", "h_aset"), ("h_zset", "h_single")] {
+            for listing in [
+                vec![bond_pair(set_hash, 9 * GB, 2 * GB), single_skyfall(9 * GB)],
+                vec![single_skyfall(9 * GB), bond_pair(set_hash, 9 * GB, 2 * GB)],
+            ] {
+                let vfs =
+                    DebridVfs::build_placed(listing, &SelectionMap::new(), EpisodeNames::Original);
+                assert_eq!(hashes_in(&vfs, SKYFALL_FOLDER), [served]);
+            }
+        }
+    }
+
+    /// A set whose copy of the film the listing does not show counts with nothing, so a smaller
+    /// single copy is served over the file beside the film the set still lists.
+    #[test]
+    fn with_no_slot_a_set_whose_copy_of_the_film_is_not_listed_counts_nothing() {
+        let unlisted_copy = || {
+            let mut set = bond_set();
+            set.info.files[0].selected = 0; // Skyfall's copy; its Alternate Opening stays listed
+            set
+        };
+        for listing in [
+            vec![unlisted_copy(), single_skyfall(GB)],
+            vec![single_skyfall(GB), unlisted_copy()],
+        ] {
+            let vfs =
+                DebridVfs::build_placed(listing, &SelectionMap::new(), EpisodeNames::Original);
+            assert_eq!(
+                names_in(&vfs, SKYFALL_FOLDER),
+                ["Skyfall.2012.2160p.mkv", "movie.nfo"]
+            );
+            assert_eq!(hashes_in(&vfs, SKYFALL_FOLDER), ["h_single"]);
+        }
+    }
+
+    /// A torrent that holds a film and a show holds several titles, so it counts with its copy of
+    /// the film, not with its show's files.
+    #[test]
+    fn with_no_slot_a_torrent_of_a_film_and_a_show_counts_its_copy_of_the_film() {
+        const COPY: &str = "Mixed/Skyfall.2012.mkv";
+        const EPISODES: [&str; 2] = [
+            "Mixed/Breaking.Bad.S01E01.mkv",
+            "Mixed/Breaking.Bad.S01E02.mkv",
+        ];
+        let mixed = || ShownTorrent {
+            info: torrent_of(
+                "mixed",
+                "h_mixed",
+                &[
+                    (COPY, 3 * GB),
+                    (EPISODES[0], 10 * GB),
+                    (EPISODES[1], 10 * GB),
+                ],
+            ),
+            placed: Placed {
+                titles: vec![
+                    film(37724, "Skyfall", "2012"),
+                    show(1396, "Breaking Bad", "2008"),
+                ],
+                files: vec![
+                    film_file(COPY, 3 * GB, 37724),
+                    episode_file(EPISODES[0], 10 * GB, 1396, &[(1, 1)]),
+                    episode_file(EPISODES[1], 10 * GB, 1396, &[(1, 2)]),
+                ],
+            },
+            fallback: movie_meta(37724),
+        };
+        for listing in [
+            vec![mixed(), single_skyfall(5 * GB)],
+            vec![single_skyfall(5 * GB), mixed()],
+        ] {
+            let vfs =
+                DebridVfs::build_placed(listing, &SelectionMap::new(), EpisodeNames::Original);
+            assert_eq!(hashes_in(&vfs, SKYFALL_FOLDER), ["h_single"]);
+            assert_eq!(
+                names_in(&vfs, "Shows/Breaking Bad [tmdbid-1396]/Season 01"),
+                ["Breaking.Bad.S01E01.mkv", "Breaking.Bad.S01E02.mkv"]
+            );
         }
     }
 
