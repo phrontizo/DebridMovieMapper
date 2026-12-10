@@ -151,7 +151,8 @@ const TITLES_TABLE: BytesTable = TableDefinition::new("titles");
 /// has no IMDB id (a mark, `FetchMiss::no_imdb_id`). Slot key (`movie_slot` / `episode_slot`) ->
 /// serde_json(FetchMiss).
 const FETCH_MISSES_TABLE: BytesTable = TableDefinition::new("fetch_misses");
-/// Hashes the reconcile job removed from the library: lowercased hash -> unix secs of the removal.
+/// Hashes the reconcile job, a fetch, dedup or `observe` removed from the library: lowercased hash
+/// -> unix secs of the removal.
 /// The account mirror refuses a hash removed at or after its listing was fetched.
 const REMOVED_HASHES_TABLE: TableDefinition<&str, u64> = TableDefinition::new("removed_hashes");
 
@@ -3300,10 +3301,10 @@ impl Store {
     }
 
     /// [`Store::forget_torrent`] and [`Store::mark_hashes_removed`] for one `hash` in ONE write
-    /// transaction: the reconcile job's removal of a copy whose delete has succeeded. The account
-    /// mirror therefore always finds the record or the mark, never neither. On `Err` nothing
-    /// changed: the record and its slots stay, and no mark is written, so the next run tries the
-    /// title again.
+    /// transaction: a removal by the reconcile job, a fetch, dedup or `observe` of a torrent whose
+    /// delete has succeeded. The account mirror therefore always finds the record or the mark,
+    /// never neither. On `Err` nothing changed: the record and its slots stay, and no mark is
+    /// written, so the next run tries the title again.
     pub async fn mark_removed_and_forget(
         &self,
         hash: String,

@@ -2383,10 +2383,11 @@ pub(crate) async fn record_mirror_owned(
         .iter()
         .map(|(_, rec)| (media_type_of(rec.request.kind), rec.request.tmdb_id))
         .collect();
-    // A user who adds a removed torrent back is recorded at most the listing's lag later.
-    // `execute_remove` writes the mark in the transaction that forgets the record, and this is read
-    // after the snapshot, so a removed hash whose record is missing from the snapshot is already
-    // marked here.
+    // A user who adds a removed torrent back is recorded at most the listing's lag later. Every
+    // removal (the reconcile job's `execute_remove`, a fetch's, dedup's and `observe`'s) writes the
+    // mark in the transaction that forgets the record (`Store::mark_removed_and_forget`), and this
+    // is read after the snapshot, so a removed hash whose record is missing from the snapshot is
+    // already marked here.
     let removed_since_listing = removed_since(store, listing_at).await;
     // Hashes the engine has REJECTED (wrong title / bad audio / corrupt / multi-pack / dead). Never
     // re-adopt one as a mirror copy: a torrent that `observe`/upgrade-staging rejected (and
@@ -2929,10 +2930,12 @@ pub(crate) struct DedupPlan {
 /// it holds a duplicate and none of its copies is needed.
 ///
 /// Copies are compared per film and per episode (rule 28), each at the rank of the file the torrent
-/// serves it from ([`CopyTable`]), at that file's own quality (rule 4): a film's copy at its
-/// [`crate::release::quality_rank`], and an episode at the [`crate::selection::served_rank`] of the
-/// largest file placed on it, so a mixed-quality pack whose file for an episode is a 480p `.avi`
-/// never makes a better copy of that episode redundant. The
+/// serves it from ([`CopyTable`]): a film's copy, and for an episode the largest file placed on it.
+/// Both are ranked as the selection repoint ranks the file it would serve, by
+/// [`crate::selection::served_rank`]: the file's own quality (rule 4), capped by what the file's
+/// name or folders tag. So a mixed-quality pack whose file for an episode is a 480p `.avi` never
+/// makes a better copy of that episode redundant, and nor does a DVDRip film in a set that the
+/// account mirror records at the set's 1080p BluRay. The
 /// rank is resolution, then source tier, then checked before `unverified`: an untagged axis is 0,
 /// so an unknown copy is the lowest at its resolution, yet a known resolution stays a floor, and a
 /// `None` quality is below everything. One copy serves a film or an episode at least as well as
@@ -2950,9 +2953,11 @@ pub(crate) struct DedupPlan {
 /// still-downloading, unchecked, absent or unread copy is never removed, nor ever displaces a
 /// playable one. A candidate must also not be [`crate::keeping::protected`] (rule 31), and must hold
 /// a duplicate: a copy another serving torrent serves at least as well. Candidates are taken worst
-/// first in the keep-priority: the rank, then the score, of the best title the torrent holds a copy
-/// of; then whether a `selection` slot serves it; then how many copies it holds; then the larger
-/// hash goes first. One is removed when it still holds a duplicate among the torrents not marked
+/// first in the keep-priority: the rank of the recorded quality (not the served rank), then the
+/// score, of the best title the torrent holds a copy of; then whether a `selection` slot serves it;
+/// then how many copies it holds; then the larger hash goes first. The order decides only between
+/// copies of equal served rank, so between two such copies the one a slot serves can go when its
+/// recorded quality is lower. One is removed when it still holds a duplicate among the torrents not marked
 /// yet, and no copy it holds is needed with the marked ones left out ([`CopyTable::needed`], as
 /// [`needed_torrents`] judges it, rule 29). So whether a copy is needed is judged against the
 /// torrents that remain: of two torrents that duplicate each other exactly one goes, and two that
@@ -3186,12 +3191,10 @@ impl<'a> CopyTable<'a> {
                         None => prefs.clone(),
                     }
                 });
-                // Each copy at its own file's quality (rule 4): a film's copy as it is, and an
-                // episode's file capped by what its name or folders tag, as the tree serves it.
-                let rank = match copy {
-                    CopyOf::Film(_) => quality_rank(file.quality.as_ref()),
-                    CopyOf::Episode { .. } => served_rank(file.quality.as_ref(), &file.path),
-                };
+                // Each copy at its own file's quality (rule 4), capped by what the file's name or
+                // folders tag, as the selection repoint ranks the file it would serve: a film's
+                // copy and an episode's file alike.
+                let rank = served_rank(file.quality.as_ref(), &file.path);
                 let dub = files
                     .get(&torrents[torrent].hash)
                     .is_some_and(|info| copy_tags_wrong_audio(info, &file.path, audio));
@@ -3256,8 +3259,9 @@ impl<'a> CopyTable<'a> {
             })
     }
 
-    /// Torrent `i`'s keep-priority, the highest kept first: the rank, then the score, of the best
-    /// copy of a title it holds ([`crate::torrents::TorrentRecord::quality_of`]); then whether a
+    /// Torrent `i`'s keep-priority, the highest kept first: the rank of the recorded quality, not
+    /// the served rank, then the score, of the best copy of a title it holds
+    /// ([`crate::torrents::TorrentRecord::quality_of`]); then whether a
     /// `selection` slot serves it (`served`); then how many copies it holds.
     fn priority(
         &self,
@@ -8181,6 +8185,99 @@ mod tests {
             "the set's copy of Skyfall is the worse one, and nothing else it holds is kept"
         );
         assert_eq!(needed(&records, &[movie(SKYFALL)], &[]), vec!["sky"]);
+    }
+
+    /// A set named as 1080p BluRay ("bond") whose copy of Skyfall is the file `skyfall`, beside
+    /// its copy of Quantum of Solace, and a 1080p WEB single of Skyfall ("sky"). Each file has the
+    /// quality the account mirror records for it ([`mirror_quality`]), which fills an axis the
+    /// file's name leaves untagged from the torrent's name.
+    fn a_set_named_as_bluray_beside_a_web_single(
+        skyfall: &str,
+    ) -> Vec<(String, crate::torrents::TorrentRecord)> {
+        use crate::torrents::fixtures::{added_directly, film_file};
+        let listed = |name: &str, paths: &[&str]| crate::rd_client::TorrentInfo {
+            filename: name.into(),
+            files: paths
+                .iter()
+                .enumerate()
+                .map(|(i, path)| crate::rd_client::TorrentFile {
+                    id: i as u32,
+                    path: path.to_string(),
+                    bytes: 4 * GB,
+                    selected: 1,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        // The listed files, each placed on its film at the quality the mirror records.
+        let placed = |info: &crate::rd_client::TorrentInfo, films: &[u64]| {
+            info.files
+                .iter()
+                .zip(films)
+                .map(|(file, &tmdb)| {
+                    with_quality(
+                        film_file(&file.path, file.bytes, tmdb),
+                        mirror_quality(info, file, &default_prefs()),
+                    )
+                })
+                .collect()
+        };
+        let set = listed(
+            "Bond.Collection.1080p.BluRay.x264-GRP",
+            &[skyfall, "Quantum.of.Solace.2008.mkv"],
+        );
+        let single = listed(
+            "Skyfall.2012.1080p.WEB-DL.x264-GRP",
+            &["Skyfall.2012.1080p.WEB-DL.x264-GRP.mkv"],
+        );
+        recs(vec![
+            (
+                "bond",
+                added_directly(
+                    vec![film_title(SKYFALL), film_title(QUANTUM)],
+                    placed(&set, &[SKYFALL, QUANTUM]),
+                ),
+            ),
+            (
+                "sky",
+                added_directly(vec![film_title(SKYFALL)], placed(&single, &[SKYFALL])),
+            ),
+        ])
+    }
+
+    /// Rules 4 and 28: a film's copy inside a set is ranked as the selection repoint serves it, at
+    /// its file's quality capped by what the file's own name shows (`selection::served_rank`). A
+    /// set named as 1080p BluRay holds a DVDRip of Skyfall, which the mirror records at the set's
+    /// 1080p BluRay, since `release::parse` reads no resolution or source in the file's name. The
+    /// repoint serves the 1080p WEB single over it, so the single stays and is needed. The set
+    /// stays while it holds the only copy of Quantum of Solace, and goes once that film is not
+    /// kept.
+    #[test]
+    fn dedup_ranks_a_film_inside_a_set_by_what_its_own_file_shows() {
+        let records = a_set_named_as_bluray_beside_a_web_single("Skyfall.2012.DVDRip.XviD.avi");
+        let recorded = records[0].1.film_copy(SKYFALL).unwrap().quality.as_ref();
+        assert_eq!(
+            recorded.map(|q| (q.resolution, q.source_tier)),
+            Some((1080, 6_000)),
+            "the mirror records the DVDRip at the set's 1080p BluRay"
+        );
+        let both = [movie(SKYFALL), movie(QUANTUM)];
+        assert!(dedup(&records, &both, &[]).is_empty());
+        assert_eq!(needed(&records, &both, &[]), vec!["bond", "sky"]);
+        assert_eq!(dedup(&records, &[movie(SKYFALL)], &[]), vec!["bond"]);
+        assert_eq!(needed(&records, &[movie(SKYFALL)], &[]), vec!["sky"]);
+    }
+
+    /// The same set, its copy of Skyfall a 1080p BluRay as its own name shows, serves the film
+    /// better than the 1080p WEB single, so the single goes, whether or not the set's other film is
+    /// kept.
+    #[test]
+    fn a_single_goes_when_a_sets_copy_is_better_by_what_its_own_file_shows() {
+        let records =
+            a_set_named_as_bluray_beside_a_web_single("Skyfall.2012.1080p.BluRay.x264.mkv");
+        for kept in [&[movie(SKYFALL), movie(QUANTUM)][..], &[movie(SKYFALL)]] {
+            assert_eq!(dedup(&records, kept, &[]), vec!["sky"], "kept: {kept:?}");
+        }
     }
 
     /// Rule 30: a set goes once every kept film it holds is served at least as well by another

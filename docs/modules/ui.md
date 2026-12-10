@@ -723,7 +723,8 @@ A kept title the viewer does not keep says whose keep it is after the others: "A
 A plain listed title nobody else lists has no such line.
 `Card::on_own_list` makes a card so: it takes the viewer, who leads `lister_names`, out of them, and gives the card that line, an empty reason when there is none, which `html::title_list` then does not draw.
 The card tells "Waiting" from "Fetching" by whether the library holds a copy (`TitleFacts::in_library`), with no read of its own.
-The card's best copy is the one `release::quality_rank` ranks highest, as dedup and the selection pass rank it.
+The card's best copy is the one whose recorded quality `release::quality_rank` ranks highest.
+Dedup and the selection pass order copies the same way, but each at its file's quality capped by what the file's name shows (`selection::served_rank`).
 `short_date` writes a date such as "3 Dec" in the server's local time.
 
 `html::title_list` draws the cards for this page and the pages that follow, and `html::view_switch` draws the two view buttons.

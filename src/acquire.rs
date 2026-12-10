@@ -1792,9 +1792,17 @@ impl AcquisitionEngine {
                             // serves (resolution, then source tier, then checked before unchecked;
                             // an untagged axis is the lowest), a checked copy giving way to an
                             // unchecked one only for a higher resolution; at equal rank the score
-                            // decides. With no quality on either side nothing is provable → keep.
+                            // decides. The old holder's file counts at its own quality, read as
+                            // the repoint reads the file a slot serves
+                            // (`selection::episode_slot_quality`: a file its record does not place
+                            // on the show at the copy's), and this pack's at the quality the settle
+                            // wrote. With no quality on either side nothing is provable → keep.
                             Some(old) => {
-                                let old_quality = old.quality_of(MediaKind::Series, id);
+                                let old_quality = crate::selection::episode_slot_quality(
+                                    &old,
+                                    id,
+                                    &existing.file_path,
+                                );
                                 (new_quality.is_some() || old_quality.is_some())
                                     && crate::selection::takes_slot_from(
                                         (new_quality.as_ref(), path),
@@ -12446,6 +12454,203 @@ mod tests {
                 .hash,
             "hpack"
         );
+    }
+
+    /// A cached, checked quality of `resolution` and `source_tier`.
+    fn quality_at(resolution: u16, source_tier: i64) -> crate::release::QualitySummary {
+        crate::release::QualitySummary {
+            cached: true,
+            source_tier,
+            resolution,
+            score: 1_000,
+            unverified: false,
+        }
+    }
+
+    /// A pending pack of S01E01 and S01E02 ("hpack"), fetched at 1080p WEB, meets a torrent added
+    /// directly ("hold") whose slots serve both episodes from its read files: its E01 file at
+    /// `old_e01`, and its larger E02 file at `old_e02`, which is therefore its copy's quality. One
+    /// `observe` settles the pack and judges each slot. The scan then places the pack's files as it
+    /// places a fetched torrent's (`Store::place_unread`, each file of the copy taking the quality
+    /// the fetch recorded). Returns the store and what the selection repoint plans next.
+    async fn a_pack_meets_an_old_holder(
+        old_e01: crate::release::QualitySummary,
+        old_e02: crate::release::QualitySummary,
+    ) -> (Store, Vec<crate::selection::SlotRepoint>) {
+        use crate::torrents::fixtures::{added_directly, episode_file, show};
+        let rated = |file: crate::torrents::FileRecord, quality| crate::torrents::FileRecord {
+            quality: Some(quality),
+            ..file
+        };
+        let st = store();
+        let old = added_directly(
+            vec![show(27205, "Show", "2023")],
+            vec![
+                rated(
+                    episode_file("Old/Show.S01E02.mkv", 4_000_000_000, 27205, &[(1, 2)]),
+                    old_e02.clone(),
+                ),
+                rated(
+                    episode_file("Old/Show.S01E01.mkv", 2_000_000_000, 27205, &[(1, 1)]),
+                    old_e01,
+                ),
+            ],
+        );
+        assert_eq!(
+            old.quality_of(MediaKind::Series, 27205),
+            Some(&old_e02),
+            "the old holder's copy has its largest file's quality"
+        );
+        st.put_torrent("hold".into(), old).await.unwrap();
+        st.put_owned(
+            "hpack".into(),
+            OwnedRecord {
+                request: AcquireRequest {
+                    season: Some(1),
+                    episode: Some(2),
+                    ..show_req()
+                },
+                origin: Origin::Fetched,
+                added_at: now_secs(),
+                status: OwnedStatus::Pending,
+                provides: vec![(1, 2)],
+                quality: Some(quality_at(1080, 3_000)),
+            },
+        )
+        .await
+        .unwrap();
+        for (episode, path) in [(1, "Old/Show.S01E01.mkv"), (2, "Old/Show.S01E02.mkv")] {
+            st.put_selection(
+                crate::store::episode_slot(27205, 1, episode),
+                crate::store::SelectionEntry {
+                    hash: "hold".into(),
+                    file_path: path.into(),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let pack_files = vec![
+            video(0, "Show.S01E01.mkv", 1_000_000_000, 1),
+            video(1, "Show.S01E02.mkv", 1_000_000_000, 1),
+        ];
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            torrent_info: Some(TI {
+                id: "tid_hpack".into(),
+                hash: "hpack".into(),
+                status: "downloaded".into(),
+                files: pack_files.clone(),
+                links: vec!["https://cdn/e01".into(), "https://cdn/e02".into()],
+                ..Default::default()
+            }),
+            resolved_url: Some("https://cdn/e02".into()),
+            ..Default::default()
+        });
+        let eng = engine(
+            provider,
+            Arc::new(MockScraper::default()),
+            Arc::new(OkValidator(true)),
+            Arc::new(CannedProber(Ok(vec![Track {
+                kind: crate::probe::TrackKind::Audio,
+                language: Some("eng".into()),
+            }]))),
+            st.clone(),
+        );
+        eng.observe(&[
+            torrent("tid_hpack", "hpack", "downloaded", 100.0),
+            torrent("tid_hold", "hold", "downloaded", 100.0),
+        ])
+        .await;
+
+        let pack_info = TI {
+            hash: "hpack".into(),
+            files: pack_files,
+            ..Default::default()
+        };
+        let title = st.get_torrent("hpack".into()).await.unwrap().titles[0].clone();
+        let files = crate::schema_v10::place_by_v9_reading(&pack_info, &title, None);
+        let placed = crate::torrents::Placed {
+            titles: vec![title],
+            files,
+        };
+        assert!(st.place_unread("hpack".into(), placed).await.unwrap());
+        let old_info = TI {
+            hash: "hold".into(),
+            files: vec![
+                video(0, "Old/Show.S01E02.mkv", 4_000_000_000, 1),
+                video(1, "Old/Show.S01E01.mkv", 2_000_000_000, 1),
+            ],
+            ..Default::default()
+        };
+        let plan = crate::selection::plan_selection_repoints(
+            &st.all_torrents().await,
+            &st.all_selection().await,
+            &[&old_info, &pack_info],
+            crate::selection::RepointRules {
+                max_resolution: 1080,
+                allow_resolution_downgrade: false,
+            },
+            &prefs(),
+        );
+        (st, plan)
+    }
+
+    /// The pack slot gate ranks the file the slot serves at that file's own quality, as the
+    /// selection repoint does, and not at the quality of its torrent's largest file: a 1080p WEB
+    /// pack takes the E01 slot from a pack whose E01 file is 720p WEB, though that pack's largest
+    /// file is 1080p BluRay, and leaves it the E02 slot its 1080p BluRay file serves. The repoint
+    /// then has nothing to move back.
+    #[tokio::test]
+    async fn the_pack_slot_gate_ranks_the_old_holders_file_at_its_own_quality() {
+        let (st, plan) =
+            a_pack_meets_an_old_holder(quality_at(720, 3_000), quality_at(1080, 6_000)).await;
+        assert_eq!(
+            st.get_selection(crate::store::episode_slot(27205, 1, 1))
+                .await
+                .unwrap(),
+            crate::store::SelectionEntry {
+                hash: "hpack".into(),
+                file_path: "Show.S01E01.mkv".into(),
+            }
+        );
+        assert_eq!(
+            st.get_selection(crate::store::episode_slot(27205, 1, 2))
+                .await
+                .unwrap()
+                .hash,
+            "hold",
+            "the old holder's 1080p BluRay E02 keeps its slot"
+        );
+        assert!(plan.is_empty(), "{plan:?}");
+    }
+
+    /// The other way round: the old holder's E01 file is 1080p BluRay, better than its copy, whose
+    /// larger E02 file is 720p WEB. The 1080p WEB pack ranks between the two, so it leaves the old
+    /// holder the E01 slot and takes only E02, and the repoint has nothing to move back. Ranked at
+    /// the copy's quality, the old holder would lose the E01 slot, and the repoint would move it
+    /// back.
+    #[tokio::test]
+    async fn the_pack_slot_gate_keeps_a_slot_the_old_holders_own_file_serves_better() {
+        let (st, plan) =
+            a_pack_meets_an_old_holder(quality_at(1080, 6_000), quality_at(720, 3_000)).await;
+        assert_eq!(
+            st.get_selection(crate::store::episode_slot(27205, 1, 1))
+                .await
+                .unwrap(),
+            crate::store::SelectionEntry {
+                hash: "hold".into(),
+                file_path: "Old/Show.S01E01.mkv".into(),
+            }
+        );
+        assert_eq!(
+            st.get_selection(crate::store::episode_slot(27205, 1, 2))
+                .await
+                .unwrap()
+                .hash,
+            "hpack",
+            "the pack's 1080p WEB E02 takes the slot from the 720p WEB file"
+        );
+        assert!(plan.is_empty(), "{plan:?}");
     }
 
     /// Unknown quality is the lowest: a KNOWN pack takes a sibling slot held by an unknown-quality

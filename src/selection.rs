@@ -124,11 +124,10 @@ pub fn plan_selection_repoints(
                 None => continue,
             }
         } else {
-            let quality = match cur.episode_file_at(&entry.file_path) {
-                Some(file) => file.quality.as_ref(),
-                None => cur.copy.quality.as_ref(),
-            };
-            (entry.file_path.as_str(), quality)
+            (
+                entry.file_path.as_str(),
+                episode_slot_quality(cur.record, tmdb, &entry.file_path),
+            )
         };
         let cur_rank = served_rank(served_quality, served);
         // The title's audio requirement, resolved as acquisition resolves it: from the served
@@ -207,15 +206,6 @@ impl<'a> ServableCopy<'a> {
     /// Its quality's score, the lowest when it has no quality.
     fn score(&self) -> i64 {
         self.copy.quality.as_ref().map_or(i64::MIN, |q| q.score)
-    }
-
-    /// The file at `path` its record places on an episode of the show, if any.
-    fn episode_file_at(&self, path: &str) -> Option<&'a FileRecord> {
-        self.record
-            .episode_files(self.title.1)
-            .into_iter()
-            .map(|(_, _, file)| file)
-            .find(|file| file.path == path)
     }
 }
 
@@ -631,8 +621,8 @@ fn unchecked_may_displace(
     new.checked || !cur.checked || new.resolution > cur.resolution
 }
 
-/// Whether a copy may take an episode slot from the copy serving it, each given as its record's
-/// quality and the file it would serve: the [`served_rank`] of its file is higher (subject to
+/// Whether a copy may take an episode slot from the copy serving it, each given as a quality and
+/// the file it would serve: the [`served_rank`] of its file is higher (subject to
 /// [`unchecked_may_displace`]), or equal with a score at least as high. `observe`'s gate for a newly
 /// verified pack meeting a slot another owned release serves. [`plan_selection_repoints`] moves a
 /// slot only on a STRICTLY higher served rank under the same rules, so it never moves a slot back
@@ -646,6 +636,26 @@ pub(crate) fn takes_slot_from(
     let score = |q: Option<&crate::release::QualitySummary>| q.map(|q| q.score).unwrap_or(i64::MIN);
     unchecked_may_displace(new_rank, cur_rank)
         && (new_rank > cur_rank || (new_rank == cur_rank && score(new.0) >= score(cur.0)))
+}
+
+/// The quality an episode slot of the show `tmdb` that names the file `path` is ranked at, in
+/// `record`, the record of the torrent the slot serves: that file's own quality (rule 4) when the
+/// record places it on an episode of the show, else the copy's ([`TorrentRecord::quality_of`]).
+/// [`plan_selection_repoints`] ranks the file a slot serves at it, and `observe`'s pack gate the
+/// copy whose slot a pack would take ([`takes_slot_from`]), so the two read that side alike.
+pub(crate) fn episode_slot_quality<'a>(
+    record: &'a TorrentRecord,
+    tmdb: u64,
+    path: &str,
+) -> Option<&'a crate::release::QualitySummary> {
+    match record
+        .episode_files(tmdb)
+        .into_iter()
+        .find(|(_, _, file)| file.path == path)
+    {
+        Some((_, _, file)) => file.quality.as_ref(),
+        None => record.quality_of(crate::scraper::MediaKind::Series, tmdb),
+    }
 }
 
 /// A parsed slot key ([`crate::store::movie_slot`] / [`crate::store::episode_slot`]).
@@ -2627,6 +2637,76 @@ mod tests {
                 assert!(removed.is_empty(), "{removed:?}");
             }
         }
+    }
+
+    /// A 1080p WEB single of S01E02 ("single"), and a pack ("pack") whose S01E01 is 1080p BluRay
+    /// and whose smaller S01E02 is 720p WEB, their names tagging nothing. The pack's copy has the
+    /// quality of its largest file, 1080p BluRay.
+    fn a_single_and_a_pack_with_a_worse_s01e02() -> [((String, TorrentRecord), TorrentInfo); 2] {
+        let show_7 = show(7, "Show", "2010");
+        let single = read_torrent(
+            "single",
+            vec![show_7.clone()],
+            vec![rated(
+                episode_file("Show.S01E02.mkv", 3_000, 7, &[(1, 2)]),
+                q(1080, 3_000, 1),
+            )],
+        );
+        let pack = read_torrent(
+            "pack",
+            vec![show_7],
+            vec![
+                rated(
+                    episode_file("Pack/Show.S01E01.mkv", 4_000, 7, &[(1, 1)]),
+                    q(1080, 6_000, 1),
+                ),
+                rated(
+                    episode_file("Pack/Show.S01E02.mkv", 2_000, 7, &[(1, 2)]),
+                    q(720, 3_000, 1),
+                ),
+            ],
+        );
+        assert_eq!(
+            pack.0 .1.quality_of(MediaKind::Series, 7),
+            q(1080, 6_000, 1).as_ref()
+        );
+        [single, pack]
+    }
+
+    /// Rule 4: the file a slot serves is ranked at its own quality as well, never at its copy's. A
+    /// slot on the pack's 720p WEB S01E02 moves to the 1080p WEB single, though the pack's copy is
+    /// 1080p BluRay.
+    #[test]
+    fn the_repoint_ranks_the_file_a_slot_serves_at_its_own_quality() {
+        let [(single_record, single), (pack_record, pack)] =
+            a_single_and_a_pack_with_a_worse_s01e02();
+        let records = vec![single_record, pack_record];
+        let on_pack = vec![(episode_slot(7, 1, 2), sel("pack", "Pack/Show.S01E02.mkv"))];
+        assert_eq!(
+            plan_selection_repoints(&records, &on_pack, &[&single, &pack], OFF, &prefs()),
+            vec![SlotRepoint {
+                slot: episode_slot(7, 1, 2),
+                from: sel("pack", "Pack/Show.S01E02.mkv"),
+                to: sel("single", "Show.S01E02.mkv"),
+            }]
+        );
+    }
+
+    /// Rule 4: a slot made for an episode that has none goes to the copy whose own file for the
+    /// episode serves it best, never to the copy whose quality is higher: the 1080p WEB single wins
+    /// over the pack, whose copy is 1080p BluRay and whose S01E02 is 720p WEB.
+    #[test]
+    fn a_created_slot_ranks_each_copy_by_its_own_file_for_the_episode() {
+        let [(single_record, single), (pack_record, pack)] =
+            a_single_and_a_pack_with_a_worse_s01e02();
+        let records = vec![single_record, pack_record];
+        assert_eq!(
+            plan_missing_episode_slots(&records, &[], &[&single, &pack], OFF, &prefs()),
+            vec![SlotCreation {
+                slot: episode_slot(7, 1, 2),
+                to: sel("single", "Show.S01E02.mkv"),
+            }]
+        );
     }
 
     /// A feature-sized video, as a set of several films holds several of.
