@@ -168,8 +168,9 @@ The first start writes the record whatever it lacks, so after a start that lacke
   For a movie or a singleton episode it never goes below a within-ceiling resolution the title already owns, a copy whose source is untagged included (`upgrade::within_ceiling_floor`): owning a 2160p copy and an untagged 1080p copy under a 1080p ceiling, only a cached 1080p release replaces them, never a 720p one.
   An over-ceiling season pack (`correct_over_ceiling_packs`) has no such floor: it is replaced by the best cached within-ceiling pack covering its episodes, whatever else the show owns.
   Only the old pack is pruned, and the scan loop's selection repoint then moves a slot to any better within-ceiling copy the show already owns for that episode.
-  An over-ceiling pack holding a video file with no episode code that its record doesn't account for (`upgrade::copies_holding_codeless_files`) is not corrected at all: pack correction skips it before scraping, since keeping it beside a replacement would stage another pack on every visit.
-  A pack the engine acquired whose record maps that file to an episode in its `provides` (`vfs::codeless_episode_files`, e.g. `Season 04/E09 - Title.mkv` under an explicit season) is corrected like any other.
+  An over-ceiling pack the correction could not prune (`upgrade::prunable_after_swap`) is not corrected at all: one added directly that holds a file DMM could not place (rule 31), or one that holds a copy of another kept title (rule 40).
+  Pack correction skips it before scraping, since keeping it beside a replacement would stage another pack on every visit.
+  A pack DMM fetched that holds no other kept title is corrected like any other, a file DMM could not place included.
 
 ### Advanced
 

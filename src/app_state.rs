@@ -133,11 +133,13 @@ pub struct AppState {
     pub jellyfin_gate: Arc<crate::account_move::RunGate>,
     /// Held while a pass judges which torrents are redundant because other torrents serve their
     /// titles, and deletes them (ruling 27): by dedup (`tasks::dedup_owned`) from its read of the
-    /// records to its last delete, and by an upgrade's swap (`upgrade::apply_upgrade`, from before
-    /// its read re-check to the swap's last delete). For dedup and a film's swap, whose prune reads
-    /// the records inside it (`upgrade::prunable_after_swap`), neither deletes the torrent the
-    /// other's judgement rests on, and each reads the records after the other's deletes. Taken
-    /// after `run_gate`, never before.
+    /// records to its last delete, by an upgrade's swap (`upgrade::apply_upgrade`, from before
+    /// its read re-check to the swap's last delete) and by consolidation
+    /// (`upgrade::consolidate_show_seasons`, from before a season's read check to its prune's last
+    /// delete). Each prune reads what it judges on inside it (the records, and for a show's pack
+    /// its slots and the show's other copies), so no holder deletes the torrent another's
+    /// judgement rests on, and each reads after the other's deletes. Taken after `run_gate`, never
+    /// before.
     pub redundant_removal: Arc<tokio::sync::Mutex<()>>,
     /// Unix time of the last accepted event, 0 for none: the last one from Jellyfin's Webhook
     /// plugin that `jellyfin_sync::apply_event` applied. The Jellyfin job reads it to back its full

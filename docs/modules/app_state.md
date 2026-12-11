@@ -10,10 +10,10 @@ A test `AppState` built by hand makes a channel of its own, so a test that wants
 `scan_nudge` is one of the same kind that runs the scan loop's next tick and the account move's next run at once; a switch to another debrid account nudges it (`account_move.md`).
 `run_gate` is the `account_move::RunGate` every run that reads the debrid account and then writes records or deletes holds for reading, and a switch to another account takes for writing.
 `jellyfin_gate` is a second `RunGate`, for the Jellyfin server: every run that reads the server and then writes the store, or reads the store and then writes the server, holds it for reading, and a move to another server takes it for writing (`jellyfin_move.md`).
-`redundant_removal` is a `tokio::sync::Mutex<()>` held while a pass judges which torrents other torrents make redundant and deletes them (ruling 27 of the torrent-holds-files plan): by dedup (`tasks::dedup_owned`) from its read of the records to its last delete, and by an upgrade's swap (`upgrade::apply_upgrade`) from before its read re-check to the swap's last delete.
-For dedup and for a film's swap, whose prune reads the records inside it (`upgrade::prunable_after_swap`), neither deletes a torrent the other's judgement rests on, and each reads the records after the other's deletes.
-A show's swap holds it too, but the pack prune reads the coverage it judges before it takes it.
-Both take it while they hold `run_gate` for reading, never before.
+`redundant_removal` is a `tokio::sync::Mutex<()>` held while a pass judges which torrents other torrents make redundant and deletes them (ruling 27 of the torrent-holds-files plan): by dedup (`tasks::dedup_owned`) from its read of the records to its last delete, by an upgrade's swap (`upgrade::apply_upgrade`) from before its read re-check to the swap's last delete, and by consolidation (`upgrade::consolidate_show_seasons`) from before a season's read check to the last delete of its prune.
+Each prune reads what it judges on inside it: the records (`upgrade::prunable_after_swap`), and for a show's pack also the pack's slots and the show's other copies (`upgrade::PackSwap::coverage`).
+So no holder deletes a torrent another's judgement rests on, and each reads after the other's deletes.
+Each takes it while it holds `run_gate` for reading, never before.
 `jellyfin_events` is an `Arc<AtomicU64>` holding the unix time of the last event from Jellyfin's Webhook plugin that `jellyfin_sync::apply_event` applied, or 0 for none.
 A move to another Jellyfin server sets it back to 0, since those events were the old server's.
 The webhook route sets it, and the Jellyfin job reads it to back its full read off to hourly (`scheduler.md`).

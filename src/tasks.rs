@@ -2209,48 +2209,6 @@ pub(crate) async fn backfill_missing_imdb_ids(
     filled
 }
 
-/// Whether `info` holds an emittable video file ([`crate::vfs::emittable_video_files`]) whose name
-/// carries no episode code (`vfs::parse_se_all` reads nothing in its basename: an OVA or special
-/// named without one, a `Season 02/E01 - Title.mkv`, an anime absolute number) and that the copy's
-/// own record, providing `provides`, doesn't account for. Such a file is shown by the VFS (in the
-/// season its folder or name gives), yet no other copy's coverage accounts for it, so the upgrade
-/// engine never prunes a show hash holding one in a show swap. A code-less file is accounted for
-/// when the acquisition engine maps it to an episode in `provides`
-/// ([`crate::vfs::codeless_episode_files`]), as `observe` records an engine copy
-/// of an absolute-numbered single or a code-less pack: that file is the episode's copy like any
-/// coded one. An account-mirror record never lists such an episode (its `provides` comes from
-/// episode codes alone), so the user's own code-less copies stay protected.
-pub(crate) fn holds_codeless_video(
-    info: &crate::rd_client::TorrentInfo,
-    provides: &[(u32, u32)],
-) -> bool {
-    let accounted = accounted_codeless_files(info, provides);
-    crate::vfs::emittable_video_files(info)
-        .into_iter()
-        .any(|f| {
-            let base = f.path.rsplit('/').next().unwrap_or(&f.path);
-            crate::vfs::parse_se_all(base).is_empty() && !accounted.contains_key(&f.path)
-        })
-}
-
-/// The code-less video files of `info` that a record providing `provides` accounts for, each with
-/// its episode: those the acquisition engine maps to an episode in `provides`
-/// ([`crate::vfs::codeless_episode_files`]). Empty for an account-mirror record, whose
-/// `provides` comes from episode codes alone.
-fn accounted_codeless_files(
-    info: &crate::rd_client::TorrentInfo,
-    provides: &[(u32, u32)],
-) -> HashMap<String, (u32, u32)> {
-    if provides.is_empty() {
-        return HashMap::new();
-    }
-    crate::vfs::codeless_episode_files(info)
-        .into_iter()
-        .filter(|(s, e, _)| provides.contains(&(*s, *e)))
-        .map(|(s, e, path)| (path, (s, e)))
-        .collect()
-}
-
 /// Record every present torrent of `current_data` that has no record and whose files the scan
 /// placed, as a torrent **added directly** (the "account mirror", rule 7): `Verified`, holding every
 /// title a file of it is placed on or beside, each copy with the quality of its own file (rule 4,
@@ -3281,16 +3239,7 @@ fn copies_in(rec: &crate::torrents::TorrentRecord) -> Vec<(CopyOf, &crate::torre
                     .map(|file| (CopyOf::Film(title.tmdb_id), file)),
             ),
             MediaKind::Series => {
-                let mut largest: std::collections::BTreeMap<
-                    (u32, u32),
-                    &crate::torrents::FileRecord,
-                > = std::collections::BTreeMap::new();
-                for (season, episode, file) in rec.episode_files(title.tmdb_id) {
-                    let held = largest.entry((season, episode)).or_insert(file);
-                    if file.bytes > held.bytes {
-                        *held = file;
-                    }
-                }
+                let largest = episode_copy_files(rec, title.tmdb_id);
                 out.extend(largest.into_iter().map(|((season, episode), file)| {
                     let show = title.tmdb_id;
                     (
@@ -3306,6 +3255,24 @@ fn copies_in(rec: &crate::torrents::TorrentRecord) -> Vec<(CopyOf, &crate::torre
         }
     }
     out
+}
+
+/// Each episode of the show `show` that `rec` places a file on, with the file it serves the
+/// episode from: the largest placed on it, the first of equal size. Dedup ranks an episode's copy
+/// by this file ([`copies_in`]), and so do the upgrade pass's show phases.
+pub(crate) fn episode_copy_files(
+    rec: &crate::torrents::TorrentRecord,
+    show: u64,
+) -> std::collections::BTreeMap<(u32, u32), &crate::torrents::FileRecord> {
+    let mut largest: std::collections::BTreeMap<(u32, u32), &crate::torrents::FileRecord> =
+        std::collections::BTreeMap::new();
+    for (season, episode, file) in rec.episode_files(show) {
+        let held = largest.entry((season, episode)).or_insert(file);
+        if file.bytes > held.bytes {
+            *held = file;
+        }
+    }
+    largest
 }
 
 /// The titles a counting record added within `idle_secs` of `now` holds. Such a title may have an
@@ -16205,6 +16172,75 @@ mod dedup_owned_tests {
             "two is the second film's only copy now"
         );
         assert!(store.get_torrent("two".into()).await.is_some());
+    }
+
+    /// Ruling 27, dedup's side, for a show: while a show swap's pack prune holds the lock, dedup
+    /// waits. The stand-in for the prune removes the pack, whose E01 made `one` a duplicate, and
+    /// lets go. Dedup then reads the records afresh and keeps `one`, E01's only copy now.
+    #[tokio::test]
+    async fn dedup_waits_for_a_pack_prune_and_keeps_a_single_whose_duplicate_it_pruned() {
+        use crate::torrents::fixtures::{added_directly, episode_file, show};
+        use crate::torrents::FileRecord;
+        let file = |path: &str, episode: u32| FileRecord {
+            quality: Some(crate::release::QualitySummary {
+                cached: true,
+                source_tier: 0,
+                resolution: 1080,
+                score: 1,
+                unverified: false,
+            }),
+            ..episode_file(path, 2_000_000_000, 1399, &[(1, episode)])
+        };
+        let held = show(1399, "S", "2019");
+        let store = mem_store();
+        let pack = added_directly(
+            vec![held.clone()],
+            vec![file("Pack/S.S01E01.mkv", 1), file("Pack/S.S01E02.mkv", 2)],
+        );
+        store.put_torrent("pack".into(), pack).await.unwrap();
+        let single = added_directly(vec![held], vec![file("S.S01E01.mkv", 1)]);
+        store.put_torrent("one".into(), single).await.unwrap();
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            torrents: vec![torrent("t_pack", "pack"), torrent("t_one", "one")],
+            deleted: deleted.clone(),
+            ..Default::default()
+        });
+        let torrents = provider.get_torrents().await.unwrap();
+        let app = build_app(store.clone(), provider, true).await;
+        let prune = app.redundant_removal.clone().lock_owned().await;
+        let dedup = tokio::spawn({
+            let app = app.clone();
+            async move {
+                dedup_owned(
+                    &app,
+                    &app.config.get(),
+                    &torrents,
+                    &std::collections::HashSet::new(),
+                    &servable(&torrents),
+                    true,
+                )
+                .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            deleted.lock().unwrap().is_empty(),
+            "dedup waits for the lock"
+        );
+
+        store
+            .mark_removed_and_forget("pack".into(), crate::now_unix_secs())
+            .await
+            .unwrap();
+        drop(prune);
+        dedup.await.unwrap();
+
+        assert!(
+            deleted.lock().unwrap().is_empty(),
+            "one is E01's only copy now"
+        );
+        assert!(store.get_torrent("one".into()).await.is_some());
     }
 
     /// When the lists or the torrent records cannot be read, dedup plans nothing and deletes

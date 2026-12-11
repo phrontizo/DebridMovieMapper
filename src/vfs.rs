@@ -313,9 +313,8 @@ fn is_channel_layout(number: &str, after: &[u8]) -> bool {
 /// The selected video files of `t` the VFS can actually EMIT (`emittable_video_files_with_links`).
 /// Every consumer that needs the VFS's view of a torrent's playable files reads this: the build's
 /// episode-slot check (`present_files`), `selection::plan_selection_repoints`, and the scan loop's
-/// file refresh (`tasks::refresh_fileless_infos`), the account mirror's no-video check and the
-/// upgrade engine's `tasks::holds_codeless_video`. So a slot, or a decision about a torrent's
-/// files, only ever concerns a file the build will emit.
+/// file refresh (`tasks::refresh_fileless_infos`) and the account mirror's no-video check. So a
+/// slot, or a decision about a torrent's files, only ever concerns a file the build will emit.
 pub(crate) fn emittable_video_files(t: &TorrentInfo) -> Vec<&crate::rd_client::TorrentFile> {
     emittable_video_files_with_links(t)
         .map(|(f, _)| f)
@@ -2345,12 +2344,10 @@ pub(crate) fn codeless_episode(path: &str) -> Option<(u32, u32)> {
 /// file (coded or not), the names are ambiguous and nothing is mapped, and so is a multi-file pack
 /// whose parts of a total are not one run (every code-less video a part of the same total, each
 /// part once). `observe` and the upgrade
-/// engine's staging sites map episodes with it ([`show_episode_files`]), the VFS build gates a
-/// code-less file on the episode it maps to, and `tasks::holds_codeless_video` (the upgrade
-/// engine's show-swap prune guard) reads it to tell whether a record's `provides` accounts for a
-/// code-less file. The account mirror's `provides` reads episode codes alone ([`episode_files`]), so a
-/// user's own code-less copy keeps an empty `provides` (and stays protected), while the build
-/// hides a code-less file whose episode another present copy's slot serves.
+/// engine's staging sites map episodes with it ([`show_episode_files`]), the scan places every
+/// torrent's code-less files with it (`schema_v10::show_placements`, rule 12), and the VFS build
+/// gates a code-less file on the episode it maps to, hiding one whose episode another present
+/// copy's slot serves.
 pub(crate) fn codeless_episode_files(info: &TorrentInfo) -> Vec<(u32, u32, String)> {
     let videos: Vec<&crate::rd_client::TorrentFile> = info
         .files
