@@ -485,6 +485,37 @@ mod tests {
         assert!(!leaving.contains("In a set"), "{leaving}");
     }
 
+    /// Rule 7 and ruling 16: a title held only by a record that is only shown is not in the
+    /// library, as its own page says: on Sam's list it waits to be fetched, and on no list it has
+    /// no card.
+    #[tokio::test]
+    async fn a_title_held_only_by_a_record_that_is_only_shown_is_not_in_the_library() {
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        let f = fixture(None).await;
+        for (id, name) in [(5, "Echo"), (6, "Foxtrot")] {
+            title(&f.store, MediaType::Movie, id, name, None).await;
+            let shown = crate::torrents::TorrentRecord {
+                shown_only: true,
+                ..added_directly(
+                    vec![film(id, name, "2011")],
+                    vec![film_file(&format!("{name}.mkv"), 8_000_000_000, id)],
+                )
+            };
+            hold_torrent(&f.store, &hash(50 + id), shown).await;
+        }
+        list(&f.store, &f.sam, MediaType::Movie, 5, false).await;
+
+        let (status, all) = f.get("/ui/library").await;
+        assert_eq!(status, StatusCode::OK);
+        let echo = card_of(&all, "Echo");
+        assert!(
+            echo.contains(r#"<p class="reason">On your list, waiting to be fetched</p>"#),
+            "{echo}"
+        );
+        assert!(!all.contains("Foxtrot"), "{all}");
+        assert_wording(&all);
+    }
+
     #[tokio::test]
     async fn the_library_page_lists_every_title_and_the_filters_narrow_it() {
         let f = fixture(None).await;

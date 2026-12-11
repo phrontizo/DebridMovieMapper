@@ -95,7 +95,7 @@ impl From<NotAdded> for Added {
 /// What a fetch saw of the record of the hash it adds before it claimed the staging intent, which
 /// [`AcquisitionEngine::claim_and_add`] checks again once the claim is held.
 enum Seen<'a> {
-    /// No record that counts: one written since means another stager recorded the hash.
+    /// No record: any record written since, one that is only shown included, blocks the add.
     Nothing,
     /// This record of a torrent of the title no longer in the account, which the fetch replaces:
     /// one that differs now was written since.
@@ -995,7 +995,7 @@ impl AcquisitionEngine {
         // (TorBox lags an add by tens of seconds; `monitor_episodes` asks about a show's next
         // episode seconds after adding a pack for the last) is not lapsed, and `observe` and the
         // episode planner count it too. A listing that can't be fetched, or is suspect
-        // (`trusted_listing`: empty while the scan still holds identifications), keeps the old
+        // (`trusted_listing`: empty while the scan still holds cached listings), keeps the old
         // idempotent answer (the record is taken as present) rather than fetching again on a
         // listing blip. A present torrent of the show that does not hold the episode (a pack with
         // only some files selected) answers nothing, and the add loop never adds it again (rule
@@ -1094,16 +1094,19 @@ impl AcquisitionEngine {
         // record holds. On TorBox an add of a present infohash returns the EXISTING torrent's id, so
         // the engine would take over a torrent it never added (a still-downloading manual add, an
         // unidentified torrent, a pack of the show without the episode) and delete it on any
-        // rejection. Nor is one whose counting record does not hold the title, listed or not: it is
-        // another title's copy, still coming in (the listing may not show it yet) or gone, and a
-        // fetch for this title would take it over or write over its record. A record of this title
-        // still coming in was the answer above.
+        // rejection. Nor is one whose record is not a counting copy of this title, listed or not: a
+        // copy of another title, still coming in (the listing may not show it yet) or gone, which a
+        // fetch for this title would take over or write over; a record that is only shown, or one
+        // that holds no title, whose torrent may have left the account while the record stays
+        // until the absent-record reaper forgets it. No add is made under such a record, so the
+        // staging sweep, which takes a hash with any record as recorded, never keeps an add cut
+        // off before its record. A record of this title still coming in was the answer above.
         let listed =
             |cand: &ReleaseInfo| present_set.contains(&cand.info_hash.to_ascii_lowercase());
-        let of_another_title = |cand: &ReleaseInfo| {
+        let recorded_otherwise = |cand: &ReleaseInfo| {
             by_hash
                 .get(&cand.info_hash.to_ascii_lowercase())
-                .is_some_and(|rec| rec.counts() && !rec.holds(req.kind, req.tmdb_id))
+                .is_some_and(|rec| !(rec.counts() && rec.holds(req.kind, req.tmdb_id)))
         };
 
         // Rule 33: a film is fetched from a release of several films only when no single-film
@@ -1151,9 +1154,9 @@ impl AcquisitionEngine {
                 );
                 continue;
             }
-            if of_another_title(&cand) {
+            if recorded_otherwise(&cand) {
                 debug!(
-                    "acquire: tmdb {} — {} is recorded for another title; not adding it",
+                    "acquire: tmdb {} — {} has a record that is no copy of this title; not adding it",
                     req.tmdb_id, cand.info_hash
                 );
                 continue;
@@ -1161,13 +1164,10 @@ impl AcquisitionEngine {
             if attempts >= config.acquisition.max_acquire_attempts {
                 break;
             }
-            // A counting record of this title whose torrent is neither listed nor coming in (lost,
-            // or deleted at the debrid service) is a lapsed copy, replaced by this fetch's record.
-            let seen = match by_hash
-                .get(&cand.info_hash.to_ascii_lowercase())
-                .copied()
-                .filter(|rec| rec.counts())
-            {
+            // A record left here is a counting record of this title whose torrent is neither
+            // listed nor coming in (lost, or deleted at the debrid service): a lapsed copy,
+            // replaced by this fetch's record.
+            let seen = match by_hash.get(&cand.info_hash.to_ascii_lowercase()).copied() {
                 Some(lapsed) => {
                     debug!(
                         "acquire: tmdb {} — {} is recorded but absent (lapsed) — re-adding",
@@ -1240,7 +1240,7 @@ impl AcquisitionEngine {
                 let singles_left = !last_resort
                     && queue
                         .iter()
-                        .any(|(_, c)| !listed(c) && !of_another_title(c));
+                        .any(|(_, c)| !listed(c) && !recorded_otherwise(c));
                 if !holds_the_film || singles_left {
                     debug!(
                         "acquire: tmdb {} — {} holds several films{}; deleting it again",
@@ -1301,10 +1301,10 @@ impl AcquisitionEngine {
     /// The provider listing's info hashes, lowercased, as far as a fetch may trust them: `None`
     /// when the listing can't be fetched, or when it is suspect as the rest of the service judges
     /// one (`tasks::listing_is_suspect`, as the upgrade engine's `add_staging_candidate` does):
-    /// empty while the scan still holds identifications, so that every torrent of the library would
+    /// empty while the scan still holds cached listings, so that every torrent of the library would
     /// read as gone. The scan keeps them through a run of empty listings and drops them once it
     /// accepts the account as empty; from then on an empty listing is trusted, and a lapsed copy is
-    /// fetched again. A new account's listing, empty before the scan has identified anything, is
+    /// fetched again. A new account's listing, empty before the scan has cached anything, is
     /// trusted at once, even while it lags the run's first fetches.
     async fn trusted_listing(&self) -> Option<HashSet<String>> {
         let listing = self.provider.get_torrents().await.ok()?;
@@ -1360,12 +1360,14 @@ impl AcquisitionEngine {
     ) -> Result<Adding, NotAdded> {
         // Claim the hash's staging intent BEFORE the add, as the upgrade engine's
         // `add_staging_candidate` does: from the add until `record_added` writes the Pending record
-        // the account holds a torrent no record names, and an add cut off in between (a dropped
-        // job on shutdown, a caught panic, an OOM kill) must leave a trace, or the account mirror
-        // would adopt the never-checked release as a `Verified` copy. The scan loop's staging sweep
-        // deletes the torrent of an intent left open. Nothing is added without it. The claim is
-        // exclusive: while another stager (the upgrade job, another acquire) holds the hash, it may
-        // be adding this very torrent, which on TorBox an add of ours would return the id of.
+        // the account holds a torrent no record names (nothing is added under a record, but a
+        // lapsed copy of this title, which the fetch replaces), and an add cut off in between (a
+        // dropped job on shutdown, a caught panic, an OOM kill) must leave a trace, or the account
+        // mirror would adopt the never-checked release as a `Verified` copy. The scan loop's
+        // staging sweep deletes the torrent of an intent left open whose hash has no record.
+        // Nothing is added without it. The claim is exclusive: while another stager (the upgrade
+        // job, another acquire) holds the hash, it may be adding this very torrent, which on
+        // TorBox an add of ours would return the id of.
         match self
             .store
             .claim_staging_intent(hash.to_string(), now_secs())
@@ -1390,7 +1392,7 @@ impl AcquisitionEngine {
         let replace = matches!(seen, Seen::Lapsed(_));
         let now = self.store.get_torrent(hash.to_string()).await;
         let since = match seen {
-            Seen::Nothing => now.filter(TorrentRecord::counts),
+            Seen::Nothing => now,
             Seen::Lapsed(lapsed) => now.filter(|now| now != lapsed),
         };
         if let Some(rec) = since {
@@ -2533,7 +2535,7 @@ impl AcquisitionEngine {
 
     /// Rule 45 for `hash`, a torrent a move brought over that `observe` has no copy to check by
     /// (decision 5), listed as `t`: once the debrid service has all of it, its record is marked
-    /// `Verified` and the quality of its copy unchecked (`Store::mark_verified_if_present`), so the
+    /// `Verified` and the quality of its copy unchecked (`Store::settle_unchecked`), so the
     /// upgrade pass may replace it with a checked copy. While it still comes in, only the stall
     /// check runs, as for any copy, and a stalled one is rejected as settled by `settling`.
     async fn settle_unchecked(
@@ -2558,16 +2560,12 @@ impl AcquisitionEngine {
             }
             return;
         }
-        match self
-            .store
-            .mark_verified_if_present(hash.to_string(), None, true)
-            .await
-        {
-            Ok(Some(_)) => {
+        match self.store.settle_unchecked(hash.to_string()).await {
+            Ok(true) => {
                 info!("observe: hash {hash} verified unchecked (a move brought it over, and no copy of a listed title in it could be checked)");
                 self.progress.lock().await.remove(&t.id);
             }
-            Ok(None) => debug!("observe: hash {hash} vanished before it was verified"),
+            Ok(false) => debug!("observe: hash {hash} vanished before it was verified"),
             Err(e) => {
                 warn!("observe: hash {hash} could not be marked verified ({e}); retrying next tick")
             }
@@ -4609,7 +4607,7 @@ mod tests {
         .unwrap();
     }
 
-    /// A listing that comes back empty while the scan still holds identifications is suspect
+    /// A listing that comes back empty while the scan still holds cached listings is suspect
     /// (`tasks::listing_is_suspect`) and reads nothing as lapsed: nothing is added, and the record
     /// of another title among the candidates stays as it was.
     #[tokio::test]
@@ -4869,6 +4867,80 @@ mod tests {
         assert!(!replaced.files_read());
     }
 
+    /// A record that is only shown (rule 7) and has outlived its torrent blocks the add of its
+    /// hash, as a record of another title does, even when it holds the requested film: the fetch
+    /// skips it and adds the next candidate, so no add is ever made under such a record and the
+    /// staging sweep can delete one that is cut off. The record stays as it was.
+    #[tokio::test]
+    async fn a_fetch_skips_a_candidate_whose_record_is_only_shown_and_takes_the_next() {
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        let shown = TorrentRecord {
+            shown_only: true,
+            ..added_directly(
+                vec![film(27205, "Movie", "2023")],
+                vec![film_file(
+                    "/Movie.2023.1080p.REMUX.mkv",
+                    4_000_000_000,
+                    27205,
+                )],
+            )
+        };
+        let st = store();
+        st.put_torrent("h1".into(), shown.clone()).await.unwrap();
+        let provider = Arc::new(MockProvider {
+            torrents: vec![torrent("tid_other", "other", "downloaded", 100.0)],
+            add_magnet: Some(AddMagnetResponse {
+                id: "tid_h2".into(),
+                uri: String::new(),
+            }),
+            ..Default::default()
+        });
+        let eng = engine_on(provider.clone(), two_ranked_candidates(), &st);
+        assert_eq!(
+            eng.acquire(req()).await,
+            AcquireOutcome::Pending("h2".into())
+        );
+        assert_eq!(*provider.added.lock().unwrap(), vec!["h2".to_string()]);
+        assert_eq!(st.get_torrent("h1".into()).await, Some(shown));
+    }
+
+    /// A record that holds no title (rule 7: a torrent of which DMM placed no file) blocks the add
+    /// of its hash too, whether it counts or is only shown: the fetch skips it and adds the next
+    /// candidate, and the record stays as it was.
+    #[tokio::test]
+    async fn a_fetch_skips_a_candidate_whose_record_holds_no_title_and_takes_the_next() {
+        use crate::torrents::fixtures::{added_directly, unplaced};
+        let counting = added_directly(vec![], vec![unplaced("/Home.Video.mkv", 900_000_000)]);
+        let shown = TorrentRecord {
+            shown_only: true,
+            ..counting.clone()
+        };
+        for (case, rec) in [("counting", counting), ("only shown", shown)] {
+            let st = store();
+            st.put_torrent("h1".into(), rec.clone()).await.unwrap();
+            let provider = Arc::new(MockProvider {
+                torrents: vec![torrent("tid_other", "other", "downloaded", 100.0)],
+                add_magnet: Some(AddMagnetResponse {
+                    id: "tid_h2".into(),
+                    uri: String::new(),
+                }),
+                ..Default::default()
+            });
+            let eng = engine_on(provider.clone(), two_ranked_candidates(), &st);
+            assert_eq!(
+                eng.acquire(req()).await,
+                AcquireOutcome::Pending("h2".into()),
+                "{case}"
+            );
+            assert_eq!(
+                *provider.added.lock().unwrap(),
+                vec!["h2".to_string()],
+                "{case}"
+            );
+            assert_eq!(st.get_torrent("h1".into()).await, Some(rec), "{case}");
+        }
+    }
+
     /// A candidate whose record of another title is still coming in (young and `Pending`) is in
     /// the account though the listing doesn't show it yet: it is never added, so TorBox can't hand
     /// this fetch the other title's torrent.
@@ -4938,7 +5010,10 @@ mod tests {
                 ..Default::default()
             },
             store: st.clone(),
-            write: std::sync::Mutex::new(Some(("h1".into(), written_again.clone()))),
+            write: std::sync::Mutex::new(Some((
+                "h1".into(),
+                TorrentRecord::single_title(&written_again),
+            ))),
         });
         let eng = engine_on(provider.clone(), vec![cand("h1", true)], &st);
         assert_eq!(
@@ -6088,13 +6163,13 @@ mod tests {
         }
     }
 
-    /// A provider that, on its first listing, records `rec` as owned under `hash` (another stager
+    /// A provider that, on its first listing, writes `rec` as the record of `hash` (another stager
     /// recording the candidate between `acquire`'s read of the records and its claim, while a
     /// lagging listing doesn't show its torrent yet), then delegates to `inner`.
     struct RecordsOnListing {
         inner: MockProvider,
         store: Store,
-        write: std::sync::Mutex<Option<(String, OwnedRecord)>>,
+        write: std::sync::Mutex<Option<(String, TorrentRecord)>>,
     }
     impl std::fmt::Debug for RecordsOnListing {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -6109,7 +6184,7 @@ mod tests {
         async fn get_torrents(&self) -> Result<Vec<crate::rd_client::Torrent>, reqwest::Error> {
             let write = self.write.lock().unwrap().take();
             if let Some((hash, rec)) = write {
-                self.store.put_owned(hash, rec).await.unwrap();
+                self.store.put_torrent(hash, rec).await.unwrap();
             }
             self.inner.get_torrents().await
         }
@@ -6169,7 +6244,10 @@ mod tests {
                     ..Default::default()
                 },
                 store: st.clone(),
-                write: std::sync::Mutex::new(Some(("h1".into(), rec.clone()))),
+                write: std::sync::Mutex::new(Some((
+                    "h1".into(),
+                    TorrentRecord::single_title(&rec),
+                ))),
             });
             let eng = engine(
                 provider.clone(),
@@ -6197,6 +6275,53 @@ mod tests {
             );
             assert!(st.all_staging_intents().await.is_empty());
         }
+    }
+
+    /// A record that is only shown, written for the top candidate after `acquire` read the records
+    /// (the account mirror's record of a blacklisted torrent, say), is found again under the claim
+    /// and blocks the add as any record does: the next candidate is added, and the record and the
+    /// staging intents are left as they were.
+    #[tokio::test]
+    async fn acquire_never_adds_a_candidate_whose_record_written_since_its_scan_is_only_shown() {
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        let shown = TorrentRecord {
+            shown_only: true,
+            ..added_directly(
+                vec![film(27205, "Movie", "2023")],
+                vec![film_file(
+                    "/Movie.2023.1080p.x265.mkv",
+                    4_000_000_000,
+                    27205,
+                )],
+            )
+        };
+        let st = store();
+        let provider = Arc::new(RecordsOnListing {
+            inner: MockProvider {
+                add_magnet: Some(AddMagnetResponse {
+                    id: "tid_h2".into(),
+                    uri: String::new(),
+                }),
+                ..Default::default()
+            },
+            store: st.clone(),
+            write: std::sync::Mutex::new(Some(("h1".into(), shown.clone()))),
+        });
+        let eng = engine_on(
+            provider.clone(),
+            vec![cand("h1", true), cand("h2", true)],
+            &st,
+        );
+        assert_eq!(
+            eng.acquire(req()).await,
+            AcquireOutcome::Pending("h2".into())
+        );
+        assert_eq!(
+            *provider.inner.added.lock().unwrap(),
+            vec!["h2".to_string()]
+        );
+        assert_eq!(st.get_torrent("h1".into()).await, Some(shown));
+        assert!(st.all_staging_intents().await.is_empty());
     }
 
     #[tokio::test]

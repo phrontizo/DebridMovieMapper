@@ -885,7 +885,7 @@ pub(crate) struct Library {
 /// Read the library as `viewer` sees it at `now`, with the removal delay of `config`, the
 /// request's reading of the configuration, behind each leaving date. Each store table it needs is
 /// read once, whatever the number of titles: the lists, the torrent records, the title records, the
-/// fetch misses, the identifications, the users and the viewer's watch state. Fails when the
+/// fetch misses, the cached listings, the users and the viewer's watch state. Fails when the
 /// lists cannot be read, so a title is never shown as on no list because of a failed read. When
 /// the viewer's watch state cannot be read, the failure is logged at warn and the library is read
 /// without it ([`Library::progress_read`]).
@@ -948,7 +948,7 @@ async fn read_library(
             *next_try = Some(next_try.map_or(at, |earlier| earlier.min(at)));
         }
     }
-    let matches = store.load_all_matches().await;
+    let infos = store.load_all_infos().await;
     let users = store.all_users().await;
 
     // Each title's copies, by hash: a torrent of several titles gives a copy of each of them
@@ -965,9 +965,9 @@ async fn read_library(
         }
     }
     // A copy is available when it is checked and the provider still lists it.
-    let present: HashSet<String> = matches
+    let present: HashSet<String> = infos
         .values()
-        .map(|(info, _)| info.hash.to_ascii_lowercase())
+        .map(|info| info.hash.to_ascii_lowercase())
         .collect();
     // What keeps each title, and until when (rule 23), and the torrents in the account by the
     // titles they hold, for the titles on no list that a set keeps (rule 57 and ruling 23).
@@ -1078,21 +1078,23 @@ async fn read_library(
     }
 
     // The items the library could not identify: the torrents whose record holds no title (rule
-    // 7), one item each, named as the debrid service lists them. A record whose torrent the
-    // listing does not show is not in the library.
-    let mut by_id: Vec<_> = matches.iter().collect();
+    // 7), one item each, named as the debrid service lists them (with the name a TMDB search that
+    // finds nothing gives, `fallback_metadata`). A record whose torrent the listing does not show
+    // is not in the library.
+    let mut by_id: Vec<_> = infos.iter().collect();
     by_id.sort_by_key(|(id, _)| *id);
     let mut listing_of = HashMap::new();
-    for (_, (info, meta)) in by_id {
+    for (_, info) in by_id {
         listing_of
             .entry(info.hash.to_ascii_lowercase())
-            .or_insert((info, meta));
+            .or_insert(info);
     }
     let mut unmatched: Vec<String> = torrents
         .iter()
         .filter(|(_, rec)| rec.titles.is_empty())
         .filter_map(|(hash, _)| listing_of.get(&hash.to_ascii_lowercase()))
-        .map(|(info, meta)| {
+        .map(|info| {
+            let meta = crate::identification::fallback_metadata(info);
             let name = meta.title.trim();
             let name = if name.is_empty() {
                 info.filename.trim()

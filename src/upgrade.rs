@@ -40,7 +40,7 @@ enum UpgradeSkip {
 enum SwapSkip {
     /// A provider listing failed, a copy the swap changes started being read (both roll the staged
     /// copy back), a selection write failed (the staged copy stays owned, the old one in place), or
-    /// the staged copy is no longer owned (nothing pruned). Retried on a later tick.
+    /// the staged copy's record no longer stands (nothing pruned). Retried on a later tick.
     Deferred(String),
     /// None of the copies the swap replaces is in the account any more: the staged copy was rolled
     /// back and there is nothing left to upgrade.
@@ -177,8 +177,8 @@ where
     // files are back.
     {
         let records = app.store.all_torrents().await;
-        let matches = app.store.load_all_matches().await;
-        let infos: Vec<&crate::rd_client::TorrentInfo> = matches.values().map(|(i, _)| i).collect();
+        let cached = app.store.load_all_infos().await;
+        let infos: Vec<&crate::rd_client::TorrentInfo> = cached.values().collect();
         crate::tasks::backfill_owned_quality(
             &app.store,
             &app.config.acquisition.prefs,
@@ -1680,14 +1680,15 @@ async fn apply_upgrade(
     // `selection::repoint_to_better_copies` (for the slots) or an enabled `DEDUP_REMOVE_DUPLICATES`
     // tidies the pair up afterwards.
     //
-    // First make sure the staged copy is still owned: a concurrent removal of it (dedup, once the
-    // fresh-title skip has passed) during the listing fetch and the read re-check above would
-    // otherwise have every slot repointed at a hash nobody owns, which nothing repoints back.
-    // Defer with the slots untouched. `prune_behind_staged` checks again for a removal that lands
-    // between the slot writes and the prune.
-    if app.store.get_owned(staged.hash.clone()).await.is_none() {
+    // First make sure the staged copy's record still stands as `record_staged` wrote it
+    // ([`staged_copy_stands`]): a concurrent removal of it (dedup, once the fresh-title skip has
+    // passed) during the listing fetch and the read re-check above would otherwise have every slot
+    // repointed at a hash nobody owns, which nothing repoints back. Defer with the slots untouched.
+    // `prune_behind_staged` checks again for a change that lands between the slot writes and the
+    // prune.
+    if !staged_copy_stands(app, &staged.hash).await {
         return Err(SwapSkip::Deferred(format!(
-            "staged {} no longer owned; not pruning what it supersedes",
+            "the record of staged {} no longer stands as it was staged; not repointing or pruning",
             staged.hash
         )));
     }
@@ -1713,7 +1714,7 @@ async fn apply_upgrade(
     let pruned = prune.resolve(app, &listing).await;
     if !prune_behind_staged(app, &staged.hash, &pruned, &listing, &[]).await {
         return Err(SwapSkip::Deferred(format!(
-            "staged {} no longer owned; not pruning what it supersedes",
+            "the record of staged {} no longer stands as it was staged; not pruning what it supersedes",
             staged.hash
         )));
     }
@@ -1761,10 +1762,11 @@ fn any_listed(hashes: &[String], listing: &[crate::rd_client::Torrent]) -> bool 
 }
 
 /// Prune the `superseded` copies (against the swap's `listing`) that the staged copy `staged_hash`
-/// replaces, but only while that staged copy is still owned; never the staged copy itself. A
-/// concurrent removal of it (dedup's fresh-title skip is bounded only by `UPGRADE_IDLE_SECS`, which
-/// a slow swap can outlast) would otherwise leave the title with neither copy. Returns `false`, with
-/// nothing pruned, when the staged copy is gone; the caller then defers.
+/// replaces, but only while that staged copy's record still stands ([`staged_copy_stands`]); never
+/// the staged copy itself. A concurrent removal of it (dedup's fresh-title skip is bounded only by
+/// `UPGRADE_IDLE_SECS`, which a slow swap can outlast) would otherwise leave the title with neither
+/// copy. Returns `false`, with nothing pruned, when the staged record does not stand; the caller
+/// then defers.
 ///
 /// `adopted` holds `(hash, torrent id)` of copies adopted earlier in the same show visit
 /// ([`ShowEpisodePass::adopted`]): one the listing doesn't show yet is deleted by that id
@@ -1776,7 +1778,7 @@ async fn prune_behind_staged(
     listing: &[crate::rd_client::Torrent],
     adopted: &[(String, String)],
 ) -> bool {
-    if app.store.get_owned(staged_hash.to_string()).await.is_none() {
+    if !staged_copy_stands(app, staged_hash).await {
         return false;
     }
     for old in superseded {
@@ -1789,6 +1791,26 @@ async fn prune_behind_staged(
         }
     }
     true
+}
+
+/// Whether the record of the staged copy `hash` stands as [`record_staged`] wrote it, so that the
+/// copies it replaces may be pruned: DMM fetched it, it is `Verified`, it counts, and it holds the
+/// title its `fetched_for` names, the title it was staged for. A record removed meanwhile, one
+/// that is `Pending` again or only shown, and one the scan placed without that title serve the
+/// title no checked copy in place of the old one. A record the scan placed as a set that holds the
+/// title still stands.
+async fn staged_copy_stands(app: &AppState, hash: &str) -> bool {
+    app.store
+        .get_torrent(hash.to_string())
+        .await
+        .is_some_and(|rec| {
+            rec.origin == Origin::Fetched
+                && rec.status == OwnedStatus::Verified
+                && rec.counts()
+                && rec
+                    .fetched_for
+                    .is_some_and(|f| rec.holds(f.kind, f.tmdb_id))
+        })
 }
 
 /// Whether a candidate's addon-reported file is a container the probe can never read (a known file
@@ -1881,10 +1903,11 @@ async fn rank_changes(
         if release::score(&r, prefs).is_none() {
             continue;
         }
-        // Nor any other owned hash: one of this title's copies that has left the account (the
-        // caller passes only the present ones as `owned_hashes`), which must not be added back, or
-        // a copy recorded under another title, whose record staging would overwrite.
-        if app.store.get_owned(r.info_hash.clone()).await.is_some() {
+        // Nor any other hash that has a record: one of this title's copies that has left the
+        // account (the caller passes only the present ones as `owned_hashes`), which must not be
+        // added back, or a torrent recorded under another title, or only shown, whose record
+        // staging would overwrite.
+        if app.store.get_torrent(r.info_hash.clone()).await.is_some() {
             continue;
         }
         let q = QualitySummary::of(&r, prefs);
@@ -2316,20 +2339,20 @@ async fn record_staged(
 /// by the id the add returned ([`discard_staged`]) when it rejects the candidate (not cached, wrong
 /// title, probe reject or unverifiable `Accept`, …) or rolls back; on TorBox an add of an infohash
 /// already in the account returns the EXISTING torrent's id. The rankers already skip every hash
-/// owned under any title, so this guard is what covers a present torrent no owned record names (an
-/// unidentified manual add, or one the account mirror hasn't recorded yet): without it that
-/// torrent would be deleted, or adopted as a staged copy. Checked against a fresh listing
+/// that has a record, so this guard is what covers a present torrent no record names (one the
+/// account mirror hasn't recorded yet): without it that torrent would be deleted, or adopted as a
+/// staged copy. Checked against a fresh listing
 /// immediately before the add (one extra `get_torrents` per staged candidate); a listing failure is
 /// `Deferred`, like an add failure — presence can't be ruled out, so nothing is added — and so is a
-/// suspect empty listing ([`crate::tasks::listing_is_suspect`]: empty while identifications are
-/// cached, which TorBox can answer as a glitch, and against which every hash reads absent), while an
-/// add the provider was too busy to start ([`crate::provider::is_provider_busy`]) is `Busy`, which
-/// every staging site passes up so [`run_upgrade_once`] ends the pass. The add
+/// suspect empty listing ([`crate::tasks::listing_is_suspect`]: empty while the scan holds cached
+/// listings, which TorBox can answer as a glitch, and against which every hash reads absent), while
+/// an add the provider was too busy to start ([`crate::provider::is_provider_busy`]) is `Busy`,
+/// which every staging site passes up so [`run_upgrade_once`] ends the pass. The add
 /// claims a staging intent ([`crate::store::StagingIntent`],
 /// [`crate::store::Store::claim_staging_intent`]), which [`record_staged`] or [`discard_staged`]
 /// closes; one a cancelled job leaves open is resolved by [`sweep_staging_intents`]. A hash another
-/// stager holds (the episode monitor's `acquire`, which runs as its own task), or one recorded as
-/// owned since the candidates were ranked, is never staged (`NoChange`): the provider listing can
+/// stager holds (the episode monitor's `acquire`, which runs as its own task), or one that has a
+/// record since the candidates were ranked, is never staged (`NoChange`): the provider listing can
 /// lag that stager's add by tens of seconds on TorBox, where staging it would return the same
 /// torrent id, and a rejection (a pack the per-episode path never adopts) would delete it.
 async fn add_staging_candidate(
@@ -2341,9 +2364,9 @@ async fn add_staging_candidate(
         .get_torrents()
         .await
         .map_err(|e| UpgradeSkip::Deferred(format!("listing failed before staging: {e}")))?;
-    // An empty listing while identifications are cached is taken for a provider glitch (TorBox can
-    // answer one): the pass started from a trusted listing that held this title's copies. Every
-    // hash reads absent against it, so nothing is claimed or added.
+    // An empty listing while the scan holds cached listings is taken for a provider glitch (TorBox
+    // can answer one): the pass started from a trusted listing that held this title's copies.
+    // Every hash reads absent against it, so nothing is claimed or added.
     if crate::tasks::listing_is_suspect(&app.store, &listing).await {
         return Err(UpgradeSkip::Deferred(
             "provider listing empty while torrents are known; not staging".into(),
@@ -2377,14 +2400,15 @@ async fn add_staging_candidate(
         ));
     }
     // Recorded since it was ranked (an acquisition that has just added it, which the listing may
-    // not show yet): never stage it. The store doesn't lag the way the listing does.
-    if app.store.get_owned(hash.to_string()).await.is_some() {
+    // not show yet), or with a record that is only shown: never stage it, since staging would
+    // write over that record. The store doesn't lag the way the listing does.
+    if app.store.get_torrent(hash.to_string()).await.is_some() {
         let _ = app.store.clear_staging_intent(hash.to_string()).await;
         debug!(
-            "upgrade: candidate {} was recorded as owned since it was ranked; not staging it",
+            "upgrade: candidate {} has a record since it was ranked; not staging it",
             hash
         );
-        return Err(UpgradeSkip::NoChange("candidate already owned".into()));
+        return Err(UpgradeSkip::NoChange("candidate already recorded".into()));
     }
     // A failed add closes the intent again: the provider reported nothing added, and a lingering
     // intent would have the sweep delete a torrent of this hash the user adds later. A busy
@@ -2465,7 +2489,10 @@ pub(crate) const STAGING_LISTING_LAG_SECS: u64 = 600;
 /// wall-clock seconds, so a clock step (or an intent opened in the process's first second) never
 /// sweeps a staging or acquisition still in flight. With no abandoned intent it is one store read.
 ///
-/// An intent whose hash is owned only lost its clear (the hash was recorded), so it is just closed.
+/// An intent whose hash has a record only lost its clear (the hash was recorded), so it is just
+/// closed. A record that is only shown is a record too: no stager adds a hash that has one (a fetch
+/// adds under no record but a lapsed copy of its own title), so its torrent is one the account
+/// already held (rule 7).
 /// Otherwise every torrent `listing` holds with that hash is deleted, and the intent is closed once
 /// that succeeded; a failed delete keeps it for the next sweep. When none is listed, the id the add
 /// returned is deleted instead, and the intent is closed once that delete succeeded or the intent
@@ -2495,7 +2522,7 @@ pub(crate) async fn sweep_staging_intents(
             // Left by an earlier process: abandoned now.
             None => now.saturating_sub(intent.started_at),
         };
-        if store.get_owned(hash.clone()).await.is_some() {
+        if store.get_torrent(hash.clone()).await.is_some() {
             let _ = store.clear_staging_intent(hash).await;
             continue;
         }
@@ -3228,8 +3255,8 @@ enum EpisodeUpgrade {
     /// A player is reading a copy the swap changes, or a post-stage `apply_upgrade` step deferred
     /// (a listing failure or a mid-stage read rolls the staged copy back; a failed selection write
     /// keeps it owned, possibly with some slots repointed, and leaves the old copy in place; a
-    /// staged copy that is no longer owned leaves every slot and copy as it was, nothing pruned):
-    /// stop ALL further show work this tick and signal deferral.
+    /// staged copy whose record no longer stands leaves every slot and copy as it was, nothing
+    /// pruned): stop ALL further show work this tick and signal deferral.
     Deferred,
     /// The provider is busy ([`UpgradeSkip::Busy`]): stop all further show work and end the pass.
     Busy,
@@ -3335,7 +3362,7 @@ async fn upgrade_episode_slot(
                     }
                     // A post-stage defer: a listing failure or a mid-stage read rolled the staged
                     // copy back, a failed selection write kept it owned (possibly with some slots
-                    // repointed; the old copy stays), or the staged copy was no longer owned
+                    // repointed; the old copy stays), or the staged copy's record no longer stood
                     // (nothing pruned). Each must propagate so the caller leaves the round-robin
                     // cursor unstamped and this work is reconsidered next tick — NOT swallowed as
                     // a false "swapped".
@@ -3394,10 +3421,10 @@ async fn upgrade_episode_slot(
 /// Returns [`PackCorrection::Deferred`] if it DEFERRED mid-tick — a player is reading the pack
 /// ([`being_read`]), the replacement's title check had no verdict (TMDB unreachable) or its record
 /// write failed, OR a post-stage `apply_upgrade` step failed (a provider-listing fetch, a
-/// `put_selection` write, or the staged copy no longer owned, nothing pruned) — so the caller can
-/// leave the round-robin cursor unstamped and reconsider next tick; [`PackCorrection::Busy`] when
-/// a staging add found the provider busy; [`PackCorrection::Done`] on normal completion (whether
-/// or not a correction was applied).
+/// `put_selection` write, or the staged copy's record no longer standing, nothing pruned) — so the
+/// caller can leave the round-robin cursor unstamped and reconsider next tick;
+/// [`PackCorrection::Busy`] when a staging add found the provider busy; [`PackCorrection::Done`] on
+/// normal completion (whether or not a correction was applied).
 async fn correct_over_ceiling_packs(
     app: &UpgradePass<'_>,
     tmdb_id: u64,
@@ -3482,9 +3509,14 @@ async fn correct_over_ceiling_packs(
             if imp == release::Improvement::None {
                 continue;
             }
-            // Nor any other owned hash, of this show or another title: staging would overwrite its
-            // record (as in `rank_changes`).
-            if app.store.get_owned(cand.info_hash.clone()).await.is_some() {
+            // Nor any other hash that has a record, of this show, another title or only shown:
+            // staging would overwrite its record (as in `rank_changes`).
+            if app
+                .store
+                .get_torrent(cand.info_hash.clone())
+                .await
+                .is_some()
+            {
                 continue;
             }
             if !downgrade_allowed_or_log(app, tmdb_id, imp, pack_hash, &pack_q, &cand) {
@@ -3632,9 +3664,10 @@ async fn correct_over_ceiling_packs(
                 }
                 // A post-stage defer: a listing failure or a mid-stage read rolled the staged pack
                 // back, a failed selection write kept it owned (possibly with some slots repointed;
-                // the old pack stays), or the staged pack was no longer owned (nothing pruned).
-                // Each must propagate so the caller leaves the round-robin cursor unstamped and
-                // this pack is reconsidered next tick — NOT swallowed as a false "pack corrected".
+                // the old pack stays), or the staged pack's record no longer stood (nothing
+                // pruned). Each must propagate so the caller leaves the round-robin cursor
+                // unstamped and this pack is reconsidered next tick — NOT swallowed as a false
+                // "pack corrected".
                 Err(SwapSkip::Deferred(_)) => return PackCorrection::Deferred,
             }
         }
@@ -3661,8 +3694,8 @@ enum PackCorrection {
 /// a deferred probe) moves on to the next episode; but a DEFERRAL — a player reading a copy one of
 /// its swaps would change ([`being_read`], in the per-episode loops or in
 /// `correct_over_ceiling_packs`), or a post-stage `apply_upgrade` step failing (a provider-listing
-/// fetch, a `put_selection` write, or the staged copy no longer owned) — stops all further show
-/// work this tick.
+/// fetch, a `put_selection` write, or the staged copy's record no longer standing) — stops all
+/// further show work this tick.
 ///
 /// Returns [`ShowEpisodePass::deferred`] on such a deferral. The caller then signals `Deferred`
 /// so the round-robin cursor is NOT stamped and the skipped work is reconsidered next tick (rather
@@ -4384,9 +4417,9 @@ async fn consolidate_show_seasons(
             if !pack_no_regression(&pack_quality, &season_owned_q) {
                 continue;
             }
-            // Nor a hash owned under another title (`group_hashes` holds this show's): staging
-            // would overwrite that title's record (as in `rank_changes`).
-            if app.store.get_owned(r.info_hash.clone()).await.is_some() {
+            // Nor a hash recorded under another title, or only shown (`group_hashes` holds this
+            // show's): staging would overwrite that record (as in `rank_changes`).
+            if app.store.get_torrent(r.info_hash.clone()).await.is_some() {
                 continue;
             }
 
@@ -4653,7 +4686,7 @@ async fn consolidate_show_seasons(
             // (The provider listing was fetched once at the top of this consolidation block,
             // before the idle gate — reused here for all prunes; a copy adopted earlier this visit
             // that it doesn't show yet is deleted by the id its add returned.) Nothing is pruned
-            // once the pack itself is no longer owned ([`prune_behind_staged`]).
+            // once the pack's own record no longer stands ([`prune_behind_staged`]).
             let superseded: Vec<String> = superseded.iter().map(|(h, _)| h.clone()).collect();
             let pruned = prunable_after_swap(
                 app,
@@ -4665,7 +4698,7 @@ async fn consolidate_show_seasons(
             .await;
             if !prune_behind_staged(app, &r.info_hash, &pruned, &listing, adopted).await {
                 return Err(UpgradeSkip::Deferred(format!(
-                    "s{season} pack {} no longer owned; not pruning what it supersedes",
+                    "s{season} the record of pack {} no longer stands as it was staged; not pruning what it supersedes",
                     r.info_hash
                 )));
             }
@@ -5413,6 +5446,37 @@ mod tests {
             .await
             .iter()
             .any(|(h, _)| h == "horphan"));
+    }
+
+    /// Rule 7: a torrent whose record is only shown is in the account, and its hash is recorded,
+    /// so an abandoned intent over that hash is closed and the torrent is not deleted.
+    #[tokio::test]
+    async fn the_staging_sweep_keeps_a_torrent_whose_record_is_only_shown() {
+        let store = mem_store().await;
+        let shown = only_shown_under_another_title(&store, "hshown").await;
+        store
+            .claim_staging_intent("hshown".into(), 100)
+            .await
+            .unwrap();
+        store.forget_local_staging_intents();
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = MockProvider {
+            deleted: deleted.clone(),
+            ..Default::default()
+        };
+        let listing = vec![Torrent {
+            id: "t-shown".into(),
+            hash: "hshown".into(),
+            status: "downloaded".into(),
+            ..Default::default()
+        }];
+
+        let swept = sweep_staging_intents(&store, &provider, &listing, 200).await;
+
+        assert_eq!(swept, StagingSweep::default());
+        assert!(deleted.lock().unwrap().is_empty());
+        assert!(store.all_staging_intents().await.is_empty());
+        assert_eq!(store.get_torrent("hshown".into()).await, Some(shown));
     }
 
     /// An abandoned intent whose hash isn't listed stays open while the add may still show up in a
@@ -6251,6 +6315,81 @@ mod tests {
         assert_eq!(*deleted.lock().unwrap(), vec!["told".to_string()]);
         assert!(store.get_owned("hold".into()).await.is_none());
         assert!(store.get_owned("hnew".into()).await.is_some());
+    }
+
+    /// A swap prunes behind its staged copy only while the staged record stands as
+    /// `record_staged` wrote it: fetched, `Verified`, counting, and holding the film it was staged
+    /// for. Once it is `Pending` again, only shown, added directly, or placed by the scan without
+    /// that film, nothing is pruned and the swap defers with the slot untouched. A record the scan
+    /// placed as a set that holds the film still stands.
+    #[tokio::test]
+    async fn the_swap_prunes_nothing_behind_a_staged_record_that_no_longer_stands() {
+        use crate::torrents::fixtures::{film, film_file};
+        /// What happened to the staged record since `record_staged` wrote it.
+        type Change = fn(TorrentRecord) -> TorrentRecord;
+        let changes: [(&str, Change); 4] = [
+            ("Pending again", |r| TorrentRecord {
+                status: OwnedStatus::Pending,
+                ..r
+            }),
+            ("only shown", |r| TorrentRecord {
+                shown_only: true,
+                ..r
+            }),
+            ("added directly", |r| TorrentRecord {
+                origin: Origin::AddedDirectly,
+                ..r
+            }),
+            ("placed without its film", |r| TorrentRecord {
+                titles: vec![film(4242, "Other", "2001")],
+                files: Files::Read(vec![film_file("Other.2001.mkv", 8_000_000_000, 4242)]),
+                ..r
+            }),
+        ];
+        for (case, change) in changes {
+            let (store, app, deleted) = swap_with_staged_record(true).await;
+            let staged = store.get_torrent("hnew".into()).await.unwrap();
+            store
+                .put_torrent("hnew".into(), change(staged))
+                .await
+                .unwrap();
+            let listing = app.provider.get_torrents().await.unwrap();
+            let superseded = vec!["hold".to_string()];
+            assert!(
+                !prune_behind_staged(&app, "hnew", &superseded, &listing, &[]).await,
+                "{case}"
+            );
+            let r = apply_upgrade(
+                &app,
+                staged_movie_swap(),
+                replacing_hold(&app),
+                Duration::from_secs(300),
+            )
+            .await;
+            assert!(matches!(r, Err(SwapSkip::Deferred(_))), "{case}: {r:?}");
+            assert!(deleted.lock().unwrap().is_empty(), "{case}");
+            assert!(store.get_torrent("hold".into()).await.is_some(), "{case}");
+            assert_eq!(
+                store.get_selection(movie_slot(27205)).await.unwrap().hash,
+                "hold",
+                "{case}"
+            );
+        }
+
+        let (store, app, deleted) = swap_with_staged_record(true).await;
+        let staged = store.get_torrent("hnew".into()).await.unwrap();
+        let as_a_set = TorrentRecord {
+            titles: vec![staged.titles[0].clone(), film(4242, "Other", "2001")],
+            files: Files::Read(vec![
+                film_file("Film.2160p.mkv", 30_000_000_000, 27205),
+                film_file("Other.2001.mkv", 8_000_000_000, 4242),
+            ]),
+            ..staged
+        };
+        store.put_torrent("hnew".into(), as_a_set).await.unwrap();
+        let listing = app.provider.get_torrents().await.unwrap();
+        assert!(prune_behind_staged(&app, "hnew", &["hold".to_string()], &listing, &[]).await);
+        assert_eq!(*deleted.lock().unwrap(), vec!["told".to_string()]);
     }
 
     /// A superseded copy adopted earlier in the visit that the swap's listing lacks is deleted by
@@ -19130,11 +19269,10 @@ mod tests {
     //
     // Every staging site deletes the staged torrent BY THE ID THE ADD RETURNED when it rejects the
     // candidate (here: tracks unverifiable) or rolls back. On TorBox an add of an infohash already in
-    // the account returns the EXISTING torrent's id. The rankers skip every owned hash, of any
-    // title, so what reaches staging present in the account is a torrent no owned record names (an
-    // unidentified manual add, or one the account mirror hasn't recorded yet), which would be
-    // deleted. Each fixture lists the candidate in the account, unowned, and has the mock's add
-    // return that existing id.
+    // the account returns the EXISTING torrent's id. The rankers skip every hash that has a record,
+    // so what reaches staging present in the account is a torrent no record names (one the account
+    // mirror hasn't recorded yet), which would be deleted. Each fixture lists the candidate in the
+    // account, unowned, and has the mock's add return that existing id.
 
     #[tokio::test]
     async fn movie_upgrade_never_stages_a_candidate_already_in_the_account() {
@@ -19206,10 +19344,27 @@ mod tests {
         }
     }
 
+    /// Nor is a candidate staged whose hash has a record that is only shown (rule 7): it is a
+    /// torrent of the account, and staging would write over its record.
+    #[tokio::test]
+    async fn staging_never_adds_a_candidate_whose_record_is_only_shown() {
+        let h = show_harness_singleton_720_ep().await;
+        let shown = only_shown_under_another_title(&h.app.store, &h.cand_1080_hash).await;
+        let res = add_staging_candidate(&h.app, &h.cand_1080_hash).await;
+        assert!(matches!(res, Err(UpgradeSkip::NoChange(_))), "{res:?}");
+        assert!(h.added.lock().unwrap().is_empty(), "no add");
+        assert!(h.deleted.lock().unwrap().is_empty(), "no delete");
+        assert!(h.app.store.all_staging_intents().await.is_empty());
+        assert_eq!(
+            h.app.store.get_torrent(h.cand_1080_hash.clone()).await,
+            Some(shown)
+        );
+    }
+
     /// TorBox can answer an empty-but-OK listing as a glitch. Against such a listing the presence
     /// check passes for a torrent already in the account, whose add returns the EXISTING id, and any
-    /// rejection would then delete the user's torrent. While identifications are cached (so the
-    /// account is known not to be empty) an empty listing before a staging add defers, with nothing
+    /// rejection would then delete the user's torrent. While listings are cached (so the account
+    /// is known not to be empty) an empty listing before a staging add defers, with nothing
     /// claimed, added or deleted. With nothing cached an empty listing is a genuinely empty account,
     /// and staging goes ahead.
     #[tokio::test]
@@ -20732,7 +20887,7 @@ mod tests {
         }
     }
 
-    /// A wholesale-empty listing while identifications are known can't tell a present copy from a
+    /// A wholesale-empty listing while listings are cached can't tell a present copy from a
     /// gone one: the pass does nothing and leaves every cursor as it was. So does a failed listing.
     #[tokio::test]
     async fn the_upgrade_pass_does_nothing_on_a_suspect_or_failed_listing() {
@@ -21023,10 +21178,43 @@ mod tests {
         rec
     }
 
+    /// A record of another title that is only shown (rule 7), as the step to version 10 carries a
+    /// stored identification no owned record named, whose torrent has left the account.
+    async fn only_shown_under_another_title(store: &Store, hash: &str) -> TorrentRecord {
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        let rec = TorrentRecord {
+            shown_only: true,
+            ..added_directly(
+                vec![film(4242, "Other", "2001")],
+                vec![film_file("Other.2001.mkv", 8_000_000_000, 4242)],
+            )
+        };
+        store.put_torrent(hash.into(), rec.clone()).await.unwrap();
+        rec
+    }
+
     #[tokio::test]
     async fn rank_changes_skips_a_candidate_owned_under_another_title() {
         let store = mem_store().await;
         own_under_another_title(&store, "hnew").await;
+        let (app, ..) = unknown_movie_app(&store, vec![]);
+        let ranked = rank_changes(
+            &UpgradePass::new(&app),
+            MediaKind::Movie,
+            27205,
+            &[remux_candidate()],
+            &q1080_web(),
+            &["hold".to_string()],
+            &movie_req(),
+        )
+        .await;
+        assert!(ranked.is_empty(), "{ranked:?}");
+    }
+
+    #[tokio::test]
+    async fn rank_changes_skips_a_candidate_whose_record_is_only_shown() {
+        let store = mem_store().await;
+        only_shown_under_another_title(&store, "hnew").await;
         let (app, ..) = unknown_movie_app(&store, vec![]);
         let ranked = rank_changes(
             &UpgradePass::new(&app),
@@ -21057,6 +21245,62 @@ mod tests {
         let rec = h.app.store.get_owned(h.cand_1080_hash.clone()).await;
         assert_eq!(rec.map(|r| r.request.tmdb_id), Some(other.request.tmdb_id));
         assert!(h.app.store.get_owned(h.pack_hash.clone()).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn pack_correction_never_stages_a_pack_whose_record_is_only_shown() {
+        let h = show_harness_pack_2160_with_1080_candidate().await;
+        let shown = only_shown_under_another_title(&h.app.store, &h.cand_1080_hash).await;
+        // The pack-correction loop itself skips the candidate: no provider listing is read for an
+        // add, as `add_staging_candidate` would read one before its own check.
+        let listings = Arc::new(AtomicUsize::new(0));
+        let added = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            torrents: listing_of(&[h.pack_hash.as_str()]),
+            add_magnet: Some(AddMagnetResponse {
+                id: "tpack1080".into(),
+                uri: String::new(),
+            }),
+            get_torrents_calls: listings.clone(),
+            added: added.clone(),
+            ..Default::default()
+        });
+        let app = app_with(
+            Arc::new(MockScraper {
+                candidates: vec![RawCandidate {
+                    name: "Torrentio\n1080p".into(),
+                    description: "S.2019.S01.1080p.BluRay.x265\nRD+".into(),
+                    info_hash: h.cand_1080_hash.clone(),
+                    file_idx: None,
+                    file_name: None,
+                }],
+                ..Default::default()
+            }),
+            provider,
+            h.app.store.clone(),
+        );
+        let mut cfg = (*app.config.get()).clone();
+        cfg.allow_resolution_downgrade = true;
+        app.config.set(cfg);
+        let owned = crate::torrents::copies(&app.store.all_torrents().await);
+        let ended = correct_over_ceiling_packs(
+            &UpgradePass::new(&app),
+            SHOW_TMDB,
+            &owned,
+            std::slice::from_ref(&h.pack_hash),
+            "tt9",
+            Duration::from_secs(0),
+            &mut Vec::new(),
+        )
+        .await;
+        assert_eq!(ended, PackCorrection::Done);
+        assert_eq!(listings.load(Ordering::SeqCst), 0, "skipped before staging");
+        assert!(added.lock().unwrap().is_empty(), "never staged");
+        assert_eq!(
+            app.store.get_torrent(h.cand_1080_hash.clone()).await,
+            Some(shown)
+        );
+        assert!(app.store.get_torrent(h.pack_hash.clone()).await.is_some());
     }
 
     #[tokio::test]
@@ -21100,6 +21344,54 @@ mod tests {
         assert_eq!(rec.map(|r| r.request.tmdb_id), Some(other.request.tmdb_id));
         for h in ["e1", "e2"] {
             assert!(store.get_owned(h.into()).await.is_some(), "{h} kept");
+        }
+    }
+
+    #[tokio::test]
+    async fn consolidation_never_stages_a_pack_whose_record_is_only_shown() {
+        let store = mem_store().await;
+        seed_two_scattered_episodes(&store).await;
+        let shown = only_shown_under_another_title(&store, "hpack").await;
+        // The consolidation loop itself skips the candidate: no provider listing is read for an
+        // add, as `add_staging_candidate` would read one before its own check.
+        let listings = Arc::new(AtomicUsize::new(0));
+        let added = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            torrents: show_listing(),
+            add_magnet: Some(AddMagnetResponse {
+                id: "tpack".into(),
+                uri: String::new(),
+            }),
+            torrent_info: Some(pack_info()),
+            resolved_url: Some("https://cdn/p1".into()),
+            get_torrents_calls: listings.clone(),
+            added: added.clone(),
+            ..Default::default()
+        });
+        let app = app_with(
+            Arc::new(MockScraper {
+                candidates: vec![season_pack_candidate()],
+                ..Default::default()
+            }),
+            provider,
+            store.clone(),
+        );
+        let res = consolidate_show_seasons(
+            &UpgradePass::new(&app),
+            SHOW_TMDB,
+            &group_two(),
+            &copies_of(&app, &owned_two()).await,
+            &[(1, 1), (1, 2)],
+            &[],
+            Duration::from_secs(300),
+        )
+        .await;
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(listings.load(Ordering::SeqCst), 0, "skipped before staging");
+        assert!(added.lock().unwrap().is_empty(), "never staged");
+        assert_eq!(store.get_torrent("hpack".into()).await, Some(shown));
+        for h in ["e1", "e2"] {
+            assert!(store.get_torrent(h.into()).await.is_some(), "{h} kept");
         }
     }
 

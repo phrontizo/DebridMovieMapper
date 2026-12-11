@@ -726,18 +726,19 @@ enum TickEnd {
 }
 
 /// The hashes among `open` (staging intents open when the tick started or still open after the
-/// sweep, lowercased) whose record gives no copy of a title yet (`Store::get_owned`, as the staging
-/// sweep reads it): the torrents the scan loop keeps out of its library until they are recorded
-/// (see `scan_tick`). A record that is only shown, as one made for a torrent still being staged,
-/// does not count. An intent whose hash is recorded only lost its clear (or was closed by
-/// `record_staged` meanwhile), so that torrent is shown as usual.
+/// sweep, lowercased) that have no record (`Store::get_torrent`, as the staging sweep reads it):
+/// the torrents the scan loop keeps out of its library until they are recorded (see `scan_tick`).
+/// An intent whose hash is recorded only lost its clear (or was closed by `record_staged`
+/// meanwhile), so that torrent is shown as usual. So is a torrent whose record is only shown,
+/// which is in the account (rule 7): the account mirror reads the intents itself, and makes no
+/// such record count while its intent is open.
 async fn staging_unrecorded(
     store: &Store,
     open: &std::collections::HashSet<String>,
 ) -> std::collections::HashSet<String> {
     let mut out = std::collections::HashSet::new();
     for hash in open {
-        let recorded = store.get_owned(hash.clone()).await.is_some();
+        let recorded = store.get_torrent(hash.clone()).await.is_some();
         if !recorded {
             out.insert(hash.clone());
         }
@@ -3707,12 +3708,13 @@ pub(crate) async fn plan_reconcile_ops(
 }
 
 /// Whether `torrents`, the provider listing, is a suspect wholesale-empty listing: empty while the
-/// identification cache still holds entries. The scan loop keeps that cache through a run of empty
-/// listings and drops it only once it accepts the account as empty ([`empty_listing_is_suspect`]),
-/// so the reconciler and episode monitor follow its verdict: until then an empty-but-OK listing (a
-/// provider glitch) must not read as "everything lapsed".
+/// listing cache still holds entries ([`Store::has_infos`]). The scan loop keeps that cache through
+/// a run of empty listings and drops it only once it accepts the account as empty
+/// ([`empty_listing_is_suspect`]), so the reconciler and episode monitor follow its verdict: until
+/// then an empty-but-OK listing (a provider glitch) must not read as "everything lapsed". The
+/// records are not read: they stay once the account is accepted as empty.
 pub(crate) async fn listing_is_suspect(store: &Store, torrents: &[Torrent]) -> bool {
-    torrents.is_empty() && store.has_matches().await
+    torrents.is_empty() && store.has_infos().await
 }
 
 /// Whether the torrent `hash` a reconcile run planned to remove is still due, read again just
@@ -7457,8 +7459,8 @@ mod tests {
     }
 
     /// Ruling 16: a record that is only shown does not start to count while its hash has an open
-    /// staging intent, as the layer's `put_authoritative` makes one for a torrent being staged: the
-    /// staging sweep must still be able to delete that torrent. It counts once the intent is gone.
+    /// staging intent, so a torrent being staged or acquired over such a record is not taken up
+    /// meanwhile. It counts once the intent is gone.
     #[tokio::test]
     async fn a_record_that_is_only_shown_does_not_count_while_its_hash_is_staged() {
         let store = mirror_test_store();
@@ -11220,7 +11222,7 @@ mod reconcile_wanted_tests {
             .is_empty());
     }
 
-    /// A wholesale-empty listing while the identification cache still holds entries (the scan loop
+    /// A wholesale-empty listing while the listing cache still holds entries (the scan loop
     /// hasn't accepted the empty account) is suspect: an owned listed movie is NOT re-acquired as
     /// lapsed, and no removal is planned (`execute_remove` couldn't see the torrent to delete it and
     /// would orphan it). Once the cache is empty the empty listing is trusted again.
@@ -17674,6 +17676,57 @@ mod scan_tick_tests {
         assert!(state.seen_torrents.is_empty());
     }
 
+    /// `listing_is_suspect` in each state the scan leaves an account in: a new account, whose empty
+    /// listing is trusted at once; a known account, whose listings the scan holds, where an empty
+    /// listing is suspect; and an account the scan has accepted as empty, whose listings it has
+    /// dropped, where an empty listing is trusted again although the torrent's record stays.
+    #[tokio::test]
+    async fn an_empty_listing_is_suspect_only_while_the_scan_holds_the_account_s_listings() {
+        use crate::torrents::fixtures::{fetched, film, film_file};
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        assert!(!listing_is_suspect(&store, &[]).await, "a new account");
+
+        let t1 = info("t1", "h1", &[("Film.2001.mkv", 1)]);
+        store
+            .put_infos(vec![("t1".into(), t1.clone())])
+            .await
+            .unwrap();
+        let film_1 = film(1, "Film 1", "2001");
+        store
+            .put_torrent(
+                "h1".into(),
+                fetched(
+                    &film_1,
+                    vec![film_1.clone()],
+                    vec![film_file("Film.2001.mkv", 1, 1)],
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(listing_is_suspect(&store, &[]).await, "a known account");
+        assert!(!listing_is_suspect(&store, &[listed("t1", "h1")]).await);
+
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider::default());
+        let app = app(store.clone(), provider, None, false).await;
+        let mut state = state_knowing(HashMap::from([("t1".to_string(), (t1, movie_meta(1)))]));
+        for _ in 0..3 {
+            let end = scan_tick(&app, &mut state, &mut shutdown).await;
+            assert!(matches!(end, TickEnd::Skipped));
+            assert!(listing_is_suspect(&store, &[]).await, "the scan holds t1");
+        }
+        state.first_empty_at = tokio::time::Instant::now().checked_sub(MIN_EMPTY_DURATION);
+        assert!(done(scan_tick(&app, &mut state, &mut shutdown).await).is_empty());
+        assert!(
+            store.get_torrent("h1".into()).await.is_some(),
+            "the record stays"
+        );
+        assert!(
+            !listing_is_suspect(&store, &[]).await,
+            "an account accepted as empty"
+        );
+    }
+
     /// TorBox can report a finished torrent with no files (a lapsed entry, a transient
     /// `files: null`), and the scan loop kept the file list it first saw for as long as the id
     /// stayed listed: the torrent never reached the VFS or the account mirror, even once its files
@@ -18305,6 +18358,62 @@ mod scan_tick_tests {
         );
         assert!(store.get_owned("hkeep".into()).await.is_some());
         assert!(!state.seen_torrents.contains_key("tcut"));
+    }
+
+    /// Rule 7: a torrent whose record is only shown is in the account and its hash is recorded, so
+    /// an intent a cut-off add left open over that hash is closed and the torrent is not deleted.
+    /// The tick shows it as its record holds it, and it still counts for nothing.
+    #[tokio::test]
+    async fn the_staging_sweep_keeps_a_torrent_whose_record_is_only_shown() {
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        let shown = TorrentRecord {
+            shown_only: true,
+            ..added_directly(
+                vec![film(7, "Film 7", "2001")],
+                vec![film_file("Film.Shown.2001.mkv", 1, 7)],
+            )
+        };
+        store.put_torrent("hshown".into(), shown).await.unwrap();
+        store
+            .blacklist_add(
+                MediaKind::Movie,
+                7,
+                "hshown".into(),
+                "WrongTitle",
+                crate::now_unix_secs(),
+            )
+            .await
+            .unwrap();
+        store
+            .claim_staging_intent("hshown".into(), 50)
+            .await
+            .unwrap();
+        // Left by an earlier process.
+        store.forget_local_staging_intents();
+        let seen = HashMap::from([(
+            "tshown".to_string(),
+            (
+                info("tshown", "hshown", &[("Film.Shown.2001.mkv", 1)]),
+                movie_meta(7),
+            ),
+        )]);
+        let deleted = Arc::new(Mutex::new(Vec::new()));
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            torrents: vec![listed("tshown", "hshown")],
+            deleted: deleted.clone(),
+            ..Default::default()
+        });
+        let app = app(store.clone(), provider, None, false).await;
+        let mut state = state_knowing(seen);
+
+        let data = done(scan_tick(&app, &mut state, &mut shutdown).await);
+
+        assert!(deleted.lock().unwrap().is_empty(), "nothing deleted");
+        assert_eq!(ids(&data), vec!["tshown"]);
+        assert!(store.all_staging_intents().await.is_empty());
+        assert!(store.get_torrent("hshown".into()).await.unwrap().shown_only);
     }
 
     /// A candidate this process is still staging (its intent open, nothing recorded yet) is kept

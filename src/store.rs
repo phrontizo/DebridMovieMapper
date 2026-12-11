@@ -2081,6 +2081,32 @@ impl Store {
         Self::flatten_join_app(result)
     }
 
+    /// Whether the listing cache holds any row, one that does not decode included. The scan loop
+    /// keeps the cache through a run of wholesale-empty provider listings and drops it only once it
+    /// accepts the account as empty, so an empty listing is suspect while this is `true`
+    /// ([`crate::tasks::listing_is_suspect`]). A read failure is logged and reads as `true`
+    /// (suspect: the caller then holds back rather than acting).
+    pub async fn has_infos(&self) -> bool {
+        let db = self.db.clone();
+        let r = tokio::task::spawn_blocking(move || {
+            let read = || -> Result<bool, redb::Error> {
+                let txn = db.begin_read()?;
+                let table = txn.open_table(TORRENT_INFOS_TABLE)?;
+                let any = table.first()?.is_some();
+                Ok(any)
+            };
+            read().unwrap_or_else(|e| {
+                error!("has_infos: read failed: {e}");
+                true
+            })
+        })
+        .await;
+        r.unwrap_or_else(|e| {
+            error!("has_infos: blocking read task failed: {e:?}");
+            true
+        })
+    }
+
     /// The cached listing of the torrent `id`.
     pub async fn get_info(&self, id: String) -> Option<TorrentInfo> {
         self.get_json(TORRENT_INFOS_TABLE, id, "get_info").await
@@ -2205,29 +2231,9 @@ impl Store {
         Self::flatten_join_app(result)
     }
 
-    /// Whether the listing cache holds any entry. The scan loop keeps the cache through a run of
-    /// wholesale-empty provider listings and drops it only once it accepts the account as empty, so
-    /// the reconciler treats an empty listing as suspect while this is `true`. A read failure is
-    /// logged and reads as `true` (suspect: the reconciler then holds back rather than acting).
+    /// Whether the listing cache holds any entry, as [`Store::has_infos`] answers.
     pub async fn has_matches(&self) -> bool {
-        let db = self.db.clone();
-        let r = tokio::task::spawn_blocking(move || {
-            let read = || -> Result<bool, redb::Error> {
-                let txn = db.begin_read()?;
-                let table = txn.open_table(TORRENT_INFOS_TABLE)?;
-                let any = table.first()?.is_some();
-                Ok(any)
-            };
-            read().unwrap_or_else(|e| {
-                error!("has_matches: read failed: {e}");
-                true
-            })
-        })
-        .await;
-        r.unwrap_or_else(|e| {
-            error!("has_matches: blocking read task failed: {e:?}");
-            true
-        })
+        self.has_infos().await
     }
 
     /// The cached listing of the torrent `id` with its identification ([`identification_of`]).
@@ -3025,6 +3031,46 @@ impl Store {
         })
         .await;
         Self::flatten_join_app(result)
+    }
+
+    /// Settle the record of the torrent `hash`, which an account move brought over and which
+    /// `observe` has no copy of to check (rule 45): mark it `Verified`, as one read-modify-write
+    /// transaction, with the stored quality of the copy of its primary title
+    /// ([`TorrentRecord::primary`]) marked cached and unchecked (`unverified`), so the upgrade pass
+    /// may replace it with a checked copy. While its files are unread that is the `Unread` quality,
+    /// and its episodes stay as they are; once they are read it is each file that gives that copy
+    /// its quality ([`TorrentRecord::quality_files`]), and the other copies keep their marks. A
+    /// copy with no quality stored keeps none. Returns whether it wrote: `false` for no record, so
+    /// a record removed while `observe` looked is never written back, and for one that is only
+    /// shown, which counts for nothing. A record that does not decode is an `Err`, left as it is.
+    pub async fn settle_unchecked(&self, hash: String) -> Result<bool, AppError> {
+        self.update_torrent(hash, |rec| {
+            if !rec.counts() {
+                return false;
+            }
+            rec.status = OwnedStatus::Verified;
+            let unchecked = |q: &mut crate::release::QualitySummary| {
+                q.mark_cached();
+                q.unverified = true;
+            };
+            let copies = primary_quality_files(rec);
+            match &mut rec.files {
+                Files::Unread { quality, .. } => {
+                    if let Some(q) = quality.as_mut() {
+                        unchecked(q);
+                    }
+                }
+                Files::Read(files) => {
+                    for i in copies {
+                        if let Some(q) = files[i].quality.as_mut() {
+                            unchecked(q);
+                        }
+                    }
+                }
+            }
+            true
+        })
+        .await
     }
 
     /// Fill the TMDB language fields of the primary title the record of the torrent `hash` holds
@@ -6564,6 +6610,49 @@ mod tests {
         assert!(store.has_matches().await);
         store.remove_matches(vec!["a".to_string()]).await.unwrap();
         assert!(!store.has_matches().await);
+    }
+
+    /// `has_infos` answers whether the listing cache holds a row, a row that does not decode
+    /// included; a torrent's record, which outlives its listing, plays no part.
+    #[tokio::test]
+    async fn has_infos_reports_whether_the_listing_cache_holds_any_row() {
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        let store = Store::in_memory();
+        assert!(!store.has_infos().await);
+        store
+            .put_infos(vec![("a".to_string(), info("a"))])
+            .await
+            .unwrap();
+        assert!(store.has_infos().await);
+        store
+            .put_torrent(
+                "h1".into(),
+                added_directly(
+                    vec![film(1, "Film", "2001")],
+                    vec![film_file("Film.mkv", 1, 1)],
+                ),
+            )
+            .await
+            .unwrap();
+        store.remove_infos(vec!["a".to_string()]).await.unwrap();
+        assert!(!store.has_infos().await);
+        store.put_raw_row("torrent_infos", "bad", b"not json");
+        assert!(store.has_infos().await);
+    }
+
+    /// A read of the listing cache that fails is taken for a cache that holds rows, so that an
+    /// empty listing is suspect and the jobs hold back.
+    #[tokio::test]
+    async fn has_infos_takes_a_read_that_fails_for_a_cache_that_holds_rows() {
+        let store = Store::in_memory();
+        assert!(!store.has_infos().await);
+        // The table replaced by one of another key type, which no reader can open.
+        let txn = store.db.begin_write().unwrap();
+        txn.delete_table(TORRENT_INFOS_TABLE).unwrap();
+        let other: TableDefinition<u64, u64> = TableDefinition::new("torrent_infos");
+        txn.open_table(other).unwrap().insert(1, 1).unwrap();
+        txn.commit().unwrap();
+        assert!(store.has_infos().await);
     }
 
     #[tokio::test]
@@ -13061,6 +13150,149 @@ mod tests {
             .await
             .unwrap());
         assert_eq!(store.get_torrent("set".into()).await, Some(set));
+    }
+
+    /// `settle_unchecked` settles a torrent a move brought over with no copy to check (rule 45), in
+    /// one transaction: `Verified`, the stored quality of its primary title's copy marked cached
+    /// and unchecked, its unread episodes kept, and the other copies of a set as they were. A copy
+    /// with no quality keeps none. It never writes back a record removed meanwhile, and leaves one
+    /// that is only shown.
+    #[tokio::test]
+    async fn settle_unchecked_marks_the_primary_copy_unchecked_and_never_resurrects_a_record() {
+        use crate::torrents::fixtures::{added_directly, beside, film, film_file};
+        let store = Store::in_memory();
+        let unsettled = crate::release::QualitySummary {
+            cached: false,
+            ..quality_at(720, 3000)
+        };
+        let mut marked = unsettled.clone();
+        marked.mark_cached();
+        marked.unverified = true;
+        let pack = OwnedRecord {
+            request: AcquireRequest {
+                season: Some(1),
+                episode: Some(1),
+                ..request_for(MediaKind::Series, 1396, "Breaking Bad")
+            },
+            origin: Origin::AddedDirectly,
+            added_at: 100,
+            status: OwnedStatus::Pending,
+            provides: vec![(1, 1), (1, 2)],
+            quality: Some(unsettled.clone()),
+        };
+        store.put_owned("PACK".into(), pack.clone()).await.unwrap();
+        assert!(store.settle_unchecked("pack".into()).await.unwrap());
+        assert_eq!(
+            store.get_torrent("pack".into()).await,
+            Some(TorrentRecord {
+                status: OwnedStatus::Verified,
+                files: Files::Unread {
+                    episodes: vec![(1, 1), (1, 2)],
+                    quality: Some(marked.clone()),
+                },
+                ..TorrentRecord::single_title(&pack)
+            })
+        );
+
+        let bare = OwnedRecord {
+            quality: None,
+            ..pack.clone()
+        };
+        store.put_owned("bare".into(), bare.clone()).await.unwrap();
+        assert!(store.settle_unchecked("bare".into()).await.unwrap());
+        assert_eq!(
+            store.get_torrent("bare".into()).await,
+            Some(TorrentRecord {
+                status: OwnedStatus::Verified,
+                ..TorrentRecord::single_title(&bare)
+            })
+        );
+
+        let with_q = |f: FileRecord| FileRecord {
+            quality: Some(unsettled.clone()),
+            ..f
+        };
+        let set = TorrentRecord {
+            status: OwnedStatus::Pending,
+            ..added_directly(
+                vec![
+                    film(105, "Back to the Future", "1985"),
+                    film(165, "Back to the Future Part II", "1989"),
+                ],
+                vec![
+                    with_q(film_file("I.mkv", 30 * GB, 105)),
+                    with_q(beside("I.Extras.mkv", GB, MediaKind::Movie, 105)),
+                    with_q(film_file("II.mkv", 28 * GB, 165)),
+                ],
+            )
+        };
+        store.put_torrent("set".into(), set.clone()).await.unwrap();
+        assert!(store.settle_unchecked("set".into()).await.unwrap());
+        assert_eq!(
+            store.get_torrent("set".into()).await,
+            Some(TorrentRecord {
+                status: OwnedStatus::Verified,
+                files: Files::Read(vec![
+                    FileRecord {
+                        quality: Some(marked.clone()),
+                        ..film_file("I.mkv", 30 * GB, 105)
+                    },
+                    with_q(beside("I.Extras.mkv", GB, MediaKind::Movie, 105)),
+                    with_q(film_file("II.mkv", 28 * GB, 165)),
+                ]),
+                ..set.clone()
+            })
+        );
+
+        // Removed between `observe`'s read and its write: nothing comes back.
+        store.remove_owned("pack".into()).await.unwrap();
+        assert!(!store.settle_unchecked("pack".into()).await.unwrap());
+        assert_eq!(store.get_torrent("pack".into()).await, None);
+
+        // Only shown: it counts for nothing, so nothing settles it.
+        let shown = TorrentRecord {
+            shown_only: true,
+            ..set
+        };
+        store
+            .put_torrent("shown".into(), shown.clone())
+            .await
+            .unwrap();
+        assert!(!store.settle_unchecked("shown".into()).await.unwrap());
+        assert_eq!(store.get_torrent("shown".into()).await, Some(shown));
+    }
+
+    /// `settle_unchecked` on a counting record that holds no title (rule 7) marks it `Verified`
+    /// and nothing else: it has no primary title whose copy a quality could be marked on.
+    #[tokio::test]
+    async fn settle_unchecked_marks_a_record_that_holds_no_title_verified_and_nothing_else() {
+        use crate::torrents::fixtures::{added_directly, unplaced};
+        let store = Store::in_memory();
+        let unmatched = TorrentRecord {
+            status: OwnedStatus::Pending,
+            ..added_directly(
+                vec![],
+                vec![FileRecord {
+                    quality: Some(crate::release::QualitySummary {
+                        cached: false,
+                        ..quality_at(720, 3000)
+                    }),
+                    ..unplaced("Home.Video.mkv", GB)
+                }],
+            )
+        };
+        store
+            .put_torrent("unmatched".into(), unmatched.clone())
+            .await
+            .unwrap();
+        assert!(store.settle_unchecked("unmatched".into()).await.unwrap());
+        assert_eq!(
+            store.get_torrent("unmatched".into()).await,
+            Some(TorrentRecord {
+                status: OwnedStatus::Verified,
+                ..unmatched
+            })
+        );
     }
 
     /// An old owned row (no `provides`/`quality` keys) is read by the step with empty/None
