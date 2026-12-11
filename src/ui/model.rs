@@ -46,6 +46,9 @@ pub(crate) enum CardStatus {
     /// and 57, [`keeping::stays_with`]). Its card names that title when it is the set's only kept
     /// one ([`Card::set_with`]).
     InASet(StaysWith),
+    /// A title on no list whose copy is in a set DMM could not split, which DMM never removes
+    /// (ruling 23 of the plan, [`keeping::stays_in_an_unsplit_set`]).
+    InAnUnsplitSet,
     Unmatched,
     NotInLibrary,
 }
@@ -59,6 +62,8 @@ pub(crate) struct TitleFacts {
     pub leaving_since: Option<u64>,
     /// The set that keeps the title, when it is on no list and stays because of one.
     pub stays_with: Option<StaysWith>,
+    /// The title is on no list and stays because its copy is in a set DMM could not split.
+    pub in_an_unsplit_set: bool,
     /// A search of the title's slot, or of one of a show's, found nothing.
     pub missed: bool,
     /// When DMM next searches for a film a search missed, when that falls on a later day than the
@@ -73,12 +78,17 @@ pub(crate) struct TitleFacts {
     pub cannot_fetch: bool,
 }
 
-/// The status of a title, the first rule that matches: a set keeps an unlisted title (rule 57),
-/// then a leaving time, then a title not in the library, then a listed title with no available
-/// copy (one with no copy that DMM cannot fetch, then one a search missed, then one with no copy,
-/// then one whose copy is coming in), then a kept or an ordinary listed title.
+/// The status of a title, the first rule that matches: a set DMM could not split keeps an unlisted
+/// title (ruling 23), then a set that holds a kept title keeps one (rule 57), then a leaving time,
+/// then a title not in the library, then a listed title with no available copy (one with no copy
+/// that DMM cannot fetch, then one a search missed, then one with no copy, then one whose copy is
+/// coming in), then a kept or an ordinary listed title. The set DMM could not split comes first
+/// because it keeps the title for good, and the other set only while a title of it is kept.
 pub(crate) fn status_of(f: &TitleFacts, removal_delay_secs: u64) -> CardStatus {
     if !f.listed {
+        if f.in_an_unsplit_set {
+            return CardStatus::InAnUnsplitSet;
+        }
         if let Some(set) = &f.stays_with {
             return CardStatus::InASet(set.clone());
         }
@@ -163,6 +173,7 @@ pub(crate) fn reason_text(
     match status {
         CardStatus::Leaving { on } => format!("Leaving on {}", short_date(*on)),
         CardStatus::InASet(set) => in_a_set_line(set, None),
+        CardStatus::InAnUnsplitSet => UNSPLIT_SET_LINE.to_string(),
         CardStatus::Unmatched => "Unmatched: DMM could not identify this".to_string(),
         CardStatus::NotInLibrary => "Not in the library".to_string(),
         // A plain listed title says whose list it is on; the states of a listed title are said
@@ -210,6 +221,15 @@ pub(crate) fn in_a_set_sentence(set: &StaysWith, with: Option<&str>) -> String {
     };
     format!("It is on no list, but stays: it is part of {part_of}, and leaves {leaves}.")
 }
+
+/// A card's line for a title on no list whose copy is in a set DMM could not split (ruling 23 of
+/// the plan).
+pub(crate) const UNSPLIT_SET_LINE: &str = "In a set DMM could not split, so it stays";
+
+/// The sentence of a title's page and of My watchlist for a title on no list whose copy is in a set
+/// DMM could not split (ruling 23 of the plan).
+pub(crate) const UNSPLIT_SET_SENTENCE: &str = "It is on no list, but stays: its copy is in a set \
+     whose other films DMM could not tell apart, and DMM never removes such a set.";
 
 /// The state of a listed title, as a line says it after whose list the title is on: "kept
 /// forever" for one a lister keeps, and what DMM is doing about one with no available copy,
@@ -950,7 +970,7 @@ async fn read_library(
         .map(|(info, _)| info.hash.to_ascii_lowercase())
         .collect();
     // What keeps each title, and until when (rule 23), and the torrents in the account by the
-    // titles they hold, for the titles on no list that a set keeps (rule 57).
+    // titles they hold, for the titles on no list that a set keeps (rule 57 and ruling 23).
     let (on_a_list, leaving) = keeping::listed_and_leaving(&lists);
     let delay = config.watchlist.removal_delay_secs;
     let kept = keeping::kept_until(&torrents, &on_a_list, &leaving, now, delay);
@@ -1001,16 +1021,20 @@ async fn read_library(
         // A title on no list stays with a set that holds a title still kept when the list rule
         // would remove what holds this one: for a title with a leaving time, when its own delay
         // runs out, so that its card gives no day it does not leave on, and for any other, now.
-        // A title that waits for the designated user is kept, so no set keeps it: it is being
-        // added to a list.
-        let stays_with = if who.is_empty() {
+        // It stays in a set DMM could not split from that moment on, since the list rule never
+        // removes one. A title that waits for the designated user is kept, so no set keeps it: it
+        // is being added to a list.
+        let (stays_with, in_an_unsplit_set) = if who.is_empty() {
             let at = leaving
                 .get(&key)
                 .and_then(|since| since.checked_add(delay))
                 .map_or(now, |end| now.max(end));
-            keeping::stays_with(&key, &sets, &kept, at)
+            (
+                keeping::stays_with(&key, &sets, &kept, at),
+                keeping::stays_in_an_unsplit_set(&key, &sets, &kept, at),
+            )
         } else {
-            None
+            (None, false)
         };
         let facts = TitleFacts {
             listed: !who.is_empty(),
@@ -1021,6 +1045,7 @@ async fn read_library(
                 .any(|(h, r)| r.status == OwnedStatus::Verified && present.contains(h)),
             leaving_since: leaving.get(&key).copied(),
             stays_with,
+            in_an_unsplit_set,
             missed: next_try.is_some(),
             // Only a film names the day: its one slot's miss is its next search. The episode
             // monitor goes on to a show's episodes no search has missed yet, sooner than any of
@@ -1420,6 +1445,7 @@ mod tests {
             in_a_set(Some(1), 2, true),
             in_a_set(None, 24, true),
             in_a_set(None, 3, false),
+            CardStatus::InAnUnsplitSet,
             CardStatus::Unmatched,
             CardStatus::NotInLibrary,
         ]
@@ -1443,6 +1469,7 @@ mod tests {
             available: true,
             leaving_since: None,
             stays_with: None,
+            in_an_unsplit_set: false,
             missed: false,
             looks_again_on: None,
             cannot_fetch: false,
@@ -1469,11 +1496,23 @@ mod tests {
             }),
             CardStatus::InASet(set.clone())
         );
+        // Ruling 23: a set DMM could not split keeps a title on no list for good, so it says so in
+        // place of "Leaving" and of another set that keeps the title for a while.
+        assert_eq!(
+            with(TitleFacts {
+                in_an_unsplit_set: true,
+                stays_with: Some(set.clone()),
+                leaving_since: Some(100),
+                ..base()
+            }),
+            CardStatus::InAnUnsplitSet
+        );
         // A listed title is said by its list, whatever set holds it.
         assert_eq!(
             with(TitleFacts {
                 listed: true,
                 stays_with: Some(set),
+                in_an_unsplit_set: true,
                 ..base()
             }),
             CardStatus::Listed
@@ -1733,6 +1772,21 @@ mod tests {
         );
         assert_eq!(a_set_of(2, true), "a set of 2 films");
         assert_eq!(a_set_of(2, false), "a set of 2 titles");
+    }
+
+    /// Ruling 23: a title on no list whose copy is in a set DMM could not split says on its card
+    /// that it stays, and its page and My watchlist say why as a sentence.
+    #[test]
+    fn a_title_in_a_set_dmm_could_not_split_says_why_it_stays() {
+        assert_eq!(
+            reason_text(&CardStatus::InAnUnsplitSet, &[], false),
+            "In a set DMM could not split, so it stays"
+        );
+        assert_eq!(
+            UNSPLIT_SET_SENTENCE,
+            "It is on no list, but stays: its copy is in a set whose other films DMM could not \
+             tell apart, and DMM never removes such a set."
+        );
     }
 
     /// Findings 34, 37 and 39 of the follow-up: the line of each state of a listed title, with the
@@ -3549,6 +3603,84 @@ mod tests {
         );
         assert_eq!(first.reason, "In a set with Film 4, so it stays");
         assert_eq!(by_id(&cards, 4).status, leaves);
+    }
+
+    /// Ruling 23: a film on no list whose copy is in a set DMM could not split stays, and its card
+    /// says why in place of "Leaving", once its leaving time has passed and while its delay still
+    /// runs. A film with a second, ordinary copy besides the set says so too, since the set serves
+    /// it for good. The same set's film on a list reads as any listed film does, and one that waits
+    /// for the designated user is being added to a list. A film whose other file is one byte too
+    /// small to be a film is leaving.
+    #[tokio::test]
+    async fn a_film_in_a_set_dmm_could_not_split_stays_and_says_why() {
+        use crate::acquire::FEATURE_MIN_BYTES;
+        use crate::scraper::MediaKind;
+        use crate::torrents::fixtures::{added_directly, beside, film, film_file};
+        let l = lib().await;
+        let sam = person(&l.store, "Sam").await;
+        // A hand-added torrent of films whose names give no year, read as the film `id` with the
+        // other film's file beside it, of `other` bytes.
+        let set = |id: u64, other: u64| {
+            added_directly(
+                vec![film(id, &format!("Film {id}"), "2001")],
+                vec![
+                    film_file(&format!("Films/Film.{id}.mkv"), 8_000_000_000, id),
+                    beside("Films/The.Other.Film.mkv", other, MediaKind::Movie, id),
+                ],
+            )
+        };
+        for id in 1..=5 {
+            hold_torrent(&l.store, &hash(90 + id), set(id, FEATURE_MIN_BYTES)).await;
+        }
+        hold_torrent(&l.store, &hash(96), set(6, FEATURE_MIN_BYTES - 1)).await;
+        // Film 2 also has a copy of its own.
+        hold_torrent(
+            &l.store,
+            &hash(2),
+            added_directly(
+                vec![film(2, "Film 2", "2001")],
+                vec![film_file("Film.2.mkv", 8_000_000_000, 2)],
+            ),
+        )
+        .await;
+        list(&l.store, &sam, MediaType::Movie, 3, false).await;
+        let now = crate::now_unix_secs();
+        l.store
+            .set_leaving_if_unlisted(
+                vec![
+                    (MediaType::Movie, 1),
+                    (MediaType::Movie, 2),
+                    (MediaType::Movie, 6),
+                ],
+                now - 30 * 86_400,
+            )
+            .await
+            .unwrap();
+        l.store
+            .set_leaving_if_unlisted(vec![(MediaType::Movie, 4)], now - 86_400)
+            .await
+            .unwrap();
+
+        let cards = library_for(&l, &sam).await.cards();
+        for id in [1, 2, 4] {
+            let card = by_id(&cards, id);
+            assert_eq!(card.status, CardStatus::InAnUnsplitSet, "{id}");
+            assert_eq!(
+                card.reason, "In a set DMM could not split, so it stays",
+                "{id}"
+            );
+            assert_eq!(card.set_with, None, "{id}");
+        }
+        let listed = by_id(&cards, 3);
+        assert_eq!(listed.status, CardStatus::Listed);
+        assert_eq!(listed.reason, "On your list");
+        let waiting = by_id(&cards, 5);
+        assert_eq!(waiting.status, CardStatus::Listed);
+        assert_eq!(waiting.reason, "Being added to a list");
+        assert!(matches!(
+            by_id(&cards, 6).status,
+            CardStatus::Leaving { .. }
+        ));
     }
 
     /// Rule 6: a set whose files are placed counts for each of its films while DMM still checks

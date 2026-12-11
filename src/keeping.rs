@@ -8,9 +8,12 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use crate::acquire::FEATURE_MIN_BYTES;
+use crate::placing::names_the_film;
+use crate::scraper::MediaKind;
 use crate::store::ListSnapshot;
 use crate::tasks::media_type_of;
-use crate::torrents::{Files, Origin, TorrentRecord};
+use crate::torrents::{Files, Origin, Placement, TitleRef, TorrentRecord};
 use crate::vfs::MediaType;
 use crate::wanted::removal_due;
 
@@ -140,7 +143,10 @@ pub struct ListRemoval {
 /// Rules 22, 24 and 25: the torrents the list rule removes, each whole. A counting record is named
 /// when it holds a title in `due` and no title in `kept`, and its files have been read or its
 /// torrent is not in `present` (the lowercased hashes of the provider listing). A torrent in the
-/// account whose files are unread is left alone. A record that is only shown is never named.
+/// account whose files are unread is left alone. A record that is only shown is never named, and
+/// nor is a set DMM could not split ([`is_unsplit_set`], ruling 23 of the plan), whatever is due
+/// and whether or not `present` holds it: the account mirror forgets the record of a torrent added
+/// directly that two listings in a row lack (`tasks::reap_absent_mirror_owned`).
 pub fn list_rule_removals(
     records: &[(String, TorrentRecord)],
     kept: &HashSet<TitleKey>,
@@ -149,7 +155,7 @@ pub fn list_rule_removals(
 ) -> Vec<ListRemoval> {
     records
         .iter()
-        .filter(|(_, rec)| rec.counts())
+        .filter(|(_, rec)| rec.counts() && !is_unsplit_set(rec))
         .filter_map(|(hash, rec)| {
             let titles = rec.title_keys();
             if titles.iter().any(|t| kept.contains(t)) {
@@ -175,12 +181,49 @@ pub fn list_rule_removals(
         .collect()
 }
 
-/// Rule 31: whether the torrent is protected: it was added directly and holds a file DMM could not
-/// place ([`TorrentRecord::holds_unplaced_file`]). Dedup never removes a protected torrent
-/// (`tasks::plan_dedup`), and the list rule still does ([`list_rule_removals`]). A torrent
-/// DMM fetched is never protected.
+/// Whether the torrent is protected, so that dedup never removes it (`tasks::plan_dedup`), in one
+/// of two ways. By rule 31, when it was added directly and holds a file DMM could not place
+/// ([`TorrentRecord::holds_unplaced_file`]); the list rule still removes such a torrent
+/// ([`list_rule_removals`]), unless it is also a set DMM could not split. By ruling 23 of the
+/// plan, when it is a set DMM could not split ([`is_unsplit_set`]), which the list rule never
+/// removes either. A torrent in both is never removed by the list rule. A torrent DMM fetched is
+/// never protected.
 pub fn protected(rec: &TorrentRecord) -> bool {
-    rec.origin == Origin::AddedDirectly && rec.holds_unplaced_file()
+    (rec.origin == Origin::AddedDirectly && rec.holds_unplaced_file()) || is_unsplit_set(rec)
+}
+
+/// Ruling 23 of the plan: whether the torrent is a set DMM could not split. It was added
+/// directly, its files are read, it holds one title, a file is placed on that title as a film, and
+/// another video file of at least [`FEATURE_MIN_BYTES`] is a copy of nothing, beside the film or
+/// beside no title, whose name does not show it to be the film itself ([`names_the_film`]: the
+/// film's own title with the film's year). Ruling 17 splits a torrent only when its names tell two
+/// titles apart, so a hand-added torrent of several films whose names give no year, or of an
+/// undated film and a smaller dated one, is read as one film with the others beside it. A second
+/// cut named with the film's title and year is the film itself, and rule 31 lets its torrent go. A
+/// torrent DMM fetched is never one.
+pub fn is_unsplit_set(rec: &TorrentRecord) -> bool {
+    let (Origin::AddedDirectly, [film], Files::Read(files)) =
+        (rec.origin, rec.titles.as_slice(), &rec.files)
+    else {
+        return false;
+    };
+    let the_films_copy = Placement::Film {
+        tmdb_id: film.tmdb_id,
+    };
+    let the_film = TitleRef {
+        kind: MediaKind::Movie,
+        tmdb_id: film.tmdb_id,
+    };
+    let a_copy_of_nothing = |placement: &Placement| match placement {
+        Placement::Nothing { beside } => beside.is_none_or(|title| title == the_film),
+        Placement::Film { .. } | Placement::Episodes { .. } => false,
+    };
+    files.iter().any(|f| f.placement == the_films_copy)
+        && files.iter().any(|f| {
+            f.bytes >= FEATURE_MIN_BYTES
+                && a_copy_of_nothing(&f.placement)
+                && !names_the_film(&f.path, &film.title, film.year.as_deref())
+        })
 }
 
 /// The hashes of the counting records that hold the title `key` (rule 5), in the order of
@@ -231,8 +274,9 @@ pub fn kept_until(
 }
 
 /// The counting torrents in the account, by the titles they hold, read once for a page and asked
-/// by [`stays_with`] for each title on no list. A placed torrent DMM is still checking (`Pending`)
-/// holds its titles as one that is in does, since the tree serves them all (rule 6).
+/// by [`stays_with`] and [`stays_in_an_unsplit_set`] for each title on no list. A placed torrent
+/// DMM is still checking (`Pending`) holds its titles as one that is in does, since the tree
+/// serves them all (rule 6).
 pub struct TorrentsByTitle {
     /// Each such torrent, in the order of its lowercased hash.
     torrents: Vec<HeldTitles>,
@@ -246,6 +290,8 @@ struct HeldTitles {
     titles: BTreeSet<TitleKey>,
     /// Whether every title it holds is a film.
     all_films: bool,
+    /// Whether it is a set DMM could not split ([`is_unsplit_set`]).
+    unsplit: bool,
 }
 
 impl TorrentsByTitle {
@@ -266,7 +312,11 @@ impl TorrentsByTitle {
                 let all_films = titles
                     .iter()
                     .all(|(media_type, _)| *media_type == MediaType::Movie);
-                HeldTitles { titles, all_films }
+                HeldTitles {
+                    titles,
+                    all_films,
+                    unsplit: is_unsplit_set(rec),
+                }
             })
             .collect();
         let mut by_title: HashMap<TitleKey, Vec<usize>> = HashMap::new();
@@ -291,13 +341,7 @@ pub fn stays_with(
     kept: &HashMap<TitleKey, Option<u64>>,
     at: u64,
 ) -> Option<StaysWith> {
-    // Until when a title kept at `at` is kept; one kept while the lists do not change counts as
-    // kept longest.
-    let kept_at = |title: &TitleKey| match kept.get(title) {
-        Some(None) => Some(u64::MAX),
-        Some(Some(end)) if at < *end => Some(*end),
-        _ => None,
-    };
+    let kept_at = |title: &TitleKey| kept_end(kept, title, at);
     if kept_at(key).is_some() {
         return None;
     }
@@ -328,6 +372,34 @@ pub fn stays_with(
         .map(|(_, _, set)| set)
 }
 
+/// Ruling 23: whether the title `key` stays in the library at `at` although it is not kept then,
+/// because a torrent of `torrents` that holds it is a set DMM could not split ([`is_unsplit_set`]),
+/// which the list rule never removes. `false` for a title kept at `at` by `kept` ([`kept_until`]),
+/// as [`stays_with`] gives nothing for one.
+pub fn stays_in_an_unsplit_set(
+    key: &TitleKey,
+    torrents: &TorrentsByTitle,
+    kept: &HashMap<TitleKey, Option<u64>>,
+    at: u64,
+) -> bool {
+    kept_end(kept, key, at).is_none()
+        && torrents
+            .by_title
+            .get(key)
+            .is_some_and(|places| places.iter().any(|&place| torrents.torrents[place].unsplit))
+}
+
+/// Until when the title is kept, by `kept` ([`kept_until`]), when it is kept at `at`; one kept
+/// while the lists do not change counts as kept longest, until `u64::MAX`. `None` for a title not
+/// kept at `at`.
+fn kept_end(kept: &HashMap<TitleKey, Option<u64>>, title: &TitleKey, at: u64) -> Option<u64> {
+    match kept.get(title) {
+        Some(None) => Some(u64::MAX),
+        Some(Some(end)) if at < *end => Some(*end),
+        _ => None,
+    }
+}
+
 /// Whether the record holds the title `key` as its own (ruling 21): every title of a torrent added
 /// directly, and of a torrent DMM fetched the title it was fetched for ([`own_titles`]). A title's
 /// page says of a fetched torrent's copy of such a title that it was fetched for a list (rule 58).
@@ -346,6 +418,7 @@ mod tests {
     const QUANTUM: u64 = 10764;
     const SPECTRE: u64 = 206647;
     const BREAKING_BAD: u64 = 1396;
+    const TOY_STORY_3: u64 = 10193;
     const GB: u64 = 1_000_000_000;
 
     fn skyfall() -> HeldTitle {
@@ -1014,7 +1087,12 @@ mod tests {
             vec![skyfall()],
             vec![
                 skyfall_file(),
-                beside("Skyfall.Alternate.Cut.mkv", GB, MediaKind::Movie, SKYFALL),
+                beside(
+                    "Skyfall.2012.Alternate.Cut.mkv",
+                    GB,
+                    MediaKind::Movie,
+                    SKYFALL
+                ),
             ]
         )));
         assert!(!protected(&added_directly(
@@ -1059,6 +1137,349 @@ mod tests {
             ..fetched(&bb, vec![bb.clone()], pack_files())
         };
         assert!(!protected(&fetched_naming_nothing));
+    }
+
+    /// A torrent added directly that ruling 17 read as the one film `title`, with another film's
+    /// file of `other` bytes beside it, as the scan places a set of films whose names give no year.
+    fn read_as_one_film(title: HeldTitle, other: u64) -> TorrentRecord {
+        use crate::torrents::fixtures::beside;
+        let id = title.tmdb_id;
+        let own = format!("Films/{}.mkv", title.title.replace(' ', "."));
+        added_directly(
+            vec![title],
+            vec![
+                film_file(&own, 8 * GB, id),
+                beside("Films/The.Other.Film.mkv", other, MediaKind::Movie, id),
+            ],
+        )
+    }
+
+    /// The films of a hand-added set whose names give no year, as ruling 17 places them: the
+    /// largest file is the copy of the film the torrent is read as, and the other film sits beside
+    /// it. `other` is the size of the other film's file.
+    fn toy_story_set(other: u64) -> Vec<crate::torrents::FileRecord> {
+        use crate::torrents::fixtures::beside;
+        vec![
+            beside(
+                "Toy.Story.Collection/Toy.Story.2.mkv",
+                other,
+                MediaKind::Movie,
+                TOY_STORY_3,
+            ),
+            film_file("Toy.Story.Collection/Toy.Story.3.mkv", 9 * GB, TOY_STORY_3),
+        ]
+    }
+
+    fn toy_story_3() -> HeldTitle {
+        film(TOY_STORY_3, "Toy Story 3", "2010")
+    }
+
+    /// Ruling 23: a hand-added torrent read as one film, with another video of feature length
+    /// beside the film or beside no title whose name is not the film's own title and year, is a set
+    /// DMM could not split. A file of exactly `FEATURE_MIN_BYTES` counts.
+    #[test]
+    fn a_hand_added_film_with_another_feature_sized_video_beside_it_is_an_unsplit_set() {
+        use crate::torrents::fixtures::unplaced;
+        assert!(is_unsplit_set(&added_directly(
+            vec![toy_story_3()],
+            toy_story_set(FEATURE_MIN_BYTES)
+        )));
+        let beside_nothing = added_directly(
+            vec![toy_story_3()],
+            vec![
+                film_file("Toy.Story.3.mkv", 9 * GB, TOY_STORY_3),
+                unplaced("Untitled.mkv", FEATURE_MIN_BYTES),
+            ],
+        );
+        assert!(is_unsplit_set(&beside_nothing));
+    }
+
+    /// Ruling 23: a file one byte under `FEATURE_MIN_BYTES` is an extra and not another film, so a
+    /// film with only such files beside it, or with none, is not a set DMM could not split.
+    #[test]
+    fn a_film_with_only_small_files_beside_it_is_not() {
+        use crate::torrents::fixtures::unplaced;
+        let just_under = FEATURE_MIN_BYTES - 1;
+        assert!(!is_unsplit_set(&added_directly(
+            vec![toy_story_3()],
+            toy_story_set(just_under)
+        )));
+        let home_video = added_directly(
+            vec![toy_story_3()],
+            vec![
+                film_file("Toy.Story.3.mkv", 9 * GB, TOY_STORY_3),
+                unplaced("Home.Video.mkv", just_under),
+            ],
+        );
+        assert!(!is_unsplit_set(&home_video));
+        let alone = added_directly(
+            vec![toy_story_3()],
+            vec![film_file("Toy.Story.3.mkv", 9 * GB, TOY_STORY_3)],
+        );
+        assert!(!is_unsplit_set(&alone));
+    }
+
+    /// Ruling 23: a second file of feature length named with the film's own title and the film's
+    /// year is the film itself, so the torrent is not a set DMM could not split. A second cut of
+    /// the film is a smaller file of the film for rule 31, which lets its torrent go.
+    #[test]
+    fn a_second_copy_of_the_film_with_a_dated_name_is_not_an_unsplit_set() {
+        use crate::torrents::fixtures::beside;
+        let second_cut = added_directly(
+            vec![skyfall()],
+            vec![
+                film_file("Skyfall/Skyfall.2012.1080p.mkv", 8 * GB, SKYFALL),
+                beside(
+                    "Skyfall/Skyfall.2012.Alternate.Cut.mkv",
+                    3 * GB,
+                    MediaKind::Movie,
+                    SKYFALL,
+                ),
+            ],
+        );
+        assert!(!is_unsplit_set(&second_cut));
+        assert!(!protected(&second_cut));
+        let held = records(vec![("cut", second_cut)]);
+        assert_eq!(
+            list_rule_removals(
+                &held,
+                &HashSet::new(),
+                &keys(&[movie(SKYFALL)]),
+                &hashes(&["cut"])
+            ),
+            vec![removal("cut", true, &[movie(SKYFALL)])]
+        );
+    }
+
+    /// Ruling 23: a second file of feature length named with no year and no episode code, such as
+    /// `Extended Cut.mkv`, cannot be told from another film, so the torrent is a set DMM could not
+    /// split and is kept.
+    #[test]
+    fn a_feature_sized_file_named_with_no_year_and_no_code_is_an_unsplit_set() {
+        use crate::torrents::fixtures::beside;
+        let extended = added_directly(
+            vec![skyfall()],
+            vec![
+                film_file("Skyfall/Skyfall.2012.1080p.mkv", 8 * GB, SKYFALL),
+                beside(
+                    "Skyfall/Extended Cut.mkv",
+                    3 * GB,
+                    MediaKind::Movie,
+                    SKYFALL,
+                ),
+            ],
+        );
+        assert!(is_unsplit_set(&extended));
+        assert!(protected(&extended));
+    }
+
+    /// A torrent added directly read as the one film `title`, its 9 GB copy at `copy` and an 8 GB
+    /// file at `other` beside it, as ruling 17 places a torrent of one key or none.
+    fn one_film_with_a_file_beside(title: HeldTitle, copy: &str, other: &str) -> TorrentRecord {
+        use crate::torrents::fixtures::beside;
+        let id = title.tmdb_id;
+        added_directly(
+            vec![title],
+            vec![
+                film_file(copy, 9 * GB, id),
+                beside(other, 8 * GB, MediaKind::Movie, id),
+            ],
+        )
+    }
+
+    /// Ruling 23: in a hand-added torrent of `Toy.Story.3.mkv` and `Toy.Story.2.1999.mkv`, one
+    /// dated name makes one key, so ruling 17 reads it as the film its larger file names, with the
+    /// other beside it. Whichever is larger, the file beside the film names another film, and the
+    /// torrent is a set DMM could not split.
+    #[test]
+    fn a_dated_film_beside_an_undated_one_makes_an_unsplit_set_whichever_is_larger() {
+        let read_as_3 = one_film_with_a_file_beside(
+            toy_story_3(),
+            "Toy.Story/Toy.Story.3.mkv",
+            "Toy.Story/Toy.Story.2.1999.mkv",
+        );
+        assert!(is_unsplit_set(&read_as_3));
+        let read_as_2 = one_film_with_a_file_beside(
+            film(863, "Toy Story 2", "1999"),
+            "Toy.Story/Toy.Story.2.1999.mkv",
+            "Toy.Story/Toy.Story.3.mkv",
+        );
+        assert!(is_unsplit_set(&read_as_2));
+    }
+
+    /// Ruling 23: a file named with the film's own title and another year is another film, such as
+    /// a remake, so the torrent is a set DMM could not split.
+    #[test]
+    fn a_file_named_with_the_films_title_and_another_year_makes_an_unsplit_set() {
+        let remakes = one_film_with_a_file_beside(
+            film(438631, "Dune", "2021"),
+            "Dune/Dune.mkv",
+            "Dune/Dune.1984.mkv",
+        );
+        assert!(is_unsplit_set(&remakes));
+    }
+
+    /// Ruling 23: a file named with another title and the film's year is another film of that
+    /// year, so the torrent is a set DMM could not split.
+    #[test]
+    fn a_file_named_with_another_title_and_the_films_year_makes_an_unsplit_set() {
+        let same_year =
+            one_film_with_a_file_beside(skyfall(), "Films/Skyfall.mkv", "Films/Looper.2012.mkv");
+        assert!(is_unsplit_set(&same_year));
+    }
+
+    /// Ruling 23: no number is cut from a title, so a sequel's name with its predecessor's year
+    /// does not read as the predecessor: `Toy.Story.2.1995.mkv` beside Toy Story (1995) is another
+    /// film, and the torrent is a set DMM could not split.
+    #[test]
+    fn a_sequel_named_with_its_predecessors_year_makes_an_unsplit_set() {
+        let sequel = one_film_with_a_file_beside(
+            film(862, "Toy Story", "1995"),
+            "Toy.Story/Toy.Story.mkv",
+            "Toy.Story/Toy.Story.2.1995.mkv",
+        );
+        assert!(is_unsplit_set(&sequel));
+    }
+
+    /// Ruling 23: a torrent DMM fetched is never a set DMM could not split, whatever it holds.
+    #[test]
+    fn a_fetched_torrent_is_never_an_unsplit_set() {
+        let rec = fetched(
+            &toy_story_3(),
+            vec![toy_story_3()],
+            toy_story_set(FEATURE_MIN_BYTES),
+        );
+        assert!(!is_unsplit_set(&rec));
+    }
+
+    /// Ruling 23: a torrent whose names told two titles apart was split, so it holds both and is
+    /// not a set DMM could not split, even with a third video beside one of them. Nor is one whose
+    /// one title is a show.
+    #[test]
+    fn a_torrent_that_holds_two_titles_is_not_an_unsplit_set() {
+        use crate::torrents::fixtures::{beside, episode_file};
+        let mut files = toy_story_set(FEATURE_MIN_BYTES);
+        files.push(film_file("Up.2009.mkv", 8 * GB, 14160));
+        let two = added_directly(vec![toy_story_3(), film(14160, "Up", "2009")], files);
+        assert!(!is_unsplit_set(&two));
+
+        let pack = added_directly(
+            vec![show(BREAKING_BAD, "Breaking Bad", "2008")],
+            vec![
+                episode_file("BB/S01E01.mkv", 2 * GB, BREAKING_BAD, &[(1, 1)]),
+                beside(
+                    "BB/Movie.mkv",
+                    FEATURE_MIN_BYTES,
+                    MediaKind::Series,
+                    BREAKING_BAD,
+                ),
+            ],
+        );
+        assert!(!is_unsplit_set(&pack));
+    }
+
+    /// Ruling 23: a torrent whose files DMM has not read is not a set DMM could not split; rule 25
+    /// keeps it while it is in the account.
+    #[test]
+    fn a_torrent_whose_files_are_unread_is_not_an_unsplit_set() {
+        let unread = TorrentRecord {
+            files: Files::Unread {
+                episodes: Vec::new(),
+                quality: None,
+            },
+            ..added_directly(vec![toy_story_3()], Vec::new())
+        };
+        assert!(!is_unsplit_set(&unread));
+    }
+
+    /// Ruling 23: a set DMM could not split is protected, as a torrent rule 31 protects is, so
+    /// dedup leaves it, and so does an upgrade's prune by rule 40. One whose other file is one byte
+    /// too small to be a film is not.
+    #[test]
+    fn an_unsplit_set_is_protected() {
+        assert!(protected(&read_as_one_film(skyfall(), FEATURE_MIN_BYTES)));
+        assert!(!protected(&read_as_one_film(
+            skyfall(),
+            FEATURE_MIN_BYTES - 1
+        )));
+    }
+
+    /// Ruling 23: the list rule never removes a set DMM could not split. Its film is due, nothing it
+    /// holds is kept and its files are read, and it stays, while a plain torrent of one film in the
+    /// same state goes. It stays once the listing no longer shows it too: the account mirror
+    /// forgets the record of a torrent added directly that two listings in a row lack.
+    #[test]
+    fn the_list_rule_never_removes_an_unsplit_set() {
+        let held = records(vec![
+            ("set", read_as_one_film(skyfall(), FEATURE_MIN_BYTES)),
+            ("single", single(Origin::AddedDirectly, quantum())),
+        ]);
+        let due = keys(&[movie(SKYFALL), movie(QUANTUM)]);
+        assert_eq!(
+            list_rule_removals(&held, &HashSet::new(), &due, &hashes(&["set", "single"])),
+            vec![removal("single", true, &[movie(QUANTUM)])]
+        );
+        assert_eq!(
+            list_rule_removals(&held, &HashSet::new(), &due, &hashes(&["single"])),
+            vec![removal("single", true, &[movie(QUANTUM)])]
+        );
+        let not_a_set = records(vec![(
+            "set",
+            read_as_one_film(skyfall(), FEATURE_MIN_BYTES - 1),
+        )]);
+        assert_eq!(
+            list_rule_removals(&not_a_set, &HashSet::new(), &due, &hashes(&["set"])),
+            vec![removal("set", true, &[movie(SKYFALL)])],
+            "control: with the other file under the floor"
+        );
+    }
+
+    /// Ruling 23: a title on no list stays in a set DMM could not split while the listing shows
+    /// the set and the title is not kept at the time asked. A kept title, one whose only torrent is
+    /// a plain one, and one whose set the listing does not show, do not.
+    #[test]
+    fn a_title_on_no_list_stays_in_a_set_dmm_could_not_split() {
+        let records = records(vec![
+            ("set", read_as_one_film(skyfall(), FEATURE_MIN_BYTES)),
+            ("single", single(Origin::AddedDirectly, quantum())),
+        ]);
+        let torrents = TorrentsByTitle::new(&records, &hashes(&["set", "single"]));
+        let nothing_kept = HashMap::new();
+        assert!(stays_in_an_unsplit_set(
+            &movie(SKYFALL),
+            &torrents,
+            &nothing_kept,
+            1_000
+        ));
+        assert!(!stays_in_an_unsplit_set(
+            &movie(QUANTUM),
+            &torrents,
+            &nothing_kept,
+            1_000
+        ));
+        let in_its_delay = HashMap::from([(movie(SKYFALL), Some(2_000))]);
+        assert!(
+            !stays_in_an_unsplit_set(&movie(SKYFALL), &torrents, &in_its_delay, 1_000),
+            "kept at the time asked"
+        );
+        assert!(
+            stays_in_an_unsplit_set(&movie(SKYFALL), &torrents, &in_its_delay, 2_000),
+            "asked when its delay runs out"
+        );
+        let waiting = HashMap::from([(movie(SKYFALL), None)]);
+        assert!(!stays_in_an_unsplit_set(
+            &movie(SKYFALL),
+            &torrents,
+            &waiting,
+            1_000
+        ));
+        let gone = TorrentsByTitle::new(&records, &hashes(&["single"]));
+        assert!(!stays_in_an_unsplit_set(
+            &movie(SKYFALL),
+            &gone,
+            &nothing_kept,
+            1_000
+        ));
     }
 
     #[test]

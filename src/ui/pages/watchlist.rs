@@ -21,7 +21,7 @@ use crate::ui::http::{
 };
 use crate::ui::model::{
     in_a_set_sentence, in_group_order, load_library, possessives, short_date, Card, CardStatus,
-    Library, Stage, UNKNOWN_TITLE,
+    Library, Stage, UNKNOWN_TITLE, UNSPLIT_SET_SENTENCE,
 };
 use crate::ui::Ctx;
 use crate::users::{user_changes_guard, Role, UserError, UserRecord};
@@ -791,8 +791,10 @@ async fn left_lines(ctx: &Ctx, library: &Library) -> Vec<LeftLine> {
 
 /// What happens to a title that left the list, given its card (none when the library neither
 /// holds nor lists it), and whether it can be put back. A title another user lists stays, and so
-/// does one a set keeps (rule 57), which leaves with the set; any other is leaving or already
-/// gone, and "Put back" lists it again. A title's page says the same of a title nobody lists.
+/// does one a set keeps (rule 57), which leaves with the set, and one whose copy is in a set DMM
+/// could not split (ruling 23 of the plan), which DMM never removes; any other is leaving or
+/// already gone, and "Put back" lists it again. A title's page says the same of a title nobody
+/// lists.
 pub(crate) fn fate_of(card: Option<&Card>) -> (String, bool) {
     match card {
         Some(c) if !c.lister_names.is_empty() => {
@@ -821,6 +823,10 @@ pub(crate) fn fate_of(card: Option<&Card>) -> (String, bool) {
             set_with,
             ..
         }) => (in_a_set_sentence(set, set_with.as_deref()), false),
+        Some(Card {
+            status: CardStatus::InAnUnsplitSet,
+            ..
+        }) => (UNSPLIT_SET_SENTENCE.to_string(), false),
         Some(Card {
             status: CardStatus::NotInLibrary,
             ..
@@ -3320,6 +3326,49 @@ mod tests {
             );
             assert!(puts_back(line, "m", id), "{line}");
         }
+        assert_wording(&body);
+    }
+
+    /// Ruling 23 of the plan: a film Sam took off the list whose copy is in a set DMM could not
+    /// split stays, so its line says why and offers no "Put back".
+    #[tokio::test]
+    async fn a_film_in_a_set_dmm_could_not_split_that_left_the_list_says_it_stays() {
+        use crate::acquire::FEATURE_MIN_BYTES;
+        use crate::scraper::MediaKind;
+        use crate::torrents::fixtures::{added_directly, beside, film, film_file};
+        use crate::ui::model::test_support::{hash, hold_torrent};
+        let f = fixture().await;
+        named(&f.store, MediaType::Movie, 1, "Toy Story 3", None).await;
+        list(&f.store, &f.sam, MediaType::Movie, 1, false).await;
+        let set = added_directly(
+            vec![film(1, "Toy Story 3", "2010")],
+            vec![
+                beside("Toy.Story.2.mkv", FEATURE_MIN_BYTES, MediaKind::Movie, 1),
+                film_file("Toy.Story.3.mkv", 9_000_000_000, 1),
+            ],
+        );
+        hold_torrent(&f.store, &hash(85), set).await;
+        let removed = ListChange::Remove {
+            user_id: f.sam.id.clone(),
+            media_type: MediaType::Movie,
+            tmdb_id: 1,
+            reason: LeftReason::Removed,
+        };
+        f.store
+            .apply_list_changes(vec![removed], crate::now_unix_secs() - 86_400)
+            .await
+            .unwrap();
+
+        let (_, body) = f.page().await;
+        let line = left_line(&body, "Toy Story 3").expect("its line");
+        assert!(
+            line.contains(
+                "It is on no list, but stays: its copy is in a set whose other films DMM could \
+                 not tell apart, and DMM never removes such a set."
+            ),
+            "{line}"
+        );
+        assert!(!puts_back(line, "m", 1), "{line}");
         assert_wording(&body);
     }
 

@@ -233,3 +233,30 @@ test("a film a set keeps says why it stays, and its copy's line says how it came
     'Film · 1080p BluRay · part of a set of 3 films · came with The Lighthouse Keeper',
   ]);
 });
+
+// Ruling 23 of the torrent-holds-files plan. The household holds a film added at the debrid
+// service in one torrent with a second film whose names give no year, which DMM could not split.
+// Nobody lists it and its delay ran out long ago. Its card and its page say it stays, the page
+// says why under "Who lists it", the Leaving filter leaves it out, and its copy's line reads as
+// that of any film added at the debrid service.
+test('a film in a set DMM could not split says it stays, and why', async ({ page, context }) => {
+  await signIn(context, s, 'member');
+  const title = s.titles.unsplit_set;
+  const stays = 'In a set DMM could not split, so it stays';
+  const nameIs = page.getByRole('heading', { name: new RegExp(`^${title.name}\\b`) });
+  await page.goto(at(s, '/ui/library'));
+  const card = page.locator('article.card').filter({ has: nameIs });
+  await expect(card.locator('.reason')).toHaveText(stays);
+  await expect(card.locator('.ribbon')).toHaveText('In a set');
+  await page.goto(at(s, '/ui/library?show=leaving'));
+  await expect(page.locator('article.card').filter({ has: nameIs })).toHaveCount(0);
+
+  await page.goto(at(s, title.path));
+  await expect(page.locator('.title-page .status')).toHaveText(stays);
+  await expect(page.locator('.title-page .poster .ribbon')).toHaveText('In a set');
+  await expect(page.locator('section.why li')).toHaveText([
+    'It is on no list, but stays: its copy is in a set whose other films DMM could not tell apart, and DMM never removes such a set.',
+  ]);
+  const holds = page.locator('section').filter({ has: page.getByRole('heading', { name: 'What the library holds' }) });
+  await expect(holds.getByRole('listitem')).toHaveText(['Film · 1080p BluRay · added directly']);
+});

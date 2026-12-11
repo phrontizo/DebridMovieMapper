@@ -1260,8 +1260,8 @@ impl FilmPrune {
 /// - it is needed (rule 29, [`crate::tasks::needed_torrents`], judged with every replaced torrent
 ///   left out): it holds a copy of a kept title that no torrent that remains serves as well, or a
 ///   kept title it has no copy of, or a kept title while its files are unread;
-/// - it is protected ([`crate::keeping::protected`], rule 31: added directly, with a file DMM
-///   could not place);
+/// - it is protected ([`crate::keeping::protected`]: by rule 31, added directly with a file DMM
+///   could not place, or by ruling 23, a set DMM could not split);
 /// - or it was added directly and its files are unread, unless a cached file list of it shows a
 ///   single feature-length video ([`crate::acquire::count_feature_videos`]), since the scan has not
 ///   yet said what it holds (rule 50): a list that shows more than one (a set the schema step
@@ -1347,7 +1347,7 @@ async fn prunable_after_swap(
             let why = if needed.contains(&lc) {
                 Some("another title it holds needs it")
             } else if rec.is_some_and(|rec| crate::keeping::protected(rec)) {
-                Some("added directly with a file DMM could not place")
+                Some("added directly with a file DMM could not place, or a set DMM could not split")
             } else if rec.is_some_and(|rec| {
                 rec.origin == Origin::AddedDirectly
                     && !rec.files_read()
@@ -8254,6 +8254,38 @@ mod tests {
 
         assert_eq!(set_film_slot(&store).await, "hnew", "the slot moves");
         assert_eq!(store.get_torrent("hhand".into()).await, Some(torrent));
+        assert!(deleted.lock().unwrap().is_empty(), "nothing is deleted");
+    }
+
+    /// Ruling 23 with rule 40: a torrent added directly that DMM read as one film, with another
+    /// film's file of feature length beside it under a name with no year, is a set DMM could not
+    /// split. When an upgrade replaces its film's copy, it stays as it was, and only the film's slot
+    /// moves.
+    #[tokio::test]
+    async fn after_a_swap_an_unsplit_set_stays_and_only_the_slot_moves() {
+        let store = mem_store().await;
+        let set = crate::torrents::fixtures::added_directly(
+            vec![held_film(SET_FILM, "M")],
+            vec![
+                film_file_of("Set/M.mkv", SET_FILM, q1080_web_scored(10)),
+                crate::torrents::fixtures::beside(
+                    "Set/The.Other.Film.mkv",
+                    6_000_000_000,
+                    MediaKind::Movie,
+                    SET_FILM,
+                ),
+            ],
+        );
+        let (app, _, deleted) = pass_over(&store, vec![("hunsplit", set.clone())]).await;
+
+        run_upgrade_once(&app).await;
+
+        assert_eq!(set_film_slot(&store).await, "hnew", "the slot moves");
+        assert_eq!(
+            store.get_torrent("hunsplit".into()).await,
+            Some(set),
+            "the set stays as it was"
+        );
         assert!(deleted.lock().unwrap().is_empty(), "nothing is deleted");
     }
 

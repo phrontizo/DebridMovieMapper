@@ -124,7 +124,7 @@ fn ribbon(status: &CardStatus) -> Option<(String, &'static str)> {
         CardStatus::Fetching => ("Fetching".to_string(), "fetch"),
         CardStatus::NotFoundYet { .. } => ("Not found yet".to_string(), "miss"),
         CardStatus::CannotBeFetched => ("Cannot be fetched".to_string(), "miss"),
-        CardStatus::InASet(_) => ("In a set".to_string(), "other"),
+        CardStatus::InASet(_) | CardStatus::InAnUnsplitSet => ("In a set".to_string(), "other"),
         CardStatus::Unmatched => ("Unmatched".to_string(), "other"),
         CardStatus::NotInLibrary => ("Not in the library".to_string(), "other"),
     })
@@ -1633,6 +1633,7 @@ mod tests {
             (CardStatus::CannotBeFetched, "--problem"),
             (CardStatus::Waiting, "--text-dim"),
             (in_a_set, "--text-dim"),
+            (CardStatus::InAnUnsplitSet, "--text-dim"),
             (CardStatus::Unmatched, "--text-dim"),
             (CardStatus::NotInLibrary, "--text-dim"),
         ] {
@@ -1656,7 +1657,7 @@ mod tests {
             );
             coloured += 1;
         }
-        assert_eq!(coloured, 10);
+        assert_eq!(coloured, 11);
         assert_eq!(super::ribbon(&CardStatus::Listed), None);
     }
 
@@ -1686,6 +1687,7 @@ mod tests {
                 }),
                 "In a set".to_string(),
             ),
+            (CardStatus::InAnUnsplitSet, "In a set".to_string()),
             (CardStatus::Unmatched, "Unmatched".to_string()),
             (CardStatus::NotInLibrary, "Not in the library".to_string()),
         ] {

@@ -2923,7 +2923,8 @@ pub(crate) struct DedupPlan {
 /// A torrent serves its copies when its record counts, is settled (`Verified`), has its files read
 /// (rule 25), and its torrent is in `present` and `files`. Only such a torrent is a candidate, so a
 /// still-downloading, unchecked, absent or unread copy is never removed, nor ever displaces a
-/// playable one. A candidate must also not be [`crate::keeping::protected`] (rule 31), and must hold
+/// playable one. A candidate must also not be [`crate::keeping::protected`] (rule 31, and ruling
+/// 23 of the plan for a set DMM could not split), and must hold
 /// a duplicate: a copy another serving torrent serves at least as well. Candidates are taken worst
 /// first in the keep-priority: the rank of the recorded quality (not the served rank), then the
 /// score, of the best title the torrent holds a copy of; then whether a `selection` slot serves it;
@@ -8921,7 +8922,7 @@ mod tests {
                 ),
                 with_quality(
                     beside(
-                        "Skyfall.Alternate.Cut.720p.mkv",
+                        "Skyfall.2012.Alternate.Cut.720p.mkv",
                         3 * GB,
                         MediaKind::Movie,
                         SKYFALL,
@@ -8939,6 +8940,50 @@ mod tests {
             ),
         ]);
         assert_eq!(dedup(&records, &[movie(SKYFALL)], &[]), vec!["hand"]);
+    }
+
+    /// Ruling 23: a hand-added torrent DMM read as one film, with another video of feature length
+    /// beside it, is a set DMM could not split, and dedup never removes it for a better copy of its
+    /// film, whether or not the film is kept. With the other video one byte under the floor it is
+    /// a film with an extra, and goes.
+    #[test]
+    fn dedup_keeps_an_unsplit_set_though_a_better_copy_of_its_film_exists() {
+        use crate::acquire::FEATURE_MIN_BYTES;
+        use crate::scraper::MediaKind;
+        use crate::torrents::fixtures::{added_directly, beside, film_file};
+        let set = |other: u64| {
+            added_directly(
+                vec![film_title(SKYFALL)],
+                vec![
+                    with_quality(
+                        film_file("Bond/Skyfall.720p.mkv", 4 * GB, SKYFALL),
+                        qs(720, 3_000, 1),
+                    ),
+                    beside("Bond/Spectre.720p.mkv", other, MediaKind::Movie, SKYFALL),
+                ],
+            )
+        };
+        let sky = || films(Origin::AddedDirectly, &[(SKYFALL, qs(2160, 8_000, 1))]);
+        for kept in [&[movie(SKYFALL)][..], &[][..]] {
+            assert!(
+                dedup(
+                    &recs(vec![("set", set(FEATURE_MIN_BYTES)), ("sky", sky())]),
+                    kept,
+                    &[]
+                )
+                .is_empty(),
+                "kept: {kept:?}"
+            );
+            assert_eq!(
+                dedup(
+                    &recs(vec![("set", set(FEATURE_MIN_BYTES - 1)), ("sky", sky())]),
+                    kept,
+                    &[]
+                ),
+                vec!["set"],
+                "control, kept: {kept:?}"
+            );
+        }
     }
 
     /// Rule 31: a torrent DMM fetched has no such protection. A fetched pack with a special that

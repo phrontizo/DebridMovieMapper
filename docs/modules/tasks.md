@@ -42,8 +42,10 @@ A dub is a file tagged only with audio languages other than the title's, by the 
 So a right-language copy is never deleted in favour of a better-ranked dub.
 The test is inert under `AUDIO_LANGUAGE=original` for a title with no recorded language.
 Dedup never consults `MAX_RESOLUTION` (a copy above it is never ranked down for it), so it never trades resolution down (a corrective downgrade stays the upgrade engine's job under `ALLOW_RESOLUTION_DOWNGRADE`).
-A torrent is a candidate when it holds a duplicate, a copy that another torrent taking part serves at least as well, and is not protected (`keeping::protected`, rule 31).
+A torrent is a candidate when it holds a duplicate, a copy that another torrent taking part serves at least as well, and is not protected (`keeping::protected`, rule 31 and ruling 23 of the plan).
 A torrent added directly that holds a file DMM could not place, one placed on nothing or a show's file that maps to no episode, is never removed by dedup; a smaller file of a film beside the film's copy does not protect it, and a torrent DMM fetched has no such protection.
+Nor is a set DMM could not split (`keeping::is_unsplit_set`), a torrent added directly read as one film with another video of at least `acquire::FEATURE_MIN_BYTES`, beside the film or beside nothing, whose name is not the film's own title and year, however much better another torrent serves its film (`dedup_keeps_an_unsplit_set_though_a_better_copy_of_its_film_exists`).
+A second copy of the film named with its title and year is no such video, so that torrent goes (`one_that_holds_the_same_film_twice_can_be`).
 A show's torrent whose files all sit beside the show, with no episode read (rule 42), holds no copy and so no duplicate.
 A torrent that holds a kept title it has no copy of, such as that show beside a copy of a film, is needed, since nothing can be compared with what it supplies of the title: it stays while the title is kept, whatever serves its other copies.
 So does a torrent that holds a film only beside it (its copy dropped by a re-read, rule 16), or whose record names a title no file of it is on or beside, while that title is kept; that keeps a torrent longer than rules 11 and 31 ask, which is the safe direction.
@@ -208,6 +210,7 @@ So a title nobody lists stays while a torrent that holds it is kept for another 
 A torrent added directly or fetched goes the same way.
 A title with no leaving time is never due, so a database where nobody has a list yet plans no removal.
 A torrent in the account whose files DMM has not read yet is not removed; once it has left the account, its record goes with the title's removal.
+A set DMM could not split is never removed by the list rule (`keeping::is_unsplit_set`, ruling 23 of the plan).
 A fetch records the copy as `Origin::Fetched`, whoever lists the title.
 It takes its IMDB id from the first non-empty `request.imdb_id` of the title's owned group, else from its `titles` record, else from TMDB's `external_ids`.
 `monitor_episodes` reads each listed show's aired episodes from TMDB and fetches what `plan_episode_actions` plans for the show's listers.

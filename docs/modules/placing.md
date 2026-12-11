@@ -37,6 +37,13 @@ In a name with an episode code (`vfs::episode_code_span`, the forms `vfs::parse_
 A year inside a title counts as a year: `1917.mkv` is dated 1917, and an iTunes episode named `21 1969.m4v` reads as `21` of 1969.
 
 A name is weak when it gives neither a year nor an episode code.
+`names_the_film` says whether a file's name shows it to be a given film: the key placing reads from it is that film's own title, normalised as a key is, with the film's year (ruling 23).
+A name with no year never does, and nor does any name for a film whose year is not given.
+It reads a path without the torrent's name, which a record does not keep, so a path none of whose parts names a title is read by its file name there, where placing reads the torrent's name.
+Such a file name that opens with numbering (`05.mkv`, `Part 2 (1999).mkv`) reads as a film's own title only for a film called by a bare number or part.
+One that opens with a release tag (`Criterion.Seven.Samurai.1954.mkv`, `1080p.Skyfall.2012.mkv`) reads as the title after the tag, so it shows the film only when it is that film.
+So the difference keeps a torrent placing would let go, and loses one only for a film called by a bare number or part.
+`keeping::is_unsplit_set` asks it of a file beside a film.
 The files whose names are not weak are grouped by key, and the number of those groups, the torrent's keys, decides the rest.
 A name that is not weak but gives nothing to search, such as a generic word with a year, counts with the weak ones.
 

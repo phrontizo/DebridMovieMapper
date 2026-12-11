@@ -1,6 +1,6 @@
 # `keeping.rs`
 
-What keeps a torrent in the library: rules 22 to 27 and 31 of the design `docs/superpowers/specs/2026-12-08-torrent-holds-files-design.md`.
+What keeps a torrent in the library: rules 22 to 27 and 31 of the design `docs/superpowers/specs/2026-12-08-torrent-holds-files-design.md`, and ruling 23 of its plan.
 Every function is pure, over the torrent records, the lists, the leaving times and the provider listing that the caller reads.
 A title is a `TitleKey`, `(MediaType, TMDB id)`.
 
@@ -26,10 +26,33 @@ A title nobody lists therefore stays while a torrent that holds it is kept for a
 A torrent in the account whose files DMM has not read yet is left alone.
 Once that torrent has left the account its record is named, with `in_account` false, and only the record goes.
 Each `ListRemoval` carries the hash, whether the torrent is in the account, and the titles it holds whose delay has run out.
+It never names a set DMM could not split (`is_unsplit_set`, below), whatever is due, and whether or not the listing shows it.
+The account mirror forgets the record of a torrent added directly once two trusted listings in a row lack it (`tasks::reap_absent_mirror_owned`), so a single listing that misses the set cannot make the list rule forget it.
+The set's film keeps its leaving time while the set's record holds it, since `Store::clear_leaving_where_unowned` clears only the leaving time of a title no counting record holds.
+So the film stays due: it does not wait for the designated user and go back on that user's list, and a plain torrent that holds only that film and no kept title still goes.
+When the set is deleted by hand at the debrid service, the scan drops its cached listing at once, so the pages no longer count it as in the account, but its record stays until the mirror's reap forgets it, up to a day and one scan later (the first trusted listing on or after the daily maintenance notes it, and the next trusted listing reaps it, `tasks::reap_absent_mirror_owned`).
+In that interval the film reads "Leaving on" its old, past day, is under the Leaving filter, and the watchlist offers "Put back", which fetches it again.
+Once the record is gone, the next reconcile clears the leaving time and the film leaves the library page.
+This is the price of not trusting one listing: naming an absent set to the list rule, as rule 25 does for any other torrent, would let a listing that misses the set forget it.
 
-`protected` says whether dedup leaves a torrent alone (rule 31).
-A torrent is protected when it was added directly and holds a file DMM could not place (`TorrentRecord::holds_unplaced_file`): a file placed on nothing, or a show's file that maps to no episode.
-A smaller file of a film beside the film's copy does not protect it, a torrent DMM fetched is never protected, and the list rule still removes a protected torrent.
+`protected` says whether dedup leaves a torrent alone, of two kinds.
+One is rule 31's: a torrent added directly that holds a file DMM could not place (`TorrentRecord::holds_unplaced_file`), a file placed on nothing or a show's file that maps to no episode.
+A smaller file of a film beside the film's copy does not protect it, a torrent DMM fetched is never protected, and the list rule still removes such a torrent unless it is also of the other kind.
+The other is a set DMM could not split, which the list rule never removes either.
+A torrent can be both, such as one placing split into a film and a file of feature length that it searched for and found nothing: the list rule does not remove it.
+
+`is_unsplit_set` says whether a record is a set DMM could not split (ruling 23 of the plan).
+It is one when the torrent was added directly, its files are read, it holds one title, a file is placed on that title as a film, and another video file of at least `acquire::FEATURE_MIN_BYTES` (700 MB) is a copy of nothing, beside the film or beside no title, whose name does not show it to be the film itself.
+A name shows that only when it reads as the film's own title and carries the film's year (`placing::names_the_film`, placing's own reading of a name, against the title and year the record holds for the film).
+Ruling 17 splits a torrent only when its file names tell two titles apart, so a hand-added torrent of several films whose names carry no year is read as one film with the other films beside it, and so is one with an undated film and a smaller dated one (`Toy.Story.3.mkv` and `Toy.Story.2.1999.mkv`), since one dated name makes one key.
+So a file with an undated name (`Extended Cut.mkv`), the film's title with another year (`Dune.1984.mkv` beside Dune of 2021), another title with the film's year, or a sequel's title (`Toy.Story.2.1995.mkv` beside Toy Story of 1995) makes a set; a second cut named `Skyfall.2012.Alternate.Cut.mkv` beside Skyfall of 2012 does not, and rule 31 lets its torrent go.
+A film whose year the record does not know has no name that shows it, so every such file makes a set.
+The test errs towards keeping: a dated name whose title or year differs from TMDB's for the film also makes a set, even for a second cut of the film (`docs/design/watchlists.md`, rule 8).
+The other way round, a file of another film whose name reads as the film's own title and year, such as a namesake of the same year, or a same-year `Part 2` beside a film TMDB calls by the bare stem, shows the film; placing reads it as the same title too.
+A torrent DMM fetched is never one, and nor is one whose files are unread or that holds two titles.
+So the upgrade prune's carve-out for a torrent added directly whose files are unread (ruling 26, `upgrade::prunable_after_swap`) never meets an unsplit set, whose files are read by definition.
+`observe`'s reap of a dead torrent asks neither kind, so it removes a set the debrid service reports dead, as it does any dead torrent.
+The test is a function of this module, and not a method of `TorrentRecord`, because placing already uses the record's types.
 
 `holders` gives the hashes of the counting records that hold a title.
 
@@ -40,6 +63,8 @@ It looks among the torrents of the index that hold the title and a title kept at
 A torrent with a title kept while the lists do not change comes first, then the one whose kept titles are kept longest, then the first by hash, so the title it names is kept at least as long as any other that keeps this title.
 It returns a `StaysWith`: `named` is that torrent's one kept title when it holds exactly one, `titles_in_set` how many titles the torrent holds, and `all_films` whether each of them is a film, so a page can say "a set of 24 films" or "a set of 3 titles" (ruling 10 of the plan).
 It gives nothing for a title kept at that moment, and for one no such torrent holds.
+`stays_in_an_unsplit_set` says whether a title stays at a given moment because a torrent of the index that holds it is a set DMM could not split (ruling 23), and is false for a title kept at that moment, as `stays_with` gives nothing for one.
+The index marks each torrent that is such a set as it is built.
 `holds_as_its_own` says whether a record holds a title as its own, so a title's page can tell a copy DMM fetched for that title from one that came with another (rule 58).
 
 A record that is only shown (`TorrentRecord::shown_only`, rule 7) counts for nothing here.
@@ -48,5 +73,5 @@ It keeps no title, makes no title wait for the designated user, is not among a t
 `tasks::plan_reconcile_ops` plans the reconcile job's removals with `kept_titles` and `list_rule_removals`, and `tasks::still_due_for_removal` asks them again just before each torrent's deletes.
 `tasks::dedup_owned` gives dedup the titles `kept_titles` names, and `tasks::plan_dedup` leaves out a torrent `protected` names.
 `watchlist::maintain_lists` reads `waiting_for_the_designated_user`, and `setup::gather` reads `only_came_along`.
-The library's cards read `kept_until`, `TorrentsByTitle` and `stays_with` (`ui::model`): a title with a leaving time is asked about at the moment its own delay runs out, when the list rule would remove what holds it, and any other title now (`docs/modules/ui.md`).
+The library's cards read `kept_until`, `TorrentsByTitle`, `stays_with` and `stays_in_an_unsplit_set` (`ui::model`): a title with a leaving time is asked about at the moment its own delay runs out, when the list rule would remove what holds it, and any other title now (`docs/modules/ui.md`).
 A title's page reads `holders` and `holds_as_its_own` (`ui/pages/title.rs`).

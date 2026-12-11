@@ -48,6 +48,19 @@ When the viewer's watch state cannot be read, no page says anything of their pro
    So a title nobody lists stays while a torrent that holds it is kept for another title, and a set fetched for one film goes with that film, whatever else it holds.
    A torrent in the account whose files DMM has not read yet is not removed; once it has left the account, its record goes with the title's removal.
    The pages call a torrent that holds more than one title "a set", and say why such a title stays in place of "Leaving" (rule 57): its card reads "In a set with Quantum of Solace, so it stays", or "In a set of 24 films, so it stays" when the set holds several kept titles (`keeping::stays_with`).
+8. DMM never removes a set it could not split (ruling 23 of the torrent-holds-files plan, `keeping::is_unsplit_set`), by the list rule, by dedup or by an upgrade.
+   `observe`'s reap still removes one the debrid service reports dead, as it removes any dead torrent, since a dead torrent plays nothing.
+   Such a set is a torrent added directly that DMM reads as one film, with another video file of 700 MB or more, beside the film or beside nothing, that is a copy of nothing and whose name is not the film's own title and year.
+   DMM splits a torrent into its titles only when the file names tell them apart for certain (ruling 17), so a hand-added torrent of several films whose names carry no year is read this way, and so is one of an undated film and a smaller dated one: the largest file is the film's copy, and the other films sit beside it.
+   Its film keeps its leaving time, so it does not go back on the designated user's list, and the film's card reads "In a set DMM could not split, so it stays" in place of "Leaving".
+   Its page and My watchlist say: "It is on no list, but stays: its copy is in a set whose other films DMM could not tell apart, and DMM never removes such a set."
+   A second cut named with the film's title and year, such as `Skyfall.2012.Alternate.Cut.mkv` beside Skyfall of 2012, does not make a set, and rule 31 lets its torrent go.
+   The test errs on the side of keeping, and this is how wide it errs.
+   A second video of 700 MB or more beside the film keeps a hand-added torrent for good when its name is undated, when it is dated with a title or a year that differs from TMDB's for the film, or when TMDB gives the film no date.
+   A title differs from TMDB's when one side lacks an article (`Matrix.1999` beside The Matrix), writes a number in Roman numerals and the other in Arabic, or gives an original-language title; a year differs when TMDB dates a film by a premiere a year before the year its files carry.
+   So a second cut or a second part of the same film named in any of those ways keeps its torrent, as another film would.
+   When the set is deleted by hand at the debrid service, DMM keeps its record until the account mirror's reap forgets it, up to a day and one scan later (the first trusted listing on or after the daily maintenance notes it, and the next trusted listing reaps it), so that one listing that misses the set cannot lift the protection.
+   In that interval the film reads "Leaving on" its old, past day and the watchlist offers "Put back", which would fetch it again; then the record goes, the leaving time is cleared, and the film leaves the library page.
 
 Rule 5 starts only from a title's last entry leaving.
 A title in the library that is on no list and has no leaving time is not leaving.
@@ -174,7 +187,7 @@ An earlier build's setup carried the IMDB id stored with each Trakt row over to 
 
 ### Removal
 
-Removal deletes a torrent whole, fetched or added directly, through `execute_remove`, once it holds a title whose removal is due and no title that is kept (rule 7).
+Removal deletes a torrent whole, fetched or added directly, through `execute_remove`, once it holds a title whose removal is due and no title that is kept (rule 7), and never a set DMM could not split (rule 8).
 It is idle-gated (`ReadActivity::all_idle`), so a removal never interrupts a stream, and a deferred removal is retried on a later run.
 A suspect provider listing plans no removal.
 The list rules read the lists through `Store::list_snapshot`, which fails on any table or row it cannot read, so an unreadable list never makes a title look unlisted.

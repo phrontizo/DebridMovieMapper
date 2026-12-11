@@ -1112,6 +1112,53 @@ async fn hold_set(store: &Store, films: &[(u64, &str, &str)]) {
         .unwrap();
 }
 
+/// Put in the library a set the debrid service lists that DMM could not split (ruling 23 of the
+/// torrent-holds-files plan): a torrent added there that holds `film`, `(TMDB id, name, year)`,
+/// and `other`, a second film, whose names give no year, so DMM reads it as `film` with the second
+/// film's file beside it, each a 1080p BluRay file.
+async fn hold_unsplit_set(store: &Store, film: (u64, &str, &str), other: &str) {
+    use crate::torrents::fixtures::{added_directly, beside, film as held, film_file};
+    let (id, name, year) = film;
+    let hash = hash_of(&(MediaType::Movie, id));
+    let folder = format!("{}.1080p.BluRay.x264", name.replace(' ', "."));
+    let path = |name: &str| format!("/{folder}/{}.1080p.BluRay.x264.mkv", name.replace(' ', "."));
+    let files = vec![
+        crate::torrents::FileRecord {
+            quality: Some(hd()),
+            ..film_file(&path(name), 8_000_000_000, id)
+        },
+        crate::torrents::FileRecord {
+            quality: Some(hd()),
+            ..beside(&path(other), 7_000_000_000, MediaKind::Movie, id)
+        },
+    ];
+    store
+        .put_torrent(
+            hash.clone(),
+            added_directly(vec![held(id, name, year)], files),
+        )
+        .await
+        .unwrap();
+    let videos = vec![
+        video(1, path(name), 8_000_000_000),
+        video(2, path(other), 7_000_000_000),
+    ];
+    let info = crate::rd_client::TorrentInfo {
+        id: format!("id-{hash}"),
+        hash: hash.clone(),
+        filename: folder,
+        bytes: videos.iter().map(|f| f.bytes).sum(),
+        status: "downloaded".into(),
+        progress: 100.0,
+        files: videos,
+        ..Default::default()
+    };
+    store
+        .put_infos(vec![(format!("id-{hash}"), info)])
+        .await
+        .unwrap();
+}
+
 /// Every episode of `seasons`, each `(season, episodes in it)`.
 fn episodes(seasons: &[(u32, u32)]) -> Vec<(u32, u32)> {
     seasons
@@ -1377,6 +1424,19 @@ async fn household_of(jellyfin: bool) -> Scenario {
         "in_a_set".into(),
         title_json(&movie(116), "Return to the Lighthouse"),
     );
+
+    // A film added at the debrid service in one torrent with a second film, whose names give no
+    // year, so DMM reads the torrent as this film with the other beside it: a set DMM could not
+    // split. It is on no list and its delay ran out long ago, and it stays, since DMM never removes
+    // such a set (ruling 23 of the torrent-holds-files plan).
+    let unsplit = movie(118);
+    film(118, "Tidal Shift", "2010", Some("/tidal-shift.png")).await;
+    hold_unsplit_set(&store, (118, "Tidal Shift", "2010"), "Tidal Shift Returns").await;
+    store
+        .set_leaving_if_unlisted(vec![unsplit.clone()], ago(30))
+        .await
+        .unwrap();
+    titles.insert("unsplit_set".into(), title_json(&unsplit, "Tidal Shift"));
 
     // An item DMM could not identify.
     let home_video = video(1, "/Holiday.Video.2019.mkv".into(), 900_000_000);
@@ -2156,6 +2216,7 @@ mod tests {
             ("fetching", "Fetching"),
             ("cannot_fetch", "Cannot be fetched"),
             ("in_a_set", "In a set"),
+            ("unsplit_set", "In a set"),
         ] {
             let name = s.json["titles"][key]["name"].as_str().unwrap();
             let card = crate::ui::test_support::card_of(&library, name);
@@ -2397,12 +2458,24 @@ mod tests {
             ("under_way", &["Alex", "Jo"][..]),
             ("leaving", &[][..]),
             ("in_a_set", &[][..]),
+            ("unsplit_set", &[][..]),
             // Every listed title has a key, so `listers.spec.js` can match each initial it draws.
             ("set_kept", &["James"][..]),
             ("search_only", &[][..]),
         ] {
             assert_eq!(s.json["titles"][key]["listers"], json!(listers), "{key}");
         }
+        // The film in a set DMM could not split says on its card that it stays, and the Leaving
+        // filter leaves it out (ruling 23 of the plan).
+        let tidal_shift = crate::ui::test_support::card_of(&library, "Tidal Shift");
+        assert!(
+            tidal_shift
+                .contains(r#"<p class="reason">In a set DMM could not split, so it stays</p>"#),
+            "{tidal_shift}"
+        );
+        let leaving = page_of(&s, "admin", "/ui/library?show=leaving").await;
+        assert!(leaving.contains("Northern Lights"), "{leaving}");
+        assert!(!leaving.contains("Tidal Shift"), "{leaving}");
         assert!(library.contains("poster noposter"), "{library}");
         assert!(
             library.contains("/ui/posters/w342/missing.jpg"),
@@ -2547,6 +2620,22 @@ mod tests {
                 "<li>Film · 1080p BluRay · part of a set of 3 films · came with The Lighthouse \
                  Keeper</li>"
                     .to_string(),
+            ),
+            // A film in a set DMM could not split says it stays, and why, and its copy's line
+            // keeps its form (ruling 23 of the plan).
+            (
+                "unsplit_set",
+                r#"<p class="status">In a set DMM could not split, so it stays</p>"#.to_string(),
+            ),
+            (
+                "unsplit_set",
+                "It is on no list, but stays: its copy is in a set whose other films DMM could \
+                 not tell apart, and DMM never removes such a set."
+                    .to_string(),
+            ),
+            (
+                "unsplit_set",
+                "<li>Film · 1080p BluRay · added directly</li>".to_string(),
             ),
             // Missed twice, the last a day ago: searched again in six days (finding 37 of the
             // follow-up).

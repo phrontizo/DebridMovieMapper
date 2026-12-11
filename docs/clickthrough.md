@@ -15,7 +15,7 @@ Each table is a page and each row a control.
 "Result" says whether the press did what its words promise, by the check the walk makes for it, whether it was refused for a reason the page gives, or whether it failed.
 A link that leaves the pages is listed with where it leads, and not followed.
 
-45 pages, 664 controls on them, 379 presses.
+46 pages, 678 controls on them, 384 presses.
 
 ## signin
 
@@ -27,7 +27,7 @@ In the `household` scenario, with nobody signed in: 1 control, 1 control pressed
 
 ## library
 
-In the `household` scenario, signed in as the admin: 96 controls, 96 controls pressed here.
+In the `household` scenario, signed in as the admin: 99 controls, 99 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is pressed here for every page of this scenario and person, which draw the same 9 controls.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
@@ -111,6 +111,9 @@ Its frame, the navigation with "Sign out" and the footer, is pressed here for ev
 | Link "The Quiet Harbour (2019)" (The Quiet Harbour (2019)) | GET /ui/title/m/101 | 200 | /ui/title/m/101 | "The Quiet Harbour (2019)" | Done: shows the page it names |
 | Button "Keep forever" (The Quiet Harbour (2019)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=m.101#card-m-101 | "Library"; notice: "The Quiet Harbour is kept forever." | Done: says the title is kept forever |
 | Button "Remove" (The Quiet Harbour (2019)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=m.101#card-m-101 | "Library"; notice: "The Quiet Harbour is off your list." | Done: says the title is off the list |
+| Link "Tidal Shift In a set" (Tidal Shift (2010), hidden from a screen reader) | GET /ui/title/m/118 | 200 | /ui/title/m/118 | "Tidal Shift (2010)" | Done: shows the page it names |
+| Link "Tidal Shift (2010)" (Tidal Shift (2010)) | GET /ui/title/m/118 | 200 | /ui/title/m/118 | "Tidal Shift (2010)" | Done: shows the page it names |
+| Button "Add to my list" (Tidal Shift (2010)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.118#card-m-118 | "Library"; notice: "Tidal Shift is on your list." | Done: says the title is on the list |
 | Link "Tidewater" (Tidewater (2024), hidden from a screen reader) | GET /ui/title/s/205 | 200 | /ui/title/s/205 | "Tidewater (2024)" | Done: shows the page it names |
 | Link "Tidewater (2024)" (Tidewater (2024)) | GET /ui/title/s/205 | 200 | /ui/title/s/205 | "Tidewater (2024)" | Done: shows the page it names |
 | Button "Keep forever" (Tidewater (2024)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=s.205#card-s-205 | "Library"; notice: "Tidewater is kept forever." | Done: says the title is kept forever |
@@ -367,6 +370,16 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 |---|---|---|---|---|---|
 | Button "Add to my list" | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/title/m/116?did=added&title=m.116 | "Return to the Lighthouse (2003)"; notice: "Return to the Lighthouse is on your list." | Done: says the title is on the list |
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/m/116?did=added&title=m.116&user=James | "Return to the Lighthouse (2003)"; notice: "Return to the Lighthouse is on James's list." | Done: says the title is on the list |
+
+## title-unsplit-set
+
+In the `household` scenario, signed in as the admin: 11 controls, 2 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
+
+| Control | Sent | Answer | Ended on | The page there | Result |
+|---|---|---|---|---|---|
+| Button "Add to my list" | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/title/m/118?did=added&title=m.118 | "Tidal Shift (2010)"; notice: "Tidal Shift is on your list." | Done: says the title is on the list |
+| Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/m/118?did=added&title=m.118&user=James | "Tidal Shift (2010)"; notice: "Tidal Shift is on James's list." | Done: says the title is on the list |
 
 ## title-long-name
 

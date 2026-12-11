@@ -18,6 +18,7 @@ export const TITLES = [
   'cannot_fetch',
   'kept',
   'in_a_set',
+  'unsplit_set',
   'long_name',
   'no_poster',
   'broken_poster',

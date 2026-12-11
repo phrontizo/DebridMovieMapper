@@ -2263,6 +2263,91 @@ mod tests {
         );
     }
 
+    /// Ruling 23: the page of a film on no list whose leaving time has passed and whose copy is in
+    /// a set DMM could not split says in its status line what its card says, says why under "Who
+    /// lists it", and carries the ribbon "In a set"; its copy's line keeps its form. With a second,
+    /// ordinary copy besides the set it still says so, since the set serves it for good. On a list
+    /// it reads as any listed film does.
+    #[tokio::test]
+    async fn the_page_of_a_film_in_a_set_dmm_could_not_split_says_it_stays() {
+        use crate::acquire::FEATURE_MIN_BYTES;
+        use crate::torrents::fixtures::{added_directly, beside, film, film_file};
+        let r = rig(Arc::new(MockScraper::default())).await;
+        known(
+            &r.store,
+            MediaType::Movie,
+            1,
+            "Toy Story 3",
+            Some("tt0000001"),
+        )
+        .await;
+        let toy_story_3 = || film(1, "Toy Story 3", "2010");
+        let set = added_directly(
+            vec![toy_story_3()],
+            vec![
+                beside(
+                    "Toy.Story.Collection/Toy.Story.2.mkv",
+                    FEATURE_MIN_BYTES,
+                    MediaKind::Movie,
+                    1,
+                ),
+                film_file("Toy.Story.Collection/Toy.Story.3.mkv", 9_000_000_000, 1),
+            ],
+        );
+        r.store
+            .set_leaving_if_unlisted(
+                vec![(MediaType::Movie, 1)],
+                crate::now_unix_secs() - 30 * 86_400,
+            )
+            .await
+            .unwrap();
+        let stays = "In a set DMM could not split, so it stays";
+        let why = "It is on no list, but stays: its copy is in a set whose other films DMM could \
+                   not tell apart, and DMM never removes such a set.";
+
+        let (line, fate, ribbon, holds) =
+            page_of_a_set(&r, (MediaType::Movie, 1), &hash(75), set).await;
+        assert_eq!(line, stays);
+        assert_eq!(fate, why);
+        assert_eq!(ribbon, "In a set");
+        assert_eq!(holds, ["Film · Unknown quality · added directly"]);
+
+        let ordinary = added_directly(
+            vec![toy_story_3()],
+            vec![crate::torrents::FileRecord {
+                quality: Some(QualitySummary {
+                    resolution: 1080,
+                    source_tier: 6_000,
+                    ..QualitySummary::default()
+                }),
+                ..film_file("Toy.Story.3.1080p.BluRay.mkv", 8_000_000_000, 1)
+            }],
+        );
+        let (line, fate, ribbon, holds) =
+            page_of_a_set(&r, (MediaType::Movie, 1), &hash(76), ordinary).await;
+        assert_eq!(line, stays);
+        assert_eq!(fate, why);
+        assert_eq!(ribbon, "In a set");
+        assert_eq!(
+            holds,
+            [
+                "Film · 1080p BluRay · added directly",
+                "Film · Unknown quality · added directly"
+            ]
+        );
+
+        listed(&r.store, &r.sam, (MediaType::Movie, 1), EntryOrigin::Ui, 10).await;
+        let (status, body) = r.page("/ui/title/m/1").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            body.contains(r#"<p class="status">On your list</p>"#),
+            "{body}"
+        );
+        assert!(!body.contains("could not split"), "{body}");
+        assert!(!body.contains("never removes"), "{body}");
+        reads_as_a_page_should(&body);
+    }
+
     /// Every sentence of what is available. A show's is a movie's, naming no episode, though its
     /// check is of its first one (the fragment route's tests check both through a real check).
     #[test]

@@ -328,6 +328,23 @@ impl FileName {
     }
 }
 
+/// Whether the name of the file at `path` shows it to be the film `title` of `year` (ruling 23):
+/// the key placing reads from it ([`FileName`]) is the film's own title, normalised as a key is,
+/// with the film's year. A name with no year never does, and nor does any name when `year` is
+/// `None`. A record does not keep its torrent's name, so a path none of whose parts names a title
+/// is read by its file name, where placing would read the torrent's name. Such a name that opens
+/// with numbering reads as a film's own title only for a film called by a bare number or part,
+/// and one that opens with a release tag reads as the title after the tag, so it shows the film
+/// only when it is that film. `keeping::is_unsplit_set` asks it of a file beside a film.
+pub(crate) fn names_the_film(path: &str, title: &str, year: Option<&str>) -> bool {
+    let Some(year) = year else {
+        return false;
+    };
+    FileName::read(path, "")
+        .title
+        .is_some_and(|name| name.key() == (normalize_title(title), Some(year.to_string())))
+}
+
 /// The title and year [`clean_name`] reads from `name`, cut before an episode code it leaves in
 /// ([`RUN_ON_EPISODE_CODE_RE`]), so a double episode points to its pack's title. `None` for a name
 /// [`identify_name`] searches nothing for.
@@ -904,6 +921,59 @@ mod tests {
             ],
         );
         assert_eq!(name_groups(&dated), vec![vec![0, 1, 2, 3], vec![4]]);
+    }
+
+    /// Ruling 17: one dated name makes one key, so a torrent of an undated film and a smaller dated
+    /// one is one group, read as the film the larger file names with the dated file beside it.
+    /// Ruling 23 rests on this.
+    #[test]
+    fn one_dated_name_beside_an_undated_film_is_one_group() {
+        let info = torrent(
+            "Toy.Story",
+            &[
+                ("Toy.Story/Toy.Story.3.mkv", 9 * GB),
+                ("Toy.Story/Toy.Story.2.1999.mkv", 8 * GB),
+            ],
+        );
+        assert_eq!(name_groups(&info), vec![vec![0, 1]]);
+    }
+
+    /// Ruling 23: a file's name shows it to be the film only when placing reads from it the film's
+    /// own title, cleaned as a key is on both sides, and the film's year. Another title, another
+    /// year, no year at all, or a sequel's title against its predecessor's, does not; nor does any
+    /// name for a film whose year is not known.
+    #[test]
+    fn a_name_shows_the_film_only_with_its_own_title_and_year() {
+        assert!(names_the_film(
+            "Skyfall/Skyfall.2012.Alternate.Cut.mkv",
+            "Skyfall",
+            Some("2012")
+        ));
+        assert!(names_the_film(
+            "Mission.Impossible.Fallout.2018.1080p.BluRay.mkv",
+            "Mission: Impossible - Fallout",
+            Some("2018")
+        ));
+        for (path, title, year) in [
+            (
+                "Toy.Story/Toy.Story.2.1999.mkv",
+                "Toy Story 3",
+                Some("2010"),
+            ),
+            ("Dune.1984.mkv", "Dune", Some("2021")),
+            ("Looper.2012.mkv", "Skyfall", Some("2012")),
+            ("Skyfall/Extended Cut.mkv", "Skyfall", Some("2012")),
+            ("Toy.Story.2.1995.mkv", "Toy Story", Some("1995")),
+            ("/Part 2 (1999).mkv", "Toy Story 3", Some("2010")),
+            (
+                "Tidal.Shift.1080p.BluRay.x264/Tidal.Shift.Returns.1080p.BluRay.x264.mkv",
+                "Tidal Shift",
+                Some("2010"),
+            ),
+            ("Skyfall.2012.mkv", "Skyfall", None),
+        ] {
+            assert!(!names_the_film(path, title, year), "{path}");
+        }
     }
 
     /// Ruling 17: a group of several is searched by its key's name, so a show whose largest file is
