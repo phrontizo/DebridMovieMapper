@@ -135,11 +135,11 @@ pub struct AppState {
     /// titles, and deletes them (ruling 27): by dedup (`tasks::dedup_owned`) from its read of the
     /// records to its last delete, by an upgrade's swap (`upgrade::apply_upgrade`, from before
     /// its read re-check to the swap's last delete) and by consolidation
-    /// (`upgrade::consolidate_show_seasons`, from before a season's read check to its prune's last
-    /// delete). Each prune reads what it judges on inside it (the records, and for a show's pack
-    /// its slots and the show's other copies), so no holder deletes the torrent another's
-    /// judgement rests on, and each reads after the other's deletes. Taken after `run_gate`, never
-    /// before.
+    /// (`upgrade::consolidate_show_seasons`, from before a season's post-stage read check to its
+    /// prune's last delete). Each prune reads what it judges on inside it (the records, and for a
+    /// show's pack its slots and the show's other copies), so no holder deletes the torrent
+    /// another's judgement rests on, and each reads after the other's deletes. Taken after
+    /// `run_gate`, never before.
     pub redundant_removal: Arc<tokio::sync::Mutex<()>>,
     /// Unix time of the last accepted event, 0 for none: the last one from Jellyfin's Webhook
     /// plugin that `jellyfin_sync::apply_event` applied. The Jellyfin job reads it to back its full

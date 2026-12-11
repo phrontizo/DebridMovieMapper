@@ -650,6 +650,44 @@ fn episode_quality(
     }
 }
 
+/// Each episode of the show `title` that the staged torrent `info` supplies, at the quality
+/// [`episode_quality`] will read it at once the scan has placed the torrent: the record the scan
+/// writes for a torrent DMM fetched for the show places each file on its episodes
+/// ([`crate::schema_v10::place_by_v9_reading`], rule 12), every such file at the recorded release
+/// `quality` (`Store::place_unread`), and the episode is read at its file as
+/// [`crate::tasks::episode_copy_files`] picks it, the largest placed on it. That is the scan's
+/// record for a torrent whose file names make one name group ([`crate::placing::name_groups`]), as
+/// a season pack's do. The scan places a torrent whose names make two by a TMDB search for the
+/// other group, and leaves out of the show a group TMDB does not match to it.
+fn staged_episode_quality(
+    info: &crate::rd_client::TorrentInfo,
+    title: crate::torrents::HeldTitle,
+    quality: &QualitySummary,
+) -> std::collections::BTreeMap<(u32, u32), QualitySummary> {
+    let tmdb_id = title.tmdb_id;
+    let placed = TorrentRecord {
+        origin: Origin::Fetched,
+        added_at: 0,
+        status: OwnedStatus::Verified,
+        fetched_for: None,
+        shown_only: false,
+        files: Files::Read(crate::schema_v10::place_by_v9_reading(
+            info,
+            &title,
+            Some(quality),
+        )),
+        titles: vec![title],
+    };
+    crate::tasks::episode_copy_files(&placed, tmdb_id)
+        .into_iter()
+        .map(|(episode, file)| {
+            let served = served_quality(file.quality.as_ref(), &file.path)
+                .unwrap_or_else(QualitySummary::unknown);
+            (episode, served)
+        })
+        .collect()
+}
+
 /// The torrent `hash` as a copy of `episode` of the show `tmdb_id`, as its record is now: its copy
 /// of the show ([`TorrentRecord::copy_of`]) at the quality of its file for that episode
 /// ([`episode_quality`]). `None` when it holds no copy of the show.
@@ -2633,7 +2671,8 @@ struct ConsolidationInput {
     pack_cached: bool,
     /// Episodes the candidate pack supplies for this season.
     pack_episodes: Vec<u32>,
-    /// Quality of the pack (per-episode quality is assumed uniform across the pack).
+    /// Quality of the pack's release. Its files can tag less, so [`consolidate_show_seasons`] also
+    /// judges each staged file at the quality it is served at.
     pack_quality: QualitySummary,
 }
 
@@ -2811,14 +2850,17 @@ static EPISODE_RANGE_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock
     regex::Regex::new(r"(?i)s\d{1,2}e\d{1,3}[-~](?:s\d{1,2})?e?\d{1,3}\b").unwrap()
 });
 
-/// Consolidation candidates that staged and turned out structurally unusable as a pack for a season
-/// (multi-season, or missing one of its aired episodes), as `(tmdb_id, season, lowercased hash)`.
-/// A torrent's files never change and a season's aired set only grows, so such a candidate is
-/// skipped without staging for the rest of the process's life (staging it again would only repeat
-/// the add + poll + delete on every visit). In memory only: kept out of the acquisition blacklist,
-/// which would also keep the pack from being acquired for one of its episodes. Scoped to one
-/// `AppState` (by its `engine`; a `Weak` keeps the address from being reused), so separate states
-/// never share entries.
+/// Consolidation candidates that staged and turned out unusable as a pack for a season
+/// (multi-season, missing one of its aired episodes, or holding a file that reads below an owned
+/// copy of its episode), as `(tmdb_id, season, lowercased hash)`. A torrent's files never change
+/// and a season's aired set only grows, so such a candidate is skipped without staging for the rest
+/// of the process's life (staging it again would only repeat the add + poll + delete on every
+/// visit). The owned copies can get worse meanwhile (an episode `observe` reaps, or a user deletes,
+/// fetched again at what is cached), and a pack dropped for a file below the old copy then waits
+/// for a restart: a consolidation is put off, and no copy is lost. In memory only: kept out of the
+/// acquisition blacklist, which would also keep the pack from being acquired for one of its
+/// episodes. Scoped to one `AppState` (by its `engine`; a `Weak` keeps the address from being
+/// reused), so separate states never share entries.
 type NotSeasonPacks = Vec<(
     std::sync::Weak<crate::acquire::AcquisitionEngine>,
     std::collections::HashSet<(u64, u32, String)>,
@@ -2849,14 +2891,14 @@ fn with_not_season_packs<R>(
     f(&mut memo[i].1)
 }
 
-/// Whether `hash` already staged as structurally unusable for `season` ([`NOT_SEASON_PACKS`]).
+/// Whether `hash` already staged as unusable for `season` ([`NOT_SEASON_PACKS`]).
 fn known_not_a_season_pack(app: &AppState, tmdb_id: u64, season: u32, hash: &str) -> bool {
     with_not_season_packs(app, |m| {
         m.contains(&(tmdb_id, season, hash.to_ascii_lowercase()))
     })
 }
 
-/// Remember that `hash` is structurally unusable as a pack for `season` ([`NOT_SEASON_PACKS`]).
+/// Remember that `hash` is unusable as a pack for `season` ([`NOT_SEASON_PACKS`]).
 fn remember_not_a_season_pack(app: &AppState, tmdb_id: u64, season: u32, hash: &str) {
     with_not_season_packs(app, |m| {
         m.insert((tmdb_id, season, hash.to_ascii_lowercase()));
@@ -3114,11 +3156,16 @@ fn pack_prunable_after_repoint(
 /// probe `Pass`, so they are
 /// verified, and phase (a) only ever moves a verified single UP a category (a higher resolution, or a
 /// higher tier at the same resolution — `is_target_improvement` never rates a same-resolution tier
-/// drop an upgrade, however it scores); so consolidation's no-regression gate, which reads the same
-/// files, can never re-accept the split pack against them. Singles EQUAL to the pack's files on
-/// both axes come only from the
-/// unverified rule, and consolidation re-adopts a pack only on a probe `Pass`, recording it
-/// verified, so such a pack is split and folded back at most once.
+/// drop an upgrade, however it scores); so consolidation's no-regression gate, which judges each
+/// staged episode at the file (a2) will read, at the same served quality
+/// ([`staged_episode_quality`]), not only the release, never re-accepts the split pack against
+/// them while it reads them as (a2) judged them. It reads a single at its release only while the
+/// single's files are unread, so singles whose files tag less than their release can let a pack
+/// split for files that tag less than its name back in, once per process start
+/// ([`NOT_SEASON_PACKS`] remembers it from the first visit that judges it against singles still
+/// unread). Singles EQUAL to the pack's files on both axes come only from the unverified rule,
+/// and consolidation re-adopts a pack only on a probe `Pass`, recording it verified, so such a
+/// pack is split and folded back at most once.
 ///
 /// An UNKNOWN axis of the file (0: untagged, or no recorded quality at all —
 /// [`QualitySummary::unknown`]) is the lowest value, so any known candidate passes it; a known axis
@@ -3126,6 +3173,38 @@ fn pack_prunable_after_repoint(
 fn pack_split_no_regression(cand: &release::ReleaseInfo, served: &QualitySummary) -> bool {
     cand.source.tier_score() >= served.source_tier
         && cand.resolution.unwrap_or(0) >= served.resolution
+}
+
+/// The singles of `raws` that phase (a2) may move an episode to from a pack's file served at
+/// `served`, best first: the cached improvements [`rank_changes`] ranks against that file, kept
+/// only when at least the file on both source tier and resolution, as consolidation judges
+/// ([`pack_split_no_regression`]), so a pack whose only "better" singles are lower-tier counts as
+/// unimprovable; and not one found this tick to be no single (`not_singles`, see
+/// [`EpisodeTick`]), which this phase can never adopt.
+async fn pack_split_candidates(
+    app: &UpgradePass<'_>,
+    tmdb_id: u64,
+    raws: &[release::RawCandidate],
+    served: &QualitySummary,
+    owned_hashes: &[String],
+    req: &crate::store::AcquireRequest,
+    not_singles: &std::collections::HashSet<String>,
+) -> Vec<(release::ReleaseInfo, release::Improvement)> {
+    let mut ranked = rank_changes(
+        app,
+        MediaKind::Series,
+        tmdb_id,
+        raws,
+        served,
+        owned_hashes,
+        req,
+    )
+    .await;
+    ranked.retain(|(cand, _)| {
+        pack_split_no_regression(cand, served)
+            && !not_singles.contains(&cand.info_hash.to_ascii_lowercase())
+    });
+    ranked
 }
 
 /// `(hash, provides)` for each of the show's CURRENT owned records other than `pack_hash`, re-read
@@ -3873,9 +3952,11 @@ async fn upgrade_show_episodes_and_packs(
     // for that episode (`episode_quality`, as dedup ranks it) and, on a
     // better cached TRUE singleton at the same-or-better source tier AND resolution
     // ([`pack_split_no_regression`] — consolidation's no-regression test; with phase (a) never
-    // dropping a single's tier at the same resolution, consolidation can't fold the split pack
-    // back), swapped exactly like phase (a). The pack itself is pruned only on the repoint that
-    // leaves it serving no slot AND with every episode it provides held by another owned record
+    // dropping a single's tier at the same resolution, consolidation doesn't fold the split pack
+    // back while it reads the singles as this phase judged them, bar the returns
+    // `pack_split_no_regression` names), swapped exactly like phase (a). The pack itself is pruned
+    // only on the repoint that leaves it serving no slot AND with every episode it provides held
+    // by another owned record
     // that is PRESENT on the provider (`PackPrune::resolve`, decided inside
     // `apply_upgrade` against the swap's own listing), and only when rule 40 lets it go
     // (`prunable_after_swap`); otherwise it is kept. Over-ceiling packs are
@@ -3884,7 +3965,9 @@ async fn upgrade_show_episodes_and_packs(
     // cost bound: the other served episodes are taken worst file first, so when the sample, the
     // first of them, yields no improving candidate (or its scrape fails), the rest of that pack,
     // whose files all rank at least as high, is skipped this visit — one scrape per unimprovable
-    // pack, not one per episode it serves. A stream whose torrent name says it is a
+    // pack, not one per episode it serves — bar the episodes whose file one of the sample's own
+    // results would improve, which are searched: files each better on a different axis rank in no
+    // order that lets the sample stand for them. A stream whose torrent name says it is a
     // pack (a season token and no episode, a range, several codes: `is_pack_stream`) is dropped
     // before ranking, as in phase (a): this phase takes true singles only. One whose name doesn't
     // say so but which stages as no single is staged at most once per tick
@@ -3938,7 +4021,16 @@ async fn upgrade_show_episodes_and_packs(
             served.push(((season, episode), q));
         }
         served.sort_by_key(|(episode, q)| (release::quality_rank(Some(q)), *episode));
-        for (i, ((season, episode), q)) in served.into_iter().enumerate() {
+        // Set when the sample's results improve nothing of the sample: the other episodes whose
+        // file one of those same results would improve, the only ones still searched this visit.
+        let mut worth_searching: Option<std::collections::HashSet<(u32, u32)>> = None;
+        for (i, ((season, episode), q)) in served.iter().cloned().enumerate() {
+            if worth_searching
+                .as_ref()
+                .is_some_and(|worth| !worth.contains(&(season, episode)))
+            {
+                continue;
+            }
             if move_waits(app) {
                 return ShowEpisodePass {
                     busy: true,
@@ -3952,7 +4044,7 @@ async fn upgrade_show_episodes_and_packs(
                 episode: Some(episode),
                 ..rec.request.clone()
             };
-            let mut ranked = match app
+            let raws = match app
                 .scraper
                 .find(&imdb_id, MediaKind::Series, Some(season), Some(episode))
                 .await
@@ -3960,38 +4052,55 @@ async fn upgrade_show_episodes_and_packs(
                 Ok(mut raws) => {
                     // Nor here can a stream named as a season pack (`is_pack_stream`).
                     raws.retain(|c| !is_pack_stream(c));
-                    rank_changes(
-                        app,
-                        MediaKind::Series,
-                        tmdb_id,
-                        &raws,
-                        &q,
-                        group_hashes,
-                        &req,
-                    )
-                    .await
+                    raws
                 }
                 Err(_) => Vec::new(), // transient; treated as "nothing better" for this episode
             };
-            // Only a candidate consolidation would also judge no-regression vs the pack's file for
-            // the episode (tier AND resolution) — filtered before the sample-first check, so a pack
-            // whose only "better" singles are lower-tier counts as unimprovable. Nor one already
-            // found to be no single
-            // this tick (`EpisodeTick::not_singles`): this phase can never adopt it, so a pack
-            // whose only "better" candidates are such season packs counts as unimprovable too.
-            ranked.retain(|(cand, _)| {
-                pack_split_no_regression(cand, &q)
-                    && !tick
-                        .not_singles
-                        .contains(&cand.info_hash.to_ascii_lowercase())
-            });
+            let ranked = pack_split_candidates(
+                app,
+                tmdb_id,
+                &raws,
+                &q,
+                group_hashes,
+                &req,
+                &tick.not_singles,
+            )
+            .await;
             if ranked.is_empty() {
                 if i == 0 {
+                    // No one order makes the sample stand for files that are each better on a
+                    // different axis, so the sample's own results are judged against every other
+                    // file the pack serves before the pack is given up, with no further scrape.
+                    let mut worth = std::collections::HashSet::new();
+                    for (other, other_q) in &served[1..] {
+                        let improving = pack_split_candidates(
+                            app,
+                            tmdb_id,
+                            &raws,
+                            other_q,
+                            group_hashes,
+                            &req,
+                            &tick.not_singles,
+                        )
+                        .await;
+                        if !improving.is_empty() {
+                            worth.insert(*other);
+                        }
+                    }
+                    if worth.is_empty() {
+                        debug!(
+                            "upgrade: tmdb {} pack {} s{}e{} (sample) has no improving candidate, nor one for another file of the pack; skipping the rest of the pack this visit",
+                            tmdb_id, pack_hash, season, episode
+                        );
+                        break;
+                    }
+                    let mut promised: Vec<(u32, u32)> = worth.iter().copied().collect();
+                    promised.sort_unstable();
                     debug!(
-                        "upgrade: tmdb {} pack {} s{}e{} (sample) has no improving candidate; skipping the rest of the pack this visit",
-                        tmdb_id, pack_hash, season, episode
+                        "upgrade: tmdb {} pack {} s{}e{} (sample) has no improving candidate; searching only the episodes its results would improve: {:?}",
+                        tmdb_id, pack_hash, season, episode, promised
                     );
-                    break;
+                    worth_searching = Some(worth);
                 }
                 continue;
             }
@@ -4277,8 +4386,8 @@ where
 /// visit's earlier phases adopted ([`ShowEpisodePass::adopted`]): each counts as present, and is
 /// pruned by its id when the listing doesn't show it yet. A copy the new pack supersedes is pruned
 /// only when rule 40 lets it go ([`prunable_after_swap`]); its slots move either way. From a
-/// season's read check to the last delete of its prune it holds `AppState::redundant_removal`
-/// (ruling 27), as [`apply_upgrade`] does for a swap.
+/// season's post-stage read check to the last delete of its prune it holds
+/// `AppState::redundant_removal` (ruling 27), as [`apply_upgrade`] does for a swap.
 async fn consolidate_show_seasons(
     app: &UpgradePass<'_>,
     tmdb_id: u64,
@@ -4486,6 +4595,49 @@ async fn consolidate_show_seasons(
                 }
                 continue;
             }
+            // Each episode at two files, each at its served quality, against the owned copies of
+            // that episode: a release can tag more than its files do, and an episode can be listed
+            // twice. One is the file its slot will name, its first in `eps`, which the library
+            // plays: nothing later moves a slot between two files of one torrent. The other is the
+            // file phase (a2) and dedup will read once the pack is placed, the largest on it
+            // ([`staged_episode_quality`]). A pack judged by its release alone, or by one of the
+            // two, would play a worse file than the copy it replaces, or be adopted here and split
+            // again by phase (a2), visit after visit. Its files never change, so a pack that fails
+            // is remembered for the season.
+            let title = crate::torrents::HeldTitle {
+                kind: MediaKind::Series,
+                tmdb_id,
+                ..crate::torrents::HeldTitle::from_request(&sample.request)
+            };
+            let slot_files = eps
+                .iter()
+                .filter(|(s, _, _)| *s == season)
+                .map(|(_, e, path)| {
+                    let served = served_quality(Some(&input.pack_quality), path)
+                        .unwrap_or_else(QualitySummary::unknown);
+                    (*e, served)
+                });
+            let read_files = staged_episode_quality(&fresh, title, &input.pack_quality)
+                .into_iter()
+                .filter(|((s, _), _)| *s == season)
+                .map(|((_, e), served)| (e, served));
+            let file_regresses = slot_files.chain(read_files).any(|(e, served)| {
+                let owned_episode: Vec<(u32, QualitySummary)> = season_owned_q
+                    .iter()
+                    .filter(|(owned, _)| *owned == e)
+                    .cloned()
+                    .collect();
+                !pack_no_regression(&served, &owned_episode)
+            });
+            if file_regresses {
+                debug!(
+                    "consolidate: tmdb {} s{} pack {}: a file reads below an owned copy of its episode; not adopted",
+                    tmdb_id, season, r.info_hash
+                );
+                discard_staged(app, &r.info_hash, &torrent_id).await;
+                remember_not_a_season_pack(app, tmdb_id, season, &r.info_hash);
+                continue;
+            }
             // Validate the show identity on a representative episode file, then apply the SAME
             // probe gate as acquisition on that representative episode before adopting. A pack with
             // no file in the season can't pass `consolidation_target`, but the adopt path below must
@@ -4603,11 +4755,11 @@ async fn consolidate_show_seasons(
                 break;
             }
             // Ruling 27: consolidation's prune and dedup never judge at the same time. Held from
-            // here, before the read check, to the end of this season's prune: `prunable_after_swap`
-            // reads the records under it, and dedup reads them after these deletes. Taken after the
-            // run gate (held for the whole pass), so that a wait for dedup comes before the read
-            // check, and held across store reads and writes, in-memory checks and the provider's
-            // deletes only.
+            // here, before the post-stage read check, to the end of this season's prune:
+            // `prunable_after_swap` reads the records under it, and dedup reads them after these
+            // deletes. Taken after the run gate (held for the whole pass), so that a wait for dedup
+            // comes before the post-stage read check, and held across store reads and writes,
+            // in-memory checks and the provider's deletes only.
             let _judging = app.redundant_removal.lock().await;
             // Read check. If one of the season's copies is being read, drop the staged pack (no
             // dangling stage) and retry on a later tick; consolidation re-stages cheaply (the pack
@@ -16483,6 +16635,152 @@ mod tests {
         assert_eq!(f.store.get_torrent(PACK.into()).await, Some(pack));
     }
 
+    /// A hand-added pack whose two files are each better on a different axis: E01 a 720p BluRay
+    /// file, E02 a 1080p file with no source tag. Its slots serve both, and `offers` are the
+    /// singles to be had. Phase (a2) has run once over it; returns the fixture and the pack's
+    /// record.
+    async fn mixed_files_pack_after_phase_two(
+        offers: Vec<(u32, RawCandidate)>,
+    ) -> (PackFixture, TorrentRecord) {
+        pack_after_phase_two(mixed_files(), offers).await
+    }
+
+    /// The two files of [`mixed_files_pack_after_phase_two`]'s pack, E01's and E02's.
+    fn mixed_files() -> Vec<(&'static str, QualitySummary)> {
+        vec![
+            (
+                "P/S.S01E01.720p.BluRay.mkv",
+                QualitySummary {
+                    resolution: 720,
+                    ..q1080_bluray()
+                },
+            ),
+            (
+                "P/S.S01E02.1080p.mkv",
+                QualitySummary {
+                    source_tier: 0,
+                    ..q1080_web()
+                },
+            ),
+        ]
+    }
+
+    /// A hand-added pack of `files` (path, quality), one per episode from E01 on, each placed on
+    /// its episode at its quality, its slots serving every one of them; `offers` are the singles
+    /// to be had. Phase (a2) has run once over it; returns the fixture and the pack's record.
+    async fn pack_after_phase_two(
+        files: Vec<(&str, QualitySummary)>,
+        offers: Vec<(u32, RawCandidate)>,
+    ) -> (PackFixture, TorrentRecord) {
+        let episodes: Vec<u32> = (1u32..).take(files.len()).collect();
+        let f = pack_fixture(
+            &[],
+            &episodes,
+            &episodes,
+            q_sd_web_unverified(),
+            offers,
+            false,
+        )
+        .await;
+        let pack = show_torrent(
+            Origin::AddedDirectly,
+            (1u32..)
+                .zip(files)
+                .map(|(e, (path, q))| on_episode(path, SHOW_TMDB, (1, e), Some(q)))
+                .collect(),
+        );
+        f.store
+            .put_torrent(PACK.into(), pack.clone())
+            .await
+            .unwrap();
+        upgrade_show_episodes_and_packs(
+            &UpgradePass::new(&f.app),
+            SHOW_TMDB,
+            &f.group_hashes,
+            Duration::from_secs(0),
+        )
+        .await;
+        (f, pack)
+    }
+
+    /// The sample's search stands for the rest of the pack by its results, not by its order alone.
+    /// E01's 720p BluRay file is the sample, and with only 1080p WEB singles to be had nothing may
+    /// replace it. Those same results would improve E02's 1080p file with no source tag, so E02 is
+    /// searched as well and moves to its single, and E01 stays on the pack.
+    #[tokio::test]
+    async fn a_file_the_samples_results_would_improve_is_searched_though_the_sample_cannot_be() {
+        let (f, pack) = mixed_files_pack_after_phase_two(vec![
+            (1, single_candidate(1, "hw1", "1080p", "1080p.WEB-DL")),
+            (2, single_candidate(2, "hw2", "1080p", "1080p.WEB-DL")),
+        ])
+        .await;
+        assert_eq!(
+            *f.calls.lock().unwrap(),
+            vec![(Some(1), Some(1)), (Some(1), Some(2))],
+            "the sample, then the file its results would improve"
+        );
+        assert_eq!(*f.added.lock().unwrap(), vec!["hw2".to_string()]);
+        assert_eq!(slot_hash(&f.store, 2).await, "hw2", "E02 moves");
+        assert_eq!(slot_hash(&f.store, 1).await, PACK, "E01 stays on the pack");
+        assert_eq!(f.store.get_torrent(PACK.into()).await, Some(pack));
+    }
+
+    /// The bound holds for a pack of mixed files too: when the sample's results improve none of
+    /// the pack's files, the pack costs that one search. With only 720p WEB singles to be had,
+    /// E01's 720p BluRay file is above them on the source tier and E02's 1080p file on resolution.
+    #[tokio::test]
+    async fn a_pack_of_mixed_files_that_the_samples_results_improve_nowhere_costs_one_search() {
+        let (f, pack) = mixed_files_pack_after_phase_two(vec![
+            (1, single_candidate(1, "hl1", "720p", "720p.WEB-DL")),
+            (2, single_candidate(2, "hl2", "720p", "720p.WEB-DL")),
+        ])
+        .await;
+        assert_eq!(
+            *f.calls.lock().unwrap(),
+            vec![(Some(1), Some(1))],
+            "one search, of the sample"
+        );
+        assert!(f.added.lock().unwrap().is_empty(), "nothing is staged");
+        for e in 1..=2u32 {
+            assert_eq!(slot_hash(&f.store, e).await, PACK, "E{e} stays on the pack");
+        }
+        assert_eq!(f.store.get_torrent(PACK.into()).await, Some(pack));
+    }
+
+    /// When the sample's results would improve some of the pack's other files, only those episodes
+    /// are searched. A third file, E03 at 1080p BluRay, is above every 1080p WEB single on the
+    /// source tier, so it is not searched, though a WEB single of E03 is to be had: the sample
+    /// (E01), then E02.
+    #[tokio::test]
+    async fn only_the_files_the_samples_results_would_improve_are_searched() {
+        let mut files = mixed_files();
+        files.push(("P/S.S01E03.1080p.BluRay.mkv", q1080_bluray()));
+        let (f, pack) = pack_after_phase_two(
+            files,
+            vec![
+                (1, single_candidate(1, "hw1", "1080p", "1080p.WEB-DL")),
+                (2, single_candidate(2, "hw2", "1080p", "1080p.WEB-DL")),
+                (3, single_candidate(3, "hw3", "1080p", "1080p.WEB-DL")),
+            ],
+        )
+        .await;
+        assert_eq!(
+            *f.calls.lock().unwrap(),
+            vec![(Some(1), Some(1)), (Some(1), Some(2))],
+            "the sample and E02; E03 is not searched"
+        );
+        assert_eq!(*f.added.lock().unwrap(), vec!["hw2".to_string()]);
+        assert_eq!(slot_hash(&f.store, 2).await, "hw2", "E02 moves");
+        for e in [1, 3] {
+            assert_eq!(
+                slot_hash(&f.store, e).await,
+                PACK,
+                "E{e:02} stays on the pack"
+            );
+        }
+        assert_eq!(f.store.get_torrent(PACK.into()).await, Some(pack));
+    }
+
     /// What [`consolidate_over_an_older_pack`] left: the store, the provider's deleted torrent ids
     /// and staged infohashes, and consolidation's outcome.
     struct OlderPackConsolidation {
@@ -16674,6 +16972,310 @@ mod tests {
         assert_eq!(c.store.get_torrent("opack".into()).await, Some(opack));
         for (e, h) in [(1, "opack"), (2, "opack"), (3, "e3")] {
             assert_eq!(slot_hash(&c.store, e).await, h, "E{e} keeps its slot");
+        }
+    }
+
+    /// Consolidation judges a staged season pack by its own files, as phase (a2) and dedup will
+    /// read them once it is placed, and not by its release alone. Two 1080p BluRay singles: a pack
+    /// released as 1080p BluRay whose files are named 1080p WEB-DL is below them on the source
+    /// tier, so it is dropped, remembered and not adopted, and the singles keep their slots. The
+    /// same release with its files named BluRay is adopted as before.
+    #[tokio::test]
+    async fn consolidation_adopts_a_pack_only_when_its_files_read_as_well_as_the_owned_episodes() {
+        for named in ["WEB-DL", "BluRay"] {
+            assert_consolidation_of_a_pack(
+                named,
+                (1..=2u32)
+                    .map(|e| (format!("S.S01E{e:02}.1080p.{named}.mkv"), 2_000_000_000))
+                    .collect(),
+                named == "BluRay",
+            )
+            .await;
+        }
+    }
+
+    /// Consolidation judges each episode at both the files that matter once the pack is placed:
+    /// the one its slot will name, the first listed, and the one phase (a2) and dedup will read,
+    /// the largest. A pack that lists each episode twice is adopted only when neither is below the
+    /// owned 1080p BluRay single. A smaller WEB-DL file listed first would be what the episode
+    /// plays; a larger WEB-DL file listed second would be what phase (a2) splits the pack for.
+    #[tokio::test]
+    async fn consolidation_judges_each_episode_at_the_file_its_slot_names_and_at_its_largest() {
+        let twice = |first: &str, second: &str| -> Vec<(String, u64)> {
+            let mut files = Vec::new();
+            for (folder, tag, bytes) in [("A", first, 1_500_000_000), ("B", second, 2_000_000_000)]
+            {
+                for e in 1..=2u32 {
+                    files.push((format!("P/{folder}/S.S01E{e:02}.1080p.{tag}.mkv"), bytes));
+                }
+            }
+            files
+        };
+        assert_consolidation_of_a_pack(
+            "worse file first, larger file as good",
+            twice("WEB-DL", "BluRay"),
+            false,
+        )
+        .await;
+        assert_consolidation_of_a_pack(
+            "good file first, larger file worse",
+            twice("BluRay", "WEB-DL"),
+            false,
+        )
+        .await;
+        assert_consolidation_of_a_pack(
+            "both files good",
+            twice("BluRay.x265", "BluRay.x264"),
+            true,
+        )
+        .await;
+    }
+
+    /// Consolidation of the cached season pack `hpack`, released 1080p BluRay and holding `files`
+    /// (path, bytes), over two owned 1080p BluRay singles, `e1` and `e2`, which serve E01 and E02.
+    /// `adopted` says whether the pack is adopted: then every slot moves to it and the singles are
+    /// pruned. Otherwise the staged pack is deleted and remembered, and the singles keep their
+    /// slots.
+    async fn assert_consolidation_of_a_pack(case: &str, files: Vec<(String, u64)>, adopted: bool) {
+        let store = mem_store().await;
+        let owned: Vec<(String, OwnedRecord)> = (1..=2u32)
+            .map(|e| (format!("e{e}"), ep_record(1, e, q1080_bluray())))
+            .collect();
+        for (e, (hash, rec)) in (1u32..).zip(&owned) {
+            store.put_owned(hash.clone(), rec.clone()).await.unwrap();
+            store
+                .put_selection(
+                    crate::store::episode_slot(SHOW_TMDB, 1, e),
+                    SelectionEntry {
+                        hash: hash.clone(),
+                        file_path: format!("{hash}.mkv"),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let info = TorrentInfo {
+            links: (1..=files.len())
+                .map(|i| format!("https://cdn/p{i}"))
+                .collect(),
+            files: (0u32..)
+                .zip(&files)
+                .map(|(id, (path, bytes))| TorrentFile {
+                    id,
+                    path: path.clone(),
+                    bytes: *bytes,
+                    selected: 1,
+                })
+                .collect(),
+            ..pack_info()
+        };
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            torrents: show_listing(),
+            add_magnet: Some(AddMagnetResponse {
+                id: "tpack".into(),
+                uri: String::new(),
+            }),
+            torrent_info: Some(info),
+            resolved_url: Some("https://cdn/p1".into()),
+            deleted: deleted.clone(),
+            ..Default::default()
+        });
+        let scraper = Arc::new(MockScraper {
+            candidates: vec![season_pack_candidate()],
+            ..Default::default()
+        });
+        let app = app_with(scraper, provider, store.clone());
+        let res = consolidate_show_seasons(
+            &UpgradePass::new(&app),
+            SHOW_TMDB,
+            &group_two(),
+            &copies_of(&app, &owned).await,
+            &[(1, 1), (1, 2)],
+            &[],
+            Duration::from_secs(300),
+        )
+        .await;
+        assert!(res.is_ok(), "{case}: {res:?}");
+        for e in 1..=2u32 {
+            let expected = if adopted {
+                "hpack".to_string()
+            } else {
+                format!("e{e}")
+            };
+            assert_eq!(slot_hash(&store, e).await, expected, "{case}: E{e}");
+        }
+        assert_eq!(
+            store.get_owned("hpack".into()).await.is_some(),
+            adopted,
+            "{case}: adopted?"
+        );
+        let d = deleted.lock().unwrap().clone();
+        if adopted {
+            assert!(
+                d.contains(&"te1".to_string()) && d.contains(&"te2".to_string()),
+                "{case}: {d:?}"
+            );
+        } else {
+            assert_eq!(
+                d,
+                vec!["tpack".to_string()],
+                "{case}: the staged pack is dropped"
+            );
+        }
+        assert_eq!(
+            known_not_a_season_pack(&app, SHOW_TMDB, 1, "hpack"),
+            !adopted,
+            "{case}: remembered?"
+        );
+    }
+
+    /// Phase (a2) and consolidation never undo each other. A pack DMM fetched, released as 1080p
+    /// BluRay with files named 1080p WEB-DL, is read at its files: phase (a2) splits it into better
+    /// 1080p BluRay singles and prunes it. The same visit's consolidation stages the same pack
+    /// again, finds its files below the singles, drops it and remembers it, so the singles keep
+    /// their slots. The next visit stages nothing.
+    #[tokio::test]
+    async fn a_pack_phase_two_split_is_not_folded_back_by_consolidation() {
+        assert_a_split_pack_is_not_folded_back(
+            (1..=2u32)
+                .map(|e| (e, format!("P/S.S01E{e:02}.1080p.WEB-DL.mkv"), 2_000_000_000))
+                .collect(),
+        )
+        .await;
+    }
+
+    /// Consolidation judges each episode at the file phase (a2) and dedup will read it from, the
+    /// largest placed on it. This pack lists each episode twice: first a smaller file named BluRay,
+    /// then a larger one named WEB-DL. Phase (a2) reads the WEB-DL files and splits the pack into
+    /// BluRay singles; consolidation must read the same files, and so drops the pack again.
+    #[tokio::test]
+    async fn a_pack_holding_an_episode_twice_is_judged_at_the_file_phase_two_reads() {
+        let mut files = Vec::new();
+        for (folder, tag, bytes) in [
+            ("BluRay", "BluRay", 1_500_000_000),
+            ("WEB", "WEB-DL", 2_000_000_000),
+        ] {
+            for e in 1..=2u32 {
+                files.push((e, format!("P/{folder}/S.S01E{e:02}.1080p.{tag}.mkv"), bytes));
+            }
+        }
+        assert_a_split_pack_is_not_folded_back(files).await;
+    }
+
+    /// Two visits of the show pass (`try_upgrade_show`) over PACK, a pack DMM fetched for the show,
+    /// released 1080p BluRay and holding `files` (episode, path, bytes), each placed on its episode
+    /// at the release's quality, as the scan places it. 1080p BluRay singles of E01 and E02 are to
+    /// be had, and the pack is a cached candidate under E01's query. The first visit's phase (a2)
+    /// splits the pack and prunes it, and its consolidation stages it once more and drops it. The
+    /// second visit stages and deletes nothing.
+    async fn assert_a_split_pack_is_not_folded_back(files: Vec<(u32, String, u64)>) {
+        let placed = show_torrent(
+            Origin::Fetched,
+            files
+                .iter()
+                .map(|(e, path, bytes)| crate::torrents::FileRecord {
+                    bytes: *bytes,
+                    ..on_episode(path, SHOW_TMDB, (1, *e), Some(q1080_bluray()))
+                })
+                .collect(),
+        );
+        let files: Vec<TorrentFile> = (0u32..)
+            .zip(&files)
+            .map(|(id, (_, path, bytes))| TorrentFile {
+                id,
+                path: path.clone(),
+                bytes: *bytes,
+                selected: 1,
+            })
+            .collect();
+        let release = RawCandidate {
+            name: "Torrentio\n1080p".into(),
+            description: "S.2019.S01.1080p.BluRay.x264\nRD+".into(),
+            info_hash: PACK.into(),
+            file_idx: None,
+            file_name: Some(files[0].path.clone()),
+        };
+        let f = pack_fixture_with(
+            &[],
+            &[1, 2],
+            &[1, 2],
+            q1080_bluray(),
+            vec![
+                (1, single_candidate(1, "hb1", "1080p", "1080p.BluRay")),
+                (2, single_candidate(2, "hb2", "1080p", "1080p.BluRay")),
+                (1, release),
+            ],
+            PackOpts {
+                live_listing: true,
+                infos: vec![TorrentInfo {
+                    id: PACK.into(),
+                    hash: PACK.into(),
+                    status: "downloaded".into(),
+                    links: (1..=files.len())
+                        .map(|i| format!("https://cdn/p{i}"))
+                        .collect(),
+                    files,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        )
+        .await;
+        f.store
+            .put_torrent(PACK.into(), placed.clone())
+            .await
+            .unwrap();
+        let aired = canned_aired(&[(1, 1), (1, 2)], Arc::new(AtomicUsize::new(0)));
+
+        let _ = try_upgrade_show(
+            &UpgradePass::new(&f.app),
+            SHOW_TMDB,
+            &f.group_hashes,
+            &[],
+            Duration::ZERO,
+            &aired,
+        )
+        .await;
+        assert_eq!(
+            *f.deleted.lock().unwrap(),
+            vec![format!("t{PACK}"), PACK.to_string()],
+            "visit 1 prunes the pack and drops it again when staged"
+        );
+        assert_eq!(
+            *f.added.lock().unwrap(),
+            vec!["hb1".to_string(), "hb2".to_string(), PACK.to_string()],
+            "visit 1 stages the two singles, then the pack once more"
+        );
+        for (e, single) in [(1, "hb1"), (2, "hb2")] {
+            assert_eq!(slot_hash(&f.store, e).await, single, "visit 1: E{e}");
+        }
+        assert!(f.store.get_torrent(PACK.into()).await.is_none());
+
+        // A pack adopted again would be placed by the scan before the next visit.
+        if f.store.get_torrent(PACK.into()).await.is_some() {
+            f.store.put_torrent(PACK.into(), placed).await.unwrap();
+        }
+        let added = f.added.lock().unwrap().clone();
+        let deleted = f.deleted.lock().unwrap().clone();
+        let group = current_show_hashes(&f.app, SHOW_TMDB).await;
+        let _ = try_upgrade_show(
+            &UpgradePass::new(&f.app),
+            SHOW_TMDB,
+            &group,
+            &[],
+            Duration::ZERO,
+            &aired,
+        )
+        .await;
+        assert_eq!(*f.added.lock().unwrap(), added, "visit 2 stages nothing");
+        assert_eq!(
+            *f.deleted.lock().unwrap(),
+            deleted,
+            "visit 2 deletes nothing"
+        );
+        for (e, single) in [(1, "hb1"), (2, "hb2")] {
+            assert_eq!(slot_hash(&f.store, e).await, single, "visit 2: E{e}");
         }
     }
 

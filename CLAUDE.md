@@ -35,7 +35,7 @@ Only `DB_PATH`, `PORT`, `RUST_LOG`, `UI_ALLOWED_HOSTS` and the two reset variabl
 
 `docs/configuration.md` lists every setting. `RESET_PASSWORD_USER` with `RESET_PASSWORD` resets a lost admin password.
 
-`ALLOW_RESOLUTION_DOWNGRADE` defaults to a dry run that only logs, and `DEDUP_REMOVE_DUPLICATES` to on. The upgrade engine is on by default and deletes the copies it replaces, user-added torrents included; a swap, of a film or of a show's episodes, keeps a torrent another kept title needs, one added directly that holds a file DMM could not place, or a set DMM could not split. `UPGRADE_INTERVAL_SECS=0` turns it off.
+`ALLOW_RESOLUTION_DOWNGRADE` defaults to a dry run that only logs, and `DEDUP_REMOVE_DUPLICATES` to on. The upgrade engine is on by default and deletes the copies it replaces, user-added torrents included; a swap keeps a torrent another kept title needs, and one added directly that holds a file DMM could not place, is a set DMM could not split, or has unread files. `UPGRADE_INTERVAL_SECS=0` turns it off.
 
 A variable the service reads must also be passed through `compose.yml`: the test `compose_passes_every_setting_through_to_the_container` fails otherwise (`docs/modules/config.md` lists the exceptions).
 
