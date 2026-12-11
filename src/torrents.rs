@@ -4,7 +4,7 @@
 use crate::rd_client::{TorrentFile, TorrentInfo};
 use crate::release::QualitySummary;
 use crate::scraper::MediaKind;
-use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus};
+use crate::store::{AcquireRequest, OwnedStatus};
 use crate::tasks::media_type_of;
 use crate::vfs::{MediaMetadata, MediaType};
 use serde::{Deserialize, Serialize};
@@ -121,6 +121,39 @@ pub struct TorrentRecord {
     #[serde(default)]
     pub titles: Vec<HeldTitle>,
     pub files: Files,
+}
+
+/// A torrent as one title's copy (rule 5): the view [`TorrentRecord::copy_of`] gives of a record,
+/// which the store's per-copy reads ([`crate::store::Store::all_copies`]) return. It is not
+/// stored: [`TorrentRecord::single_title`] makes the record of a torrent that holds the one title
+/// a copy names, with its files unread.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TitleCopy {
+    pub request: AcquireRequest,
+    pub origin: Origin,
+    pub added_at: u64,
+    pub status: OwnedStatus,
+    /// (season, episode) pairs this hash supplies. Single-episode ⇒ one pair; season pack ⇒ the
+    /// full set; movie ⇒ empty. Written by `observe` (from the resolved files) and by the upgrade
+    /// engine's `record_staged`, and given by the episodes the scan places a torrent's files on;
+    /// a `Pending` acquisition lists only the requested
+    /// episode until `observe` records the full set. The union across a show's hashes is the
+    /// show's owned-episode set (kills season-pack churn). On a SHOW record an EMPTY set means
+    /// coverage UNKNOWN, not "supplies nothing": a mirror record whose file names `parse_se_all`
+    /// could not decode. `acquire::supplies_request` treats such a copy as covering, dedup never
+    /// removes it, and the scan places its files once it reads them. A record whose files are
+    /// read gives the episodes its files are placed on, sorted.
+    #[serde(default)]
+    pub provides: Vec<(u32, u32)>,
+    /// Quality snapshot of the chosen release, for upgrade comparison. `None` on pre-SP3 records and
+    /// on account-mirror records written before quality capture or for an over-ceiling file (both
+    /// re-derived by `tasks::backfill_owned_quality`). Earlier builds also wrote `None` for a mirror
+    /// record whose torrent listed no video file; `tasks::record_mirror_owned` now drops such a
+    /// record (`Verified`, added directly, its files unread with no episodes) and doesn't mirror the
+    /// torrent until its files are back. A record left `None` because its torrent has no video file
+    /// to re-derive from (e.g. an older show record with `provides`) ranks unknown-lowest.
+    #[serde(default)]
+    pub quality: Option<QualitySummary>,
 }
 
 /// What placing a torrent's files gives: the titles and the placed files.
@@ -302,11 +335,11 @@ impl TorrentRecord {
     /// The torrent as a copy of one title it holds (rule 5), whose request names the season and
     /// episode of [`fetched_for`](Self::fetched_for) when that names the same title. `None` when it
     /// does not hold the title, or does not [count](Self::counts).
-    pub fn copy_of(&self, kind: MediaKind, tmdb_id: u64) -> Option<OwnedRecord> {
+    pub fn copy_of(&self, kind: MediaKind, tmdb_id: u64) -> Option<TitleCopy> {
         if !self.counts() {
             return None;
         }
-        Some(OwnedRecord {
+        Some(TitleCopy {
             request: self.request_for(kind, tmdb_id)?,
             origin: self.origin,
             added_at: self.added_at,
@@ -344,7 +377,7 @@ impl TorrentRecord {
 
     /// One copy per title it holds, in the order of `titles`; none when it does not
     /// [count](Self::counts).
-    pub fn copies(&self) -> Vec<OwnedRecord> {
+    pub fn copies(&self) -> Vec<TitleCopy> {
         self.titles
             .iter()
             .filter_map(|t| self.copy_of(t.kind, t.tmdb_id))
@@ -356,7 +389,7 @@ impl TorrentRecord {
     /// was fetched, and also when it names a season or an episode, so the copy of the title gives
     /// back the request it was written with (a pack added directly that an account move of an
     /// earlier build noted is checked by the episode its request names).
-    pub fn single_title(rec: &OwnedRecord) -> TorrentRecord {
+    pub fn single_title(rec: &TitleCopy) -> TorrentRecord {
         let req = &rec.request;
         let names_an_episode = req.season.is_some() || req.episode.is_some();
         TorrentRecord {
@@ -555,7 +588,7 @@ fn closeness(listed: &str, recorded: &str) -> Option<(std::cmp::Reverse<usize>, 
 
 /// Every copy the records give, each with its torrent's hash: a torrent that holds several titles
 /// appears once per title.
-pub fn copies(records: &[(String, TorrentRecord)]) -> Vec<(String, OwnedRecord)> {
+pub fn copies(records: &[(String, TorrentRecord)]) -> Vec<(String, TitleCopy)> {
     records
         .iter()
         .flat_map(|(hash, rec)| rec.copies().into_iter().map(|c| (hash.clone(), c)))
@@ -676,9 +709,9 @@ mod tests {
         }
     }
 
-    /// A whole `OwnedRecord` as JSON, for comparing two of them: `OwnedRecord` has no `PartialEq`,
+    /// A whole `TitleCopy` as JSON, for comparing two of them: `TitleCopy` has no `PartialEq`,
     /// and `MediaMetadata`'s compares only the TMDB id when both have one.
-    fn as_json(rec: &OwnedRecord) -> serde_json::Value {
+    fn as_json(rec: &TitleCopy) -> serde_json::Value {
         serde_json::to_value(rec).unwrap()
     }
 
@@ -842,7 +875,7 @@ mod tests {
 
     #[test]
     fn the_view_of_a_single_title_torrent_equals_the_record_it_was_made_from() {
-        let skyfall = OwnedRecord {
+        let skyfall = TitleCopy {
             request: AcquireRequest {
                 imdb_id: "tt1074638".to_string(),
                 tmdb_id: 37724,
@@ -864,7 +897,7 @@ mod tests {
             provides: vec![],
             quality: Some(quality(1080, 6000)),
         };
-        let pack = OwnedRecord {
+        let pack = TitleCopy {
             request: AcquireRequest {
                 imdb_id: "tt0903747".to_string(),
                 tmdb_id: 1396,
@@ -886,7 +919,7 @@ mod tests {
             provides: vec![(1, 1), (1, 2), (1, 3)],
             quality: None,
         };
-        let episode = OwnedRecord {
+        let episode = TitleCopy {
             request: AcquireRequest {
                 season: Some(2),
                 episode: Some(5),
@@ -900,7 +933,7 @@ mod tests {
         };
         // A pack added directly that an account move of an earlier build noted: its request names
         // the pack's first episode, by which `observe` checks it.
-        let moved_pack = OwnedRecord {
+        let moved_pack = TitleCopy {
             request: AcquireRequest {
                 season: Some(1),
                 episode: Some(1),
@@ -913,7 +946,7 @@ mod tests {
         // A pack added directly whose request names no episode was fetched for nothing.
         assert_eq!(TorrentRecord::single_title(&pack).fetched_for, None);
         // A request added directly that names a season and no episode keeps the season.
-        let season_only = OwnedRecord {
+        let season_only = TitleCopy {
             request: AcquireRequest {
                 season: Some(2),
                 ..pack.request.clone()

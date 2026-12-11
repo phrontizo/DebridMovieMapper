@@ -529,7 +529,7 @@ fn copy_line(
         MediaType::Show => episodes_text(episodes),
     };
     let quality = torrent
-        .quality_of(kind_of(&title.0), title.1)
+        .quality_of(MediaKind::from(&title.0), title.1)
         .cloned()
         .unwrap_or_else(QualitySummary::unknown)
         .label();
@@ -582,14 +582,6 @@ fn arrival(
     }
 }
 
-/// The kind of a title of the type `media_type`.
-fn kind_of(media_type: &MediaType) -> MediaKind {
-    match media_type {
-        MediaType::Movie => MediaKind::Movie,
-        MediaType::Show => MediaKind::Series,
-    }
-}
-
 /// One line per copy of `title` the library holds, the best first as dedup ranks them, or `None`
 /// when it holds none. Each copy is a counting torrent of `records` that holds the title
 /// (`TorrentRecord::copy_of`), and a show copy holds the episodes its record supplies, as the
@@ -601,7 +593,7 @@ fn holds_lines(
     progress: impl Fn(&str) -> Option<f64>,
     name_of: impl Fn(&TitleKey) -> Option<String>,
 ) -> Option<Vec<String>> {
-    let kind = kind_of(&title.0);
+    let kind = MediaKind::from(&title.0);
     let owned: Vec<_> = records
         .iter()
         .filter_map(|(hash, rec)| rec.copy_of(kind, title.1).map(|copy| (hash.clone(), copy)))
@@ -1466,8 +1458,8 @@ mod tests {
     // ── the page ──────────────────────────────────────────────────────────────
 
     use crate::release::QualitySummary;
-    use crate::store::{OwnedRecord, OwnedStatus};
-    use crate::torrents::Origin;
+    use crate::store::OwnedStatus;
+    use crate::torrents::{Origin, TitleCopy};
     use crate::ui::model::short_date;
     use crate::ui::model::test_support::{hash, hold, record};
     use crate::watch_state::{ItemWatch, WatchUpdate};
@@ -1654,7 +1646,7 @@ mod tests {
         origin: Origin,
         quality: Option<(u16, i64)>,
         provides: Vec<(u32, u32)>,
-    ) -> OwnedRecord {
+    ) -> TitleCopy {
         let mut rec = record(title.0, title.1, status);
         rec.origin = origin;
         rec.quality = quality.map(|(resolution, source_tier)| QualitySummary {

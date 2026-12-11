@@ -642,7 +642,7 @@ pub(crate) async fn test_stored(
 
 /// What the test of a new provider token found: the provider and the token it tested, the id of
 /// the account the token belongs to, what the library holds against that account, and whether
-/// that came from the account's listing (`listed`) or only from `Store::has_owned`.
+/// that came from the account's listing (`listed`) or only from `Store::has_torrents`.
 #[derive(Clone)]
 struct TestedToken {
     kind: ProviderKind,
@@ -1501,7 +1501,7 @@ mod tests {
 
     /// A copy of a film in the library, as an owned record for `hash`.
     async fn own(store: &Store, hash: &str) {
-        let record = crate::store::OwnedRecord {
+        let record = crate::torrents::TitleCopy {
             request: crate::store::AcquireRequest {
                 imdb_id: "tt0000001".into(),
                 tmdb_id: 1,
@@ -1558,7 +1558,7 @@ mod tests {
         assert_eq!(f.stored().await.debrid.scraper_min_interval_ms, 4_000);
         assert_eq!(f.stored().await.debrid.token.as_deref(), Some("tb"));
         assert_eq!(f.app.connections.account_changes(), 0);
-        assert!(f.store.has_owned().await.unwrap());
+        assert!(f.store.has_torrents().await.unwrap());
     }
 
     /// C-M4 of the final review: right after a switch every release waits in the move and the
@@ -2284,7 +2284,7 @@ mod tests {
         assert_eq!(stored.debrid.token.as_deref(), Some("tok-other"));
         assert_eq!(stored.identity.debrid_account.as_deref(), Some("7340002"));
         assert!(
-            !f.store.has_owned().await.unwrap(),
+            !f.store.has_torrents().await.unwrap(),
             "the old copy is forgotten"
         );
         let state = crate::account_move::load_state(&f.store)
@@ -2334,7 +2334,7 @@ mod tests {
         assert!(body.contains(r#"href="/ui/settings""#));
         drop(run);
         assert_eq!(f.store.raw_ui_setting_row(SETTINGS_KEY), before);
-        assert!(f.store.has_owned().await.unwrap());
+        assert!(f.store.has_torrents().await.unwrap());
         let resp = f.post(CONFIRM, &format!("move={id}")).await;
         assert_eq!(location(&resp), "/ui/settings?confirmation=gone");
     }

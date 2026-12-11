@@ -40,7 +40,7 @@ pub enum Placing {
 /// entry lists, gives `known` back unchanged.
 ///
 /// The other video files ([`vfs::emittable_video_files`]) are grouped by the title their names
-/// point to ([`name_groups`]), and each group that holds one of them is identified once (rule 10).
+/// point to (`named_groups`), and each group that holds one of them is identified once (rule 10).
 /// A torrent that is one group is identified by [`identify_torrent`], exactly as today, and each
 /// of several groups by [`identify_group`], unless it is a weak file too small to be a film, which
 /// is placed on nothing. The group that holds the file a fetch for `fetched` checked
@@ -152,7 +152,8 @@ pub async fn place_torrent(
 /// names are not weak ([`FileName`]) and give something to search are grouped by key. When they
 /// make one group or none, the whole torrent is one group. When they make two or more, each other
 /// file is a group of its own.
-pub fn name_groups(info: &TorrentInfo) -> Vec<Vec<usize>> {
+#[cfg(test)]
+pub(crate) fn name_groups(info: &TorrentInfo) -> Vec<Vec<usize>> {
     named_groups(info)
         .into_iter()
         .map(|(group, _)| group)
@@ -174,7 +175,8 @@ enum Search {
     NotSearched,
 }
 
-/// The groups of [`name_groups`], each with how it is searched.
+/// The groups of the video files by the title their names point to, in the order of each group's
+/// first file (rule 10 and ruling 17), each with how it is searched.
 fn named_groups(info: &TorrentInfo) -> Vec<(Vec<usize>, Search)> {
     let torrent_name = torrent_name(info);
     let names: Vec<(usize, FileName)> = emittable_indexes(info)

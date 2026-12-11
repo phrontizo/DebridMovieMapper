@@ -602,6 +602,26 @@ pub enum MediaType {
     Show,
 }
 
+/// The TMDB media type a request of `kind` names: Movie is Movie and Series is Show.
+impl From<crate::scraper::MediaKind> for MediaType {
+    fn from(kind: crate::scraper::MediaKind) -> Self {
+        match kind {
+            crate::scraper::MediaKind::Movie => MediaType::Movie,
+            crate::scraper::MediaKind::Series => MediaType::Show,
+        }
+    }
+}
+
+/// The kind of a title of the type `media_type`: Movie is Movie and Show is Series.
+impl From<&MediaType> for crate::scraper::MediaKind {
+    fn from(media_type: &MediaType) -> Self {
+        match media_type {
+            MediaType::Movie => crate::scraper::MediaKind::Movie,
+            MediaType::Show => crate::scraper::MediaKind::Series,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct MediaMetadata {
     pub title: String,

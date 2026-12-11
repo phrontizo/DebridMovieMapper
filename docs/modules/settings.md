@@ -126,7 +126,7 @@ When `old` names the new provider or none, a stored account id decides: the same
 A record names no provider when the database's first start under this version found no token, and its admin may then type the token of the account the library is already in; a provider name this build does not know reads as none, as `to_config` reads it.
 With no account stored, the new token's listing decides: `HeldByNewAccount` is `Same` and `NotHeldByNewAccount` a `Move` (`with_no_stored_account_the_new_accounts_listing_decides`).
 `listing_decides(stored, old, new_provider)` says when that is: with no account stored, and a record that names the new provider, none, or a name this build does not know.
-Only then does the page list the new token's account (`Connections::library_in`); otherwise `Store::has_owned` tells an empty library from one that holds a copy, and `debrid_change` reads no more than that (`the_listing_is_consulted_exactly_where_debrid_change_reads_it`).
+Only then does the page list the new token's account (`Connections::library_in`); otherwise `Store::has_torrents` tells an empty library from one that holds a copy, and `debrid_change` reads no more than that (`the_listing_is_consulted_exactly_where_debrid_change_reads_it`).
 Whatever it answers, the caller records `new_account` as the identity once the change is saved.
 
 `jellyfin_change(stored, old, new_server, an_admin_has_no_password)` is rules 16 and 17, and answers `JellyfinChange::Same`, `JellyfinChange::Move` or the refusal.

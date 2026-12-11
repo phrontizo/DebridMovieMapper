@@ -861,7 +861,7 @@ pub(crate) fn rank_key(r: &ReleaseInfo, prefs: &QualityPrefs) -> Option<RankKey>
     Some((coarse_score(r, prefs), r.source != Source::Other, s))
 }
 
-/// A compact, serialisable snapshot of a release's quality, recorded on `OwnedRecord` at acquire
+/// A compact, serialisable snapshot of a release's quality, recorded on `TitleCopy` at acquire
 /// time so the upgrade engine can compare a fresh candidate against what we own without
 /// re-parsing the provider listing. All primitives (no enum serde needed); `source_tier` is
 /// `Source::tier_score()`, so a larger value is a higher tier.

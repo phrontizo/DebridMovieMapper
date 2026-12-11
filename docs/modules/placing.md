@@ -27,7 +27,7 @@ Its titles are those a returned file is placed on or beside: a title of `known` 
 
 ### Groups
 
-`name_groups` groups the video files by the title their names point to (rule 10 and ruling 17).
+`named_groups` groups the video files by the title their names point to (rule 10 and ruling 17), each group with how it is searched; `name_groups`, which the tests use, projects it to the groups of file indexes.
 A file's name is `identification::identification_name`: its own name when that names a title, else its nearest titled folder, else the torrent's name.
 
 Its key is the title `clean_name` reads from that name, normalised by `normalize_title`, with the name's year.

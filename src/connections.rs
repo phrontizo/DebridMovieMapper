@@ -648,7 +648,7 @@ async fn library_in_with(
     at: &Endpoints,
 ) -> Result<LibraryIn, AppError> {
     let waiting = crate::account_move::waiting_hashes(store).await?;
-    if waiting.is_empty() && !store.has_owned().await? {
+    if waiting.is_empty() && !store.has_torrents().await? {
         return Ok(LibraryIn::Empty);
     }
     listed_against(store, waiting, test_client(kind, token, at)?).await
@@ -673,7 +673,7 @@ async fn listed_against(
     waiting: Vec<String>,
     client: Arc<dyn DebridProvider>,
 ) -> Result<LibraryIn, AppError> {
-    let (mut owned, unreadable) = store.try_owned_hashes().await?;
+    let (mut owned, unreadable) = store.try_torrent_hashes().await?;
     owned.extend(waiting);
     let listing = within_bound(LIBRARY_IN_BOUND, async {
         let first = client.get_torrents().await?;
@@ -1771,7 +1771,7 @@ mod tests {
 
     /// An owned record for `hash`.
     async fn own(store: &Store, hash: &str) {
-        let record = crate::store::OwnedRecord {
+        let record = crate::torrents::TitleCopy {
             request: crate::store::AcquireRequest {
                 imdb_id: "tt0000001".into(),
                 tmdb_id: 1,
@@ -2020,7 +2020,7 @@ mod tests {
         );
     }
 
-    /// `Store::has_owned` decides whether the library is empty, so a library whose only record
+    /// `Store::has_torrents` decides whether the library is empty, so a library whose only record
     /// does not decode is listed, and that record counts as a copy the new account does not hold,
     /// even when the listing holds its hash.
     #[tokio::test]

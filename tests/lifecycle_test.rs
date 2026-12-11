@@ -27,10 +27,10 @@ use debridmoviemapper::placing::{place_torrent, Placing};
 use debridmoviemapper::provider::{torrent_info_retrying_not_found, DebridProvider, ProviderKind};
 use debridmoviemapper::read_activity::ReadActivity;
 use debridmoviemapper::scraper::{MediaKind, Scraper, TorrentioScraper};
-use debridmoviemapper::store::{OwnedRecord, OwnedStatus, SetupCommit, Store};
+use debridmoviemapper::store::{OwnedStatus, SetupCommit, Store};
 use debridmoviemapper::tasks::{reconcile_wanted, WatchlistRun};
 use debridmoviemapper::tmdb_client::TmdbClient;
-use debridmoviemapper::torrents::{Files, HeldTitle, Placed, Placement, TorrentRecord};
+use debridmoviemapper::torrents::{Files, HeldTitle, Placed, Placement, TitleCopy, TorrentRecord};
 use debridmoviemapper::users::{Role, UserRecord};
 use debridmoviemapper::vfs::{DebridVfs, MediaMetadata, MediaType, VfsNode};
 use debridmoviemapper::watchlist::{new_entry, EntryOrigin, LeftReason, ListChange};
@@ -447,7 +447,7 @@ async fn run_move(kind: ProviderKind, provider_token: String, label: &str) {
         .expect("apply_list_changes (add)");
     // The item as `plan` notes it: Sintel's record as the old account held it, a copy DMM fetched
     // for the film, which the move writes in the new account as it was.
-    let record = TorrentRecord::single_title(&OwnedRecord {
+    let record = TorrentRecord::single_title(&TitleCopy {
         request: debridmoviemapper::store::AcquireRequest {
             imdb_id: imdb.to_string(),
             tmdb_id,
@@ -1627,7 +1627,7 @@ fn owned_movie(tmdb_id: u64, kind: MediaKind) -> TorrentRecord {
         MediaKind::Movie => MediaType::Movie,
         MediaKind::Series => MediaType::Show,
     };
-    TorrentRecord::single_title(&OwnedRecord {
+    TorrentRecord::single_title(&TitleCopy {
         request: debridmoviemapper::store::AcquireRequest {
             imdb_id: "tt0000001".to_string(),
             tmdb_id,

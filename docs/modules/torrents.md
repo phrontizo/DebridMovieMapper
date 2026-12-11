@@ -2,12 +2,12 @@
 
 The record of one torrent, the placements of its video files, and the view of a torrent as one title's copy.
 The rule numbers are those of the design `docs/superpowers/specs/2026-12-08-torrent-holds-files-design.md`.
-The store keeps one `TorrentRecord` per torrent in its `torrents` table, and gives the modules that still work title by title the view of a record as one title's copy, `OwnedRecord`, through its per-title calls (`store.md`).
+The store keeps one `TorrentRecord` per torrent in its `torrents` table, and gives the modules that still work title by title the view of a record as one title's copy, `TitleCopy`, which `Store::all_copies` and `Store::try_all_copies` return (`store.md`).
 
 `Origin` says how a torrent arrived (rule 2).
 `Fetched` is a torrent DMM fetched for a title on a list, or to replace a copy of one.
 `AddedDirectly` is one a user added at the debrid service, which the account mirror recorded.
-The record and its view, `OwnedRecord`, hold it in place of provenance (`store.md`).
+The record and its view, `TitleCopy`, hold it in place of provenance (`store.md`).
 
 ## The record
 
@@ -62,7 +62,7 @@ It returns whether anything changed.
 
 ## The per-title view
 
-`copy_of` is the torrent as a copy of one title it holds (rule 5), in the shape of an `OwnedRecord`.
+`copy_of` is the torrent as a copy of one title it holds (rule 5), in the shape of a `TitleCopy`.
 Its request is built from the `HeldTitle`, with `tmdb:<id>` as the external id, and with the season and episode of `fetched_for` when that names the same title (`request_for`).
 The scan places a fetched torrent's files with the same request, which `request_for` gives whether the record counts or not, so placing and `observe` pick the same checked file (rule 34).
 Its `provides` is `episodes_of` for a show and empty for a film, and its quality is `quality_of`.
@@ -72,7 +72,7 @@ It has the record's origin, time of recording and status.
 The free function `copies` gives one `(hash, copy)` for each title of each record, so a torrent of several titles appears once per title.
 
 `TorrentRecord::single_title` goes the other way.
-From an `OwnedRecord` it makes the record of a torrent that holds that one title, with `Files::Unread` holding the old record's episodes and quality.
+From a `TitleCopy` it makes the record of a torrent that holds that one title, with `Files::Unread` holding the old record's episodes and quality.
 It fills `fetched_for` from the request when the copy was fetched, and also when the request names a season or an episode, so a pack added directly that a move of an earlier build noted keeps the episode `observe` checks it by.
 The copy of that title is then the record it was made from, as long as the request's metadata has the request's kind and `tmdb:<id>`, and its episodes are sorted and without repeats.
 

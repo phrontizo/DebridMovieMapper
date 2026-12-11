@@ -14,8 +14,8 @@
 
 use crate::rd_client::TorrentInfo;
 use crate::read_activity::ReadActivity;
-use crate::store::{OwnedRecord, OwnedStatus, SelectionEntry, Store};
-use crate::torrents::{FileRecord, Placement, TorrentRecord};
+use crate::store::{OwnedStatus, SelectionEntry, Store};
+use crate::torrents::{FileRecord, Placement, TitleCopy, TorrentRecord};
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -188,7 +188,7 @@ struct ServableCopy<'a> {
     title: (bool, u64),
     /// The copy as [`TorrentRecord::copy_of`] gives it: the title's request, the status and the
     /// copy's quality.
-    copy: OwnedRecord,
+    copy: TitleCopy,
     record: &'a TorrentRecord,
     /// Its torrent in the listing.
     torrent: &'a TorrentInfo,
@@ -369,7 +369,7 @@ pub fn plan_missing_episode_slots(
 /// records the title's languages (an `original_language`): a mirror record lacks them until the
 /// upgrade pass backfills them, so the title's other records stand in for it.
 pub(crate) fn title_language_requests(
-    owned: &[(String, OwnedRecord)],
+    owned: &[(String, TitleCopy)],
 ) -> std::collections::HashMap<(bool, u64), &crate::store::AcquireRequest> {
     let mut out = std::collections::HashMap::new();
     for (_, r) in owned {
@@ -820,8 +820,8 @@ mod tests {
         tmdb: u64,
         provides: Vec<(u32, u32)>,
         quality: Option<QualitySummary>,
-    ) -> OwnedRecord {
-        OwnedRecord {
+    ) -> TitleCopy {
+        TitleCopy {
             request: AcquireRequest {
                 imdb_id: String::new(),
                 tmdb_id: tmdb,
@@ -881,7 +881,7 @@ mod tests {
     /// The record of a torrent that holds the one title `rec` names, with `rec`'s status, its files
     /// placed from the listing `info` as version 9 read them (`schema_v10::place_by_v9_reading`:
     /// each copy has `rec`'s quality), or unread when the listing does not show it.
-    fn placed(rec: &OwnedRecord, info: Option<&TorrentInfo>) -> TorrentRecord {
+    fn placed(rec: &TitleCopy, info: Option<&TorrentInfo>) -> TorrentRecord {
         let record = TorrentRecord::single_title(rec);
         match info {
             Some(info) => TorrentRecord {
@@ -898,7 +898,7 @@ mod tests {
 
     /// `owned` as records, each placed from the torrent of its hash in `listing` ([`placed`]).
     fn records(
-        owned: &[(String, OwnedRecord)],
+        owned: &[(String, TitleCopy)],
         listing: &[&TorrentInfo],
     ) -> Vec<(String, TorrentRecord)> {
         owned
@@ -912,7 +912,7 @@ mod tests {
 
     /// [`plan_selection_repoints`] over `owned` with its files placed from `present` ([`records`]).
     fn repoints(
-        owned: &[(String, OwnedRecord)],
+        owned: &[(String, TitleCopy)],
         selection: &[(String, SelectionEntry)],
         present: &[&TorrentInfo],
         rules: RepointRules,
@@ -924,7 +924,7 @@ mod tests {
     /// [`plan_missing_episode_slots`] over `owned` with its files placed from `present`
     /// ([`records`]).
     fn creations(
-        owned: &[(String, OwnedRecord)],
+        owned: &[(String, TitleCopy)],
         selection: &[(String, SelectionEntry)],
         present: &[&TorrentInfo],
         rules: RepointRules,
@@ -1566,7 +1566,7 @@ mod tests {
     /// only one copy qualifies it still gets the slot, which hides the other copy's file.
     #[test]
     fn a_created_slot_skips_wrong_language_and_over_ceiling_copies() {
-        let english = |mut r: OwnedRecord| {
+        let english = |mut r: TitleCopy| {
             r.request.original_language = Some("en".into());
             r
         };
@@ -1968,7 +1968,7 @@ mod tests {
     /// is inert.
     #[test]
     fn a_wrong_language_copy_takes_no_slot() {
-        let english = |mut r: OwnedRecord| {
+        let english = |mut r: TitleCopy| {
             r.request.original_language = Some("en".into());
             r
         };
@@ -1985,7 +1985,7 @@ mod tests {
             t
         };
         // The better copy is a mirror record: no recorded language of its own.
-        let owned = |served: OwnedRecord| {
+        let owned = |served: TitleCopy| {
             vec![
                 ("web".to_string(), served),
                 (

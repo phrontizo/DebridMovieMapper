@@ -9,9 +9,9 @@ use crate::app_state::AppState;
 use crate::now_unix_secs as now_secs;
 use crate::release::{self, QualitySummary};
 use crate::scraper::MediaKind;
-use crate::store::{movie_slot, OwnedRecord, OwnedStatus};
+use crate::store::{movie_slot, OwnedStatus};
 use crate::tmdb_client::TitleDetails;
-use crate::torrents::{Files, Origin, TorrentRecord};
+use crate::torrents::{Files, Origin, TitleCopy, TorrentRecord};
 use crate::vfs::MediaType;
 use std::future::Future;
 use std::time::Duration;
@@ -67,7 +67,7 @@ struct PassTitle {
     hashes: Vec<String>,
     present: Vec<String>,
     absent: Vec<String>,
-    rec: OwnedRecord,
+    rec: TitleCopy,
 }
 
 /// One upgrade pass: the shared state, and the configuration the pass read when it started. It
@@ -285,7 +285,7 @@ where
             debug!("upgrade: tmdb {tmdb_id} only came along with other titles and nobody lists it; not upgrading it");
             continue;
         }
-        let kind = media_kind_of(mt);
+        let kind = MediaKind::from(mt);
         // Eligibility is gated on ONE representative record's status — the lexicographically-first
         // hash in the group (`g.hashes` is sorted) — NOT on every record in the group. This is a
         // coarse, order-dependent heuristic: for a show whose episodes are a mix of Pending and
@@ -336,7 +336,7 @@ where
         // Only a copy still in the account can be replaced, so only those make a title one that
         // needs attention: a gone copy of unknown quality must not take an attention slot. Each is
         // the title's own copy in its torrent ([`copy_in`]).
-        let present_copies: Vec<OwnedRecord> = present
+        let present_copies: Vec<TitleCopy> = present
             .iter()
             .filter_map(|h| copy_in(by_hash.get(&h.to_ascii_lowercase())?, kind, *tmdb_id))
             .collect();
@@ -475,7 +475,7 @@ async fn copies_serving(
 ) -> Vec<String> {
     let mut out: Vec<String> = app
         .store
-        .all_owned()
+        .all_copies()
         .await
         .into_iter()
         .filter(|(_, r)| r.request.tmdb_id == tmdb_id && r.request.kind == kind)
@@ -551,19 +551,11 @@ async fn being_read(app: &AppState, hashes: &[String], idle_window: Duration) ->
     !app.read_activity.torrents_idle(hashes, idle_window).await
 }
 
-/// The kind of a title of `media_type`.
-fn media_kind_of(media_type: &MediaType) -> MediaKind {
-    match media_type {
-        MediaType::Movie => MediaKind::Movie,
-        MediaType::Show => MediaKind::Series,
-    }
-}
-
 /// The copy of the film `tmdb_id` that `rec` holds (rule 5): its file placed as the film, or, while
 /// its files are unread, the film when it is the torrent's one title. A torrent that holds the film
 /// only beside another of its files, or holds several titles with its files unread, has no copy of
 /// it that the pass can weigh or replace. `None` too for a record that does not count.
-fn film_copy_of(rec: &TorrentRecord, tmdb_id: u64) -> Option<OwnedRecord> {
+fn film_copy_of(rec: &TorrentRecord, tmdb_id: u64) -> Option<TitleCopy> {
     let holds_a_copy = match &rec.files {
         Files::Read(_) => rec.film_copy(tmdb_id).is_some(),
         Files::Unread { .. } => matches!(
@@ -581,7 +573,7 @@ fn film_copy_of(rec: &TorrentRecord, tmdb_id: u64) -> Option<OwnedRecord> {
 /// The copy of the title `kind` `tmdb_id` in `rec` that the pass baselines, replaces and prunes: for
 /// a film, its own file ([`film_copy_of`]); for a show, the torrent as a copy of it
 /// ([`TorrentRecord::copy_of`]).
-fn copy_in(rec: &TorrentRecord, kind: MediaKind, tmdb_id: u64) -> Option<OwnedRecord> {
+fn copy_in(rec: &TorrentRecord, kind: MediaKind, tmdb_id: u64) -> Option<TitleCopy> {
     match kind {
         MediaKind::Movie => film_copy_of(rec, tmdb_id),
         MediaKind::Series => rec.copy_of(kind, tmdb_id),
@@ -594,7 +586,7 @@ async fn title_copy(
     hash: &str,
     kind: MediaKind,
     tmdb_id: u64,
-) -> Option<OwnedRecord> {
+) -> Option<TitleCopy> {
     copy_in(
         &app.store.get_torrent(hash.to_string()).await?,
         kind,
@@ -605,12 +597,7 @@ async fn title_copy(
 /// The torrent `hash` as a copy of the title `kind` `tmdb_id` it holds, as its record is now
 /// ([`TorrentRecord::copy_of`]): the title's request, with the IMDB id and languages the record
 /// keeps for that title, whether or not the torrent holds a copy of it.
-async fn held_copy(
-    app: &AppState,
-    hash: &str,
-    kind: MediaKind,
-    tmdb_id: u64,
-) -> Option<OwnedRecord> {
+async fn held_copy(app: &AppState, hash: &str, kind: MediaKind, tmdb_id: u64) -> Option<TitleCopy> {
     app.store
         .get_torrent(hash.to_string())
         .await?
@@ -639,7 +626,7 @@ fn served_quality(record: Option<&QualitySummary>, path: &str) -> Option<Quality
 /// files are unread, or no record is at hand), the quality of the torrent's copy of the show,
 /// `copy` ([`TorrentRecord::copy_of`]).
 fn episode_quality(
-    copy: &OwnedRecord,
+    copy: &TitleCopy,
     record: Option<&TorrentRecord>,
     tmdb_id: u64,
     episode: (u32, u32),
@@ -696,7 +683,7 @@ async fn episode_copy(
     hash: &str,
     tmdb_id: u64,
     episode: (u32, u32),
-) -> Option<OwnedRecord> {
+) -> Option<TitleCopy> {
     let record = app.store.get_torrent(hash.to_string()).await?;
     let mut copy = record.copy_of(MediaKind::Series, tmdb_id)?;
     copy.quality = episode_quality(&copy, Some(&record), tmdb_id, episode);
@@ -707,7 +694,7 @@ async fn episode_copy(
 /// serves, as its record is now: its copy of the show ([`TorrentRecord::copy_of`]) at the quality
 /// the selection repoint ranks that slot at ([`crate::selection::episode_slot_quality`],
 /// [`served_quality`]). `None` when it holds no copy of the show.
-async fn slot_copy(app: &AppState, hash: &str, tmdb_id: u64, path: &str) -> Option<OwnedRecord> {
+async fn slot_copy(app: &AppState, hash: &str, tmdb_id: u64, path: &str) -> Option<TitleCopy> {
     let record = app.store.get_torrent(hash.to_string()).await?;
     let mut copy = record.copy_of(MediaKind::Series, tmdb_id)?;
     copy.quality = served_quality(
@@ -721,7 +708,7 @@ async fn slot_copy(app: &AppState, hash: &str, tmdb_id: u64, path: &str) -> Opti
 /// read from.
 struct ShowCopies {
     /// `(hash, copy)`, in the order the torrents were asked for.
-    owned: Vec<(String, OwnedRecord)>,
+    owned: Vec<(String, TitleCopy)>,
     /// The record of each, by lowercased hash: it gives each episode its own file's quality
     /// ([`episode_quality`]).
     records: std::collections::HashMap<String, TorrentRecord>,
@@ -754,7 +741,7 @@ async fn show_copies(app: &AppState, tmdb_id: u64, hashes: &[String]) -> ShowCop
 /// or source tier within the ceiling), or tracks that could not be checked (`unverified`). These are
 /// the copies the pass replaces with any known, checked release, so waiting a full rotation of the
 /// library for them leaves a bad copy in place for no reason. A `Pending` copy is `observe`'s.
-fn needs_attention<'a>(records: impl IntoIterator<Item = &'a OwnedRecord>, ceiling: u16) -> bool {
+fn needs_attention<'a>(records: impl IntoIterator<Item = &'a TitleCopy>, ceiling: u16) -> bool {
     records
         .into_iter()
         .filter(|r| r.status == OwnedStatus::Verified)
@@ -838,7 +825,7 @@ where
         tmdb_id: u64,
         media_type: &MediaType,
         hashes: &[String],
-        rec: &mut OwnedRecord,
+        rec: &mut TitleCopy,
     ) -> Result<(), UpgradeSkip> {
         if !group_needs_language_backfill(app, hashes, rec).await {
             return Ok(());
@@ -890,7 +877,7 @@ where
 async fn audio_unchecked_in_group(
     app: &UpgradePass<'_>,
     hashes: &[String],
-    rec: &OwnedRecord,
+    rec: &TitleCopy,
 ) -> bool {
     if app
         .engine
@@ -1049,11 +1036,7 @@ async fn check_staged(
 /// True when the in-hand representative `rec`, or `rec`'s title as ANY record in `hashes` keeps it,
 /// has never had its TMDB spoken languages fetched (`None`). A hash with no record (pruned
 /// concurrently) is skipped.
-async fn group_needs_language_backfill(
-    app: &AppState,
-    hashes: &[String],
-    rec: &OwnedRecord,
-) -> bool {
+async fn group_needs_language_backfill(app: &AppState, hashes: &[String], rec: &TitleCopy) -> bool {
     if rec.request.spoken_languages.is_none() {
         return true;
     }
@@ -1080,7 +1063,7 @@ async fn group_needs_language_backfill(
 async fn persist_title_languages(
     app: &AppState,
     hashes: &[String],
-    rec: &mut OwnedRecord,
+    rec: &mut TitleCopy,
     original_language: Option<String>,
     spoken: Vec<String>,
 ) {
@@ -1336,7 +1319,7 @@ async fn group_imdb_id(
 /// The owned record to use for a show group's scrape/stage metadata: prefer one with a non-empty
 /// IMDB id (same reasoning as [`group_imdb_id`] — a mixed group's first record may be an empty-imdb
 /// mirror), falling back to the first record so the no-imdb skip below still triggers cleanly.
-fn scrape_sample(owned: &[(String, OwnedRecord)]) -> Option<OwnedRecord> {
+fn scrape_sample(owned: &[(String, TitleCopy)]) -> Option<TitleCopy> {
     owned
         .iter()
         .find(|(_, r)| !r.request.imdb_id.is_empty())
@@ -2037,14 +2020,14 @@ async fn try_upgrade_movie(
     app: &UpgradePass<'_>,
     tmdb_id: u64,
     owned_hashes: &[String],
-    owned_rec: &OwnedRecord,
+    owned_rec: &TitleCopy,
     idle_window: Duration,
 ) -> Result<(), UpgradeSkip> {
     // The film's copies (rules 5 and 39): the torrents among `owned_hashes` (those still in the
     // provider account, which the pass passes) that hold a copy of it, each read as the film's own
     // file ([`film_copy_of`]), whatever else the torrent holds. A torrent that holds the film only
     // beside another of its files is no copy of it, so it is neither weighed nor replaced.
-    let mut group_owned: Vec<(String, OwnedRecord)> = Vec::new();
+    let mut group_owned: Vec<(String, TitleCopy)> = Vec::new();
     for h in owned_hashes {
         if let Some(r) = title_copy(app, h, MediaKind::Movie, tmdb_id).await {
             group_owned.push((h.clone(), r));
@@ -2319,7 +2302,7 @@ async fn stage_and_verify(
         app,
         &hash,
         &torrent_id,
-        OwnedRecord {
+        TitleCopy {
             request: base_req.clone(),
             origin: Origin::Fetched,
             added_at: now_secs(),
@@ -2348,9 +2331,9 @@ async fn record_staged(
     app: &AppState,
     hash: &str,
     torrent_id: &str,
-    copy: OwnedRecord,
+    copy: TitleCopy,
 ) -> Result<(), String> {
-    let record = TorrentRecord::single_title(&OwnedRecord {
+    let record = TorrentRecord::single_title(&TitleCopy {
         origin: Origin::Fetched,
         ..copy
     });
@@ -2716,7 +2699,7 @@ fn pack_no_regression(
 /// so it never blocks a pack (an over-ceiling copy is never unknown: its quality is re-derived from
 /// its file name at tick start, and its known resolution then blocks every within-ceiling pack).
 fn season_owned_quality(
-    owned: &[(String, OwnedRecord)],
+    owned: &[(String, TitleCopy)],
     records: &std::collections::HashMap<String, TorrentRecord>,
     tmdb_id: u64,
     season: u32,
@@ -2740,7 +2723,7 @@ fn season_owned_quality(
 /// releases would swap A→B→A every daily tick (add + 4 MB probe + delete + selection churn →
 /// spurious Jellyfin re-notify). Once episodes accumulate into ≥2 records the season consolidates; a
 /// single record is left for the acquisition path to fill.
-fn season_has_scatter(owned: &[(String, OwnedRecord)], season: u32) -> bool {
+fn season_has_scatter(owned: &[(String, TitleCopy)], season: u32) -> bool {
     owned
         .iter()
         .filter(|(_, r)| r.provides.iter().any(|(s, _)| *s == season))
@@ -3098,7 +3081,7 @@ async fn stage_episode_candidate(
         app,
         &hash,
         &torrent_id,
-        OwnedRecord {
+        TitleCopy {
             request: base_req.clone(),
             origin: Origin::Fetched,
             added_at: now_secs(),
@@ -3220,7 +3203,7 @@ async fn other_owned_coverage(
     pack_hash: &str,
 ) -> Vec<(String, Vec<(u32, u32)>)> {
     app.store
-        .all_owned()
+        .all_copies()
         .await
         .into_iter()
         .filter(|(h, rec)| {
@@ -3507,7 +3490,7 @@ async fn upgrade_episode_slot(
 async fn correct_over_ceiling_packs(
     app: &UpgradePass<'_>,
     tmdb_id: u64,
-    owned: &[(String, OwnedRecord)],
+    owned: &[(String, TitleCopy)],
     exclude_hashes: &[String],
     imdb_id: &str,
     idle_window: Duration,
@@ -3679,7 +3662,7 @@ async fn correct_over_ceiling_packs(
                 app,
                 &cand.info_hash,
                 &torrent_id,
-                OwnedRecord {
+                TitleCopy {
                     request: base_req,
                     origin: Origin::Fetched,
                     added_at: now_secs(),
@@ -4288,7 +4271,7 @@ where
 /// sharing the numeric `tmdb_id` is never folded into the show's set.
 async fn current_show_hashes(app: &AppState, tmdb_id: u64) -> Vec<String> {
     app.store
-        .all_owned()
+        .all_copies()
         .await
         .into_iter()
         .filter(|(_, rec)| rec.request.tmdb_id == tmdb_id && rec.request.kind == MediaKind::Series)
@@ -4714,7 +4697,7 @@ async fn consolidate_show_seasons(
             // lets it go): every episode such a copy provides is in this season and in the new
             // pack, so no held episode is left on a slot that isn't repointed. A copy with no
             // `provides` (files beside the show with no episode read, rule 42) is never one.
-            let superseded: Vec<&(String, OwnedRecord)> = owned
+            let superseded: Vec<&(String, TitleCopy)> = owned
                 .iter()
                 .filter(|(h, rec)| {
                     !h.eq_ignore_ascii_case(&r.info_hash)
@@ -4780,7 +4763,7 @@ async fn consolidate_show_seasons(
                 app,
                 &r.info_hash,
                 &torrent_id,
-                OwnedRecord {
+                TitleCopy {
                     request: crate::store::AcquireRequest {
                         season: Some(season),
                         episode: Some(1),
@@ -5205,7 +5188,7 @@ mod tests {
             spoken_languages: Some(vec![]),
             metadata: movie_meta(),
         };
-        let rec = |req: AcquireRequest| OwnedRecord {
+        let rec = |req: AcquireRequest| TitleCopy {
             request: req,
             origin: Origin::Fetched,
             added_at: 1,
@@ -5225,7 +5208,7 @@ mod tests {
         store
             .put_owned(
                 "mov".into(),
-                OwnedRecord {
+                TitleCopy {
                     request: movie_req_for(100, "tt1"),
                     ..rec(series_req(100))
                 },
@@ -5264,7 +5247,7 @@ mod tests {
         // like any rejected stage but NOT blacklisted, and the title deferred (cursor unchanged), so a
         // TMDB blip during the daily pass doesn't block a good upgrade for the blacklist TTL.
         let store = mem_store().await;
-        let hold = OwnedRecord {
+        let hold = TitleCopy {
             request: movie_req(),
             origin: Origin::Fetched,
             added_at: 1,
@@ -5529,7 +5512,7 @@ mod tests {
         store
             .put_owned(
                 "howned".into(),
-                OwnedRecord {
+                TitleCopy {
                     request: movie_req(),
                     origin: Origin::Fetched,
                     added_at: 100,
@@ -5786,7 +5769,7 @@ mod tests {
         store
             .put_owned(
                 "hold".into(),
-                OwnedRecord {
+                TitleCopy {
                     request: movie_req(),
                     origin: Origin::Fetched,
                     added_at: 1,
@@ -5829,7 +5812,7 @@ mod tests {
         store
             .put_owned(
                 "hold".into(),
-                OwnedRecord {
+                TitleCopy {
                     request: movie_req(),
                     origin: Origin::Fetched,
                     added_at: 1,
@@ -5843,7 +5826,7 @@ mod tests {
         store
             .put_owned(
                 "h2160".into(),
-                OwnedRecord {
+                TitleCopy {
                     request: movie_req(),
                     origin: Origin::Fetched,
                     added_at: 1,
@@ -5937,7 +5920,7 @@ mod tests {
             store
                 .put_owned(
                     hash.into(),
-                    OwnedRecord {
+                    TitleCopy {
                         request: movie_req(),
                         origin: Origin::Fetched,
                         added_at: 1,
@@ -6031,7 +6014,7 @@ mod tests {
         store
             .put_owned(
                 "amirror".into(),
-                OwnedRecord {
+                TitleCopy {
                     request: AcquireRequest {
                         imdb_id: "".into(), // mirror record: id never resolved
                         ..movie_req()
@@ -6048,7 +6031,7 @@ mod tests {
         store
             .put_owned(
                 "zengine".into(),
-                OwnedRecord {
+                TitleCopy {
                     request: movie_req(), // imdb_id "tt1"
                     origin: Origin::Fetched,
                     added_at: 1,
@@ -6125,7 +6108,7 @@ mod tests {
         let with_id = |hash: &str, imdb: &str| {
             (
                 hash.to_string(),
-                OwnedRecord {
+                TitleCopy {
                     request: AcquireRequest {
                         imdb_id: imdb.into(),
                         ..movie_req()
@@ -6345,7 +6328,7 @@ mod tests {
         staged_owned: bool,
     ) -> (Store, AppState, Arc<std::sync::Mutex<Vec<String>>>) {
         let store = mem_store().await;
-        let rec = |q: i64| OwnedRecord {
+        let rec = |q: i64| TitleCopy {
             request: movie_req(),
             origin: Origin::Fetched,
             added_at: 1,
@@ -6579,9 +6562,8 @@ mod tests {
     }
 
     /// Once its torrent is deleted, a pruned copy and a rolled-back candidate are each forgotten in
-    /// ONE commit (`Store::forget_owned`): the owned row, the authoritative id and any slot still
-    /// naming the hash, so a write failure can't leave an authoritative id or a slot for a record
-    /// that is gone. Another copy's slot is untouched.
+    /// ONE commit (`Store::forget_torrent`): the torrent's record and any slot still naming the
+    /// hash, so a write failure can't leave a slot for a record that is gone. Another copy's slot is untouched.
     #[tokio::test]
     async fn pruned_and_rolled_back_copies_are_forgotten_in_one_commit() {
         for rollback in [false, true] {
@@ -6869,7 +6851,7 @@ mod tests {
         store
             .put_owned(
                 "hold".into(),
-                OwnedRecord {
+                TitleCopy {
                     request: movie_req(),
                     origin: Origin::Fetched,
                     added_at: 1,
@@ -7046,7 +7028,7 @@ mod tests {
         store
             .put_owned(
                 "hold".into(),
-                OwnedRecord {
+                TitleCopy {
                     request: fi_film,
                     origin: Origin::Fetched,
                     added_at: 1,
@@ -7143,8 +7125,8 @@ mod tests {
     }
 
     /// A show episode record whose TMDB languages were never fetched (`spoken_languages: None`).
-    fn legacy_episode(season: u32, episode: u32) -> OwnedRecord {
-        OwnedRecord {
+    fn legacy_episode(season: u32, episode: u32) -> TitleCopy {
+        TitleCopy {
             request: AcquireRequest {
                 kind: MediaKind::Series,
                 season: Some(season),
@@ -7438,7 +7420,7 @@ mod tests {
         store
             .put_owned(
                 "hold".into(),
-                OwnedRecord {
+                TitleCopy {
                     request: AcquireRequest {
                         original_language: Some("fi".into()),
                         spoken_languages: None,
@@ -7697,7 +7679,7 @@ mod tests {
         store
             .put_owned(
                 hash.into(),
-                OwnedRecord {
+                TitleCopy {
                     request: movie_req_for(tmdb_id, imdb_id),
                     origin: Origin::Fetched,
                     added_at: 1,
@@ -8207,7 +8189,7 @@ mod tests {
     /// records (added directly) are left out.
     async fn engine_hashes(store: &Store, media_type: MediaType, tmdb_id: u64) -> Vec<String> {
         store
-            .all_owned()
+            .all_copies()
             .await
             .into_iter()
             .filter(|(_, r)| {
@@ -8224,7 +8206,7 @@ mod tests {
 
     /// The record of a torrent that holds the one film `rec` names, its one file `path` read and
     /// placed as the film's copy with `rec`'s quality.
-    fn with_film_file_read(rec: &OwnedRecord, path: &str) -> crate::torrents::TorrentRecord {
+    fn with_film_file_read(rec: &TitleCopy, path: &str) -> crate::torrents::TorrentRecord {
         crate::torrents::TorrentRecord {
             files: crate::torrents::Files::Read(vec![crate::torrents::FileRecord {
                 path: path.into(),
@@ -9171,7 +9153,7 @@ mod tests {
         store
             .put_owned(
                 "hset".into(),
-                OwnedRecord {
+                TitleCopy {
                     request: movie_req(),
                     origin: Origin::AddedDirectly,
                     added_at: 1,
@@ -9511,7 +9493,7 @@ mod tests {
         store
             .put_owned(
                 "hset".into(),
-                OwnedRecord {
+                TitleCopy {
                     request: movie_req(),
                     origin: Origin::AddedDirectly,
                     added_at: 1,
@@ -9558,7 +9540,7 @@ mod tests {
         store
             .put_owned(
                 "hhand".into(),
-                OwnedRecord {
+                TitleCopy {
                     request: movie_req(),
                     origin: Origin::AddedDirectly,
                     added_at: 1,
@@ -9685,7 +9667,7 @@ mod tests {
         store
             .put_owned(
                 "hold".into(),
-                OwnedRecord {
+                TitleCopy {
                     request: movie_req(),
                     origin: Origin::Fetched,
                     added_at: 1,
@@ -9718,7 +9700,7 @@ mod tests {
         store
             .put_owned(
                 "hold".into(),
-                OwnedRecord {
+                TitleCopy {
                     request: movie_req(),
                     origin: Origin::Fetched,
                     added_at: 1,
@@ -9775,7 +9757,7 @@ mod tests {
             store
                 .put_owned(
                     format!("h{id}"),
-                    OwnedRecord {
+                    TitleCopy {
                         request: req,
                         origin: Origin::Fetched,
                         added_at: 1,
@@ -9868,7 +9850,7 @@ mod tests {
             store
                 .put_owned(
                     format!("h{id}"),
-                    OwnedRecord {
+                    TitleCopy {
                         request: req,
                         origin: Origin::Fetched,
                         added_at: 1,
@@ -9929,7 +9911,7 @@ mod tests {
             store
                 .put_owned(
                     format!("h{id}"),
-                    OwnedRecord {
+                    TitleCopy {
                         request: req,
                         origin: Origin::Fetched,
                         added_at: 1,
@@ -10012,7 +9994,7 @@ mod tests {
 
     #[test]
     fn needs_attention_flags_settled_copies_of_unknown_or_unchecked_quality() {
-        let rec = |status: OwnedStatus, quality: Option<QualitySummary>| OwnedRecord {
+        let rec = |status: OwnedStatus, quality: Option<QualitySummary>| TitleCopy {
             request: movie_req(),
             origin: Origin::AddedDirectly,
             added_at: 1,
@@ -10052,7 +10034,7 @@ mod tests {
     #[tokio::test]
     async fn best_owned_quality_keeps_an_unknown_copys_resolution_as_a_floor() {
         let store = mem_store().await;
-        let rec = |resolution: u16, tier: i64, score: i64| OwnedRecord {
+        let rec = |resolution: u16, tier: i64, score: i64| TitleCopy {
             request: movie_req(),
             origin: Origin::Fetched,
             added_at: 1,
@@ -10126,7 +10108,7 @@ mod tests {
     #[tokio::test]
     async fn best_owned_quality_picks_best_copy_known_before_unknown() {
         let store = mem_store().await;
-        let rec = |tier: i64, score: i64| OwnedRecord {
+        let rec = |tier: i64, score: i64| TitleCopy {
             request: movie_req(),
             origin: Origin::Fetched,
             added_at: 1,
@@ -10321,7 +10303,7 @@ mod tests {
         app: AppState,
         tmdb: u64,
         owned_hashes: Vec<String>,
-        rec: OwnedRecord,
+        rec: TitleCopy,
         owned_2160_hash: String,
         cand_1080_hash: String,
     }
@@ -10347,7 +10329,7 @@ mod tests {
         store
             .put_owned(
                 owned_2160_hash.clone(),
-                OwnedRecord {
+                TitleCopy {
                     request: movie_req(),
                     origin: Origin::Fetched,
                     added_at: 1,
@@ -10571,9 +10553,9 @@ mod tests {
     async fn floor_fixture(
         cand: RawCandidate,
         file: &str,
-    ) -> (AppState, Arc<std::sync::Mutex<Vec<String>>>, OwnedRecord) {
+    ) -> (AppState, Arc<std::sync::Mutex<Vec<String>>>, TitleCopy) {
         let store = mem_store().await;
-        let rec = |q: QualitySummary| OwnedRecord {
+        let rec = |q: QualitySummary| TitleCopy {
             request: movie_req(),
             origin: Origin::Fetched,
             added_at: 1,
@@ -10776,7 +10758,7 @@ mod tests {
         store
             .put_owned(
                 owned_hash.clone(),
-                OwnedRecord {
+                TitleCopy {
                     request: movie_req_for(TMDB, "tt0137523"),
                     origin: Origin::Fetched,
                     added_at: 1,
@@ -10948,7 +10930,7 @@ mod tests {
         store
             .put_owned(
                 owned_hash.clone(),
-                OwnedRecord {
+                TitleCopy {
                     request: movie_req_for(TMDB, "tt0137523"),
                     origin: Origin::Fetched,
                     added_at: 1,
@@ -11117,7 +11099,7 @@ mod tests {
         store
             .put_owned(
                 owned.clone(),
-                OwnedRecord {
+                TitleCopy {
                     request: movie_req_for(TMDB, "tt0133093"),
                     origin: Origin::Fetched,
                     added_at: 1,
@@ -11331,7 +11313,7 @@ mod tests {
             store
                 .put_owned(
                     "hold".into(),
-                    OwnedRecord {
+                    TitleCopy {
                         request: movie_req(),
                         origin: Origin::AddedDirectly, // pre-existing mirror copy
                         added_at: 1,
@@ -11408,7 +11390,7 @@ mod tests {
             store
                 .put_owned(
                     "hold".into(),
-                    OwnedRecord {
+                    TitleCopy {
                         request: movie_req(),
                         origin: Origin::AddedDirectly,
                         added_at: 1,
@@ -11476,7 +11458,7 @@ mod tests {
         let path = "M (2020)/M.2020.2160p.UHD.BluRay.REMUX.mkv";
         for allow_downgrade in [false, true] {
             let store = mem_store().await;
-            let hold = OwnedRecord {
+            let hold = TitleCopy {
                 request: movie_req(),
                 origin: Origin::AddedDirectly,
                 added_at: 1,
@@ -11540,7 +11522,7 @@ mod tests {
 
     #[test]
     fn season_owned_quality_includes_packs_and_ranks_unknown_lowest() {
-        let rec = |provides: Vec<(u32, u32)>, quality: Option<QualitySummary>| OwnedRecord {
+        let rec = |provides: Vec<(u32, u32)>, quality: Option<QualitySummary>| TitleCopy {
             request: movie_req(),
             origin: Origin::AddedDirectly,
             added_at: 1,
@@ -11914,7 +11896,7 @@ mod tests {
 
     #[test]
     fn season_has_scatter_requires_two_in_season_records() {
-        let rec = |provides: Vec<(u32, u32)>| OwnedRecord {
+        let rec = |provides: Vec<(u32, u32)>| TitleCopy {
             request: movie_req(),
             origin: Origin::AddedDirectly,
             added_at: 1,
@@ -11968,8 +11950,8 @@ mod tests {
         }
     }
     /// An owned per-episode record (a single `(season, episode)` in `provides`), Series kind.
-    fn ep_record(season: u32, episode: u32, q: QualitySummary) -> OwnedRecord {
-        OwnedRecord {
+    fn ep_record(season: u32, episode: u32, q: QualitySummary) -> TitleCopy {
+        TitleCopy {
             request: AcquireRequest {
                 imdb_id: "tt9".into(),
                 tmdb_id: SHOW_TMDB,
@@ -12071,7 +12053,7 @@ mod tests {
             .await
             .unwrap();
     }
-    fn owned_two() -> Vec<(String, OwnedRecord)> {
+    fn owned_two() -> Vec<(String, TitleCopy)> {
         vec![
             ("e1".to_string(), ep_record(1, 1, q1080_web())),
             ("e2".to_string(), ep_record(1, 2, q1080_web())),
@@ -12082,7 +12064,7 @@ mod tests {
     }
     /// `owned`, with the record each of its torrents has in `app`'s store, as [`show_copies`]
     /// returns them: what a test hands [`consolidate_show_seasons`].
-    async fn copies_of(app: &AppState, owned: &[(String, OwnedRecord)]) -> ShowCopies {
+    async fn copies_of(app: &AppState, owned: &[(String, TitleCopy)]) -> ShowCopies {
         let mut records = std::collections::HashMap::new();
         for (hash, _) in owned {
             if let Some(record) = app.store.get_torrent(hash.clone()).await {
@@ -12746,7 +12728,7 @@ mod tests {
         // Same rule on the movie path: the staged REMUX is deleted when its record can't be written,
         // and the title is deferred with its current copy untouched.
         let (store, switch) = fail_after_arm_store();
-        let hold = OwnedRecord {
+        let hold = TitleCopy {
             request: movie_req(),
             origin: Origin::Fetched,
             added_at: 1,
@@ -12878,7 +12860,7 @@ mod tests {
         let store = mem_store().await;
         // The residue a partial repoint leaves: two scattered singletons still owned + the pack owned.
         seed_two_scattered_episodes(&store).await;
-        let pack = OwnedRecord {
+        let pack = TitleCopy {
             provides: vec![(1, 1), (1, 2)],
             ..ep_record(1, 1, q1080_bluray())
         };
@@ -13251,7 +13233,7 @@ mod tests {
         store
             .put_owned(
                 "p1080".into(),
-                OwnedRecord {
+                TitleCopy {
                     provides: vec![(1, 1), (1, 2)],
                     ..ep_record(1, 1, unknown_tier_1080)
                 },
@@ -13343,7 +13325,7 @@ mod tests {
     async fn show_harness_pack_2160_no_candidate() -> ShowUpgradeHarness {
         let store = mem_store().await;
         let pack_hash = "pack2160".to_string();
-        let rec = OwnedRecord {
+        let rec = TitleCopy {
             request: AcquireRequest {
                 imdb_id: "tt9".into(),
                 tmdb_id: SHOW_TMDB,
@@ -13457,7 +13439,7 @@ mod tests {
         description: &str,
     ) -> ShowUpgradeHarness {
         let pack_hash = "pack2160".to_string();
-        let rec = OwnedRecord {
+        let rec = TitleCopy {
             request: AcquireRequest {
                 imdb_id: "tt9".into(),
                 tmdb_id: SHOW_TMDB,
@@ -13870,7 +13852,7 @@ mod tests {
         // keeps its better single; and the replacement's `provides` lists E4 too, so
         // `monitor_episodes` never acquires a duplicate of it.
         let store = mem_store().await;
-        let pack = OwnedRecord {
+        let pack = TitleCopy {
             provides: vec![(1, 1), (1, 2), (1, 3)],
             ..ep_record(1, 1, q2160_remux())
         };
@@ -14438,7 +14420,7 @@ mod tests {
             .put_owned(single_hash.clone(), ep_record(1, 1, q720_web()))
             .await
             .unwrap();
-        let pack_rec = OwnedRecord {
+        let pack_rec = TitleCopy {
             request: AcquireRequest {
                 imdb_id: "tt9".into(),
                 tmdb_id: SHOW_TMDB,
@@ -15145,7 +15127,7 @@ mod tests {
             }),
         ] {
             let h = show_harness_singleton_720_ep().await;
-            let rec = OwnedRecord {
+            let rec = TitleCopy {
                 quality: current.clone(),
                 ..ep_record(1, 1, q720_web())
             };
@@ -15197,7 +15179,7 @@ mod tests {
                 .store
                 .put_owned(
                     h.old_720_hash.clone(),
-                    OwnedRecord {
+                    TitleCopy {
                         quality: single.clone(),
                         ..ep_record(1, 1, q720_web())
                     },
@@ -15209,7 +15191,7 @@ mod tests {
                 .store
                 .put_owned(
                     pack.clone(),
-                    OwnedRecord {
+                    TitleCopy {
                         provides: vec![(1, 1), (1, 2)],
                         ..ep_record(1, 1, q1080_bluray())
                     },
@@ -15301,7 +15283,7 @@ mod tests {
         f.store
             .put_owned(
                 PACK.into(),
-                OwnedRecord {
+                TitleCopy {
                     quality: None,
                     ..pack
                 },
@@ -15652,7 +15634,7 @@ mod tests {
         // and the over-ceiling pack intact for a retry) rather than log a false "pack corrected".
         let store = mem_store().await;
         let pack_hash = "pack2160".to_string();
-        let rec = OwnedRecord {
+        let rec = TitleCopy {
             request: AcquireRequest {
                 imdb_id: "tt9".into(),
                 tmdb_id: SHOW_TMDB,
@@ -16092,7 +16074,7 @@ mod tests {
             }
             group_hashes.push(h);
         }
-        let pack_rec = OwnedRecord {
+        let pack_rec = TitleCopy {
             provides: pack_provides.iter().map(|e| (1, *e)).collect(),
             ..ep_record(1, pack_provides[0], pack_q)
         };
@@ -17038,7 +17020,7 @@ mod tests {
     /// slots.
     async fn assert_consolidation_of_a_pack(case: &str, files: Vec<(String, u64)>, adopted: bool) {
         let store = mem_store().await;
-        let owned: Vec<(String, OwnedRecord)> = (1..=2u32)
+        let owned: Vec<(String, TitleCopy)> = (1..=2u32)
             .map(|e| (format!("e{e}"), ep_record(1, e, q1080_bluray())))
             .collect();
         for (e, (hash, rec)) in (1u32..).zip(&owned) {
@@ -18056,7 +18038,7 @@ mod tests {
     async fn an_unread_pack_added_directly_is_left_alone_until_its_files_are_read() {
         // A record added directly that holds `episodes` of the show at `quality`, its files unread.
         let unread = |episodes: Vec<(u32, u32)>, quality: QualitySummary| {
-            crate::torrents::TorrentRecord::single_title(&OwnedRecord {
+            crate::torrents::TorrentRecord::single_title(&TitleCopy {
                 origin: Origin::AddedDirectly,
                 provides: episodes.clone(),
                 ..ep_record(episodes[0].0, episodes[0].1, quality)
@@ -18793,7 +18775,7 @@ mod tests {
         // already-pruned P1 as coverage and delete P2 too, losing E3/E4.
         let store = mem_store().await;
         for (h, e) in [("p1", 1u32), ("p2", 2)] {
-            let rec = OwnedRecord {
+            let rec = TitleCopy {
                 provides: PACK_E1_E4.to_vec(),
                 ..ep_record(1, 1, q_sd_web_unverified())
             };
@@ -19242,7 +19224,7 @@ mod tests {
     /// The observable show state: owned hashes (sorted) and each episode slot's hash.
     async fn show_state(store: &Store, episodes: u32) -> (Vec<String>, Vec<String>) {
         let mut owned: Vec<String> = store
-            .all_owned()
+            .all_copies()
             .await
             .into_iter()
             .filter(|(_, r)| r.request.tmdb_id == SHOW_TMDB)
@@ -21305,7 +21287,7 @@ mod tests {
             store
                 .put_owned(
                     "hold".into(),
-                    OwnedRecord {
+                    TitleCopy {
                         request: movie_req(),
                         origin: Origin::AddedDirectly,
                         added_at: 1,
@@ -21379,7 +21361,7 @@ mod tests {
             store
                 .put_owned(
                     hash.into(),
-                    OwnedRecord {
+                    TitleCopy {
                         request: movie_req(),
                         origin: Origin::AddedDirectly,
                         added_at: 1,
@@ -21428,7 +21410,7 @@ mod tests {
             store
                 .put_owned(
                     hash.into(),
-                    OwnedRecord {
+                    TitleCopy {
                         request: movie_req(),
                         origin: Origin::AddedDirectly,
                         added_at: 1,
@@ -21498,7 +21480,7 @@ mod tests {
             store
                 .put_owned(
                     "hold".into(),
-                    OwnedRecord {
+                    TitleCopy {
                         request: movie_req(),
                         origin: Origin::AddedDirectly,
                         added_at: 1,
@@ -21767,8 +21749,8 @@ mod tests {
 
     /// An owned record of another title (the same infohash recorded twice, e.g. a misidentified
     /// pack) whose torrent has left the account.
-    async fn own_under_another_title(store: &Store, hash: &str) -> OwnedRecord {
-        let rec = OwnedRecord {
+    async fn own_under_another_title(store: &Store, hash: &str) -> TitleCopy {
+        let rec = TitleCopy {
             request: movie_req_for(4242, "tt4242"),
             origin: Origin::Fetched,
             added_at: 1,
@@ -22006,7 +21988,7 @@ mod tests {
         store
             .put_owned(
                 format!("h{tmdb_id}{suffix}"),
-                OwnedRecord {
+                TitleCopy {
                     request: req,
                     origin: Origin::Fetched,
                     added_at: 1,

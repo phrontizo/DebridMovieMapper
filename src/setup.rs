@@ -940,8 +940,8 @@ pub async fn confirm(
 pub(crate) mod test_support {
     use super::{DraftUser, SetupDraft, SetupStep};
     use crate::scraper::MediaKind;
-    use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus, Store};
-    use crate::torrents::Origin;
+    use crate::store::{AcquireRequest, OwnedStatus, Store};
+    use crate::torrents::{Origin, TitleCopy};
     use crate::users::Role;
     use crate::vfs::{MediaMetadata, MediaType};
 
@@ -982,12 +982,12 @@ pub(crate) mod test_support {
     }
 
     /// An owned record of a title, identified as "Owned <id>" (2001).
-    pub(crate) fn owned(media_type: MediaType, tmdb_id: u64, origin: Origin) -> OwnedRecord {
+    pub(crate) fn owned(media_type: MediaType, tmdb_id: u64, origin: Origin) -> TitleCopy {
         let kind = match media_type {
             MediaType::Movie => MediaKind::Movie,
             MediaType::Show => MediaKind::Series,
         };
-        OwnedRecord {
+        TitleCopy {
             request: AcquireRequest {
                 imdb_id: String::new(),
                 tmdb_id,

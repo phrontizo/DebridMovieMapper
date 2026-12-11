@@ -18,7 +18,7 @@ use crate::store::{AcquireRequest, OwnedStatus};
 use crate::torrents::{
     FetchedFor, FileRecord, Files, HeldTitle, Origin, Placed, Placement, TitleRef, TorrentRecord,
 };
-use crate::vfs::{self, MediaMetadata, MediaType};
+use crate::vfs::{self, MediaMetadata};
 
 /// An `owned_hashes` row as version 9 wrote it. A row that does not decode as one is not carried
 /// over, since version 9 could not read it either.
@@ -78,7 +78,7 @@ impl Provenance {
 /// of whose files is placed on an episode. Such a torrent is a copy of unknown coverage (rule 42),
 /// which version 9 gave the quality of its largest file, so its files beside the show take
 /// `quality`. Rule 12 asks the scan to read a show's files the same way.
-pub fn place_by_v9_reading(
+pub(crate) fn place_by_v9_reading(
     info: &TorrentInfo,
     title: &HeldTitle,
     quality: Option<&QualitySummary>,
@@ -167,7 +167,7 @@ fn beside_title(kind: MediaKind, tmdb_id: u64) -> Placement {
 /// ([`place_by_v9_reading`]). The title has the identification's name, year and TMDB id, and no
 /// IMDB id or languages; the torrent holds it when it lists a video file (rule 5). An
 /// identification with no TMDB id gives no title, and each file is a copy of nothing.
-pub fn placed_as_v9(info: &TorrentInfo, metadata: &MediaMetadata) -> Placed {
+pub(crate) fn placed_as_v9(info: &TorrentInfo, metadata: &MediaMetadata) -> Placed {
     let Some(title) = held_title_of(metadata) else {
         let files = vfs::emittable_video_files(info)
             .into_iter()
@@ -195,12 +195,9 @@ pub fn placed_as_v9(info: &TorrentInfo, metadata: &MediaMetadata) -> Placed {
 /// The title a stored identification names, as a record holds it: its name, year and TMDB id, with
 /// no IMDB id or languages, which an identification does not hold. `None` for an identification
 /// with no TMDB id.
-pub fn held_title_of(metadata: &MediaMetadata) -> Option<HeldTitle> {
+pub(crate) fn held_title_of(metadata: &MediaMetadata) -> Option<HeldTitle> {
     Some(HeldTitle {
-        kind: match metadata.media_type {
-            MediaType::Movie => MediaKind::Movie,
-            MediaType::Show => MediaKind::Series,
-        },
+        kind: MediaKind::from(&metadata.media_type),
         tmdb_id: vfs::tmdb_id_of(metadata)?,
         title: metadata.title.clone(),
         year: metadata.year.clone(),
@@ -214,7 +211,7 @@ pub fn held_title_of(metadata: &MediaMetadata) -> Option<HeldTitle> {
 /// it (the selected ones) is a video of feature length ([`FEATURE_MIN_BYTES`]). The conversion's
 /// own test, on purpose, so that a later change to the scan cannot change how an old database is
 /// read.
-pub fn holds_several_films(info: &TorrentInfo) -> bool {
+pub(crate) fn holds_several_films(info: &TorrentInfo) -> bool {
     info.files
         .iter()
         .filter(|f| f.selected == 1 && vfs::is_video_file(&f.path) && f.bytes >= FEATURE_MIN_BYTES)
@@ -234,7 +231,7 @@ pub fn holds_several_films(info: &TorrentInfo) -> bool {
 /// Its files are placed from `info` with the row's quality ([`place_by_v9_reading`]), and stay
 /// unread with the row's `provides` and quality when `info` is `None`, lists no video file that can
 /// be shown, or holds several films for a film's row.
-pub fn convert_owned(
+pub(crate) fn convert_owned(
     row: &Value,
     has_authoritative_row: bool,
     info: Option<&TorrentInfo>,
@@ -288,7 +285,7 @@ fn files_can_be_placed(info: &TorrentInfo, kind: MediaKind) -> bool {
 /// [`placed_as_v9`], and takes the time it is converted, as the account mirror records a torrent
 /// when it adopts it. It is shown only, and counts for nothing, when the identification has a TMDB
 /// id; the scan will make it count once it finds the hash is not blacklisted.
-pub fn carry_unowned(info: &TorrentInfo, metadata: &MediaMetadata) -> TorrentRecord {
+pub(crate) fn carry_unowned(info: &TorrentInfo, metadata: &MediaMetadata) -> TorrentRecord {
     let Placed { titles, files } = placed_as_v9(info, metadata);
     TorrentRecord {
         origin: Origin::AddedDirectly,
@@ -303,13 +300,13 @@ pub fn carry_unowned(info: &TorrentInfo, metadata: &MediaMetadata) -> TorrentRec
 
 /// Rule 51: the path of the file `rec` places as the film `tmdb_id`, which the film's `selection`
 /// slot names. `None` when it places none, as while its files are unread.
-pub fn film_slot_path(rec: &TorrentRecord, tmdb_id: u64) -> Option<String> {
+pub(crate) fn film_slot_path(rec: &TorrentRecord, tmdb_id: u64) -> Option<String> {
     rec.film_copy(tmdb_id).map(|f| f.path.clone())
 }
 
 /// Rule 53: a `watchlist` row whose origin is `Trakt`, with the origin `Setup`. `None` for any other
 /// row, which stays as it is.
-pub fn convert_list_entry(row: &Value) -> Option<Value> {
+pub(crate) fn convert_list_entry(row: &Value) -> Option<Value> {
     if row.get("origin")?.as_str()? != "Trakt" {
         return None;
     }
@@ -319,7 +316,7 @@ pub fn convert_list_entry(row: &Value) -> Option<Value> {
 }
 
 /// Rule 54: whether a `blacklist` row is a `MoviePack` rejection.
-pub fn is_movie_pack_row(row: &Value) -> bool {
+pub(crate) fn is_movie_pack_row(row: &Value) -> bool {
     row.get("reason").and_then(Value::as_str) == Some("MoviePack")
 }
 
@@ -328,7 +325,7 @@ pub fn is_movie_pack_row(row: &Value) -> bool {
 /// state is kept as it was. `None` for a state version 9 could not read: one that is not an
 /// object, whose `waiting` is not a list, or with an item that is not an object or whose provenance
 /// does not decode.
-pub fn convert_move(state: &Value) -> Option<Value> {
+pub(crate) fn convert_move(state: &Value) -> Option<Value> {
     let mut state = state.clone();
     if let Some(waiting) = state.as_object_mut()?.get_mut("waiting") {
         for item in waiting.as_array_mut()? {
@@ -346,8 +343,9 @@ pub fn convert_move(state: &Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::OwnedRecord;
     use crate::torrents::fixtures::{beside, episode_file, film_file, unplaced};
+    use crate::torrents::TitleCopy;
+    use crate::vfs::MediaType;
     use serde_json::json;
 
     const GB: u64 = 1_000_000_000;
@@ -694,7 +692,7 @@ mod tests {
         })
     }
 
-    fn view_fields(view: &OwnedRecord) -> Value {
+    fn view_fields(view: &TitleCopy) -> Value {
         json!({
             "request": view.request,
             "provides": view.provides,

@@ -257,7 +257,7 @@ pub fn debrid_change(
 /// Whether [`debrid_change`] reads the new token's listing for a token of `new_provider`, the
 /// record's identity being `stored` and its debrid values `old`: with no account stored, when `old`
 /// names `new_provider` or none (a name this build does not know reads as none). Only then does the
-/// caller list the new token's account (`Connections::library_in`); otherwise `Store::has_owned`
+/// caller list the new token's account (`Connections::library_in`); otherwise `Store::has_torrents`
 /// tells an empty library from one that holds a copy, and `debrid_change` reads no more of it.
 pub fn listing_decides(
     stored: &Identity,

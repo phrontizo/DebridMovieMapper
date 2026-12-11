@@ -17,8 +17,8 @@ use crate::app_state::AppState;
 use crate::error::AppError;
 use crate::keeping::TitleKey;
 use crate::settings::{DebridSettings, Settings};
-use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus, Store};
-use crate::torrents::{Origin, TorrentRecord};
+use crate::store::{AcquireRequest, OwnedStatus, Store};
+use crate::torrents::{Origin, TitleCopy, TorrentRecord};
 use crate::vfs::MediaType;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -153,7 +153,7 @@ impl MoveItem {
     pub fn record_to_write(&self) -> TorrentRecord {
         match &self.record {
             Some(record) => record.clone(),
-            None => TorrentRecord::single_title(&OwnedRecord {
+            None => TorrentRecord::single_title(&TitleCopy {
                 request: self.request.clone(),
                 origin: self.origin,
                 added_at: 0,
@@ -362,7 +362,7 @@ pub async fn waiting_hashes(store: &Store) -> Result<Vec<String>, AppError> {
 /// old one, would carry the waiting releases with it, so it is a move to confirm. A read that
 /// fails is the error.
 pub async fn holds_copies(store: &Store) -> Result<bool, AppError> {
-    Ok(store.has_owned().await? || !waiting_hashes(store).await?.is_empty())
+    Ok(store.has_torrents().await? || !waiting_hashes(store).await?.is_empty())
 }
 
 /// Whether `record` already names the provider of `debrid` and the account `account`: then a token
@@ -1096,7 +1096,7 @@ mod tests {
     }
 
     /// The records of torrents that each hold the one title of an owned record, files unread.
-    fn single_titles(owned: Vec<(&str, OwnedRecord)>) -> Vec<(String, TorrentRecord)> {
+    fn single_titles(owned: Vec<(&str, TitleCopy)>) -> Vec<(String, TorrentRecord)> {
         owned
             .into_iter()
             .map(|(hash, rec)| (hash.to_string(), TorrentRecord::single_title(&rec)))
@@ -1110,9 +1110,9 @@ mod tests {
         tmdb_id: u64,
         episode: Option<u32>,
         provides: &[(u32, u32)],
-    ) -> OwnedRecord {
+    ) -> TitleCopy {
         let media_type = crate::tasks::media_type_of(kind);
-        OwnedRecord {
+        TitleCopy {
             request: AcquireRequest {
                 imdb_id: format!("tt{tmdb_id:07}"),
                 tmdb_id,
@@ -1150,7 +1150,7 @@ mod tests {
             unverified: true,
             ..Default::default()
         };
-        let first = OwnedRecord {
+        let first = TitleCopy {
             quality: Some(quality.clone()),
             ..owned(MediaKind::Movie, 1, None, &[])
         };
@@ -1672,7 +1672,7 @@ mod tests {
             .unwrap();
 
         assert!(
-            !store.has_owned().await.unwrap(),
+            !store.has_torrents().await.unwrap(),
             "the old copies are forgotten"
         );
         let state = load_state(&store).await.unwrap().unwrap();
@@ -1765,7 +1765,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(!store.has_owned().await.unwrap());
+        assert!(!store.has_torrents().await.unwrap());
         let state = load_state(&store).await.unwrap().unwrap();
         assert!(state.waiting.is_empty());
         assert_eq!(
@@ -1790,7 +1790,7 @@ mod tests {
             ),
             format!(
                 "{:?} {:?}",
-                app.store.all_owned().await,
+                app.store.all_copies().await,
                 app.store.raw_ui_setting_row(MOVE_KEY)
             ),
         )
@@ -1879,7 +1879,7 @@ mod tests {
         let held = app.connections.provider.get().unwrap();
         assert!(!Arc::ptr_eq(&held, old), "the holder holds the new client");
         assert_eq!(held.name(), "torbox");
-        assert!(!store.has_owned().await.unwrap());
+        assert!(!store.has_torrents().await.unwrap());
         assert_eq!(app.connections.account_changes(), 1);
     }
 
@@ -2249,7 +2249,7 @@ mod tests {
             store.load_all_matches().await.is_empty(),
             "nothing identified after the switch"
         );
-        assert!(!store.has_owned().await.unwrap());
+        assert!(!store.has_torrents().await.unwrap());
         assert_eq!(
             old.calls(),
             1,
@@ -2913,7 +2913,7 @@ mod tests {
         assert_eq!(run_once(&app).await, 1);
 
         let coming_in: Vec<(String, u64, OwnedStatus)> = store
-            .all_owned()
+            .all_copies()
             .await
             .into_iter()
             .map(|(hash, copy)| (hash, copy.request.tmdb_id, copy.status))
@@ -3085,7 +3085,7 @@ mod tests {
         let recorded = store.get_torrent("aaaa".into()).await.unwrap();
         assert_eq!(
             recorded,
-            TorrentRecord::single_title(&OwnedRecord {
+            TorrentRecord::single_title(&TitleCopy {
                 request: earlier.request.clone(),
                 origin: Origin::AddedDirectly,
                 added_at: recorded.added_at,
@@ -3417,7 +3417,7 @@ mod tests {
                 episode_file("/Show.S01E01.1080p.mkv", 900_000_000, 5, &[(1, 1)]),
                 episode_file("/Show.S01E02.1080p.mkv", 900_000_000, 5, &[(1, 2)]),
             ]),
-            ..TorrentRecord::single_title(&OwnedRecord {
+            ..TorrentRecord::single_title(&TitleCopy {
                 origin: Origin::AddedDirectly,
                 ..owned(MediaKind::Series, 5, None, &[])
             })

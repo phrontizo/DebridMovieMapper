@@ -6,10 +6,11 @@ use crate::app_state::AppState;
 use crate::error::AppError;
 use crate::keeping::{self, StaysWith, TitleKey};
 use crate::release::{quality_rank, QualitySummary};
-use crate::store::{title_of_miss_slot, ListSnapshot, OwnedRecord, OwnedStatus};
+use crate::store::{title_of_miss_slot, ListSnapshot, OwnedStatus};
 use crate::tasks::media_type_of;
 use crate::titles::TitleRecord;
 use crate::tmdb_client::{NextEpisode, ShowStatus};
+use crate::torrents::TitleCopy;
 use crate::users::UserRecord;
 use crate::vfs::MediaType;
 use crate::wanted::is_regular_episode;
@@ -953,7 +954,7 @@ async fn read_library(
 
     // Each title's copies, by hash: a torrent of several titles gives a copy of each of them
     // (`TorrentRecord::copy_of`), with that title's own quality.
-    let mut copies_of: BTreeMap<TitleKey, Vec<(String, OwnedRecord)>> = BTreeMap::new();
+    let mut copies_of: BTreeMap<TitleKey, Vec<(String, TitleCopy)>> = BTreeMap::new();
     for (hash, rec) in &torrents {
         for title in &rec.titles {
             if let Some(copy) = rec.copy_of(title.kind, title.tmdb_id) {
@@ -991,7 +992,7 @@ async fn read_library(
     let keys: BTreeSet<(MediaType, u64)> = copies_of.keys().chain(listed.keys()).cloned().collect();
     let mut titles = Vec::with_capacity(keys.len());
     for key in keys {
-        let copies: &[(String, OwnedRecord)] =
+        let copies: &[(String, TitleCopy)] =
             copies_of.get(&key).map(Vec::as_slice).unwrap_or_default();
         let record = records.get(&key).filter(|r| !r.title.trim().is_empty());
         let identified = copies
@@ -1317,8 +1318,8 @@ pub(crate) mod test_support {
         format!("{n:040x}")
     }
 
-    pub(crate) fn record(media_type: MediaType, id: u64, status: OwnedStatus) -> OwnedRecord {
-        OwnedRecord {
+    pub(crate) fn record(media_type: MediaType, id: u64, status: OwnedStatus) -> TitleCopy {
+        TitleCopy {
             request: AcquireRequest {
                 imdb_id: String::new(),
                 tmdb_id: id,

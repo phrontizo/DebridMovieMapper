@@ -6,9 +6,9 @@ use crate::provider::DebridProvider;
 use crate::rd_client::Torrent;
 use crate::repair::RepairManager;
 use crate::scraper::MediaKind;
-use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus, Store};
+use crate::store::{AcquireRequest, OwnedStatus, Store};
 use crate::tmdb_client::TmdbClient;
-use crate::torrents::{Files, HeldTitle, Origin, Placed, TorrentRecord};
+use crate::torrents::{Files, HeldTitle, Origin, Placed, TitleCopy, TorrentRecord};
 use crate::vfs::{DebridVfs, MediaMetadata, MediaType, ShownTorrent};
 use crate::wanted::Lister;
 use futures_util::StreamExt;
@@ -1514,7 +1514,7 @@ async fn scan_tick(
     // entirely. Without this, a `Verified` record of a deleted/lapsed torrent added directly is
     // never cleaned (dedup and observe ignore an absent mirror record, and the lifecycle removes
     // only a title nobody lists), so the `torrents` table grows unbounded
-    // over the deployment's lifetime — slowing every O(all_owned) hot path (same rationale as the
+    // over the deployment's lifetime — slowing every O(all_copies) hot path (same rationale as the
     // blacklist / upgrade-cursor prunes above). Store-only cleanup: the torrent is already gone, so
     // there is nothing to delete and no active stream to interrupt. The first trusted listing on
     // or after the prune tick (`maintenance_due`) notes the absent records; the next trusted
@@ -1565,7 +1565,7 @@ async fn scan_tick(
         }
         // Title details and posters for the UI, for every owned and listed title.
         let mut titles: Vec<(MediaType, u64)> = store
-            .all_owned()
+            .all_copies()
             .await
             .into_iter()
             .map(|(_, r)| (media_type_of(r.request.kind), r.request.tmdb_id))
@@ -1814,12 +1814,9 @@ async fn update_vfs(
 
 // ── account mirror, dedup and the watchlist lifecycle ───────────────────────
 
-/// Map the scraper's `MediaKind` to the VFS `MediaType` (explicit Movie↔Movie / Series↔Show).
+/// Map the scraper's `MediaKind` to the VFS `MediaType` ([`MediaType::from`]).
 pub(crate) fn media_type_of(kind: MediaKind) -> MediaType {
-    match kind {
-        MediaKind::Movie => MediaType::Movie,
-        MediaKind::Series => MediaType::Show,
-    }
+    MediaType::from(kind)
 }
 
 /// The quality of `file`, a video file of `info`, as a copy that has no scraped release to snapshot
@@ -2127,10 +2124,10 @@ async fn reap_absent_mirror_owned(
     for h in &to_reap {
         // Only count a record as reaped once it is ACTUALLY gone — log (don't swallow via `let _`) a
         // transient store error so a reported reap count can't overstate what happened.
-        // `forget_owned` drops the record and its slots in one transaction, so a failure leaves
+        // `forget_torrent` drops the record and its slots in one transaction, so a failure leaves
         // both: the next daily prune tick notes the record again, and the trusted listing after
         // that confirms it.
-        match store.forget_owned(h.clone()).await {
+        match store.forget_torrent(h.clone()).await {
             Ok(_) => reaped += 1,
             Err(e) => warn!(
                 "reap: failed to remove absent-mirror owned record {} ({}); retried after the next daily prune tick",
@@ -2306,10 +2303,10 @@ pub(crate) async fn record_mirror_owned(
         .iter()
         .map(|(hash, rec)| (hash.as_str(), rec))
         .collect();
-    let all_owned = crate::torrents::copies(&records);
+    let all_copies = crate::torrents::copies(&records);
     // The titles in the library when the pass began, and then also those it has reported, so a
     // title is reported at most once and never for another copy of something already owned.
-    let mut known_titles: std::collections::HashSet<(MediaType, u64)> = all_owned
+    let mut known_titles: std::collections::HashSet<(MediaType, u64)> = all_copies
         .iter()
         .map(|(_, rec)| (media_type_of(rec.request.kind), rec.request.tmdb_id))
         .collect();
@@ -2375,10 +2372,10 @@ pub(crate) async fn record_mirror_owned(
         let mut reaped = 0;
         for h in &phantoms {
             // Count only records ACTUALLY removed; log (don't swallow) a transient store error so the
-            // reaped count can't overstate what happened (retried next tick). `forget_owned` drops the
+            // reaped count can't overstate what happened (retried next tick). `forget_torrent` drops the
             // record and its slots in one transaction, so a failure leaves no slot serving the
             // blacklisted torrent with no record behind it.
-            match store.forget_owned(h.to_string()).await {
+            match store.forget_torrent(h.to_string()).await {
                 Ok(_) => reaped += 1,
                 Err(e) => warn!(
                     "mirror: failed to reap phantom owned record {} ({}); will retry",
@@ -2417,7 +2414,7 @@ pub(crate) async fn record_mirror_owned(
             && unread_and_empty
             && fileless.contains(&h.to_ascii_lowercase())
         {
-            match store.forget_owned(h.clone()).await {
+            match store.forget_torrent(h.clone()).await {
                 Ok(_) => info!(
                     "mirror: dropped the record of {}: its torrent lists no video file",
                     h
@@ -2781,23 +2778,23 @@ pub(crate) struct RecordCoverage {
     pub episodes: Vec<(u32, u32)>,
 }
 
-/// Test only: every copy the store holds ([`Store::all_owned`]: one per title a counting record
+/// Test only: every copy the store holds ([`Store::all_copies`]: one per title a counting record
 /// holds), grouped by its title through [`group_owned`], with a read that fails read as none.
 #[cfg(test)]
 pub(crate) async fn group_owned_by_tmdb(
     store: &Store,
 ) -> std::collections::BTreeMap<(MediaType, u64), OwnedGroup> {
-    group_owned(&store.all_owned().await)
+    group_owned(&store.all_copies().await)
 }
 
-/// Every copy ([`Store::try_all_owned`]: one per title a counting record holds) grouped by its
+/// Every copy ([`Store::try_all_copies`]: one per title a counting record holds) grouped by its
 /// title through [`group_owned`]; fails when the owned records cannot be read. The episode monitor
 /// uses it, since an unread library taken for an empty one would make every aired episode look
 /// unowned.
 pub(crate) async fn try_group_owned_by_tmdb(
     store: &Store,
 ) -> Result<std::collections::BTreeMap<(MediaType, u64), OwnedGroup>, AppError> {
-    Ok(group_owned(&store.try_all_owned().await?))
+    Ok(group_owned(&store.try_all_copies().await?))
 }
 
 /// Copies already read, as `(hash, copy)`, grouped by title into an [`OwnedGroup`] each, so the
@@ -2805,7 +2802,7 @@ pub(crate) async fn try_group_owned_by_tmdb(
 /// one read of the records with it, the upgrade pass those of its own, and first-start setup those
 /// of its snapshot (`Store::setup_snapshot`).
 pub(crate) fn group_owned(
-    records: &[(String, OwnedRecord)],
+    records: &[(String, TitleCopy)],
 ) -> std::collections::BTreeMap<(MediaType, u64), OwnedGroup> {
     use std::collections::BTreeMap;
     let mut owned_by: BTreeMap<(MediaType, u64), OwnedGroup> = BTreeMap::new();
@@ -5285,7 +5282,8 @@ mod tests {
     #[tokio::test]
     async fn group_owned_uses_provides_for_episode_set() {
         use crate::scraper::MediaKind;
-        use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus, Store};
+        use crate::store::{AcquireRequest, OwnedStatus, Store};
+        use crate::torrents::TitleCopy;
         use crate::vfs::{MediaMetadata, MediaType};
         let store = Store::in_memory();
         // A single season-pack hash acquired via an S01E01 request, but `provides` records the WHOLE
@@ -5308,7 +5306,7 @@ mod tests {
         store
             .put_owned(
                 "pack".into(),
-                OwnedRecord {
+                TitleCopy {
                     request: req,
                     origin: Origin::Fetched,
                     added_at: 1,
@@ -7014,7 +7012,8 @@ mod tests {
     #[tokio::test]
     async fn record_mirror_owned_adds_owned_records_and_preserves_engine() {
         use crate::scraper::MediaKind;
-        use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus, Store};
+        use crate::store::{AcquireRequest, OwnedStatus, Store};
+        use crate::torrents::TitleCopy;
         use crate::vfs::{MediaMetadata, MediaType};
         let store = Store::in_memory();
         // Offline TMDB (404) → external_imdb_id fails → empty imdb (record still written, just not
@@ -7025,7 +7024,7 @@ mod tests {
         store
             .put_owned(
                 "eng".into(),
-                OwnedRecord {
+                TitleCopy {
                     request: AcquireRequest {
                         imdb_id: "tt1".into(),
                         tmdb_id: 27205,
@@ -7338,7 +7337,7 @@ mod tests {
         use crate::provider::MockProvider;
         let store = Store::in_memory();
         let tmdb = Arc::new(TmdbClient::offline().await);
-        let rec = OwnedRecord {
+        let rec = TitleCopy {
             request: AcquireRequest {
                 imdb_id: "tt0133093".into(),
                 ..reaper_rec(603, Origin::AddedDirectly).request
@@ -7532,9 +7531,9 @@ mod tests {
         );
     }
 
-    /// Minimal `Verified` movie `OwnedRecord` with the given origin, for the reaper tests.
-    fn reaper_rec(tmdb: u64, origin: Origin) -> OwnedRecord {
-        OwnedRecord {
+    /// Minimal `Verified` movie `TitleCopy` with the given origin, for the reaper tests.
+    fn reaper_rec(tmdb: u64, origin: Origin) -> TitleCopy {
+        TitleCopy {
             request: AcquireRequest {
                 imdb_id: String::new(),
                 tmdb_id: tmdb,
@@ -7767,9 +7766,9 @@ mod tests {
         tmdb: u64,
         provides: Vec<(u32, u32)>,
         score: Option<i64>,
-    ) -> OwnedRecord {
+    ) -> TitleCopy {
         use crate::vfs::MediaMetadata;
-        OwnedRecord {
+        TitleCopy {
             request: AcquireRequest {
                 imdb_id: String::new(),
                 tmdb_id: tmdb,
@@ -10421,7 +10420,8 @@ mod reconcile_wanted_tests {
     use super::test_support::{list, title_with_imdb, watched};
     use super::*;
     use crate::provider::MockProvider;
-    use crate::store::{OwnedRecord, OwnedStatus};
+    use crate::store::OwnedStatus;
+    use crate::torrents::TitleCopy;
     use crate::watchlist::{EntryOrigin, ListChange, ListEntry};
     use std::sync::Arc;
 
@@ -10429,8 +10429,8 @@ mod reconcile_wanted_tests {
         Store::in_memory()
     }
 
-    fn owned_record(tmdb_id: u64, kind: MediaKind, origin: Origin) -> OwnedRecord {
-        OwnedRecord {
+    fn owned_record(tmdb_id: u64, kind: MediaKind, origin: Origin) -> TitleCopy {
+        TitleCopy {
             request: AcquireRequest {
                 imdb_id: String::new(),
                 tmdb_id,
@@ -11267,7 +11267,7 @@ mod reconcile_wanted_tests {
             "a suspect empty listing plans neither a re-acquire nor a removal"
         );
 
-        store.remove_matches(vec!["t1".into()]).await.unwrap();
+        store.remove_infos(vec!["t1".into()]).await.unwrap();
         let ops = plan_reconcile_ops(&store, &[], 10_000_000, 604_800)
             .await
             .unwrap();
@@ -11453,7 +11453,7 @@ mod reconcile_wanted_tests {
     /// one S02E01 record of the given status (absent from the listing).
     async fn show_with_absent_single(single_status: OwnedStatus) -> OwnedGroup {
         let store = mem_store();
-        let rec = |provides: Vec<(u32, u32)>, status: OwnedStatus| OwnedRecord {
+        let rec = |provides: Vec<(u32, u32)>, status: OwnedStatus| TitleCopy {
             status,
             provides,
             ..owned_record(100, MediaKind::Series, Origin::Fetched)
@@ -11595,7 +11595,7 @@ mod reconcile_wanted_tests {
         store
             .put_owned(
                 "hpack".into(),
-                OwnedRecord {
+                TitleCopy {
                     status: OwnedStatus::Verified,
                     ..owned_record(100, MediaKind::Series, mirror())
                 },
@@ -11693,7 +11693,8 @@ mod reconcile_wanted_tests {
     #[tokio::test]
     async fn execute_remove_drops_owned_and_selection() {
         use crate::scraper::MediaKind;
-        use crate::store::{movie_slot, OwnedRecord, OwnedStatus, SelectionEntry};
+        use crate::store::{movie_slot, OwnedStatus, SelectionEntry};
+        use crate::torrents::TitleCopy;
         use crate::vfs::{MediaMetadata, MediaType};
         let store = mem_store();
         let req = AcquireRequest {
@@ -11714,7 +11715,7 @@ mod reconcile_wanted_tests {
         store
             .put_owned(
                 "h1".into(),
-                OwnedRecord {
+                TitleCopy {
                     request: req,
                     origin: Origin::Fetched,
                     added_at: 1,
@@ -13933,8 +13934,8 @@ mod monitor_episodes_tests {
         imdb_id: &str,
         origin: Origin,
         provides: Vec<(u32, u32)>,
-    ) -> crate::store::OwnedRecord {
-        crate::store::OwnedRecord {
+    ) -> TitleCopy {
+        TitleCopy {
             request: crate::store::AcquireRequest {
                 imdb_id: imdb_id.into(),
                 tmdb_id,
@@ -15418,9 +15419,8 @@ mod dedup_owned_tests {
     use crate::provider::{DebridProvider, MockProvider};
     use crate::rd_client::Torrent;
     use crate::scraper::MediaKind;
-    use crate::store::{
-        movie_slot, AcquireRequest, OwnedRecord, OwnedStatus, SelectionEntry, Store,
-    };
+    use crate::store::{movie_slot, AcquireRequest, OwnedStatus, SelectionEntry, Store};
+    use crate::torrents::TitleCopy;
     use crate::vfs::{MediaMetadata, MediaType};
     use std::sync::Arc;
 
@@ -15437,8 +15437,8 @@ mod dedup_owned_tests {
         super::test_support::test_app(store, provider, None, remove_dupes).await
     }
 
-    fn movie_owned(tmdb: u64, score: i64) -> OwnedRecord {
-        OwnedRecord {
+    fn movie_owned(tmdb: u64, score: i64) -> TitleCopy {
+        TitleCopy {
             request: AcquireRequest {
                 imdb_id: String::new(),
                 tmdb_id: tmdb,
@@ -15470,7 +15470,7 @@ mod dedup_owned_tests {
 
     /// The record of a torrent that holds `owned`'s one film, its files read as the scan reads
     /// them: the one file [`servable`] lists, placed on the film with `owned`'s quality.
-    fn read(owned: OwnedRecord) -> crate::torrents::TorrentRecord {
+    fn read(owned: TitleCopy) -> crate::torrents::TorrentRecord {
         use crate::torrents::{FileRecord, Files, Placement, TorrentRecord};
         TorrentRecord {
             files: Files::Read(vec![FileRecord {
@@ -16278,8 +16278,8 @@ mod scan_tick_tests {
     use crate::provider::MockProvider;
     use crate::rd_client::{TorrentFile, TorrentInfo};
     use crate::scraper::MediaKind;
-    use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus};
-    use crate::torrents::Origin;
+    use crate::store::{AcquireRequest, OwnedStatus};
+    use crate::torrents::{Origin, TitleCopy};
     use crate::vfs::{MediaMetadata, MediaType};
     use std::collections::VecDeque;
     use std::sync::Mutex;
@@ -16386,7 +16386,7 @@ mod scan_tick_tests {
     async fn a_scan_tick_observes_under_the_configuration_it_started_with() {
         let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
         let store = Store::in_memory();
-        let pending = OwnedRecord {
+        let pending = TitleCopy {
             added_at: crate::now_unix_secs() - 300,
             ..movie_record(1, OwnedStatus::Pending, 1080)
         };
@@ -16612,8 +16612,8 @@ mod scan_tick_tests {
         }
     }
 
-    fn movie_record(tmdb: u64, status: OwnedStatus, resolution: u16) -> OwnedRecord {
-        OwnedRecord {
+    fn movie_record(tmdb: u64, status: OwnedStatus, resolution: u16) -> TitleCopy {
+        TitleCopy {
             request: AcquireRequest {
                 imdb_id: "tt0000001".into(),
                 tmdb_id: tmdb,
@@ -16643,7 +16643,7 @@ mod scan_tick_tests {
     /// `movie_record`'s quality at that resolution.
     fn read_films(copies: &[(u64, u16, &str)]) -> crate::torrents::TorrentRecord {
         use crate::torrents::{FileRecord, Files, HeldTitle, Placement, TorrentRecord};
-        let views: Vec<OwnedRecord> = copies
+        let views: Vec<TitleCopy> = copies
             .iter()
             .map(|&(tmdb, resolution, _)| movie_record(tmdb, OwnedStatus::Verified, resolution))
             .collect();
@@ -20104,7 +20104,7 @@ mod scan_tick_tests {
         done(scan_tick(&app, &mut state, &mut shutdown).await);
 
         let mut qualities: Vec<(u64, Option<(u16, i64)>)> = store
-            .all_owned()
+            .all_copies()
             .await
             .into_iter()
             .map(|(_, copy)| {
@@ -20157,7 +20157,7 @@ mod scan_tick_tests {
             )]
         );
         assert!(store.get_owned("hhome".into()).await.is_none());
-        assert!(store.all_owned().await.is_empty());
+        assert!(store.all_copies().await.is_empty());
         assert!(list_entries(&store).await.is_empty());
         let fallback = crate::identification::fallback_metadata(&home);
         let top = match fallback.media_type {
@@ -20220,7 +20220,7 @@ mod scan_tick_tests {
                 )]
             );
             assert!(store.get_owned("hback".into()).await.is_none());
-            assert!(store.all_owned().await.is_empty());
+            assert!(store.all_copies().await.is_empty());
             assert!(list_entries(&store).await.is_empty());
             let movies = folders(&app, "Movies").await;
             assert!(
@@ -20369,7 +20369,7 @@ mod scan_tick_tests {
         store
             .put_owned(
                 "hfetch".into(),
-                OwnedRecord {
+                TitleCopy {
                     request: req.clone(),
                     origin: Origin::Fetched,
                     added_at: crate::now_unix_secs(),
@@ -20426,7 +20426,7 @@ mod scan_tick_tests {
         store
             .put_owned(
                 "hpack".into(),
-                OwnedRecord {
+                TitleCopy {
                     request: AcquireRequest {
                         imdb_id: "tt9999911".into(),
                         tmdb_id: 11,
@@ -20487,7 +20487,7 @@ mod scan_tick_tests {
     async fn a_tick_places_unread_records_before_the_selection_planners_read_them() {
         let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
         let store = Store::in_memory();
-        let pack = |resolution: u16| OwnedRecord {
+        let pack = |resolution: u16| TitleCopy {
             request: AcquireRequest {
                 imdb_id: "tt9999911".into(),
                 tmdb_id: 11,

@@ -1545,7 +1545,7 @@ mod tests {
         assert_eq!(stored.debrid.token.as_deref(), Some("tok-other"));
         assert_eq!(stored.identity.debrid_account.as_deref(), Some("7340002"));
         assert!(
-            !f.store.has_owned().await.unwrap(),
+            !f.store.has_torrents().await.unwrap(),
             "the old copy is forgotten"
         );
         let noted = crate::account_move::load_state(&f.store).await.unwrap();
@@ -1598,7 +1598,7 @@ mod tests {
             f.store.raw_ui_setting_row(crate::settings::SETTINGS_KEY),
             before
         );
-        assert!(f.store.has_owned().await.unwrap());
+        assert!(f.store.has_torrents().await.unwrap());
         assert_eq!(stored_draft(&f.store).await, d);
         assert_eq!(f.app.connections.account_changes(), 0);
     }

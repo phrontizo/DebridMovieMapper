@@ -1,6 +1,8 @@
 # `vfs.rs`
 
 In-memory virtual filesystem: creates `Movies/`+`Shows/` hierarchy with media files and NFO metadata.
+`MediaType` has the one conversion from the scraper's `MediaKind`, `MediaType::from`: a movie is a film and a series is a show.
+`MediaKind::from(&media_type)` is the one conversion back.
 The tree is built from each video file's placement (rules 17 to 21 of the design `docs/superpowers/specs/2026-12-08-torrent-holds-files-design.md`).
 `build_placed` takes a `ShownTorrent` for each torrent: its listing entry, the titles it holds with its placed files (`torrents::Placed`), and a fallback name.
 The build reads only the placements of the files the listing shows, so a placement whose file is no longer listed plays no part.

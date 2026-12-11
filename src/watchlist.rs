@@ -1234,9 +1234,9 @@ mod tests {
     // ── maintain_lists and direct adds ───────────────────────────────────
 
     use crate::scraper::MediaKind;
-    use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus};
+    use crate::store::{AcquireRequest, OwnedStatus};
     use crate::tasks::test_support::finish_setup;
-    use crate::torrents::Origin;
+    use crate::torrents::{Origin, TitleCopy};
     use crate::vfs::MediaMetadata;
     use crate::watch_state::WatchUpdate;
 
@@ -1261,7 +1261,7 @@ mod tests {
                 external_id: Some(format!("tmdb:{tmdb_id}")),
             },
         };
-        let rec = OwnedRecord {
+        let rec = TitleCopy {
             request,
             origin: Origin::AddedDirectly,
             added_at: 1,

@@ -3,7 +3,7 @@
 The rows of a version 9 database read as version 10 records.
 The functions take the stored JSON, and the `TorrentInfo` and `MediaMetadata` of a stored identification, and return what version 10 keeps.
 They touch no table, and only `carry_unowned` reads the clock.
-The schema step from version 9 to version 10 (`Store::convert_v9`, `store.md`) calls them, and the store's `put_matches` and `replace_match` call `carry_unowned` for a torrent that has no record.
+The schema step from version 9 to version 10 (`Store::convert_v9`, `store.md`) calls them, and the store's `put_matches` calls `carry_unowned` for a torrent that has no record.
 The tree reads each identification the scan pairs with a listing through `placed_as_v9` (`vfs.md`).
 The rule numbers are those of the design `docs/superpowers/specs/2026-12-08-torrent-holds-files-design.md`.
 

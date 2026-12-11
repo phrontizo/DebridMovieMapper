@@ -203,7 +203,7 @@ The upgrade pass also fetches nothing while the leaving times cannot be read.
 The reap reads only its own title's leaving time, and when that cannot be read it still replaces the copy of a title some user lists; it fetches nothing for a title nobody lists, or when the lists cannot be read either.
 While a leaving time cannot be read the reconcile job fetches nothing, since its list rules fail first, but the episode monitor, which plans without consulting the leaving times, still fetches a listed show's missing episodes.
 
-The list rules, dedup, the upgrade engine and setup treat a copy with `Manual` provenance (legacy records only) like any other copy.
+A copy version 9 recorded with `Manual` provenance became one added directly at the step to schema v10, and has no protection of its own.
 
 ### Titles added to the library directly
 

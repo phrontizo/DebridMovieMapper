@@ -64,9 +64,9 @@ Each module has a page under `docs/modules/`, named after it.
 | `jellyfin_move.rs` | The move to another Jellyfin server, and writing the stored watch state to a new server |
 | `ui/` | The web UI under `/ui` |
 | `jellyfin_client.rs` | Optional Jellyfin client |
-| `torrents.rs` | `TorrentRecord`: a torrent's record, the placements of its files and the view of it as one title's copy; `Origin` |
+| `torrents.rs` | `TorrentRecord`: a torrent's record, the placements of its files and the view of it as one title's copy, `TitleCopy`; `Origin` |
 | `schema_v10.rs` | The rows of a version 9 database read as torrent records, list entries and an account move of version 10, for the schema step |
-| `store.rs` | `Store`: redb tables, schema v10 and migrations, the records of torrents and the per-title calls over them, typed accessors |
+| `store.rs` | `Store`: redb tables, schema v10 and migrations, the records of torrents and the copies they give (`all_copies`), typed accessors |
 | `error.rs` | `AppError` (`thiserror`) |
 | `mapper.rs` | Library root, `now_unix_secs()` |
 | `test_log.rs`, `test_loopback.rs` | Test-only log capture and loopback HTTP server |

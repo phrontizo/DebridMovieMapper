@@ -31,10 +31,10 @@ use crate::release::QualitySummary;
 use crate::scraper::{MediaKind, Scraper, TorrentioScraper};
 use crate::settings::Settings;
 use crate::setup::SetupStep;
-use crate::store::{movie_slot, AcquireRequest, OwnedRecord, OwnedStatus, Store};
+use crate::store::{movie_slot, AcquireRequest, OwnedStatus, Store};
 use crate::titles::{utc_date, TitleRecord, TITLE_DETAILS_VERSION};
 use crate::tmdb_client::{LastSeason, NextEpisode, ShowStatus, TmdbClient};
-use crate::torrents::Origin;
+use crate::torrents::{Origin, TitleCopy};
 use crate::ui::test_support::{person, put_draft, session};
 use crate::ui::{is_ui_path, UiService};
 use crate::users::{Role, UserRecord};
@@ -1025,7 +1025,7 @@ async fn hold(store: &Store, title: (MediaType, u64), name: &str, copy: Copy, no
             })
             .collect()
     };
-    let rec = OwnedRecord {
+    let rec = TitleCopy {
         request: AcquireRequest {
             imdb_id: imdb_of(title.1),
             tmdb_id: title.1,

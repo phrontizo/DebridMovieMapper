@@ -6,8 +6,8 @@ use crate::provider::{DebridProvider, FileLocator};
 use crate::rd_client::TorrentInfo;
 use crate::release::{self, ReleaseInfo};
 use crate::scraper::{MediaKind, Scraper};
-use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus, Store};
-use crate::torrents::{listed_file, Files, Origin, TorrentRecord};
+use crate::store::{AcquireRequest, OwnedStatus, Store};
+use crate::torrents::{listed_file, Files, Origin, TitleCopy, TorrentRecord};
 use async_trait::async_trait;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -214,7 +214,11 @@ impl TitleValidator for TmdbTitleValidator {
     }
 
     async fn title_languages(&self, tmdb_id: u64, kind: MediaKind) -> Option<TitleLanguages> {
-        match self.tmdb.details(tmdb_id, media_type_of(kind)).await {
+        match self
+            .tmdb
+            .details(tmdb_id, crate::vfs::MediaType::from(kind))
+            .await
+        {
             Ok(d) => Some(TitleLanguages {
                 original_language: d.original_language,
                 spoken_languages: d.spoken_languages,
@@ -234,14 +238,6 @@ pub(crate) fn torrent_name_of(info: &TorrentInfo) -> &str {
         &info.original_filename
     } else {
         &info.filename
-    }
-}
-
-/// The TMDB media type a request of `kind` names.
-fn media_type_of(kind: MediaKind) -> crate::vfs::MediaType {
-    match kind {
-        MediaKind::Movie => crate::vfs::MediaType::Movie,
-        MediaKind::Series => crate::vfs::MediaType::Show,
     }
 }
 
@@ -265,7 +261,7 @@ fn title_check(
         Identification::Unavailable => return TitleCheck::Unavailable,
     };
     if m.external_id.as_deref() != Some(format!("tmdb:{}", expected).as_str())
-        || m.media_type != media_type_of(kind)
+        || m.media_type != crate::vfs::MediaType::from(kind)
     {
         return TitleCheck::Mismatch;
     }
@@ -458,7 +454,7 @@ fn checked_request(rec: &TorrentRecord) -> Option<(AcquireRequest, bool)> {
         metadata: crate::vfs::MediaMetadata {
             title: String::new(),
             year: None,
-            media_type: media_type_of(fetched_for.kind),
+            media_type: crate::vfs::MediaType::from(fetched_for.kind),
             external_id: Some(format!("tmdb:{}", fetched_for.tmdb_id)),
         },
     };
@@ -584,7 +580,7 @@ fn listed_copy(rec: &TorrentRecord, listed: &HashSet<TitleKey>) -> MovedCheck {
     let Some(title) = rec
         .titles
         .iter()
-        .find(|t| listed.contains(&(media_type_of(t.kind), t.tmdb_id)))
+        .find(|t| listed.contains(&(crate::vfs::MediaType::from(t.kind), t.tmdb_id)))
     else {
         return MovedCheck::Unchecked;
     };
@@ -1268,7 +1264,7 @@ impl AcquisitionEngine {
             // The torrent's record (rule 6): the one title `req` names, as fetched for it, with its
             // files unread, holding the requested episode and the release's quality until the scan
             // places them.
-            let record = TorrentRecord::single_title(&OwnedRecord {
+            let record = TorrentRecord::single_title(&TitleCopy {
                 request: req.clone(),
                 origin: Origin::Fetched,
                 added_at: now,
@@ -2714,7 +2710,7 @@ impl AcquisitionEngine {
         // would take a leaving title for one that is not, and fetch a copy nothing would remove.
         let leaving = if fetched_again_at_once(settling) {
             Some(
-                self.leaving_verdict(media_type_of(req.kind), req.tmdb_id)
+                self.leaving_verdict(crate::vfs::MediaType::from(req.kind), req.tmdb_id)
                     .await,
             )
         } else {
@@ -3580,7 +3576,7 @@ mod tests {
         // One scrape, and nothing added or recorded.
         assert_eq!(scraper.asked(), vec!["tt1".to_string()]);
         assert!(added.lock().unwrap().is_empty());
-        assert!(st.all_owned().await.is_empty());
+        assert!(st.all_copies().await.is_empty());
         assert!(st.all_staging_intents().await.is_empty());
         // A scrape adds nothing, so fetching being off does not stop it.
         engine.set_fetching_enabled(false);
@@ -3814,7 +3810,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "deadhash".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(),
                 origin: Origin::Fetched,
                 added_at: 1,
@@ -3884,7 +3880,7 @@ mod tests {
         for (hash, status, provider_status) in records {
             st.put_owned(
                 hash.into(),
-                OwnedRecord {
+                TitleCopy {
                     request: req(),
                     origin: Origin::Fetched,
                     added_at: 1,
@@ -4057,7 +4053,7 @@ mod tests {
             let st = store();
             st.put_owned(
                 "hbad".into(),
-                OwnedRecord {
+                TitleCopy {
                     request: req(),
                     origin: Origin::Fetched,
                     added_at: 1,
@@ -4121,7 +4117,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "deadhash".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(),
                 origin: Origin::Fetched,
                 added_at: now_secs(),
@@ -4213,7 +4209,7 @@ mod tests {
             };
             st.put_owned(
                 hash.into(),
-                OwnedRecord {
+                TitleCopy {
                     request,
                     origin: Origin::Fetched,
                     added_at: 1,
@@ -4405,7 +4401,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "deadfilm".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(),
                 origin: Origin::Fetched,
                 added_at: 1,
@@ -4467,7 +4463,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "hbad".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(),
                 origin: Origin::Fetched,
                 added_at: 1,
@@ -4541,7 +4537,7 @@ mod tests {
         };
         st.put_owned(
             "h1".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: other,
                 origin: Origin::AddedDirectly,
                 added_at: 1,
@@ -4718,7 +4714,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "h1".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(),
                 origin: Origin::AddedDirectly,
                 added_at: 1,
@@ -4952,7 +4948,7 @@ mod tests {
         other.metadata.external_id = Some("tmdb:999".into());
         st.put_owned(
             "h1".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: other,
                 origin: Origin::Fetched,
                 added_at: now_secs(),
@@ -4986,7 +4982,7 @@ mod tests {
     /// could not fetch this time, since what it read no longer holds.
     #[tokio::test]
     async fn a_lapsed_record_written_again_before_the_claim_is_left_alone() {
-        let lapsed = OwnedRecord {
+        let lapsed = TitleCopy {
             request: req(),
             origin: Origin::AddedDirectly,
             added_at: 1,
@@ -4994,7 +4990,7 @@ mod tests {
             provides: vec![],
             quality: None,
         };
-        let written_again = OwnedRecord {
+        let written_again = TitleCopy {
             added_at: 2,
             ..lapsed.clone()
         };
@@ -5078,7 +5074,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "hgone".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(),
                 origin: Origin::Fetched,
                 added_at: 1,
@@ -5119,7 +5115,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "h2".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(),
                 origin: Origin::Fetched,
                 added_at: 1,
@@ -6098,11 +6094,11 @@ mod tests {
         assert_eq!(out, AcquireOutcome::ProviderBusy);
         assert_eq!(provider.added.lock().unwrap().len(), 1, "one add attempt");
         assert!(st.all_staging_intents().await.is_empty());
-        assert!(st.all_owned().await.is_empty());
+        assert!(st.all_copies().await.is_empty());
     }
 
-    /// An owned record as JSON, to compare whole records (`OwnedRecord` has no `PartialEq`).
-    fn record_json(rec: Option<OwnedRecord>) -> Option<String> {
+    /// An owned record as JSON, to compare whole records (`TitleCopy` has no `PartialEq`).
+    fn record_json(rec: Option<TitleCopy>) -> Option<String> {
         rec.map(|r| serde_json::to_string(&r).unwrap())
     }
 
@@ -6117,7 +6113,7 @@ mod tests {
     async fn acquire_counts_a_young_unlisted_pending_pack_as_in_flight() {
         for (age, in_flight) in [(0, true), (601, false)] {
             let st = store();
-            let pack = OwnedRecord {
+            let pack = TitleCopy {
                 request: series_req_for(1),
                 origin: Origin::Fetched,
                 added_at: now_secs() - age,
@@ -6218,7 +6214,7 @@ mod tests {
     /// is skipped, and the next candidate is added. No staging intent is left open either way.
     #[tokio::test]
     async fn acquire_never_adds_a_candidate_recorded_since_its_scan() {
-        let mirror = OwnedRecord {
+        let mirror = TitleCopy {
             request: req(),
             origin: Origin::AddedDirectly,
             added_at: 1,
@@ -6229,7 +6225,7 @@ mod tests {
         let mut other_title = req();
         other_title.tmdb_id = 99;
         other_title.metadata.external_id = Some("tmdb:99".into());
-        let other = OwnedRecord {
+        let other = TitleCopy {
             request: other_title,
             ..mirror.clone()
         };
@@ -6403,7 +6399,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "h1".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(),
                 origin: Origin::AddedDirectly,
                 added_at: 1,
@@ -6452,7 +6448,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "h_owned".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(),
                 origin: Origin::AddedDirectly,
                 added_at: 1,
@@ -6499,7 +6495,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "h1".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(),
                 origin: Origin::Fetched,
                 added_at: 1,
@@ -6550,7 +6546,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "hB".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(),
                 origin: Origin::Fetched,
                 added_at: 1,
@@ -6618,7 +6614,7 @@ mod tests {
             let st = store();
             st.put_owned(
                 "hold".into(),
-                OwnedRecord {
+                TitleCopy {
                     request: req(),
                     origin,
                     added_at: 1,
@@ -6683,7 +6679,7 @@ mod tests {
         .unwrap();
         st.put_owned(
             "hunread".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(),
                 origin: Origin::Fetched,
                 added_at: 1,
@@ -6713,7 +6709,7 @@ mod tests {
     async fn acquire_keeps_a_young_unlisted_pending_same_slot_record() {
         for (age, kept) in [(0, true), (601, false)] {
             let st = store();
-            let old = OwnedRecord {
+            let old = TitleCopy {
                 request: req(),
                 origin: Origin::Fetched,
                 added_at: now_secs() - age,
@@ -6798,7 +6794,7 @@ mod tests {
         // hB — lapsed singleton for the requested (1,1): the record that must be reaped.
         st.put_owned(
             "hB".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: series_req.clone(),
                 origin: Origin::Fetched,
                 added_at: 1,
@@ -6812,7 +6808,7 @@ mod tests {
         // hOther — lapsed singleton for a DIFFERENT episode (1,2): wrong slot → KEPT.
         st.put_owned(
             "hOther".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: series_req.clone(),
                 origin: Origin::Fetched,
                 added_at: 1,
@@ -6826,7 +6822,7 @@ mod tests {
         // hPack — lapsed PACK covering (1,1) plus another episode: not a singleton → KEPT.
         st.put_owned(
             "hPack".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: series_req.clone(),
                 origin: Origin::Fetched,
                 added_at: 1,
@@ -6838,7 +6834,7 @@ mod tests {
         .await
         .unwrap();
         // hPresent — singleton for the requested (1,1) but STILL PRESENT on the provider → KEPT.
-        let present_singleton = OwnedRecord {
+        let present_singleton = TitleCopy {
             request: series_req.clone(),
             origin: Origin::Fetched,
             added_at: 1,
@@ -6956,7 +6952,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "hpack".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: series_req_for(1),
                 origin: Origin::AddedDirectly,
                 added_at: 1,
@@ -7128,7 +7124,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "h1".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(),
                 origin: Origin::AddedDirectly,
                 added_at: 7,
@@ -7191,7 +7187,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "h1".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(),
                 origin: Origin::AddedDirectly,
                 added_at: now_secs(), // recent ⇒ well within the verify deadline
@@ -7236,7 +7232,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "h1".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(),
                 origin: Origin::AddedDirectly,
                 added_at: 1, // epoch ⇒ far past the verify deadline
@@ -7298,7 +7294,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "h1".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(),
                 origin: Origin::AddedDirectly,
                 added_at: 1, // epoch ⇒ far past the verify deadline
@@ -7355,7 +7351,7 @@ mod tests {
         for h in ["h1", "h2"] {
             st.put_owned(
                 h.into(),
-                OwnedRecord {
+                TitleCopy {
                     request: req(),
                     origin: Origin::AddedDirectly,
                     added_at: now_secs(),
@@ -7435,7 +7431,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "h1".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(),
                 origin: Origin::AddedDirectly,
                 added_at: now_secs(),
@@ -7490,7 +7486,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "h1".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(),
                 origin: Origin::AddedDirectly,
                 added_at: now_secs(),
@@ -7543,7 +7539,7 @@ mod tests {
         };
         st.put_owned(
             "h1".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(),
                 origin: Origin::AddedDirectly,
                 added_at: now_secs(),
@@ -7650,7 +7646,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "h1".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(),
                 origin: Origin::AddedDirectly,
                 added_at: now_secs(),
@@ -7697,7 +7693,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "h1".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(),
                 origin: Origin::AddedDirectly,
                 added_at: now_secs(),
@@ -7745,7 +7741,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "h1".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(),
                 origin: Origin::Fetched,
                 added_at: now_secs(),
@@ -7838,7 +7834,7 @@ mod tests {
         for h in ["h1", "h2"] {
             st.put_owned(
                 h.into(),
-                OwnedRecord {
+                TitleCopy {
                     request: req(),
                     origin: Origin::Fetched,
                     added_at: now_secs(),
@@ -8086,7 +8082,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "h1".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(),
                 origin: Origin::AddedDirectly,
                 added_at: now_secs(),
@@ -8172,7 +8168,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "h1".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(),
                 origin: Origin::AddedDirectly,
                 added_at: now_secs(),
@@ -8210,7 +8206,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "h1".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(),
                 origin: Origin::AddedDirectly,
                 added_at: now_secs(),
@@ -8269,7 +8265,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "hpack".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: episodeless_series_req(),
                 origin: Origin::AddedDirectly,
                 added_at: now_secs(),
@@ -8359,7 +8355,7 @@ mod tests {
         r.imdb_id = String::new(); // mirror torrent, no imdb id
         st.put_owned(
             "h1".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: r,
                 origin: Origin::AddedDirectly,
                 added_at: now_secs(),
@@ -8405,7 +8401,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "h1".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(), // imdb_id = "tt1"
                 origin: Origin::AddedDirectly,
                 added_at: now_secs(),
@@ -8572,7 +8568,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "h1".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(), // imdb tt1 → re-scrapable
                 origin: Origin::Fetched,
                 added_at: now_secs(),
@@ -8643,8 +8639,8 @@ mod tests {
     /// An account-mirror movie record of `req()`'s film: empty provenance, `Verified`, and (unless
     /// the caller sets them) no TMDB languages ever fetched — the mirror writes
     /// `original_language`/`spoken_languages` `None`, and only the upgrade pass backfills them.
-    fn mirror_movie_record(request: AcquireRequest) -> OwnedRecord {
-        OwnedRecord {
+    fn mirror_movie_record(request: AcquireRequest) -> TitleCopy {
+        TitleCopy {
             request,
             origin: Origin::AddedDirectly,
             added_at: now_secs(),
@@ -8657,8 +8653,8 @@ mod tests {
     /// The record of a copy DMM fetched to replace an account-mirror movie of `request`'s film:
     /// `Fetched`, and holding the title as the mirror recorded it, with no TMDB languages until the
     /// upgrade pass backfills them.
-    fn replaced_mirror_movie_record(request: AcquireRequest) -> OwnedRecord {
-        OwnedRecord {
+    fn replaced_mirror_movie_record(request: AcquireRequest) -> TitleCopy {
+        TitleCopy {
             origin: Origin::Fetched,
             ..mirror_movie_record(request)
         }
@@ -8817,7 +8813,7 @@ mod tests {
     #[tokio::test]
     async fn a_refetch_after_a_rejection_is_recorded_as_fetched() {
         let st = store();
-        let brought_over = OwnedRecord {
+        let brought_over = TitleCopy {
             status: OwnedStatus::Pending,
             ..mirror_movie_record(req())
         };
@@ -8902,7 +8898,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "h1".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: AcquireRequest {
                     original_language: None,
                     spoken_languages: Some(vec!["en".into()]),
@@ -9034,7 +9030,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "h1".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(),
                 origin: Origin::Fetched,
                 added_at: now_secs(),
@@ -9192,7 +9188,7 @@ mod tests {
     #[tokio::test]
     async fn a_partly_failed_delete_retries_only_what_is_left() {
         let st = store();
-        let fetched = OwnedRecord {
+        let fetched = TitleCopy {
             origin: Origin::Fetched,
             ..mirror_movie_record(req())
         };
@@ -9254,7 +9250,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "h1".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(),
                 origin: Origin::Fetched,
                 added_at: now_secs(),
@@ -9314,7 +9310,7 @@ mod tests {
     /// WrongTitle strike), so the scan loop drops them from the listing it shows that tick.
     #[tokio::test]
     async fn observe_returns_the_hashes_it_deleted() {
-        let pending = OwnedRecord {
+        let pending = TitleCopy {
             request: req(),
             origin: Origin::Fetched,
             added_at: now_secs(),
@@ -9370,7 +9366,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "h1".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(),
                 origin: Origin::Fetched,
                 added_at: now_secs(),
@@ -9429,7 +9425,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "h1".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(),
                 origin: Origin::Fetched,
                 added_at: now_secs(),
@@ -9470,7 +9466,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "h1".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(),
                 origin: Origin::Fetched,
                 added_at: now_secs(),
@@ -9514,7 +9510,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "h1".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(),
                 origin: Origin::Fetched,
                 added_at: now_secs(),
@@ -9557,7 +9553,7 @@ mod tests {
         // listing is NON-empty (other torrents present) but doesn't contain h1.
         st.put_owned(
             "h1".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(),
                 origin: Origin::AddedDirectly,
                 added_at: 1,
@@ -9597,7 +9593,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "h1".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(),
                 origin: Origin::AddedDirectly,
                 added_at: 1,
@@ -9635,7 +9631,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "h1".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(),
                 origin: Origin::AddedDirectly,
                 added_at: 1,
@@ -9696,7 +9692,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "h1".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(),
                 origin: Origin::AddedDirectly,
                 added_at: 1,
@@ -9741,7 +9737,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "h1".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(),
                 origin: Origin::AddedDirectly,
                 added_at: 1, // ancient — a naive `age > dead_timeout` check would wrongly reap.
@@ -9783,7 +9779,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "h1".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(),
                 origin: Origin::AddedDirectly,
                 added_at: now_secs(),
@@ -9819,7 +9815,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "h1".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(),
                 origin: Origin::AddedDirectly,
                 added_at: now_secs(),
@@ -9896,7 +9892,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "h1".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(),
                 origin: Origin::AddedDirectly,
                 added_at: now_secs(),
@@ -9933,7 +9929,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "h1".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(), // original_language = Some("eng"); prefs.audio = Original
                 origin: Origin::AddedDirectly,
                 added_at: now_secs(),
@@ -9975,7 +9971,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "h1".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: AcquireRequest {
                     original_language: Some("fi".into()),
                     spoken_languages: Some(vec!["en".into(), "fi".into()]),
@@ -10019,7 +10015,7 @@ mod tests {
     async fn seed_pending_with_quality(st: &Store) {
         st.put_owned(
             "h1".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(),
                 origin: Origin::AddedDirectly,
                 added_at: now_secs(),
@@ -10075,7 +10071,7 @@ mod tests {
         request.metadata.title = title.into();
         st.put_owned(
             "hd".into(),
-            OwnedRecord {
+            TitleCopy {
                 request,
                 origin: Origin::Fetched,
                 added_at: now_secs(),
@@ -10324,7 +10320,7 @@ mod tests {
         let st = store();
         st.put_owned(
             "h1".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(),
                 origin: Origin::AddedDirectly,
                 added_at: now_secs(),
@@ -10396,7 +10392,7 @@ mod tests {
         };
         st.put_owned(
             "hp".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: series_req.clone(),
                 origin: Origin::AddedDirectly,
                 added_at: now_secs().saturating_sub(10), // older than the (0s) dead-timeout
@@ -10474,7 +10470,7 @@ mod tests {
         };
         st.put_owned(
             "hp".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: series_req.clone(),
                 origin: Origin::AddedDirectly,
                 added_at: now_secs(), // fresh — well within the 600s dead-timeout
@@ -10539,7 +10535,7 @@ mod tests {
     /// The record `acquire` writes for the set `hset` fetched for Part II (rule 6): `Pending`,
     /// added now, its files unread with `quality`.
     fn set_fetched_for_part_two(quality: Option<release::QualitySummary>) -> TorrentRecord {
-        TorrentRecord::single_title(&OwnedRecord {
+        TorrentRecord::single_title(&TitleCopy {
             request: part_two_req(),
             origin: Origin::Fetched,
             added_at: now_secs(),
@@ -11026,7 +11022,7 @@ mod tests {
         ] {
             st.put_owned(
                 hash.into(),
-                OwnedRecord {
+                TitleCopy {
                     request: pack_request.clone(),
                     origin: Origin::AddedDirectly,
                     added_at: now_secs(),
@@ -11187,7 +11183,7 @@ mod tests {
             .unwrap();
         st.put_torrent(
             "hsingle".into(),
-            TorrentRecord::single_title(&OwnedRecord {
+            TorrentRecord::single_title(&TitleCopy {
                 request: part_two_req(),
                 origin: Origin::Fetched,
                 added_at: 1,
@@ -11785,7 +11781,7 @@ mod tests {
         request.season = Some(season);
         st.put_owned(
             "hp".into(),
-            OwnedRecord {
+            TitleCopy {
                 request,
                 origin: Origin::Fetched,
                 added_at: now_secs() - 3_600,
@@ -11996,7 +11992,7 @@ mod tests {
         request.season = Some(4);
         st.put_owned(
             "hp".into(),
-            OwnedRecord {
+            TitleCopy {
                 request,
                 origin: Origin::Fetched,
                 added_at: now_secs(),
@@ -12100,7 +12096,7 @@ mod tests {
         };
         st.put_owned(
             "hp".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: series_req.clone(),
                 origin: Origin::AddedDirectly,
                 added_at: now_secs(),
@@ -12230,7 +12226,7 @@ mod tests {
         };
         st.put_owned(
             "hsingle".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: AcquireRequest {
                     episode: Some(1),
                     ..base.clone()
@@ -12246,7 +12242,7 @@ mod tests {
         .unwrap();
         st.put_owned(
             "hpack".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: base.clone(),
                 origin: Origin::AddedDirectly,
                 added_at: now_secs(),
@@ -12504,7 +12500,7 @@ mod tests {
         };
         st.put_owned(
             "hsingle".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: AcquireRequest {
                     episode: Some(1),
                     ..base.clone()
@@ -12520,7 +12516,7 @@ mod tests {
         .unwrap();
         st.put_owned(
             "hpack".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: base,
                 origin: Origin::Fetched,
                 added_at: now_secs(),
@@ -12629,7 +12625,7 @@ mod tests {
         st.put_torrent("hold".into(), old).await.unwrap();
         st.put_owned(
             "hpack".into(),
-            OwnedRecord {
+            TitleCopy {
                 request: AcquireRequest {
                     season: Some(1),
                     episode: Some(2),
@@ -12829,7 +12825,7 @@ mod tests {
     async fn seed_owned_with_slot(st: &Store, hash: &str, status: OwnedStatus) {
         st.put_owned(
             hash.into(),
-            OwnedRecord {
+            TitleCopy {
                 request: req(),
                 origin: Origin::Fetched,
                 added_at: 1,
