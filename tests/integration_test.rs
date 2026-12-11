@@ -9,27 +9,34 @@
 //! `metadata.db`. A TMDB search that fails fails the run and is never cached, a torrent cached
 //! as unidentified is identified again, and an identified torrent cached with no streamable video
 //! file has its files looked up again (see [`fetch_and_identify`]).
+//!
+//! The checks then read each torrent as the scan loop shows one it has no record of: its files
+//! placed by `placing::place_torrent`, and the tree built by `DebridVfs::build_placed`, so a live
+//! run checks the tree the service builds (see [`placed_as_the_scan_places`]).
 
 mod common;
 
 use common::{label, token_var, INFO_NOT_FOUND_BACKOFF};
 use debridmoviemapper::error::AppError;
-use debridmoviemapper::identification::identify_torrent;
+use debridmoviemapper::identification::{fallback_metadata, identify_torrent};
+use debridmoviemapper::placing::{place_torrent, Placing};
 use debridmoviemapper::provider::{
     torrent_info_retrying_not_found, DebridProvider, FileLocator, ProviderKind,
 };
 use debridmoviemapper::rd_client::{AddMagnetResponse, Torrent, TorrentFile, TorrentInfo};
+use debridmoviemapper::scraper::MediaKind;
 use debridmoviemapper::store::Store;
-use debridmoviemapper::tmdb_client::track_search_failures;
+use debridmoviemapper::tmdb_client::{track_search_failures, TmdbClient};
+use debridmoviemapper::torrents::{HeldTitle, Placed, Placement};
 use debridmoviemapper::vfs::{
-    is_video_file, DebridVfs, EpisodeNames, MediaMetadata, MediaType, VfsNode,
+    is_video_file, DebridVfs, EpisodeNames, MediaMetadata, MediaType, ShownTorrent, VfsNode,
 };
 use futures_util::FutureExt;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use tokio::sync::OnceCell;
 
@@ -39,10 +46,10 @@ type Identified = Vec<(TorrentInfo, MediaMetadata)>;
 /// The providers the tests run against, each only when its token is set.
 const PROVIDERS: [ProviderKind; 2] = [ProviderKind::RealDebrid, ProviderKind::TorBox];
 
-/// Each provider's identified data, fetched and identified once and reused by every test. `None`
-/// when the provider's token is unset or blank.
-static RD_DATA: OnceCell<Option<Identified>> = OnceCell::const_new();
-static TORBOX_DATA: OnceCell<Option<Identified>> = OnceCell::const_new();
+/// Each provider's torrents as the scan shows them, fetched, identified and placed once and reused
+/// by every test. `None` when the provider's token is unset or blank.
+static RD_DATA: OnceCell<Option<Vec<ShownTorrent>>> = OnceCell::const_new();
+static TORBOX_DATA: OnceCell<Option<Vec<ShownTorrent>>> = OnceCell::const_new();
 
 /// The provider's identification cache. Each provider has its own, since the cache is keyed by
 /// torrent id and the two providers' ids are unrelated.
@@ -54,8 +61,8 @@ fn cache_path(kind: ProviderKind) -> String {
     )
 }
 
-/// The provider's identified data, or `None` when its token is unset or blank.
-async fn identified(kind: ProviderKind) -> Option<&'static Identified> {
+/// The provider's torrents as the scan shows them, or `None` when its token is unset or blank.
+async fn shown(kind: ProviderKind) -> Option<&'static Vec<ShownTorrent>> {
     let cell = match kind {
         ProviderKind::RealDebrid => &RD_DATA,
         ProviderKind::TorBox => &TORBOX_DATA,
@@ -71,24 +78,51 @@ async fn identified(kind: ProviderKind) -> Option<&'static Identified> {
             .ok()
             .and_then(|v| v.parse::<usize>().ok());
 
-        Some(
-            fetch_and_identify(&provider, &store, limit, |info| {
-                let tmdb_client = tmdb_client.clone();
-                async move { track_search_failures(identify_torrent(&info, &tmdb_client)).await }
-            })
-            .await,
-        )
+        let identified = fetch_and_identify(&provider, &store, limit, |info| {
+            let tmdb_client = tmdb_client.clone();
+            async move { track_search_failures(identify_torrent(&info, &tmdb_client)).await }
+        })
+        .await;
+        Some(placed_as_the_scan_places(identified, &tmdb_client).await)
     })
     .await
     .as_ref()
 }
 
-/// Run `check` on the identified data of every provider whose token is set, or say that `test` is
-/// skipped when neither is.
-async fn for_each_provider(test: &str, check: impl Fn(&str, &[(TorrentInfo, MediaMetadata)])) {
+/// Each of the `identified` torrents as the scan loop shows a torrent it has no record of: its
+/// files placed by `placing::place_torrent` with nothing known of them, and the torrent's own name
+/// as its fallback (`identification::fallback_metadata`). Placing searches TMDB afresh on every
+/// run, and a search that fails fails the run, as one does while identifying.
+async fn placed_as_the_scan_places(identified: Identified, tmdb: &TmdbClient) -> Vec<ShownTorrent> {
+    let nothing = Placed {
+        titles: Vec::new(),
+        files: Vec::new(),
+    };
+    let tmdb_down = AtomicBool::new(false);
+    let mut shown = Vec::with_capacity(identified.len());
+    for (info, _) in identified {
+        match place_torrent(&info, None, &nothing, tmdb, &tmdb_down).await {
+            Placing::Done(placed) => shown.push(ShownTorrent {
+                fallback: fallback_metadata(&info),
+                info,
+                placed,
+            }),
+            Placing::TmdbUnavailable => panic!(
+                "A TMDB search failed while placing the files of {} (check TMDB_API_KEY and \
+                 TMDB's status)",
+                info.filename
+            ),
+        }
+    }
+    shown
+}
+
+/// Run `check` on the torrents of every provider whose token is set, as the scan shows them, or
+/// say that `test` is skipped when neither is.
+async fn for_each_provider(test: &str, check: impl Fn(&str, &[ShownTorrent])) {
     let mut ran = false;
     for kind in PROVIDERS {
-        if let Some(data) = identified(kind).await {
+        if let Some(data) = shown(kind).await {
             println!("\n##### {test} on {} #####", label(kind));
             check(label(kind), data);
             ran = true;
@@ -278,15 +312,16 @@ async fn the_account_id_is_stable_across_two_reads() {
 }
 
 /// Test 1: Torrent fetching and TMDB identification only. No VFS, no unrestrict.
-/// Uses the identification cache so repeat runs are fast.
+/// Uses the identification cache so repeat runs are fast. A torrent counts as identified when the
+/// scan places one of its files on a title or beside one.
 #[tokio::test]
 #[ignore]
 async fn test_identification() {
     for_each_provider("test_identification", check_identification).await;
 }
 
-fn check_identification(label: &str, data: &[(TorrentInfo, MediaMetadata)]) {
-    let identified = data.iter().filter(|(_, m)| m.external_id.is_some()).count();
+fn check_identification(label: &str, data: &[ShownTorrent]) {
+    let identified = data.iter().filter(|s| !s.placed.titles.is_empty()).count();
     let unidentified = data.len() - identified;
 
     println!("\n=== Identification Summary ({label}) ===");
@@ -296,8 +331,8 @@ fn check_identification(label: &str, data: &[(TorrentInfo, MediaMetadata)]) {
 
     if unidentified > 0 {
         println!("\nUnidentified torrents:");
-        for (info, _) in data.iter().filter(|(_, m)| m.external_id.is_none()) {
-            println!("  - {}", info.filename);
+        for shown in data.iter().filter(|s| s.placed.titles.is_empty()) {
+            println!("  - {}", shown.info.filename);
         }
     }
 
@@ -319,14 +354,14 @@ async fn test_vfs_structure() {
     for_each_provider("test_vfs_structure", check_vfs_structure).await;
 }
 
-fn check_vfs_structure(label: &str, data: &[(TorrentInfo, MediaMetadata)]) {
+fn check_vfs_structure(label: &str, data: &[ShownTorrent]) {
     assert!(
         !data.is_empty(),
         "[{label}] Need identified torrents to test VFS structure"
     );
 
     println!("Building VFS...");
-    let vfs = DebridVfs::build(data.to_vec(), &debridmoviemapper::vfs::SelectionMap::new());
+    let vfs = build_as_the_scan_does(data, EpisodeNames::Original);
 
     // Root must be a directory
     let children = match &vfs.root {
@@ -392,7 +427,7 @@ async fn test_vfs_completeness() {
     for_each_provider("test_vfs_completeness", check_vfs_completeness).await;
 }
 
-fn check_vfs_completeness(label: &str, data: &[(TorrentInfo, MediaMetadata)]) {
+fn check_vfs_completeness(label: &str, data: &[ShownTorrent]) {
     /// The share of selected video files that may lack a link (a provider-side anomaly; a much
     /// higher share suggests the client mis-parses the links).
     const MAX_UNLINKED_RATE: f64 = 0.20;
@@ -403,8 +438,15 @@ fn check_vfs_completeness(label: &str, data: &[(TorrentInfo, MediaMetadata)]) {
     );
 
     println!("Building VFS...");
-    let vfs = DebridVfs::build(data.to_vec(), &debridmoviemapper::vfs::SelectionMap::new());
-    let report = check_completeness(data, &vfs.root);
+    let vfs = build_as_the_scan_does(data, EpisodeNames::Original);
+    let report = check_completeness(
+        data.iter().map(|shown| {
+            (&shown.info, move |file: &TorrentFile| {
+                placed_group(shown, file)
+            })
+        }),
+        &vfs.root,
+    );
 
     let unlinked_rate = if report.selected_videos > 0 {
         report.unlinked.len() as f64 / report.selected_videos as f64
@@ -461,7 +503,7 @@ fn check_vfs_completeness(label: &str, data: &[(TorrentInfo, MediaMetadata)]) {
 #[ignore]
 async fn test_vfs_canonical_names() {
     for_each_provider("test_vfs_canonical_names", |label, data| {
-        let problems = canonical_name_problems(data);
+        let problems = canonical_name_problems(|names| build_as_the_scan_does(data, names));
         println!(
             "\n=== Canonical names ({label}) === {} problem(s)",
             problems.len()
@@ -474,18 +516,27 @@ async fn test_vfs_canonical_names() {
     .await;
 }
 
-/// What [`test_vfs_canonical_names`] checks, as a list of problems (empty when there are none).
-fn canonical_name_problems(data: &[(TorrentInfo, MediaMetadata)]) -> Vec<String> {
+/// The tree the scan builds from `data` with no managed selection, its episode files named as
+/// `names` says.
+fn build_as_the_scan_does(data: &[ShownTorrent], names: EpisodeNames) -> DebridVfs {
+    DebridVfs::build_placed(
+        data.to_vec(),
+        &debridmoviemapper::vfs::SelectionMap::new(),
+        names,
+    )
+}
+
+/// What [`test_vfs_canonical_names`] checks of the library `build` builds under each naming, as a
+/// list of problems (empty when there are none).
+fn canonical_name_problems(build: impl Fn(EpisodeNames) -> DebridVfs) -> Vec<String> {
     static CODE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)s(\d{1,2})[ ._]?e(\d{1,3})").unwrap());
     static CANONICAL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?:^| - )S(\d{2,})E(\d{2,})(?:-E(\d{2,}))?\.[a-z0-9]+$").unwrap()
     });
     let number = |c: &regex::Captures, i: usize| -> u32 { c[i].parse().unwrap_or(0) };
-    let none = debridmoviemapper::vfs::SelectionMap::new();
-    let original = season_files(&DebridVfs::build(data.to_vec(), &none).root);
-    let canonical =
-        season_files(&DebridVfs::build_with(data.to_vec(), &none, EpisodeNames::Canonical).root);
+    let original = season_files(&build(EpisodeNames::Original).root);
+    let canonical = season_files(&build(EpisodeNames::Canonical).root);
     let mut problems = Vec::new();
     for ((show, season), names) in &original {
         let folder_season: u32 = season.trim_start_matches("Season ").parse().unwrap_or(0);
@@ -570,7 +621,7 @@ struct Completeness {
     missing: Vec<String>,
 }
 
-/// Check the VFS under `root`, built from `data` with no managed selection, against what the build
+/// Check the VFS under `root`, built from `torrents` with no managed selection, against what the build
 /// is meant to show. The build never unrestricts (a file's link is resolved only when it is read),
 /// so a file is left out only by design. With no managed selection the VFS shows:
 /// - for a movie, ONE copy: the largest torrent of the title with a streamable file. The title's
@@ -583,7 +634,17 @@ struct Completeness {
 /// A selected video file with no link at its position among the selected files (Real-Debrid's
 /// selected-file/link-count mismatch) can't be streamed and is left out too; those are counted
 /// separately. Any other streamable file that isn't shown is reported as missing.
-fn check_completeness(data: &[(TorrentInfo, MediaMetadata)], root: &VfsNode) -> Completeness {
+///
+/// Each torrent comes with the title group each of its files sits in: its identification's for a
+/// torrent the build reads whole, [`placed_group`] for one the scan placed. A file in no group is
+/// reported as missing.
+fn check_completeness<'a, G>(
+    torrents: impl IntoIterator<Item = (&'a TorrentInfo, G)>,
+    root: &VfsNode,
+) -> Completeness
+where
+    G: Fn(&TorrentFile) -> Option<MediaMetadata>,
+{
     // (torrent id, file path) of every media file the VFS shows, with the folder it sits in.
     let mut shown_files = HashMap::new();
     collect_locators("", root, &mut shown_files);
@@ -591,29 +652,31 @@ fn check_completeness(data: &[(TorrentInfo, MediaMetadata)], root: &VfsNode) -> 
         shown_files.contains_key(&(info.id.clone(), file.path.clone()))
     };
 
-    // Group the torrents as the build does: by `MediaMetadata`'s Eq/Hash (the external id, else
+    // Group the files as the build does: by `MediaMetadata`'s Eq/Hash (the external id, else
     // title + year), so each group is one folder.
-    let mut groups: HashMap<&MediaMetadata, Vec<&TorrentInfo>> = HashMap::new();
-    for (info, metadata) in data {
-        groups.entry(metadata).or_default().push(info);
+    let mut report = Completeness::default();
+    let mut groups: HashMap<MediaMetadata, Vec<(&TorrentInfo, &TorrentFile)>> = HashMap::new();
+    for (info, group_of) in torrents {
+        let (linked, no_link) = split_by_link(info);
+        report.selected_videos += linked.len() + no_link.len();
+        report.unlinked.extend(
+            no_link
+                .iter()
+                .map(|f| format!("Torrent: {}, File: {}", info.filename, f.path)),
+        );
+        for file in linked {
+            match group_of(file) {
+                Some(group) => groups.entry(group).or_default().push((info, file)),
+                None => report.missing.push(format!(
+                    "{} (torrent: {}) is in no title's folder",
+                    file.path, info.filename
+                )),
+            }
+        }
     }
 
-    let mut report = Completeness {
-        titles: groups.len(),
-        ..Default::default()
-    };
-    for (metadata, torrents) in &groups {
-        let mut streamable: Vec<(&TorrentInfo, &TorrentFile)> = Vec::new();
-        for info in torrents {
-            let (linked, no_link) = split_by_link(info);
-            report.selected_videos += linked.len() + no_link.len();
-            report.unlinked.extend(
-                no_link
-                    .iter()
-                    .map(|f| format!("Torrent: {}, File: {}", info.filename, f.path)),
-            );
-            streamable.extend(linked.into_iter().map(|f| (*info, f)));
-        }
+    report.titles = groups.len();
+    for (metadata, streamable) in &groups {
         let shown_here = streamable.iter().filter(|(i, f)| shown(i, f)).count();
         report.shown += shown_here;
         match metadata.media_type {
@@ -657,6 +720,64 @@ fn check_completeness(data: &[(TorrentInfo, MediaMetadata)], root: &VfsNode) -> 
         }
     }
     report
+}
+
+/// Each of `data`'s torrents with every file in its identification's group, as `DebridVfs::build`
+/// reads a torrent whole: the input [`check_completeness`] takes.
+fn by_identification(
+    data: &[(TorrentInfo, MediaMetadata)],
+) -> impl Iterator<
+    Item = (
+        &TorrentInfo,
+        impl Fn(&TorrentFile) -> Option<MediaMetadata> + '_,
+    ),
+> {
+    data.iter()
+        .map(|(info, metadata)| (info, move |_: &TorrentFile| Some(metadata.clone())))
+}
+
+/// The title group whose folder the scan's tree shows `file` of `shown` in
+/// (`DebridVfs::build_placed`), restated for the same reason as [`split_by_link`]: the title the
+/// file is placed on or beside, when the torrent holds it, and for a file placed on nothing, the
+/// title of the torrent's largest streamable file placed on or beside a title it holds. A torrent
+/// with no such file is shown whole under its fallback. `None` for a file no folder shows.
+fn placed_group(shown: &ShownTorrent, file: &TorrentFile) -> Option<MediaMetadata> {
+    let placement_of = |path: &str| {
+        shown
+            .placed
+            .files
+            .iter()
+            .find(|f| f.path == path)
+            .map(|f| &f.placement)
+    };
+    let held = |placement: &Placement| -> Option<&HeldTitle> {
+        let (kind, tmdb_id) = match placement {
+            Placement::Film { tmdb_id } => (MediaKind::Movie, *tmdb_id),
+            Placement::Episodes { tmdb_id, .. } => (MediaKind::Series, *tmdb_id),
+            Placement::Nothing { beside } => {
+                let title = (*beside)?;
+                (title.kind, title.tmdb_id)
+            }
+        };
+        shown
+            .placed
+            .titles
+            .iter()
+            .find(|t| t.kind == kind && t.tmdb_id == tmdb_id)
+    };
+    let largest = split_by_link(&shown.info)
+        .0
+        .into_iter()
+        .filter_map(|f| Some((f.bytes, held(placement_of(&f.path)?)?)))
+        .max_by_key(|(bytes, _)| *bytes)
+        .map(|(_, title)| title);
+    let Some(largest) = largest else {
+        return Some(shown.fallback.clone());
+    };
+    match placement_of(&file.path)? {
+        Placement::Nothing { beside: None } => Some(largest.metadata()),
+        placement => held(placement).map(HeldTitle::metadata),
+    }
 }
 
 /// The torrent's selected video files, split into the ones the VFS can stream and the ones it
@@ -879,7 +1000,7 @@ fn sample_library() -> Vec<(TorrentInfo, MediaMetadata)> {
 fn completeness_does_not_count_copies_hidden_by_design_as_missing() {
     let data = sample_library();
     let vfs = DebridVfs::build(data.clone(), &debridmoviemapper::vfs::SelectionMap::new());
-    let report = check_completeness(&data, &vfs.root);
+    let report = check_completeness(by_identification(&data), &vfs.root);
     assert!(report.missing.is_empty(), "{report:#?}");
     assert_eq!(report.titles, 3);
     assert_eq!(report.selected_videos, 8);
@@ -905,7 +1026,7 @@ fn completeness_reports_files_the_build_left_out() {
         .cloned()
         .collect();
     let vfs = DebridVfs::build(partial, &debridmoviemapper::vfs::SelectionMap::new());
-    let report = check_completeness(&data, &vfs.root);
+    let report = check_completeness(by_identification(&data), &vfs.root);
     assert_eq!(report.missing.len(), 2, "{report:#?}");
     assert!(
         report.missing.iter().any(|m| m.contains("Some Film")),
@@ -950,7 +1071,7 @@ fn codeless_packs() -> Vec<(TorrentInfo, MediaMetadata)> {
 fn completeness_hides_a_same_named_file_only_within_its_season() {
     let data = codeless_packs();
     let vfs = DebridVfs::build(data.clone(), &debridmoviemapper::vfs::SelectionMap::new());
-    let report = check_completeness(&data, &vfs.root);
+    let report = check_completeness(by_identification(&data), &vfs.root);
     assert!(report.missing.is_empty(), "{report:#?}");
     // Season 1's 01.mkv and 02.mkv, and season 2's 01.mkv.
     assert_eq!(report.shown, 3, "{report:#?}");
@@ -969,7 +1090,7 @@ fn completeness_reports_a_dropped_file_named_like_another_seasons() {
         .cloned()
         .collect();
     let vfs = DebridVfs::build(partial, &debridmoviemapper::vfs::SelectionMap::new());
-    let report = check_completeness(&data, &vfs.root);
+    let report = check_completeness(by_identification(&data), &vfs.root);
     assert_eq!(report.missing.len(), 1, "{report:#?}");
     assert!(
         report.missing[0].contains("Pack.Show.S02/01.mkv"),
@@ -996,7 +1117,11 @@ fn canonical_names_lose_no_episode_of_the_sample_library() {
         ),
         title("Other Show", 70, MediaType::Show),
     ));
-    assert_eq!(canonical_name_problems(&data), Vec::<String>::new());
+    let none = debridmoviemapper::vfs::SelectionMap::new();
+    assert_eq!(
+        canonical_name_problems(|names| DebridVfs::build_with(data.clone(), &none, names)),
+        Vec::<String>::new()
+    );
 }
 
 /// `season_folder` and the build agree on the season folder of each kind of show file name, so the
@@ -1357,14 +1482,14 @@ async fn test_vfs_timestamps_stable() {
     for_each_provider("test_vfs_timestamps_stable", check_vfs_timestamps_stable).await;
 }
 
-fn check_vfs_timestamps_stable(label: &str, data: &[(TorrentInfo, MediaMetadata)]) {
+fn check_vfs_timestamps_stable(label: &str, data: &[ShownTorrent]) {
     assert!(
         !data.is_empty(),
         "[{label}] Need identified torrents to test timestamps"
     );
 
-    let vfs1 = DebridVfs::build(data.to_vec(), &debridmoviemapper::vfs::SelectionMap::new());
-    let vfs2 = DebridVfs::build(data.to_vec(), &debridmoviemapper::vfs::SelectionMap::new());
+    let vfs1 = build_as_the_scan_does(data, EpisodeNames::Original);
+    let vfs2 = build_as_the_scan_does(data, EpisodeNames::Original);
 
     // Timestamps should be populated
     assert!(

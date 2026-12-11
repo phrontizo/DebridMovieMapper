@@ -116,7 +116,8 @@ The first start writes the record whatever it lacks, so after a start that lacke
 
 - `REMOVAL_DELAY_SECS` (default `604800`, a week; `0` is allowed) — how long a title stays in the library after it left its last list.
   `0` removes it at the next reconcile run, once the library is idle.
-  A torrent is removed only whole, and a title that shares one with a title still on a list or in its delay stays with it (`docs/design/watchlists.md`).
+  A torrent is removed only whole, and a title that shares one with a title still on a list or in its delay stays while the torrent does (`docs/design/watchlists.md`).
+  Dedup and the upgrade engine can remove such a set sooner, once each kept title in it has a copy at least as good in another torrent (ruling 28 of the torrent-holds-files plan).
   There is no upper limit; the reconcile core adds the delay with `checked_add` (`wanted::removal_due`), so a value too large to add is never due.
 - `FETCH_BUDGET_PER_RUN` (default `60`, minimum `1`) — the most searches, one per movie or episode, that one run of the reconcile job or of the episode monitor starts.
   Titles added in the UI go first, and the rest wait for a later run.
@@ -156,11 +157,12 @@ The first start writes the record whatever it lacks, so after a start that lacke
   A value that is set and is no boolean word seeds `false`, the dry run the builds before fell back to, with a warning that says so; for this variable alone the fallback is not the default.
   Removal is additionally idle-gated (`UPGRADE_IDLE_SECS`, incl. its start-up grace) so it never interrupts an active stream.
   A torrent is removed whole, and only when every film or episode of a kept title that it holds is also served by another torrent at the **same or better quality** (quality first: resolution, then source tier, then checked before unchecked, an untagged axis counting as the lowest; see `docs/modules/tasks.md`).
-  A copy added directly gets no protection, unless its torrent holds a file DMM could not place (rule 31 of the torrent-holds-files design).
-  Only settled (`Verified`) copies whose files DMM has read take part: a `Pending` acquisition is neither removed nor allowed to displace one.
+  A copy added directly gets no protection, unless its torrent holds a file DMM could not place (rule 31 of the torrent-holds-files design) or is a set DMM could not split (ruling 23 of its plan).
+  Only settled (`Verified`) copies whose files DMM has read take part (rule 25): a `Pending` acquisition, or a torrent whose files are unread, is neither removed nor allowed to displace one.
   A torrent that holds a title with a record added within `UPGRADE_IDLE_SECS` (`tasks::fresh_dedup_groups`, e.g. an upgrade stage in flight) is left out of the plan, dry-run log included, until the window passes.
   This flag doesn't govern the scan loop's same-hash duplicate deletion, which is always on (see `docs/modules/tasks.md`).
-  Nor does the dry run keep several copies of a film: an adopted movie upgrade prunes every within-ceiling owned copy of the film (`upgrade::supersede_hashes`), editions and dubs under the same TMDB id included, whatever this flag says.
+  Nor does the dry run keep several copies of a film: an adopted movie upgrade replaces every within-ceiling owned copy of the film (`upgrade::supersede_hashes`), editions and dubs under the same TMDB id included, whatever this flag says.
+  It prunes each torrent that held one unless rule 40 keeps it: a torrent another kept title needs, one added directly that holds a file DMM could not place or is a set DMM could not split, or one added directly whose files are unread unless its listing shows a single film (ruling 26, `upgrade::prunable_after_swap`).
   Only `UPGRADE_INTERVAL_SECS=0` stops that.
 - `ALLOW_RESOLUTION_DOWNGRADE` (default unset/`false`) — when `true`/`1`/`yes`/`on`, the upgrade engine may perform a **corrective downgrade**: when `MAX_RESOLUTION` is lowered below an owned copy, it replaces that above-ceiling copy with a ceiling-conforming CACHED release and prunes the higher-res copy (idle-gated, and only when such a replacement exists — a sole over-ceiling copy with no conforming cached release is kept).
   It applies to engine-acquired copies (acquired under a previously-higher ceiling) and pre-existing account-mirror copies alike: a mirrored over-ceiling file has its real resolution recorded (older mirror records stored `quality: None` and are re-derived from their file names — see `docs/design/account-mirror.md`), so it is **never treated as unknown-lowest quality** — replacing it is always this gated corrective downgrade.

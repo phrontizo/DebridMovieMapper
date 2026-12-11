@@ -22,7 +22,7 @@ use common::{cleanup_added, find_ids_by_hash, with_cleanup, AddedIds, SINTEL_HAS
 use debridmoviemapper::acquire::{
     AcquisitionEngine, HttpProber, Prober, TitleValidator, TmdbTitleValidator,
 };
-use debridmoviemapper::identification::identify_torrent;
+use debridmoviemapper::identification::fallback_metadata;
 use debridmoviemapper::placing::{place_torrent, Placing};
 use debridmoviemapper::provider::{torrent_info_retrying_not_found, DebridProvider, ProviderKind};
 use debridmoviemapper::read_activity::ReadActivity;
@@ -32,7 +32,9 @@ use debridmoviemapper::tasks::{reconcile_wanted, WatchlistRun};
 use debridmoviemapper::tmdb_client::TmdbClient;
 use debridmoviemapper::torrents::{Files, HeldTitle, Placed, Placement, TitleCopy, TorrentRecord};
 use debridmoviemapper::users::{Role, UserRecord};
-use debridmoviemapper::vfs::{DebridVfs, MediaMetadata, MediaType, VfsNode};
+use debridmoviemapper::vfs::{
+    DebridVfs, EpisodeNames, MediaMetadata, MediaType, ShownTorrent, VfsNode,
+};
 use debridmoviemapper::watchlist::{new_entry, EntryOrigin, LeftReason, ListChange};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -128,11 +130,26 @@ async fn lifecycle_steps(
         panic!("[{label}] torrent should appear in get_torrents(): {why}");
     }
 
-    // 5. Appears in the built library (VFS).
-    let metadata = identify_torrent(&info, tmdb).await;
-    let vfs = DebridVfs::build(
-        vec![(info.clone(), metadata)],
+    // 5. Appears in the built library (VFS), as the scan shows a torrent it has no record of: its
+    // files placed with nothing known of them, under its own name while none is placed.
+    let nothing = Placed {
+        titles: Vec::new(),
+        files: Vec::new(),
+    };
+    let tmdb_down = std::sync::atomic::AtomicBool::new(false);
+    let placed = match place_torrent(&info, None, &nothing, tmdb, &tmdb_down).await {
+        Placing::Done(placed) => placed,
+        Placing::TmdbUnavailable => panic!("[{label}] placing Sintel asked TMDB, which failed"),
+    };
+    let shown = ShownTorrent {
+        fallback: fallback_metadata(&info),
+        info: info.clone(),
+        placed,
+    };
+    let vfs = DebridVfs::build_placed(
+        vec![shown],
         &debridmoviemapper::vfs::SelectionMap::new(),
+        EpisodeNames::Original,
     );
     assert!(
         vfs_has_media_file(&vfs.root, ".mp4"),
@@ -298,9 +315,10 @@ async fn run_acquire(kind: ProviderKind, provider_token: String, label: &str) {
             "[{label}] Sintel should verify via observe within the poll window"
         );
 
-        // Build the VFS from the acquired torrent alone, the way the scan loop resolves it (the
-        // engine's authoritative metadata first, filename identification as the fallback), with
-        // the selection map `observe` wrote, and assert it lands under Movies/.
+        // Build the VFS from the acquired torrent alone, the way the scan loop builds it: its files
+        // placed with the request its record was fetched for and what the record holds of them
+        // (`placing::place_torrent`), shown under the title it was fetched for while none is
+        // placed, with the selection map `observe` wrote, and assert it lands under Movies/.
         let selection: debridmoviemapper::vfs::SelectionMap =
             store.all_selection().await.into_iter().collect();
         assert!(
@@ -314,6 +332,19 @@ async fn run_acquire(kind: ProviderKind, provider_token: String, label: &str) {
             .await
             .expect("get_torrents for VFS build");
         record_owned_ids(&store, &torrents, &added, tmdb_id).await;
+        let record = store.get_torrent(hash.clone()).await;
+        let request = record.as_ref().and_then(|rec| {
+            let fetched_for = rec.fetched_for?;
+            Some(rec.copy_of(fetched_for.kind, fetched_for.tmdb_id)?.request)
+        });
+        let known = record
+            .as_ref()
+            .and_then(TorrentRecord::placed)
+            .unwrap_or(Placed {
+                titles: Vec::new(),
+                files: Vec::new(),
+            });
+        let tmdb_down = std::sync::atomic::AtomicBool::new(false);
         let mut acquired = Vec::new();
         for t in torrents
             .iter()
@@ -323,17 +354,28 @@ async fn run_acquire(kind: ProviderKind, provider_token: String, label: &str) {
                 .get_torrent_info(&t.id)
                 .await
                 .expect("get_torrent_info for the acquired torrent");
-            let meta = match fetched_title(&store, &hash).await {
+            let placed =
+                match place_torrent(&info, request.as_ref(), &known, &tmdb, &tmdb_down).await {
+                    Placing::Done(placed) => placed,
+                    Placing::TmdbUnavailable => {
+                        panic!("[{label}] placing Sintel's copy {hash} asked TMDB, which failed")
+                    }
+                };
+            let fallback = match fetched_title(&store, &hash).await {
                 Some(m) => m,
-                None => identify_torrent(&info, &tmdb).await,
+                None => fallback_metadata(&info),
             };
-            acquired.push((info, meta));
+            acquired.push(ShownTorrent {
+                info,
+                placed,
+                fallback,
+            });
         }
         assert!(
             !acquired.is_empty(),
             "[{label}] the acquired torrent {hash} should be listed by the provider"
         );
-        let vfs = DebridVfs::build(acquired, &selection);
+        let vfs = DebridVfs::build_placed(acquired, &selection, EpisodeNames::Original);
         assert!(
             movies_has_torrent(&vfs.root, &hash),
             "[{label}] Sintel ({hash}) should appear under Movies/ after verify"

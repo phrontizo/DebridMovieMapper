@@ -3262,7 +3262,7 @@ mod tests {
         assert!(
             quantum.contains(
                 "It is on no list, but stays: it is part of a set with Skyfall, and leaves when \
-                 that does."
+                 the set does."
             ),
             "{quantum}"
         );
@@ -3270,8 +3270,8 @@ mod tests {
         let dr_no = left_line(&body, "Dr. No").expect("its line");
         assert!(
             dr_no.contains(
-                "It is on no list, but stays: it is part of a set of 3 films, and leaves once \
-                 none of them is on a list."
+                "It is on no list, but stays: it is part of a set of 3 films, and leaves when \
+                 the set does."
             ),
             "{dr_no}"
         );

@@ -28,15 +28,17 @@ For the other titles the torrent held, and for the title it was fetched for once
 **What the library holds already, and sets:** `acquire` fetches nothing for a title that a torrent the library holds already holds, whatever that torrent was fetched for, while it is in the account or still coming in (rule 32 of `docs/superpowers/specs/2026-12-08-torrent-holds-files-design.md`).
 A film is fetched from a release of several films (a set) only once no single-film release is left: none passes the ranking's limits, or each that does was rejected and blacklisted (rule 33).
 A release is taken for a set when its search result names a file inside the torrent whose title differs from the torrent's (`release::search_result_shows_a_set`), or when its whole file list, as the add returns it, holds more than one video of 700 MB or more (rules 35 and 36).
-One found after the add while a single-film release is untried is deleted again, remembered in memory as a set and not blacklisted, and waits as the last resort; one none of whose files is named after the film is never fetched for it.
+One found after the add while a single-film release is untried is deleted again, remembered in memory as a set and not blacklisted on that path, and waits as the last resort; one none of whose files is named after the film is never fetched for it.
 A fetched set selects the listed film's file alone (rule 34), so Real-Debrid holds that file only, while TorBox holds every file and the other films come along.
 A candidate whose torrent is already in the account is never added, whatever its record holds (rule 37), and neither is one the library records for another title, gone or still coming in.
 Nor is one whose record is only shown (rule 7) or holds no title, since such a record can outlive its torrent: the only record a fetch adds a hash under is a lapsed copy of the requested title, which it replaces.
-So the staging sweep, which closes the intent of a hash with any record and deletes nothing, never keeps a fetch's add that was cut off before its record was written.
+So the staging sweep, which closes the intent of a hash with any record and deletes nothing, keeps a fetch's add that was cut off before its record was written only when it re-added a lapsed copy: that torrent stays under the lapsed copy's own record, which `observe` does not check again, and it holds the same files.
+A torrent the sweep does delete gets a removal mark, as one `acquire` deletes does.
 Nothing is added while the listing comes back empty and the scan still holds cached listings (`tasks::listing_is_suspect`, the rule the reconcile job, the episode monitor, the upgrade pass and the account move follow too); once the scan has accepted the account as empty, the copy of a listed title that left it is fetched again.
 A release `acquire` deletes again gets a removal mark, so the account mirror does not take it for one added directly while the listing still shows it.
 `observe` checks a fetched set as it checks any fetched copy, on the listed film's own file, and the film's slot names that file (rule 34).
 A set whose file list came only after the add is judged by `observe` before anything is selected: while a single-film release is untried, it too is deleted again and set aside without a blacklisting, and it gets a removal mark as well.
+A set the scan has placed before `observe` judges it is not judged so: placed without the film it was fetched for, it is rejected as `WrongTitle`, deleted and blacklisted (`docs/modules/acquire.md`).
 
 **Selection inversion:** "which release represents this title/episode" is a persisted `selection` table (slot → `{hash, file_path}`) that `vfs::build` consults on every scan; a slot with no managed selection keeps the pre-SP3 behaviour (for a movie, the streamable torrent that holds the most bytes of it, where a torrent of several titles counts with the film's file and a torrent of one title with its whole size; every distinct file name of an unmanaged show episode, which under canonical episode names is one file per episode).
 
@@ -46,6 +48,8 @@ The staged replacement is recorded as fetched (`Origin::Fetched`), whether it re
 A film whose copy sits in a set is upgraded like any other film, judged on its own file (rule 39), and an upgrade never stages a set (rule 33): a candidate whose search result or an earlier file list shows one is skipped, and one found after the add is deleted again, remembered as a set and not blacklisted.
 After a swap, a torrent that held a replaced copy goes only when no other kept title needs any of its copies and neither rule 31 nor ruling 23 (a set DMM could not split) protects it; otherwise only the slot moves (rule 40).
 A copy serves a title there only as dedup counts it, and every torrent the upgrade pass deletes gets a removal mark, as one `acquire` deletes does.
+Nor does the film pass, the single-episode phase or consolidation stage a release that dedup would remove again: when a torrent the swap would replace stays under rule 40 with a copy dedup ranks at least as high as the release, the release is not staged (ruling 29).
+That covers an unchecked copy of a higher source tier, a corrective downgrade whose copy above the ceiling sits in a set another kept title needs, and a pack of the same rank as singles that all stay.
 A title that only came along in torrents DMM fetched for other titles is not upgraded while nobody lists it (rule 27).
 A pass holds the run gate from before its listing to its end, and ends at its next title while a switch to another debrid account waits for it (`docs/modules/account_move.md`).
 

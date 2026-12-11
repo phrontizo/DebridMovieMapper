@@ -209,18 +209,17 @@ pub(crate) fn in_a_set_line(set: &StaysWith, with: Option<&str>) -> String {
 }
 
 /// The sentence of a title's page and of My watchlist for a title on no list that `set` keeps
-/// (rule 57): "It is on no list, but stays: it is part of a set with Quantum of Solace, and leaves
-/// when that does.", `with` naming the set's one kept title, or, when it is not given, "… a set of
-/// 24 films, and leaves once none of them is on a list."
+/// (rule 57 and ruling 28 of the plan): "It is on no list, but stays: it is part of a set with
+/// Quantum of Solace, and leaves when the set does.", `with` naming the set's one kept title, or,
+/// when it is not given, "… a set of 24 films, and leaves when the set does." The set can go before
+/// its kept titles leave their lists: dedup removes it once DMM holds a copy at least as good of
+/// each of them elsewhere, as an upgrade of one brings about.
 pub(crate) fn in_a_set_sentence(set: &StaysWith, with: Option<&str>) -> String {
-    let (part_of, leaves) = match with {
-        Some(name) => (format!("a set with {name}"), "when that does"),
-        None => (
-            a_set_of(set.titles_in_set, set.all_films),
-            "once none of them is on a list",
-        ),
+    let part_of = match with {
+        Some(name) => format!("a set with {name}"),
+        None => a_set_of(set.titles_in_set, set.all_films),
     };
-    format!("It is on no list, but stays: it is part of {part_of}, and leaves {leaves}.")
+    format!("It is on no list, but stays: it is part of {part_of}, and leaves when the set does.")
 }
 
 /// A card's line for a title on no list whose copy is in a set DMM could not split (ruling 23 of
@@ -1757,17 +1756,17 @@ mod tests {
         assert_eq!(
             in_a_set_sentence(&one, Some("Quantum of Solace")),
             "It is on no list, but stays: it is part of a set with Quantum of Solace, and leaves \
-             when that does."
+             when the set does."
         );
         assert_eq!(
             in_a_set_sentence(&films, None),
-            "It is on no list, but stays: it is part of a set of 24 films, and leaves once none \
-             of them is on a list."
+            "It is on no list, but stays: it is part of a set of 24 films, and leaves when the set \
+             does."
         );
         assert_eq!(
             in_a_set_sentence(&titles, None),
-            "It is on no list, but stays: it is part of a set of 3 titles, and leaves once none \
-             of them is on a list."
+            "It is on no list, but stays: it is part of a set of 3 titles, and leaves when the set \
+             does."
         );
         assert_eq!(
             reason_text(&CardStatus::InASet(titles), &[], false),

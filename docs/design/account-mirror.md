@@ -1,6 +1,6 @@
 # Account mirror
 
-## Account mirror = owned (no protected "manual" class)
+## Account mirror = owned
 
 The scan tick places the files of every complete torrent of the listing (`placing::place_torrent`, rule 9 of the design `docs/superpowers/specs/2026-12-08-torrent-holds-files-design.md`).
 The scan loop's `record_mirror_owned` then records each present torrent that has no record and whose files the tick placed as a **`Verified` torrent added directly** (`Origin::AddedDirectly`).
@@ -14,6 +14,7 @@ The scan does not place such a removed torrent afresh either: it is shown only w
 Nor does the mirror record a torrent whose cached info lists no emittable video file (a lapsed TorBox entry, one listed with `files: null`, an archive-only torrent), which it records once the files are back and placed, or a torrent whose placing a TMDB outage cut short, which it records once the files are placed.
 A hash the engine has blacklisted for ANY title (hash-wide, `all_blacklisted_hashes`) is recorded as only shown (`shown_only`, rule 7): the tree shows it, and it counts for nothing, so no rule fetches less because of it and none removes it.
 Once its blacklisting has lapsed the mirror makes it count, and its titles go on a list as a new record's do.
+It then counts as added at that moment, and each copy with no quality takes its own file's, as a new record's does, so the dedup of the same scan tick does not rank it lowest or judge its titles inside the idle window.
 A record that is only shown never starts to count while its hash has an open staging intent, so a torrent being staged or acquired is not taken up meanwhile, nor while its hash has a removal mark within the listing's lag.
 No stager adds a hash that has such a record: the upgrade pass and an account move stage no hash that has any record, and a fetch adds a hash under no record but a lapsed copy of the title it fetches.
 So the staging sweep can take a hash with any record as recorded, and close an abandoned intent over it without deleting anything: no add cut off before its record can hide behind a record that is only shown, and the torrent it keeps is one the account already held.
@@ -30,7 +31,7 @@ A recorded quality is flagged `unverified` iff its file isn't `.mkv`/`.mp4` (a m
 Each title's IMDB id is resolved from TMDB `external_ids`, cached per title and best-effort; an id lost to a transient failure is filled by the daily `backfill_missing_imdb_ids`.
 That backfill looks each title up once and writes the id to every record that holds the title, so each film of a set gets its own.
 This makes the reconciler/episode-monitor aware of the user's **pre-existing library**, so a title on a user's list that is already present is **not re-acquired as a duplicate**, and a pre-existing season pack reports its episodes as owned (no per-episode `monitor_episodes` churn).
-A record added directly is owned **exactly like an engine-acquired title**, and it is eligible for the daily quality-upgrade and consolidation path (the replacement of an upgraded mirror copy is recorded as fetched).
+A record added directly is owned like an engine-acquired title, apart from the protections below and the waiting for the designated user, and it is eligible for the daily quality-upgrade and consolidation path (the replacement of an upgraded mirror copy is recorded as fetched).
 It is idempotent and non-destructive — an engine-owned or already-mirrored hash is never clobbered.
 It trusts the placing: a file placed on the wrong title is recorded as a copy of that title, with its TMDB and IMDB ids, so the upgrade engine replaces and prunes it as that title (`supersede_hashes` never looks at what a copy holds) and dedup groups it with real copies, and nothing places a placed file again (rule 16).
 README warns operators to check a new deployment's library with `UPGRADE_INTERVAL_SECS=0` first.
@@ -59,9 +60,11 @@ A mirror copy can also be removed by the duplicate-dedup pass, where it competes
 ## A move to another debrid account
 
 A move forgets every torrent's record, mirror and engine alike, with its selection slots, together with the cached listings, the open staging intents and the removal marks, in one transaction (`Store::begin_account_move`, `docs/modules/account_move.md`); nothing in the old account is deleted.
-The scans of the new account then mirror whatever it already holds as copies added to the library directly, with `Origin::AddedDirectly` (rule 34).
+The scans of the new account then mirror what it already holds that the move does not wait for, as copies added to the library directly, with `Origin::AddedDirectly` (rule 34).
 A torrent the move asks the new account for is recorded `Pending` with the record it had: how it arrived, its titles, and its files with their placements and qualities (rule 45 of the torrent-holds-files design).
-So a torrent added directly that is brought over is still recorded as added directly once `observe` settles it, and a set comes over once, whatever it holds (rule 43).
+So is one DMM fetched that the new account already holds, as after a move back to the old account, with no add, and the mirror records nothing the move still waits for, so a set DMM fetched comes back as DMM's and the films that only came along in it go on no list.
+One added directly that the new account already holds gets no record from the move: the move counts it as brought over, and the mirror takes it up as added directly and unchecked, as before the move, since a failed check would delete the user's own copy.
+So a torrent added directly that the move adds to the new account is still recorded as added directly once `observe` settles it, and a set comes over once, whatever it holds (rule 43).
 Its files are named as the new account lists them, matched by path, else by name and size, since Real-Debrid and TorBox list one torrent's files under different paths (ruling 25).
 A torrent that holds a title waiting for the designated user, on no list and with no leaving time when the move started, is asked for too, and that title starts no leaving time, so the list maintenance gives it to the designated user as it would have before the move (`docs/modules/account_move.md`).
 `observe` checks a torrent added directly by the largest copy of the first title it holds that is on a list (decision 5), which a mirror copy never was, and a release it rejects is deleted in the new account and given up.

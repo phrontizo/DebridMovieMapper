@@ -202,7 +202,9 @@ Do not commit if any test fails.
   A fresh list that holds one replaces the cached list, and the identification is kept.
   A lookup that fails or still lists none keeps the cached entry, so the completeness check never covers such a torrent with no files for good.
   A torrent lookup that answers 404 is retried after 1, 2 and 4 s (TorBox's spurious `mylist?id=` 404s).
-  Its `test_vfs_completeness` checks the VFS against what the build is meant to show with no managed selection: one copy per movie, and each distinct episode file name once per season folder of a show (the build it checks serves original names).
+  The checks then read each torrent as the scan shows one it has no record of: its files placed by `placing::place_torrent`, which searches TMDB afresh on every run, and the trees built by `DebridVfs::build_placed` (`placed_as_the_scan_places`); a TMDB search that fails while placing fails the run too.
+  A torrent counts as identified when a file of it is placed on a title or beside one.
+  Its `test_vfs_completeness` checks the VFS against what the build is meant to show with no managed selection: one copy per movie, and each distinct episode file name once per season folder of a show (the build it checks serves original names), each file in the folder of the title it is placed on or beside (`placed_group`).
   `test_vfs_canonical_names` builds the same library with canonical episode names and fails when an episode the original names show (by its first `SxxEyy` code) has no file in that season folder, or a canonical name's code names another season; the offline `canonical_names_lose_no_episode_of_the_sample_library` runs the same check.
   A copy counts as hidden only when the season folder it belongs in already shows a file of that name, so a build that drops `Season 02/01.mkv` is not excused by `Season 01/01.mkv`.
   The test restates the build's season rule in `season_folder`, and the offline `season_folder_agrees_with_the_build` pins it to the build's placement.

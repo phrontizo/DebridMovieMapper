@@ -695,7 +695,9 @@ struct RunReads {
 /// brought over, and one still `Pending` waits for its check. With no record: a release that names
 /// nothing is given up, and so is one on the blacklist of a title its torrent holds (a check
 /// rejected it, before the move or as `observe` checked it in the new account). One the new
-/// account already holds is brought over with no add, for the account mirror to adopt (rule 34).
+/// account already holds is not added: one DMM fetched gets its record, `Pending` as its record
+/// says, and waits for its check like one added (rule 45); one added directly is brought over,
+/// for the account mirror to take up unchecked, as the user's own.
 /// An item an earlier build stored whose show request names no episode is given up, as that build
 /// gave it up. A release no longer asked for ([`still_asked_for`]) is given up. Any other is added
 /// through the path a fetched copy takes (`AcquisitionEngine::add_release`) and recorded `Pending`
@@ -732,11 +734,35 @@ async fn handle(app: &AppState, item: &MoveItem, reads: &RunReads, may_ask: bool
         }
     }
     if reads.present.contains(&hash) {
-        debug!(
-            "move: tmdb {}: {hash} is in the new account already",
-            title.1
-        );
-        return Handled::BroughtOver;
+        // One added directly is the user's, as after a move back to the account they added it in:
+        // the account mirror takes it up as added directly and checks nothing, as before the
+        // move, since a failed check would delete what may be the only copy.
+        if record.origin == Origin::AddedDirectly {
+            debug!(
+                "move: tmdb {}: {hash}, added directly, is in the new account already",
+                title.1
+            );
+            return Handled::BroughtOver;
+        }
+        // One DMM fetched gets rule 45 with no add: the record as the torrent had it, `Pending`
+        // and added now, for `observe` to check as a torrent the move brought over (and to name
+        // its files as this account lists them, ruling 25). Left to the account mirror, it would
+        // be recorded as added directly, and every title of a set would go on a list.
+        let record = TorrentRecord {
+            status: OwnedStatus::Pending,
+            added_at: crate::now_unix_secs(),
+            ..record
+        };
+        match app.store.put_torrent_if_absent(hash.clone(), record).await {
+            Ok(_) => debug!(
+                "move: tmdb {}: {hash} is in the new account already; recorded for its check",
+                title.1
+            ),
+            Err(e) => warn!(
+                "move: recording {hash}, which the new account holds already, failed ({e}); trying again at the next run"
+            ),
+        }
+        return Handled::NotYet;
     }
     if item.record.is_none() && crate::acquire::requests_no_episode(&item.request) {
         debug!(
@@ -2732,11 +2758,11 @@ mod tests {
         assert_eq!(added.lock().unwrap().len(), 2, "nothing is asked for twice");
     }
 
-    /// Minor M3 of the review: the listing is read before the lists. A release the new account
-    /// already holds counts as brought over though its title is on no list now, since the account
-    /// mirror adopts it; nothing is added.
+    /// Minor M3 of the review, and rule 45: the listing is read before the lists. A release DMM
+    /// fetched that the new account already holds gets the record it had, `Pending`, though its
+    /// title is on no list now, and nothing is added. It counts as brought over once it is checked.
     #[tokio::test]
-    async fn a_release_already_in_the_new_account_counts_as_brought_over_off_every_list() {
+    async fn a_release_already_in_the_new_account_gets_its_record_and_no_add_off_every_list() {
         let store = Store::in_memory();
         let mut app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
         let account = supplying(&[], &["held"]);
@@ -2752,9 +2778,20 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(run_once(&app).await, 1);
+        assert_eq!(run_once(&app).await, 0, "it waits for its check");
 
         assert!(added.lock().unwrap().is_empty(), "nothing is added");
+        let held = store.get_owned("held".into()).await.expect("recorded");
+        assert_eq!(held.status, OwnedStatus::Pending);
+        assert_eq!(held.origin, Origin::Fetched);
+        assert_eq!(held.request.tmdb_id, 3);
+        assert_eq!(waiting(&store).await, ["held"]);
+
+        store
+            .mark_verified_if_present("held".into(), None, false)
+            .await
+            .unwrap();
+        assert_eq!(run_once(&app).await, 1);
         let state = load_state(&store).await.unwrap().unwrap();
         assert_eq!((state.brought_over, state.given_up), (1, 0));
         assert!(state.waiting.is_empty());
@@ -2857,6 +2894,302 @@ mod tests {
             "fetched for nothing, as it was"
         );
         assert!(store.all_staging_intents().await.is_empty());
+    }
+
+    /// Rule 45 on a move back to an account that still holds the releases: a torrent DMM fetched
+    /// gets the record it had, `Pending` and added at the run, with what DMM fetched it for, its
+    /// titles and each file's placement and quality. One added directly gets no record from the
+    /// move and counts as brought over, for the account mirror to take up as before. Nothing is
+    /// added.
+    #[tokio::test]
+    async fn a_move_back_keeps_each_records_origin_and_placements() {
+        let store = Store::in_memory();
+        let mut app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
+        listed(&store, MediaKind::Movie, 1).await;
+        let one = film(1, "One", "2001");
+        let set = TorrentRecord {
+            files: crate::torrents::Files::Read(vec![
+                FileRecord {
+                    quality: Some(quality(1080, 6000)),
+                    ..film_file("Set/One.2001.mkv", 9 * GB, 1)
+                },
+                film_file("Set/Two.2002.mkv", 2 * GB, 2),
+                beside("Set/One.Extras.mkv", GB / 2, MediaKind::Movie, 1),
+            ]),
+            ..fetched(&one, vec![one.clone(), film(2, "Two", "2002")], vec![])
+        };
+        let hand = added_directly(
+            vec![film(3, "Three", "2003")],
+            vec![
+                film_file("Three/Three.2003.mkv", 4 * GB, 3),
+                unplaced("Three/Home.Video.mkv", GB),
+            ],
+        );
+        listed(&store, MediaKind::Movie, 3).await;
+        let records = vec![
+            ("set".to_string(), set.clone()),
+            ("hand".to_string(), hand.clone()),
+        ];
+        let asked_for: HashSet<TitleKey> = [(MediaType::Movie, 1), (MediaType::Movie, 3)].into();
+        save_state(
+            &store,
+            &MoveState {
+                waiting: plan(&records, &asked_for).items,
+                ..MoveState::default()
+            },
+        )
+        .await
+        .unwrap();
+        let account = supplying(&[], &["set", "hand"]);
+        let added = account.added.clone();
+        on_new_account(&mut app, account);
+        let before = crate::now_unix_secs();
+
+        run_once(&app).await;
+
+        assert!(added.lock().unwrap().is_empty(), "nothing is added");
+        let new = store.get_torrent("set".into()).await.expect("recorded");
+        assert!(new.added_at >= before, "added at the run");
+        assert_eq!(
+            new,
+            TorrentRecord {
+                status: OwnedStatus::Pending,
+                added_at: new.added_at,
+                ..set
+            }
+        );
+        assert!(
+            store.get_torrent("hand".into()).await.is_none(),
+            "left to the mirror: {hand:?}"
+        );
+        assert_eq!(waiting(&store).await, ["set"]);
+        let state = load_state(&store).await.unwrap().unwrap();
+        assert_eq!((state.brought_over, state.given_up), (1, 0));
+    }
+
+    /// A torrent the user added in the account a move goes back to, which the account still holds,
+    /// is taken up by the account mirror as added directly and checked by nothing, as any torrent
+    /// added there is: a check could delete the user's only copy. So it is never deleted or
+    /// blacklisted, though a probe of it would reject it.
+    #[tokio::test]
+    async fn a_hand_added_torrent_a_move_back_finds_is_taken_up_unchecked_and_never_deleted() {
+        let store = Store::in_memory();
+        let mut app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
+        listed(&store, MediaKind::Movie, 3).await;
+        let hand = added_directly(
+            vec![film(3, "Three", "2003")],
+            vec![film_file("Three/Three.2003.1080p.mkv", 4 * GB, 3)],
+        );
+        save_state(
+            &store,
+            &MoveState {
+                waiting: plan(
+                    &[("hand".to_string(), hand.clone())],
+                    &[(MediaType::Movie, 3)].into(),
+                )
+                .items,
+                ..MoveState::default()
+            },
+        )
+        .await
+        .unwrap();
+        let info = listing_of("hand", &hand, |path| path.to_string());
+        let mut account = supplying(&[], &["hand"]);
+        account
+            .torrent_info_by_id
+            .insert("hand".into(), info.clone());
+        account
+            .resolved_url_by_torrent_id
+            .insert("hand".into(), "http://cdn.invalid/corrupt".into());
+        let (added, deleted) = (account.added.clone(), account.deleted.clone());
+        on_new_account(&mut app, account);
+
+        let handled = run_once(&app).await;
+        let recorded_by_the_move = store.get_torrent("hand".into()).await;
+        let shown = crate::vfs::ShownTorrent {
+            placed: hand.placed().unwrap(),
+            fallback: crate::identification::fallback_metadata(&info),
+            info,
+        };
+        crate::tasks::record_mirror_owned(
+            &store,
+            &app.tmdb_client,
+            &app.config.get().acquisition.prefs,
+            std::slice::from_ref(&shown),
+            crate::now_unix_secs(),
+            &|| false,
+        )
+        .await;
+        app.engine.observe(&[listing_entry("hand")]).await;
+
+        assert!(deleted.lock().unwrap().is_empty(), "nothing is deleted");
+        assert!(added.lock().unwrap().is_empty(), "nothing is added");
+        assert!(store
+            .blacklisted_hashes_for(MediaKind::Movie, 3)
+            .await
+            .is_empty());
+        assert_eq!(handled, 1);
+        assert!(recorded_by_the_move.is_none(), "{recorded_by_the_move:?}");
+        let rec = store.get_torrent("hand".into()).await.expect("taken up");
+        assert_eq!(
+            (rec.origin, rec.status),
+            (Origin::AddedDirectly, OwnedStatus::Verified)
+        );
+        let state = load_state(&store).await.unwrap().unwrap();
+        assert!(state.waiting.is_empty());
+        assert_eq!((state.brought_over, state.given_up), (1, 0));
+    }
+
+    /// Rules 27 and 45: a set DMM fetched for one film, which the new account holds already, comes
+    /// back as DMM's fetch for that film, so the films that only came along in it go on no list.
+    /// The account mirror leaves it to the move while the move waits for it, the scan tick after
+    /// the switch included, and `observe` checks it as a torrent the move brought over: it is not
+    /// set aside as a set, and once checked it counts as brought over.
+    #[tokio::test]
+    async fn a_set_dmm_fetched_that_the_new_account_holds_keeps_its_came_along_films_off_every_list(
+    ) {
+        let store = Store::in_memory();
+        let mut app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
+        listed(&store, MediaKind::Movie, 1).await;
+        let one = film(1, "One", "2001");
+        let set = fetched(
+            &one,
+            vec![
+                one.clone(),
+                film(2, "Two", "2002"),
+                film(3, "Three", "2003"),
+            ],
+            vec![
+                film_file("Set/One.2001.1080p.mkv", 9 * GB, 1),
+                film_file("Set/Two.2002.1080p.mkv", 8 * GB, 2),
+                film_file("Set/Three.2003.1080p.mkv", 7 * GB, 3),
+            ],
+        );
+        save_state(
+            &store,
+            &MoveState {
+                waiting: plan(
+                    &[("set".to_string(), set.clone())],
+                    &[(MediaType::Movie, 1)].into(),
+                )
+                .items,
+                ..MoveState::default()
+            },
+        )
+        .await
+        .unwrap();
+        let info = listing_of("set", &set, |path| path.to_string());
+        let mut account = supplying(&[], &["set"]);
+        account
+            .torrent_info_by_id
+            .insert("set".into(), info.clone());
+        account
+            .resolved_url_by_torrent_id
+            .insert("set".into(), "http://cdn.invalid/set".into());
+        let (added, deleted) = (account.added.clone(), account.deleted.clone());
+        on_new_account(&mut app, account);
+        let shown = crate::vfs::ShownTorrent {
+            placed: set.placed().unwrap(),
+            fallback: crate::identification::fallback_metadata(&info),
+            info,
+        };
+        let mirror = || async {
+            crate::tasks::record_mirror_owned(
+                &store,
+                &app.tmdb_client,
+                &app.config.get().acquisition.prefs,
+                std::slice::from_ref(&shown),
+                crate::now_unix_secs(),
+                &|| false,
+            )
+            .await
+            .new_titles
+        };
+
+        assert!(mirror().await.is_empty(), "the scan tick reached it first");
+        assert!(store.get_torrent("set".into()).await.is_none());
+        run_once(&app).await;
+        assert!(mirror().await.is_empty());
+
+        let rec = store.get_torrent("set".into()).await.expect("recorded");
+        assert_eq!(rec.origin, Origin::Fetched);
+        assert_eq!(rec.fetched_for, set.fetched_for);
+        let (listed_now, leaving) =
+            crate::keeping::listed_and_leaving(&store.list_snapshot().await.unwrap());
+        assert!(crate::keeping::waiting_for_the_designated_user(
+            &store.all_torrents().await,
+            &listed_now,
+            &leaving
+        )
+        .is_empty());
+
+        app.engine.observe(&[listing_entry("set")]).await;
+        assert!(deleted.lock().unwrap().is_empty(), "not set aside");
+        assert_eq!(
+            store.get_torrent("set".into()).await.unwrap().status,
+            OwnedStatus::Verified
+        );
+        assert_eq!(run_once(&app).await, 1);
+        let state = load_state(&store).await.unwrap().unwrap();
+        assert_eq!((state.brought_over, state.given_up), (1, 0));
+        assert!(added.lock().unwrap().is_empty(), "nothing is added");
+    }
+
+    /// Rule 7: a torrent the new account already holds that the move did not ask for is the user's
+    /// own. The account mirror records it as added directly, while it leaves the release the move
+    /// waits for to the move, and the move's run leaves it as it is.
+    #[tokio::test]
+    async fn a_torrent_the_new_account_holds_that_the_move_did_not_ask_for_is_left_to_the_mirror() {
+        let store = Store::in_memory();
+        let mut app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
+        save_state(
+            &store,
+            &MoveState {
+                waiting: vec![film_item("held", 3)],
+                ..MoveState::default()
+            },
+        )
+        .await
+        .unwrap();
+        let account = supplying(&[], &["held", "own"]);
+        let added = account.added.clone();
+        on_new_account(&mut app, account);
+
+        let pass = crate::tasks::record_mirror_owned(
+            &store,
+            &app.tmdb_client,
+            &app.config.get().acquisition.prefs,
+            &crate::tasks::test_support::shown_as_identified(vec![
+                (
+                    film_info("held"),
+                    owned(MediaKind::Movie, 3, None, &[]).request.metadata,
+                ),
+                (
+                    film_info("own"),
+                    owned(MediaKind::Movie, 4, None, &[]).request.metadata,
+                ),
+            ]),
+            crate::now_unix_secs(),
+            &|| false,
+        )
+        .await;
+
+        assert_eq!(pass.new_titles, [(MediaType::Movie, 4)]);
+        assert!(store.get_torrent("held".into()).await.is_none());
+        let own = store.get_torrent("own".into()).await.expect("adopted");
+        assert_eq!(own.origin, Origin::AddedDirectly);
+        assert_eq!(own.status, OwnedStatus::Verified);
+
+        run_once(&app).await;
+        assert_eq!(
+            store.get_torrent("own".into()).await.unwrap().origin,
+            Origin::AddedDirectly
+        );
+        assert_eq!(
+            store.get_torrent("held".into()).await.unwrap().origin,
+            Origin::Fetched
+        );
+        assert!(added.lock().unwrap().is_empty(), "nothing is added");
     }
 
     /// Rule 45: while the new account brings a set in, it counts as a copy coming in for every title
@@ -3379,9 +3712,10 @@ mod tests {
     /// fetched copy is, with its title, its origin and the episodes it had; `observe` checks it,
     /// and once settled it counts as brought over. One the account refuses is given up at once, and
     /// one whose check fails is given up once `observe` has rejected it; neither is asked for again.
-    /// One already in the new account counts as brought over with no add. A show pack added
-    /// directly keeps its origin, its placements and its episodes (rule 45), and `observe` checks
-    /// it by the copy of its listed show.
+    /// One DMM fetched that is already in the new account gets its record with no add, is checked
+    /// as one added, and then counts as brought over (rule 45). A show pack added directly keeps
+    /// its origin, its placements and its episodes (rule 45), and `observe` checks it by the copy
+    /// of its listed show.
     #[tokio::test]
     async fn a_run_brings_over_what_the_new_account_supplies_and_gives_up_the_rest() {
         let store = Store::in_memory();
@@ -3390,7 +3724,7 @@ mod tests {
             listed(&store, MediaKind::Movie, id).await;
         }
         listed(&store, MediaKind::Series, 5).await;
-        let mut account = supplying(&["film", "corrupt", "pack"], &["held"]);
+        let mut account = supplying(&["film", "corrupt", "pack", "held"], &["held"]);
         let mut pack = film_info("pack");
         pack.filename = "Show.S01.1080p".into();
         pack.files = vec![
@@ -3452,16 +3786,16 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(run_once(&app).await, 5);
+        assert_eq!(run_once(&app).await, 4);
 
         assert_eq!(
             *added.lock().unwrap(),
             ["film", "refused", "corrupt", "pack"],
             "nothing adds a hash already in the account"
         );
-        assert_eq!(waiting(&store).await, ["film", "corrupt", "pack"]);
+        assert_eq!(waiting(&store).await, ["film", "held", "corrupt", "pack"]);
         let state = load_state(&store).await.unwrap().unwrap();
-        assert_eq!((state.brought_over, state.given_up), (1, 1));
+        assert_eq!((state.brought_over, state.given_up), (0, 1));
         let film = store.get_owned("film".into()).await.unwrap();
         assert_eq!(film.status, crate::store::OwnedStatus::Pending);
         assert_eq!(film.request.tmdb_id, 1);
@@ -3484,10 +3818,9 @@ mod tests {
             pack_record.files,
             "the placements its old record held"
         );
-        assert!(
-            store.get_owned("held".into()).await.is_none(),
-            "left to the mirror"
-        );
+        let held = store.get_owned("held".into()).await.expect("recorded");
+        assert_eq!(held.status, crate::store::OwnedStatus::Pending);
+        assert_eq!(held.origin, Origin::Fetched, "as its old record had it");
 
         let listing: Vec<Torrent> = ["film", "corrupt", "pack", "held"]
             .iter()
@@ -3502,26 +3835,10 @@ mod tests {
             checked.unverified,
             "the check could read no track, and says so"
         );
-        // Rule 34: the account mirror adopts the release the new account already held.
-        crate::tasks::record_mirror_owned(
-            &store,
-            &app.tmdb_client,
-            &app.config.get().acquisition.prefs,
-            &crate::tasks::test_support::shown_as_identified(vec![(
-                film_info("held"),
-                owned(MediaKind::Movie, 3, None, &[]).request.metadata,
-            )]),
-            crate::now_unix_secs(),
-            &|| false,
-        )
-        .await;
-        let held = store.get_owned("held".into()).await.expect("adopted");
+        // Rule 45: the release the new account already held is checked as one the move added.
+        let held = store.get_owned("held".into()).await.expect("checked");
         assert_eq!(held.status, crate::store::OwnedStatus::Verified);
-        assert_eq!(
-            held.origin,
-            Origin::AddedDirectly,
-            "as a copy added directly"
-        );
+        assert_eq!(held.origin, Origin::Fetched, "as its old record had it");
         assert!(store.get_owned("corrupt".into()).await.is_none());
         assert_eq!(*deleted.lock().unwrap(), ["corrupt"]);
         let verified_pack = store.get_owned("pack".into()).await.unwrap();
@@ -3532,7 +3849,7 @@ mod tests {
             "the same episodes"
         );
 
-        assert_eq!(run_once(&app).await, 3);
+        assert_eq!(run_once(&app).await, 4);
         let state = load_state(&store).await.unwrap().unwrap();
         assert!(state.waiting.is_empty());
         assert_eq!((state.brought_over, state.given_up), (3, 2));
@@ -4485,9 +4802,9 @@ mod tests {
     /// Rules 30 and 32 at the time of a run. A title on no list and with no leaving time when the
     /// move started is asked for, and starts no leaving time once its copy is recorded, so the list
     /// maintenance gives it to the designated user. A title whose last entry left after the move
-    /// started is given up unasked, unless the new account already holds its release, which the
-    /// mirror adopts. A title whose last entry leaves while its add runs starts leaving, as after
-    /// any fetch.
+    /// started is given up unasked, unless the new account already holds its release, which DMM
+    /// fetched and which gets the record it had with no add (rule 45). A title whose last entry
+    /// leaves while its add runs starts leaving, as after any fetch.
     #[tokio::test]
     async fn a_title_on_no_list_is_asked_for_only_when_it_was_on_none_when_the_move_started() {
         let store = Store::in_memory();
@@ -4530,16 +4847,21 @@ mod tests {
             app.config.clone(),
         ));
 
-        assert_eq!(run_once(&app).await, 4);
+        assert_eq!(run_once(&app).await, 3);
 
         let mut asked = added.lock().unwrap().clone();
         asked.sort();
         assert_eq!(asked, ["leaves", "unlisted"]);
         let state = load_state(&store).await.unwrap().unwrap();
-        assert_eq!((state.brought_over, state.given_up), (1, 1));
+        assert_eq!((state.brought_over, state.given_up), (0, 1));
         let mut waits: Vec<String> = state.waiting.iter().map(|i| i.hash.clone()).collect();
         waits.sort();
-        assert_eq!(waits, ["leaves", "unlisted"]);
+        assert_eq!(waits, ["held", "leaves", "unlisted"]);
+        let held = store.get_owned("held".into()).await.expect("recorded");
+        assert_eq!(
+            (held.status, held.origin),
+            (OwnedStatus::Pending, Origin::Fetched)
+        );
         assert_eq!(
             store.try_leaving_since(MediaType::Movie, 1).await.unwrap(),
             None,

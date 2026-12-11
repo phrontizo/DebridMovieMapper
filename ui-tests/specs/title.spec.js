@@ -226,7 +226,7 @@ test("a film a set keeps says why it stays, and its copy's line says how it came
   await expect(page.locator('.title-page .status')).toHaveText(stays);
   await expect(page.locator('.title-page .poster .ribbon')).toHaveText('In a set');
   await expect(page.locator('section.why li')).toHaveText([
-    'It is on no list, but stays: it is part of a set with The Lighthouse Keeper, and leaves when that does.',
+    'It is on no list, but stays: it is part of a set with The Lighthouse Keeper, and leaves when the set does.',
   ]);
   const holds = page.locator('section').filter({ has: page.getByRole('heading', { name: 'What the library holds' }) });
   await expect(holds.getByRole('listitem')).toHaveText([

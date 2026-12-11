@@ -2049,8 +2049,8 @@ mod tests {
         assert_eq!(line, "In a set with Skyfall, so it stays");
         assert_eq!(
             fate,
-            "It is on no list, but stays: it is part of a set with Skyfall, and leaves when that \
-             does."
+            "It is on no list, but stays: it is part of a set with Skyfall, and leaves when the \
+             set does."
         );
         assert_eq!(ribbon, "In a set");
         assert_eq!(
@@ -2111,8 +2111,8 @@ mod tests {
         assert_eq!(line, "In a set of 3 films, so it stays");
         assert_eq!(
             fate,
-            "It is on no list, but stays: it is part of a set of 3 films, and leaves once none of \
-             them is on a list."
+            "It is on no list, but stays: it is part of a set of 3 films, and leaves when the set \
+             does."
         );
         assert_eq!(ribbon, "In a set");
         assert_eq!(
@@ -2245,8 +2245,8 @@ mod tests {
         assert_eq!(line, "In a set of 3 titles, so it stays");
         assert_eq!(
             fate,
-            "It is on no list, but stays: it is part of a set of 3 titles, and leaves once none \
-             of them is on a list."
+            "It is on no list, but stays: it is part of a set of 3 titles, and leaves when the \
+             set does."
         );
         assert_eq!(ribbon, "In a set");
         assert_eq!(

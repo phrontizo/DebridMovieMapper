@@ -2215,11 +2215,16 @@ pub(crate) async fn backfill_missing_imdb_ids(
 /// re-acquires a title that is already present (the duplicate fix) and so a season pack's episodes
 /// count as owned (kills `monitor_episodes` churn).
 ///
-/// There is **no protected "manual" class**: a torrent added directly is owned exactly like a
-/// fetched one — eligible for the daily quality-upgrade / consolidation path, and kept or removed
-/// by the watchlist lifecycle like any other copy of its titles. The IMDB id of each title is
-/// resolved from TMDB so the upgrade engine (IMDB-keyed) can actually re-scrape it; a per-title
-/// cache avoids repeat lookups in a pass. A resolution failure is non-fatal — the record is still
+/// A torrent added directly is owned and upgradeable as a fetched one is: the daily quality-upgrade
+/// and consolidation path replaces its copies, and the watchlist lifecycle keeps or removes it with
+/// its titles. Three things set it apart (`keeping`): dedup and an upgrade never remove one that
+/// holds a file DMM could not place (rule 31) or is a set DMM could not split (ruling 23, which the
+/// list rule keeps too); an upgrade keeps one whose files are unread unless its listing shows a
+/// single film (ruling 26); and a title it holds waits for the designated user (rule 26).
+///
+/// The IMDB id of each title is resolved from TMDB so the upgrade engine (IMDB-keyed) can actually
+/// re-scrape it; a per-title cache avoids repeat lookups in a pass. A resolution failure is
+/// non-fatal — the record is still
 /// written, but with an empty `imdb_id` the title is then kept yet NOT upgrade/re-acquire-eligible
 /// (both need an IMDB id) until the scan loop's daily [`backfill_missing_imdb_ids`] fills it; TMDB
 /// lookup failures are rare/transient and playback still works via on-read repair, so this degrades
@@ -2238,7 +2243,10 @@ pub(crate) async fn backfill_missing_imdb_ids(
 /// blacklisted, which the schema step carried or `Store::put_authoritative` wrote), and its titles
 /// are looked up and reported as the mirror's new records are (step 6 of the scan). It never records, nor makes count, a hash with an
 /// open staging intent (an upgrade candidate or an acquisition being added, or cut off mid-add,
-/// before it was checked or recorded). It does remove records: a phantom — a `Verified` record of
+/// before it was checked or recorded), nor records a release a move to another debrid account
+/// still waits for (`account_move::waiting_hashes`): the move's run writes the record of one DMM
+/// fetched as the old account held it (rule 45), and closes the item of one added directly, which a
+/// later pass records. It does remove records: a phantom — a `Verified` record of
 /// a torrent added directly that counts, whatever titles it holds, adopted no later than its
 /// hash's newest non-"Dead" blacklist entry — is reaped together with its selection slots. Nor
 /// does it record a torrent whose cached info lists no emittable video file (a lapsed TorBox
@@ -2294,6 +2302,19 @@ pub(crate) async fn record_mirror_owned(
         .into_iter()
         .map(|(h, _)| h)
         .collect();
+    // Releases a move to another debrid account still waits for, which the scan tick after the
+    // switch can list before the move's run does: that run writes the record of one DMM fetched as
+    // the old account held it (rule 45), so the mirror never records it as added directly, and
+    // closes the item of one added directly, which a later pass then records. When the move's state
+    // cannot be read, no torrent without a record is recorded this pass.
+    let moving: Option<std::collections::HashSet<String>> =
+        match crate::account_move::waiting_hashes(store).await {
+            Ok(hashes) => Some(hashes.into_iter().collect()),
+            Err(e) => {
+                warn!("mirror: the state of the account move could not be read ({e}); recording nothing new this pass");
+                None
+            }
+        };
     // Snapshot the records in ONE read transaction up front, rather than a separate `get_torrent`
     // per present torrent (N sequential redb round-trips every scan tick — costly for a large
     // library). Each provider torrent has a unique hash, so this pass never writes a hash it would
@@ -2466,6 +2487,10 @@ pub(crate) async fn record_mirror_owned(
         if staging.contains(&hash) {
             continue;
         }
+        // A release a move still waits for → left to the move (see `moving`).
+        if only_shown.is_none() && moving.as_ref().is_none_or(|m| m.contains(&hash)) {
+            continue;
+        }
         // No video file to play (see `fileless` above) → not recorded until its files are back:
         // unowned, its titles are acquired as missing, while `acquire` and the upgrade engine still
         // never add a hash already in the account.
@@ -2511,25 +2536,31 @@ pub(crate) async fn record_mirror_owned(
             }
         }
         let (origin, written) = match only_shown {
-            Some(rec) => (
-                rec.origin,
+            // Made to count as a new record is written: each copy with no quality takes its own
+            // file's, and the record counts as added now. So this tick's dedup does not rank it
+            // lowest, and leaves its titles alone for the idle window (`fresh_dedup_groups`).
+            Some(rec) => (rec.origin, {
+                let (info, prefs) = (info.clone(), prefs.clone());
                 store
                     .update_torrent(hash.clone(), move |stored| {
                         if !stored.shown_only {
                             return false;
                         }
                         stored.shown_only = false;
+                        stored.added_at = now;
                         fill_imdb_ids(&mut stored.titles, &imdb_ids);
+                        give_new_copies_quality(&info, stored, &nothing_placed(), &prefs);
                         true
                     })
-                    .await,
-            ),
+                    .await
+            }),
             None => {
                 let mut placed = shown.placed.clone();
                 fill_imdb_ids(&mut placed.titles, &imdb_ids);
                 let mut rec = TorrentRecord {
-                    // Added directly: owned + upgradeable, NOT a protected manual class; the
-                    // lifecycle keeps or removes it with its titles.
+                    // Added directly: owned and upgradeable as a fetched torrent is, with what
+                    // `keeping` gives a torrent added directly; the lifecycle keeps or removes it
+                    // with its titles.
                     origin: Origin::AddedDirectly,
                     added_at: now,
                     status: OwnedStatus::Verified,
@@ -7114,7 +7145,7 @@ mod tests {
             .get_owned("moviehash".into())
             .await
             .expect("movie recorded");
-        // Added directly — owned + upgradeable, NOT a protected manual class.
+        // Added directly: owned and upgradeable.
         assert_eq!(m.origin, Origin::AddedDirectly);
         assert_eq!(m.status, OwnedStatus::Verified);
         assert_eq!(m.request.tmdb_id, 603);
@@ -20264,6 +20295,80 @@ mod scan_tick_tests {
                 37724,
                 crate::watchlist::EntryOrigin::DirectAdd
             )]
+        );
+    }
+
+    /// A record that is only shown, as the step carries a torrent added back after DMM blacklisted
+    /// it (no quality, and the time of the conversion), starts to count with each copy at the
+    /// quality of its own file and added now, as the mirror records a torrent. So the dedup of the
+    /// same tick does not rank it lowest and remove it for a worse copy DMM holds.
+    #[tokio::test]
+    async fn a_record_that_starts_to_count_is_not_removed_by_that_ticks_dedup() {
+        use crate::torrents::fixtures::{added_directly, fetched, film, film_file};
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        with_designated_user(&store).await;
+        let skyfall = film(37724, "Skyfall", "2012");
+        let hand_file = "Skyfall.2012.1080p.BluRay.x264/Skyfall.2012.1080p.BluRay.x264.mkv";
+        let dmm_file = "Skyfall.2012.720p.WEB.x264/Skyfall.2012.720p.WEB.x264.mkv";
+        let carried = crate::torrents::TorrentRecord {
+            shown_only: true,
+            added_at: 1_000,
+            ..added_directly(
+                vec![skyfall.clone()],
+                vec![film_file(hand_file, 9 * GB, 37724)],
+            )
+        };
+        store.put_torrent("hback".into(), carried).await.unwrap();
+        let dmm_copy = crate::torrents::FileRecord {
+            quality: Some(crate::release::QualitySummary {
+                cached: true,
+                source_tier: crate::release::Source::Web.tier_score(),
+                resolution: 720,
+                score: 50,
+                unverified: false,
+            }),
+            ..film_file(dmm_file, 4 * GB, 37724)
+        };
+        store
+            .put_torrent(
+                "hdmm".into(),
+                fetched(&skyfall, vec![skyfall.clone()], vec![dmm_copy]),
+            )
+            .await
+            .unwrap();
+        let deleted = Arc::new(Mutex::new(Vec::new()));
+        let provider = MockProvider {
+            deleted: deleted.clone(),
+            ..listing_of(&[
+                named(
+                    "tback",
+                    "hback",
+                    "Skyfall.2012.1080p.BluRay.x264",
+                    &[(hand_file, 9 * GB)],
+                ),
+                named(
+                    "tdmm",
+                    "hdmm",
+                    "Skyfall.2012.720p.WEB.x264",
+                    &[(dmm_file, 4 * GB)],
+                ),
+            ])
+        };
+        let app = app(store.clone(), Arc::new(provider), None, true).await;
+        let mut state = ScanState::new(HashMap::new());
+        let before = crate::now_unix_secs();
+
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+
+        assert!(deleted.lock().unwrap().is_empty(), "{deleted:?}");
+        let rec = store.get_torrent("hback".into()).await.expect("kept");
+        assert!(!rec.shown_only);
+        assert!(rec.added_at >= before, "{}", rec.added_at);
+        assert_eq!(
+            rec.quality_of(MediaKind::Movie, 37724)
+                .map(|q| q.resolution),
+            Some(1080)
         );
     }
 

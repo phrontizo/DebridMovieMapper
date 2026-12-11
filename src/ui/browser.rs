@@ -2612,7 +2612,7 @@ mod tests {
             (
                 "in_a_set",
                 "It is on no list, but stays: it is part of a set with The Lighthouse Keeper, and \
-                 leaves when that does."
+                 leaves when the set does."
                     .to_string(),
             ),
             (
