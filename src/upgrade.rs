@@ -11,7 +11,7 @@ use crate::release::{self, QualitySummary};
 use crate::scraper::MediaKind;
 use crate::store::{movie_slot, OwnedRecord, OwnedStatus};
 use crate::tmdb_client::TitleDetails;
-use crate::torrents::Origin;
+use crate::torrents::{Files, Origin, TorrentRecord};
 use crate::vfs::MediaType;
 use std::future::Future;
 use std::time::Duration;
@@ -175,11 +175,7 @@ where
     // here (and is then unknown-lowest); the scan loop's mirror pass drops a record added directly
     // of the latter kind (files unread, no episodes, no quality) and records it again once its
     // files are back.
-    //
-    // The same persisted identifications name the multi-film collections (more than one selected
-    // feature-sized video): a mirrored collection is recorded as ONE film's copy, so the movie path
-    // must never prune it (see `try_upgrade_movie`).
-    let collections = {
+    {
         let records = app.store.all_torrents().await;
         let matches = app.store.load_all_matches().await;
         let infos: Vec<&crate::rd_client::TorrentInfo> = matches.values().map(|(i, _)| i).collect();
@@ -190,8 +186,7 @@ where
             &infos,
         )
         .await;
-        crate::tasks::multi_feature_hashes(infos)
-    };
+    }
 
     // Within the start-up grace every swap would defer (no read history yet), so don't scrape
     // anything. The scheduler waits the grace out before the first pass, so this is a guard.
@@ -229,25 +224,31 @@ where
         .map(|t| t.hash.to_ascii_lowercase())
         .collect();
 
-    // Read after the quality backfill above, so a record it just filled is judged on that quality.
-    let records: std::collections::HashMap<String, OwnedRecord> = app
-        .store
-        .all_owned()
-        .await
-        .into_iter()
+    // Read after the quality backfill above, so a copy it just filled is judged on that quality.
+    // The queue is worked out from this one read: each title's copies, its representative copy
+    // and whether it only came along. An unread library is not an empty one, so a read that fails
+    // ends the pass.
+    let records = match app.store.try_all_torrents().await {
+        Ok(records) => records,
+        Err(e) => {
+            warn!("upgrade: the torrent records could not be read ({e}); skipping the pass (cursors unchanged)");
+            return;
+        }
+    };
+    let by_hash: std::collections::HashMap<String, &TorrentRecord> = records
+        .iter()
         .map(|(h, r)| (h.to_ascii_lowercase(), r))
         .collect();
     let ceiling = app.config.acquisition.prefs.max_resolution.height();
     // A title on no list is leaving, and is removed once its delay is over: nothing of the pass is
-    // spent on it. Unread leaving times may hide such a title, so the pass then stages nothing.
-    let leaving: std::collections::HashSet<(MediaType, u64)> = match app
-        .store
-        .try_all_leaving()
-        .await
-    {
-        Ok(rows) => rows.into_iter().map(|(mt, id, _)| (mt, id)).collect(),
+    // spent on it. Unread lists may hide such a title, or one that only came along, so the pass
+    // then stages nothing.
+    let (on_a_list, leaving) = match app.store.list_snapshot().await {
+        Ok(lists) => crate::keeping::listed_and_leaving(&lists),
         Err(e) => {
-            warn!("upgrade: the leaving times could not be read ({e}); skipping the pass (cursors unchanged)");
+            warn!(
+                "upgrade: the lists could not be read ({e}); skipping the pass (cursors unchanged)"
+            );
             return;
         }
     };
@@ -261,21 +262,30 @@ where
             return;
         }
     };
-    // Group owned by tmdb_id (reuse the tasks helper); titles needing attention go first, then the
-    // least-recently-checked.
-    let groups = crate::tasks::group_owned_by_tmdb(&app.store).await;
+    // The copies the records give, grouped by title (one per title a torrent holds); titles needing
+    // attention go first, then the least-recently-checked.
+    let groups = crate::tasks::group_owned(&crate::torrents::copies(&records));
     let mut queue = Vec::with_capacity(groups.len());
     for ((mt, tmdb_id), g) in &groups {
+        let key = (mt.clone(), *tmdb_id);
         // Left out before the queue, so a leaving title takes no budget slot, and its cursor is
         // left as it was, so it is visited soon once it is back on a list.
-        if leaving.contains(&(mt.clone(), *tmdb_id)) {
+        if leaving.contains_key(&key) {
             debug!("upgrade: tmdb {tmdb_id} is on no list and leaving; not upgrading it");
             continue;
         }
-        if moving.contains(&(mt.clone(), *tmdb_id)) {
+        if moving.contains(&key) {
             debug!("upgrade: tmdb {tmdb_id} has a release that a move still waits for; not upgrading it");
             continue;
         }
+        // Rule 27: a title in the library only because it came along inside torrents DMM fetched
+        // for other titles gets nothing upgraded while nobody lists it. Left out like a leaving
+        // title, so it is visited once a list holds it.
+        if !on_a_list.contains(&key) && crate::keeping::only_came_along(&records, &key) {
+            debug!("upgrade: tmdb {tmdb_id} only came along with other titles and nobody lists it; not upgrading it");
+            continue;
+        }
+        let kind = media_kind_of(mt);
         // Eligibility is gated on ONE representative record's status — the lexicographically-first
         // hash in the group (`g.hashes` is sorted) — NOT on every record in the group. This is a
         // coarse, order-dependent heuristic: for a show whose episodes are a mix of Pending and
@@ -284,11 +294,12 @@ where
         // re-reads each record's own state (the movie path baselines on every owned copy via
         // `best_owned_quality`; the consolidation path re-reads each episode record), and a season
         // whose representative isn't settled yet simply gets reconsidered on a later tick once it
-        // lands Verified. The representative record also seeds the movie path's request metadata.
+        // lands Verified. The representative also seeds the movie path's request metadata, so it is
+        // the torrent read as a copy of THIS title: a set's first title may be another film.
         let Some(hash) = g.hashes.first().cloned() else {
             continue;
         };
-        let Some(rec) = app.store.get_owned(hash.clone()).await else {
+        let Some(rec) = by_hash.get(&hash).and_then(|r| r.copy_of(kind, *tmdb_id)) else {
             continue;
         };
         if rec.status != OwnedStatus::Verified {
@@ -306,7 +317,7 @@ where
             g.hashes.iter().cloned().partition(|h| {
                 let h = h.to_ascii_lowercase();
                 listed.contains(&h)
-                    || records
+                    || by_hash
                         .get(&h)
                         .is_some_and(|r| r.status == OwnedStatus::Pending)
             });
@@ -323,13 +334,13 @@ where
         }
         let last = app.store.get_upgrade_checked(&g.media_type, *tmdb_id).await;
         // Only a copy still in the account can be replaced, so only those make a title one that
-        // needs attention: a gone copy of unknown quality must not take an attention slot.
-        let attention = needs_attention(
-            present
-                .iter()
-                .filter_map(|h| records.get(&h.to_ascii_lowercase())),
-            ceiling,
-        );
+        // needs attention: a gone copy of unknown quality must not take an attention slot. Each is
+        // the title's own copy in its torrent ([`copy_in`]).
+        let present_copies: Vec<OwnedRecord> = present
+            .iter()
+            .filter_map(|h| copy_in(by_hash.get(&h.to_ascii_lowercase())?, kind, *tmdb_id))
+            .collect();
+        let attention = needs_attention(&present_copies, ceiling);
         let title = PassTitle {
             tmdb_id: *tmdb_id,
             media_type: g.media_type.clone(),
@@ -396,7 +407,7 @@ where
             ),
             Ok(()) => match media_type {
                 MediaType::Movie => {
-                    try_upgrade_movie(app, tmdb_id, &present, &rec, idle_window, &collections).await
+                    try_upgrade_movie(app, tmdb_id, &present, &rec, idle_window).await
                 }
                 MediaType::Show => {
                     try_upgrade_show(app, tmdb_id, &present, &absent, idle_window, &fetch_aired)
@@ -540,6 +551,72 @@ async fn being_read(app: &AppState, hashes: &[String], idle_window: Duration) ->
     !app.read_activity.torrents_idle(hashes, idle_window).await
 }
 
+/// The kind of a title of `media_type`.
+fn media_kind_of(media_type: &MediaType) -> MediaKind {
+    match media_type {
+        MediaType::Movie => MediaKind::Movie,
+        MediaType::Show => MediaKind::Series,
+    }
+}
+
+/// The copy of the film `tmdb_id` that `rec` holds (rule 5): its file placed as the film, or, while
+/// its files are unread, the film when it is the torrent's one title. A torrent that holds the film
+/// only beside another of its files, or holds several titles with its files unread, has no copy of
+/// it that the pass can weigh or replace. `None` too for a record that does not count.
+fn film_copy_of(rec: &TorrentRecord, tmdb_id: u64) -> Option<OwnedRecord> {
+    let holds_a_copy = match &rec.files {
+        Files::Read(_) => rec.film_copy(tmdb_id).is_some(),
+        Files::Unread { .. } => matches!(
+            rec.titles.as_slice(),
+            [only] if only.kind == MediaKind::Movie && only.tmdb_id == tmdb_id
+        ),
+    };
+    if holds_a_copy {
+        rec.copy_of(MediaKind::Movie, tmdb_id)
+    } else {
+        None
+    }
+}
+
+/// The copy of the title `kind` `tmdb_id` in `rec` that the pass baselines, replaces and prunes: for
+/// a film, its own file ([`film_copy_of`]); for a show, the torrent as a copy of it
+/// ([`TorrentRecord::copy_of`]).
+fn copy_in(rec: &TorrentRecord, kind: MediaKind, tmdb_id: u64) -> Option<OwnedRecord> {
+    match kind {
+        MediaKind::Movie => film_copy_of(rec, tmdb_id),
+        MediaKind::Series => rec.copy_of(kind, tmdb_id),
+    }
+}
+
+/// [`copy_in`] of the torrent `hash`, as its record is now.
+async fn title_copy(
+    app: &AppState,
+    hash: &str,
+    kind: MediaKind,
+    tmdb_id: u64,
+) -> Option<OwnedRecord> {
+    copy_in(
+        &app.store.get_torrent(hash.to_string()).await?,
+        kind,
+        tmdb_id,
+    )
+}
+
+/// The torrent `hash` as a copy of the title `kind` `tmdb_id` it holds, as its record is now
+/// ([`TorrentRecord::copy_of`]): the title's request, with the IMDB id and languages the record
+/// keeps for that title, whether or not the torrent holds a copy of it.
+async fn held_copy(
+    app: &AppState,
+    hash: &str,
+    kind: MediaKind,
+    tmdb_id: u64,
+) -> Option<OwnedRecord> {
+    app.store
+        .get_torrent(hash.to_string())
+        .await?
+        .copy_of(kind, tmdb_id)
+}
+
 /// Whether a title holds a settled (`Verified`) copy the upgrade pass should look at first: one with
 /// no recorded quality, an unknown quality ([`release::is_unknown_quality`]: an untagged resolution
 /// or source tier within the ceiling), or tracks that could not be checked (`unverified`). These are
@@ -675,9 +752,9 @@ where
     }
 }
 
-/// Whether a staging probe for the in-hand representative `rec`, or for ANY owned record in
-/// `hashes` (the show paths probe with each record's own request), would check no audio language
-/// ([`crate::acquire::AcquisitionEngine::audio_unchecked`]).
+/// Whether a staging probe for the in-hand representative `rec`, or for ANY torrent in `hashes` read
+/// as a copy of `rec`'s title (the show paths probe with each record's own request), would check no
+/// audio language ([`crate::acquire::AcquisitionEngine::audio_unchecked`]).
 async fn audio_unchecked_in_group(
     app: &UpgradePass<'_>,
     hashes: &[String],
@@ -690,7 +767,7 @@ async fn audio_unchecked_in_group(
         return true;
     }
     for h in hashes {
-        if let Some(r) = app.store.get_owned(h.clone()).await {
+        if let Some(r) = held_copy(app, h, rec.request.kind, rec.request.tmdb_id).await {
             if app
                 .engine
                 .audio_unchecked(&app.config.acquisition.prefs, &r.request)
@@ -837,8 +914,9 @@ async fn check_staged(
     }
 }
 
-/// True when the in-hand representative `rec` or ANY owned record in `hashes` has never had its
-/// TMDB spoken languages fetched (`None`). A hash with no record (pruned concurrently) is skipped.
+/// True when the in-hand representative `rec`, or `rec`'s title as ANY record in `hashes` keeps it,
+/// has never had its TMDB spoken languages fetched (`None`). A hash with no record (pruned
+/// concurrently) is skipped.
 async fn group_needs_language_backfill(
     app: &AppState,
     hashes: &[String],
@@ -848,7 +926,7 @@ async fn group_needs_language_backfill(
         return true;
     }
     for h in hashes {
-        if let Some(r) = app.store.get_owned(h.clone()).await {
+        if let Some(r) = held_copy(app, h, rec.request.kind, rec.request.tmdb_id).await {
             if r.request.spoken_languages.is_none() {
                 return true;
             }
@@ -858,14 +936,15 @@ async fn group_needs_language_backfill(
 }
 
 /// Fill the fetched TMDB languages into every unset field of the in-hand representative `rec` and of
-/// every owned record in `hashes`: `spoken_languages` where it is `None`, and `original_language`
-/// where it is `None` (an account-mirror record), so the staging probe checks `original ∪ spoken`
-/// like an engine-acquired title. Each record is updated with the store's atomic
-/// `backfill_title_languages_if_unset` (one transaction, only those fields change), so a concurrent
-/// `observe` write to a Pending record of the group can't be clobbered by a stale copy. A hash with
-/// no record (pruned concurrently) is skipped, never resurrected; an already-fetched list or a
-/// recorded original language is kept. A failed write only delays that record (it keeps `None` and
-/// triggers another fetch on a later visit).
+/// `rec`'s title in every record in `hashes`: `spoken_languages` where it is `None`, and
+/// `original_language` where it is `None` (an account-mirror record), so the staging probe checks
+/// `original ∪ spoken` like an engine-acquired title. Each record is updated with the store's
+/// atomic `set_title_languages_if_unset` (one transaction, only those fields of that title change),
+/// so a concurrent `observe` write to a Pending record of the group can't be clobbered by a stale
+/// copy, and another title a set holds keeps its own languages. A hash with no record (pruned
+/// concurrently) is skipped, never resurrected; an already-fetched list or a recorded original
+/// language is kept. A failed write only delays that record (it keeps `None` and triggers another
+/// fetch on a later visit).
 async fn persist_title_languages(
     app: &AppState,
     hashes: &[String],
@@ -882,7 +961,13 @@ async fn persist_title_languages(
     for h in hashes {
         if let Err(e) = app
             .store
-            .backfill_title_languages_if_unset(h.clone(), original_language.clone(), spoken.clone())
+            .set_title_languages_if_unset(
+                h.clone(),
+                rec.request.kind,
+                rec.request.tmdb_id,
+                original_language.clone(),
+                spoken.clone(),
+            )
             .await
         {
             debug!(
@@ -893,9 +978,11 @@ async fn persist_title_languages(
     }
 }
 
-/// The best quality across the owned copies `owned_hashes` (the upgrade baseline; the pass passes
-/// a title's copies still in the provider account), or `None` when no owned record is left (all
-/// pruned concurrently; a dangling hash is skipped, not fatal). Known quality beats unknown
+/// The best quality across the copies of the title `kind` `tmdb_id` in the torrents `owned_hashes`
+/// (the upgrade baseline; the pass passes a title's copies still in the provider account), each the
+/// title's own copy in its torrent ([`title_copy`]: for a film, its own file's quality, never
+/// another title's a set holds), or `None` when no copy is left (all pruned concurrently; a
+/// dangling hash is skipped, not fatal). Known quality beats unknown
 /// ([`release::is_unknown_quality`]: no recorded quality, or an untagged resolution / source tier —
 /// the LOWEST quality); among copies on the same side, the highest
 /// `effective_score` wins. A copy with no recorded quality baselines as
@@ -911,6 +998,8 @@ async fn persist_title_languages(
 /// within-ceiling cached candidate can be recognised as an improvement.
 async fn best_owned_quality(
     app: &UpgradePass<'_>,
+    kind: MediaKind,
+    tmdb_id: u64,
     owned_hashes: &[String],
 ) -> Option<QualitySummary> {
     let prefs = &app.config.acquisition.prefs;
@@ -928,7 +1017,7 @@ async fn best_owned_quality(
         // A record concurrently pruned between grouping and here is no longer part of the owned set
         // the swap would delete, so SKIP it rather than aborting the whole baseline (which would
         // leave the title un-upgradeable while a dangling hash lingers in the group).
-        let Some(rec) = app.store.get_owned(h.clone()).await else {
+        let Some(rec) = title_copy(app, h, kind, tmdb_id).await else {
             continue;
         };
         let q = rec.quality.unwrap_or_else(QualitySummary::unknown);
@@ -956,14 +1045,23 @@ async fn best_owned_quality(
     best
 }
 
-/// The highest resolution among the owned copies `hashes` that sit within the `MAX_RESOLUTION`
-/// ceiling, known quality or not (0 when none does or none records one): the floor a corrective
-/// downgrade must not go below ([`drop_downgrades_below`]).
-async fn within_ceiling_floor(app: &UpgradePass<'_>, hashes: &[String]) -> u16 {
+/// The highest resolution among the copies of the title `kind` `tmdb_id` in the torrents `hashes`
+/// ([`title_copy`]) that sit within the `MAX_RESOLUTION` ceiling, known quality or not (0 when none
+/// does or none records one): the floor a corrective downgrade must not go below
+/// ([`drop_downgrades_below`]).
+async fn within_ceiling_floor(
+    app: &UpgradePass<'_>,
+    kind: MediaKind,
+    tmdb_id: u64,
+    hashes: &[String],
+) -> u16 {
     let ceiling = app.config.acquisition.prefs.max_resolution.height();
     let mut floor = 0;
     for h in hashes {
-        if let Some(q) = app.store.get_owned(h.clone()).await.and_then(|r| r.quality) {
+        if let Some(q) = title_copy(app, h, kind, tmdb_id)
+            .await
+            .and_then(|r| r.quality)
+        {
             if q.resolution <= ceiling {
                 floor = floor.max(q.resolution);
             }
@@ -988,24 +1086,28 @@ fn drop_downgrades_below(
     });
 }
 
-/// The owned hashes to PRUNE when a movie upgrade is adopted. When corrective downgrade is NOT
-/// enabled (`ALLOW_RESOLUTION_DOWNGRADE` unset), an owned copy whose resolution sits ABOVE the
-/// `MAX_RESOLUTION` ceiling is EXCLUDED — removing an over-ceiling copy is a corrective downgrade,
-/// which the contract reserves for the gated downgrade path. Without this, the movie path (whose
-/// baseline is widened to the BEST copy — an over-ceiling copy being effective-score-penalised — and
-/// which prunes EVERY owned hash) would delete an over-ceiling engine copy (acquired under a
-/// previously-higher ceiling, so it still carries a known `quality`) as collateral of a
-/// within-ceiling upgrade, silently discarding content. With the flag on, every copy is prunable.
-async fn supersede_hashes(app: &UpgradePass<'_>, owned_hashes: &[String]) -> Vec<String> {
+/// The torrents holding the copies of the film `tmdb_id` that a movie upgrade REPLACES, of
+/// `owned_hashes`. When corrective downgrade is NOT enabled (`ALLOW_RESOLUTION_DOWNGRADE` unset), a
+/// copy whose own file's resolution ([`title_copy`]) sits ABOVE the `MAX_RESOLUTION` ceiling is
+/// EXCLUDED — removing an over-ceiling copy is a corrective downgrade, which the contract reserves
+/// for the gated downgrade path. Without this, the movie path (whose baseline is widened to the
+/// BEST copy — an over-ceiling copy being effective-score-penalised — and which replaces EVERY copy)
+/// would delete an over-ceiling engine copy (acquired under a previously-higher ceiling, so it
+/// still carries a known `quality`) as collateral of a within-ceiling upgrade, silently discarding
+/// content. With the flag on, every copy is replaced. Whether a torrent that held a replaced copy
+/// is pruned is rule 40's question ([`FilmPrune::resolve`]).
+async fn supersede_hashes(
+    app: &UpgradePass<'_>,
+    tmdb_id: u64,
+    owned_hashes: &[String],
+) -> Vec<String> {
     if app.config.allow_resolution_downgrade {
         return owned_hashes.to_vec();
     }
     let ceiling = app.config.acquisition.prefs.max_resolution.height();
     let mut prunable = Vec::with_capacity(owned_hashes.len());
     for h in owned_hashes {
-        let over_ceiling = app
-            .store
-            .get_owned(h.clone())
+        let over_ceiling = title_copy(app, h, MediaKind::Movie, tmdb_id)
             .await
             .and_then(|r| r.quality)
             .is_some_and(|q| q.resolution > ceiling);
@@ -1016,7 +1118,8 @@ async fn supersede_hashes(app: &UpgradePass<'_>, owned_hashes: &[String]) -> Vec
     prunable
 }
 
-/// Whether `slot`'s current selection points at an owned copy of this group that is ABOVE the
+/// Whether `slot`'s current selection points at a copy of this group (of the title `kind`
+/// `tmdb_id`, [`title_copy`]) that is ABOVE the
 /// `MAX_RESOLUTION` ceiling while corrective downgrade is gated OFF (`ALLOW_RESOLUTION_DOWNGRADE`
 /// unset). In that state `supersede_hashes` deliberately RETAINS the over-ceiling copy — but the
 /// swap tail still repoints the slot unconditionally, so adopting a within-ceiling "upgrade" (rated
@@ -1028,6 +1131,8 @@ async fn supersede_hashes(app: &UpgradePass<'_>, owned_hashes: &[String]) -> Vec
 async fn served_slot_is_retained_over_ceiling(
     app: &UpgradePass<'_>,
     slot: &str,
+    kind: MediaKind,
+    tmdb_id: u64,
     owned_hashes: &[String],
 ) -> bool {
     if app.config.allow_resolution_downgrade {
@@ -1043,20 +1148,25 @@ async fn served_slot_is_retained_over_ceiling(
         return false;
     }
     let ceiling = app.config.acquisition.prefs.max_resolution.height();
-    app.store
-        .get_owned(sel.hash.clone())
+    title_copy(app, &sel.hash, kind, tmdb_id)
         .await
         .and_then(|r| r.quality)
         .is_some_and(|q| q.resolution > ceiling)
 }
 
-/// The IMDB id to scrape a group with: prefer ANY owned copy that actually carries a non-empty
-/// IMDB id (Torrentio is IMDB-keyed) over only the lexicographically-first representative — in a
-/// mixed group the representative can be an empty-imdb account-mirror record, which would otherwise
-/// permanently exclude an otherwise-upgradeable title. `None` only when NO owned copy has an id.
-async fn group_imdb_id(app: &AppState, owned_hashes: &[String]) -> Option<String> {
+/// The IMDB id to scrape the title `kind` `tmdb_id` with: prefer ANY record in `owned_hashes` that
+/// carries a non-empty IMDB id for that title (Torrentio is IMDB-keyed; [`held_copy`]) over only
+/// the lexicographically-first representative — in a mixed group the representative can be an
+/// empty-imdb account-mirror record, which would otherwise permanently exclude an
+/// otherwise-upgradeable title. `None` only when NO record has an id for it.
+async fn group_imdb_id(
+    app: &AppState,
+    kind: MediaKind,
+    tmdb_id: u64,
+    owned_hashes: &[String],
+) -> Option<String> {
     for h in owned_hashes {
-        if let Some(rec) = app.store.get_owned(h.clone()).await {
+        if let Some(rec) = held_copy(app, h, kind, tmdb_id).await {
             if !rec.request.imdb_id.is_empty() {
                 return Some(rec.request.imdb_id);
             }
@@ -1089,11 +1199,14 @@ struct StagedUpgrade {
 /// provider listing it fetches just before its final idle check, so a presence-dependent decision
 /// (phase a2's pack prune) is made on the same snapshot the prune itself runs against.
 enum PrunePlan {
-    /// Prune exactly these hashes (movie, singleton episode, over-ceiling pack correction).
+    /// Prune exactly these hashes (singleton episode, over-ceiling pack correction).
     Hashes(Vec<String>),
     /// Phase (a2): prune the multi-episode pack only if [`pack_prunable_after_repoint`] holds when
     /// coverage counts only OTHER records whose torrent is PRESENT ([`PackPrune::resolve`]).
     Pack(PackPrune),
+    /// A film's swap: prune each torrent that held a replaced copy unless rule 40 keeps it
+    /// ([`FilmPrune::resolve`]).
+    Film(FilmPrune),
 }
 
 impl PrunePlan {
@@ -1103,16 +1216,156 @@ impl PrunePlan {
         match self {
             PrunePlan::Hashes(h) => h.clone(),
             PrunePlan::Pack(p) => vec![p.hash.clone()],
+            PrunePlan::Film(f) => f.replaced.clone(),
         }
     }
 
     /// The hashes to prune, given the provider `listing` fetched for this swap.
-    fn resolve(&self, listing: &[crate::rd_client::Torrent]) -> Vec<String> {
+    async fn resolve(&self, app: &AppState, listing: &[crate::rd_client::Torrent]) -> Vec<String> {
         match self {
             PrunePlan::Hashes(h) => h.clone(),
             PrunePlan::Pack(p) => p.resolve(listing),
+            PrunePlan::Film(f) => f.resolve(app, listing).await,
         }
     }
+}
+
+/// The inputs of rule 40 for a film's swap ([`PrunePlan::Film`]).
+struct FilmPrune {
+    tmdb_id: u64,
+    /// The torrents that held the copies of the film the swap replaces ([`supersede_hashes`]).
+    replaced: Vec<String>,
+    /// The pass's configuration: the quality prefs copies are compared under, and the removal
+    /// delay that keeps a title that left its last list.
+    config: std::sync::Arc<crate::config::Config>,
+}
+
+impl FilmPrune {
+    /// Rule 40 for the film's swap: the replaced torrents to prune ([`prunable_after_swap`]).
+    async fn resolve(&self, app: &AppState, listing: &[crate::rd_client::Torrent]) -> Vec<String> {
+        prunable_after_swap(
+            app,
+            &self.config,
+            &(MediaType::Movie, self.tmdb_id),
+            &self.replaced,
+            listing,
+        )
+        .await
+    }
+}
+
+/// Rule 40 (ruling 26): of the torrents `replaced` that held the copies of the title `swapped` a
+/// swap has just replaced, those to prune. A torrent stays, and only the slot moves, while:
+///
+/// - it is needed (rule 29, [`crate::tasks::needed_torrents`], judged with every replaced torrent
+///   left out): it holds a copy of a kept title that no torrent that remains serves as well, or a
+///   kept title it has no copy of, or a kept title while its files are unread;
+/// - it is protected ([`crate::keeping::protected`], rule 31: added directly, with a file DMM
+///   could not place);
+/// - or it was added directly and its files are unread, unless a cached file list of it shows a
+///   single feature-length video ([`crate::acquire::count_feature_videos`]), since the scan has not
+///   yet said what it holds (rule 50): a list that shows more than one (a set the schema step
+///   carried as one film's record), no list cached, or none that can be read (the read of the
+///   cache fails, [`crate::store::Store::try_all_infos`], or its row does not decode) keeps it.
+///
+/// The swapped title itself is left out of the kept titles, so only the other titles a torrent
+/// holds can keep it. The swap has already judged the staged copy better than each copy it
+/// replaces, under the resolution ceiling, which `needed_torrents` does not read (it ranks
+/// resolution first, so a corrective downgrade would keep every copy it replaces); and the staged
+/// copy's files are unread until the scan places them, so it serves nothing there yet.
+///
+/// A torrent serves only as dedup counts it ([`crate::tasks::serving_torrents`]): listed
+/// `downloaded` in the swap's `listing`, not hidden by the instant repair, with a cached file list
+/// that shows a video. The records and the lists are read afresh, so a title listed while the pass
+/// ran counts. When the records or the lists cannot be read, nothing is pruned.
+async fn prunable_after_swap(
+    app: &AppState,
+    config: &crate::config::Config,
+    swapped: &crate::keeping::TitleKey,
+    replaced: &[String],
+    listing: &[crate::rd_client::Torrent],
+) -> Vec<String> {
+    let (media_type, tmdb_id) = swapped;
+    let records = match app.store.try_all_torrents().await {
+        Ok(records) => records,
+        Err(e) => {
+            warn!("upgrade: {media_type:?} tmdb {tmdb_id} the torrent records could not be read ({e}); pruning nothing");
+            return Vec::new();
+        }
+    };
+    let lists = match app.store.list_snapshot().await {
+        Ok(lists) => lists,
+        Err(e) => {
+            warn!("upgrade: {media_type:?} tmdb {tmdb_id} the lists could not be read ({e}); pruning nothing");
+            return Vec::new();
+        }
+    };
+    let (listed, leaving) = crate::keeping::listed_and_leaving(&lists);
+    let mut kept = crate::keeping::kept_titles(
+        &records,
+        &listed,
+        &leaving,
+        now_secs(),
+        config.watchlist.removal_delay_secs,
+    );
+    kept.remove(swapped);
+    let hidden = app.repair_manager.hidden_torrent_ids().await;
+    // The cached file lists. Where none of a torrent's can be read (the read fails, or its row does
+    // not decode), what an unread torrent holds is unknown, and the carve-out below keeps it.
+    let infos = match app.store.try_all_infos().await {
+        Ok(infos) => infos,
+        Err(e) => {
+            warn!("upgrade: {media_type:?} tmdb {tmdb_id} the cached file lists could not be read ({e}); keeping every unread torrent added directly");
+            std::collections::HashMap::new()
+        }
+    };
+    let serving = crate::tasks::serving_torrents(listing, &hidden, infos.values());
+    let without: std::collections::HashSet<String> =
+        replaced.iter().map(|h| h.to_ascii_lowercase()).collect();
+    let needed = crate::tasks::needed_torrents(
+        &records,
+        &kept,
+        &without,
+        &serving,
+        &config.acquisition.prefs,
+    );
+    // Per hash, the most feature-length videos any of its cached file lists shows.
+    let mut features: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for info in infos.values() {
+        let count = features.entry(info.hash.to_ascii_lowercase()).or_default();
+        *count = (*count).max(crate::acquire::count_feature_videos(info));
+    }
+    let by_hash: std::collections::HashMap<String, &TorrentRecord> = records
+        .iter()
+        .map(|(h, rec)| (h.to_ascii_lowercase(), rec))
+        .collect();
+    replaced
+        .iter()
+        .filter(|h| {
+            let lc = h.to_ascii_lowercase();
+            let rec = by_hash.get(&lc);
+            let why = if needed.contains(&lc) {
+                Some("another title it holds needs it")
+            } else if rec.is_some_and(|rec| crate::keeping::protected(rec)) {
+                Some("added directly with a file DMM could not place")
+            } else if rec.is_some_and(|rec| {
+                rec.origin == Origin::AddedDirectly
+                    && !rec.files_read()
+                    && features.get(&lc) != Some(&1)
+            }) {
+                Some("added directly, its files unread, and no file list of it showing a single film")
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                debug!(
+                    "upgrade: {media_type:?} tmdb {tmdb_id} {h} kept: {why}; only the slot moves"
+                );
+            }
+            why.is_none()
+        })
+        .cloned()
+        .collect()
 }
 
 /// The inputs of one phase-(a2) pack-prune decision ([`PrunePlan::Pack`]).
@@ -1235,6 +1488,15 @@ async fn apply_upgrade(
             staged.hash
         )));
     }
+    // Ruling 27: a film's prune and dedup never judge at the same time. The lock is held from here,
+    // before the read re-check and before `prunable_after_swap` reads the records, to the prune's
+    // last delete, so a film's prune judges with what dedup deleted gone, and dedup reads the
+    // records after these deletes. (A pack prune judges coverage its caller read before the lock.)
+    // Taken here, after the listing, so that waiting for dedup comes before the read re-check,
+    // which stays the last thing before the slot writes and the prune. Taken after the run gate
+    // (held for the whole pass), and held across store reads and writes, in-memory checks and the
+    // provider's deletes only.
+    let _judging = app.redundant_removal.lock().await;
     // Re-check IMMEDIATELY before the destructive swap+prune. Staging above can take many seconds
     // (add + select + cached-poll + 4 MB probe), during which a player may have started reading a
     // copy this swap changes: one it prunes, or one a repointed slot stops showing. If so, fully
@@ -1291,7 +1553,8 @@ async fn apply_upgrade(
     }
     // What a swap prunes is a copy the pass's own listing showed, never one adopted this visit, so
     // the listing alone locates its torrents.
-    if !prune_behind_staged(app, &staged.hash, &prune.resolve(&listing), &listing, &[]).await {
+    let pruned = prune.resolve(app, &listing).await;
+    if !prune_behind_staged(app, &staged.hash, &pruned, &listing, &[]).await {
         return Err(SwapSkip::Deferred(format!(
             "staged {} no longer owned; not pruning what it supersedes",
             staged.hash
@@ -1317,12 +1580,18 @@ async fn roll_back_recorded(app: &AppState, staged: &StagedUpgrade) {
     }
 }
 
-/// Drop what the store holds for a copy whose torrent is gone: its owned record, its authoritative
-/// id and any selection slot still naming it, in one transaction (`Store::forget_owned`), so a
-/// write failure never leaves an authoritative id or a slot behind for a forgotten record. A slot
-/// naming a deleted torrent is stale anyway (the VFS falls back past it).
+/// Drop what the store holds for a copy whose torrent is gone, and mark its hash removed (ruling 9),
+/// in one transaction (`Store::mark_removed_and_forget`): its record and any selection slot still
+/// naming it go, so a write failure never leaves a slot behind for a forgotten record, and the mark
+/// keeps a listing that still shows the torrent for a moment from having it placed afresh or taken
+/// up by the account mirror as added directly. A slot naming a deleted torrent is stale anyway (the
+/// VFS falls back past it).
 async fn forget_deleted_copy(app: &AppState, hash: &str) {
-    if let Err(e) = app.store.forget_owned(hash.to_string()).await {
+    if let Err(e) = app
+        .store
+        .mark_removed_and_forget(hash.to_string(), now_secs())
+        .await
+    {
         warn!("upgrade: dropping the records of deleted {hash} failed: {e}");
     }
 }
@@ -1393,8 +1662,11 @@ fn ordering_prefs(
 }
 
 /// Rank all CACHED target-improvement candidates best-first, skipping owned and blacklisted
-/// hashes, candidates whose reported file is a known-unverifiable container ([`known_unverifiable`])
-/// and anything failing `score()`'s hard filters (ceiling / cam / dead-seeder). Improvement is judged
+/// hashes, for a film a release of several films (a set, rule 33: its search result shows one,
+/// [`release::search_result_shows_a_set`], or its file list showed one,
+/// `AcquisitionEngine::is_known_set`), candidates whose reported file is a known-unverifiable
+/// container ([`known_unverifiable`]) and anything failing `score()`'s hard filters (ceiling / cam /
+/// dead-seeder). Improvement is judged
 /// on the raw prefs AND, again, with the candidate scored under the title's [`ordering_prefs`]
 /// (`req`) — so a release acquisition would rank below the owned copy (a wrong-language penalty) is
 /// never a candidate; against an unknown-quality (or uncached) owned copy, whose comparison ignores
@@ -1437,6 +1709,13 @@ async fn rank_changes(
             continue;
         }
         if blacklist.contains(&r.info_hash.to_ascii_lowercase()) {
+            continue;
+        }
+        // Rule 33: a film is never upgraded to a release of several films, whose search result
+        // shows one (rule 35) or whose file list did when it was last added (`is_known_set`).
+        if media == MediaKind::Movie
+            && (release::search_result_shows_a_set(raw) || app.engine.is_known_set(&r.info_hash))
+        {
             continue;
         }
         if known_unverifiable(&r) {
@@ -1542,11 +1821,20 @@ async fn try_upgrade_movie(
     owned_hashes: &[String],
     owned_rec: &OwnedRecord,
     idle_window: Duration,
-    collections: &std::collections::HashSet<String>,
 ) -> Result<(), UpgradeSkip> {
-    // 1. Baseline = the BEST quality across the title's owned copies still in the provider account
-    //    (`owned_hashes`: the pass passes only those) — NOT an arbitrary one.
-    //    The swap below prunes every owned hash it supersedes (all of them, bar an over-ceiling copy
+    // The film's copies (rules 5 and 39): the torrents among `owned_hashes` (those still in the
+    // provider account, which the pass passes) that hold a copy of it, each read as the film's own
+    // file ([`film_copy_of`]), whatever else the torrent holds. A torrent that holds the film only
+    // beside another of its files is no copy of it, so it is neither weighed nor replaced.
+    let mut group_owned: Vec<(String, OwnedRecord)> = Vec::new();
+    for h in owned_hashes {
+        if let Some(r) = title_copy(app, h, MediaKind::Movie, tmdb_id).await {
+            group_owned.push((h.clone(), r));
+        }
+    }
+    let film_copies: Vec<String> = group_owned.iter().map(|(h, _)| h.clone()).collect();
+    // 1. Baseline = the BEST quality across the film's copies — NOT an arbitrary one.
+    //    The swap below replaces every copy it supersedes (all of them, bar an over-ceiling copy
     //    while corrective downgrade is off — `supersede_hashes`), so if a title has multiple copies,
     //    comparing against only the representative (lexicographically-first) copy could "upgrade"
     //    past the worse copy yet DELETE a better one — e.g. own {WEB 1080p, REMUX 1080p}, baseline off
@@ -1557,17 +1845,12 @@ async fn try_upgrade_movie(
     //    probe. An over-ceiling copy is never unknown (the tick-start backfill re-derives a missing
     //    quality from its file name first): it is deliberately baselined via the ceiling-penalised
     //    `effective_score` (see the corrective-downgrade path). Checked BEFORE the scrape so a title
-    //    with no owned record left doesn't waste a scrape. (`owned_rec` is still used below for the
+    //    with no copy left doesn't waste a scrape. (`owned_rec` is still used below for the
     //    request's imdb_id/metadata — only the quality BASELINE is widened here.)
-    let Some(current) = best_owned_quality(app, owned_hashes).await else {
+    let Some(current) = best_owned_quality(app, MediaKind::Movie, tmdb_id, &film_copies).await
+    else {
         return Err(UpgradeSkip::NoChange("no owned copy left".into()));
     };
-    let mut group_owned: Vec<(String, OwnedRecord)> = Vec::new();
-    for h in owned_hashes {
-        if let Some(r) = app.store.get_owned(h.clone()).await {
-            group_owned.push((h.clone(), r));
-        }
-    }
     // A `Pending` copy is `observe`'s: it is still downloading or unchecked, and `observe` repoints
     // the film's slot to it once it settles. A swap now would prune it mid-download (an uncached
     // copy's quality makes any cached release read as an improvement). Reconsider the title once it
@@ -1580,16 +1863,6 @@ async fn try_upgrade_movie(
             "a copy of the film is still Pending; deferring".into(),
         ));
     }
-    // A multi-film collection mirrored as this film's copy: the VFS shows every film in it, so a
-    // swap would prune (and the repointed slot hide) the other films. Never upgrade it.
-    if group_owned
-        .iter()
-        .any(|(h, _)| collections.contains(&h.to_ascii_lowercase()))
-    {
-        return Err(UpgradeSkip::NoChange(
-            "owned copy is a multi-feature collection".into(),
-        ));
-    }
     // Corrective-downgrade guard: if the baseline is a WITHIN-ceiling copy (so any adopted candidate
     // is rated `Improvement::Upgrade`, bypassing the downgrade gate) yet the SERVED slot points at a
     // separate over-ceiling copy we are deliberately RETAINING (ALLOW_RESOLUTION_DOWNGRADE off), then
@@ -1600,7 +1873,14 @@ async fn try_upgrade_movie(
     // Checked before the scrape so it costs no network call.
     let ceiling = app.config.acquisition.prefs.max_resolution.height();
     if current.resolution <= ceiling
-        && served_slot_is_retained_over_ceiling(app, &movie_slot(tmdb_id), owned_hashes).await
+        && served_slot_is_retained_over_ceiling(
+            app,
+            &movie_slot(tmdb_id),
+            MediaKind::Movie,
+            tmdb_id,
+            &film_copies,
+        )
+        .await
     {
         debug!(
             "upgrade: tmdb {} served movie copy is over-ceiling and retained; not repointing (corrective downgrade gated off)",
@@ -1615,7 +1895,7 @@ async fn try_upgrade_movie(
     // every budgeted tick (mirrors `build_acquire_request`'s skip on the acquisition path). Resolve
     // the id from ANY owned copy in the group, not just the representative — a mixed group whose
     // representative is an empty-imdb mirror must still be upgradeable via an engine copy's id.
-    let Some(imdb_id) = group_imdb_id(app, owned_hashes).await else {
+    let Some(imdb_id) = group_imdb_id(app, MediaKind::Movie, tmdb_id, owned_hashes).await else {
         return Err(UpgradeSkip::NoChange(
             "no imdb id in any owned copy; cannot scrape for upgrade".into(),
         ));
@@ -1644,18 +1924,22 @@ async fn try_upgrade_movie(
         &req,
     )
     .await;
-    drop_downgrades_below(&mut ranked, within_ceiling_floor(app, owned_hashes).await);
+    drop_downgrades_below(
+        &mut ranked,
+        within_ceiling_floor(app, MediaKind::Movie, tmdb_id, &film_copies).await,
+    );
     if ranked.is_empty() {
         return Err(UpgradeSkip::NoChange("no meaningful upgrade".into()));
     }
-    // The movie baseline spans every owned copy in the account (the swap prunes the superseded
-    // copies, `supersede_hashes`), so the first hash is a stable stand-in for the downgrade preview
-    // log.
-    let old_hash = owned_hashes.first().map(String::as_str).unwrap_or("");
-    // Prune the superseded copies — but NOT an over-ceiling copy unless corrective downgrade is
+    // The movie baseline spans every copy of the film in the account (the swap replaces the
+    // superseded copies, `supersede_hashes`), so the first hash is a stable stand-in for the
+    // downgrade preview log.
+    let old_hash = film_copies.first().map(String::as_str).unwrap_or("");
+    // Replace the superseded copies — but NOT an over-ceiling copy unless corrective downgrade is
     // enabled (`supersede_hashes`), so a within-ceiling upgrade never deletes an over-ceiling copy
-    // as collateral.
-    let supersede = supersede_hashes(app, owned_hashes).await;
+    // as collateral. A torrent that held a replaced copy is pruned only when rule 40 lets it go
+    // ([`FilmPrune::resolve`]); otherwise only the slot moves.
+    let supersede = supersede_hashes(app, tmdb_id, &film_copies).await;
     // The swap prunes the superseded copies and repoints the film's slot, so a read of any copy
     // holds it back (conservative: an over-ceiling copy `supersede_hashes` keeps counts too).
     let copies = copies_serving(app, MediaKind::Movie, tmdb_id, None).await;
@@ -1682,7 +1966,11 @@ async fn try_upgrade_movie(
                         torrent_id: staged.1,
                         slot_files: vec![(movie_slot(tmdb_id), staged.2)],
                     },
-                    PrunePlan::Hashes(supersede.clone()),
+                    PrunePlan::Film(FilmPrune {
+                        tmdb_id,
+                        replaced: supersede.clone(),
+                        config: app.config.clone(),
+                    }),
                     idle_window,
                 )
                 .await?;
@@ -1779,22 +2067,15 @@ async fn stage_and_verify(
         discard_staged(app, &hash, &torrent_id).await;
         return Err(UpgradeSkip::NoChange("no video file".into()));
     };
-    // Movie-pack guard: a candidate that materialises into more than one feature-sized
-    // video is a multi-movie pack (providers like TorBox auto-select all files) — never adopt it.
-    // Run BEFORE title-validation to save a TMDB lookup on a pack that would be rejected anyway.
+    // Rule 33: an upgrade never stages a release of several films. Its whole file list holding more
+    // than one feature-sized video shows one (rules 35 and 36), which `rank_changes` could not tell
+    // from the search result. It is deleted again and remembered as a set, so no later pass adds it,
+    // and it is not blacklisted: nothing is wrong with it, and a fetch for the film may still take
+    // it once no single-film release is left. Run BEFORE the title check, which it saves.
     if crate::acquire::count_feature_videos(&fresh) > 1 {
         discard_staged(app, &hash, &torrent_id).await;
-        let _ = app
-            .store
-            .blacklist_add(
-                MediaKind::Movie,
-                tmdb_id,
-                hash.clone(),
-                "MoviePack",
-                now_secs(),
-            )
-            .await;
-        return Err(UpgradeSkip::NoChange("multi-feature pack".into()));
+        app.engine.note_set(&hash);
+        return Err(UpgradeSkip::NoChange("holds several films".into()));
     }
     // A wrong title or a probe reject is blacklisted and the next candidate tried; no verdict (TMDB
     // unreachable, or a deferred probe) is not held against the release, and the title is retried
@@ -1834,44 +2115,38 @@ async fn stage_and_verify(
     Ok((hash, torrent_id, selected_path))
 }
 
-/// Record a staged, verified candidate (`hash`, added as `torrent_id`) as owned + authoritative — the
-/// last step of every staging site before its swap. If either write fails, the candidate is rolled
-/// back (its owned record dropped, best effort, and its torrent deleted by the id the add returned)
-/// and the caller defers: pruning against a replacement with no owned record would strand it as an
-/// empty-provenance mirror copy, and a staged torrent left in the account could never be staged
-/// again ([`add_staging_candidate`] refuses a hash already there), so it is deleted for a later tick
-/// to stage afresh.
+/// Record a staged, verified candidate (`hash`, added as `torrent_id`) — the last step of every
+/// staging site before its swap. `copy` names the title, and for a show the episodes, it was staged
+/// for, and its quality. Its record is the torrent's (`TorrentRecord::single_title`), in one write:
+/// DMM fetched it (rule 2), `fetched_for` names the title and episode of `copy`'s request (rule 6),
+/// it is `Verified`, since the upgrade's own title check and probe passed it (so `observe`, which
+/// settles only `Pending` records, leaves it alone), and its files are unread until the scan places
+/// them. If the write fails, the candidate's torrent is deleted by the id the add returned and the
+/// caller defers: pruning against a replacement with no record would strand it as a copy added
+/// directly, and a staged torrent left in the account could never be staged again
+/// ([`add_staging_candidate`] refuses a hash already there), so it is deleted for a later tick to
+/// stage afresh.
 async fn record_staged(
     app: &AppState,
     hash: &str,
     torrent_id: &str,
-    rec: OwnedRecord,
+    copy: OwnedRecord,
 ) -> Result<(), String> {
-    let metadata = rec.request.metadata.clone();
-    let failed = if app.store.put_owned(hash.to_string(), rec).await.is_err() {
-        Some("owned-record")
-    } else if app
-        .store
-        .put_authoritative(hash.to_string(), metadata)
-        .await
-        .is_err()
-    {
-        let _ = app.store.remove_owned(hash.to_string()).await;
-        Some("authoritative")
-    } else {
-        None
-    };
-    match failed {
-        None => {
+    let record = TorrentRecord::single_title(&OwnedRecord {
+        origin: Origin::Fetched,
+        ..copy
+    });
+    match app.store.put_torrent(hash.to_string(), record).await {
+        Ok(()) => {
             // Recorded: the candidate is owned now, so its staging intent is done. A failed clear is
             // harmless — the sweep closes an intent whose hash is owned without deleting anything.
             let _ = app.store.clear_staging_intent(hash.to_string()).await;
             Ok(())
         }
-        Some(what) => {
+        Err(e) => {
             discard_staged(app, hash, torrent_id).await;
             Err(format!(
-                "staged {what} write failed; dropped the staged candidate"
+                "staged record write failed ({e}); dropped the staged candidate"
             ))
         }
     }
@@ -1987,17 +2262,30 @@ async fn add_staging_candidate(
     Ok(added)
 }
 
-/// Delete a staged candidate's torrent by the id its add returned and, once that succeeded, close
-/// its staging intent. A failed delete keeps the intent, so the account mirror still leaves the
-/// unchecked torrent alone and [`sweep_staging_intents`] deletes it later.
+/// Delete a staged candidate's torrent by the id its add returned and, once that succeeded, mark
+/// its hash removed (ruling 9, `Store::mark_removed_and_forget`, as `acquire` marks a release it
+/// deletes again) and then close its staging intent: the mark keeps a listing that still shows the
+/// torrent for a moment from having the account mirror take it up as added directly. A failed
+/// delete, or a failed mark, keeps the intent, so the account mirror still leaves the unchecked
+/// torrent alone and [`sweep_staging_intents`] deletes it later.
 async fn discard_staged(app: &AppState, hash: &str, torrent_id: &str) {
-    match app.provider.delete_torrent(torrent_id).await {
-        Ok(()) => {
+    if let Err(e) = app.provider.delete_torrent(torrent_id).await {
+        warn!(
+            "upgrade: deleting staged candidate {} ({}) failed: {}; the staging sweep retries it",
+            hash, torrent_id, e
+        );
+        return;
+    }
+    match app
+        .store
+        .mark_removed_and_forget(hash.to_string(), now_secs())
+        .await
+    {
+        Ok(_) => {
             let _ = app.store.clear_staging_intent(hash.to_string()).await;
         }
         Err(e) => warn!(
-            "upgrade: deleting staged candidate {} ({}) failed: {}; the staging sweep retries it",
-            hash, torrent_id, e
+            "upgrade: the removal mark of discarded candidate {hash} failed: {e}; its staging intent stays for the sweep"
         ),
     }
 }
@@ -2104,7 +2392,8 @@ pub(crate) struct StagingSweep {
     pub(crate) open: std::collections::HashSet<String>,
 }
 
-/// Delete a torrent (owned-only) and drop its owned record + authoritative id, against an
+/// Delete a torrent (owned-only), then mark its hash removed and drop its record and the slots
+/// naming it ([`forget_deleted_copy`]), against an
 /// already-fetched provider listing — so a caller pruning N hashes does ONE `get_torrents()` instead
 /// of N (the movie swap and the consolidation prune both fetch the listing once and reuse it).
 ///
@@ -2506,8 +2795,8 @@ async fn stage_and_await_cached(
 /// locate the target `(season, episode)` among the resolved files (rejecting a multi-season pack —
 /// that belongs to consolidation, not the per-episode path — and a candidate that turns out to lack
 /// the target episode), validate the title, and probe the same audio/subtitle gate as acquisition.
-/// On success records the episode `OwnedRecord` (Verified, `Fetched`) + authoritative id and
-/// returns `(hash, torrent_id, file_path)`. On any failure the staged torrent is cleaned up and the
+/// On success records the torrent as fetched for the episode ([`record_staged`]: `Verified`,
+/// `Fetched`) and returns `(hash, torrent_id, file_path)`. On any failure the staged torrent is cleaned up and the
 /// current release is left untouched (non-destructive). Episodes are read as acquisition reads them
 /// ([`crate::vfs::show_episode_files`]), so a single-file release that names its episode by an
 /// absolute number and no code (`[Group] Show - 05 (1080p).mkv`) is a single. A candidate that is
@@ -3274,7 +3563,7 @@ async fn upgrade_show_episodes_and_packs(
     // Torrentio is IMDB-keyed: without an id anywhere in the group there is nothing to scrape.
     // Consolidation performs the identical check independently, so it self-skips too. Not a
     // deferral — there is no work to reconsider.
-    let Some(imdb_id) = group_imdb_id(app, group_hashes).await else {
+    let Some(imdb_id) = group_imdb_id(app, MediaKind::Series, tmdb_id, group_hashes).await else {
         return ShowEpisodePass::default();
     };
     // What phases (a), (a2) and (b) adopted / found to be no single so far this tick.
@@ -3314,6 +3603,8 @@ async fn upgrade_show_episodes_and_packs(
             && served_slot_is_retained_over_ceiling(
                 app,
                 &crate::store::episode_slot(tmdb_id, season, episode),
+                MediaKind::Series,
+                tmdb_id,
                 group_hashes,
             )
             .await
@@ -3345,7 +3636,9 @@ async fn upgrade_show_episodes_and_packs(
         let baseline_hashes: Vec<String> =
             std::iter::once(hash.clone()).chain(served_other).collect();
         let q = if baseline_hashes.len() > 1 {
-            best_owned_quality(app, &baseline_hashes).await.unwrap_or(q)
+            best_owned_quality(app, MediaKind::Series, tmdb_id, &baseline_hashes)
+                .await
+                .unwrap_or(q)
         } else {
             q
         };
@@ -3384,7 +3677,7 @@ async fn upgrade_show_episodes_and_packs(
         // within-ceiling one of unknown quality: the slot must not move below that copy.
         drop_downgrades_below(
             &mut ranked,
-            within_ceiling_floor(app, &baseline_hashes).await,
+            within_ceiling_floor(app, MediaKind::Series, tmdb_id, &baseline_hashes).await,
         );
         let target = EpisodeTarget {
             req: &req,
@@ -4548,6 +4841,7 @@ mod tests {
             scan_nudge: tokio::sync::watch::channel(0).0,
             run_gate: Arc::new(crate::account_move::RunGate::default()),
             jellyfin_gate: Arc::new(crate::account_move::RunGate::default()),
+            redundant_removal: Arc::new(tokio::sync::Mutex::new(())),
             jellyfin_events: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             first_scan: Arc::new(crate::app_state::FirstScan::default()),
             env_moved: Arc::from([]),
@@ -4669,7 +4963,6 @@ mod tests {
             &["hold".to_string()],
             &hold,
             Duration::from_secs(300),
-            &std::collections::HashSet::new(),
         )
         .await;
         assert!(
@@ -5236,7 +5529,6 @@ mod tests {
             &["h2160".to_string(), "hold".to_string()],
             &rec,
             Duration::from_secs(0),
-            &std::collections::HashSet::new(),
         )
         .await;
         assert!(r.is_ok(), "the within-ceiling upgrade proceeds");
@@ -5335,7 +5627,6 @@ mod tests {
             &["h2160".to_string(), "hold".to_string()],
             &rec,
             Duration::from_secs(0),
-            &std::collections::HashSet::new(),
         )
         .await;
         assert!(
@@ -7162,6 +7453,7 @@ mod tests {
         let mut rec = store.get_owned("hold".into()).await.unwrap();
         rec.origin = Origin::AddedDirectly;
         store.put_owned("hold".into(), rec).await.unwrap();
+        cache_one_feature(&store, "t-hold", "hold").await;
         let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider = remux_staging_provider(vec![old], deleted.clone());
         let scraper = Arc::new(MockScraper {
@@ -7675,7 +7967,6 @@ mod tests {
             &["hold".to_string(), "hpend".to_string()],
             &rec,
             Duration::from_secs(0),
-            &std::collections::HashSet::new(),
         )
         .await;
 
@@ -7685,45 +7976,610 @@ mod tests {
         assert!(store.get_owned("hpend".into()).await.is_some());
     }
 
-    /// A mirrored copy that is a multi-film collection (two selected feature-sized videos in its
-    /// persisted identification) is recorded as one film's copy; the VFS shows every film in it,
-    /// so a swap would delete the others. It is never upgraded. With one of the films selected it
-    /// is a single-film copy and is upgraded as before.
+    // ── a film inside a set ─────────────────────────────────────────────
+
+    /// The film the set tests upgrade (the REMUX candidate's film, IMDB id `tt0027205`), and the
+    /// other film its set holds (`tt0027206`).
+    const SET_FILM: u64 = 27205;
+    const OTHER_FILM: u64 = 27206;
+
+    /// A film as a torrent's record holds it, with its TMDB languages known, so no language
+    /// backfill runs.
+    fn held_film(tmdb_id: u64, title: &str) -> crate::torrents::HeldTitle {
+        crate::torrents::HeldTitle {
+            spoken_languages: Some(vec![]),
+            ..crate::torrents::fixtures::film(tmdb_id, title, "2020")
+        }
+    }
+
+    /// An 8 GB video file placed as the film `tmdb_id`, with `quality`.
+    fn film_file_of(
+        path: &str,
+        tmdb_id: u64,
+        quality: QualitySummary,
+    ) -> crate::torrents::FileRecord {
+        crate::torrents::FileRecord {
+            quality: Some(quality),
+            ..crate::torrents::fixtures::film_file(path, 8_000_000_000, tmdb_id)
+        }
+    }
+
+    /// A checked 1080p REMUX copy's quality, which the REMUX candidate does not improve on.
+    fn q1080_remux() -> QualitySummary {
+        QualitySummary {
+            cached: true,
+            source_tier: 8_000,
+            resolution: 1080,
+            score: 100_000,
+            unverified: false,
+        }
+    }
+
+    /// The files of a set holding [`SET_FILM`] at `film` and [`OTHER_FILM`] at `other`.
+    fn set_files(film: QualitySummary, other: QualitySummary) -> Vec<crate::torrents::FileRecord> {
+        vec![
+            film_file_of("Set/M.2020.mkv", SET_FILM, film),
+            film_file_of("Set/N.2021.mkv", OTHER_FILM, other),
+        ]
+    }
+
+    /// A pass over `records`, each listed as the downloaded torrent `t-<hash>`, whose search finds
+    /// the cached REMUX `hnew` ([`remux_candidate`]). [`SET_FILM`]'s slot names its file in the
+    /// last record that holds a copy of it. Returns the app, the scraper and the torrent ids the
+    /// provider deletes.
+    async fn pass_over(
+        store: &Store,
+        records: Vec<(&str, crate::torrents::TorrentRecord)>,
+    ) -> (
+        AppState,
+        Arc<MockScraper>,
+        Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let scraper = Arc::new(MockScraper {
+            candidates: vec![remux_candidate()],
+            ..Default::default()
+        });
+        let (app, deleted) = pass_over_with(store, records, scraper.clone()).await;
+        (app, scraper, deleted)
+    }
+
+    /// [`pass_over`] with `scraper` in place of the one that finds the REMUX candidate.
+    async fn pass_over_with(
+        store: &Store,
+        records: Vec<(&str, crate::torrents::TorrentRecord)>,
+        scraper: Arc<dyn Scraper>,
+    ) -> (AppState, Arc<std::sync::Mutex<Vec<String>>>) {
+        let mut listing = Vec::new();
+        for (hash, rec) in records {
+            if let Some(file) = rec.film_copy(SET_FILM) {
+                store
+                    .put_selection(
+                        movie_slot(SET_FILM),
+                        SelectionEntry {
+                            hash: hash.into(),
+                            file_path: file.path.clone(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+            store.put_torrent(hash.into(), rec).await.unwrap();
+            listing.push(Torrent {
+                id: format!("t-{hash}"),
+                hash: hash.into(),
+                status: "downloaded".into(),
+                ..Default::default()
+            });
+        }
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = remux_staging_provider(listing, deleted.clone());
+        (app_with(scraper, provider, store.clone()), deleted)
+    }
+
+    /// The hash [`SET_FILM`]'s slot names.
+    async fn set_film_slot(store: &Store) -> String {
+        store
+            .get_selection(movie_slot(SET_FILM))
+            .await
+            .unwrap()
+            .hash
+    }
+
+    /// Rule 39: a film whose copy sits in a set is upgraded like any other film. The better
+    /// release is staged for it, recorded as fetched for it, and the film's slot moves there. Here
+    /// the set was added directly, and its cached file list shows both films selected. Its other
+    /// film waits for the designated user, so it is kept, and the set stays for it (rule 40).
     #[tokio::test]
-    async fn a_mirrored_multi_film_collection_is_never_upgraded() {
-        for second_selected in [1, 0] {
+    async fn a_film_whose_copy_sits_in_a_set_is_upgraded_like_any_other() {
+        let store = mem_store().await;
+        let feature = |id: u32, path: &str| TorrentFile {
+            id,
+            path: path.into(),
+            bytes: 8_000_000_000,
+            selected: 1,
+        };
+        store
+            .put_infos(vec![(
+                "t-hset".into(),
+                TorrentInfo {
+                    id: "t-hset".into(),
+                    hash: "hset".into(),
+                    status: "downloaded".into(),
+                    files: vec![feature(0, "Set/M.2020.mkv"), feature(1, "Set/N.2021.mkv")],
+                    ..Default::default()
+                },
+            )])
+            .await
+            .unwrap();
+        let set = crate::torrents::fixtures::added_directly(
+            vec![held_film(SET_FILM, "M"), held_film(OTHER_FILM, "N")],
+            set_files(q1080_web_scored(10), q1080_remux()),
+        );
+        let (app, scraper, deleted) = pass_over(&store, vec![("hset", set)]).await;
+
+        run_upgrade_once(&app).await;
+
+        assert_eq!(set_film_slot(&store).await, "hnew", "the film's slot moves");
+        assert!(scraper.asked().contains(&"tt0027205".to_string()));
+        let staged = store
+            .get_torrent("hnew".into())
+            .await
+            .expect("the staged copy is recorded");
+        assert_eq!(staged.origin, Origin::Fetched);
+        assert_eq!(
+            staged.fetched_for,
+            Some(crate::torrents::FetchedFor {
+                kind: MediaKind::Movie,
+                tmdb_id: SET_FILM,
+                season: None,
+                episode: None,
+            })
+        );
+        assert!(
+            store.get_torrent("hset".into()).await.is_some(),
+            "the set stays for its other film"
+        );
+        assert!(!deleted.lock().unwrap().contains(&"t-hset".to_string()));
+    }
+
+    /// Rule 40: after a swap, a set that holds the only copy of another kept film stays as it was,
+    /// and only the slot of the film it replaced moves. Here DMM fetched the set for the film, and
+    /// the other film came along and is on a list.
+    #[tokio::test]
+    async fn after_a_swap_a_set_stays_while_another_kept_film_needs_it_and_only_the_slot_moves() {
+        let store = mem_store().await;
+        let film = held_film(SET_FILM, "M");
+        let set = crate::torrents::fixtures::fetched(
+            &film,
+            vec![film.clone(), held_film(OTHER_FILM, "N")],
+            set_files(q1080_web_scored(10), q1080_remux()),
+        );
+        let (app, _, deleted) = pass_over(&store, vec![("hset", set.clone())]).await;
+        list_movie(&store, OTHER_FILM).await;
+
+        run_upgrade_once(&app).await;
+
+        assert_eq!(set_film_slot(&store).await, "hnew", "the slot moves");
+        assert_eq!(
+            store.get_torrent("hset".into()).await,
+            Some(set),
+            "the set stays as it was"
+        );
+        assert!(deleted.lock().unwrap().is_empty(), "nothing is deleted");
+    }
+
+    /// Rule 40: after a swap, a set goes when no kept title needs any of its copies: its other film
+    /// came along and nobody lists it, or a list holds it and another torrent serves it as well.
+    #[tokio::test]
+    async fn after_a_swap_a_set_goes_when_no_kept_title_needs_any_of_its_copies() {
+        for other_listed in [false, true] {
             let store = mem_store().await;
-            let old = put_movie_copy(&store, 27205, "tt1", "hold").await;
-            make_mirror(&store, "hold").await;
-            store
-                .put_matches(vec![(
-                    "t-hold".into(),
-                    TorrentInfo {
-                        id: "t-hold".into(),
-                        hash: "hold".into(),
-                        status: "downloaded".into(),
-                        files: vec![
-                            TorrentFile {
+            let film = held_film(SET_FILM, "M");
+            let other = held_film(OTHER_FILM, "N");
+            let set = crate::torrents::fixtures::fetched(
+                &film,
+                vec![film.clone(), other.clone()],
+                set_files(q1080_web_scored(10), q1080_remux()),
+            );
+            let mut records = vec![("hset", set)];
+            if other_listed {
+                list_movie(&store, OTHER_FILM).await;
+                // A copy of the other film alone, as good as the set's, that the library serves.
+                let path = "N.2021.1080p.BluRay.REMUX.mkv";
+                store
+                    .put_infos(vec![(
+                        "t-hother".into(),
+                        TorrentInfo {
+                            id: "t-hother".into(),
+                            hash: "hother".into(),
+                            status: "downloaded".into(),
+                            files: vec![TorrentFile {
                                 id: 0,
-                                path: "Coll/Film.One.2001.1080p.mkv".into(),
+                                path: path.into(),
                                 bytes: 8_000_000_000,
                                 selected: 1,
-                            },
-                            TorrentFile {
-                                id: 1,
-                                path: "Coll/Film.Two.2004.1080p.mkv".into(),
-                                bytes: 8_000_000_000,
-                                selected: second_selected,
-                            },
-                        ],
-                        ..Default::default()
-                    },
-                    movie_meta(),
-                )])
-                .await
-                .unwrap();
-            let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let provider = remux_staging_provider(vec![old], deleted.clone());
+                            }],
+                            ..Default::default()
+                        },
+                    )])
+                    .await
+                    .unwrap();
+                records.push((
+                    "hother",
+                    crate::torrents::fixtures::added_directly(
+                        vec![other],
+                        vec![film_file_of(path, OTHER_FILM, q1080_remux())],
+                    ),
+                ));
+            }
+            let (app, _, deleted) = pass_over(&store, records).await;
+
+            run_upgrade_once(&app).await;
+
+            assert_eq!(
+                set_film_slot(&store).await,
+                "hnew",
+                "listed: {other_listed}"
+            );
+            assert!(
+                store.get_torrent("hset".into()).await.is_none(),
+                "listed: {other_listed}"
+            );
+            assert!(
+                deleted.lock().unwrap().contains(&"t-hset".to_string()),
+                "listed: {other_listed}"
+            );
+            if other_listed {
+                assert!(store.get_torrent("hother".into()).await.is_some());
+            }
+        }
+    }
+
+    /// Rule 31: a torrent added directly that holds a file DMM could not place stays when an
+    /// upgrade replaces its film's copy, and only the film's slot moves.
+    #[tokio::test]
+    async fn a_hand_added_torrent_with_a_file_dmm_could_not_place_stays_after_its_film_is_replaced()
+    {
+        let store = mem_store().await;
+        let torrent = crate::torrents::fixtures::added_directly(
+            vec![held_film(SET_FILM, "M")],
+            vec![
+                film_file_of("M.2020.mkv", SET_FILM, q1080_web_scored(10)),
+                crate::torrents::fixtures::unplaced("Bonus/Something Else.mkv", 900_000_000),
+            ],
+        );
+        let (app, _, deleted) = pass_over(&store, vec![("hhand", torrent.clone())]).await;
+
+        run_upgrade_once(&app).await;
+
+        assert_eq!(set_film_slot(&store).await, "hnew", "the slot moves");
+        assert_eq!(store.get_torrent("hhand".into()).await, Some(torrent));
+        assert!(deleted.lock().unwrap().is_empty(), "nothing is deleted");
+    }
+
+    /// Rule 31: a second file of the film, beside the film's copy, is no file DMM could not place,
+    /// so a torrent added directly that holds the film twice is replaced and removed.
+    #[tokio::test]
+    async fn one_that_holds_the_film_twice_is_replaced_and_removed() {
+        let store = mem_store().await;
+        let torrent = crate::torrents::fixtures::added_directly(
+            vec![held_film(SET_FILM, "M")],
+            vec![
+                film_file_of("M.2020.mkv", SET_FILM, q1080_web_scored(10)),
+                crate::torrents::fixtures::beside(
+                    "M.2020.Extended.Cut.mkv",
+                    6_000_000_000,
+                    MediaKind::Movie,
+                    SET_FILM,
+                ),
+            ],
+        );
+        let (app, _, deleted) = pass_over(&store, vec![("htwice", torrent)]).await;
+
+        run_upgrade_once(&app).await;
+
+        assert_eq!(set_film_slot(&store).await, "hnew");
+        assert!(store.get_torrent("htwice".into()).await.is_none());
+        assert!(deleted.lock().unwrap().contains(&"t-htwice".to_string()));
+    }
+
+    /// Rule 39: a film in a set is judged on its own file's quality, never on another film's. The
+    /// set's first title is the other film. With the film's own file a 720p WEB one and the other
+    /// film's a 1080p REMUX one, the REMUX candidate is staged for the film. With the film's own
+    /// file above `MAX_RESOLUTION` and the other film's a 1080p WEB one, the film keeps its copy
+    /// while `ALLOW_RESOLUTION_DOWNGRADE` is off, and nothing is deleted.
+    #[tokio::test]
+    async fn the_baseline_of_a_film_in_a_set_is_its_own_files_quality() {
+        for (own, other, upgraded) in [
+            (q720_web(), q1080_remux(), true),
+            (q2160_remux(), q1080_web_scored(10), false),
+        ] {
+            let store = mem_store().await;
+            let set = crate::torrents::fixtures::added_directly(
+                vec![held_film(OTHER_FILM, "N"), held_film(SET_FILM, "M")],
+                set_files(own, other),
+            );
+            let (app, _, deleted) = pass_over(&store, vec![("hset", set)]).await;
+
+            run_upgrade_once(&app).await;
+
+            if upgraded {
+                assert_eq!(set_film_slot(&store).await, "hnew");
+            } else {
+                assert_eq!(
+                    set_film_slot(&store).await,
+                    "hset",
+                    "the copy above the ceiling stays served"
+                );
+                assert!(deleted.lock().unwrap().is_empty(), "nothing is deleted");
+            }
+            assert!(
+                store.get_torrent("hset".into()).await.is_some(),
+                "upgraded: {upgraded}"
+            );
+        }
+    }
+
+    /// Ruling 24 inside a set: the second film of a set added directly has no quality recorded on
+    /// its file, whose name shows a resolution above `MAX_RESOLUTION`. The quality backfill at the
+    /// start of the tick reads it from the file's name, so the film stays under the
+    /// corrective-downgrade rules: with `ALLOW_RESOLUTION_DOWNGRADE` off it keeps its slot and
+    /// nothing is staged or deleted.
+    #[tokio::test]
+    async fn a_set_s_second_film_with_no_quality_is_judged_on_what_the_backfill_reads() {
+        let store = mem_store().await;
+        let path = "Set/M.2020.2160p.UHD.BluRay.REMUX.mkv";
+        let set = crate::torrents::fixtures::added_directly(
+            vec![held_film(OTHER_FILM, "N"), held_film(SET_FILM, "M")],
+            vec![
+                film_file_of("Set/N.2021.mkv", OTHER_FILM, q1080_remux()),
+                crate::torrents::fixtures::film_file(path, 8_000_000_000, SET_FILM),
+            ],
+        );
+        cache_files(
+            &store,
+            "hset",
+            vec![feature_file(0, "Set/N.2021.mkv"), feature_file(1, path)],
+        )
+        .await;
+        let (app, scraper, deleted) = pass_over(&store, vec![("hset", set)]).await;
+
+        run_upgrade_once(&app).await;
+
+        assert!(scraper.asked().contains(&"tt0027205".to_string()));
+        assert_eq!(
+            set_film_slot(&store).await,
+            "hset",
+            "the copy above the ceiling stays served"
+        );
+        assert!(deleted.lock().unwrap().is_empty(), "nothing is deleted");
+        assert!(
+            store.get_torrent("hnew".into()).await.is_none(),
+            "nothing staged"
+        );
+        let record = store.get_torrent("hset".into()).await.unwrap();
+        let quality = record
+            .film_copy(SET_FILM)
+            .and_then(|file| file.quality.clone())
+            .expect("the backfill read the film's quality from its file name");
+        assert_eq!(quality.resolution, 2160);
+    }
+
+    /// Rule 27: a film that is in the library only because it came along in a set DMM fetched for
+    /// another film, and that nobody lists, is not visited: nothing is searched for it and its
+    /// cursor stays as it was. Once a list holds it, it is upgraded like any other film.
+    #[tokio::test]
+    async fn a_film_that_only_came_along_is_not_upgraded_while_nobody_lists_it() {
+        for listed in [false, true] {
+            let store = mem_store().await;
+            let other = held_film(OTHER_FILM, "N");
+            let set = crate::torrents::fixtures::fetched(
+                &other,
+                vec![other.clone(), held_film(SET_FILM, "M")],
+                set_files(q720_web(), q1080_remux()),
+            );
+            let (app, scraper, _) = pass_over(&store, vec![("hset", set)]).await;
+            list_movie(&store, OTHER_FILM).await;
+            if listed {
+                list_movie(&store, SET_FILM).await;
+            }
+
+            run_upgrade_once(&app).await;
+
+            if listed {
+                assert!(scraper.asked().contains(&"tt0027205".to_string()));
+                assert_eq!(set_film_slot(&store).await, "hnew");
+            } else {
+                assert_eq!(
+                    scraper.asked(),
+                    vec!["tt0027206".to_string()],
+                    "only the film the set was fetched for is searched"
+                );
+                assert_eq!(
+                    store.get_upgrade_checked(&MediaType::Movie, SET_FILM).await,
+                    0
+                );
+                assert_eq!(set_film_slot(&store).await, "hset");
+            }
+        }
+    }
+
+    /// The TMDB languages a visit fetches for a film in a set go to that film's own title in the
+    /// set's record. The set's first title, another film, keeps its own.
+    #[tokio::test]
+    async fn the_languages_of_a_film_in_a_set_go_to_its_own_title() {
+        let store = mem_store().await;
+        let other = crate::torrents::HeldTitle {
+            spoken_languages: Some(vec!["en".into()]),
+            ..held_film(OTHER_FILM, "N")
+        };
+        let film = crate::torrents::HeldTitle {
+            spoken_languages: None,
+            ..held_film(SET_FILM, "M")
+        };
+        let set = crate::torrents::fixtures::added_directly(
+            vec![other, film],
+            set_files(q1080_remux(), q1080_remux()),
+        );
+        let (app, _, _) = pass_over(&store, vec![("hset", set)]).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        run_upgrade_once_with(
+            &app,
+            canned_details(calls.clone(), || Ok(fi_film_details())),
+            |_| async { panic!("no aired lookup for a film") },
+        )
+        .await;
+
+        let rec = store.get_torrent("hset".into()).await.unwrap();
+        let languages = |tmdb_id: u64| {
+            rec.titles
+                .iter()
+                .find(|t| t.tmdb_id == tmdb_id)
+                .unwrap()
+                .spoken_languages
+                .clone()
+        };
+        assert_eq!(
+            languages(SET_FILM),
+            Some(fi_film_details().spoken_languages)
+        );
+        assert_eq!(languages(OTHER_FILM), Some(vec!["en".to_string()]));
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "one fetch, for the film");
+    }
+
+    /// An 8 GB video file `path` of a cached file list.
+    fn feature_file(id: u32, path: &str) -> TorrentFile {
+        TorrentFile {
+            id,
+            path: path.into(),
+            bytes: 8_000_000_000,
+            selected: 1,
+        }
+    }
+
+    /// The cached file list of the torrent `id`, whose hash is `hash`: one feature-length video, as
+    /// the scan caches for a torrent of one film. An unread torrent added directly with such a list
+    /// is pruned when its film's swap replaces it (ruling 26).
+    async fn cache_one_feature(store: &Store, id: &str, hash: &str) {
+        store
+            .put_infos(vec![(
+                id.into(),
+                TorrentInfo {
+                    id: id.into(),
+                    hash: hash.into(),
+                    status: "downloaded".into(),
+                    files: vec![feature_file(0, "M.2020.mkv")],
+                    ..Default::default()
+                },
+            )])
+            .await
+            .unwrap();
+    }
+
+    /// The cached file list of the torrent `t-<hash>`, holding `files`.
+    async fn cache_files(store: &Store, hash: &str, files: Vec<TorrentFile>) {
+        store
+            .put_infos(vec![(
+                format!("t-{hash}"),
+                TorrentInfo {
+                    id: format!("t-{hash}"),
+                    hash: hash.into(),
+                    status: "downloaded".into(),
+                    files,
+                    ..Default::default()
+                },
+            )])
+            .await
+            .unwrap();
+    }
+
+    /// The set `hset`, fetched for [`SET_FILM`], whose other film [`OTHER_FILM`] is on a list and
+    /// has one more copy: `hother`, a torrent added directly that no swap replaces, holding a
+    /// 1080p REMUX file as good as the set's, whose cached file list is `other_files`. Returns
+    /// what [`pass_over`] returns.
+    async fn set_beside_another_copy_of_its_kept_film(
+        store: &Store,
+        other_files: Vec<TorrentFile>,
+    ) -> (
+        AppState,
+        Arc<MockScraper>,
+        Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let film = held_film(SET_FILM, "M");
+        let other = held_film(OTHER_FILM, "N");
+        let set = crate::torrents::fixtures::fetched(
+            &film,
+            vec![film.clone(), other.clone()],
+            set_files(q1080_web_scored(10), q1080_remux()),
+        );
+        let single = crate::torrents::fixtures::added_directly(
+            vec![other],
+            vec![film_file_of(
+                "N.2021.1080p.BluRay.REMUX.mkv",
+                OTHER_FILM,
+                q1080_remux(),
+            )],
+        );
+        list_movie(store, OTHER_FILM).await;
+        cache_files(store, "hother", other_files).await;
+        pass_over(store, vec![("hset", set), ("hother", single)]).await
+    }
+
+    /// Rule 40 with rule 29's "serves" read as dedup reads it (ruling 26): a set stays after its
+    /// film's swap while the only other copy of a kept film it holds is in a torrent the instant
+    /// repair hides, which nothing can play.
+    #[tokio::test]
+    async fn a_replaced_set_stays_while_the_other_copy_of_its_kept_film_is_hidden_by_a_repair() {
+        let store = mem_store().await;
+        let (app, _, deleted) = set_beside_another_copy_of_its_kept_film(
+            &store,
+            vec![feature_file(0, "N.2021.1080p.BluRay.REMUX.mkv")],
+        )
+        .await;
+        app.repair_manager
+            .set_state_for_test("t-hother", crate::repair::RepairState::Broken)
+            .await;
+
+        run_upgrade_once(&app).await;
+
+        assert_eq!(set_film_slot(&store).await, "hnew", "the slot moves");
+        assert!(
+            store.get_torrent("hset".into()).await.is_some(),
+            "the set stays"
+        );
+        assert!(!deleted.lock().unwrap().contains(&"t-hset".to_string()));
+    }
+
+    /// The same for a lapsed entry: the other copy's torrent is listed, but its cached file list
+    /// shows no video file.
+    #[tokio::test]
+    async fn a_replaced_set_stays_while_the_other_copy_of_its_kept_film_lists_no_video() {
+        let store = mem_store().await;
+        let (app, _, deleted) = set_beside_another_copy_of_its_kept_film(&store, vec![]).await;
+
+        run_upgrade_once(&app).await;
+
+        assert_eq!(set_film_slot(&store).await, "hnew", "the slot moves");
+        assert!(
+            store.get_torrent("hset".into()).await.is_some(),
+            "the set stays"
+        );
+        assert!(!deleted.lock().unwrap().contains(&"t-hset".to_string()));
+    }
+
+    /// Ruling 9 (ruling 26): a copy the pass prunes after a swap gets a removal mark that the scan's
+    /// reader finds, so a listing that still shows the torrent for a moment does not have the
+    /// account mirror record it again. One whose delete fails keeps its record and gets no mark.
+    #[tokio::test]
+    async fn a_copy_the_pass_prunes_gets_a_removal_mark_and_one_it_cannot_delete_none() {
+        for fail_delete in [false, true] {
+            let store = mem_store().await;
+            put_movie_copy(&store, 27205, "tt1", "hold").await;
+            let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+                fail_delete,
+                ..staging_mock(vec![hold_torrent()], remux_info())
+            });
             let scraper = Arc::new(MockScraper {
                 candidates: vec![remux_candidate()],
                 ..Default::default()
@@ -7732,24 +8588,565 @@ mod tests {
 
             run_upgrade_once(&app).await;
 
-            let served = store.get_selection(movie_slot(27205)).await.unwrap().hash;
-            if second_selected == 1 {
-                assert_eq!(served, "hold", "the collection keeps its slot");
-                assert!(store.get_owned("hold".into()).await.is_some());
-                assert!(
-                    store.get_owned("hnew".into()).await.is_none(),
-                    "nothing staged"
+            assert_eq!(set_film_slot(&store).await, "hnew", "{fail_delete}");
+            let marked = crate::tasks::removed_since(&store, now_secs()).await;
+            assert_eq!(marked.contains("hold"), !fail_delete, "{fail_delete}");
+            assert_eq!(
+                store.get_torrent("hold".into()).await.is_some(),
+                fail_delete,
+                "{fail_delete}"
+            );
+        }
+    }
+
+    /// Ruling 9 (ruling 26): a candidate the pass discards, here a set found after the add, gets a
+    /// removal mark once its delete succeeded, and its staging intent closes after that. One whose
+    /// delete fails gets no mark, and its intent stays open for the staging sweep.
+    #[tokio::test]
+    async fn a_candidate_the_pass_discards_gets_a_removal_mark_and_one_it_cannot_delete_none() {
+        for fail_delete in [false, true] {
+            let store = mem_store().await;
+            put_movie_copy(&store, 27205, "tt1", "hold").await;
+            let set = TorrentInfo {
+                files: vec![
+                    feature_file(0, "Set/M.2020.mkv"),
+                    feature_file(1, "Set/N.2021.mkv"),
+                ],
+                ..remux_info()
+            };
+            let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+                fail_delete,
+                ..staging_mock(vec![hold_torrent()], set)
+            });
+            let scraper = Arc::new(MockScraper {
+                candidates: vec![remux_candidate()],
+                ..Default::default()
+            });
+            let app = app_with(scraper, provider, store.clone());
+
+            run_upgrade_once(&app).await;
+
+            assert!(app.engine.is_known_set("hnew"), "{fail_delete}");
+            let marked = crate::tasks::removed_since(&store, now_secs()).await;
+            assert_eq!(marked.contains("hnew"), !fail_delete, "{fail_delete}");
+            let open: Vec<String> = store
+                .all_staging_intents()
+                .await
+                .into_iter()
+                .map(|(hash, _)| hash)
+                .collect();
+            assert_eq!(
+                open.contains(&"hnew".to_string()),
+                fail_delete,
+                "{fail_delete}"
+            );
+            assert!(
+                store.get_torrent("hold".into()).await.is_some(),
+                "{fail_delete}"
+            );
+        }
+    }
+
+    /// Ruling 9 (ruling 26): a staged copy the pass rolls back, here because the provider listing
+    /// fails at the swap, gets a removal mark once its delete succeeded.
+    #[tokio::test]
+    async fn a_candidate_the_pass_rolls_back_gets_a_removal_mark() {
+        let store = mem_store().await;
+        put_movie_copy(&store, 27205, "tt1", "hold").await;
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            // The pass's listing and the check before the add answer; the swap's listing fails.
+            fail_get_torrents_after: Some(2),
+            ..staging_mock(vec![hold_torrent()], remux_info())
+        });
+        let scraper = Arc::new(MockScraper {
+            candidates: vec![remux_candidate()],
+            ..Default::default()
+        });
+        let app = app_with(scraper, provider, store.clone());
+
+        run_upgrade_once(&app).await;
+
+        assert!(store.get_torrent("hnew".into()).await.is_none());
+        assert!(crate::tasks::removed_since(&store, now_secs())
+            .await
+            .contains("hnew"));
+        assert_eq!(set_film_slot(&store).await, "hold");
+    }
+
+    /// Ruling 26's carve-out (rule 50): a torrent added directly that the step carried as one film's
+    /// record with its files unread, while its cached file list shows two feature-length videos,
+    /// stays after its film's swap, and only the slot moves. Once the scan has read its files and
+    /// nothing kept needs it, the film's next swap prunes it.
+    #[tokio::test]
+    async fn a_hand_added_set_with_unread_files_stays_after_its_films_swap_and_goes_once_read() {
+        let store = mem_store().await;
+        store
+            .put_owned(
+                "hset".into(),
+                OwnedRecord {
+                    request: movie_req(),
+                    origin: Origin::AddedDirectly,
+                    added_at: 1,
+                    status: OwnedStatus::Verified,
+                    provides: vec![],
+                    quality: Some(q720_web()),
+                },
+            )
+            .await
+            .unwrap();
+        cache_files(
+            &store,
+            "hset",
+            vec![
+                feature_file(0, "Set/M.2020.mkv"),
+                feature_file(1, "Set/N.2021.mkv"),
+            ],
+        )
+        .await;
+        let set_torrent = Torrent {
+            id: "t-hset".into(),
+            hash: "hset".into(),
+            status: "downloaded".into(),
+            ..Default::default()
+        };
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let app = app_with(
+            Arc::new(MockScraper {
+                candidates: vec![web_1080_candidate()],
+                ..Default::default()
+            }),
+            Arc::new(MockProvider {
+                deleted: deleted.clone(),
+                ..staging_mock(
+                    vec![set_torrent.clone()],
+                    staged_movie_info("hweb", "M.2020.1080p.WEB-DL.mkv"),
+                )
+            }),
+            store.clone(),
+        );
+
+        run_upgrade_once(&app).await;
+
+        assert_eq!(set_film_slot(&store).await, "hweb", "the slot moves");
+        assert!(
+            store.get_torrent("hset".into()).await.is_some(),
+            "the set stays while its files are unread"
+        );
+        assert!(deleted.lock().unwrap().is_empty());
+
+        // The scan reads its files: the film, and another film that left its last list long ago.
+        store
+            .put_torrent(
+                "hset".into(),
+                crate::torrents::fixtures::added_directly(
+                    vec![held_film(SET_FILM, "M"), held_film(OTHER_FILM, "N")],
+                    set_files(q720_web(), q1080_remux()),
+                ),
+            )
+            .await
+            .unwrap();
+        store
+            .set_leaving_if_unlisted(vec![(MediaType::Movie, OTHER_FILM)], 1)
+            .await
+            .unwrap();
+        let staged = Torrent {
+            id: "t-hweb".into(),
+            hash: "hweb".into(),
+            status: "downloaded".into(),
+            ..Default::default()
+        };
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let app = app_with(
+            Arc::new(MockScraper {
+                candidates: vec![remux_candidate()],
+                ..Default::default()
+            }),
+            remux_staging_provider(vec![set_torrent, staged], deleted.clone()),
+            store.clone(),
+        );
+
+        run_upgrade_once(&app).await;
+
+        assert_eq!(set_film_slot(&store).await, "hnew");
+        assert!(
+            store.get_torrent("hset".into()).await.is_none(),
+            "read, and needed by nothing kept: pruned"
+        );
+        assert!(deleted.lock().unwrap().contains(&"t-hset".to_string()));
+    }
+
+    /// Rule 27 for a show: a show whose episodes came along in a set DMM fetched for a film, and that
+    /// nobody lists, is not visited (no language lookup for it, its cursor as it was). Once a list
+    /// holds it, it is.
+    #[tokio::test]
+    async fn a_show_that_only_came_along_is_not_upgraded_while_nobody_lists_it() {
+        for listed in [false, true] {
+            let store = mem_store().await;
+            let film = held_film(SET_FILM, "M");
+            let show = crate::torrents::HeldTitle {
+                spoken_languages: None,
+                ..crate::torrents::fixtures::show(SHOW_TMDB, "S", "2019")
+            };
+            let episode = crate::torrents::FileRecord {
+                quality: Some(q1080_remux()),
+                ..crate::torrents::fixtures::episode_file(
+                    "Set/S.S01E01.mkv",
+                    2_000_000_000,
+                    SHOW_TMDB,
+                    &[(1, 1)],
+                )
+            };
+            let set = crate::torrents::fixtures::fetched(
+                &film,
+                vec![film.clone(), show],
+                vec![
+                    film_file_of("Set/M.2020.mkv", SET_FILM, q1080_remux()),
+                    episode,
+                ],
+            );
+            store.put_torrent("hset".into(), set).await.unwrap();
+            if listed {
+                list_title(&store, MediaType::Show, SHOW_TMDB).await;
+            }
+            let app = app_with(
+                Arc::new(MockScraper::default()),
+                Arc::new(MockProvider {
+                    torrents: listing_of(&["hset"]),
+                    ..Default::default()
+                }),
+                store.clone(),
+            );
+            let calls = Arc::new(AtomicUsize::new(0));
+
+            run_upgrade_once_with(
+                &app,
+                canned_details(calls.clone(), || Ok(fi_film_details())),
+                canned_aired(&[(1, 1)], Arc::new(AtomicUsize::new(0))),
+            )
+            .await;
+
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                usize::from(listed),
+                "the show's languages are looked up only on a visit; listed: {listed}"
+            );
+            if !listed {
+                assert_eq!(
+                    store.get_upgrade_checked(&MediaType::Show, SHOW_TMDB).await,
+                    0
                 );
-                assert!(deleted.lock().unwrap().is_empty(), "nothing deleted");
-                assert!(
-                    store.get_upgrade_checked(&MediaType::Movie, 27205).await > 0,
-                    "evaluated (no change), so the cursor advances"
-                );
-            } else {
-                assert_eq!(served, "hnew", "control: a single-film copy is upgraded");
-                assert!(deleted.lock().unwrap().contains(&"t-hold".to_string()));
             }
         }
+    }
+
+    /// What [`MidPassScraper`] changes in the store on its first search, while the pass runs.
+    enum MidPass {
+        /// Put the film on user a's list.
+        List(u64),
+        /// Leave a row in the lists that does not decode, so they cannot be read.
+        BreakLists,
+    }
+
+    /// A scraper that answers with the REMUX candidate ([`remux_candidate`]) and, on its first
+    /// search, makes one change to `store` ([`MidPass`]): a change that lands after the pass built
+    /// its queue and before its first swap.
+    struct MidPassScraper {
+        inner: MockScraper,
+        store: Store,
+        change: MidPass,
+        done: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl Scraper for MidPassScraper {
+        async fn find(
+            &self,
+            imdb_id: &str,
+            kind: MediaKind,
+            season: Option<u32>,
+            episode: Option<u32>,
+        ) -> Result<Vec<RawCandidate>, crate::error::AppError> {
+            if !self.done.swap(true, Ordering::SeqCst) {
+                match self.change {
+                    MidPass::List(tmdb_id) => list_movie(&self.store, tmdb_id).await,
+                    MidPass::BreakLists => self
+                        .store
+                        .put_undecodable_list_row(crate::store::ListTable::Entries),
+                }
+            }
+            self.inner.find(imdb_id, kind, season, episode).await
+        }
+    }
+
+    /// [`pass_over_with`] the set `hset`, fetched for [`SET_FILM`], whose other film only came
+    /// along and is on no list, with a [`MidPassScraper`] that makes `change`. Returns the app and
+    /// the torrent ids the provider deletes.
+    async fn set_pass_with_a_change_midway(
+        store: &Store,
+        change: MidPass,
+    ) -> (AppState, Arc<std::sync::Mutex<Vec<String>>>) {
+        let film = held_film(SET_FILM, "M");
+        let set = crate::torrents::fixtures::fetched(
+            &film,
+            vec![film.clone(), held_film(OTHER_FILM, "N")],
+            set_files(q1080_web_scored(10), q1080_remux()),
+        );
+        let scraper = Arc::new(MidPassScraper {
+            inner: MockScraper {
+                candidates: vec![remux_candidate()],
+                ..Default::default()
+            },
+            store: store.clone(),
+            change,
+            done: std::sync::atomic::AtomicBool::new(false),
+        });
+        pass_over_with(store, vec![("hset", set)], scraper).await
+    }
+
+    /// Rule 40 when the lists cannot be read at the swap: nothing is pruned, and the slot still
+    /// moves. The set's other film only came along, so with the lists read the set would go.
+    #[tokio::test]
+    async fn a_failed_read_at_the_swap_prunes_nothing_and_the_slot_still_moves() {
+        let store = mem_store().await;
+        let (app, deleted) = set_pass_with_a_change_midway(&store, MidPass::BreakLists).await;
+
+        run_upgrade_once(&app).await;
+
+        assert_eq!(set_film_slot(&store).await, "hnew", "the slot moves");
+        assert!(store.get_torrent("hset".into()).await.is_some());
+        assert!(deleted.lock().unwrap().is_empty(), "nothing is deleted");
+    }
+
+    /// Rule 40 reads the lists afresh at the swap: a film put on a list while the pass runs keeps
+    /// the set that holds its only copy, though it only came along when the pass built its queue.
+    #[tokio::test]
+    async fn a_film_listed_while_the_pass_runs_keeps_its_set() {
+        let store = mem_store().await;
+        let (app, deleted) = set_pass_with_a_change_midway(&store, MidPass::List(OTHER_FILM)).await;
+
+        run_upgrade_once(&app).await;
+
+        assert_eq!(set_film_slot(&store).await, "hnew", "the slot moves");
+        assert!(store.get_torrent("hset".into()).await.is_some());
+        assert!(deleted.lock().unwrap().is_empty(), "nothing is deleted");
+    }
+
+    /// Rule 40 with two replaced sets that each hold the film and a copy of another kept film that
+    /// no other torrent holds: each is judged with both left out, so both stay, though each serves
+    /// the other film as well as the other set does.
+    #[tokio::test]
+    async fn two_replaced_sets_holding_another_kept_film_both_stay() {
+        let store = mem_store().await;
+        let film = held_film(SET_FILM, "M");
+        let set = || {
+            crate::torrents::fixtures::fetched(
+                &film,
+                vec![film.clone(), held_film(OTHER_FILM, "N")],
+                set_files(q1080_web_scored(10), q1080_remux()),
+            )
+        };
+        for hash in ["hset", "hset2"] {
+            cache_files(
+                &store,
+                hash,
+                vec![
+                    feature_file(0, "Set/M.2020.mkv"),
+                    feature_file(1, "Set/N.2021.mkv"),
+                ],
+            )
+            .await;
+        }
+        list_movie(&store, OTHER_FILM).await;
+        let (app, _, deleted) = pass_over(&store, vec![("hset", set()), ("hset2", set())]).await;
+
+        run_upgrade_once(&app).await;
+
+        assert_eq!(set_film_slot(&store).await, "hnew", "the slot moves");
+        assert!(store.get_torrent("hset".into()).await.is_some());
+        assert!(store.get_torrent("hset2".into()).await.is_some());
+        assert!(deleted.lock().unwrap().is_empty(), "nothing is deleted");
+    }
+
+    /// Ruling 27: an upgrade's prune and dedup never judge at the same time. A stand-in for dedup
+    /// holds the lock: the better copy is staged and recorded, and the swap waits. The stand-in
+    /// removes `hother`, the other copy of the listed film the set holds, and lets go. The swap then
+    /// moves the slot, reads the records afresh, finds that the set holds that film's only copy,
+    /// and keeps it.
+    #[tokio::test]
+    async fn a_swaps_prune_waits_for_dedup_and_keeps_a_set_whose_other_copy_dedup_removed() {
+        let store = mem_store().await;
+        let (app, _, deleted) = set_beside_another_copy_of_its_kept_film(
+            &store,
+            vec![feature_file(0, "N.2021.1080p.BluRay.REMUX.mkv")],
+        )
+        .await;
+        let dedup = app.redundant_removal.clone().lock_owned().await;
+        let pass = tokio::spawn({
+            let app = app.clone();
+            async move { run_upgrade_once(&app).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while store.get_torrent("hnew".into()).await.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the better copy is staged and recorded");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            store.get_torrent("hset".into()).await.is_some(),
+            "the prune waits for the lock"
+        );
+
+        store
+            .mark_removed_and_forget("hother".into(), now_secs())
+            .await
+            .unwrap();
+        drop(dedup);
+        pass.await.unwrap();
+
+        assert_eq!(set_film_slot(&store).await, "hnew", "the slot moves");
+        assert!(
+            store.get_torrent("hset".into()).await.is_some(),
+            "the set now holds the listed film's only copy"
+        );
+        assert!(!deleted.lock().unwrap().contains(&"t-hset".to_string()));
+    }
+
+    /// Ruling 26's carve-out when the cached file list cannot be read: a torrent added directly,
+    /// carried with its files unread, whose cached file list's row does not decode, stays after its
+    /// film's swap, since nothing tells what else it holds; only the slot moves.
+    #[tokio::test]
+    async fn a_hand_added_torrent_with_unread_files_stays_when_its_cached_file_list_cannot_be_read()
+    {
+        let store = mem_store().await;
+        store
+            .put_owned(
+                "hset".into(),
+                OwnedRecord {
+                    request: movie_req(),
+                    origin: Origin::AddedDirectly,
+                    added_at: 1,
+                    status: OwnedStatus::Verified,
+                    provides: vec![],
+                    quality: Some(q720_web()),
+                },
+            )
+            .await
+            .unwrap();
+        store.put_raw_row("torrent_infos", "t-hset", b"not a file list");
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let app = app_with(
+            Arc::new(MockScraper {
+                candidates: vec![remux_candidate()],
+                ..Default::default()
+            }),
+            remux_staging_provider(
+                vec![Torrent {
+                    id: "t-hset".into(),
+                    hash: "hset".into(),
+                    status: "downloaded".into(),
+                    ..Default::default()
+                }],
+                deleted.clone(),
+            ),
+            store.clone(),
+        );
+
+        run_upgrade_once(&app).await;
+
+        assert_eq!(set_film_slot(&store).await, "hnew", "the slot moves");
+        assert!(store.get_torrent("hset".into()).await.is_some());
+        assert!(deleted.lock().unwrap().is_empty(), "nothing is deleted");
+    }
+
+    /// Ruling 26's carve-out with no cached file list at all: a torrent added directly whose files
+    /// are unread, and of which the cache holds no list, stays after its film's swap, since nothing
+    /// says what it holds; only the slot moves. Once the scan has read its files and nothing kept
+    /// needs it, the film's next swap prunes it.
+    #[tokio::test]
+    async fn a_hand_added_torrent_with_unread_files_and_no_cached_list_stays_and_goes_once_read() {
+        let store = mem_store().await;
+        store
+            .put_owned(
+                "hhand".into(),
+                OwnedRecord {
+                    request: movie_req(),
+                    origin: Origin::AddedDirectly,
+                    added_at: 1,
+                    status: OwnedStatus::Verified,
+                    provides: vec![],
+                    quality: Some(q720_web()),
+                },
+            )
+            .await
+            .unwrap();
+        let hand = Torrent {
+            id: "t-hhand".into(),
+            hash: "hhand".into(),
+            status: "downloaded".into(),
+            ..Default::default()
+        };
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let app = app_with(
+            Arc::new(MockScraper {
+                candidates: vec![web_1080_candidate()],
+                ..Default::default()
+            }),
+            Arc::new(MockProvider {
+                deleted: deleted.clone(),
+                ..staging_mock(
+                    vec![hand.clone()],
+                    staged_movie_info("hweb", "M.2020.1080p.WEB-DL.mkv"),
+                )
+            }),
+            store.clone(),
+        );
+
+        run_upgrade_once(&app).await;
+
+        assert_eq!(set_film_slot(&store).await, "hweb", "the slot moves");
+        assert!(
+            store.get_torrent("hhand".into()).await.is_some(),
+            "nothing says what it holds while its files are unread"
+        );
+        assert!(deleted.lock().unwrap().is_empty());
+
+        // The scan reads its files: the film alone.
+        store
+            .put_torrent(
+                "hhand".into(),
+                crate::torrents::fixtures::added_directly(
+                    vec![held_film(SET_FILM, "M")],
+                    vec![film_file_of("M.2020.mkv", SET_FILM, q720_web())],
+                ),
+            )
+            .await
+            .unwrap();
+        let staged = Torrent {
+            id: "t-hweb".into(),
+            hash: "hweb".into(),
+            status: "downloaded".into(),
+            ..Default::default()
+        };
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let app = app_with(
+            Arc::new(MockScraper {
+                candidates: vec![remux_candidate()],
+                ..Default::default()
+            }),
+            remux_staging_provider(vec![hand, staged], deleted.clone()),
+            store.clone(),
+        );
+
+        run_upgrade_once(&app).await;
+
+        assert_eq!(set_film_slot(&store).await, "hnew");
+        assert!(
+            store.get_torrent("hhand".into()).await.is_none(),
+            "read, and needed by nothing kept: pruned"
+        );
+        assert!(deleted.lock().unwrap().contains(&"t-hhand".to_string()));
     }
 
     /// A title whose copy is being read is skipped (cursor unchanged, so the next pass retries it),
@@ -8194,9 +9591,14 @@ mod tests {
             Arc::new(MockProvider::default()),
             store.clone(),
         );
-        let best = best_owned_quality(&UpgradePass::new(&app), &["a720web".into(), "b1080".into()])
-            .await
-            .expect("a baseline exists");
+        let best = best_owned_quality(
+            &UpgradePass::new(&app),
+            MediaKind::Movie,
+            27205,
+            &["a720web".into(), "b1080".into()],
+        )
+        .await
+        .expect("a baseline exists");
         assert_eq!((best.resolution, best.source_tier), (1080, 0));
         let prefs = &app.config.get().acquisition.prefs;
         let cand = |resolution: u16, tier: i64| QualitySummary {
@@ -8222,9 +9624,14 @@ mod tests {
             .put_owned("cremux".into(), rec(0, 8_000, 9_000_000))
             .await
             .unwrap();
-        let best = best_owned_quality(&UpgradePass::new(&app), &["b1080".into(), "cremux".into()])
-            .await
-            .expect("a baseline exists");
+        let best = best_owned_quality(
+            &UpgradePass::new(&app),
+            MediaKind::Movie,
+            27205,
+            &["b1080".into(), "cremux".into()],
+        )
+        .await
+        .expect("a baseline exists");
         assert_eq!(best.resolution, 1080);
     }
 
@@ -8259,9 +9666,14 @@ mod tests {
             Arc::new(MockProvider::default()),
             store.clone(),
         );
-        let best = best_owned_quality(&UpgradePass::new(&app), &["aweb".into(), "zremux".into()])
-            .await
-            .expect("both qualities known");
+        let best = best_owned_quality(
+            &UpgradePass::new(&app),
+            MediaKind::Movie,
+            27205,
+            &["aweb".into(), "zremux".into()],
+        )
+        .await
+        .expect("both qualities known");
         assert_eq!(
             best.source_tier, 8_000,
             "baseline must be the BEST owned copy (REMUX), not the lexicographically-first (WEB)"
@@ -8280,6 +9692,8 @@ mod tests {
         store.put_owned("cpartial".into(), partial).await.unwrap();
         let best = best_owned_quality(
             &UpgradePass::new(&app),
+            MediaKind::Movie,
+            27205,
             &[
                 "aweb".into(),
                 "bunknown".into(),
@@ -8295,9 +9709,14 @@ mod tests {
         );
         // …and a title owned ONLY as unknown copies baselines as unknown, so any known cached
         // within-ceiling candidate is an improvement.
-        let best = best_owned_quality(&UpgradePass::new(&app), &["bunknown".into()])
-            .await
-            .expect("unknown baseline");
+        let best = best_owned_quality(
+            &UpgradePass::new(&app),
+            MediaKind::Movie,
+            27205,
+            &["bunknown".into()],
+        )
+        .await
+        .expect("unknown baseline");
         assert!(release::is_unknown_quality(&best, 1080));
         assert_eq!(
             release::is_target_improvement(
@@ -8314,11 +9733,14 @@ mod tests {
             release::Improvement::Upgrade
         );
         // No owned record at all → no baseline.
-        assert!(
-            best_owned_quality(&UpgradePass::new(&app), &["gone".into()])
-                .await
-                .is_none()
-        );
+        assert!(best_owned_quality(
+            &UpgradePass::new(&app),
+            MediaKind::Movie,
+            27205,
+            &["gone".into()]
+        )
+        .await
+        .is_none());
     }
 
     #[tokio::test]
@@ -8601,7 +10023,6 @@ mod tests {
             &h.owned_hashes,
             &h.rec,
             Duration::from_secs(0),
-            &std::collections::HashSet::new(),
         )
         .await;
         assert!(matches!(r, Ok(()) | Err(UpgradeSkip::NoChange(_))));
@@ -8634,7 +10055,6 @@ mod tests {
             &h.owned_hashes,
             &h.rec,
             Duration::from_secs(0),
-            &std::collections::HashSet::new(),
         )
         .await;
         assert!(r.is_ok());
@@ -8749,15 +10169,8 @@ mod tests {
         };
         let (app, deleted, rep) = floor_fixture(cand, "M.2020.720p.WEB-DL.mkv").await;
         let owned = vec!["a2160".to_string(), "b1080".to_string()];
-        let r = try_upgrade_movie(
-            &UpgradePass::new(&app),
-            27205,
-            &owned,
-            &rep,
-            Duration::ZERO,
-            &std::collections::HashSet::new(),
-        )
-        .await;
+        let r =
+            try_upgrade_movie(&UpgradePass::new(&app), 27205, &owned, &rep, Duration::ZERO).await;
         assert!(matches!(r, Err(UpgradeSkip::NoChange(_))), "{r:?}");
         assert!(deleted.lock().unwrap().is_empty(), "{:?}", deleted.lock());
         assert!(app.store.get_owned("h720".into()).await.is_none());
@@ -8779,16 +10192,9 @@ mod tests {
         };
         let (app, deleted, rep) = floor_fixture(cand, "M.2020.1080p.BluRay.mkv").await;
         let owned = vec!["a2160".to_string(), "b1080".to_string()];
-        try_upgrade_movie(
-            &UpgradePass::new(&app),
-            27205,
-            &owned,
-            &rep,
-            Duration::ZERO,
-            &std::collections::HashSet::new(),
-        )
-        .await
-        .unwrap();
+        try_upgrade_movie(&UpgradePass::new(&app), 27205, &owned, &rep, Duration::ZERO)
+            .await
+            .unwrap();
         let mut d = deleted.lock().unwrap().clone();
         d.sort();
         assert_eq!(d, vec!["t1080".to_string(), "t2160".to_string()]);
@@ -8824,7 +10230,6 @@ mod tests {
             &h.owned_hashes,
             &h.rec,
             Duration::from_secs(0),
-            &std::collections::HashSet::new(),
         )
         .await;
         assert!(matches!(r, Err(UpgradeSkip::NoChange(_))), "{r:?}");
@@ -8855,7 +10260,6 @@ mod tests {
             &h.owned_hashes,
             &h.rec,
             Duration::from_secs(0),
-            &std::collections::HashSet::new(),
         )
         .await;
         assert!(r.is_ok(), "control: {r:?}");
@@ -8872,11 +10276,12 @@ mod tests {
 
     // ── in-tick candidate fall-through tests (movie path) ─────────────────────
 
+    /// Rule 33: an upgrade never stages a release of several films. A candidate whose search result
+    /// shows a set, or that an earlier file list showed to be one, is never added. One whose file
+    /// list after the add holds several films is deleted again and remembered as a set. None of
+    /// them is blacklisted, and the next candidate, a single film, is adopted in the same pass.
     #[tokio::test]
-    async fn movie_upgrade_falls_through_pack_to_next_candidate() {
-        // Own a 720p movie. Scrape returns two IN-CEILING improvements: the top-scored one (1080p
-        // REMUX) resolves to a MULTI-FEATURE pack (rejected + blacklisted); the next (1080p WEB) is a
-        // clean single movie. The engine must fall through and adopt the WEB release THIS tick.
+    async fn an_upgrade_never_stages_a_set_and_does_not_blacklist_it() {
         const TMDB: u64 = 550;
         let store = mem_store().await;
         let owned_hash = "own720".to_string();
@@ -8905,11 +10310,26 @@ mod tests {
             .await
             .unwrap();
 
-        // Two cached in-ceiling improvements over 720p; REMUX outscores WEB so it is tried first.
-        let pack = RawCandidate {
+        // Four cached in-ceiling improvements over 720p, best first: two REMUX releases, a BluRay
+        // one and a WEB one. The first names a file of another title than its torrent's.
+        let shown = RawCandidate {
+            name: "[RD+] Torrentio\n1080p".into(),
+            description: "Film.Collection.1999-2009.1080p.BluRay.REMUX\nFight.Club.1999.1080p.BluRay.REMUX.mkv\n\u{1f464} 9 \u{1f4be} 30.00 GB \u{2699}\u{fe0f} X".into(),
+            info_hash: "hshown".into(),
+            file_idx: Some(3),
+            file_name: Some("Fight.Club.1999.1080p.BluRay.REMUX.mkv".into()),
+        };
+        let known = RawCandidate {
             name: "Fight.Club.1999.1080p.BluRay.REMUX".into(),
             description: "REMUX\nRD+".into(),
-            info_hash: "hpack".into(),
+            info_hash: "hknown".into(),
+            file_idx: None,
+            file_name: None,
+        };
+        let found = RawCandidate {
+            name: "Fight.Club.1999.1080p.BluRay".into(),
+            description: "BluRay\nRD+".into(),
+            info_hash: "hfound".into(),
             file_idx: None,
             file_name: None,
         };
@@ -8920,18 +10340,19 @@ mod tests {
             file_idx: None,
             file_name: None,
         };
+        assert!(release::search_result_shows_a_set(&shown));
         let scraper = Arc::new(MockScraper {
-            candidates: vec![pack.clone(), good.clone()],
+            candidates: vec![shown, known, found, good],
             ..Default::default()
         });
 
         let mut by_id = std::collections::HashMap::new();
-        // "hpack" → two feature-sized videos ⇒ count_feature_videos > 1 ⇒ MoviePack reject.
+        // "hfound" → two feature-sized videos: a set, found only after the add.
         by_id.insert(
-            "hpack".to_string(),
+            "hfound".to_string(),
             TorrentInfo {
-                id: "hpack".into(),
-                hash: "hpack".into(),
+                id: "hfound".into(),
+                hash: "hfound".into(),
                 status: "downloaded".into(),
                 files: vec![
                     TorrentFile {
@@ -8970,6 +10391,7 @@ mod tests {
         );
 
         let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let added = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
             torrents: vec![Torrent {
                 id: "own720".into(),
@@ -8980,27 +10402,35 @@ mod tests {
             torrent_info_by_id: by_id,
             resolved_url: Some("https://cdn/g0".into()),
             deleted: deleted.clone(),
+            added: added.clone(),
             ..Default::default()
         });
         let app = app_with(scraper, provider, store.clone());
+        // An earlier file list showed this one to hold several films.
+        app.engine.note_set("hknown");
         // app_with wires a passing prober (`VerifyResult::Pass`), so staging the good candidate
         // verifies.
 
-        let owned = vec![owned_hash.clone()];
-        let rec = app.store.get_owned(owned_hash.clone()).await.unwrap();
-        let r = try_upgrade_movie(
-            &UpgradePass::new(&app),
-            TMDB,
-            &owned,
-            &rec,
-            Duration::from_secs(0),
-            &std::collections::HashSet::new(),
-        )
-        .await;
-        assert!(
-            r.is_ok(),
-            "fall-through should adopt the good candidate: {r:?}"
+        run_upgrade_once(&app).await;
+
+        assert_eq!(
+            *added.lock().unwrap(),
+            vec!["hfound".to_string(), "hgood".to_string()],
+            "a set the search result or an earlier file list showed is never added"
         );
+        assert!(
+            deleted.lock().unwrap().contains(&"hfound".to_string()),
+            "the set found after the add is deleted again"
+        );
+        assert!(app.engine.is_known_set("hfound"), "and remembered as a set");
+        for hash in ["hshown", "hknown", "hfound"] {
+            assert!(
+                !app.store
+                    .is_blacklisted(MediaKind::Movie, TMDB, hash.into())
+                    .await,
+                "{hash} is not blacklisted"
+            );
+        }
         assert_eq!(
             app.store
                 .get_selection(movie_slot(TMDB))
@@ -9008,13 +10438,7 @@ mod tests {
                 .unwrap()
                 .hash,
             "hgood",
-            "selection repointed to the second-best (usable) candidate"
-        );
-        assert!(
-            app.store
-                .is_blacklisted(MediaKind::Movie, TMDB, "hpack".into())
-                .await,
-            "the multi-feature pack was blacklisted"
+            "selection repointed to the single-film candidate"
         );
         assert!(
             app.store.get_owned("own720".into()).await.is_none(),
@@ -9132,8 +10556,8 @@ mod tests {
 
     #[tokio::test]
     async fn movie_upgrade_exhausts_bad_candidates_and_keeps_current() {
-        // BOTH candidates resolve to multi-feature packs → both rejected+blacklisted, NoChange,
-        // nothing swapped.
+        // BOTH candidates resolve to sets (several feature-sized videos) → both deleted again,
+        // NoChange, nothing swapped.
         let (app, owned) = movie_two_candidate_app(
             vec![feature("A.1080p.mkv"), feature("B.1080p.mkv")],
             vec![feature("C.1080p.mkv"), feature("D.1080p.mkv")],
@@ -9147,7 +10571,6 @@ mod tests {
             std::slice::from_ref(&owned),
             &rec,
             Duration::from_secs(0),
-            &std::collections::HashSet::new(),
         )
         .await;
         assert!(
@@ -9182,7 +10605,6 @@ mod tests {
             std::slice::from_ref(&owned),
             &rec,
             Duration::from_secs(0),
-            &std::collections::HashSet::new(),
         )
         .await;
         assert!(
@@ -9272,7 +10694,6 @@ mod tests {
             std::slice::from_ref(&owned),
             &rec,
             Duration::from_secs(0),
-            &std::collections::HashSet::new(),
         )
         .await;
         assert!(
@@ -9443,6 +10864,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            cache_one_feature(&store, "told", "hold").await;
             let (mut app, added, deleted) =
                 unknown_movie_app(&store, vec![remux_candidate(), web_1080_candidate()]);
 
@@ -10701,8 +12123,8 @@ mod tests {
         let app = app_with(scraper, provider, store.clone());
 
         // Arm AFTER seeding: the staging intent (opened, then given the torrent id) and the pack's
-        // records (owned, authoritative, then the intent closed) commit; the selection repoint fails.
-        switch.arm_after(5, per_commit);
+        // record (written, then the intent closed) commit; the selection repoint fails.
+        switch.arm_after(4, per_commit);
         let res = consolidate_show_seasons(
             &UpgradePass::new(&app),
             SHOW_TMDB,
@@ -10851,7 +12273,6 @@ mod tests {
             &["hold".to_string()],
             &hold,
             Duration::from_secs(300),
-            &std::collections::HashSet::new(),
         )
         .await;
         assert!(matches!(res, Err(UpgradeSkip::Deferred(_))), "{res:?}");
@@ -13889,8 +15310,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn pack_prune_counts_only_present_or_just_adopted_coverage() {
+    #[tokio::test]
+    async fn pack_prune_counts_only_present_or_just_adopted_coverage() {
         let plan = |adopted: &[&str]| PackPrune {
             tmdb_id: SHOW_TMDB,
             hash: "pack".into(),
@@ -13938,8 +15359,13 @@ mod tests {
             .is_empty(),
             "a pack holding a file with no episode code is kept, however covered its episodes are"
         );
+        let app = app_with(
+            Arc::new(MockScraper::default()),
+            Arc::new(MockProvider::default()),
+            Store::in_memory(),
+        );
         assert_eq!(
-            PrunePlan::Hashes(vec!["x".into()]).resolve(&[]),
+            PrunePlan::Hashes(vec!["x".into()]).resolve(&app, &[]).await,
             vec!["x".to_string()],
             "a fixed prune list ignores the listing"
         );
@@ -17652,6 +19078,7 @@ mod tests {
                 .await
                 .unwrap();
         }
+        cache_one_feature(&store, "told", "hold").await;
         let (app, added, deleted) = unknown_movie_app(&store, vec![remux_candidate()]);
         run_upgrade_once(&app).await;
         assert_eq!(*added.lock().unwrap(), vec!["hnew".to_string()]);

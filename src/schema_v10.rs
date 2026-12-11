@@ -212,8 +212,8 @@ pub fn held_title_of(metadata: &MediaMetadata) -> Option<HeldTitle> {
 
 /// Rule 36, for a torrent in the account: more than one of the files the debrid service holds of
 /// it (the selected ones) is a video of feature length ([`FEATURE_MIN_BYTES`]). The conversion's
-/// own copy of `tasks::is_multi_feature_collection`, on purpose, so that a later change to the
-/// scan cannot change how an old database is read.
+/// own test, on purpose, so that a later change to the scan cannot change how an old database is
+/// read.
 pub fn holds_several_films(info: &TorrentInfo) -> bool {
     info.files
         .iter()

@@ -1101,6 +1101,7 @@ fn make_test_app() -> crate::app_state::AppState {
         scan_nudge: tokio::sync::watch::channel(0).0,
         run_gate: Arc::new(crate::account_move::RunGate::default()),
         jellyfin_gate: Arc::new(crate::account_move::RunGate::default()),
+        redundant_removal: Arc::new(tokio::sync::Mutex::new(())),
         jellyfin_events: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         first_scan: Arc::new(crate::app_state::FirstScan::default()),
         env_moved: Arc::from([]),

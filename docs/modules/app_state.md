@@ -1,6 +1,6 @@
 # `app_state.rs`
 
-`AppState` — `Clone` bundle of shared handles (provider, tmdb, vfs, store, repair, config, connections, env, jellyfin, http, scraper, engine, read_activity, reconcile_nudge, scan_nudge, run_gate, jellyfin_gate, jellyfin_events, first_scan, env_moved) carried by the scheduler's jobs.
+`AppState` — `Clone` bundle of shared handles (provider, tmdb, vfs, store, repair, config, connections, env, jellyfin, http, scraper, engine, read_activity, reconcile_nudge, scan_nudge, run_gate, jellyfin_gate, redundant_removal, jellyfin_events, first_scan, env_moved) carried by the scheduler's jobs.
 `config` is a `config::ConfigHandle`: each job reads it once at the start of a run (`ConfigHandle::get`), and the web UI once per request (`ui.md`), so every clone of the `AppState` sees a change from its next read (`config.md`).
 `connections` holds the four connections (`connections.md`), and `provider`, `tmdb_client`, `scraper` and `jellyfin_client` are its holders: `provider` is the `SwitchProvider` and `scraper` the `SwitchScraper`, under the types they always had, `tmdb_client` is its one TMDB client, and `jellyfin_client` is the `JellyfinHolder`, whose `get` gives the client at that moment.
 `env` is the `EnvOnly` the state was built with, holding no password reset.
@@ -10,6 +10,10 @@ A test `AppState` built by hand makes a channel of its own, so a test that wants
 `scan_nudge` is one of the same kind that runs the scan loop's next tick and the account move's next run at once; a switch to another debrid account nudges it (`account_move.md`).
 `run_gate` is the `account_move::RunGate` every run that reads the debrid account and then writes records or deletes holds for reading, and a switch to another account takes for writing.
 `jellyfin_gate` is a second `RunGate`, for the Jellyfin server: every run that reads the server and then writes the store, or reads the store and then writes the server, holds it for reading, and a move to another server takes it for writing (`jellyfin_move.md`).
+`redundant_removal` is a `tokio::sync::Mutex<()>` held while a pass judges which torrents other torrents make redundant and deletes them (ruling 27 of the torrent-holds-files plan): by dedup (`tasks::dedup_owned`) from its read of the records to its last delete, and by an upgrade's swap (`upgrade::apply_upgrade`) from before its read re-check to the swap's last delete.
+For dedup and for a film's swap, whose prune reads the records inside it (`upgrade::prunable_after_swap`), neither deletes a torrent the other's judgement rests on, and each reads the records after the other's deletes.
+A show's swap holds it too, but the pack prune reads the coverage it judges before it takes it.
+Both take it while they hold `run_gate` for reading, never before.
 `jellyfin_events` is an `Arc<AtomicU64>` holding the unix time of the last event from Jellyfin's Webhook plugin that `jellyfin_sync::apply_event` applied, or 0 for none.
 A move to another Jellyfin server sets it back to 0, since those events were the old server's.
 The webhook route sets it, and the Jellyfin job reads it to back its full read off to hourly (`scheduler.md`).

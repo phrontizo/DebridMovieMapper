@@ -1200,6 +1200,26 @@ fn primary_quality_files(rec: &TorrentRecord) -> Vec<usize> {
         .unwrap_or_default()
 }
 
+/// Fill the TMDB language fields of `title` that are still unset: `spoken_languages = Some(spoken)`
+/// only if it is `None` (never fetched), and `original_language` only if it is `None` and one is
+/// given. Returns whether it changed anything.
+fn fill_unset_languages(
+    title: &mut HeldTitle,
+    original_language: Option<String>,
+    spoken: Vec<String>,
+) -> bool {
+    let mut changed = false;
+    if title.spoken_languages.is_none() {
+        title.spoken_languages = Some(spoken);
+        changed = true;
+    }
+    if title.original_language.is_none() && original_language.is_some() {
+        title.original_language = original_language;
+        changed = true;
+    }
+    changed
+}
+
 /// The record [`Store::put_matches`] carries for the torrent `info` lists, identified as
 /// `metadata`: [`crate::schema_v10::carry_unowned`]'s, except that a listing that shows no video
 /// file keeps the title it was identified as, with its files unread, so the identification is not
@@ -2044,6 +2064,21 @@ impl Store {
         })
         .await;
         Self::join_or_default("load_all_infos", r)
+    }
+
+    /// Every cached listing by the provider's torrent id, as [`Store::load_all_infos`] reads them,
+    /// except that a transaction, table or row read that fails fails the call instead of reading
+    /// as none. A row that does not decode is logged by its key and skipped. The upgrade's prune
+    /// reads it, and tells a cache it could not read from one that holds no listing of a torrent.
+    pub async fn try_all_infos(&self) -> Result<HashMap<String, TorrentInfo>, AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let txn = db.begin_read().map_err(db_err)?;
+            decoded_rows::<TorrentInfo>(&txn, TORRENT_INFOS_TABLE, "torrent_infos")
+                .map(|rows| rows.into_iter().collect())
+        })
+        .await;
+        Self::flatten_join_app(result)
     }
 
     /// The cached listing of the torrent `id`.
@@ -3007,16 +3042,32 @@ impl Store {
         spoken: Vec<String>,
     ) -> Result<bool, AppError> {
         self.update_primary_title(hash, "backfill_title_languages_if_unset", move |title| {
-            let mut changed = false;
-            if title.spoken_languages.is_none() {
-                title.spoken_languages = Some(spoken);
-                changed = true;
-            }
-            if title.original_language.is_none() && original_language.is_some() {
-                title.original_language = original_language;
-                changed = true;
-            }
-            changed
+            fill_unset_languages(title, original_language, spoken)
+        })
+        .await
+    }
+
+    /// [`Store::backfill_title_languages_if_unset`] for the title `kind` `tmdb_id` the record of the
+    /// torrent `hash` holds, whichever of its titles that is: the upgrade pass fills the languages
+    /// of the title it visits, which in a set is not always the first. One read-modify-write
+    /// transaction that touches no other field and no other title. Returns `true` if it wrote;
+    /// `false` when nothing was unset, or the record is missing (never resurrected), only shown, or
+    /// does not hold the title.
+    pub async fn set_title_languages_if_unset(
+        &self,
+        hash: String,
+        kind: crate::scraper::MediaKind,
+        tmdb_id: u64,
+        original_language: Option<String>,
+        spoken: Vec<String>,
+    ) -> Result<bool, AppError> {
+        self.update_torrent(hash, move |rec| {
+            rec.counts()
+                && rec
+                    .titles
+                    .iter_mut()
+                    .find(|t| t.kind == kind && t.tmdb_id == tmdb_id)
+                    .is_some_and(|title| fill_unset_languages(title, original_language, spoken))
         })
         .await
     }
@@ -7815,6 +7866,66 @@ mod tests {
                 .await
                 .unwrap());
         }
+    }
+
+    /// `set_title_languages_if_unset` fills the unset languages of the title it names in a set, and
+    /// no other title's; a second call writes nothing, and neither does a call for a title the
+    /// record does not hold or one for a record that is only shown or missing.
+    #[tokio::test]
+    async fn set_title_languages_if_unset_fills_the_named_title_of_a_set_only() {
+        use crate::scraper::MediaKind;
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        let store = Store::in_memory();
+        let unset = |mut title: HeldTitle| {
+            title.original_language = None;
+            title.spoken_languages = None;
+            title
+        };
+        let set = added_directly(
+            vec![
+                unset(film(37724, "Skyfall", "2012")),
+                unset(film(10764, "Quantum of Solace", "2008")),
+            ],
+            vec![
+                film_file("Skyfall.mkv", 9 * GB, 37724),
+                film_file("Quantum.mkv", 8 * GB, 10764),
+            ],
+        );
+        store.put_torrent("hset".into(), set.clone()).await.unwrap();
+        let fill = |hash: &str, tmdb_id: u64| {
+            store.set_title_languages_if_unset(
+                hash.into(),
+                MediaKind::Movie,
+                tmdb_id,
+                Some("en".into()),
+                vec!["en".into(), "es".into()],
+            )
+        };
+
+        assert!(fill("hset", 10764).await.unwrap());
+        let mut filled = set.clone();
+        filled.titles[1].original_language = Some("en".into());
+        filled.titles[1].spoken_languages = Some(vec!["en".into(), "es".into()]);
+        assert_eq!(store.get_torrent("hset".into()).await, Some(filled.clone()));
+        assert!(!fill("hset", 10764).await.unwrap(), "nothing left unset");
+        assert!(
+            !fill("hset", 206647).await.unwrap(),
+            "a title it does not hold"
+        );
+        assert_eq!(store.get_torrent("hset".into()).await, Some(filled));
+
+        let shown = TorrentRecord {
+            shown_only: true,
+            ..set
+        };
+        store
+            .put_torrent("hshown".into(), shown.clone())
+            .await
+            .unwrap();
+        assert!(!fill("hshown", 10764).await.unwrap(), "only shown");
+        assert_eq!(store.get_torrent("hshown".into()).await, Some(shown));
+        assert!(!fill("hgone", 10764).await.unwrap(), "missing");
+        assert_eq!(store.get_torrent("hgone".into()).await, None);
     }
 
     /// The per-title calls write nothing to a record that is only shown, which is no title's copy

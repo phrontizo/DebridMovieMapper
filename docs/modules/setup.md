@@ -85,7 +85,7 @@ Reading it as "nothing watched" would give a finished title an entry that the fi
 
 `plan` turns a draft, the library and the title records into what the confirmation writes.
 `library_rows`, `finished_rows`, `summarise` and `confirm` each plan from what `gather` reads: `Store::setup_snapshot`, which holds the owned records and the title records from one read transaction (`store.md`), and the torrent records (`Store::try_all_torrents`).
-The owned records are grouped into titles by `tasks::group_owned`, the grouping `tasks::group_owned_by_tmdb` uses.
+The owned records are grouped into titles by `tasks::group_owned`, the grouping the reconcile plan, the episode monitor and the upgrade pass use.
 The library leaves out a title that is in it only through torrents DMM fetched for other titles (`keeping::only_came_along`, rule 27 of the torrent-holds-files design), so setup gives such a title no row, no list and no leaving time.
 The setup pages take the shows in the library for a watch reading from the same `gather`.
 When either read fails, all four return the error, and nothing is planned or written.

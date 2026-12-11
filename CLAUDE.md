@@ -35,7 +35,7 @@ Only `DB_PATH`, `PORT`, `RUST_LOG`, `UI_ALLOWED_HOSTS` and the two reset variabl
 
 `docs/configuration.md` lists every setting. `RESET_PASSWORD_USER` with `RESET_PASSWORD` resets a lost admin password.
 
-`ALLOW_RESOLUTION_DOWNGRADE` defaults to a dry run that only logs, and `DEDUP_REMOVE_DUPLICATES` to on. The upgrade engine is on by default and deletes the copies it replaces, user-added torrents included; `UPGRADE_INTERVAL_SECS=0` turns it off.
+`ALLOW_RESOLUTION_DOWNGRADE` defaults to a dry run that only logs, and `DEDUP_REMOVE_DUPLICATES` to on. The upgrade engine is on by default and deletes the copies it replaces, user-added torrents included; a film's swap keeps a torrent another kept title needs, or one added directly that holds a file DMM could not place. `UPGRADE_INTERVAL_SECS=0` turns it off.
 
 A variable the service reads must also be passed through `compose.yml`: the test `compose_passes_every_setting_through_to_the_container` fails otherwise (`docs/modules/config.md` lists the exceptions).
 
@@ -91,7 +91,7 @@ The modules, by area (`docs/architecture.md` has a table of what each holds):
 - The watchlist rule (`keeping.rs`): a title is kept while any user lists it, while its `REMOVAL_DELAY_SECS` after its last entry left are running, or while it waits to go on the designated user's list: on no list with no leaving time, and held by a torrent added directly or by one DMM fetched for that title. A torrent is removed only whole, whoever added it, once a title it holds is past its delay and no title it holds is kept; one in the account whose files are unread stays. A title with no leaving time is never due, going back on a list cancels the removal, and a title that only came along inside a torrent DMM fetched for another title goes on no list and keeps nothing. A list read that fails (`Store::list_snapshot`), or a records read that fails, ends the reconcile run before it removes anything.
 - The setup gate: until `Store::setup_finished_at` is set, the list rules, both watchlist jobs, the upgrade pass, dedup removals, the same-hash duplicate deletion, every new fetch and `observe`'s reap of a dead `Verified` copy stay off. Only work already begun still deletes: `observe` settles `Pending` copies (one it rejects is deleted, not replaced), and the staging sweep deletes torrents added and never recorded.
 - Fetches are paced: a reconcile or episode run starts at most `FETCH_BUDGET_PER_RUN` searches, UI-added titles first, and a search that found nothing waits a day, then a week.
-- Runs that list the debrid account then write or delete hold `AppState::run_gate` for reading, new jobs too; `jellyfin_gate` does the same for Jellyfin.
+- Runs that list the debrid account then write or delete hold `AppState::run_gate` for reading, new jobs too; `jellyfin_gate` does the same for Jellyfin. Dedup and the prune of a film's swap also hold `AppState::redundant_removal` from their read of the records to their last delete, so neither deletes what the other's judgement rests on.
 - Episode codes are parsed in one place, `vfs::parse_se_all`, so the VFS and the engine agree on which file supplies which episode.
 - Logs never carry a token, the token-bearing scraper URL or a CDN URL.
 

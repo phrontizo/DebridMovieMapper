@@ -244,12 +244,15 @@ enum Read {
     Hidden,
 }
 
-/// The hashes DMM removed (the reconcile job, a fetch that deletes its add again, dedup, or
-/// `observe`) at or after `listing_at`, the time a scan tick asked for its listing, or at most
-/// [`MIRROR_REMOVAL_LAG_SECS`] before it (`Store::removed_hashes`): that
+/// The hashes DMM removed (the reconcile job, a fetch that deletes its add again, dedup, `observe`,
+/// or the upgrade pass) at or after `listing_at`, the time a scan tick asked for its listing, or
+/// at most [`MIRROR_REMOVAL_LAG_SECS`] before it (`Store::removed_hashes`): that
 /// listing may predate the delete, or lag it (TorBox's lags by tens of seconds), so a torrent it
 /// shows may already be gone.
-async fn removed_since(store: &Store, listing_at: u64) -> std::collections::HashSet<String> {
+pub(crate) async fn removed_since(
+    store: &Store,
+    listing_at: u64,
+) -> std::collections::HashSet<String> {
     store
         .removed_hashes()
         .await
@@ -2206,25 +2209,6 @@ pub(crate) async fn backfill_missing_imdb_ids(
     filled
 }
 
-/// Whether a torrent is a multi-film collection: more than one SELECTED feature-sized video
-/// ([`crate::acquire::FEATURE_MIN_BYTES`], the floor `acquire::count_feature_videos` uses to reject
-/// multi-movie packs; a sample or bonus clip is smaller). The engine never adds one for a movie
-/// (its pack guards reject them), but an account-mirror copy can be one — identified as ONE film
-/// (its largest file), recorded as that film's copy, yet the VFS shows every selected video of a
-/// movie torrent, so each is a film the user can play. Only the selected files count: a collection
-/// with one film selected is a single-film copy.
-pub(crate) fn is_multi_feature_collection(info: &crate::rd_client::TorrentInfo) -> bool {
-    info.files
-        .iter()
-        .filter(|f| {
-            f.selected == 1
-                && crate::vfs::is_video_file(&f.path)
-                && f.bytes >= crate::acquire::FEATURE_MIN_BYTES
-        })
-        .count()
-        > 1
-}
-
 /// Whether `info` holds an emittable video file ([`crate::vfs::emittable_video_files`]) whose name
 /// carries no episode code (`vfs::parse_se_all` reads nothing in its basename: an OVA or special
 /// named without one, a `Season 02/E01 - Title.mkv`, an anime absolute number) and that the copy's
@@ -2264,19 +2248,6 @@ fn accounted_codeless_files(
         .into_iter()
         .filter(|(s, e, _)| provides.contains(&(*s, *e)))
         .map(|(s, e, path)| (path, (s, e)))
-        .collect()
-}
-
-/// The (lowercased) hashes of the multi-film collections among `infos`
-/// ([`is_multi_feature_collection`]). The upgrade engine's movie swap, which treats a movie hash
-/// as ONE film, never removes one.
-pub(crate) fn multi_feature_hashes<'a>(
-    infos: impl IntoIterator<Item = &'a crate::rd_client::TorrentInfo>,
-) -> std::collections::HashSet<String> {
-    infos
-        .into_iter()
-        .filter(|i| is_multi_feature_collection(i))
-        .map(|i| i.hash.to_ascii_lowercase())
         .collect()
 }
 
@@ -2389,7 +2360,7 @@ pub(crate) async fn record_mirror_owned(
     // is read after the snapshot, so a removed hash whose record is missing from the snapshot is
     // already marked here.
     let removed_since_listing = removed_since(store, listing_at).await;
-    // Hashes the engine has REJECTED (wrong title / bad audio / corrupt / multi-pack / dead). Never
+    // Hashes the engine has REJECTED (wrong title / bad audio / corrupt / dead). Never
     // re-adopt one as a mirror copy: a torrent that `observe`/upgrade-staging rejected (and
     // blacklisted) but couldn't immediately delete — or that a concurrent scan caught mid-staging —
     // must not come back as a `Verified` record added directly that counts, of a release the
@@ -2397,8 +2368,8 @@ pub(crate) async fn record_mirror_owned(
     // catches a wrong-title re-identification too.
     let blacklisted: std::collections::HashSet<String> = store.all_blacklisted_hashes().await;
     // Consistency reaper for a narrow race: a scan adopting a torrent that upgrade staging then
-    // rejects, deletes and blacklists (the blacklisting gates: WrongTitle / MoviePack /
-    // probe-Reject). `scan_tick` already keeps out of the tick any hash whose intent was open
+    // rejects, deletes and blacklists (the blacklisting gates: WrongTitle / probe-Reject).
+    // `scan_tick` already keeps out of the tick any hash whose intent was open
     // before its listing (`staging_before`) or still open at the staging sweep, so the race needs a
     // whole staging that opens its intent after the `staging_before` read and closes it (once the
     // delete succeeded, before the blacklist write) ahead of the sweep, and so of the intents
@@ -2827,7 +2798,7 @@ pub(crate) async fn build_acquire_request(
 
 /// An aggregated view of every copy of one title: all (lowercased) hashes, the union of owned
 /// `(season, episode)` pairs, and the `media_type` taken from the copies' requests. Built by
-/// [`group_owned_by_tmdb`].
+/// [`group_owned`].
 pub(crate) struct OwnedGroup {
     /// Every torrent that holds the title (rule 5), whatever title it was fetched for and however
     /// it arrived, in hash order: a torrent of several titles is in each of their groups.
@@ -2851,28 +2822,29 @@ pub(crate) struct RecordCoverage {
     pub episodes: Vec<(u32, u32)>,
 }
 
-/// Group every copy ([`Store::all_owned`]: one per title a counting record holds) by its title
-/// into an [`OwnedGroup`], through [`group_owned`], so the per-title aggregation lives in exactly
-/// one place.
+/// Test only: every copy the store holds ([`Store::all_owned`]: one per title a counting record
+/// holds), grouped by its title through [`group_owned`], with a read that fails read as none.
+#[cfg(test)]
 pub(crate) async fn group_owned_by_tmdb(
     store: &Store,
 ) -> std::collections::BTreeMap<(MediaType, u64), OwnedGroup> {
     group_owned(&store.all_owned().await)
 }
 
-/// [`group_owned_by_tmdb`] over [`Store::try_all_owned`]: fails when the owned records cannot be
-/// read, where `group_owned_by_tmdb` reads them as none. The episode monitor uses it, since an
-/// unread library taken for an empty one would make every aired episode look unowned. The display
-/// paths keep `group_owned_by_tmdb`.
+/// Every copy ([`Store::try_all_owned`]: one per title a counting record holds) grouped by its
+/// title through [`group_owned`]; fails when the owned records cannot be read. The episode monitor
+/// uses it, since an unread library taken for an empty one would make every aired episode look
+/// unowned.
 pub(crate) async fn try_group_owned_by_tmdb(
     store: &Store,
 ) -> Result<std::collections::BTreeMap<(MediaType, u64), OwnedGroup>, AppError> {
     Ok(group_owned(&store.try_all_owned().await?))
 }
 
-/// [`group_owned_by_tmdb`] over copies already read, as `(hash, copy)`. The reconcile plan groups
-/// the copies of its one read of the records with it, and first-start setup those of its snapshot
-/// (`Store::setup_snapshot`).
+/// Copies already read, as `(hash, copy)`, grouped by title into an [`OwnedGroup`] each, so the
+/// per-title aggregation lives in exactly one place. The reconcile plan groups the copies of its
+/// one read of the records with it, the upgrade pass those of its own, and first-start setup those
+/// of its snapshot (`Store::setup_snapshot`).
 pub(crate) fn group_owned(
     records: &[(String, OwnedRecord)],
 ) -> std::collections::BTreeMap<(MediaType, u64), OwnedGroup> {
@@ -3356,6 +3328,44 @@ pub(crate) fn fresh_dedup_groups(
         .collect()
 }
 
+/// The torrents the library can serve now, each with its file list, by lowercased hash: what
+/// counts as serving a film or an episode (rule 29) for dedup ([`dedup_owned`]) and for the
+/// upgrade's prune after a swap (`upgrade::prunable_after_swap`), through [`plan_dedup`] and
+/// [`needed_torrents`]. A hash serves when `listing` lists a torrent of it that is `downloaded` and
+/// that the instant repair does not hide (`hidden_ids`, `RepairManager::hidden_torrent_ids`:
+/// `Broken`/`Failed`), and a file list of it in `infos` shows an emittable video file
+/// ([`crate::vfs::emittable_video_files`]). A copy left only as a hidden or not-yet-downloaded
+/// torrent, or whose file list shows no video (a lapsed TorBox entry) or is not at hand, serves
+/// nothing, so it never makes a playable copy look replaceable. Of several file lists of one hash
+/// that show a video (one per torrent id the hash was listed under), the one whose torrent id sorts
+/// first is taken, whatever order `infos` comes in.
+pub(crate) fn serving_torrents<'a>(
+    listing: &[Torrent],
+    hidden_ids: &std::collections::HashSet<String>,
+    infos: impl IntoIterator<Item = &'a crate::rd_client::TorrentInfo>,
+) -> HashMap<String, &'a crate::rd_client::TorrentInfo> {
+    let playable: std::collections::HashSet<String> = listing
+        .iter()
+        .filter(|t| t.status == "downloaded" && !hidden_ids.contains(&t.id))
+        .map(|t| t.hash.to_ascii_lowercase())
+        .collect();
+    let mut serving: HashMap<String, &crate::rd_client::TorrentInfo> = HashMap::new();
+    for info in infos {
+        let hash = info.hash.to_ascii_lowercase();
+        if playable.contains(&hash) && !crate::vfs::emittable_video_files(info).is_empty() {
+            serving
+                .entry(hash)
+                .and_modify(|taken| {
+                    if info.id < taken.id {
+                        *taken = info;
+                    }
+                })
+                .or_insert(info);
+        }
+    }
+    serving
+}
+
 /// Run the duplicate-dedup pass over the torrent records and the provider listing, under `config`,
 /// the scan tick's configuration. Computes a [`plan_dedup`] and either logs it (dry-run) or
 /// executes removals. Destructive removal needs
@@ -3379,15 +3389,13 @@ pub(crate) fn fresh_dedup_groups(
 /// Before it deletes, it asks [`needed_torrents`] once more with every planned removal left out,
 /// and keeps any torrent that still holds a needed copy.
 ///
-/// Only copies the VFS can serve take part ([`plan_dedup`]'s `present`): a hash with at least one
-/// listed `downloaded` torrent that the instant repair doesn't hide (`hidden_ids`,
-/// `RepairManager::hidden_torrent_ids`: `Broken`/`Failed`) and that this tick identified with an
-/// emittable video file (`current`). A copy left only as a hidden or not-yet-downloaded torrent, or
-/// one the tick has no files for (its cached info lists no video file, or its info lookup failed),
-/// is skipped like a `Pending` one — never ranked, removed or counted as serving its film or
-/// episode — until a later tick can serve and judge it, so a playable copy is never deleted in
-/// favour of one nobody can play. The removal still deletes every listed torrent id of a removed
-/// hash.
+/// Only copies the VFS can serve take part ([`plan_dedup`]'s `present`, [`serving_torrents`] over
+/// `hidden_ids` and the files this tick identified, `current`). A copy left only as a hidden or
+/// not-yet-downloaded torrent, or one the tick has no files for (its cached info lists no video
+/// file, or its info lookup failed), is skipped like a `Pending` one — never ranked, removed or
+/// counted as serving its film or episode — until a later tick can serve and judge it, so a
+/// playable copy is never deleted in favour of one nobody can play. The removal still deletes
+/// every listed torrent id of a removed hash.
 pub(crate) async fn dedup_owned(
     app: &AppState,
     config: &crate::config::Config,
@@ -3396,21 +3404,9 @@ pub(crate) async fn dedup_owned(
     current: &[(crate::rd_client::TorrentInfo, MediaMetadata)],
     removing: bool,
 ) {
-    // The hashes this tick identified with an emittable video file: the copies the VFS serves.
-    let servable: std::collections::HashSet<String> = current
-        .iter()
-        .filter(|(info, _)| !crate::vfs::emittable_video_files(info).is_empty())
-        .map(|(info, _)| info.hash.to_ascii_lowercase())
-        .collect();
-    let present: std::collections::HashSet<String> = torrents
-        .iter()
-        .filter(|t| {
-            t.status == "downloaded"
-                && !hidden_ids.contains(&t.id)
-                && servable.contains(&t.hash.to_ascii_lowercase())
-        })
-        .map(|t| t.hash.to_ascii_lowercase())
-        .collect();
+    // The copies the VFS can serve this tick, with their file lists.
+    let serving = serving_torrents(torrents, hidden_ids, current.iter().map(|(info, _)| info));
+    let present: std::collections::HashSet<String> = serving.keys().cloned().collect();
     // Every listed id per hash: a hash can be listed under several torrent ids (the scan loop's
     // same-hash duplicates), and each must go, or the survivor is re-mirrored next tick.
     let mut id_by_hash: HashMap<String, Vec<String>> = HashMap::new();
@@ -3420,6 +3416,11 @@ pub(crate) async fn dedup_owned(
             .or_default()
             .push(t.id.clone());
     }
+    // Ruling 27: dedup and an upgrade's prune never judge at the same time. The lock is held from
+    // this read of the records to the last delete below, so the records read here already lack
+    // what a prune deleted, and a prune reads them after these deletes. Only store reads and
+    // writes and the provider's deletes happen under it; the tick took the run gate before.
+    let _judging = app.redundant_removal.lock().await;
     let records = match app.store.try_all_torrents().await {
         Ok(records) => records,
         Err(e) => {
@@ -3447,16 +3448,12 @@ pub(crate) async fn dedup_owned(
     );
     let selection = app.store.all_selection().await;
 
-    let files: HashMap<String, &crate::rd_client::TorrentInfo> = current
-        .iter()
-        .map(|(info, _)| (info.hash.to_ascii_lowercase(), info))
-        .collect();
     let mut plan = plan_dedup(
         &records,
         &kept,
         &present,
         &selection,
-        &files,
+        &serving,
         &config.acquisition.prefs,
     );
     // Don't remove a torrent that holds a title with a FRESHLY-staged copy. The upgrade engine
@@ -3487,17 +3484,12 @@ pub(crate) async fn dedup_owned(
     // torrent only when the torrents it leaves serve its needed copies, so this drops nothing; it
     // keeps a fault in the order of the marking from deleting the only copy of a kept title. It
     // judges with the planner's own table, so it cannot catch a fault in how copies are compared.
-    let servable: HashMap<String, &crate::rd_client::TorrentInfo> = files
-        .iter()
-        .filter(|(hash, _)| present.contains(hash.as_str()))
-        .map(|(hash, info)| (hash.clone(), *info))
-        .collect();
     let planned: std::collections::HashSet<String> = plan.remove.iter().cloned().collect();
     let needed = needed_torrents(
         &records,
         &kept,
         &planned,
-        &servable,
+        &serving,
         &config.acquisition.prefs,
     );
     plan.remove.retain(|h| {
@@ -4336,7 +4328,7 @@ pub(crate) async fn aired_episodes(
 
 /// The episodes `acquire` found already supplied by a present, settled show copy of unknown coverage
 /// (a `Verified` record whose `provides` is empty: file names the episode parser can't decode). Such
-/// a record covers nothing in [`group_owned_by_tmdb`], so the episode monitor plans every aired
+/// a record covers nothing in [`group_owned`], so the episode monitor plans every aired
 /// episode it holds, while `acquire` assumes it supplies any episode Torrentio lists it under and
 /// answers `Acquired` with that same pack, adding nothing. Remembering those answers (lowercased
 /// hash and the show's TMDB id → episodes) lets the next runs count the episodes as covered for
@@ -5022,6 +5014,7 @@ pub(crate) mod test_support {
             scan_nudge: tokio::sync::watch::channel(0).0,
             run_gate: Arc::new(crate::account_move::RunGate::default()),
             jellyfin_gate: Arc::new(crate::account_move::RunGate::default()),
+            redundant_removal: Arc::new(tokio::sync::Mutex::new(())),
             jellyfin_events: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             first_scan: Arc::new(crate::app_state::FirstScan::default()),
             env_moved: Arc::from([]),
@@ -9300,52 +9293,6 @@ mod tests {
             &default_prefs(),
         );
         assert_eq!(removed(&plan), vec!["rus2"]);
-    }
-
-    /// Only SELECTED feature-sized videos count: a collection with one film selected is a
-    /// single-film copy, and a sample or bonus clip is no film.
-    #[test]
-    fn multi_feature_hashes_count_selected_feature_sized_videos() {
-        let file = |path: &str, bytes: u64, selected: u32| crate::rd_client::TorrentFile {
-            id: 0,
-            path: path.into(),
-            bytes,
-            selected,
-        };
-        let info =
-            |hash: &str, files: Vec<crate::rd_client::TorrentFile>| crate::rd_client::TorrentInfo {
-                hash: hash.into(),
-                files,
-                ..Default::default()
-            };
-        let infos = [
-            info(
-                "TRILOGY",
-                vec![
-                    file("Film.One.2001.1080p.mkv", 8_000_000_000, 1),
-                    file("Film.Two.2002.1080p.mkv", 8_000_000_000, 1),
-                ],
-            ),
-            info(
-                "onepicked",
-                vec![
-                    file("Film.One.2001.1080p.mkv", 8_000_000_000, 1),
-                    file("Film.Two.2002.1080p.mkv", 8_000_000_000, 0),
-                ],
-            ),
-            info(
-                "withclip",
-                vec![
-                    file("Film.2001.1080p.mkv", 8_000_000_000, 1),
-                    file("Film.2001.Interview.mkv", 300_000_000, 1),
-                ],
-            ),
-        ];
-        assert_eq!(
-            multi_feature_hashes(infos.iter()),
-            hset(&["trilogy"]),
-            "lowercased; only the two-film torrent"
-        );
     }
 
     #[test]
@@ -16146,6 +16093,73 @@ mod dedup_owned_tests {
                 assert_eq!(*deleted.lock().unwrap(), vec!["t_set".to_string()]);
             }
         }
+    }
+
+    /// Ruling 27, dedup's side: while an upgrade's prune holds the lock, dedup waits. The stand-in
+    /// for the prune removes the set, whose copy of the second film made `two` a duplicate, and
+    /// lets go. Dedup then reads the records afresh and keeps `two`, that film's only copy now.
+    #[tokio::test]
+    async fn dedup_waits_for_an_upgrades_prune_and_keeps_a_copy_whose_duplicate_it_pruned() {
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        use crate::torrents::FileRecord;
+        let copy = |tmdb: u64| FileRecord {
+            quality: Some(crate::release::QualitySummary {
+                cached: true,
+                source_tier: 0,
+                resolution: 1080,
+                score: 1,
+                unverified: false,
+            }),
+            ..film_file(&format!("Film.{tmdb}.mkv"), 2_000_000_000, tmdb)
+        };
+        let one = film(1, "One", "2001");
+        let two = film(2, "Two", "2002");
+        let store = mem_store();
+        let set = added_directly(vec![one, two.clone()], vec![copy(1), copy(2)]);
+        store.put_torrent("set".into(), set).await.unwrap();
+        let single = added_directly(vec![two], vec![copy(2)]);
+        store.put_torrent("two".into(), single).await.unwrap();
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            torrents: vec![torrent("t_set", "set"), torrent("t_two", "two")],
+            deleted: deleted.clone(),
+            ..Default::default()
+        });
+        let torrents = provider.get_torrents().await.unwrap();
+        let app = build_app(store.clone(), provider, true).await;
+        let prune = app.redundant_removal.clone().lock_owned().await;
+        let dedup = tokio::spawn({
+            let app = app.clone();
+            async move {
+                dedup_owned(
+                    &app,
+                    &app.config.get(),
+                    &torrents,
+                    &std::collections::HashSet::new(),
+                    &servable(&torrents),
+                    true,
+                )
+                .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            deleted.lock().unwrap().is_empty(),
+            "dedup waits for the lock"
+        );
+
+        store
+            .mark_removed_and_forget("set".into(), crate::now_unix_secs())
+            .await
+            .unwrap();
+        drop(prune);
+        dedup.await.unwrap();
+
+        assert!(
+            deleted.lock().unwrap().is_empty(),
+            "two is the second film's only copy now"
+        );
+        assert!(store.get_torrent("two".into()).await.is_some());
     }
 
     /// When the lists or the torrent records cannot be read, dedup plans nothing and deletes

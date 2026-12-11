@@ -38,7 +38,7 @@ The torrent holds the title when it lists a video file (rule 5).
 An identification with no TMDB id gives no title, and each of its files is a copy of nothing, beside no title.
 
 `holds_several_films` is rule 36 for a torrent in the account: more than one selected video of at least `acquire::FEATURE_MIN_BYTES`.
-It repeats `tasks::is_multi_feature_collection` on purpose, so that a later change to the scan cannot change how an old database is read.
+It is the conversion's own test, on purpose, so that a later change to the scan cannot change how an old database is read.
 
 ## A torrent with no owned record
 
