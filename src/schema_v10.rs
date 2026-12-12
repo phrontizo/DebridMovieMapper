@@ -267,6 +267,7 @@ pub(crate) fn convert_owned(
         shown_only: false,
         titles: vec![title],
         files,
+        re_added: None,
     })
 }
 
@@ -295,6 +296,7 @@ pub(crate) fn carry_unowned(info: &TorrentInfo, metadata: &MediaMetadata) -> Tor
         shown_only: vfs::tmdb_id_of(metadata).is_some(),
         titles,
         files: Files::Read(files),
+        re_added: None,
     }
 }
 
@@ -728,6 +730,7 @@ mod tests {
                     beside(SKYFALL_EXTRA, 400_000_000, MediaKind::Movie, 37724),
                     with_quality(film_file(SKYFALL_FEATURE, 9 * GB, 37724), &quality),
                 ]),
+                re_added: None,
             }
         );
         assert_eq!(
@@ -1009,6 +1012,7 @@ mod tests {
                 shown_only: true,
                 titles: vec![identified.clone()],
                 files: Files::Read(files.clone()),
+                re_added: None,
             }
         );
         assert_eq!(

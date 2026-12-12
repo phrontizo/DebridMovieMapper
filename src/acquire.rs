@@ -97,14 +97,14 @@ impl From<NotAdded> for Added {
 enum Seen<'a> {
     /// No record: any record written since, one that is only shown included, blocks the add.
     Nothing,
-    /// This record of a torrent of the title no longer in the account, which the fetch replaces:
-    /// one that differs now was written since.
+    /// This record of a torrent of the title no longer in the account, which the fetch writes
+    /// again: one that differs now was written since.
     Lapsed(&'a TorrentRecord),
 }
 
 /// A release [`AcquisitionEngine::claim_and_add`] added: its torrent id, its file list when the
-/// debrid service could list it at once, and whether its record replaces the lapsed one the
-/// caller saw.
+/// debrid service could list it at once, and whether it re-added the lapsed copy the caller saw,
+/// whose record it writes again. The torrent of such an add may be one the account still holds.
 struct Adding {
     torrent_id: String,
     info: Option<TorrentInfo>,
@@ -552,9 +552,18 @@ fn select_ids_for_record(
     }
 }
 
+/// Whether `observe` settles the `Pending` record `rec` without a check: a lapsed copy added
+/// directly that was `Verified` when `acquire` added it back. It was taken in without a check, and
+/// the same hash is the same content, so no title check or probe of it may delete it.
+fn re_added_unchecked(rec: &TorrentRecord) -> bool {
+    rec.status == OwnedStatus::Pending
+        && rec.origin == Origin::AddedDirectly
+        && rec.re_added == Some(OwnedStatus::Verified)
+}
+
 /// What `observe` checks of a torrent a move brought over that DMM did not fetch for a title: a
-/// `Pending` record that names nothing it was fetched for, which only an account move writes
-/// (decision 5, rule 45).
+/// `Pending` record that names nothing it was fetched for, which an account move writes (decision
+/// 5, rule 45), and `acquire` when it re-adds a lapsed copy of a torrent added directly.
 enum MovedCheck {
     /// The record's file at `path`, of `bytes`, checked as a copy of `req`'s title.
     Copy {
@@ -1161,9 +1170,13 @@ impl AcquisitionEngine {
                 break;
             }
             // A record left here is a counting record of this title whose torrent is neither
-            // listed nor coming in (lost, or deleted at the debrid service): a lapsed copy,
-            // replaced by this fetch's record.
-            let seen = match by_hash.get(&cand.info_hash.to_ascii_lowercase()).copied() {
+            // listed nor coming in (lost, or deleted at the debrid service): a lapsed copy, which
+            // this fetch adds again. The listing may have missed a torrent the account still
+            // holds, and TorBox answers an add of a hash it holds with that torrent, so the
+            // lapsed record is written again as it is, `Pending`, and its torrent is never
+            // deleted as a set.
+            let lapsed = by_hash.get(&cand.info_hash.to_ascii_lowercase()).copied();
+            let seen = match lapsed {
                 Some(lapsed) => {
                     debug!(
                         "acquire: tmdb {} — {} is recorded but absent (lapsed) — re-adding",
@@ -1173,7 +1186,6 @@ impl AcquisitionEngine {
                 }
                 None => Seen::Nothing,
             };
-            let lapsed = matches!(seen, Seen::Lapsed(_));
             debug!(
                 "acquire: tmdb {} — trying {}",
                 req.tmdb_id,
@@ -1187,7 +1199,7 @@ impl AcquisitionEngine {
                 // The lapsed record was written again since it was read (the scan found its
                 // torrent again, say): what this fetch read of it and of the listing no longer
                 // holds, so a later run decides with fresh reads.
-                Err(NotAdded::OwnedMeanwhile(_)) if lapsed => {
+                Err(NotAdded::OwnedMeanwhile(_)) if lapsed.is_some() => {
                     debug!(
                         "acquire: tmdb {} — the record of {} changed while it was looked at; retrying later",
                         req.tmdb_id, cand.info_hash
@@ -1222,7 +1234,8 @@ impl AcquisitionEngine {
             // selected, holds more than one feature-sized video holds several films. It is deleted
             // again, and not blacklisted, while a single-film release is still untried, and set
             // aside as a last resort; and it is never fetched for a film none of its files is
-            // named after (`placing::fetch_target`).
+            // named after (`placing::fetch_target`). A set that re-added a lapsed copy is only
+            // noted: it may be the torrent the account still holds.
             if let Some(info) = adding
                 .info
                 .as_ref()
@@ -1237,7 +1250,12 @@ impl AcquisitionEngine {
                     && queue
                         .iter()
                         .any(|(_, c)| !listed(c) && !recorded_otherwise(c));
-                if !holds_the_film || singles_left {
+                if adding.replace {
+                    debug!(
+                        "acquire: tmdb {} — {} holds several films, and re-added a lapsed copy; keeping it",
+                        req.tmdb_id, cand.info_hash
+                    );
+                } else if !holds_the_film || singles_left {
                     debug!(
                         "acquire: tmdb {} — {} holds several films{}; deleting it again",
                         req.tmdb_id,
@@ -1256,22 +1274,28 @@ impl AcquisitionEngine {
                     continue;
                 }
             }
-            let provides = match (req.kind, req.season, req.episode) {
-                (MediaKind::Series, Some(s), Some(e)) => vec![(s, e)],
-                _ => vec![],
-            };
-            let quality = release::QualitySummary::of(&cand, &config.acquisition.prefs);
             // The torrent's record (rule 6): the one title `req` names, as fetched for it, with its
             // files unread, holding the requested episode and the release's quality until the scan
-            // places them.
-            let record = TorrentRecord::single_title(&TitleCopy {
-                request: req.clone(),
-                origin: Origin::Fetched,
-                added_at: now,
-                status: OwnedStatus::Pending,
-                provides,
-                quality: Some(quality),
-            });
+            // places them. A lapsed copy keeps its own record, with its origin, its titles and its
+            // files' placements, and `record_added` makes it `Pending` for `observe` to check.
+            let record = match lapsed {
+                Some(lapsed) => lapsed.clone(),
+                None => {
+                    let provides = match (req.kind, req.season, req.episode) {
+                        (MediaKind::Series, Some(s), Some(e)) => vec![(s, e)],
+                        _ => vec![],
+                    };
+                    let quality = release::QualitySummary::of(&cand, &config.acquisition.prefs);
+                    TorrentRecord::single_title(&TitleCopy {
+                        request: req.clone(),
+                        origin: Origin::Fetched,
+                        added_at: now,
+                        status: OwnedStatus::Pending,
+                        provides,
+                        quality: Some(quality),
+                    })
+                }
+            };
             let recorded = self
                 .record_added(&req, &cand.info_hash, adding, record)
                 .await;
@@ -1357,7 +1381,7 @@ impl AcquisitionEngine {
         // Claim the hash's staging intent BEFORE the add, as the upgrade engine's
         // `add_staging_candidate` does: from the add until `record_added` writes the Pending record
         // the account holds a torrent no record names (nothing is added under a record, but a
-        // lapsed copy of this title, which the fetch replaces), and an add cut off in between (a
+        // lapsed copy of this title, which the fetch writes again), and an add cut off in between (a
         // dropped job on shutdown, a caught panic, an OOM kill) must leave a trace, or the account
         // mirror would adopt the never-checked release as a `Verified` copy. The scan loop's
         // staging sweep deletes the torrent of an intent left open whose hash has no record.
@@ -1445,9 +1469,10 @@ impl AcquisitionEngine {
 
     /// Record the release `hash` that [`Self::claim_and_add`] added for `req` as `record`, `Pending`
     /// and added now, and return whether it is recorded. `acquire` gives the record of a torrent
-    /// fetched for the one title `req` names (rule 6), and a move the torrent's record as the old
-    /// account held it (rule 45). With `adding.replace` it is written over the record the hash has
-    /// (a lapsed copy the caller re-adds); otherwise only where the hash has none.
+    /// fetched for the one title `req` names (rule 6), or the lapsed copy's own record when it
+    /// re-adds one, and a move the torrent's record as the old account held it (rule 45). With
+    /// `adding.replace` it is written over the record the hash has (the lapsed copy), noting in
+    /// `re_added` the status that record had; otherwise only where the hash has none.
     async fn record_added(
         &self,
         req: &AcquireRequest,
@@ -1455,13 +1480,19 @@ impl AcquisitionEngine {
         adding: Adding,
         record: TorrentRecord,
     ) -> bool {
+        // A lapsed copy's record notes the status it had, or the one an earlier re-add noted.
+        let re_added = adding
+            .replace
+            .then(|| record.re_added.unwrap_or(record.status));
         let mut record = TorrentRecord {
             status: OwnedStatus::Pending,
             added_at: now_secs(),
+            re_added,
             ..record
         };
-        // Ruling 25: a record a move brings over, whose files are read, names them as the new
-        // account lists them, when the add returns that listing; `observe` does it otherwise.
+        // Ruling 25: a record a move brings over or a lapsed copy's, whose files are read, names
+        // them as the debrid service lists them, when the add returns that listing; `observe` does
+        // it otherwise for a move's.
         if let Some(info) = &adding.info {
             record.name_files_as_listed(info);
         }
@@ -1473,7 +1504,9 @@ impl AcquisitionEngine {
         // add back (as the upgrade engine's `record_staged` does): an untracked torrent would be
         // skipped by every later acquire as already in the account, and the account mirror would
         // adopt it unchecked (never title-checked or probed). The hash was absent from the
-        // listing before the add, so the added torrent is ours to delete, on TorBox too.
+        // listing before the add, so the added torrent is ours to delete, on TorBox too, unless
+        // the add re-added a lapsed copy: the listing may have missed it, and the torrent stays
+        // under the lapsed record.
         let written = if adding.replace {
             self.store
                 .put_torrent(hash.to_string(), record)
@@ -1492,6 +1525,16 @@ impl AcquisitionEngine {
                 warn!(
                     "acquire: tmdb {} — {} was recorded while it was added; leaving it to its record",
                     req.tmdb_id, hash
+                );
+                let _ = self.store.clear_staging_intent(hash.to_string()).await;
+                return false;
+            }
+            // The lapsed record stays as it was, and the staging sweep closes an intent whose hash
+            // has a record without deleting anything.
+            Err(e) if adding.replace => {
+                warn!(
+                    "acquire: tmdb {} — re-added lapsed {} but its record write failed ({}); leaving it to its record, retrying later",
+                    req.tmdb_id, hash, e
                 );
                 let _ = self.store.clear_staging_intent(hash.to_string()).await;
                 return false;
@@ -1533,7 +1576,9 @@ impl AcquisitionEngine {
     /// account mirror from recording a torrent it still lists as added directly (for a set, its
     /// films would then go on the designated user's list). A failed delete, or a mark that can't be
     /// written, keeps the intent, so the mirror leaves the torrent alone and the staging sweep
-    /// deletes it (as the upgrade engine's `discard_staged` does). Nothing is blacklisted.
+    /// deletes it (as the upgrade engine's `discard_staged` does). Nothing is blacklisted. Never
+    /// called for an add that re-added a lapsed copy: TorBox may have answered it with the torrent
+    /// the account still holds, which the listing missed.
     async fn discard_added(&self, req: &AcquireRequest, hash: &str, torrent_id: &str) {
         if let Err(e) = self.provider.delete_torrent(torrent_id).await {
             warn!(
@@ -1911,9 +1956,10 @@ impl AcquisitionEngine {
         // "absent" and, past the dead-timeout, blacklist + reap it. Treat empty like a failed listing
         // for reaping (the reconciler already skips a *failed* get_torrents tick for the same reason).
         let listing_empty = torrents.is_empty();
-        // The titles on a list, which decide what is checked of a torrent a move brought over whose
-        // files are read (decision 5). Read only when there is such a torrent; when the read fails,
-        // such a torrent waits for the next tick.
+        // The titles on a list, which decide what is checked of a torrent DMM did not fetch for a
+        // title whose files are read (decision 5): one a move brought over, or a lapsed copy added
+        // directly that `acquire` added back before it had settled. Read only when there is such a
+        // torrent; when the read fails, such a torrent waits for the next tick.
         let moved_and_read = |rec: &TorrentRecord| {
             rec.counts()
                 && rec.status == OwnedStatus::Pending
@@ -1924,7 +1970,7 @@ impl AcquisitionEngine {
             match self.store.list_snapshot().await {
                 Ok(lists) => Some(crate::keeping::listed_and_leaving(&lists).0),
                 Err(e) => {
-                    warn!("observe: the lists could not be read ({e}); the torrents a move brought over wait for the next tick");
+                    warn!("observe: the lists could not be read ({e}); the torrents DMM did not fetch for a title, which a move brought over or DMM added back, wait for the next tick");
                     None
                 }
             }
@@ -1962,11 +2008,16 @@ impl AcquisitionEngine {
             let Some((mut req, holds_title)) = checked_request(rec) else {
                 continue;
             };
-            // A torrent a move brought over that DMM did not fetch for a title (decision 5): with
-            // its files read, the copy of its first listed title, or nothing; with its files
-            // unread, a film is checked as a fetch is, and a pack by the first episode its record
-            // knows it holds, else by the first its listing names.
-            let moved = if rec.status == OwnedStatus::Pending && rec.fetched_for.is_none() {
+            // A torrent DMM did not fetch for a title, which a move brought over or `acquire` added
+            // back while it had not settled (decision 5): with its files read, the copy of its
+            // first listed title, or nothing; with its files unread, a film is checked as a fetch
+            // is, and a pack by the first episode its record knows it holds, else by the first its
+            // listing names. A lapsed copy added directly that was `Verified` when `acquire` added
+            // it back is settled as it was, unchecked, once the debrid service has all of it
+            // (`re_added_unchecked`).
+            let moved = if re_added_unchecked(rec) {
+                Some(MovedCheck::Unchecked)
+            } else if rec.status == OwnedStatus::Pending && rec.fetched_for.is_none() {
                 if moved_and_read(rec) {
                     let Some(listed) = &listed else {
                         continue;
@@ -2162,9 +2213,12 @@ impl AcquisitionEngine {
             // the last resort and is checked like any other copy. Only a torrent DMM fetched is
             // judged so (ruling 14 reads that from `origin`): one added directly was never fetched
             // as a set. Nor is one a move brought over, whether DMM fetched it or not (ruling 25):
-            // the old account had accepted it, and it may hold other titles that are kept.
+            // the old account had accepted it, and it may hold other titles that are kept. Nor is
+            // a lapsed copy `acquire` added back (`re_added`): the listing may have missed the
+            // torrent, and TorBox answers the add of a hash it holds with that torrent.
             if rec.origin == Origin::Fetched
                 && !brought_by_a_move
+                && rec.re_added.is_none()
                 && req.kind == MediaKind::Movie
                 && !self.is_known_set(hash)
                 && count_feature_videos(&info) > 1
@@ -2276,8 +2330,9 @@ impl AcquisitionEngine {
                 }
             };
             let Some(selected_path) = selected_path else {
-                // Rule 45: a torrent a move brought over with no copy to check, or whose copy the
-                // debrid service no longer lists, is settled unchecked.
+                // Rule 45: a torrent DMM did not fetch for a title with no copy to check, or whose
+                // copy the debrid service no longer lists, is settled unchecked, and so is a lapsed
+                // copy added directly that was `Verified` when `acquire` added it back.
                 if moved.is_some() {
                     self.settle_unchecked(config, hash, t, ids, &settling, &mut deleted)
                         .await;
@@ -2532,8 +2587,10 @@ impl AcquisitionEngine {
     /// Rule 45 for `hash`, a torrent a move brought over that `observe` has no copy to check by
     /// (decision 5), listed as `t`: once the debrid service has all of it, its record is marked
     /// `Verified` and the quality of its copy unchecked (`Store::settle_unchecked`), so the
-    /// upgrade pass may replace it with a checked copy. While it still comes in, only the stall
-    /// check runs, as for any copy, and a stalled one is rejected as settled by `settling`.
+    /// upgrade pass may replace it with a checked copy. A lapsed copy added directly that
+    /// `acquire` added back while it was `Verified` (`re_added_unchecked`) is marked `Verified`
+    /// again as it was (`Store::settle_re_added`). While it still comes in, only the stall check
+    /// runs, as for any copy, and a stalled one is rejected as settled by `settling`.
     async fn settle_unchecked(
         &self,
         config: &crate::config::Config,
@@ -2556,9 +2613,22 @@ impl AcquisitionEngine {
             }
             return;
         }
+        if re_added_unchecked(settling.rec) {
+            match self.store.settle_re_added(hash.to_string()).await {
+                Ok(true) => {
+                    info!("observe: hash {hash} verified again unchecked (added directly, and added back while it was settled)");
+                    self.progress.lock().await.remove(&t.id);
+                }
+                Ok(false) => debug!("observe: hash {hash} vanished before it was verified"),
+                Err(e) => {
+                    warn!("observe: hash {hash} could not be marked verified ({e}); retrying next tick")
+                }
+            }
+            return;
+        }
         match self.store.settle_unchecked(hash.to_string()).await {
             Ok(true) => {
-                info!("observe: hash {hash} verified unchecked (a move brought it over, and no copy of a listed title in it could be checked)");
+                info!("observe: hash {hash} verified unchecked (DMM did not fetch it for a title, and no copy of a listed title in it could be checked)");
                 self.progress.lock().await.remove(&t.id);
             }
             Ok(false) => debug!("observe: hash {hash} vanished before it was verified"),
@@ -2694,10 +2764,11 @@ impl AcquisitionEngine {
         // Blacklist only once the torrent is gone: the entry records a completed removal, and until
         // then the kept record (not the blacklist) is what stops the mirror re-adopting the torrent.
         // A kept `Pending` record may also still settle `Verified` (a stalled download that resumes,
-        // a probe that recovers). The only `Pending` copy recorded as added directly is one an
-        // account move brought over; for it a non-"Dead" entry written before the failed delete
-        // would let `record_mirror_owned`'s phantom reaper drop that present, playing copy. A set
-        // set aside is not blacklisted: it waits as the last resort (rule 35).
+        // a probe that recovers). A `Pending` copy recorded as added directly is one an account
+        // move brought over or a lapsed one `acquire` re-added; for it a non-"Dead" entry written
+        // before the failed delete would let `record_mirror_owned`'s phantom reaper drop that
+        // present, playing copy. A set set aside is not blacklisted: it waits as the last resort
+        // (rule 35).
         if let Some(reason) = blacklist {
             let _ = self
                 .store
@@ -4708,7 +4779,7 @@ mod tests {
     /// The scan accepts an empty account once its listing has stayed empty long enough, and drops
     /// the identifications it held. Until then the record of a listed title's copy that left the
     /// account answers, and nothing is added. From then on an empty listing is trusted, and the
-    /// copy is fetched again.
+    /// copy is fetched again, its record kept as it was and made `Pending`.
     #[tokio::test]
     async fn a_lapsed_copy_is_fetched_again_once_the_scan_accepts_the_empty_account() {
         let st = store();
@@ -4745,7 +4816,7 @@ mod tests {
             AcquireOutcome::Pending("h1".into())
         );
         let fetched = st.get_torrent("h1".into()).await.expect("recorded");
-        assert_eq!(fetched.origin, Origin::Fetched);
+        assert_eq!(fetched.origin, Origin::AddedDirectly);
         assert_eq!(fetched.status, OwnedStatus::Pending);
     }
 
@@ -4826,9 +4897,9 @@ mod tests {
 
     /// A lapsed record (its torrent neither listed nor coming in) of another title is skipped: a
     /// fetch for this title never writes over it. A lapsed record of this title is fetched again,
-    /// and the fetch's record replaces it.
+    /// and written again `Pending` with its origin and its files' placements.
     #[tokio::test]
-    async fn a_lapsed_record_of_another_title_is_skipped_and_one_of_the_title_is_replaced() {
+    async fn a_lapsed_record_of_another_title_is_skipped_and_one_of_the_title_is_written_again() {
         use crate::torrents::fixtures::{added_directly, film, film_file};
         let st = store();
         st.put_torrent("h1".into(), other_titles_record())
@@ -4838,7 +4909,7 @@ mod tests {
             vec![film(27205, "Movie", "2023")],
             vec![film_file("/Movie.2023.1080p.WEB.mkv", 4_000_000_000, 27205)],
         );
-        st.put_torrent("h2".into(), lapsed).await.unwrap();
+        st.put_torrent("h2".into(), lapsed.clone()).await.unwrap();
         let provider = Arc::new(MockProvider {
             torrents: vec![torrent("tid_other", "other", "downloaded", 100.0)],
             add_magnet: Some(AddMagnetResponse {
@@ -4858,9 +4929,9 @@ mod tests {
             Some(other_titles_record())
         );
         let replaced = st.get_torrent("h2".into()).await.expect("recorded");
-        assert_eq!(replaced.origin, Origin::Fetched);
+        assert_eq!(replaced.origin, Origin::AddedDirectly);
         assert_eq!(replaced.status, OwnedStatus::Pending);
-        assert!(!replaced.files_read());
+        assert_eq!(replaced.files, lapsed.files);
     }
 
     /// A record that is only shown (rule 7) and has outlived its torrent blocks the add of its
@@ -5022,6 +5093,383 @@ mod tests {
             record_json(Some(written_again))
         );
         assert!(st.all_staging_intents().await.is_empty());
+    }
+
+    /// The record of a torrent added directly that holds Part II and a short film, whose files the
+    /// debrid service lists as `held_by_hand` does.
+    fn held_by_hand_record() -> TorrentRecord {
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        added_directly(
+            vec![
+                film(165, "Back to the Future Part II", "1989"),
+                film(999, "A Short", "2001"),
+            ],
+            vec![
+                film_file(
+                    "/Back.to.the.Future.Part.II.1989.1080p.BluRay.REMUX.mkv",
+                    28_000_000_000,
+                    165,
+                ),
+                film_file("/A.Short.2001.1080p.mkv", 500_000_000, 999),
+            ],
+        )
+    }
+
+    fn held_by_hand(hash: &str) -> TI {
+        TI {
+            id: hash.into(),
+            hash: hash.into(),
+            filename: "Back.to.the.Future.Part.II.1989.1080p.BluRay.REMUX".into(),
+            status: "downloaded".into(),
+            files: vec![
+                video(
+                    1,
+                    "/Back.to.the.Future.Part.II.1989.1080p.BluRay.REMUX.mkv",
+                    28_000_000_000,
+                    1,
+                ),
+                video(2, "/A.Short.2001.1080p.mkv", 500_000_000, 1),
+            ],
+            ..Default::default()
+        }
+    }
+
+    /// The listing missed a torrent added directly that the account still holds, so its record
+    /// reads as lapsed, and TorBox answers the re-add with that torrent. The record keeps its
+    /// origin, both its titles and its files' placements, and nothing is deleted.
+    #[tokio::test]
+    async fn a_lapsed_re_add_keeps_a_directly_added_record() {
+        let st = store();
+        st.put_torrent("hheld".into(), held_by_hand_record())
+            .await
+            .unwrap();
+        let provider = Arc::new(OneTorrent::new("torbox", held_by_hand("hheld")));
+        let eng = engine_on(provider.clone(), vec![unshown("hheld")], &st);
+        assert_eq!(
+            eng.acquire(part_two_req()).await,
+            AcquireOutcome::Pending("hheld".into())
+        );
+        let rec = st
+            .get_torrent("hheld".into())
+            .await
+            .expect("still recorded");
+        let lapsed = held_by_hand_record();
+        assert_eq!(rec.origin, Origin::AddedDirectly);
+        assert_eq!(rec.titles, lapsed.titles);
+        assert_eq!(rec.files, lapsed.files);
+        assert!(provider.deleted.lock().unwrap().is_empty());
+    }
+
+    /// The torrent TorBox answers the re-add of a lapsed record with holds several films, and a
+    /// single-film release is still untried, so rules 34 and 35 would delete it again. It may be
+    /// the torrent the account still holds: it is not deleted, and its record stays.
+    #[tokio::test]
+    async fn a_lapsed_re_add_of_a_set_is_not_deleted_as_a_set() {
+        let (titles, files) = trilogy_placed();
+        let held = crate::torrents::fixtures::added_directly(titles, files);
+        let st = store();
+        st.put_torrent("hset".into(), held.clone()).await.unwrap();
+        let provider = Arc::new(OneTorrent::new("torbox", trilogy("hset", 1)));
+        let eng = engine_on(
+            provider.clone(),
+            vec![unshown("hset"), single_film("hsingle")],
+            &st,
+        );
+        assert_eq!(
+            eng.acquire(part_two_req()).await,
+            AcquireOutcome::Pending("hset".into())
+        );
+        assert_eq!(*provider.added.lock().unwrap(), vec!["hset".to_string()]);
+        assert!(provider.deleted.lock().unwrap().is_empty());
+        let rec = st.get_torrent("hset".into()).await.expect("still recorded");
+        assert_eq!(rec.origin, Origin::AddedDirectly);
+        assert_eq!(rec.titles, held.titles);
+    }
+
+    /// The titles and placed files of a torrent of the trilogy, as `trilogy` lists its files.
+    fn trilogy_placed() -> (
+        Vec<crate::torrents::HeldTitle>,
+        Vec<crate::torrents::FileRecord>,
+    ) {
+        use crate::torrents::fixtures::{film, film_file};
+        (
+            vec![
+                film(105, "Back to the Future", "1985"),
+                film(165, "Back to the Future Part II", "1989"),
+                film(196, "Back to the Future Part III", "1990"),
+            ],
+            vec![
+                film_file(
+                    "/Back.to.the.Future.1985.1080p.BluRay.REMUX.mkv",
+                    30_000_000_000,
+                    105,
+                ),
+                film_file(
+                    "/Back.to.the.Future.Part.II.1989.1080p.BluRay.REMUX.mkv",
+                    28_000_000_000,
+                    165,
+                ),
+                film_file(
+                    "/Back.to.the.Future.Part.III.1990.1080p.BluRay.REMUX.mkv",
+                    29_000_000_000,
+                    196,
+                ),
+            ],
+        )
+    }
+
+    /// The settled record of the trilogy, which DMM fetched for Part II.
+    fn trilogy_fetched_for_part_two() -> TorrentRecord {
+        let (titles, files) = trilogy_placed();
+        let part_two = titles[1].clone();
+        crate::torrents::fixtures::fetched(&part_two, titles, files)
+    }
+
+    /// A lapsed copy DMM fetched that is a set, re-added while TorBox's lookup of the torrent
+    /// fails, so the add brings back no file list to judge. A single-film release is untried. The
+    /// next `observe` reads the file list and does not set the torrent aside as a set: it may be
+    /// the torrent the account still holds.
+    #[tokio::test]
+    async fn a_re_added_lapsed_set_whose_file_list_came_late_is_not_set_aside() {
+        let st = store();
+        st.put_torrent("hset".into(), trilogy_fetched_for_part_two())
+            .await
+            .unwrap();
+        let provider = Arc::new(OneTorrent::new("torbox", trilogy("hset", 1)));
+        *provider.info_misses.lock().unwrap() = 1;
+        let eng = engine_on(
+            provider.clone(),
+            vec![unshown("hset"), single_film("hsingle")],
+            &st,
+        );
+        assert_eq!(
+            eng.acquire(part_two_req()).await,
+            AcquireOutcome::Pending("hset".into())
+        );
+
+        eng.observe(&[torrent("hset", "hset", "downloaded", 100.0)])
+            .await;
+
+        assert!(provider.deleted.lock().unwrap().is_empty());
+        assert!(st.get_torrent("hset".into()).await.is_some());
+    }
+
+    /// The same set, whose file list the add did bring back, after a restart: the engine that
+    /// noted it as a set is gone, and the next one's `observe` still does not set it aside.
+    #[tokio::test]
+    async fn a_re_added_lapsed_set_is_not_set_aside_after_a_restart() {
+        let st = store();
+        st.put_torrent("hset".into(), trilogy_fetched_for_part_two())
+            .await
+            .unwrap();
+        let provider = Arc::new(OneTorrent::new("torbox", trilogy("hset", 1)));
+        let candidates = vec![unshown("hset"), single_film("hsingle")];
+        let before = engine_on(provider.clone(), candidates.clone(), &st);
+        assert_eq!(
+            before.acquire(part_two_req()).await,
+            AcquireOutcome::Pending("hset".into())
+        );
+        drop(before);
+
+        let after = engine_on(provider.clone(), candidates, &st);
+        after
+            .observe(&[torrent("hset", "hset", "downloaded", 100.0)])
+            .await;
+
+        assert!(provider.deleted.lock().unwrap().is_empty());
+        assert!(st.get_torrent("hset".into()).await.is_some());
+    }
+
+    /// A provider whose listing shows another torrent, whose add of `h1` answers with a new
+    /// torrent `tid_new`, and whose file list of it is the film's one file.
+    fn provider_re_adding_h1() -> Arc<MockProvider> {
+        Arc::new(MockProvider {
+            torrents: vec![torrent("tid_other", "other", "downloaded", 100.0)],
+            add_magnet: Some(AddMagnetResponse {
+                id: "tid_new".into(),
+                uri: String::new(),
+            }),
+            torrent_info: Some(TI {
+                id: "tid_new".into(),
+                hash: "h1".into(),
+                status: "downloaded".into(),
+                files: vec![TorrentFile {
+                    id: 0,
+                    path: "Movie.2023.1080p.x265.mkv".into(),
+                    bytes: 10,
+                    selected: 1,
+                }],
+                links: vec!["https://cdn/file".into()],
+                ..Default::default()
+            }),
+            resolved_url: Some("https://cdn/file".into()),
+            ..Default::default()
+        })
+    }
+
+    /// A store whose user lists the film 27205 and that holds `lapsed` as the record of `h1`.
+    async fn store_listing_the_film_with(lapsed: TorrentRecord) -> Store {
+        let st = store();
+        crate::tasks::test_support::list(
+            &st,
+            "alex",
+            MediaType::Movie,
+            27205,
+            crate::watchlist::EntryOrigin::Ui,
+            1,
+        )
+        .await;
+        st.put_torrent("h1".into(), lapsed).await.unwrap();
+        st
+    }
+
+    /// The settled record of a torrent of the film 27205 alone, as `provider_re_adding_h1` lists
+    /// its file, that was added directly.
+    fn film_added_directly() -> TorrentRecord {
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        added_directly(
+            vec![film(27205, "Movie", "2023")],
+            vec![film_file("Movie.2023.1080p.x265.mkv", 10, 27205)],
+        )
+    }
+
+    /// A lapsed copy DMM fetched whose torrent really left the account: the re-add answers with a
+    /// new torrent, the copy is recorded `Pending`, and `observe` checks it and settles it.
+    #[tokio::test]
+    async fn a_lapsed_re_add_of_a_torrent_that_really_left_is_recorded_as_today() {
+        use crate::torrents::fixtures::{fetched, film, film_file};
+        let movie = film(27205, "Movie", "2023");
+        let lapsed = fetched(
+            &movie,
+            vec![movie.clone()],
+            vec![film_file("Movie.2023.1080p.x265.mkv", 10, 27205)],
+        );
+        let st = store_listing_the_film_with(lapsed).await;
+        let provider = provider_re_adding_h1();
+        let prober = Arc::new(RecordingProber::default());
+        let eng = engine(
+            provider.clone(),
+            Arc::new(MockScraper {
+                candidates: vec![cand("h1", true)],
+                ..Default::default()
+            }),
+            Arc::new(OkValidator(true)),
+            prober.clone(),
+            st.clone(),
+        );
+        assert_eq!(
+            eng.acquire(req()).await,
+            AcquireOutcome::Pending("h1".into())
+        );
+        assert_eq!(*provider.added.lock().unwrap(), vec!["h1".to_string()]);
+        let rec = st.get_torrent("h1".into()).await.expect("recorded");
+        assert_eq!(rec.status, OwnedStatus::Pending);
+        assert!(rec.holds(MediaKind::Movie, 27205));
+
+        eng.observe(&[torrent("tid_new", "h1", "downloaded", 100.0)])
+            .await;
+
+        assert_eq!(prober.urls.lock().unwrap().len(), 1, "checked");
+        let settled = st.get_torrent("h1".into()).await.expect("still recorded");
+        assert_eq!(settled.status, OwnedStatus::Verified);
+        assert_eq!(settled.re_added, None);
+        assert!(provider.deleted.lock().unwrap().is_empty());
+    }
+
+    /// A lapsed copy added directly that was settled was taken in without a check, and its re-add
+    /// is the same content. Once `observe` finds the torrent complete, the record is `Verified`
+    /// again, though its probe would reject it: nothing is deleted, blacklisted or fetched in its
+    /// place.
+    #[tokio::test]
+    async fn a_re_added_lapsed_copy_added_directly_is_verified_again_unchecked() {
+        let st = store_listing_the_film_with(film_added_directly()).await;
+        let provider = provider_re_adding_h1();
+        let eng = engine(
+            provider.clone(),
+            Arc::new(MockScraper {
+                candidates: vec![cand("h1", true), cand("h2", true)],
+                ..Default::default()
+            }),
+            Arc::new(OkValidator(true)),
+            Arc::new(CannedProber(Err(ProbeError::Corrupt))),
+            st.clone(),
+        );
+        assert_eq!(
+            eng.acquire(req()).await,
+            AcquireOutcome::Pending("h1".into())
+        );
+
+        eng.observe(&[torrent("tid_new", "h1", "downloaded", 100.0)])
+            .await;
+
+        let rec = st.get_torrent("h1".into()).await.expect("still recorded");
+        let lapsed = film_added_directly();
+        assert_eq!(rec.status, OwnedStatus::Verified);
+        assert_eq!(rec.re_added, None);
+        assert_eq!(rec.origin, Origin::AddedDirectly);
+        assert_eq!(rec.files, lapsed.files);
+        assert!(provider.deleted.lock().unwrap().is_empty());
+        assert!(st.all_blacklisted_hashes().await.is_empty());
+        assert_eq!(*provider.added.lock().unwrap(), vec!["h1".to_string()]);
+    }
+
+    /// The same re-added copy while its torrent is still coming in stays `Pending`, and nothing
+    /// is deleted.
+    #[tokio::test]
+    async fn a_re_added_lapsed_copy_added_directly_still_coming_in_stays_pending() {
+        let st = store_listing_the_film_with(film_added_directly()).await;
+        let provider = provider_re_adding_h1();
+        let eng = engine(
+            provider.clone(),
+            Arc::new(MockScraper {
+                candidates: vec![cand("h1", true)],
+                ..Default::default()
+            }),
+            Arc::new(OkValidator(true)),
+            Arc::new(CannedProber(Err(ProbeError::Corrupt))),
+            st.clone(),
+        );
+        assert_eq!(
+            eng.acquire(req()).await,
+            AcquireOutcome::Pending("h1".into())
+        );
+
+        eng.observe(&[torrent("tid_new", "h1", "downloading", 40.0)])
+            .await;
+
+        assert_eq!(
+            st.get_torrent("h1".into()).await.map(|r| r.status),
+            Some(OwnedStatus::Pending)
+        );
+        assert!(provider.deleted.lock().unwrap().is_empty());
+    }
+
+    /// The record of a lapsed copy can't be written after the re-add. The torrent the add answered
+    /// with may be the one the account still holds, so it is not deleted, and the lapsed record
+    /// stays as it was.
+    #[tokio::test]
+    async fn a_lapsed_re_add_whose_record_cannot_be_written_deletes_nothing() {
+        let (st, switch) = crate::store::fail_writes::fail_after_arm_store();
+        st.put_torrent("hheld".into(), held_by_hand_record())
+            .await
+            .unwrap();
+        let provider = Arc::new(OneTorrent::new("torbox", held_by_hand("hheld")));
+        let eng = engine_on(provider.clone(), vec![unshown("hheld")], &st);
+        let per_commit = crate::store::fail_writes::syncs_per_commit(&st, &switch).await;
+        // The staging intent's claim and its torrent id go through; the record's write fails.
+        switch.arm_after(2, per_commit);
+
+        assert_eq!(
+            eng.acquire(part_two_req()).await,
+            AcquireOutcome::TemporarilyUnavailable
+        );
+
+        switch.disarm();
+        assert!(provider.deleted.lock().unwrap().is_empty());
+        assert_eq!(
+            switch.reopen().get_torrent("hheld".into()).await,
+            Some(held_by_hand_record())
+        );
     }
 
     /// A provider whose listing is `listings`, one per call, the last one repeated.
@@ -5559,6 +6007,11 @@ mod tests {
         info: std::sync::Mutex<TI>,
         selections: std::sync::Mutex<Vec<String>>,
         deleted: std::sync::Mutex<Vec<String>>,
+        /// The infohash of every add, in call order.
+        added: std::sync::Mutex<Vec<String>>,
+        /// How many file-list lookups fail before they answer, as TorBox's lookup of a torrent
+        /// it holds sometimes does.
+        info_misses: std::sync::Mutex<usize>,
     }
     impl OneTorrent {
         fn new(kind: &'static str, info: TI) -> OneTorrent {
@@ -5567,6 +6020,8 @@ mod tests {
                 info: std::sync::Mutex::new(info),
                 selections: Default::default(),
                 deleted: Default::default(),
+                added: Default::default(),
+                info_misses: Default::default(),
             }
         }
         /// The ids of the files the service holds.
@@ -5588,9 +6043,18 @@ mod tests {
             Ok(vec![])
         }
         async fn get_torrent_info(&self, _id: &str) -> Result<TI, reqwest::Error> {
+            {
+                let mut misses = self.info_misses.lock().unwrap();
+                if *misses > 0 {
+                    *misses -= 1;
+                    return Err(crate::provider::synthetic_bad_gateway(b"no such torrent"));
+                }
+            }
             Ok(self.info.lock().unwrap().clone())
         }
-        async fn add_magnet(&self, _magnet: &str) -> Result<AddMagnetResponse, reqwest::Error> {
+        async fn add_magnet(&self, magnet: &str) -> Result<AddMagnetResponse, reqwest::Error> {
+            let hash = magnet.rsplit("btih:").next().unwrap_or("").to_string();
+            self.added.lock().unwrap().push(hash);
             Ok(AddMagnetResponse {
                 id: self.info.lock().unwrap().id.clone(),
                 uri: String::new(),
@@ -11497,6 +11961,7 @@ mod tests {
                 1399,
                 &[(1, 5)],
             )]),
+            re_added: None,
         }
     }
 

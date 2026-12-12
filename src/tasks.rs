@@ -168,6 +168,7 @@ async fn place_listed(
         shown_only: rec.shown_only,
         titles: placed.titles.clone(),
         files: Files::Read(placed.files.clone()),
+        re_added: rec.re_added,
     };
     give_new_copies_quality(info, &mut placed_record, &known, placer.prefs);
     let placed = placed_record.placed().unwrap_or(placed);
@@ -2568,6 +2569,7 @@ pub(crate) async fn record_mirror_owned(
                     shown_only,
                     titles: placed.titles,
                     files: Files::Read(placed.files),
+                    re_added: None,
                 };
                 give_new_copies_quality(info, &mut rec, &nothing_placed(), prefs);
                 // Write ONLY if no record that counts exists, ATOMICALLY: the per-title TMDB lookup
@@ -16741,6 +16743,7 @@ mod scan_tick_tests {
             shown_only: false,
             titles,
             files: crate::torrents::Files::Read(files),
+            re_added: None,
         };
         store.put_torrent(info.hash.clone(), record).await.unwrap();
         store.put_infos(vec![(id.to_string(), info)]).await.unwrap();

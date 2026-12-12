@@ -2907,6 +2907,7 @@ impl Store {
                         return false;
                     }
                     rec.status = OwnedStatus::Verified;
+                    rec.re_added = None;
                     let copies = primary_quality_files(rec);
                     let settle = |stored: &mut Option<crate::release::QualitySummary>| match stored
                     {
@@ -2941,9 +2942,11 @@ impl Store {
         Self::flatten_join_app(result)
     }
 
-    /// Settle the record of the torrent `hash`, which an account move brought over and which
-    /// `observe` has no copy of to check (rule 45): mark it `Verified`, as one read-modify-write
-    /// transaction, with the stored quality of the copy of its primary title
+    /// Settle the record of the torrent `hash`, which DMM did not fetch for a title and which
+    /// `observe` has no copy of to check: one an account move brought over (rule 45), or a lapsed
+    /// copy added directly that `acquire` added back before it had settled. Mark it `Verified`, as
+    /// one read-modify-write transaction, with no `re_added` note and the stored quality of the
+    /// copy of its primary title
     /// ([`TorrentRecord::primary`]) marked cached and unchecked (`unverified`), so the upgrade pass
     /// may replace it with a checked copy. While its files are unread that is the `Unread` quality,
     /// and its episodes stay as they are; once they are read it is each file that gives that copy
@@ -2957,6 +2960,7 @@ impl Store {
                 return false;
             }
             rec.status = OwnedStatus::Verified;
+            rec.re_added = None;
             let unchecked = |q: &mut crate::release::QualitySummary| {
                 q.mark_cached();
                 q.unverified = true;
@@ -2976,6 +2980,24 @@ impl Store {
                     }
                 }
             }
+            true
+        })
+        .await
+    }
+
+    /// Settle the record of the torrent `hash`, a lapsed copy added directly that `acquire` added
+    /// back while it was `Verified` and that `observe` does not check again: mark it `Verified`
+    /// and drop its `re_added` note, as one read-modify-write transaction that touches no other
+    /// field, so it is again the record it was. Returns whether it wrote: `false` for no record,
+    /// so a record removed while `observe` looked is never written back, and for one that is only
+    /// shown. A record that does not decode is an `Err`, left as it is.
+    pub async fn settle_re_added(&self, hash: String) -> Result<bool, AppError> {
+        self.update_torrent(hash, |rec| {
+            if !rec.counts() {
+                return false;
+            }
+            rec.status = OwnedStatus::Verified;
+            rec.re_added = None;
             true
         })
         .await
@@ -3408,6 +3430,7 @@ impl Store {
                 episodes: Vec::new(),
                 quality: None,
             },
+            re_added: None,
         };
         let hash = hash.to_ascii_lowercase(); // case-normalised key (see put_torrent)
         let db = self.db.clone();
@@ -9587,6 +9610,7 @@ mod tests {
                         ..film_file(SKYFALL_FEATURE, 9 * GB, 37724)
                     },
                 ]),
+                re_added: None,
             })
         );
         // A show pack: each file on its episodes, the special beside the show.
@@ -12807,8 +12831,8 @@ mod tests {
         assert_eq!(store.get_torrent("set".into()).await, Some(set));
     }
 
-    /// `settle_unchecked` settles a torrent a move brought over with no copy to check (rule 45), in
-    /// one transaction: `Verified`, the stored quality of its primary title's copy marked cached
+    /// `settle_unchecked` settles a torrent DMM did not fetch for a title with no copy to check (a
+    /// move's, rule 45), in one transaction: `Verified`, the stored quality of its primary title's copy marked cached
     /// and unchecked, its unread episodes kept, and the other copies of a set as they were. A copy
     /// with no quality keeps none. It never writes back a record removed meanwhile, and leaves one
     /// that is only shown.
@@ -12948,6 +12972,50 @@ mod tests {
                 ..unmatched
             })
         );
+    }
+
+    /// `settle_re_added` makes a lapsed copy added directly that `acquire` added back the record
+    /// it was: `Verified`, with no `re_added` note and every quality mark as it was. It never
+    /// writes back a record removed meanwhile, and leaves one that is only shown.
+    #[tokio::test]
+    async fn settle_re_added_gives_back_the_record_it_was_and_never_resurrects_one() {
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        let store = Store::in_memory();
+        let settled = added_directly(
+            vec![film(105, "Back to the Future", "1985")],
+            vec![FileRecord {
+                quality: Some(quality_at(1080, 3000)),
+                ..film_file("I.mkv", 30 * GB, 105)
+            }],
+        );
+        let re_added = TorrentRecord {
+            status: OwnedStatus::Pending,
+            re_added: Some(OwnedStatus::Verified),
+            ..settled.clone()
+        };
+        store
+            .put_torrent("h".into(), re_added.clone())
+            .await
+            .unwrap();
+        assert!(store.settle_re_added("h".into()).await.unwrap());
+        assert_eq!(store.get_torrent("h".into()).await, Some(settled));
+
+        // Removed between `observe`'s read and its write: nothing comes back.
+        store.remove_owned("h".into()).await.unwrap();
+        assert!(!store.settle_re_added("h".into()).await.unwrap());
+        assert_eq!(store.get_torrent("h".into()).await, None);
+
+        // Only shown: it counts for nothing, so nothing settles it.
+        let shown = TorrentRecord {
+            shown_only: true,
+            ..re_added
+        };
+        store
+            .put_torrent("shown".into(), shown.clone())
+            .await
+            .unwrap();
+        assert!(!store.settle_re_added("shown".into()).await.unwrap());
+        assert_eq!(store.get_torrent("shown".into()).await, Some(shown));
     }
 
     /// An old owned row (no `provides`/`quality` keys) is read by the step with empty/None

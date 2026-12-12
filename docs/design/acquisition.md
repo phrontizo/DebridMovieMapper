@@ -31,7 +31,11 @@ A release is taken for a set when its search result names a file inside the torr
 One found after the add while a single-film release is untried is deleted again, remembered in memory as a set and not blacklisted on that path, and waits as the last resort; one none of whose files is named after the film is never fetched for it.
 A fetched set selects the listed film's file alone (rule 34), so Real-Debrid holds that file only, while TorBox holds every file and the other films come along.
 A candidate whose torrent is already in the account is never added, whatever its record holds (rule 37), and neither is one the library records for another title, gone or still coming in.
-Nor is one whose record is only shown (rule 7) or holds no title, since such a record can outlive its torrent: the only record a fetch adds a hash under is a lapsed copy of the requested title, which it replaces.
+Nor is one whose record is only shown (rule 7) or holds no title, since such a record can outlive its torrent: the only record a fetch adds a hash under is a lapsed copy of the requested title.
+The listing may have missed that torrent while the account still holds it, and TorBox answers an add of a hash it holds with that torrent.
+So the fetch writes the lapsed record again as it was, with its origin, its titles and its files' placements, made `Pending` and marked as added back (`re_added`), and deletes the torrent neither as a set nor when that write fails.
+`observe` never sets such a torrent aside as a set.
+It checks a lapsed copy DMM fetched as before, and settles a lapsed copy added directly that was `Verified` without a check once it is complete, since it was taken in without one and the same hash is the same content.
 So the staging sweep, which closes the intent of a hash with any record and deletes nothing, keeps a fetch's add that was cut off before its record was written only when it re-added a lapsed copy: that torrent stays under the lapsed copy's own record, which `observe` does not check again, and it holds the same files.
 A torrent the sweep does delete gets a removal mark, as one `acquire` deletes does.
 Nothing is added while the listing comes back empty and the scan still holds cached listings (`tasks::listing_is_suspect`, the rule the reconcile job, the episode monitor, the upgrade pass and the account move follow too); once the scan has accepted the account as empty, the copy of a listed title that left it is fetched again.

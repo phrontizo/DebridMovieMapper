@@ -670,6 +670,7 @@ fn staged_episode_quality(
             Some(quality),
         )),
         titles: vec![title],
+        re_added: None,
     };
     crate::tasks::episode_copy_files(&placed, tmdb_id)
         .into_iter()
