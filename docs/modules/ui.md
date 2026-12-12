@@ -526,6 +526,7 @@ The episode file names carry rule 11's sentence: "Changing it renames every epis
 Before it, the field says what each naming does, in the words the record stores (`config::EPISODE_FILE_NAMES_WORDS`): "canonical names each episode file from the episode it holds, such as Show (2010) - S01E02.mkv, and original keeps the file's own name."
 
 The stall and dead-fetch timeouts say that when the time passes the copy is deleted, and another release is fetched in its place unless the title is leaving the library or first-start setup is not finished (`acquire.md`).
+Before that, the stall timeout says what it times: "How long a copy may go with nothing of it arriving at the debrid service. A copy that is still arriving, however slowly, is left alone."
 
 `group_fields(group, values, errors, ticks, set, place)` draws one group's fields with no form and no Save around them, so that setup can put them in a form of its own.
 It puts them in one `div.setting-fields`, the class every rule of a field in `app.css` hangs off, so the Settings page and setup's connections and settings screens draw a field alike (finding 22 of the audit).

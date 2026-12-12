@@ -223,7 +223,8 @@ A set DMM could not split is never removed by the list rule (`keeping::is_unspli
 A fetch records the copy as `Origin::Fetched`, whoever lists the title.
 It takes its IMDB id from the first non-empty `request.imdb_id` of the title's owned group, else from its `titles` record, else from TMDB's `external_ids`.
 `monitor_episodes` reads each listed show's aired episodes from TMDB and fetches what `plan_episode_actions` plans for the show's listers.
-It reads the list entries with `Store::all_list_entries`, which skips a row it cannot read, and does not consult the leaving times when it plans; it writes them only after a fetch and when it takes a finished show off a list.
+It reads the list entries with `Store::try_all_list_entries`, which skips a row that does not decode, and does not consult the leaving times when it plans; it writes them only after a fetch and when it takes a finished show off a list.
+A list table, transaction or row that cannot be read ends the run, before the monitor removes or writes any episode plan (`a_failed_read_of_the_lists_leaves_the_plans`).
 So while the leaving times cannot be read, and the reconcile job's list rules fail and end its runs, the monitor still fetches a listed show's missing episodes.
 Before it plans, it takes the show off the list of each lister who has finished it (`take_finished_listers_off`): `watchlist::show_finished` holds for the entry, and the entry is not kept forever.
 That needs a complete aired set and a show that has ended, by the status `titles::ensure_title` returns.
@@ -235,6 +236,13 @@ Each entry leaves through a `ListChange::RemoveFinished` naming the `added_at` a
 The episodes it then fetches are worked out from the listers left, and a show with no lister left is not fetched.
 The monitor only changes lists: removing library content is `reconcile_wanted`'s, once the removal delay has passed.
 An aired set left incomplete by a failed TMDB lookup only fetches the episodes it holds.
+The monitor stores its plan for each show in the `episode_plans` table (rule 9 of the fetch states design, `docs/superpowers/specs/2026-12-12-watchlist-fetch-states-design.md`).
+Once it has read the lists, it removes the plan of every show on no list (`Store::keep_episode_plans`).
+For each show it reaches with a complete aired set, it stores the episodes `plan_episode_actions` planned, stamped with the run's `now`, including those the budget or the pacer leave for a later run; a show it planned nothing for loses its plan.
+That includes the shows after an add found the provider busy: the run adds nothing more, but it still reaches and plans them (`a_busy_provider_still_records_the_plans_of_the_shows_after_it`).
+A show with an incomplete aired set keeps the plan it had, and so does a show that waits for an account move, and every show a run does not reach because a switch to another account stopped it (`a_run_that_ends_early_leaves_the_other_shows_plans`).
+A show whose last lister finished it during the run keeps its plan until the next run removes it with the other shows on no list.
+A failed write is logged at warn and the run goes on.
 Once an add finds the provider busy, either job adds nothing more for the rest of its run (`BusyProvider`); a listing that cannot be fetched ends the run without action.
 Neither job fetches a title held by a torrent whose release a move to another debrid account still asks the new account for (`account_move::waiting_titles`), and both fetch one whose release was given up, as any listed title the library lacks; a move's state that cannot be read ends the reconcile run before its fetches and the monitor's run before it lists (`the_reconcile_run_fetches_a_given_up_title_and_not_a_waiting_one`), while one that is read but does not decode counts as no move (`account_move.md`).
 The monitor still takes finished listers off such a show's list.

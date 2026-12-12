@@ -445,7 +445,8 @@ const ADVANCED: [Field; 8] = [
         label: "Stall timeout, in seconds",
         kind: Kind::Number,
         hint: &[
-            "How long a copy being fetched may go without progress. When the time passes, the \
+            "How long a copy may go with nothing of it arriving at the debrid service. A copy \
+             that is still arriving, however slowly, is left alone. When the time passes, the \
              copy is deleted, and another release is fetched in its place unless the title is \
              leaving the library or first-start setup is not finished.",
         ],
@@ -2415,6 +2416,15 @@ mod tests {
                 "{field}"
             );
         }
+        // The stall timeout times a copy of which nothing arrives, and leaves a slow one alone.
+        assert!(
+            block(&body, "stall_timeout_secs").contains(
+                "How long a copy may go with nothing of it arriving at the debrid service. A copy \
+                 that is still arriving, however slowly, is left alone."
+            ),
+            "{}",
+            block(&body, "stall_timeout_secs")
+        );
         assert_page_wording(&body);
     }
 

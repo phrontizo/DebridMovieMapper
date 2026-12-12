@@ -121,6 +121,12 @@ pub struct TorrentRecord {
     #[serde(default)]
     pub titles: Vec<HeldTitle>,
     pub files: Files,
+    /// The status of the lapsed record `acquire` wrote again when it added the torrent back,
+    /// while the copy is `Pending`; `None` otherwise. The listing may have missed a torrent the
+    /// account still holds, so `observe` never sets such a torrent aside as a set, and settles one
+    /// added directly that was `Verified` without checking it again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub re_added: Option<OwnedStatus>,
 }
 
 /// A torrent as one title's copy (rule 5): the view [`TorrentRecord::copy_of`] gives of a record,
@@ -410,6 +416,7 @@ impl TorrentRecord {
                 episodes: rec.provides.clone(),
                 quality: rec.quality.clone(),
             },
+            re_added: None,
         }
     }
 
@@ -672,6 +679,7 @@ pub(crate) mod fixtures {
             shown_only: false,
             titles,
             files: Files::Read(files),
+            re_added: None,
         }
     }
 

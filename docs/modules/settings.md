@@ -32,7 +32,7 @@ A value that is set is read as the builds before the changed default read it: a 
 ## Start-up
 
 `main` calls `load_or_seed(store, lookup)` once the store is open.
-It returns the stored record when there is one, and the environment is then not read for any moved setting.
+It returns the stored record when there is one, after the one raise of the stall timeout described below, and the environment is then not read for any moved setting.
 When the database has none, it seeds one, saves it and logs at info that it did.
 A record that cannot be read stops the start and nothing is written over it: `load` reads it with `Store::try_ui_setting`, which fails on a read error or a row that does not decode where `Store::ui_setting` reads as none, and fails itself on text that does not decode as `Settings`, naming only the line and column where decoding stopped.
 Either failure is an `AppError::SettingsRecord` whose text `main` prints as it is and then exits 1: "The settings record in the database cannot be read (cause). It has been left as it is; restore the database from a copy, or start the build that wrote the record."
@@ -41,6 +41,17 @@ The cause is the store's own (such as "ui_settings row settings does not decode"
 `encode` gives the record's stored form, its JSON text, and is the one place it is built: `save`, `Store::begin_account_move` and `Store::begin_server_move` all store what it gives.
 When the seed cannot be written, `load_or_seed` stops the start with "The settings could not be written to the database (cause). Nothing was stored, so the next start reads them from the environment again; check that the database file can be written and that its disk has space." (`a_seed_that_cannot_be_written_is_reported_as_such`).
 An environment the seed refuses is the seed's `AppError::Config`, which `main` prints as a `Configuration error`.
+
+The stall timeout's default became 86 400 seconds, 24 hours, with the build of 12 December 2026, and a record stored before then holds the old default, 1800, as its value.
+`load_or_seed` raises that value once (rule 4 of `docs/superpowers/specs/2026-12-12-watchlist-fetch-states-design.md`), and the `ui_settings` row `STALL_TIMEOUT_RAISED_KEY` (`"stall_timeout_raised"`) records that it has.
+A stored record with no such row has a `stall_timeout_secs` of 1800 raised to 86 400 and saved; any other value stays, and the row is written after the record (`a_stored_1800_is_raised_once`, `any_other_stored_value_stays`).
+With the row there, the record is returned as it is stored, so an admin who sets 1800 again keeps it (`a_1800_chosen_after_the_raise_stays`).
+A seed writes the row before the record, so a value the environment seeded, 1800 included, is never raised (`a_value_the_environment_seeds_stays`), and a start that stops between the two writes seeds again.
+A start that stops after the raise's save and before the row finds 86 400 stored next time, and writes only the row (`a_row_that_cannot_be_written_after_the_raise_stops_the_start_and_is_written_next`).
+The row's value says what happened: `seeded`, `raised` or `kept`.
+A raise logs at info that the stall timeout was 1800 seconds and is now 86 400.
+When the row cannot be read, the start stops with the error of a record that cannot be read and writes nothing, so a later start that can read it raises a stored 1800 then (`a_row_that_cannot_be_read_stops_the_start_and_changes_nothing`).
+When the raise cannot be written, the start stops with "The stall timeout could not be raised to its new default of 24 hours, because the database could not be written (cause). The next start tries again; check that the database file can be written and that its disk has space." (`a_raise_that_cannot_be_written_stops_the_start_and_is_tried_again`).
 
 `env_set(lookup)` lists the moved variables set to something other than blank, in the order of `MOVED`.
 `env_differing(s, lookup)` lists those of them whose value differs from what `s` holds, comparing each as its parser reads it, so `MAX_RESOLUTION=4k` does not differ from a stored `2160p`, nor `SCAN_INTERVAL_SECS=1` from a stored 10.

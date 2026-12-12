@@ -168,6 +168,7 @@ async fn place_listed(
         shown_only: rec.shown_only,
         titles: placed.titles.clone(),
         files: Files::Read(placed.files.clone()),
+        re_added: rec.re_added,
     };
     give_new_copies_quality(info, &mut placed_record, &known, placer.prefs);
     let placed = placed_record.placed().unwrap_or(placed);
@@ -2599,6 +2600,7 @@ pub(crate) async fn record_mirror_owned(
                     shown_only,
                     titles: placed.titles,
                     files: Files::Read(placed.files),
+                    re_added: None,
                 };
                 give_new_copies_quality(info, &mut rec, &nothing_placed(), prefs);
                 // Write ONLY if no record that counts exists, ATOMICALLY: the per-title TMDB lookup
@@ -4601,6 +4603,37 @@ async fn take_finished_listers_off(
     }
 }
 
+/// Store the episodes `actions` plans to fetch as show `tmdb_id`'s episode plan at `now`, or
+/// remove its plan when they plan none. A failed write is logged and the run goes on.
+async fn record_episode_plan(
+    store: &Store,
+    tmdb_id: u64,
+    actions: &[crate::wanted::Action],
+    now: u64,
+) {
+    let episodes: Vec<(u32, u32)> = actions
+        .iter()
+        .filter_map(|action| match action {
+            crate::wanted::Action::AcquireEpisode {
+                season, episode, ..
+            } => Some((*season, *episode)),
+            _ => None,
+        })
+        .collect();
+    let written = if episodes.is_empty() {
+        store.remove_episode_plan(tmdb_id).await
+    } else {
+        let plan = crate::store::EpisodePlan {
+            episodes,
+            planned_at: now,
+        };
+        store.put_episode_plan(tmdb_id, plan).await
+    };
+    if let Err(e) = written {
+        warn!("monitor_episodes: the episode plan of tmdb {tmdb_id} could not be stored ({e})");
+    }
+}
+
 /// The episode monitor: for each listed SHOW, compute the episodes aired as of now from TMDB air
 /// dates, take the show off the list of each lister who has finished it
 /// ([`take_finished_listers_off`]), and fetch every episode the pure reconcile core
@@ -4627,6 +4660,14 @@ async fn take_finished_listers_off(
 /// release a move to another debrid account still asks the new account for is not fetched
 /// (`account_move::waiting_titles`; a state that cannot be read ends the run), and while a switch
 /// to another account waits for `run.gate` the run stops at its next show.
+///
+/// Each run also records what it planned ([`record_episode_plan`], the `episode_plans` table):
+/// once the lists are read, the plans of shows on no list go, and each show it plans with a
+/// complete aired set gets the episodes [`plan_episode_actions`] planned, budget or not, or loses
+/// its plan when there are none. That holds after an add found the provider busy too, since the
+/// run still plans every later show. A show waiting for a move, a show with an incomplete aired
+/// set and a show the run does not reach keep the plan they had, and a list that cannot be read
+/// ends the run before any plan is removed or written.
 pub async fn monitor_episodes(
     engine: &AcquisitionEngine,
     provider: &Arc<dyn DebridProvider>,
@@ -4669,13 +4710,28 @@ pub async fn monitor_episodes(
         }
     };
 
-    // One read of the lists and the watch state serves both the listers and the finish check.
-    let entries = store.all_list_entries().await;
+    // One read of the lists and the watch state serves both the listers and the finish check. A
+    // list that cannot be read ends the run: read as empty, it would remove every show's episode
+    // plan.
+    let entries = match store.try_all_list_entries().await {
+        Ok(entries) => entries,
+        Err(e) => {
+            warn!("monitor_episodes: the lists could not be read ({e}); skipping this run");
+            return;
+        }
+    };
     let watch = watch_by_user(store).await;
     let mut listers_by = listers_by_title(&entries, &watch);
     let mut entries_by_show: HashMap<u64, Vec<&crate::watchlist::ListEntry>> = HashMap::new();
     for e in entries.iter().filter(|e| e.media_type == MediaType::Show) {
         entries_by_show.entry(e.tmdb_id).or_default().push(e);
+    }
+    // A show on no list loses its episode plan (rule 9 of the fetch states design).
+    if let Err(e) = store
+        .keep_episode_plans(entries_by_show.keys().copied().collect())
+        .await
+    {
+        warn!("monitor_episodes: the episode plans of shows on no list could not be removed ({e})");
     }
 
     // Same owned-grouping + availability logic as plan_reconcile_ops (shared helper). An unread
@@ -4772,6 +4828,11 @@ pub async fn monitor_episodes(
             owned_group.map(|g| g.owned_episodes.len()).unwrap_or(0),
             actions.len()
         );
+        // The pages name a show's missing episodes from its plan, and an incomplete aired set
+        // would name too few.
+        if aired.complete {
+            record_episode_plan(store, tmdb_id, &actions, now).await;
+        }
         if actions.is_empty() {
             continue;
         }
@@ -14123,6 +14184,370 @@ mod monitor_episodes_tests {
         assert!(added.lock().unwrap().is_empty(), "nothing is missing");
     }
 
+    use crate::store::episode_plan;
+
+    /// The stored plan names every aired episode the listers want that no copy supplies, those the
+    /// run's budget did not reach included.
+    #[tokio::test]
+    async fn the_monitor_stores_the_episodes_it_planned() {
+        use crate::provider::MockProvider;
+        use crate::torrents::Origin;
+        let store = Store::in_memory();
+        super::test_support::list(&store, "alice", MediaType::Show, 80, EntryOrigin::Ui, 1).await;
+        store
+            .put_owned(
+                "held".into(),
+                show_record(80, "tt0000080", Origin::AddedDirectly, vec![(1, 1)]),
+            )
+            .await
+            .unwrap();
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            torrents: vec![listed_torrent("t80", "held")],
+            ..Default::default()
+        });
+        let routes = vec![
+            (
+                "/tv/80?api_key=k".to_string(),
+                Reply::json(r#"{"name":"Eighty","seasons":[{"season_number":1}]}"#),
+            ),
+            (
+                "/tv/80/season/1?api_key=k".to_string(),
+                Reply::json(
+                    r#"{"episodes":[{"episode_number":1,"air_date":"2020-01-01"},{"episode_number":2,"air_date":"2020-01-08"},{"episode_number":3,"air_date":"2020-01-15"}]}"#,
+                ),
+            ),
+        ];
+        let rig = MonitorRig::new(&store, provider, routes, vec![]).await;
+
+        rig.run(&store, 100, 1).await;
+
+        assert_eq!(rig.scraper.call_count(), 1, "the budget allows one search");
+        assert_eq!(
+            store.all_episode_plans().await,
+            HashMap::from([(80, episode_plan(&[(1, 2), (1, 3)], 100))])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_show_with_nothing_to_fetch_loses_its_plan() {
+        use crate::provider::MockProvider;
+        use crate::torrents::Origin;
+        let store = Store::in_memory();
+        super::test_support::list(&store, "alice", MediaType::Show, 81, EntryOrigin::Ui, 1).await;
+        store
+            .put_owned(
+                "held".into(),
+                show_record(81, "tt0000081", Origin::AddedDirectly, vec![(1, 1), (1, 2)]),
+            )
+            .await
+            .unwrap();
+        store
+            .put_episode_plan(81, episode_plan(&[(1, 2)], 1))
+            .await
+            .unwrap();
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            torrents: vec![listed_torrent("t81", "held")],
+            ..Default::default()
+        });
+        let rig = MonitorRig::new(&store, provider, show_routes(81, &[1]), vec![]).await;
+
+        rig.run(&store, 100, 60).await;
+
+        assert_eq!(rig.scraper.call_count(), 0, "every aired episode is held");
+        assert!(store.all_episode_plans().await.is_empty());
+    }
+
+    /// Show 83 is on no list: its plan goes, while listed show 82 gets its own.
+    #[tokio::test]
+    async fn a_show_on_no_list_loses_its_plan() {
+        use crate::provider::MockProvider;
+        use crate::torrents::Origin;
+        let store = Store::in_memory();
+        super::test_support::list(&store, "alice", MediaType::Show, 82, EntryOrigin::Ui, 1).await;
+        store
+            .put_owned(
+                "held".into(),
+                show_record(82, "tt0000082", Origin::AddedDirectly, vec![(1, 1)]),
+            )
+            .await
+            .unwrap();
+        store
+            .put_episode_plan(83, episode_plan(&[(1, 1)], 1))
+            .await
+            .unwrap();
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            torrents: vec![listed_torrent("t82", "held")],
+            ..Default::default()
+        });
+        let rig = MonitorRig::new(&store, provider, show_routes(82, &[1]), vec![]).await;
+
+        rig.run(&store, 100, 60).await;
+
+        assert_eq!(
+            rig.server.hits("/tv/83"),
+            0,
+            "a show on no list is not read"
+        );
+        assert_eq!(
+            store.all_episode_plans().await,
+            HashMap::from([(82, episode_plan(&[(1, 2)], 100))])
+        );
+    }
+
+    /// TMDB fails season 2's air dates, so the run cannot tell which episodes are missing: the
+    /// show's plan stays as the last complete run left it (rule 9 of the fetch states design).
+    #[tokio::test]
+    async fn an_incomplete_aired_set_leaves_the_plan_as_it_was() {
+        use crate::provider::MockProvider;
+        let store = Store::in_memory();
+        super::test_support::list(&store, "alice", MediaType::Show, 7, EntryOrigin::Ui, 1).await;
+        show_7_status(&store, None).await;
+        store
+            .put_episode_plan(7, episode_plan(&[(2, 5)], 1))
+            .await
+            .unwrap();
+        let rig = MonitorRig::new(
+            &store,
+            Arc::new(MockProvider::default()),
+            show_routes(7, &[1, 2]),
+            vec![],
+        )
+        .await;
+
+        rig.run(&store, NOW, 60).await;
+
+        assert_eq!(rig.server.hits("/tv/7/season/2"), 1, "the run reached it");
+        assert_eq!(
+            store.all_episode_plans().await,
+            HashMap::from([(7, episode_plan(&[(2, 5)], 1))])
+        );
+    }
+
+    /// Shows 90 and 91 are listed in the UI, 90 first, and both have an IMDB id; show 91 has the
+    /// stored plan `[(5, 5)]` from an earlier run.
+    async fn two_listed_shows_the_second_with_a_plan(store: &Store) {
+        for (tmdb_id, added_at) in [(90, 1), (91, 2)] {
+            super::test_support::list(
+                store,
+                "alice",
+                MediaType::Show,
+                tmdb_id,
+                EntryOrigin::Ui,
+                added_at,
+            )
+            .await;
+            store
+                .put_title(
+                    MediaType::Show,
+                    tmdb_id,
+                    super::test_support::title_with_imdb(&format!("tt00000{tmdb_id}")),
+                )
+                .await
+                .unwrap();
+        }
+        store
+            .put_episode_plan(91, episode_plan(&[(5, 5)], 1))
+            .await
+            .unwrap();
+    }
+
+    /// A switch to another account starts waiting while the first episode of show 90 is searched
+    /// for, so the run stops before the next fetch: show 91, which it does not reach, keeps the
+    /// plan it had, while show 90 gets the plan of this run (rule 9 of the fetch states design).
+    #[tokio::test]
+    async fn a_run_that_ends_early_leaves_the_other_shows_plans() {
+        use crate::provider::MockProvider;
+        let store = Store::in_memory();
+        two_listed_shows_the_second_with_a_plan(&store).await;
+        let mut routes = show_routes(90, &[1]);
+        routes.extend(show_routes(91, &[1]));
+        let server = crate::test_loopback::routes::spawn(
+            routes
+                .iter()
+                .map(|(t, r)| (t.as_str(), r.clone()))
+                .collect(),
+        )
+        .await;
+        let tmdb =
+            Arc::new(TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap());
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider::default());
+        let (entered, release) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let scraper = Arc::new(HoldsFirstSearch {
+            inner: crate::scraper::MockScraper::default(),
+            entered: entered.clone(),
+            release: release.clone(),
+            searched: std::sync::atomic::AtomicBool::new(false),
+        });
+        let engine = super::test_support::test_engine(
+            provider.clone(),
+            store.clone(),
+            scraper.clone(),
+            None,
+            tmdb.clone(),
+        )
+        .await;
+        let config = super::test_support::default_config();
+        let gate = Arc::new(crate::account_move::RunGate::default());
+        let assumed = AssumedCoverage::default();
+        let run = gate.run().await;
+        let monitor = monitor_episodes(
+            &engine,
+            &provider,
+            &tmdb,
+            &store,
+            &assumed,
+            WatchlistRun {
+                now: 100,
+                config: &config,
+                gate: &gate,
+            },
+        );
+        let mut waiting = None;
+        let switching = async {
+            entered.notified().await;
+            let switch_gate = gate.clone();
+            waiting = Some(tokio::spawn(async move {
+                switch_gate.switch(Duration::from_secs(60)).await.is_some()
+            }));
+            while !gate.switch_waiting() {
+                tokio::task::yield_now().await;
+            }
+            release.notify_one();
+        };
+        tokio::join!(monitor, switching);
+        drop(run);
+        assert!(waiting.expect("the switch was started").await.unwrap());
+
+        assert_eq!(
+            scraper.inner.asked().len(),
+            1,
+            "one episode is searched for"
+        );
+        assert_eq!(server.hits("/tv/91"), 0, "show 91 is not reached");
+        assert_eq!(
+            store.all_episode_plans().await,
+            HashMap::from([
+                (90, episode_plan(&[(1, 1), (1, 2)], 100)),
+                (91, episode_plan(&[(5, 5)], 1)),
+            ])
+        );
+    }
+
+    /// The first show's add finds the provider busy. The run adds nothing more but still reaches
+    /// show 91 and works out its plan, so the plan of this run takes the place of the one it had.
+    #[tokio::test]
+    async fn a_busy_provider_still_records_the_plans_of_the_shows_after_it() {
+        use crate::provider::MockProvider;
+        let store = Store::in_memory();
+        two_listed_shows_the_second_with_a_plan(&store).await;
+        let added = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            add_magnet_busy: true,
+            added: added.clone(),
+            ..Default::default()
+        });
+        let mut routes = show_routes(90, &[1]);
+        routes.extend(show_routes(91, &[1]));
+        let rig = MonitorRig::new(
+            &store,
+            provider,
+            routes,
+            vec![super::test_support::any_title_candidate("hc")],
+        )
+        .await;
+
+        rig.run(&store, 100, 60).await;
+
+        assert_eq!(
+            added.lock().unwrap().len(),
+            1,
+            "one add met the busy provider"
+        );
+        assert_eq!(rig.server.hits("/tv/91/season/1"), 1, "show 91 is reached");
+        assert_eq!(
+            store.all_episode_plans().await,
+            HashMap::from([
+                (90, episode_plan(&[(1, 1), (1, 2)], 100)),
+                (91, episode_plan(&[(1, 1), (1, 2)], 100)),
+            ])
+        );
+    }
+
+    /// Show 92's release waits for a move to the new debrid account, so the run fetches nothing
+    /// for it and leaves its plan as it was.
+    #[tokio::test]
+    async fn a_show_waiting_for_an_account_move_keeps_its_plan() {
+        use crate::account_move::{save_state, MoveItem, MoveState};
+        use crate::provider::MockProvider;
+        use crate::torrents::Origin;
+        let store = Store::in_memory();
+        super::test_support::list(&store, "alice", MediaType::Show, 92, EntryOrigin::Ui, 1).await;
+        store
+            .put_episode_plan(92, episode_plan(&[(5, 5)], 1))
+            .await
+            .unwrap();
+        let waiting = MoveItem {
+            hash: "h92".into(),
+            request: show_record(92, "tt0000092", Origin::Fetched, vec![]).request,
+            ..MoveItem::default()
+        };
+        save_state(
+            &store,
+            &MoveState {
+                waiting: vec![waiting],
+                ..MoveState::default()
+            },
+        )
+        .await
+        .unwrap();
+        let rig = MonitorRig::new(
+            &store,
+            Arc::new(MockProvider::default()),
+            show_routes(92, &[1]),
+            vec![],
+        )
+        .await;
+
+        rig.run(&store, 100, 60).await;
+
+        assert_eq!(rig.server.hits("/tv/92/season/1"), 1, "the run reached it");
+        assert_eq!(rig.scraper.call_count(), 0, "nothing is fetched for it");
+        assert_eq!(
+            store.all_episode_plans().await,
+            HashMap::from([(92, episode_plan(&[(5, 5)], 1))])
+        );
+    }
+
+    /// The list entries cannot be read, so the run ends before it removes or writes any plan.
+    #[tokio::test]
+    async fn a_failed_read_of_the_lists_leaves_the_plans() {
+        use crate::provider::MockProvider;
+        let store = Store::in_memory();
+        super::test_support::list(&store, "alice", MediaType::Show, 7, EntryOrigin::Ui, 1).await;
+        store
+            .put_episode_plan(7, episode_plan(&[(1, 2)], 1))
+            .await
+            .unwrap();
+        store.make_watchlist_table_unreadable();
+        let rig = MonitorRig::new(
+            &store,
+            Arc::new(MockProvider::default()),
+            show_routes(7, &[1]),
+            vec![],
+        )
+        .await;
+
+        rig.run(&store, 100, 60).await;
+
+        assert_eq!(
+            store.all_episode_plans().await,
+            HashMap::from([(7, episode_plan(&[(1, 2)], 1))])
+        );
+    }
+
     /// A listing that cannot be fetched ends the run before TMDB is asked about any show.
     #[tokio::test]
     async fn monitor_episodes_skips_the_run_when_the_listing_fails() {
@@ -16772,6 +17197,7 @@ mod scan_tick_tests {
             shown_only: false,
             titles,
             files: crate::torrents::Files::Read(files),
+            re_added: None,
         };
         store.put_torrent(info.hash.clone(), record).await.unwrap();
         store.put_infos(vec![(id.to_string(), info)]).await.unwrap();

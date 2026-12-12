@@ -406,6 +406,7 @@ The `trakt_tokens` and `wanted` tables a Trakt setup filled are gone: the step t
 | `watch_state` | a `TitleWatch` per user and title, keyed the same way |
 | `titles` | the cached `TitleRecord` of a title, from TMDB, with a stored IMDB id kept when TMDB has none, such as one an earlier build's setup imported |
 | `fetch_misses` | a `FetchMiss` per movie or episode slot |
+| `episode_plans` | an `EpisodePlan` per listed show, by TMDB id: the episodes the episode monitor last planned to fetch for it; its next run writes them again |
 | `removed_hashes` | the time the reconcile job, a fetch, dedup, `observe` or the upgrade pass removed each hash, for a day |
 | `torrents` | the `TorrentRecord` of each torrent in the library, by hash: how it arrived and the titles its files are copies of, which say what the library holds |
 

@@ -29,6 +29,14 @@ use tracing::{info, warn};
 /// The `ui_settings` key the record is kept under.
 pub const SETTINGS_KEY: &str = "settings";
 
+/// The `ui_settings` key whose row records that the stored stall timeout has had its one raise
+/// from the old default ([`load_or_seed`]), so that a value chosen afterwards stays. Its value says
+/// what happened: `seeded`, `raised` or `kept`.
+const STALL_TIMEOUT_RAISED_KEY: &str = "stall_timeout_raised";
+
+/// The stall timeout's default before it became 24 hours.
+const OLD_STALL_TIMEOUT_DEFAULT: u64 = 1800;
+
 /// The environment variables whose values the record holds, in the order of the record's groups.
 /// The environment is read for them only when the database has no record.
 pub const MOVED: [&str; 30] = [
@@ -707,25 +715,83 @@ pub async fn save(store: &Store, s: &Settings) -> Result<(), AppError> {
     store.set_ui_setting(SETTINGS_KEY, encode(s)?).await
 }
 
+/// The error for a raise of the stall timeout the store could not write, saying what the operator
+/// can do.
+fn unraised(cause: &str) -> AppError {
+    AppError::SettingsRecord(format!(
+        "The stall timeout could not be raised to its new default of 24 hours, because the \
+         database could not be written ({cause}). The next start tries again; check that the \
+         database file can be written and that its disk has space."
+    ))
+}
+
 /// The stored record, or, when the database has none, the record the environment gives
-/// ([`Settings::seed`]), stored. `main` calls it once the store is open. A record that cannot be
-/// read stops the start, with nothing written over it, since seeding a new record would replace the
-/// settings it holds. A seed the store cannot write stops it too, as an
+/// ([`Settings::seed`]), stored. `main` calls it once the store is open, before any job starts. A
+/// record that cannot be read stops the start, with nothing written over it, since seeding a new
+/// record would replace the settings it holds. A seed the store cannot write stops it too, as an
 /// `AppError::SettingsRecord` that says nothing was stored; an environment the seed refuses is
 /// the seed's `AppError::Config`.
+///
+/// A stored record goes through [`raise_stall_timeout_once`] first. A seed writes the
+/// [`STALL_TIMEOUT_RAISED_KEY`] row before the record, so a value the environment seeded is never
+/// raised, and a start that stops between the two writes seeds again.
 pub async fn load_or_seed(
     store: &Store,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Settings, AppError> {
     if let Some(stored) = load(store).await? {
-        return Ok(stored);
+        return raise_stall_timeout_once(store, stored).await;
     }
     let seeded = Settings::seed(lookup)?;
+    store
+        .set_ui_setting(STALL_TIMEOUT_RAISED_KEY, "seeded".to_string())
+        .await
+        .map_err(|e| unwritable(&cause(&e)))?;
     save(store, &seeded)
         .await
         .map_err(|e| unwritable(&cause(&e)))?;
     info!("The database had no settings; stored the settings the environment gives");
     Ok(seeded)
+}
+
+/// `stored` after the one raise of the stall timeout (rule 4 of the fetch-states design): a record
+/// stored before the default became 24 hours holds the old default, 1800, as its value, which is
+/// raised to the new default and saved; any other value stays. The [`STALL_TIMEOUT_RAISED_KEY`]
+/// row is written after the record, so a start that stops between the two finds the new default
+/// stored and has nothing left to raise. Once the row is there, `stored` is returned as it is, so
+/// an admin who sets 1800 again keeps it. A row that cannot be read stops the start as a record
+/// that cannot be read does, and a write that fails stops it with [`unraised`].
+async fn raise_stall_timeout_once(
+    store: &Store,
+    mut stored: Settings,
+) -> Result<Settings, AppError> {
+    let done = store
+        .try_ui_setting_row(STALL_TIMEOUT_RAISED_KEY)
+        .await
+        .map_err(|e| unreadable(&cause(&e)))?;
+    if done.is_some() {
+        return Ok(stored);
+    }
+    let raise = stored.advanced.stall_timeout_secs == OLD_STALL_TIMEOUT_DEFAULT;
+    if raise {
+        stored.advanced.stall_timeout_secs = STALL_TIMEOUT_SECS.default;
+        save(store, &stored)
+            .await
+            .map_err(|e| unraised(&cause(&e)))?;
+    }
+    let outcome = if raise { "raised" } else { "kept" };
+    store
+        .set_ui_setting(STALL_TIMEOUT_RAISED_KEY, outcome.to_string())
+        .await
+        .map_err(|e| unraised(&cause(&e)))?;
+    if raise {
+        info!(
+            "The stall timeout was {OLD_STALL_TIMEOUT_DEFAULT} seconds, its old default; raised it \
+             to the new default of {} seconds (24 hours)",
+            STALL_TIMEOUT_SECS.default
+        );
+    }
+    Ok(stored)
 }
 
 /// The variables of [`MOVED`] the environment sets to something other than blank, in the order of
@@ -1811,7 +1877,7 @@ mod tests {
         assert_eq!(a.watchlist_sync_interval_secs, 900);
         assert_eq!(a.episode_check_interval_secs, 3600);
         assert_eq!(a.jellyfin_sync_interval_secs, 300);
-        assert_eq!(a.stall_timeout_secs, 1800);
+        assert_eq!(a.stall_timeout_secs, 86_400);
         assert_eq!(a.acquire_dead_timeout_secs, 600);
         assert_eq!(a.max_acquire_attempts, 5);
         assert_eq!(a.cdn_first_read_mb, 8);
@@ -2255,7 +2321,7 @@ mod tests {
                     prefer_hevc: true,
                     prefer_hdr: false,
                 },
-                stall_timeout_secs: 1800,
+                stall_timeout_secs: 86_400,
                 max_acquire_attempts: 5,
                 scraper_addon_url: None,
                 scraper_proxy_url: None,
@@ -2882,6 +2948,90 @@ mod tests {
         assert_eq!(store.raw_ui_setting_row(SETTINGS_KEY), before);
     }
 
+    /// The `ui_settings` row that says the stored stall timeout has had its one raise.
+    const RAISED_ROW: &str = "stall_timeout_raised";
+
+    /// A store holding the record a build before the 24-hour default left: `WITH_A_TOKEN`'s, with
+    /// the stall timeout `stall`, and no [`RAISED_ROW`].
+    async fn stored_before_the_raise(stall: u64) -> (Store, Settings) {
+        let store = Store::in_memory();
+        let mut stored = seeded(WITH_A_TOKEN);
+        stored.advanced.stall_timeout_secs = stall;
+        save(&store, &stored).await.unwrap();
+        assert_eq!(store.raw_ui_setting_row(RAISED_ROW), None);
+        (store, stored)
+    }
+
+    #[tokio::test]
+    async fn a_new_database_seeds_24_hours() {
+        let store = Store::in_memory();
+        let s = load_or_seed(&store, &env(&[])).await.unwrap();
+        assert_eq!(s.advanced.stall_timeout_secs, 86_400);
+        assert_eq!(load(&store).await.unwrap(), Some(s));
+        assert!(store.raw_ui_setting_row(RAISED_ROW).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_stored_1800_is_raised_once() {
+        let (store, stored) = stored_before_the_raise(1800).await;
+        let s = load_or_seed(&store, &env(WITH_A_TOKEN)).await.unwrap();
+        let mut raised = stored;
+        raised.advanced.stall_timeout_secs = 86_400;
+        assert_eq!(s, raised, "only the stall timeout changes");
+        assert_eq!(load(&store).await.unwrap(), Some(raised.clone()));
+        assert!(store.raw_ui_setting_row(RAISED_ROW).is_some());
+        // The next start finds the raise done.
+        let before = store.raw_ui_setting_row(SETTINGS_KEY);
+        assert_eq!(
+            load_or_seed(&store, &env(WITH_A_TOKEN)).await.unwrap(),
+            raised
+        );
+        assert_eq!(store.raw_ui_setting_row(SETTINGS_KEY), before);
+    }
+
+    #[tokio::test]
+    async fn a_1800_chosen_after_the_raise_stays() {
+        let (store, _) = stored_before_the_raise(1800).await;
+        load_or_seed(&store, &env(WITH_A_TOKEN)).await.unwrap();
+        assert!(store.raw_ui_setting_row(RAISED_ROW).is_some());
+        // The admin sets the old default again on the Settings page.
+        let mut chosen = load(&store).await.unwrap().unwrap();
+        chosen.advanced.stall_timeout_secs = 1800;
+        save(&store, &chosen).await.unwrap();
+        assert_eq!(
+            load_or_seed(&store, &env(WITH_A_TOKEN)).await.unwrap(),
+            chosen
+        );
+        assert_eq!(load(&store).await.unwrap(), Some(chosen));
+    }
+
+    #[tokio::test]
+    async fn any_other_stored_value_stays() {
+        for stall in [900, 7200] {
+            let (store, stored) = stored_before_the_raise(stall).await;
+            let before = store.raw_ui_setting_row(SETTINGS_KEY);
+            assert_eq!(
+                load_or_seed(&store, &env(WITH_A_TOKEN)).await.unwrap(),
+                stored,
+                "{stall}"
+            );
+            assert_eq!(store.raw_ui_setting_row(SETTINGS_KEY), before, "{stall}");
+            assert!(store.raw_ui_setting_row(RAISED_ROW).is_some(), "{stall}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_value_the_environment_seeds_stays() {
+        let store = Store::in_memory();
+        let set_to_1800 = env(&[("STALL_TIMEOUT_SECS", "1800")]);
+        let first = load_or_seed(&store, &set_to_1800).await.unwrap();
+        assert_eq!(first.advanced.stall_timeout_secs, 1800);
+        assert!(store.raw_ui_setting_row(RAISED_ROW).is_some());
+        // The next start, whatever the environment then holds.
+        assert_eq!(load_or_seed(&store, &env(&[])).await.unwrap(), first);
+        assert_eq!(load(&store).await.unwrap(), Some(first));
+    }
+
     #[tokio::test]
     async fn a_record_that_cannot_be_read_stops_the_start_and_is_not_written_over() {
         let not_settings = serde_json::to_vec(
@@ -2980,6 +3130,88 @@ mod tests {
             None,
             "nothing was stored"
         );
+    }
+
+    #[tokio::test]
+    async fn a_raise_that_cannot_be_written_stops_the_start_and_is_tried_again() {
+        let (store, switch) = crate::store::fail_writes::fail_after_arm_store();
+        let mut stored = seeded(WITH_A_TOKEN);
+        stored.advanced.stall_timeout_secs = 1800;
+        save(&store, &stored).await.unwrap();
+        switch.arm_after(0, 1);
+        let e = load_or_seed(&store, &env(WITH_A_TOKEN)).await.unwrap_err();
+        assert!(matches!(e, AppError::SettingsRecord(_)), "{e:?}");
+        assert_eq!(
+            e.to_string(),
+            "The stall timeout could not be raised to its new default of 24 hours, because the \
+             database could not be written (I/O error: write blocked (armed)). The next start \
+             tries again; check that the database file can be written and that its disk has \
+             space."
+        );
+        switch.disarm();
+        let reopened = switch.reopen();
+        assert_eq!(load(&reopened).await.unwrap(), Some(stored));
+        let s = load_or_seed(&reopened, &env(WITH_A_TOKEN)).await.unwrap();
+        assert_eq!(s.advanced.stall_timeout_secs, 86_400);
+    }
+
+    #[tokio::test]
+    async fn a_row_that_cannot_be_written_after_the_raise_stops_the_start_and_is_written_next() {
+        let (store, switch) = crate::store::fail_writes::fail_after_arm_store();
+        let mut stored = seeded(WITH_A_TOKEN);
+        stored.advanced.stall_timeout_secs = 1800;
+        save(&store, &stored).await.unwrap();
+        let syncs = crate::store::fail_writes::syncs_per_commit(&store, &switch).await;
+        // The raise's save goes through, and the row's write after it fails.
+        switch.arm_after(1, syncs);
+        let e = load_or_seed(&store, &env(WITH_A_TOKEN)).await.unwrap_err();
+        assert!(matches!(e, AppError::SettingsRecord(_)), "{e:?}");
+        assert!(
+            e.to_string().starts_with(
+                "The stall timeout could not be raised to its new default of 24 hours"
+            ),
+            "{e}"
+        );
+        switch.disarm();
+        let reopened = switch.reopen();
+        let mut raised = stored;
+        raised.advanced.stall_timeout_secs = 86_400;
+        assert_eq!(load(&reopened).await.unwrap(), Some(raised.clone()));
+        assert_eq!(reopened.raw_ui_setting_row(RAISED_ROW), None);
+        // The next start finds 86 400 stored, and writes only the row.
+        let before = reopened.raw_ui_setting_row(SETTINGS_KEY);
+        assert_eq!(
+            load_or_seed(&reopened, &env(WITH_A_TOKEN)).await.unwrap(),
+            raised
+        );
+        assert_eq!(reopened.raw_ui_setting_row(SETTINGS_KEY), before);
+        assert!(reopened.raw_ui_setting_row(RAISED_ROW).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_row_that_cannot_be_read_stops_the_start_and_changes_nothing() {
+        let (store, stored) = stored_before_the_raise(1800).await;
+        let before = store.raw_ui_setting_row(SETTINGS_KEY);
+        store.fail_ui_setting_row_reads(Some(RAISED_ROW));
+        let e = load_or_seed(&store, &env(WITH_A_TOKEN)).await.unwrap_err();
+        assert!(matches!(e, AppError::SettingsRecord(_)), "{e:?}");
+        assert_eq!(
+            e.to_string(),
+            format!(
+                "{UNREADABLE}ui_settings row stall_timeout_raised could not be read\
+                 {UNREADABLE_END}"
+            )
+        );
+        assert_eq!(store.raw_ui_setting_row(SETTINGS_KEY), before);
+        assert_eq!(store.raw_ui_setting_row(RAISED_ROW), None);
+        // A later start that can read the row raises the stored 1800.
+        store.fail_ui_setting_row_reads(None);
+        let s = load_or_seed(&store, &env(WITH_A_TOKEN)).await.unwrap();
+        let mut raised = stored;
+        raised.advanced.stall_timeout_secs = 86_400;
+        assert_eq!(s, raised);
+        assert_eq!(load(&store).await.unwrap(), Some(raised));
+        assert!(store.raw_ui_setting_row(RAISED_ROW).is_some());
     }
 
     /// The running configuration has no place for the password reset, so a configuration built from
@@ -3670,7 +3902,7 @@ mod tests {
                 300,
                 60,
             ),
-            ("stall_timeout_secs", |a| a.stall_timeout_secs, 1800, 60),
+            ("stall_timeout_secs", |a| a.stall_timeout_secs, 86_400, 60),
             (
                 "acquire_dead_timeout_secs",
                 |a| a.acquire_dead_timeout_secs,

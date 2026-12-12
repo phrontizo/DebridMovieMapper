@@ -758,6 +758,11 @@ It is listed so that a later review can tell a known limit from a new finding.
 The owner decided on 12 December 2026 that this is fixed in the build of the next part of stage 2.
 
 - A re-add of a lapsed copy can take over a torrent that is still in the account. `acquire_under` adds a candidate again when its counting record holds the title and its torrent is absent from the trusted listing (`Seen::Lapsed`, `src/acquire.rs` near 1172), and on TorBox an add of a hash that is present returns the torrent that is there. When the listing missed a present torrent, one of two things follows. Either `discard_added` deletes the torrent as a set and forgets its record (rules 34 and 35). Or `record_added` writes a fetched, `Pending` record of one title over its record, so that a torrent added directly loses its origin, the protection of rule 31 and ruling 23, and its other titles' standing as its own, and a failed check then deletes it. Either needs the scan to have accepted an empty listing (three over ten minutes), or two listings in a row that both miss the torrent. The whole-branch review proposed the fix: when the add replaced a lapsed record, skip the set deletion of rules 34 and 35, and keep the lapsed record's origin and placements.
+  Fixed in the build of 12 December 2026 (plan `2026-12-12-watchlist-fetch-states.md`, Task 4) as proposed, in `acquire_under` and `record_added`.
+  The lapsed record is written again as it was, made `Pending` and marked as added back (`TorrentRecord::re_added`), and the torrent is deleted neither as a set nor when that write fails (`docs/modules/acquire.md`).
+  `observe` never sets it aside as a set.
+  A lapsed copy added directly that was `Verified` is not checked again: once it is complete it is `Verified` as it was, so no failed check deletes it.
+  A lapsed copy DMM fetched is checked as before.
 
 ### Limits that stand
 

@@ -20,13 +20,17 @@ An item an earlier build stored for an account move names one: it noted a pack a
 Otherwise a move writes each torrent's record as it was, and invents no `fetched_for` (`account_move.md`).
 Whether DMM fetched a torrent is read from `origin`, never from `fetched_for`.
 
+`re_added` is set while the record is a lapsed copy `acquire` added back, still `Pending`: it holds the status the lapsed record had (`acquire.md`).
+`observe` never sets such a torrent aside as a set, and settles one added directly that was `Verified` without checking it again; the settle drops the note.
+It is not written when it is unset, so a record without it is stored as before.
+
 Its files are `Files::Unread` until they are read.
 That variant holds the episodes and the quality the torrent is taken to supply of its one title meanwhile (rules 6 and 50).
 `Files::Read` lists the video files in the order the debrid service lists them.
 Each is a `FileRecord` with its path, its size, its own quality (rule 4) and a `Placement` (rule 3): a copy of a film, a copy of one or more episodes of a show, or a copy of nothing.
 A copy of nothing can name the title it is shown beside: a smaller file of a film (rule 11) or a show's file that maps to no episode (rule 12).
 
-A record that lacks `fetched_for`, `shown_only` or `titles` reads with none, `false` and no title.
+A record that lacks `fetched_for`, `shown_only`, `titles` or `re_added` reads with none, `false`, no title and none.
 A `HeldTitle` that lacks its IMDB id or languages reads with an empty id and none, a `FileRecord` without a quality reads with none, a copy of nothing that names no title reads as beside nothing, and an `Unread` without its episodes or quality reads with none.
 
 ## What a record answers

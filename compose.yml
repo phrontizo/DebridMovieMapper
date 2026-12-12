@@ -76,7 +76,7 @@ services:
       # Prefer HEVC/x265 (default true) / HDR (default false).
       - PREFER_HEVC=${PREFER_HEVC:-}
       - PREFER_HDR=${PREFER_HDR:-}
-      # No-progress timeout (secs) before a Pending acquire is retried (default 1800, min 60).
+      # How long (secs) a copy may go with nothing of it arriving before it is replaced (default 86400, min 60).
       - STALL_TIMEOUT_SECS=${STALL_TIMEOUT_SECS:-}
       # Top-ranked candidates one pass tries to add, the next only when an add fails (default 5, min 1).
       - MAX_ACQUIRE_ATTEMPTS=${MAX_ACQUIRE_ATTEMPTS:-}

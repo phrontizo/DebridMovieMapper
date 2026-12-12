@@ -122,7 +122,8 @@ The scripts that keep several worktrees from starving the browser suite are in `
   - `a_show_with_nothing_to_fetch_loses_its_plan`: a stored plan, then a run in which every aired episode is held, leaves none.
   - `a_show_on_no_list_loses_its_plan`.
   - `an_incomplete_aired_set_leaves_the_plan_as_it_was`: TMDB fails one season's air dates; the stored plan is unchanged (rule 9).
-  - `a_run_that_ends_early_leaves_the_other_shows_plans`: the provider is busy after the first show; the second show's stored plan is unchanged.
+  - `a_run_that_ends_early_leaves_the_other_shows_plans`: a switch to another account starts waiting during the first show's first search, so the run ends before it reaches the second show; the second show's stored plan is unchanged.
+  - `a_busy_provider_still_records_the_plans_of_the_shows_after_it`: the provider is busy at the first show's add; the run still reaches the second show, and its plan is written from this run.
 - [ ] **Step 4: Write it.** At the start of the run, once the lists are read, `keep_episode_plans` with the listed shows. For each show, after `plan_episode_actions` and only when `aired.complete`, put the planned episodes or remove the row when there are none. A show that waits for an account move is left as it was. A failed write is logged at warn and does not end the run.
 - [ ] **Step 5: Documents, gate, commit** (`feat(watchlist): store the episodes the monitor planned to fetch`).
 
