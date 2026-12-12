@@ -447,8 +447,11 @@ const ADVANCED: [Field; 8] = [
         hint: &[
             "How long a copy may go with nothing of it arriving at the debrid service. A copy \
              that is still arriving, however slowly, is left alone. When the time passes, the \
-             copy is deleted, and another release is fetched in its place unless the title is \
-             leaving the library or first-start setup is not finished.",
+             copy is deleted and another release is fetched in its place.",
+            "No other release is fetched for a title that is leaving the library, or before \
+             first-start setup is finished. A copy stays when its title's details are \
+             incomplete, and a copy that was ready to watch stays until first-start setup is \
+             finished.",
         ],
     },
     Field {
@@ -2405,22 +2408,26 @@ mod tests {
         );
         // With removing duplicates off, a second copy of the same release still goes.
         assert!(DEDUP_SENTENCE.contains("same release"), "{DEDUP_SENTENCE}");
-        // The two fetch timeouts say what happens when they pass, and when no release is fetched
+        // The dead fetch timeout says what happens when it passes, and when no release is fetched
         // in its place.
-        for field in ["stall_timeout_secs", "acquire_dead_timeout_secs"] {
-            assert!(
-                block(&body, field).contains(
-                    "the copy is deleted, and another release is fetched in its place unless the \
-                     title is leaving the library or first-start setup is not finished"
-                ),
-                "{field}"
-            );
-        }
-        // The stall timeout times a copy of which nothing arrives, and leaves a slow one alone.
+        assert!(
+            block(&body, "acquire_dead_timeout_secs").contains(
+                "the copy is deleted, and another release is fetched in its place unless the \
+                 title is leaving the library or first-start setup is not finished"
+            ),
+            "{}",
+            block(&body, "acquire_dead_timeout_secs")
+        );
+        // The stall timeout times a copy of which nothing arrives, leaves a slow one alone, and
+        // names both cases in which no release is fetched and both in which the copy stays.
         assert!(
             block(&body, "stall_timeout_secs").contains(
                 "How long a copy may go with nothing of it arriving at the debrid service. A copy \
-                 that is still arriving, however slowly, is left alone."
+                 that is still arriving, however slowly, is left alone. When the time passes, the \
+                 copy is deleted and another release is fetched in its place. No other release \
+                 is fetched for a title that is leaving the library, or before first-start setup \
+                 is finished. A copy stays when its title's details are incomplete, and a copy \
+                 that was ready to watch stays until first-start setup is finished."
             ),
             "{}",
             block(&body, "stall_timeout_secs")

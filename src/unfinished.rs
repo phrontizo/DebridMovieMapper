@@ -173,7 +173,7 @@ impl Unfinished {
 
     /// Since when the torrent `hash` has been stuck; `None` when it is moving, complete, or was not
     /// in the last listing noted.
-    pub fn stuck_since(&self, hash: &str) -> Option<u64> {
+    pub(crate) fn stuck_since(&self, hash: &str) -> Option<u64> {
         self.seen()
             .get(hash.to_ascii_lowercase().as_str())
             .and_then(|s| s.since)

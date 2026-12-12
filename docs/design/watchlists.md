@@ -49,7 +49,7 @@ When the viewer's watch state cannot be read, no page says anything of their pro
    A torrent in the account whose files DMM has not read yet is not removed; once it has left the account, its record goes with the title's removal.
    The pages call a torrent that holds more than one title "a set", and say why such a title stays in place of "Leaving" (rule 57): its card reads "In a set with Quantum of Solace, so it stays", or "In a set of 24 films, so it stays" when the set holds several kept titles (`keeping::stays_with`).
 8. DMM never removes a set it could not split (ruling 23 of the torrent-holds-files plan, `keeping::is_unsplit_set`), by the list rule, by dedup or by an upgrade.
-   `observe`'s reap still removes one the debrid service reports dead, as it removes any dead torrent, since a dead torrent plays nothing.
+   `observe`'s reap still removes one the debrid service reports dead, or that has been stuck for `STALL_TIMEOUT_SECS`, as it removes any such torrent, since neither plays anything.
    Such a set is a torrent added directly that DMM reads as one film, with another video file of 700 MB or more, beside the film or beside nothing, that is a copy of nothing and whose name is not the film's own title and year.
    DMM splits a torrent into its titles only when the file names tell them apart for certain (ruling 17), so a hand-added torrent of several films whose names carry no year is read this way, and so is one of an undated film and a smaller dated one: the largest file is the film's copy, and the other films sit beside it.
    Its film keeps its leaving time, so it does not go back on the designated user's list, and the film's card reads "In a set DMM could not split, so it stays" in place of "Leaving".
@@ -325,7 +325,7 @@ When the service cannot read whether setup is finished, every UI route but the s
 Only `setup::confirm` finishes it.
 
 Until setup is finished the service removes nothing from the library and starts no new fetch.
-The gate covers the watchlist removals, the upgrade pass, dedup removals, the same-hash duplicate deletion, the dead-torrent reap in `observe` and every new acquisition.
+The gate covers the watchlist removals, the upgrade pass, dedup removals, the same-hash duplicate deletion, the reap of a dead or stuck settled copy in `observe` and every new acquisition.
 Two things still delete, because they only finish work the engine had already begun: `observe` settles acquisitions that were in flight (a copy it rejects is not replaced), and the staging sweep deletes torrents the engine added and never recorded.
 The scan, identification, the account mirror, the selection pass, the VFS, WebDAV and repair on read run as normal.
 While setup waits, the scan loop warns at start-up and once a day that it is not finished.

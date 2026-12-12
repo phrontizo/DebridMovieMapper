@@ -14,6 +14,7 @@ A torrent is removed only whole.
 A title with no leaving time, such as one in a database where nobody has a list yet, is never due for removal.
 The account mirror, dedup and the best-copy selection repoint run over everything already in the account, and so does the daily upgrade engine, except a title that is leaving.
 `observe` also still deletes and blacklists any owned torrent Real-Debrid reports as `magnet_error`/`dead`/`error`/`virus` (copies added directly included, provided something of it could be searched for again, by an IMDB id, and always when its record no longer holds the title it was fetched for: `docs/modules/acquire.md`) and replaces it with a freshly scraped release when DMM fetched it or it was still being checked, its record still holds the title it was checked for and names a movie or an episode, and the title is known not to be leaving: it has no leaving time, or, when that time cannot be read, a user lists it.
+It deletes, blacklists and replaces in the same way, and with the same exceptions, a torrent with a record that has not finished and of which nothing has arrived for `STALL_TIMEOUT_SECS`, on either debrid service (`docs/modules/acquire.md`).
 For any other title the torrent held, and for every title of a copy added directly, it wakes the reconcile job and the episode monitor, which fetch only the listed ones (rule 38).
 None of these fetches or removals happen before first-start setup is finished, apart from the two deletions the setup gate below names.
 
@@ -133,14 +134,14 @@ Until it is, the service fetches nothing, and removes nothing from the library e
 `watchlist::maintain_lists`, `watchlist::assign_direct_adds`, `reconcile_wanted`, `monitor_episodes` and `run_upgrade_once` return at once.
 At start-up and once a day the scan tick warns that setup is not finished, and the upgrade engine's start-up line says it waits for setup.
 The scan tick reads the record on every tick.
-While setup is not finished, it turns the engine's fetching off right before `observe` (`AcquisitionEngine::set_fetching_enabled`), so `acquire` adds nothing and `observe` reaps no dead `Verified` copy.
+While setup is not finished, it turns the engine's fetching off right before `observe` (`AcquisitionEngine::set_fetching_enabled`), so `acquire` adds nothing and `observe` reaps no dead or stuck `Verified` copy.
 It also skips the same-hash duplicate deletion and runs `dedup_owned` as a dry run whatever `DEDUP_REMOVE_DUPLICATES` says.
 Two things still delete, because they only finish work the engine had already begun.
-`observe` settles acquisitions that were in flight, deleting a copy it rejects (a dead one included) without replacing it.
+`observe` settles acquisitions that were in flight, deleting a copy it rejects (a dead or stuck one included) without replacing it.
 The staging sweep deletes torrents the engine added and never recorded.
 The scan, identification, the VFS, WebDAV, repair on read, the account mirror with its reapers and backfills, the selection repoint, the daily title refresh with its prune of title records nothing names, session pruning, and the Jellyfin read run as normal.
 Once setup is finished, the reconcile job and the episode monitor turn fetching back on at the start of their next run, which the confirmation wakes at once, and the next scan tick whose listing comes back does too.
-From then on nothing is held back: the list rules and both watchlist jobs run in full, the scan tick deletes same-hash duplicates and, with `DEDUP_REMOVE_DUPLICATES`, dedup's redundant copies, and `observe` reaps dead copies and fetches replacements for the titles they were fetched for that are not leaving.
+From then on nothing is held back: the list rules and both watchlist jobs run in full, the scan tick deletes same-hash duplicates and, with `DEDUP_REMOVE_DUPLICATES`, dedup's redundant copies, and `observe` reaps dead and stuck copies and fetches replacements for the titles they were fetched for that are not leaving.
 The upgrade job's first full pass is its next scheduled one, up to `UPGRADE_INTERVAL_SECS` after the confirmation, since each pass before it returned at once.
 
 ## The web UI

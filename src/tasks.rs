@@ -1057,9 +1057,9 @@ async fn scan_tick(
     }
 
     // Until first-start setup is finished nothing is fetched and nothing is removed from the
-    // library: the engine starts no fetch (so `observe` reaps no dead torrent and replaces nothing
-    // it rejects), and the same-hash duplicates and dedup's redundant copies stay. Read on every
-    // tick, so the tick after setup finishes runs as before.
+    // library: the engine starts no fetch (so `observe` reaps no dead or stuck settled copy and
+    // replaces nothing it rejects), and the same-hash duplicates and dedup's redundant copies stay.
+    // Read on every tick, so the tick after setup finishes runs as before.
     let setup_finished = store.setup_finished_at().await.is_some();
     engine.set_fetching_enabled(setup_finished);
     // A suspect empty listing is not noted: it would forget every stuck torrent and start its time

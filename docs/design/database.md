@@ -18,7 +18,7 @@ Such a build can open the copy the v9 to v10 step saved.
 An earlier versioned build, from `533531f` (schema v1) to just before `cb14e0d`, takes such a file for a corrupt one: its `Store::open` moves it to `<db_path>.corrupt` and starts an empty database, since its refusal was only in `Store::from_database`.
 1.x reads no version and opens the file as before.
 On either kind of database, until setup is finished, the setup gate keeps the service from fetching anything and from removing anything except in two cases that finish work the engine had already begun.
-`observe` settles acquisitions that were in flight, deleting a copy it rejects (a dead one included) without replacing it, and the staging sweep deletes torrents the engine added and never recorded.
+`observe` settles acquisitions that were in flight, deleting a copy it rejects (a dead or stuck one included) without replacing it, and the staging sweep deletes torrents the engine added and never recorded.
 A database from a Trakt build can hold both; a 1.x one holds neither.
 
 Authoritative tables hold what exists nowhere else:

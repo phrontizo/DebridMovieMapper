@@ -66,11 +66,13 @@ cargo test --test jellyfin_live_test -- --ignored --show-output
 # no title it holds is kept, and a title a hand-added torrent holds that is on no list with no
 # leaving time goes on the designated user's list. The account mirror, dedup, the
 # selection repoint and the upgrade engine (unless UPGRADE_INTERVAL_SECS=0) act on what is already
-# in the account, and observe replaces a torrent Real-Debrid reports dead when its record names a
-# movie or an episode (a dead account-mirror show torrent, whose record names no episode, is
-# deleted with no replacement).
+# in the account, and observe replaces a torrent the debrid service reports dead, or one that has
+# not finished and has had nothing arrive for STALL_TIMEOUT_SECS, when its record names a movie or
+# an episode (such an account-mirror show torrent, whose record names no episode, is deleted with
+# no replacement).
 # Until first-start setup is finished nothing is fetched, and the list rules, the upgrade pass,
-# dedup removals, the same-hash duplicate deletion and observe's dead-torrent reap wait. Only
+# dedup removals, the same-hash duplicate deletion and observe's reap of a dead or stuck checked
+# copy wait. Only
 # observe's settling of an acquisition in flight (a rejected one is deleted, not replaced) and the
 # staging sweep still delete. Open http://localhost:8080/ui to run setup on a scratch DB_PATH, and
 # sign in there afterwards.

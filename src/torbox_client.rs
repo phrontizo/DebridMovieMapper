@@ -70,7 +70,8 @@ where
 /// Like [`lenient_int`] for a float (a download progress): a JSON number, or a number sent as a
 /// string (`"0.5"`), keeps its value; anything else (null, a non-numeric string, a non-finite
 /// value) falls back to 0.0 without failing the surrounding decode. `null_to_default` would decode
-/// a stringized progress to a constant 0.0, which the stall detector reads as no progress.
+/// a stringized progress to a constant 0.0, which the scan's stuck-time tracking (`unfinished.rs`)
+/// reads as nothing arriving.
 fn lenient_f64<'de, D>(deserializer: D) -> Result<f64, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -137,11 +138,11 @@ struct TbTorrent {
     #[serde(default, deserialize_with = "null_to_default")]
     download_state: String,
     // Download progress as a 0.0–1.0 fraction. Mapped to the canonical `Torrent.progress` (scaled to
-    // a 0–100 percentage to match Real-Debrid) so the acquisition engine's stall detector sees a
-    // CHANGING signal for an actively-downloading uncached torrent. Without it `progress` stayed a
-    // constant 0.0, turning stall detection into a flat timer that falsely reaped + blacklisted
-    // legitimately-downloading TorBox releases once `STALL_TIMEOUT_SECS` elapsed. `lenient_f64`, so
-    // a progress sent as a string keeps its value too.
+    // a 0–100 percentage to match Real-Debrid) so the scan's stuck-time tracking (`unfinished.rs`)
+    // sees progress rise from one listing to the next for an actively-downloading uncached
+    // torrent. Without it `progress` stayed a constant 0.0, and a TorBox release that was still
+    // arriving could be taken for a stuck one and replaced once `STALL_TIMEOUT_SECS` elapsed.
+    // `lenient_f64`, so a progress sent as a string keeps its value too.
     #[serde(default, deserialize_with = "lenient_f64")]
     progress: f64,
     // ISO-8601 creation timestamp; mapped to the canonical `added` so the VFS date tiebreak works
@@ -319,7 +320,7 @@ fn to_torrent(t: &TbTorrent) -> Torrent {
         bytes: clamp_size(t.size),
         status: tb_status(t),
         added: t.created_at.clone(),
-        progress: t.progress * 100.0, // 0.0–1.0 fraction → 0–100 percent (RD scale) for stall detection
+        progress: t.progress * 100.0, // 0.0–1.0 fraction → 0–100 percent (RD scale)
         seeders: t.seeds,
         speed: t.download_speed,
         ..Default::default()
@@ -2409,8 +2410,9 @@ mod tests {
     #[test]
     fn maps_download_progress_so_stall_detection_sees_change() {
         // An actively-downloading uncached torrent must carry a CHANGING `progress` (TorBox sends a
-        // 0.0–1.0 fraction → mapped to 0–100 percent). Without this it stayed 0.0 and the engine's
-        // stall detector — which only resets on a progress delta — falsely reaped the download.
+        // 0.0–1.0 fraction → mapped to 0–100 percent). Without this it stayed 0.0, and the scan's
+        // stuck-time tracking (`unfinished.rs`), which counts a rise in progress as something
+        // arriving, could take the download for a stuck one.
         let json = r#"{
             "id": 7, "hash": "h", "name": "Big.Movie.2024.2160p", "size": 50000000000,
             "download_finished": false, "download_state": "downloading", "progress": 0.42,

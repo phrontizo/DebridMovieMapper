@@ -186,7 +186,9 @@ The first start writes the record whatever it lacks, so after a start that lacke
 - `JELLYFIN_SYNC_INTERVAL_SECS` (default `300`, minimum `60`) — how often the Jellyfin sync runs.
   While events from Jellyfin's Webhook plugin arrive, the job still wakes this often but does its full read once an hour (`scheduler.md`).
 - `STALL_TIMEOUT_SECS` (default: 86400, which is 24 hours, minimum: 60) — how long, in seconds, a copy may go with nothing of it arriving at the debrid service, whether DMM fetched it or it was added directly.
-  When the time passes, DMM deletes the copy and fetches another release in its place, unless the title is leaving the library or first-start setup is not finished.
+  When the time passes, DMM deletes the copy and fetches another release in its place.
+  It fetches no other release for a title that is leaving the library, or before first-start setup is finished.
+  A copy stays when its title's details are incomplete, for want of the IMDB id a search needs, and a checked copy (`Verified`, ready to watch) stays until first-start setup is finished, as a dead one does (`docs/modules/acquire.md`).
   A copy that is still arriving, however slowly, is left alone.
   The default was 1800 before the build of 12 December 2026.
   A record that holds 1800 is raised to 86400 at the first start of that build, once, and any other stored value stays (`settings::load_or_seed`, `docs/modules/settings.md`).

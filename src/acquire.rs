@@ -322,15 +322,13 @@ pub struct AcquisitionEngine {
     /// long an optimistically-added torrent may stay Pending without resolving its file list, or
     /// seeding, before `observe` reaps it as dead and re-scrapes).
     config: crate::config::ConfigHandle,
-    /// torrent_id -> (last progress, when first seen at that progress) for stall detection.
-    progress: Arc<Mutex<HashMap<String, (f64, Instant)>>>,
     /// lowercased hash -> the download progress, in percent, the last scan saw for a `Pending` copy
     /// still downloading at the provider, for a title's page ([`Self::download_progress`]).
     /// `observe` writes it as soon as it has the copy's listing entry, and drops it as soon as it
     /// sees the copy is no longer downloading. In memory only, and never held across an await.
     downloading: std::sync::Mutex<HashMap<String, f64>>,
     /// The torrents the last listing the scan noted showed unfinished, and since when each has
-    /// been stuck ([`Self::unfinished`]).
+    /// been stuck ([`Self::unfinished`]). `observe` replaces a copy stuck for `STALL_TIMEOUT_SECS`.
     unfinished: Arc<crate::unfinished::Unfinished>,
     /// hash -> deferred-probe state (count + last-probe time): bounds the initial fast re-probe
     /// burst then backs off. A transient-deferring probe is never accepted unverified.
@@ -348,7 +346,7 @@ pub struct AcquisitionEngine {
     /// fetch) rather than the torrent's `added_at` age — so a single transient blip on a long, healthy
     /// download can't reap a good release, while a genuinely stuck listed torrent (present but its info
     /// endpoint persistently errors) is still reaped + re-scraped instead of stranding Pending forever.
-    /// In-memory (best-effort), pruned to live listing ids each tick like `progress`.
+    /// In-memory (best-effort), pruned to live listing ids each tick.
     info_fail_since: Arc<Mutex<HashMap<String, Instant>>>,
     /// Whether the engine may start a fetch (see [`Self::set_fetching_enabled`]). On by default.
     fetching_enabled: std::sync::atomic::AtomicBool,
@@ -475,11 +473,11 @@ fn fetched_again_at_once(settling: &Settling<'_>) -> bool {
     settling.holds_title && (rec.status == OwnedStatus::Pending || rec.origin == Origin::Fetched)
 }
 
-/// The dead reap's content-loss guard: whether the torrent of `settling` is left in place because
-/// nothing of it could be searched for again. A torrent fetched again at once needs the IMDB id of
-/// the title it is checked for. A settled torrent added directly, fetched again for nothing, is
-/// kept only when no title it holds has one. A record that no longer holds the title it was
-/// fetched for is never kept for this.
+/// The content-loss guard of the reap of a dead or stuck torrent: whether the torrent of
+/// `settling` is left in place because nothing of it could be searched for again. A torrent
+/// fetched again at once needs the IMDB id of the title it is checked for. A settled torrent added
+/// directly, fetched again for nothing, is kept only when no title it holds has one. A record that
+/// no longer holds the title it was fetched for is never kept for this.
 fn kept_for_want_of_an_imdb_id(settling: &Settling<'_>) -> bool {
     let no_id = |id: &str| id.trim().is_empty();
     if fetched_again_at_once(settling) {
@@ -727,7 +725,6 @@ impl AcquisitionEngine {
             prober,
             store,
             config,
-            progress: Arc::new(Mutex::new(HashMap::new())),
             downloading: std::sync::Mutex::new(HashMap::new()),
             unfinished: Arc::new(crate::unfinished::Unfinished::new()),
             verify_attempts: Arc::new(Mutex::new(HashMap::new())),
@@ -801,11 +798,12 @@ impl AcquisitionEngine {
 
     /// Allow or stop new fetches. While they are stopped, [`Self::acquire`] scrapes and adds
     /// nothing and answers [`AcquireOutcome::TemporarilyUnavailable`], and [`Self::observe`] leaves
-    /// a settled (`Verified`) copy whose torrent the provider reports dead in place and fetches no
-    /// replacement for a copy it rejects (it still settles `Pending` copies, deleting the ones it
-    /// rejects, a dead one included). On by default. The scan loop sets it on every tick whose
-    /// listing comes back, from whether first-start setup is finished, and the reconcile job and
-    /// the episode monitor turn it on once they find setup finished.
+    /// a settled (`Verified`) copy whose torrent the provider reports dead, or that has been stuck
+    /// for the stall timeout, in place and fetches no replacement for a copy it rejects (it still
+    /// settles `Pending` copies, deleting the ones it rejects, a dead or stuck one included). On by
+    /// default. The scan loop sets it on every tick whose listing comes back, from whether
+    /// first-start setup is finished, and the reconcile job and the episode monitor turn it on once
+    /// they find setup finished.
     pub fn set_fetching_enabled(&self, on: bool) {
         self.fetching_enabled
             .store(on, std::sync::atomic::Ordering::SeqCst);
@@ -849,11 +847,10 @@ impl AcquisitionEngine {
     }
 
     /// Forget what the engine keeps of the account it has read, at a switch to another account
-    /// (`AppState::account_changed`): the stall and lookup-failure timers, keyed by the old
-    /// account's torrent ids, the download progress of its copies, its unfinished torrents, and the
-    /// probe back-off and title-check strikes of its copies.
+    /// (`AppState::account_changed`): the lookup-failure timers, keyed by the old account's torrent
+    /// ids, the download progress of its copies, its unfinished torrents and their stuck times, and
+    /// the probe back-off and title-check strikes of its copies.
     pub(crate) async fn forget_account(&self) {
-        self.progress.lock().await.clear();
         self.downloads().clear();
         self.unfinished.clear();
         self.info_fail_since.lock().await.clear();
@@ -1888,15 +1885,17 @@ impl AcquisitionEngine {
     /// fetched for ([`checked_request`]). Resolves optimistically-added Pending torrents (a set
     /// the add could not judge → select files → title-validation → probe of the file the fetch
     /// selected → Verified + episodes + quality + selection), reaps genuinely-dead/never-resolving
-    /// ones after `dead_timeout`, and recovers by re-scraping. A torrent it removes that held other
-    /// titles wakes the reconcile job for them (rule 38). No scraping on the happy path. A read of
-    /// the records that fails settles and reaps nothing. Returns the lowercased hashes whose listed
-    /// torrents it deleted, so the caller can drop them from this tick's listing before anything
-    /// shows or adopts them (`torrents` is the listing from before the deletes). While fetching is
-    /// off ([`Self::set_fetching_enabled`]) a `Verified` copy whose torrent the provider reports
-    /// dead is left in place, and a copy it rejects (a dead `Pending` one included) is deleted but
-    /// not replaced. The call reads the configuration once, when it starts, and keeps it to its
-    /// end, its re-acquires included.
+    /// ones after `dead_timeout`, and recovers by re-scraping. A torrent the provider reports dead,
+    /// or one not complete that [`Self::unfinished`] has held stuck for `STALL_TIMEOUT_SECS`, is
+    /// reaped whatever its record's status or origin (rule 5 of the watchlist fetch states design).
+    /// A torrent it removes that held other titles wakes the reconcile job for them (rule 38). No
+    /// scraping on the happy path. A read of the records that fails settles and reaps nothing.
+    /// Returns the lowercased hashes whose listed torrents it deleted, so the caller can drop them
+    /// from this tick's listing before anything shows or adopts them (`torrents` is the listing from
+    /// before the deletes). While fetching is off ([`Self::set_fetching_enabled`]) a `Verified` copy
+    /// whose torrent is dead or stuck is left in place, and a copy it rejects (a dead or stuck
+    /// `Pending` one included) is deleted but not replaced. The call reads the configuration once,
+    /// when it starts, and keeps it to its end, its re-acquires included.
     pub async fn observe(
         &self,
         torrents: &[crate::rd_client::Torrent],
@@ -1915,7 +1914,7 @@ impl AcquisitionEngine {
         stop: impl Fn() -> bool,
     ) -> std::collections::HashSet<String> {
         let dead_timeout = dead_timeout(config);
-        let stall_timeout = Duration::from_secs(config.acquisition.stall_timeout_secs);
+        let stall_timeout_secs = config.acquisition.stall_timeout_secs;
         let mut deleted = std::collections::HashSet::new();
         // An unread library is not an empty one: a read that fails settles and reaps nothing, and
         // keeps the timers and strikes for the next tick.
@@ -2096,15 +2095,29 @@ impl AcquisitionEngine {
             } else {
                 self.forget_downloading(hash);
             }
-            if dead {
-                // Reaping a settled dead copy deletes something that may be the user's, so it waits
-                // for first-start setup. A `Pending` copy is the engine's own fetch still in flight,
-                // and is settled as usual: rejected, deleted, and (while fetching is off) not
-                // replaced.
+            // Rule 5: a torrent not complete that the scan's listings have shown stuck for the
+            // stall timeout is given up as a dead one is, whatever the record's status or origin.
+            // The time survives a restart (`Unfinished::restore`), so it is not counted again.
+            let stuck_since = if dead || t.status == "downloaded" {
+                None
+            } else {
+                self.unfinished
+                    .stuck_since(hash)
+                    .filter(|since| now_secs().saturating_sub(*since) >= stall_timeout_secs)
+            };
+            if dead || stuck_since.is_some() {
+                let (state, reason) = match stuck_since {
+                    Some(since) => (format!("stuck since {since}"), "Stalled"),
+                    None => (format!("provider status={:?}", t.status), "Dead"),
+                };
+                // Reaping a settled dead or stuck copy deletes something that may be the user's,
+                // so it waits for first-start setup. A `Pending` copy is the engine's own fetch
+                // still in flight, and is settled as usual: rejected, deleted, and (while fetching
+                // is off) not replaced.
                 if !self.fetching_enabled() && rec.status == OwnedStatus::Verified {
                     debug!(
-                        "observe: tmdb {} hash {} provider status={:?} — left in place until first-start setup is finished",
-                        req.tmdb_id, hash, t.status
+                        "observe: tmdb {} hash {} {state} — left in place until first-start setup is finished",
+                        req.tmdb_id, hash
                     );
                     continue;
                 }
@@ -2113,21 +2126,20 @@ impl AcquisitionEngine {
                 // delete-without-replace — leave it for on-read repair (dav_fs).
                 if kept_for_want_of_an_imdb_id(&settling) {
                     debug!(
-                        "observe: tmdb {} hash {} provider status={:?} but no IMDB id to re-scrape — leaving in place",
-                        req.tmdb_id, hash, t.status
+                        "observe: tmdb {} hash {} {state} but no IMDB id to re-scrape — leaving in place",
+                        req.tmdb_id, hash
                     );
                     continue;
                 }
                 debug!(
-                    "observe: tmdb {} hash {} provider status={:?} — dead",
-                    req.tmdb_id, hash, t.status
+                    "observe: tmdb {} hash {} {state} — {reason}",
+                    req.tmdb_id, hash
                 );
-                self.reject(config, hash, ids, &settling, "Dead", &mut deleted)
+                self.reject(config, hash, ids, &settling, reason, &mut deleted)
                     .await;
                 continue;
             }
             if rec.status == OwnedStatus::Verified {
-                self.progress.lock().await.remove(&t.id);
                 continue;
             }
             // The scan placed the files of this torrent still being checked, and none on the title
@@ -2345,8 +2357,7 @@ impl AcquisitionEngine {
                 // copy the debrid service no longer lists, is settled unchecked, and so is a lapsed
                 // copy added directly that was `Verified` when `acquire` added it back.
                 if moved.is_some() {
-                    self.settle_unchecked(config, hash, t, ids, &settling, &mut deleted)
-                        .await;
+                    self.settle_unchecked(hash, t, &settling).await;
                     continue;
                 }
                 // The requested episode isn't present (or no video resolved). Past the dead-timeout,
@@ -2364,19 +2375,14 @@ impl AcquisitionEngine {
                 continue;
             };
             if t.status != "downloaded" {
-                // Still downloading — stall check only (uses stall_timeout as the no-progress
-                // ceiling). Defer title-validation + probe until the torrent is downloaded so we
-                // don't burn a TMDB lookup (and a 4 MB CDN probe) on EVERY scan tick for the whole
-                // download. A wrong-title torrent is still caught — just once it finishes.
-                if self.is_stalled(stall_timeout, &t.id, t.progress).await {
-                    self.reject(config, hash, ids, &settling, "Stalled", &mut deleted)
-                        .await;
-                } else {
-                    debug!(
-                        "observe: tmdb {} hash {} downloading (status={:?}, progress={:.0}%) — waiting",
-                        req.tmdb_id, hash, t.status, t.progress
-                    );
-                }
+                // Still downloading: a stuck one was given up above. Defer title-validation +
+                // probe until the torrent is downloaded so we don't burn a TMDB lookup (and a 4 MB
+                // CDN probe) on EVERY scan tick for the whole download. A wrong-title torrent is
+                // still caught — just once it finishes.
+                debug!(
+                    "observe: tmdb {} hash {} downloading (status={:?}, progress={:.0}%) — waiting",
+                    req.tmdb_id, hash, t.status, t.progress
+                );
                 continue;
             }
             // Deferred-probe back-off. A downloaded torrent whose probe keeps coming back Transient
@@ -2507,7 +2513,6 @@ impl AcquisitionEngine {
                             if unverified { ", tracks unchecked" } else { "" }
                         );
                         self.verify_attempts.lock().await.remove(hash);
-                        self.progress.lock().await.remove(&t.id);
                     }
                 }
                 VerifyResult::Defer => {
@@ -2563,11 +2568,7 @@ impl AcquisitionEngine {
         // when torrents disappear from the listing).
         let live_ids: std::collections::HashSet<&str> =
             torrents.iter().map(|t| t.id.as_str()).collect();
-        self.progress
-            .lock()
-            .await
-            .retain(|tid, _| live_ids.contains(tid.as_str()));
-        // Same id-keyed bound for the info-fetch failure timer (dropped when a torrent leaves the
+        // An id-keyed bound for the info-fetch failure timer (dropped when a torrent leaves the
         // listing, so it can't grow unbounded as ids churn).
         self.info_fail_since
             .lock()
@@ -2600,35 +2601,25 @@ impl AcquisitionEngine {
     /// `Verified` and the quality of its copy unchecked (`Store::settle_unchecked`), so the
     /// upgrade pass may replace it with a checked copy. A lapsed copy added directly that
     /// `acquire` added back while it was `Verified` (`re_added_unchecked`) is marked `Verified`
-    /// again as it was (`Store::settle_re_added`). While it still comes in, only the stall check
-    /// runs, as for any copy, and a stalled one is rejected as settled by `settling`.
+    /// again as it was (`Store::settle_re_added`). While it still comes in it waits; one stuck for
+    /// the stall timeout was given up before it got here, as any copy is.
     async fn settle_unchecked(
         &self,
-        config: &crate::config::Config,
         hash: &str,
         t: &crate::rd_client::Torrent,
-        torrent_ids: &[&str],
         settling: &Settling<'_>,
-        deleted: &mut std::collections::HashSet<String>,
     ) {
         if t.status != "downloaded" {
-            let stall_timeout = Duration::from_secs(config.acquisition.stall_timeout_secs);
-            if self.is_stalled(stall_timeout, &t.id, t.progress).await {
-                self.reject(config, hash, torrent_ids, settling, "Stalled", deleted)
-                    .await;
-            } else {
-                debug!(
-                    "observe: hash {} downloading (status={:?}, progress={:.0}%), nothing to check — waiting",
-                    hash, t.status, t.progress
-                );
-            }
+            debug!(
+                "observe: hash {} downloading (status={:?}, progress={:.0}%), nothing to check — waiting",
+                hash, t.status, t.progress
+            );
             return;
         }
         if re_added_unchecked(settling.rec) {
             match self.store.settle_re_added(hash.to_string()).await {
                 Ok(true) => {
-                    info!("observe: hash {hash} verified again unchecked (added directly, and added back while it was settled)");
-                    self.progress.lock().await.remove(&t.id);
+                    info!("observe: hash {hash} verified again unchecked (added directly, and added back while it was settled)")
                 }
                 Ok(false) => debug!("observe: hash {hash} vanished before it was verified"),
                 Err(e) => {
@@ -2639,26 +2630,12 @@ impl AcquisitionEngine {
         }
         match self.store.settle_unchecked(hash.to_string()).await {
             Ok(true) => {
-                info!("observe: hash {hash} verified unchecked (DMM did not fetch it for a title, and no copy of a listed title in it could be checked)");
-                self.progress.lock().await.remove(&t.id);
+                info!("observe: hash {hash} verified unchecked (DMM did not fetch it for a title, and no copy of a listed title in it could be checked)")
             }
             Ok(false) => debug!("observe: hash {hash} vanished before it was verified"),
             Err(e) => {
                 warn!("observe: hash {hash} could not be marked verified ({e}); retrying next tick")
             }
-        }
-    }
-
-    async fn is_stalled(&self, stall_timeout: Duration, torrent_id: &str, progress: f64) -> bool {
-        let mut map = self.progress.lock().await;
-        let entry = map
-            .entry(torrent_id.to_string())
-            .or_insert((progress, Instant::now()));
-        if (progress - entry.0).abs() > f64::EPSILON {
-            *entry = (progress, Instant::now()); // progressed — reset
-            false
-        } else {
-            entry.1.elapsed() >= stall_timeout
         }
     }
 
@@ -2727,7 +2704,7 @@ impl AcquisitionEngine {
     /// directly was fetched for no title, and a record that no longer holds the title it was fetched
     /// for has nothing to search by, so nothing is fetched for them here
     /// ([`fetched_again_at_once`]). Returns `false` when a delete
-    /// failed: then nothing else happens, and the state that led to the rejection (the stall timer,
+    /// failed: then nothing else happens, and the state that led to the rejection (the stuck time,
     /// the info-failure timer, the probe back-off) is kept, so the next `observe` that sees the
     /// hash in that state rejects it again and retries the delete.
     async fn fail_and_reacquire(
@@ -2768,7 +2745,6 @@ impl AcquisitionEngine {
             return false;
         }
         for id in torrent_ids {
-            self.progress.lock().await.remove(*id);
             self.info_fail_since.lock().await.remove(*id);
         }
         self.verify_attempts.lock().await.remove(hash);
@@ -2776,10 +2752,10 @@ impl AcquisitionEngine {
         // then the kept record (not the blacklist) is what stops the mirror re-adopting the torrent.
         // A kept `Pending` record may also still settle `Verified` (a stalled download that resumes,
         // a probe that recovers). A `Pending` copy recorded as added directly is one an account
-        // move brought over or a lapsed one `acquire` re-added; for it a non-"Dead" entry written
-        // before the failed delete would let `record_mirror_owned`'s phantom reaper drop that
-        // present, playing copy. A set set aside is not blacklisted: it waits as the last resort
-        // (rule 35).
+        // move brought over or a lapsed one `acquire` re-added; for it, and for a settled copy added
+        // directly that is given up as stuck, a non-"Dead" entry written before the failed delete
+        // would let `record_mirror_owned`'s phantom reaper drop that present copy. A set set aside
+        // is not blacklisted: it waits as the last resort (rule 35).
         if let Some(reason) = blacklist {
             let _ = self
                 .store
@@ -4601,6 +4577,399 @@ mod tests {
             "a rejected copy is blacklisted as before"
         );
         assert_eq!(scraper.call_count(), 0);
+    }
+
+    // ── a copy stuck for the stall timeout takes the dead path (rule 5) ──
+
+    /// The stall timeout of the stuck-copy tests: a day, the default.
+    const DAY: u64 = 86_400;
+
+    /// What one `observe` did to the torrent `hstuck`: the torrent ids it deleted, the hashes it
+    /// added, the scraper, and whether it woke the reconcile job.
+    struct StuckObserved {
+        deleted: Vec<String>,
+        added: Vec<String>,
+        scraper: Arc<MockScraper>,
+        nudged: bool,
+    }
+
+    /// Restore `hstuck` as stuck at 40 percent since `secs` seconds before now, as a start-up
+    /// restores a stored time.
+    fn stuck_for(secs: u64) -> impl FnOnce(&crate::unfinished::Unfinished) {
+        move |unfinished| {
+            unfinished.restore(HashMap::from([(
+                "hstuck".to_string(),
+                crate::unfinished::StuckSince {
+                    since: now_secs() - secs,
+                    progress: 40.0,
+                },
+            )]))
+        }
+    }
+
+    /// One `observe` under a stall timeout of [`DAY`], with fetching on or off as `fetching` says,
+    /// over a listing that shows the torrent `hstuck` (id `t-hstuck`) "incomplete" at 40 percent,
+    /// whatever record `st` holds of it, after `prepare` has set the engine's stuck times. The
+    /// debrid service lists the film's file selected, so a `Pending` copy that is not rejected
+    /// waits for the rest of it.
+    async fn observe_stuck(
+        st: &Store,
+        fetching: bool,
+        prepare: impl FnOnce(&crate::unfinished::Unfinished),
+    ) -> StuckObserved {
+        observe_stuck_listed(st, fetching, prepare, "incomplete").await
+    }
+
+    /// [`observe_stuck`] over a listing that shows `hstuck` with the provider status `listed`.
+    async fn observe_stuck_listed(
+        st: &Store,
+        fetching: bool,
+        prepare: impl FnOnce(&crate::unfinished::Unfinished),
+        listed: &str,
+    ) -> StuckObserved {
+        let scraper = Arc::new(MockScraper {
+            candidates: vec![cand("h1", true)],
+            ..Default::default()
+        });
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let added = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            torrent_info_by_id: HashMap::from([(
+                "t-hstuck".to_string(),
+                TI {
+                    id: "t-hstuck".into(),
+                    hash: "hstuck".into(),
+                    status: listed.into(),
+                    files: vec![TorrentFile {
+                        id: 0,
+                        path: "Movie.2023.1080p.x265.mkv".into(),
+                        bytes: 10,
+                        selected: 1,
+                    }],
+                    ..Default::default()
+                },
+            )]),
+            deleted: deleted.clone(),
+            added: added.clone(),
+            ..Default::default()
+        });
+        let eng = AcquisitionEngine::new(
+            provider,
+            scraper.clone(),
+            Arc::new(OkValidator(true)),
+            Arc::new(CannedProber(Ok(vec![]))),
+            st.clone(),
+            config_with(prefs(), 5, DAY, 600),
+        );
+        eng.set_fetching_enabled(fetching);
+        prepare(eng.unfinished());
+        let nudges = eng.reconcile_nudge().subscribe();
+
+        eng.observe(&[torrent("t-hstuck", "hstuck", listed, 40.0)])
+            .await;
+
+        let deleted = deleted.lock().unwrap().clone();
+        let added = added.lock().unwrap().clone();
+        StuckObserved {
+            deleted,
+            added,
+            scraper,
+            nudged: nudges.has_changed().unwrap(),
+        }
+    }
+
+    /// Store DMM's fetch of the film `request` as `hstuck`, with `status`, added at `added_at`.
+    async fn put_stuck_copy(
+        st: &Store,
+        request: AcquireRequest,
+        status: OwnedStatus,
+        added_at: u64,
+    ) {
+        st.put_owned(
+            "hstuck".into(),
+            TitleCopy {
+                request,
+                origin: Origin::Fetched,
+                added_at,
+                status,
+                provides: vec![],
+                quality: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    /// Whether `hstuck` was deleted, forgotten and blacklisted for the film as `"Stalled"`.
+    async fn replaced_as_stalled(st: &Store, seen: &StuckObserved) -> bool {
+        seen.deleted == ["t-hstuck".to_string()]
+            && st.get_torrent("hstuck".into()).await.is_none()
+            && st
+                .is_blacklisted(MediaKind::Movie, 27205, "hstuck".into())
+                .await
+            && !st
+                .blacklist_newest_at_by_hash(&["Stalled"])
+                .await
+                .contains_key("hstuck")
+    }
+
+    /// Whether `observe` left `hstuck` as it was: nothing deleted, added or searched for, and the
+    /// record still there with `status`.
+    async fn left_alone(st: &Store, seen: &StuckObserved, status: OwnedStatus) -> bool {
+        seen.deleted.is_empty()
+            && seen.added.is_empty()
+            && seen.scraper.call_count() == 0
+            && st.get_torrent("hstuck".into()).await.map(|r| r.status) == Some(status)
+    }
+
+    /// Rule 5: a `Pending` copy stuck for the stall timeout is deleted, blacklisted as stalled,
+    /// and the next candidate is added in its place.
+    #[tokio::test]
+    async fn a_pending_copy_stuck_for_the_timeout_is_replaced() {
+        let st = store();
+        put_stuck_copy(&st, req(), OwnedStatus::Pending, now_secs()).await;
+        let seen = observe_stuck(&st, true, stuck_for(DAY)).await;
+        assert!(replaced_as_stalled(&st, &seen).await, "{:?}", seen.deleted);
+        assert_eq!(seen.added, vec!["h1".to_string()]);
+    }
+
+    /// Rule 5: so is a settled (`Verified`) copy, which the old check of a `Pending` copy's
+    /// progress never touched.
+    #[tokio::test]
+    async fn a_verified_copy_stuck_for_the_timeout_is_replaced() {
+        let st = store();
+        put_stuck_copy(&st, req(), OwnedStatus::Verified, 1).await;
+        let seen = observe_stuck(&st, true, stuck_for(DAY)).await;
+        assert!(replaced_as_stalled(&st, &seen).await, "{:?}", seen.deleted);
+        assert_eq!(seen.added, vec!["h1".to_string()]);
+    }
+
+    /// Rule 5: so is a settled torrent added directly. It was fetched for no title, so nothing is
+    /// searched for at once: the woken jobs fetch the titles it held that are on a list.
+    #[tokio::test]
+    async fn a_copy_added_directly_stuck_for_the_timeout_is_replaced() {
+        let st = store();
+        st.put_owned(
+            "hstuck".into(),
+            TitleCopy {
+                request: req(),
+                origin: Origin::AddedDirectly,
+                added_at: 1,
+                status: OwnedStatus::Verified,
+                provides: vec![],
+                quality: None,
+            },
+        )
+        .await
+        .unwrap();
+        let seen = observe_stuck(&st, true, stuck_for(DAY)).await;
+        assert!(replaced_as_stalled(&st, &seen).await, "{:?}", seen.deleted);
+        assert_eq!(seen.scraper.call_count(), 0, "nothing searched for at once");
+        assert!(seen.nudged, "the reconcile job is woken");
+    }
+
+    /// Rule 5: so is a set DMM could not split, which the list rule, dedup and an upgrade never
+    /// remove.
+    #[tokio::test]
+    async fn a_set_dmm_could_not_split_stuck_for_the_timeout_is_replaced() {
+        use crate::torrents::fixtures::{added_directly, film, film_file, unplaced};
+        let set = added_directly(
+            vec![film(27205, "Movie", "2023")],
+            vec![
+                film_file("Movie.2023.1080p.x265.mkv", 9 * FEATURE_MIN_BYTES, 27205),
+                unplaced("Untitled.mkv", FEATURE_MIN_BYTES),
+            ],
+        );
+        assert!(crate::keeping::is_unsplit_set(&set));
+        let st = store();
+        st.put_torrent("hstuck".into(), set).await.unwrap();
+        let seen = observe_stuck(&st, true, stuck_for(DAY)).await;
+        assert!(replaced_as_stalled(&st, &seen).await, "{:?}", seen.deleted);
+        assert!(seen.nudged, "the reconcile job is woken");
+    }
+
+    /// Rule 5: so is a lapsed copy added directly that DMM added back while it was settled, which
+    /// is otherwise settled without a check once all of it has arrived.
+    #[tokio::test]
+    async fn a_re_added_copy_stuck_for_the_timeout_is_replaced() {
+        let re_added = TorrentRecord {
+            status: OwnedStatus::Pending,
+            re_added: Some(OwnedStatus::Verified),
+            ..film_added_directly()
+        };
+        assert!(re_added_unchecked(&re_added));
+        let st = store();
+        st.put_torrent("hstuck".into(), re_added).await.unwrap();
+        let seen = observe_stuck(&st, true, stuck_for(DAY)).await;
+        assert!(replaced_as_stalled(&st, &seen).await, "{:?}", seen.deleted);
+        assert_eq!(seen.added, vec!["h1".to_string()]);
+    }
+
+    /// A copy stuck for 1801 seconds, past the old default of 1800, stays under a timeout of a
+    /// day, settled or not.
+    #[tokio::test]
+    async fn a_copy_stuck_for_less_than_the_timeout_stays() {
+        for status in [OwnedStatus::Pending, OwnedStatus::Verified] {
+            let st = store();
+            put_stuck_copy(&st, req(), status, now_secs()).await;
+            let seen = observe_stuck(&st, true, stuck_for(1801)).await;
+            assert!(left_alone(&st, &seen, status).await, "{status:?}");
+        }
+    }
+
+    /// A copy stuck for a minute less than the timeout stays, settled or not.
+    #[tokio::test]
+    async fn a_copy_stuck_for_a_minute_less_than_the_timeout_stays() {
+        for status in [OwnedStatus::Pending, OwnedStatus::Verified] {
+            let st = store();
+            put_stuck_copy(&st, req(), status, now_secs()).await;
+            let seen = observe_stuck(&st, true, stuck_for(DAY - 60)).await;
+            assert!(left_alone(&st, &seen, status).await, "{status:?}");
+        }
+    }
+
+    /// A copy the listing shows complete stays, though a stuck time older than the timeout is
+    /// still stored for it, as one from before it finished can be.
+    #[tokio::test]
+    async fn a_complete_copy_with_an_old_stuck_time_stays() {
+        let st = store();
+        put_stuck_copy(&st, req(), OwnedStatus::Verified, 1).await;
+        let seen = observe_stuck_listed(&st, true, stuck_for(2 * DAY), "downloaded").await;
+        assert!(left_alone(&st, &seen, OwnedStatus::Verified).await);
+    }
+
+    /// A torrent both dead and stuck for the timeout is rejected as dead, not as stalled.
+    #[tokio::test]
+    async fn a_dead_torrent_stuck_for_the_timeout_is_rejected_as_dead() {
+        let st = store();
+        put_stuck_copy(&st, req(), OwnedStatus::Verified, 1).await;
+        let seen = observe_stuck_listed(&st, true, stuck_for(DAY), "dead").await;
+        assert_eq!(seen.deleted, vec!["t-hstuck".to_string()]);
+        assert!(st.get_torrent("hstuck".into()).await.is_none());
+        assert!(st
+            .blacklist_newest_at_by_hash(&[])
+            .await
+            .contains_key("hstuck"));
+        assert!(
+            !st.blacklist_newest_at_by_hash(&["Dead"])
+                .await
+                .contains_key("hstuck"),
+            "every entry for the hash is \"Dead\""
+        );
+        assert_eq!(seen.added, vec!["h1".to_string()]);
+    }
+
+    /// A copy the listing shows moving has no stuck time, and stays however long ago it was
+    /// added, settled or not.
+    #[tokio::test]
+    async fn a_copy_that_is_not_stuck_stays_however_long_it_takes() {
+        for status in [OwnedStatus::Pending, OwnedStatus::Verified] {
+            let st = store();
+            put_stuck_copy(&st, req(), status, now_secs() - 7 * DAY).await;
+            let moving = |unfinished: &crate::unfinished::Unfinished| {
+                let listed = crate::rd_client::Torrent {
+                    seeders: Some(2),
+                    speed: Some(900),
+                    ..torrent("t-hstuck", "hstuck", "incomplete", 40.0)
+                };
+                unfinished.note_listing(&[listed], now_secs());
+                assert_eq!(unfinished.stuck_since("hstuck"), None);
+            };
+            let seen = observe_stuck(&st, true, moving).await;
+            assert!(left_alone(&st, &seen, status).await, "{status:?}");
+        }
+    }
+
+    /// A stuck copy whose torrent moves again has no stuck time any more, however long it was
+    /// stuck before: more of it arrived since the time was stored.
+    #[tokio::test]
+    async fn a_stuck_copy_that_moves_again_stays() {
+        let st = store();
+        put_stuck_copy(&st, req(), OwnedStatus::Pending, now_secs()).await;
+        let moved = |unfinished: &crate::unfinished::Unfinished| {
+            stuck_for(2 * DAY)(unfinished);
+            unfinished.note_listing(
+                &[torrent("t-hstuck", "hstuck", "incomplete", 41.0)],
+                now_secs(),
+            );
+            assert_eq!(unfinished.stuck_since("hstuck"), None);
+        };
+        let seen = observe_stuck(&st, true, moved).await;
+        assert!(left_alone(&st, &seen, OwnedStatus::Pending).await);
+    }
+
+    /// Until first-start setup is finished a stuck settled copy stays, as a dead one does; once it
+    /// is finished, the same copy is replaced.
+    #[tokio::test]
+    async fn a_stuck_verified_copy_stays_until_setup_is_finished() {
+        let st = store();
+        put_stuck_copy(&st, req(), OwnedStatus::Verified, 1).await;
+        let seen = observe_stuck(&st, false, stuck_for(DAY)).await;
+        assert!(left_alone(&st, &seen, OwnedStatus::Verified).await);
+
+        let seen = observe_stuck(&st, true, stuck_for(DAY)).await;
+        assert!(replaced_as_stalled(&st, &seen).await, "{:?}", seen.deleted);
+        assert_eq!(seen.added, vec!["h1".to_string()]);
+    }
+
+    /// Until first-start setup is finished a stuck `Pending` copy, the engine's own fetch, is
+    /// deleted and blacklisted, and nothing is searched for in its place.
+    #[tokio::test]
+    async fn a_stuck_pending_copy_is_deleted_and_not_replaced_until_then() {
+        let st = store();
+        put_stuck_copy(&st, req(), OwnedStatus::Pending, now_secs()).await;
+        let seen = observe_stuck(&st, false, stuck_for(DAY)).await;
+        assert!(replaced_as_stalled(&st, &seen).await, "{:?}", seen.deleted);
+        assert!(seen.added.is_empty(), "{:?}", seen.added);
+        assert_eq!(seen.scraper.call_count(), 0);
+    }
+
+    /// A stuck copy of a title with no IMDB id could not be searched for again, so it stays, as a
+    /// dead one does, settled or not.
+    #[tokio::test]
+    async fn a_stuck_copy_of_a_title_with_no_imdb_id_stays() {
+        for status in [OwnedStatus::Pending, OwnedStatus::Verified] {
+            let st = store();
+            let no_id = AcquireRequest {
+                imdb_id: String::new(),
+                ..req()
+            };
+            put_stuck_copy(&st, no_id, status, now_secs()).await;
+            let seen = observe_stuck(&st, true, stuck_for(DAY)).await;
+            assert!(left_alone(&st, &seen, status).await, "{status:?}");
+        }
+    }
+
+    /// A stuck copy of a title that is leaving the library is deleted and blacklisted, and nothing
+    /// is searched for in its place.
+    #[tokio::test]
+    async fn a_stuck_copy_of_a_leaving_title_is_deleted_and_not_replaced() {
+        let st = store();
+        put_stuck_copy(&st, req(), OwnedStatus::Verified, 1).await;
+        st.set_leaving_if_unlisted(vec![(MediaType::Movie, 27205)], 100)
+            .await
+            .unwrap();
+        let seen = observe_stuck(&st, true, stuck_for(DAY)).await;
+        assert!(replaced_as_stalled(&st, &seen).await, "{:?}", seen.deleted);
+        assert_eq!(
+            seen.scraper.call_count(),
+            0,
+            "no search for a leaving title"
+        );
+        assert!(seen.added.is_empty(), "{:?}", seen.added);
+    }
+
+    /// Rule 6: a torrent DMM holds no record of is left alone, however long it has been stuck.
+    #[tokio::test]
+    async fn a_stuck_torrent_with_no_record_is_left_alone() {
+        let st = store();
+        let seen = observe_stuck(&st, true, stuck_for(7 * DAY)).await;
+        assert!(seen.deleted.is_empty(), "{:?}", seen.deleted);
+        assert!(seen.added.is_empty(), "{:?}", seen.added);
+        assert!(st
+            .blacklisted_hashes_for(MediaKind::Movie, 27205)
+            .await
+            .is_empty());
     }
 
     /// Rule 37: the top candidate's torrent is in the account, recorded for a DIFFERENT title. It
@@ -8513,9 +8882,9 @@ mod tests {
     }
 
     /// Decision 5 of the account move: at a switch to another account the engine forgets its
-    /// timers, keyed by the old account's torrent ids, and the probe back-off and title-check
-    /// strikes of the old account's copies, so none carries over to a torrent of the new account
-    /// that has the same id or the same release.
+    /// timers, keyed by the old account's torrent ids, the stuck times of its torrents, and the
+    /// probe back-off and title-check strikes of the old account's copies, so none carries over to
+    /// a torrent of the new account that has the same id or the same release.
     #[tokio::test]
     async fn forgetting_the_account_drops_every_timer_and_strike() {
         let eng = engine(
@@ -8525,10 +8894,13 @@ mod tests {
             Arc::new(CannedProber(Ok(vec![]))),
             store(),
         );
-        eng.progress
-            .lock()
-            .await
-            .insert("t1".into(), (10.0, Instant::now()));
+        eng.unfinished().restore(HashMap::from([(
+            "h".to_string(),
+            crate::unfinished::StuckSince {
+                since: 1000,
+                progress: 10.0,
+            },
+        )]));
         eng.info_fail_since
             .lock()
             .await
@@ -8545,7 +8917,7 @@ mod tests {
 
         eng.forget_account().await;
 
-        assert!(eng.progress.lock().await.is_empty());
+        assert_eq!(eng.unfinished().stuck_since("h"), None);
         assert!(eng.info_fail_since.lock().await.is_empty());
         assert!(eng.verify_attempts.lock().await.is_empty());
         assert!(eng.validate_fails.lock().await.is_empty());
@@ -8581,8 +8953,7 @@ mod tests {
     }
 
     /// A title's page reads, by hash, the download progress the last scan saw for a `Pending` copy
-    /// still downloading, with any case of the hash. The stall check keeps its own entry by the
-    /// provider's id, as before.
+    /// still downloading, with any case of the hash.
     #[tokio::test]
     async fn a_copy_still_downloading_has_its_progress_by_hash() {
         let (_st, eng) = seen_downloading().await;
@@ -8591,10 +8962,6 @@ mod tests {
         eng.observe(&[torrent("tid_h1", "h1", "downloading", 50.0)])
             .await;
         assert_eq!(eng.download_progress("h1"), Some(50.0));
-        assert_eq!(
-            eng.progress.lock().await.get("tid_h1").map(|(p, _)| *p),
-            Some(50.0)
-        );
         assert_eq!(eng.download_progress("h2"), None);
     }
 
@@ -8698,9 +9065,16 @@ mod tests {
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
             st.clone(),
-            // A stall timeout of 0: the first scan finds the copy stalled.
-            config_with(prefs(), 5, 0, 600),
+            config_with(prefs(), 5, DAY, 600),
         );
+        // Stuck for the whole timeout.
+        eng.unfinished().restore(HashMap::from([(
+            "h1".to_string(),
+            crate::unfinished::StuckSince {
+                since: now_secs() - DAY,
+                progress: 42.9,
+            },
+        )]));
         eng.observe(&[torrent("tid_h1", "h1", "downloading", 42.9)])
             .await;
         assert!(st.get_owned("h1".into()).await.is_none());
@@ -9717,9 +10091,9 @@ mod tests {
         assert_eq!(*added.lock().unwrap(), vec!["h2".to_string()]);
     }
 
-    /// A stalled download whose delete failed is rejected again on the very next tick: the stall
-    /// timer that tripped is kept, not restarted (which would wait out another `STALL_TIMEOUT_SECS`
-    /// with the dead download still in the account).
+    /// A stalled download whose delete failed is rejected again on the very next tick: its stuck
+    /// time is kept, not restarted (which would wait out another `STALL_TIMEOUT_SECS` with the
+    /// dead download still in the account).
     #[tokio::test]
     async fn a_stalled_download_whose_delete_failed_is_retried_next_tick() {
         let st = store();
@@ -9760,12 +10134,16 @@ mod tests {
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
             st.clone(),
-            // The configuration holds whole seconds: the shortest stall timeout that is not 0.
-            config_with(prefs(), 5, 1, 600),
+            config_with(prefs(), 5, DAY, 600),
         );
+        eng.unfinished().restore(HashMap::from([(
+            "h1".to_string(),
+            crate::unfinished::StuckSince {
+                since: now_secs() - DAY,
+                progress: 10.0,
+            },
+        )]));
         let listing = [torrent("tid_h1", "h1", "downloading", 10.0)];
-        eng.observe(&listing).await; // starts the stall timer
-        tokio::time::sleep(Duration::from_millis(1100)).await;
         eng.observe(&listing).await; // stalled: the delete fails
         assert_eq!(provider.take_deleted(), vec!["tid_h1"]);
         assert!(st.get_owned("h1".into()).await.is_some());
@@ -10284,9 +10662,8 @@ mod tests {
 
     #[tokio::test]
     async fn observe_reaps_a_stalled_download() {
-        // A `downloading` torrent with no progress for `stall_timeout` must be reaped + blacklisted
-        // (the "Stalled" path), else a stuck download strands a Pending record forever. Uses
-        // stall_timeout=0 so the no-progress tick trips immediately.
+        // A `downloading` torrent stuck for `stall_timeout` must be reaped + blacklisted (the
+        // "Stalled" path), else a stuck download strands a Pending record forever.
         let st = store();
         st.put_owned(
             "h1".into(),
@@ -10307,9 +10684,15 @@ mod tests {
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
             st.clone(),
-            // A stall timeout of 0: any no-progress tick is stalled.
-            config_with(prefs(), 5, 0, 600),
+            config_with(prefs(), 5, DAY, 600),
         );
+        eng.unfinished().restore(HashMap::from([(
+            "h1".to_string(),
+            crate::unfinished::StuckSince {
+                since: now_secs() - DAY,
+                progress: 10.0,
+            },
+        )]));
         eng.observe(&[torrent("tid_h1", "h1", "downloading", 10.0)])
             .await;
         assert!(
@@ -10320,42 +10703,6 @@ mod tests {
             st.is_blacklisted(crate::scraper::MediaKind::Movie, 27205, "h1".into())
                 .await,
             "a stalled hash must be blacklisted"
-        );
-    }
-
-    #[tokio::test]
-    async fn is_stalled_resets_when_progress_advances() {
-        // The stall timer must RESET whenever download progress ADVANCES across ticks — a moving
-        // download is never "stalled", even under the strictest possible timeout.
-        // docs/design/providers.md flags the "resets only on a progress change" contract: the past
-        // TorBox bug was a constant 0.0% that never advanced and so was falsely reaped; here we
-        // prove the reset arm fires on real movement.
-        // stall_timeout=ZERO is the strictest case — a NON-advancing tick is always "stalled"
-        // (elapsed >= 0), so the ONLY thing that can return `false` is the progress-advanced reset.
-        let eng = AcquisitionEngine::new(
-            provider_returning("downloading", "h1"),
-            Arc::new(MockScraper::default()),
-            Arc::new(OkValidator(true)),
-            Arc::new(CannedProber(Ok(vec![]))),
-            store(),
-            config_with(prefs(), 5, 0, 600),
-        );
-        // First sighting at 10% primes the map; with the zero timeout a no-movement tick reads stalled.
-        assert!(
-            eng.is_stalled(Duration::ZERO, "tid", 10.0).await,
-            "a no-progress tick is stalled at timeout 0"
-        );
-        // Progress ADVANCED 10% → 20%: the reset arm fires, so it is NOT stalled even though the zero
-        // timeout would otherwise trip. This is the bug-class guard — an actively-moving download survives.
-        assert!(
-            !eng.is_stalled(Duration::ZERO, "tid", 20.0).await,
-            "an advancing download must NOT be stalled (reset fires)"
-        );
-        // Progress now HOLDS at 20%: no advance → stalled again, confirming the reset protects only an
-        // actively-moving download (not a one-shot exemption that sticks after movement stops).
-        assert!(
-            eng.is_stalled(Duration::ZERO, "tid", 20.0).await,
-            "held progress is stalled again once movement stops"
         );
     }
 

@@ -12,7 +12,7 @@ A candidate whose materialise *fails* (provider "already queued", or an add whos
 (4) **STRICT title validation** — `TmdbTitleValidator` runs `identify_name` on the selected file's name and verifies the result resolves to the requested TMDB id; mismatches are blacklisted and the next candidate is tried.
 (5) **File-probe** — `HttpProber` fetches the first 4 MB of the CDN URL and uses the hand-rolled `probe::probe_tracks` (MKV/MP4) to extract audio/subtitle language codes; corrupt probes are blacklisted, wrong-language probes are blacklisted, unknown formats are accepted unless the release's own name tags only a wrong audio language (`AcquisitionEngine::named_wrong_audio`), in which case it is blacklisted as `BadAudio`.
 (6) **Outcome** — `Acquired` (cached + verified), `Pending` (downloading or probe deferred), `NoAcceptableRelease`, or `TemporarilyUnavailable`.
-`observe` monitors Pending torrents each scan tick: stall detection (no progress for `STALL_TIMEOUT_SECS`), deferred probe retry (up to `MAX_VERIFY_ATTEMPTS`), and fail-and-reacquire.
+`observe` monitors Pending torrents each scan tick: deferred probe retry (up to `MAX_VERIFY_ATTEMPTS`) and fail-and-reacquire; it gives up any copy stuck for `STALL_TIMEOUT_SECS`, settled or not (below).
 The re-acquire is skipped for a title that is leaving (it has a leaving time: on no list, waiting for its removal), judged from that title's own leaving time; the rejected copy is deleted and blacklisted either way.
 When that time cannot be read, a title some user lists is still replaced, since a listed title is never leaving, and a title nobody lists, or one whose lists cannot be read either, is not (`docs/modules/acquire.md`).
 The title a fetched torrent's record was fetched for (`TorrentRecord::fetched_for`) overrides filename identification for engine-owned torrents; the `blacklist` table prevents re-adding rejected hashes.
@@ -22,6 +22,17 @@ The title a fetched torrent's record was fetched for (`TorrentRecord::fetched_fo
 `acquire` now **adds the best candidate optimistically** and records it `Pending`, with no synchronous 15s poll, title validation or probe; of the pack guard it keeps only a look at a film release's file list as the add returns it (below).
 `observe` (every scan tick, no scraping) is the resolver: once files appear, the deferred gates run; on pass it marks `Verified`, records `provides` (which `(season, episode)` pairs the hash supplies) and a `quality` summary, and writes `selection` entries; on fail it blacklists the hash and re-scrapes for the next-best candidate.
 Genuinely-dead torrents (provider error status, or no resolution after `ACQUIRE_DEAD_TIMEOUT_SECS`) are reaped and re-scraped.
+
+**Stuck copies** (rules 1 to 6 of `docs/superpowers/specs/2026-12-12-watchlist-fetch-states-design.md`): a torrent that is not complete is stuck while the listings show nothing more of it arriving and do not give seeders and a speed both above 0.
+TorBox gives both figures for every torrent and Real-Debrid only while one downloads, so a torrent without them is judged by its progress alone.
+It has been stuck since the first listing of its present unbroken run of stuck listings; a listing that shows it moving ends the run, and one that shows it complete, or does not show it, forgets it.
+The scan notes each listing it trusts (`unfinished.rs`) and stores the start of each run, with how much had arrived, in the `stuck_since` table.
+So the time survives a restart, unless more of the torrent arrived while DMM was not running, which starts it again.
+A suspect empty listing is not noted, so a glitch of the debrid service starts no time again.
+When a torrent DMM holds a record of has been stuck for `STALL_TIMEOUT_SECS` (24 hours by default), `observe` treats it as a dead one: it deletes it, blacklists it as `"Stalled"` and fetches another release, with the dead reap's three exceptions.
+A settled copy stays until first-start setup is finished, a copy nothing of which could be searched for again stays, and nothing is fetched for a title that is leaving.
+This holds for a `Pending` copy and a `Verified` one, for one DMM fetched and one added directly, and for a set DMM could not split.
+A copy still arriving, however slowly, is never replaced, and a torrent DMM holds no record of is left alone however long it is stuck.
 A torrent DMM fetched is fetched again at once for the title it was fetched for, while its record still holds that title, and a settled one added directly for none.
 For the other titles the torrent held, and for the title it was fetched for once its record no longer holds it, the reap wakes the reconcile job and the episode monitor, which fetch only the listed ones (rule 38 of `docs/superpowers/specs/2026-12-08-torrent-holds-files-design.md`).
 

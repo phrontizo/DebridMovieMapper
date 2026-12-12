@@ -51,7 +51,7 @@ The test errs towards keeping: a dated name whose title or year differs from TMD
 The other way round, a file of another film whose name reads as the film's own title and year, such as a namesake of the same year, or a same-year `Part 2` beside a film TMDB calls by the bare stem, shows the film; placing reads it as the same title too.
 A torrent DMM fetched is never one, and nor is one whose files are unread or that holds two titles.
 So the upgrade prune's carve-out for a torrent added directly whose files are unread (ruling 26, `upgrade::prunable_after_swap`) never meets an unsplit set, whose files are read by definition.
-`observe`'s reap of a dead torrent asks neither kind, so it removes a set the debrid service reports dead, as it does any dead torrent.
+`observe`'s reap of a dead or stuck torrent asks neither kind, so it removes a set the debrid service reports dead, or that has been stuck for `STALL_TIMEOUT_SECS`, as it does any such torrent.
 The test is a function of this module, and not a method of `TorrentRecord`, because placing already uses the record's types.
 
 `holders` gives the hashes of the counting records that hold a title.

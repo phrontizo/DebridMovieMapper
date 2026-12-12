@@ -20,6 +20,7 @@ A torrent the listing shows complete, or does not show, is forgotten.
 Two torrents with the same hash count as one: complete when either is, with the larger progress, and moving by their figures when either is.
 
 `stuck_since(hash)` gives the start of the present run, and `None` for a torrent that moves, is complete or was not listed.
+`observe` gives up a copy whose run started `STALL_TIMEOUT_SECS` or more before now (`acquire.md`).
 `is_unfinished(hash)` says whether the last listing noted showed the torrent not complete, stuck or moving.
 `clear()` forgets everything, the unwritten changes below included; `AcquisitionEngine::forget_account` calls it at a switch to another debrid account.
 
@@ -33,6 +34,7 @@ A stuck torrent of which less has arrived than before keeps its run and stores t
 When a write fails, the scan hands its changes back to `keep_unwritten`, and `take_unwritten` gives them out again at the next tick, ahead of that tick's changes.
 `keep_unwritten` keeps each hash's last change, in the order the changes came, so writing the kept changes leaves the table as writing each batch in turn would have.
 A lost `Remove` would otherwise leave an old `since` in the table, which a restart would restore.
+The kept changes are held in memory only, so this holds when a write succeeds before the restart; a restart before then restores what the table last held.
 
 At start-up `AppState::build` hands the stored rows to `restore`.
 Each counts as a torrent the last listing showed stuck, with the progress it had then.
