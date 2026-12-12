@@ -109,7 +109,7 @@ A copy DMM had accepted, which later goes back to unfinished, is never replaced,
 18. A show is counted under each state one of its episodes is in, so the counts of the states can add up to more than the titles they cover.
 19. A filter is a link, and the page's address names the chosen one, as on the Library page, so it works without script and can be kept as a bookmark.
     A change made to the list under a filter comes back to the same filter.
-20. Under a filter the page draws the matching cards as one list with no group heading, in the order they have on the whole page, and leaves out "Left your list in the last 7 days".
+20. Under a filter the page draws the matching cards as one list with no group heading, in the order they have on the whole page, and leaves out "Left your list in the last 7 days". When that section would hold a title on the whole list, the filtered page ends with a line that counts them and links to the whole list, "1 title left your list in the last 7 days. Show the whole list." or "2 titles left …", also under a filter that holds no title, after its own sentence, so a title removed under a filter can still be put back (added after the review of Task 8, by the controller's decision).
 21. A chosen filter with no title says so in a sentence and links to the whole list.
 22. When the person's progress cannot be read, the filters still work: the page already draws one list then.
 

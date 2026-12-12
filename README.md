@@ -362,6 +362,10 @@ Every page names DMM: at the start of the bar on a wider screen, at the foot of 
   When your progress cannot be read, the page says so and lists your entries without groups.
   Below the groups are the titles that left your list in the last 7 days.
   With nothing on your list, it says so and links to Search.
+  When something on your list cannot be watched yet, filters under the heading show how many titles are in each state, and pressing one shows only those: "All 40", "Fetching 2", "Waiting 1", "Not found yet 3", "Cannot be fetched 1".
+  A show missing episodes in two states counts under both, and a state with nothing in it has no filter.
+  A filter lists its titles in the page's order without the groups' headings, its address can be kept as a bookmark, and a change you make to your list under it comes back to it.
+  Under a filter the titles that left your list are not shown; a line at the end says how many left in the last 7 days and links to the whole list, where you can put one back.
 - Library lists every title the library holds and every listed title, with the filters "Films", "Shows", "On my list" and "Leaving".
   A library or a filter with nothing to show says why, and where a search is the next step it links to Search.
   Each card shows a poster, a status, the reason, which names the users who list the title (such as "On your list and Jo's, being fetched", "On your list and on James's and Jo's" with two others or more, or "On your list and Jo's, kept forever by Jo" for a title Jo keeps and you do not), and their initials; in rows it also shows the quality of the best copy.
@@ -372,7 +376,7 @@ Every page names DMM: at the start of the bar on a wider screen, at the foot of 
   A card's name is as high as its words, since the poster above it or beside it opens the same page and is at least 44 by 44 pixels.
   A title's page puts its name, a small poster and "Add to my list" on the first screen, and the users page and setup's tables of users and titles show a box for each user or title.
 - On every card of a title you list, on My watchlist, in the library and in the search results, the first line under the name is your progress: "Not started", "Partway through", "Partway through S01E01" (for a show with no episode finished, which names the episode you stopped in), "4 of 10 watched", "4 watched" (for a show whose record gives no episode count) or "Watched".
-  On My watchlist a card leaves the line out when its group's heading already says the same, as under "Not started".
+  On My watchlist a card leaves the line out when its group's heading already says the same, as under "Not started", and keeps it under a filter, which has no headings.
   A card of a show you are partway through then says where you stopped, unless its first line already says it: "Partway through S01E07" when you stopped partway through the episode you played last, or "Last watched S01E06".
   A card of a running show you are up to date with, or have not started, says what is coming next instead, such as "S01E05 airs on 30 Nov 2026" or "Season 2 coming on 14 Jan 2027".
   A card never shows anyone else's progress, and shows none on a title you do not list.

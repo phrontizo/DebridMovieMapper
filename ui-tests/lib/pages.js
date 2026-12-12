@@ -38,6 +38,9 @@ export const householdPages = [
   page('library', () => '/ui/library'),
   page('library-leaving', () => '/ui/library?show=leaving'),
   page('watchlist', () => '/ui/watchlist'),
+  // A filter of My watchlist chosen in the address that holds none of the admin's titles: the row
+  // with its chosen filter at 0, and the sentence that links back to the whole list.
+  page('watchlist-waiting', () => '/ui/watchlist?show=waiting'),
   page('search', () => '/ui/search'),
   page('search-several', (s) => `/ui/search?q=${s.searches.several}`),
   page('search-none', (s) => `/ui/search?q=${s.searches.none}`),

@@ -259,6 +259,7 @@ Its description is in `docs/superpowers/plans/2026-12-10-torrent-holds-files.md`
   - a list with no title in any state draws no `nav.filters`;
   - a list with only a waiting title draws "All" and "Waiting" and no other;
   - `?show=waiting` draws only the waiting card, no `h2` of a group and no "Left your list in the last 7 days", with "Waiting" marked current;
+  - under a filter, a title that left the list in the last 7 days gives a line at the end of the page, "1 title left your list in the last 7 days." (or "2 titles …") and the link "Show the whole list.", also under a filter with no title, after its sentence; with none that left, and on the whole list, there is no such line (rule 20, added after the review);
   - a show with one episode not found and one waiting is counted under both filters and drawn under each (rule 18);
   - `?show=fetching` on a list with no title being fetched draws "All" and "Fetching 0", the sentence "Nothing on your list is being fetched." and the link "Show the whole list." to `/ui/watchlist`;
   - `?show=nonsense` draws the whole list;

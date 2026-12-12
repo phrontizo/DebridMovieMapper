@@ -6,7 +6,9 @@
 // draw a block for each user or title, in which every control can be reached and every form and
 // tick is labelled. The fourth measures how wide a window the users table with its Jellyfin column
 // needs, with a Jellyfin name of thirty characters among the choices and linked to a user, and that
-// it fits just above the width at which it stops being drawn as blocks.
+// it fits just above the width at which it stops being drawn as blocks. The fifth, at a phone's
+// widths: My watchlist's row of filters, with a filter for every state, lies inside the window and
+// wraps onto more lines rather than push the page sideways.
 import { test, expect } from '@playwright/test';
 import { hiddenControls, reachableControls, sidewaysScroll } from '../lib/inpage.js';
 import { keep } from '../lib/measure.js';
@@ -230,4 +232,44 @@ test('finding 11: the users table with its Jellyfin column fits as a table just 
   const linked = jf.linked.find((l) => l.name === measured.longest);
   expect(linked).toBeTruthy();
   expect(linked.narrowest).toBeLessThanOrEqual(parseFloat(jf.selects[0].maxWidth));
+});
+
+/**
+ * Where the row of filters on the page lies: the window's width, how far the page scrolls sideways,
+ * and each filter's words, its left and right edges, and the top of its line.
+ */
+function filterRow() {
+  const width = document.documentElement.clientWidth;
+  const pills = [...document.querySelectorAll('nav.filters a.pill')].map((a) => {
+    const r = a.getBoundingClientRect();
+    return { words: a.textContent.trim(), left: r.left, right: r.right, top: Math.round(r.top) };
+  });
+  return { width, overflow: document.documentElement.scrollWidth - width, pills };
+}
+
+test("at 320 and 360 pixels My watchlist's row of filters fits the window, wrapping onto more lines", async ({ page, context }, testInfo) => {
+  const size = page.viewportSize();
+  await signIn(context, s, 'member');
+  const measured = {};
+  for (const path of ['/ui/watchlist', '/ui/watchlist?show=cannot-fetch']) {
+    await page.goto(at(s, path));
+    for (const width of PHONES) {
+      await page.setViewportSize({ width, height: size.height });
+      measured[`${path} ${width}`] = await page.evaluate(filterRow);
+    }
+  }
+  await page.setViewportSize(size);
+  await keep(testInfo, 'watchlist-filters-320', measured);
+  expect(Object.keys(measured)).toHaveLength(4);
+  for (const [where, m] of Object.entries(measured)) {
+    // "All" and the four states of Jo's list.
+    expect(m.pills, where).toHaveLength(5);
+    expect(m.overflow, where).toBeLessThanOrEqual(0);
+    for (const pill of m.pills) {
+      expect(pill.left, `${where}: ${pill.words}`).toBeGreaterThanOrEqual(0);
+      expect(pill.right, `${where}: ${pill.words}`).toBeLessThanOrEqual(m.width + 0.5);
+    }
+  }
+  // At 320 pixels the five do not fit one line, so the row wraps rather than run past the edge.
+  expect(new Set(measured['/ui/watchlist 320'].pills.map((p) => p.top)).size).toBeGreaterThan(1);
 });

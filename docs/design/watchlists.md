@@ -27,6 +27,10 @@ On My watchlist a card names only the others who list the title, such as "Also o
 A title another lister keeps and the viewer does not says whose keep it is, such as "Also on Jo's list, where it is kept forever", or "On your list and Jo's, kept forever by Jo" on the other pages.
 A title's page says the viewer's progress under the title's kind when they list the title or have watched any of it, and gives each other lister's under "Who lists it".
 When the viewer's watch state cannot be read, no page says anything of their progress, and My watchlist draws one list with no groups (`docs/modules/ui.md`).
+When a title of the list cannot be watched yet, My watchlist draws filters under its heading: "All", "Fetching", "Waiting", "Not found yet" and "Cannot be fetched", each with how many titles it holds (rules 16 to 22 of the watchlist-fetch-states design).
+A show counts under the state of each episode it is missing, so it can count under two, and a state no title is in has no filter unless the address names it.
+A filter shows its titles as one list in the order of the whole page, without the groups' headings or the titles that left the list, and a change made under it comes back to it.
+When titles left the list in the last 7 days, a filtered page ends with a line that counts them and links to the whole list, where "Put back" is, so a title removed under a filter can still be put back.
 
 A listed title has a copy to watch when one of its copies is available: checked, among the cached listings, and not shown unfinished by the last listing the scan noted (rule 7 of `docs/superpowers/specs/2026-12-12-watchlist-fetch-states-design.md`).
 A copy that is `Pending`, or whose torrent that listing showed unfinished, is on its way, so a title whose one settled copy went back to unfinished at the debrid service reads "Fetching" on every page (rule 8).

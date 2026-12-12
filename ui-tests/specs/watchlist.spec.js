@@ -4,7 +4,8 @@
 // there names only the others who list its title, and a show under way says where the viewer
 // stopped. A library card of a title the viewer lists shows the viewer's progress in the grid, in
 // the text colour, as the first line under the name; a card of a title they do not list shows
-// nobody's.
+// nobody's. Each filter of My watchlist shows the titles its count says, in the order of the whole
+// list.
 import { test, expect } from '@playwright/test';
 import { at, scenario, signIn } from '../lib/scenario.js';
 
@@ -139,4 +140,83 @@ test('a library card of a title the viewer lists shows their progress in the gri
   await expect(card(page, 'season_coming').locator('.coming')).toHaveText(/^Season 2 coming on /);
   await expect(card(page, 'up_to_date')).toHaveCount(1);
   await expect(card(page, 'up_to_date').locator('.progress')).toHaveCount(0);
+});
+
+/** The names on the cards of the page, in order, without the year their links hold. */
+function namesOf(page) {
+  return page.locator('article.card .name a').evaluateAll((links) =>
+    links.map((a) => {
+      const name = a.cloneNode(true);
+      name.querySelector('.year')?.remove();
+      return name.textContent.trim();
+    }),
+  );
+}
+
+/**
+ * The filters of Jo's watchlist, in the order the row draws them after "All": the value each names
+ * in the address, its words, and the household's titles it holds. Zodiac Coast has an episode in
+ * each of the first three states, so it is under each of them (rules 16 to 18 of the
+ * watchlist-fetch-states design).
+ */
+const FILTERS = [
+  ['fetching', 'Fetching', ['missing_episodes']],
+  ['waiting', 'Waiting', ['waiting', 'missing_episodes']],
+  ['not-found', 'Not found yet', ['missing_episodes']],
+  ['cannot-fetch', 'Cannot be fetched', ['cannot_fetch', 'missing_cannot_fetch']],
+];
+
+test("each filter of My watchlist shows the titles its count says, in the whole list's order", async ({ page, context }) => {
+  await signIn(context, s, 'member');
+  await page.goto(at(s, '/ui/watchlist'));
+  const row = page.getByRole('navigation', { name: 'Filter' });
+  const whole = await namesOf(page);
+  await expect(row.getByRole('link')).toHaveText([
+    `All ${whole.length}`,
+    ...FILTERS.map(([, label, keys]) => `${label} ${keys.length}`),
+  ]);
+  await expect(row.locator('[aria-current="true"]')).toHaveText(`All ${whole.length}`);
+  for (const [value, label, keys] of FILTERS) {
+    const link = row.getByRole('link', { name: new RegExp(`^${label} \\d+$`) });
+    const count = Number((await link.textContent()).match(/\d+$/)[0]);
+    await link.click();
+    await expect(page).toHaveURL(at(s, `/ui/watchlist?show=${value}`));
+    await expect(row.locator('[aria-current="true"]')).toHaveText(`${label} ${count}`);
+    await expect(page.locator('article.card')).toHaveCount(count);
+    // The cards it holds, as one list with no group heading, in the order of the whole list.
+    const names = keys.map((key) => s.titles[key].name);
+    expect(await namesOf(page)).toEqual(whole.filter((name) => names.includes(name)));
+    await expect(page.getByRole('heading', { level: 2 })).toHaveCount(0);
+    await expect(page.locator('.titles')).toHaveCount(1);
+  }
+  await row.getByRole('link', { name: /^All \d+$/ }).click();
+  await expect(page).toHaveURL(at(s, '/ui/watchlist'));
+  expect(await namesOf(page)).toEqual(whole);
+});
+
+// James's "Fetching" holds three cards, the most any filter of the household holds, so the order
+// is checked on more than two. He has a password and no session of the scenario's, so he signs in
+// through the form.
+test("a filter reached with Tab and followed with Enter keeps the whole list's order", async ({ page }) => {
+  const james = s.users.other;
+  await page.goto(at(s, '/ui/signin'));
+  await page.getByLabel('Name').fill(james.name);
+  await page.getByLabel('Password').fill(james.password);
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  await expect(page).toHaveURL(at(s, '/ui/watchlist'));
+  const whole = await namesOf(page);
+  const row = page.getByRole('navigation', { name: 'Filter' });
+  const fetching = row.getByRole('link', { name: /^Fetching \d+$/ });
+  const count = Number((await fetching.textContent()).match(/\d+$/)[0]);
+  expect(count).toBeGreaterThanOrEqual(3);
+
+  // From the keyboard: "All" first, then Tab onto "Fetching", the next link, and Enter.
+  await row.getByRole('link', { name: /^All \d+$/ }).focus();
+  await page.keyboard.press('Tab');
+  await expect(fetching).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(page).toHaveURL(at(s, '/ui/watchlist?show=fetching'));
+  await expect(page.locator('article.card')).toHaveCount(count);
+  const names = await namesOf(page);
+  expect(names).toEqual(whole.filter((name) => names.includes(name)));
 });

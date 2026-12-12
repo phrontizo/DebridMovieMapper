@@ -2478,6 +2478,64 @@ mod tests {
         assert!(body.contains("Low Tide is off your list."), "{body}");
     }
 
+    /// The household gives each filter of My watchlist titles to show, as the browser suite's
+    /// specs press them: Jo's list has a title in every state, and a show, Zodiac Coast, with
+    /// episodes in three, which is counted under each; Alex's has no title that waits, so its row
+    /// has no "Waiting" (rules 16 to 18 of the watchlist-fetch-states design).
+    #[tokio::test]
+    async fn the_households_watchlists_give_each_filter_titles_to_show() {
+        let s = household().await;
+        let filters = |body: &str| -> Vec<String> {
+            let row = body
+                .split(r#"<nav class="filters" aria-label="Filter">"#)
+                .nth(1)
+                .and_then(|rest| rest.split("</nav>").next())
+                .unwrap_or_else(|| panic!("no filters: {body}"));
+            regex::Regex::new(r"<a [^>]*>([^<]*)</a>")
+                .unwrap()
+                .captures_iter(row)
+                .map(|c| c[1].to_string())
+                .collect()
+        };
+        let jo = page_of(&s, "member", "/ui/watchlist").await;
+        assert_eq!(
+            filters(&jo),
+            [
+                "All 8",
+                "Fetching 1",
+                "Waiting 2",
+                "Not found yet 1",
+                "Cannot be fetched 2"
+            ]
+        );
+        let alex = page_of(&s, "admin", "/ui/watchlist").await;
+        assert_eq!(
+            filters(&alex),
+            [
+                "All 11",
+                "Fetching 1",
+                "Not found yet 1",
+                "Cannot be fetched 1"
+            ]
+        );
+        let waiting = page_of(&s, "member", "/ui/watchlist?show=waiting").await;
+        for key in ["waiting", "missing_episodes"] {
+            let name = s.json["titles"][key]["name"].as_str().unwrap();
+            crate::ui::test_support::card_of(&waiting, name);
+        }
+        assert_eq!(waiting.matches("<article").count(), 2, "{waiting}");
+        // James's "Fetching" holds three cards, so the spec that follows his filter checks the
+        // whole list's order on more than two.
+        let james_id = s.json["users"]["other"]["id"].as_str().unwrap();
+        let james = crate::users::find(&s.app.store, james_id).await.unwrap();
+        let token = session(&s.app.store, &james).await;
+        let resp = s.ui.handle(signed(get("/ui/watchlist"), &token)).await;
+        assert_eq!(
+            filters(&body_text(resp).await),
+            ["All 11", "Fetching 3", "Waiting 1", "Not found yet 1"]
+        );
+    }
+
     /// Fix round 1 of task 7: the household with a finished move draws, on the Settings page, the
     /// line of that move and the "Dismiss" that takes it away, which no other scenario draws; a
     /// press of it leads back to the page without the line.

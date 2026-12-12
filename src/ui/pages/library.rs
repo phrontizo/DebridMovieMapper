@@ -5,7 +5,7 @@
 
 use super::message;
 use crate::tmdb_client::PosterError;
-use crate::ui::html::{layout, place_notice, title_list, view_switch, Nav};
+use crate::ui::html::{filter_row, layout, place_notice, title_list, view_switch, Nav};
 use crate::ui::http::{harden, page, Form};
 use crate::ui::model::{is_poster_file, load_library, Card, CardStatus};
 use crate::ui::Ctx;
@@ -301,15 +301,9 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
                     (notice)
                 }
                 div.toolbar {
-                    nav.filters aria-label="Filter" {
-                        @for f in Filter::EVERY {
-                            @if f == filter {
-                                a.pill.on href=(f.href()) aria-current="true" { (f.label()) }
-                            } @else {
-                                a.pill href=(f.href()) { (f.label()) }
-                            }
-                        }
-                    }
+                    (filter_row(Filter::EVERY.into_iter().map(|f| {
+                        (f.href(), f.label().to_string(), f == filter)
+                    })))
                     (view_switch())
                 }
                 @if cards.is_empty() {

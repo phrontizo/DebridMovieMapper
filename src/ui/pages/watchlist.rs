@@ -13,7 +13,7 @@ use crate::error::AppError;
 use crate::store::ListSnapshot;
 use crate::titles::ensure_title_within;
 use crate::ui::html::{
-    layout, list_form, place_notice, title_list, view_switch, Nav, Notice, TitleNotice,
+    filter_row, layout, list_form, place_notice, title_list, view_switch, Nav, Notice, TitleNotice,
 };
 use crate::ui::http::{
     card_id, page, read_form, redirect, safe_back, title_of_value, title_value, with_fields, Form,
@@ -21,7 +21,7 @@ use crate::ui::http::{
 };
 use crate::ui::model::{
     in_a_set_sentence, in_group_order, load_library, possessives, short_date, Card, CardStatus,
-    Library, Stage, UNKNOWN_TITLE, UNSPLIT_SET_SENTENCE,
+    FetchState, Library, Stage, UNKNOWN_TITLE, UNSPLIT_SET_SENTENCE,
 };
 use crate::ui::Ctx;
 use crate::users::{user_changes_guard, Role, UserError, UserRecord};
@@ -31,7 +31,7 @@ use crate::watchlist::{
 };
 use dav_server::body::Body;
 use hyper::{Request, Response, StatusCode};
-use maud::html;
+use maud::{html, Markup};
 use tracing::{info, warn};
 
 /// The page.
@@ -281,7 +281,7 @@ where
     };
     let user = match whose_list(&ctx, &form).await {
         Ok(user) => user,
-        Err(why) => return refused(&ctx, why),
+        Err(why) => return refused(&ctx, why, way_back(&form)),
     };
     let title = format!("{} {tmdb_id}", kind(&media_type));
     let value = title_value(&media_type, tmdb_id);
@@ -353,12 +353,14 @@ where
             }
             redirect(&with_fields(back, &NOTICE_FIELDS, &fields))
         }
-        Err(why) => refused(&ctx, why),
+        Err(why) => refused(&ctx, why, way_back(&form)),
     }
 }
 
-/// The link a refused list form offers: back to the page the form came from, which its `back`
-/// names when that is a path on this site, else to the watchlist.
+/// The link a refused list form offers, whether it could not be read or the change was refused:
+/// back to the page the form came from, which its `back` names when [`safe_back`] takes it, as
+/// it does for the redirect after a change that was made, else to the watchlist. So a refusal
+/// under a filter leads back to that filter.
 fn way_back(form: &Form) -> (&str, &'static str) {
     match safe_back(form.get("back"), "") {
         "" => (WATCHLIST, TO_WATCHLIST),
@@ -390,8 +392,8 @@ enum Refused {
     Unreadable,
 }
 
-/// The page that says why a list change was not made.
-fn refused(ctx: &Ctx, why: Refused) -> Response<Body> {
+/// The page that says why a list change was not made, with the link [`way_back`] gives.
+fn refused(ctx: &Ctx, why: Refused, (back, to): (&str, &str)) -> Response<Body> {
     let (status, heading, text) = match why {
         Refused::NotYours => (
             StatusCode::FORBIDDEN,
@@ -425,7 +427,7 @@ fn refused(ctx: &Ctx, why: Refused) -> Response<Body> {
         status,
         Some(&ctx.user),
         heading,
-        html! { (text) " " a href=(WATCHLIST) { (TO_WATCHLIST) } },
+        html! { (text) " " a href=(back) { (to) } },
     )
 }
 
@@ -569,6 +571,93 @@ pub(crate) fn is_watchlist_path(path: &str) -> bool {
     path == WATCHLIST
 }
 
+/// Which titles of the list the page shows: all of them, or those in one state that keeps the
+/// viewer from watching (rules 16 to 22 of the watchlist-fetch-states design).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Show {
+    All,
+    State(FetchState),
+}
+
+impl Show {
+    /// The filters in the order the page draws them: what DMM is at work on, then what waits for
+    /// it, then the two a person may act on.
+    const EVERY: [Show; 5] = [
+        Show::All,
+        Show::State(FetchState::Fetching),
+        Show::State(FetchState::Waiting),
+        Show::State(FetchState::NotFoundYet),
+        Show::State(FetchState::CannotBeFetched),
+    ];
+
+    /// The filter a `show` value names; any other value, or none, shows the whole list.
+    fn from_value(value: Option<&str>) -> Self {
+        Show::EVERY
+            .into_iter()
+            .find(|show| value == Some(show.value()))
+            .unwrap_or(Show::All)
+    }
+
+    fn value(self) -> &'static str {
+        match self {
+            Show::All => "all",
+            Show::State(FetchState::Fetching) => "fetching",
+            Show::State(FetchState::Waiting) => "waiting",
+            Show::State(FetchState::NotFoundYet) => "not-found",
+            Show::State(FetchState::CannotBeFetched) => "cannot-fetch",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Show::All => "All",
+            Show::State(FetchState::Fetching) => "Fetching",
+            Show::State(FetchState::Waiting) => "Waiting",
+            Show::State(FetchState::NotFoundYet) => "Not found yet",
+            Show::State(FetchState::CannotBeFetched) => "Cannot be fetched",
+        }
+    }
+
+    /// The page's address under this filter, which its link leads to and its cards' buttons come
+    /// back to: the page's own for the whole list.
+    fn href(self) -> String {
+        match self {
+            Show::All => WATCHLIST.to_string(),
+            Show::State(_) => format!("{WATCHLIST}?show={}", self.value()),
+        }
+    }
+
+    /// What the page says when the filter holds no title (rule 21): for a state, that nothing on
+    /// the list is in it, then a link to the whole list; for the whole list, that nothing is on
+    /// it, with "Search" a link to the search page.
+    fn empty(self) -> Markup {
+        let state = match self {
+            Show::All => {
+                return html! {
+                    "Nothing is on your list yet. " a href="/ui/search" { "Search" }
+                    " for a film or show to add it."
+                }
+            }
+            Show::State(FetchState::Fetching) => "Nothing on your list is being fetched.",
+            Show::State(FetchState::Waiting) => "Nothing on your list is waiting to be fetched.",
+            Show::State(FetchState::NotFoundYet) => {
+                "DMM has found everything on your list that it searched for."
+            }
+            Show::State(FetchState::CannotBeFetched) => "DMM can fetch everything on your list.",
+        };
+        html! { (state) " " a href=(WATCHLIST) { "Show the whole list." } }
+    }
+
+    /// Whether the filter holds `card`: every card for the whole list, and for a state a card one
+    /// of whose states it is, so a show with episodes in two states is under both (rule 18).
+    fn keeps(self, card: &Card) -> bool {
+        match self {
+            Show::All => true,
+            Show::State(state) => card.states().contains(&state),
+        }
+    }
+}
+
 /// A title that left the user's list, as the page says it.
 struct LeftLine {
     title: (MediaType, u64),
@@ -588,10 +677,18 @@ struct LeftLine {
 /// one and under the heading otherwise, or that the viewer, once an admin, made themselves a user,
 /// which the page says, under the heading, only to a viewer who is not an admin. "Put back" comes
 /// back to the card its title will have.
+///
+/// Under the heading and any notice, a row of filters ([`Show`]) gives "All" and each state a
+/// title of the list is in, or that `show` names, with how many titles it holds; the row is left
+/// out when it would hold "All" alone, and the list's count is said in its place. Under a filter
+/// the page draws the cards it holds as one list in the order the groups give them, with no
+/// heading and no titles that left the list, and each card's buttons come back to the filter.
 pub(crate) async fn handle(ctx: Ctx, query: Option<&str>) -> Response<Body> {
-    let demoted = query
-        .and_then(|q| Form::parse(q.as_bytes()).ok())
+    let fields = query.and_then(|q| Form::parse(q.as_bytes()).ok());
+    let demoted = fields
+        .as_ref()
         .is_some_and(|q| q.get("did") == Some(super::users::DEMOTED));
+    let show = Show::from_value(fields.as_ref().and_then(|q| q.get("show")));
     let library = match load_library(&ctx.app, &ctx.config, &ctx.user, ctx.now).await {
         Ok(library) => library,
         Err(e) => {
@@ -605,6 +702,15 @@ pub(crate) async fn handle(ctx: Ctx, query: Option<&str>) -> Response<Body> {
         }
     };
     let cards = my_cards(&library);
+    let count = cards.len();
+    // A state's filter is drawn when a title is in it or when it is the one chosen (rule 17).
+    let filters: Vec<(Show, usize)> = Show::EVERY
+        .into_iter()
+        .map(|f| (f, cards.iter().filter(|card| f.keeps(card)).count()))
+        .filter(|&(f, n)| f == Show::All || f == show || n > 0)
+        .collect();
+    let cards: Vec<Card> = cards.into_iter().filter(|card| show.keeps(card)).collect();
+    let back = show.href();
     // The notice of a list change stands in its title's card when the page draws one, and under
     // the heading when the change took the card away (finding 42 of the follow-up).
     let (notice, in_card) = if demoted && ctx.user.role == Role::User {
@@ -613,13 +719,25 @@ pub(crate) async fn handle(ctx: Ctx, query: Option<&str>) -> Response<Body> {
         place_notice(list_notice(&ctx, query, &library).await, &cards)
     };
     let in_card = in_card.as_ref();
-    let count = cards.len();
-    let (groups, ungrouped) = if library.progress_read() {
-        (grouped(cards), Vec::new())
-    } else {
-        (Vec::new(), cards)
+    let progress_read = library.progress_read();
+    let shown = cards.len();
+    let (groups, ungrouped) = match show {
+        Show::All if progress_read => (grouped(cards, true), Vec::new()),
+        Show::State(_) if progress_read => (
+            Vec::new(),
+            grouped(cards, false)
+                .into_iter()
+                .flat_map(|(_, group)| group)
+                .collect(),
+        ),
+        _ => (Vec::new(), cards),
     };
-    let left = left_lines(&ctx, &library).await;
+    // Under a filter the section of what left is not drawn (rule 20), and a line at the end counts
+    // its titles and links to the whole list, where "Put back" is.
+    let (left, left_elsewhere) = match show {
+        Show::All => (left_lines(&ctx, &library).await, 0),
+        Show::State(_) => (Vec::new(), left_records(&ctx, &library).len()),
+    };
     page(
         StatusCode::OK,
         layout(
@@ -634,25 +752,42 @@ pub(crate) async fn handle(ctx: Ctx, query: Option<&str>) -> Response<Body> {
                     @if let Some(notice) = &notice {
                         (notice)
                     }
-                    @if count == 0 {
-                        p.dim {
-                            "Nothing is on your list yet. " a href="/ui/search" { "Search" }
-                            " for a film or show to add it."
-                        }
+                    @if count == 0 && show == Show::All {
+                        p.dim { (show.empty()) }
                     } @else {
                         div.toolbar {
-                            span.dim { (count_text(count)) }
-                            (view_switch())
+                            @if filters.len() > 1 {
+                                (filter_row(filters.iter().map(|(f, n)| {
+                                    (f.href(), format!("{} {n}", f.label()), *f == show)
+                                })))
+                            } @else {
+                                span.dim { (count_text(count)) }
+                            }
+                            // A filter that holds no title draws no list to switch.
+                            @if shown > 0 {
+                                (view_switch())
+                            }
+                        }
+                        @if !progress_read {
+                            p.problem { (PROGRESS_UNREAD) }
+                        }
+                        @if shown == 0 {
+                            p.dim { (show.empty()) }
                         }
                         @for (stage, cards) in &groups {
                             section.group {
                                 h2 { (stage.heading()) }
-                                (title_list(cards, WATCHLIST, in_card))
+                                (title_list(cards, &back, in_card))
                             }
                         }
                         @if !ungrouped.is_empty() {
-                            p.problem { (PROGRESS_UNREAD) }
-                            (title_list(&ungrouped, WATCHLIST, in_card))
+                            (title_list(&ungrouped, &back, in_card))
+                        }
+                        @if left_elsewhere > 0 {
+                            p.dim {
+                                (count_text(left_elsewhere)) " left your list in the last 7 days. "
+                                a href=(WATCHLIST) { "Show the whole list." }
+                            }
                         }
                     }
                     @if !left.is_empty() {
@@ -701,10 +836,11 @@ fn my_cards(library: &Library) -> Vec<Card> {
 /// `cards` in the groups of the page: the groups in [`Stage::IN_ORDER`], each in its own order
 /// (`model::in_group_order`, finding 16 of the follow-up), and a group with no card left out. A
 /// card's group is the one its progress gives (`model::progress`), from the facts its progress
-/// line says. On this page a card whose line is the words of its group's heading has no line,
-/// since the heading says it, and a card the user keeps forever under "Watched" says why it stays
-/// ([`KEPT`]), unless its own line already says it is kept forever.
-fn grouped(cards: Vec<Card>) -> Vec<(Stage, Vec<Card>)> {
+/// line says. When `headed`, the page draws each group under its heading, so a card whose line is
+/// the words of that heading has no line; under a filter, which draws no heading, the line stays.
+/// A card the user keeps forever under "Watched" says why it stays ([`KEPT`]), unless its own line
+/// already says it is kept forever.
+fn grouped(cards: Vec<Card>, headed: bool) -> Vec<(Stage, Vec<Card>)> {
     let mut groups: Vec<(Stage, Vec<Card>)> =
         Stage::IN_ORDER.iter().map(|s| (*s, Vec::new())).collect();
     for mut card in cards {
@@ -714,10 +850,11 @@ fn grouped(cards: Vec<Card>) -> Vec<(Stage, Vec<Card>)> {
             .progress
             .as_ref()
             .map_or(Stage::NotStarted, |p| p.stage);
-        if card
-            .progress
-            .as_ref()
-            .is_some_and(|p| p.text == stage.heading())
+        if headed
+            && card
+                .progress
+                .as_ref()
+                .is_some_and(|p| p.text == stage.heading())
         {
             card.progress = None;
         }
@@ -738,29 +875,39 @@ fn grouped(cards: Vec<Card>) -> Vec<(Stage, Vec<Card>)> {
     groups
 }
 
-/// The titles that left the signed-in user's list in the last seven days, newest first: why each
-/// left, and what happens to it now.
-async fn left_lines(ctx: &Ctx, library: &Library) -> Vec<LeftLine> {
+/// The records of the titles "Left your list in the last 7 days" shows, newest first: those that
+/// left the signed-in user's list in the last seven days and are not back on it since. A filtered
+/// page counts them from here too, so its count is the section's.
+fn left_records<'a>(ctx: &Ctx, library: &'a Library) -> Vec<&'a LeftRecord> {
     let since = ctx.now.saturating_sub(LEFT_SHOWN_SECS);
     let mut left: Vec<&LeftRecord> = library
         .lists()
         .left
         .iter()
         .filter(|l| l.user_id == ctx.user.id && l.left_at >= since)
+        // Back on the list since, so it is among the entries.
+        .filter(|l| {
+            !library
+                .card((l.media_type.clone(), l.tmdb_id))
+                .is_some_and(|c| c.on_my_list)
+        })
         .collect();
     left.sort_by(|a, b| {
         b.left_at
             .cmp(&a.left_at)
             .then_with(|| (&a.media_type, a.tmdb_id).cmp(&(&b.media_type, b.tmdb_id)))
     });
+    left
+}
+
+/// The titles that left the signed-in user's list in the last seven days, newest first: why each
+/// left, and what happens to it now.
+async fn left_lines(ctx: &Ctx, library: &Library) -> Vec<LeftLine> {
+    let left = left_records(ctx, library);
     let mut lines = Vec::with_capacity(left.len());
     for l in left {
         let title = (l.media_type.clone(), l.tmdb_id);
         let card = library.card(title.clone());
-        // Back on the list since, so it is among the entries.
-        if card.as_ref().is_some_and(|c| c.on_my_list) {
-            continue;
-        }
         let day = short_date(l.left_at);
         let why = match l.reason {
             LeftReason::Removed => format!("You removed it on {day}."),
@@ -2342,7 +2489,12 @@ mod tests {
             body.contains(r#"<main><div class="watchlist"><h1>My watchlist</h1>"#),
             "{body}"
         );
-        assert!(body.contains("3 titles"), "{body}");
+        // Charlie waits to be fetched, so the row of filters is drawn, and "All" says the count
+        // (rule 16 of the watchlist-fetch-states design).
+        assert!(
+            body.contains(r#"href="/ui/watchlist" aria-current="true">All 3</a>"#),
+            "{body}"
+        );
         assert!(
             body.contains(r#"<a class="current" href="/ui/watchlist" aria-current="page">"#),
             "{body}"
@@ -2706,7 +2858,12 @@ mod tests {
             4
         );
         assert_eq!(body.matches(r#"class="view-switch""#).count(), 1);
-        assert!(body.contains("13 titles"), "{body}");
+        // A title here waits to be fetched, so the row of filters is drawn, and "All" says the
+        // count (rule 16 of the watchlist-fetch-states design).
+        assert!(
+            body.contains(r#"href="/ui/watchlist" aria-current="true">All 13</a>"#),
+            "{body}"
+        );
         assert_wording(&body);
 
         // A group with nothing in it is not drawn.
@@ -3021,6 +3178,522 @@ mod tests {
         );
         assert!(!body.contains("your list"), "{body}");
         assert_wording(&body);
+    }
+
+    // ── the filters ───────────────────────────────────────────────────────────
+
+    impl Fixture {
+        /// The page at `path`, as Sam sees it.
+        async fn page_at(&self, path: &str) -> String {
+            let resp = self.ui.handle(signed(get(path), &self.token)).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+            body_text(resp).await
+        }
+    }
+
+    /// Put the films `films`, each an id and a name, on Sam's list, none kept.
+    async fn sams_films(f: &Fixture, films: &[(u64, &str)]) {
+        for (id, name) in films {
+            named(&f.store, MediaType::Movie, *id, name, None).await;
+            list(&f.store, &f.sam, MediaType::Movie, *id, false).await;
+        }
+    }
+
+    /// Two plain films the library holds, Alpha and Bravo, on Sam's list.
+    async fn two_plain(f: &Fixture) {
+        sams_films(f, &[(1, "Alpha"), (2, "Bravo")]).await;
+        hold(&f.store, MediaType::Movie, 1).await;
+        hold(&f.store, MediaType::Movie, 2).await;
+    }
+
+    /// Delta, a film on Sam's list the library holds no copy of and no run has tried, waits.
+    async fn delta_waiting(f: &Fixture) {
+        sams_films(f, &[(4, "Delta")]).await;
+    }
+
+    /// Sam's list with [`two_plain`] and a film in each state: Charlie being fetched, Delta
+    /// waiting, Echo not found yet and Foxtrot that cannot be fetched.
+    async fn one_in_each_state(f: &Fixture) {
+        use crate::store::OwnedStatus;
+        use crate::ui::model::test_support::{hash, record};
+        let s = &f.store;
+        let yesterday = crate::now_unix_secs() - 86_400;
+        two_plain(f).await;
+        delta_waiting(f).await;
+        sams_films(f, &[(3, "Charlie"), (5, "Echo"), (6, "Foxtrot")]).await;
+        s.put_owned(hash(3), record(MediaType::Movie, 3, OwnedStatus::Pending))
+            .await
+            .unwrap();
+        s.record_fetch_miss(movie_slot(5), yesterday).await.unwrap();
+        s.record_no_imdb_id(movie_slot(6), yesterday).await.unwrap();
+    }
+
+    /// The row of filters on `body`, as it is drawn; `None` when the page draws none.
+    fn filters_of(body: &str) -> Option<&str> {
+        let at = body.find(r#"<nav class="filters""#)?;
+        Some(&body[at..at + body[at..].find("</nav>").unwrap() + "</nav>".len()])
+    }
+
+    /// The names on the cards of `body`, in order.
+    fn names_of(body: &str) -> Vec<String> {
+        body.split(r#"<h3 class="name">"#)
+            .skip(1)
+            .map(|h3| {
+                let link = h3.split("</a>").next().unwrap();
+                let text = &link[link.find('>').unwrap() + 1..];
+                text.split(r#" <span class="year">"#)
+                    .next()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// Rules 16 and 17 of the watchlist-fetch-states design: under the heading, a row of filters,
+    /// "All" and then a filter for each state a title of the list is in, in the order "Fetching",
+    /// "Waiting", "Not found yet" and "Cannot be fetched", each saying how many titles it holds,
+    /// and "All" marked as the one chosen. The row says the list's count, so the page does not say
+    /// it again.
+    #[tokio::test]
+    async fn my_watchlist_draws_a_filter_for_each_state_with_its_count() {
+        let f = fixture().await;
+        one_in_each_state(&f).await;
+        let body = f.page_at("/ui/watchlist").await;
+        assert_eq!(
+            filters_of(&body),
+            Some(concat!(
+                r#"<nav class="filters" aria-label="Filter">"#,
+                r#"<a class="pill on" href="/ui/watchlist" aria-current="true">All 6</a>"#,
+                r#"<a class="pill" href="/ui/watchlist?show=fetching">Fetching 1</a>"#,
+                r#"<a class="pill" href="/ui/watchlist?show=waiting">Waiting 1</a>"#,
+                r#"<a class="pill" href="/ui/watchlist?show=not-found">Not found yet 1</a>"#,
+                r#"<a class="pill" href="/ui/watchlist?show=cannot-fetch">Cannot be fetched 1</a>"#,
+                "</nav>",
+            )),
+            "{body}"
+        );
+        let heading = body.find("<h1>My watchlist</h1>").unwrap();
+        let row = body.find(r#"<nav class="filters""#).unwrap();
+        assert!(heading < row, "{body}");
+        assert!(row < body.find(r#"<section class="group">"#).unwrap());
+        assert!(!body.contains("6 titles"), "{body}");
+        assert_eq!(
+            groups(&body),
+            want(&[(
+                "Not started",
+                &["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot"]
+            )])
+        );
+        assert_wording(&body);
+    }
+
+    /// Rule 17: a list with no title in any state draws no row of filters, and says its count; a
+    /// list with a waiting title and no other state draws "All" and "Waiting" alone.
+    #[tokio::test]
+    async fn a_filter_is_drawn_only_for_a_state_the_list_has_a_title_in() {
+        let f = fixture().await;
+        two_plain(&f).await;
+        let body = f.page_at("/ui/watchlist").await;
+        assert_eq!(filters_of(&body), None, "{body}");
+        assert!(body.contains("2 titles"), "{body}");
+
+        delta_waiting(&f).await;
+        let body = f.page_at("/ui/watchlist").await;
+        assert_eq!(
+            filters_of(&body),
+            Some(concat!(
+                r#"<nav class="filters" aria-label="Filter">"#,
+                r#"<a class="pill on" href="/ui/watchlist" aria-current="true">All 3</a>"#,
+                r#"<a class="pill" href="/ui/watchlist?show=waiting">Waiting 1</a>"#,
+                "</nav>",
+            )),
+            "{body}"
+        );
+        assert_wording(&body);
+    }
+
+    /// Rules 19 and 20: under a filter the page draws only the cards it holds, as one list with no
+    /// group heading, in the order they have on the whole page, the groups in their order, and
+    /// leaves out "Left your list in the last 7 days". The filter is marked as the one chosen, and
+    /// each card's buttons come back to it. With no heading above them, the cards keep the
+    /// progress line a heading would have said: Able, kept and watched, the library holds no copy
+    /// of, and its card says "Watched" and why it stays.
+    #[tokio::test]
+    async fn under_a_filter_the_page_draws_its_cards_alone_in_the_pages_order() {
+        let f = fixture().await;
+        let s = &f.store;
+        one_in_each_state(&f).await;
+        named(s, MediaType::Movie, 7, "Able", None).await;
+        list(s, &f.sam, MediaType::Movie, 7, true).await;
+        played(s, &f.sam, MediaType::Movie, 7, &[(0, 0)], 1_000).await;
+        // Golf left Sam's list yesterday, so the whole page lists it under the titles that left.
+        sams_films(&f, &[(8, "Golf")]).await;
+        f.post("/ui/list/remove", "media_type=m&tmdb_id=8").await;
+        let whole = f.page_at("/ui/watchlist").await;
+        assert_eq!(
+            groups(&whole),
+            want(&[
+                (
+                    "Not started",
+                    &["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot"]
+                ),
+                ("Watched", &["Able"]),
+            ])
+        );
+        assert!(whole.contains("Left your list in the last 7 days"));
+
+        let body = f.page_at("/ui/watchlist?show=waiting").await;
+        // In the page's order, where Delta's group comes before Able's, and not by name.
+        assert_eq!(names_of(&body), ["Delta", "Able"], "{body}");
+        assert!(!body.contains("<h2>"), "{body}");
+        assert!(!body.contains(r#"<section class="group">"#), "{body}");
+        assert!(!body.contains("Left your list"), "{body}");
+        assert!(!body.contains("Golf"), "{body}");
+        assert_eq!(
+            body.matches(r#"class="titles grid" data-back="/ui/watchlist?show=waiting""#)
+                .count(),
+            1,
+            "{body}"
+        );
+        let row = filters_of(&body).unwrap();
+        assert!(
+            row.contains(r#"<a class="pill on" href="/ui/watchlist?show=waiting" aria-current="true">Waiting 2</a>"#),
+            "{row}"
+        );
+        assert!(
+            row.contains(r#"<a class="pill" href="/ui/watchlist">All 7</a>"#),
+            "{row}"
+        );
+        let able = card_of(&body, "Able");
+        assert!(
+            able.contains(r#"<p class="progress">Watched</p>"#),
+            "{able}"
+        );
+        assert!(able.contains(KEPT), "{able}");
+        assert_wording(&body);
+    }
+
+    /// Rule 18: a show with one episode not found yet and another waiting is counted under both
+    /// filters and drawn under each.
+    #[tokio::test]
+    async fn a_show_with_episodes_in_two_states_is_under_both_filters() {
+        use crate::store::{episode_plan, OwnedStatus};
+        use crate::torrents::TitleCopy;
+        use crate::ui::model::test_support::{hash, info, record};
+        let f = fixture().await;
+        let s = &f.store;
+        delta_waiting(&f).await;
+        // Hotel: the library holds its first season, and the monitor planned two episodes of the
+        // second, of which a search missed the first.
+        named(s, MediaType::Show, 9, "Hotel", None).await;
+        let season_one: Vec<(u32, u32)> = (1..=6).map(|e| (1, e)).collect();
+        let copy = TitleCopy {
+            provides: season_one,
+            ..record(MediaType::Show, 9, OwnedStatus::Verified)
+        };
+        s.put_owned(hash(9), copy).await.unwrap();
+        s.put_infos(vec![(format!("id-{}", hash(9)), info(&hash(9), "pack"))])
+            .await
+            .unwrap();
+        list(s, &f.sam, MediaType::Show, 9, false).await;
+        s.put_episode_plan(9, episode_plan(&[(2, 1), (2, 2)], 50))
+            .await
+            .unwrap();
+        s.record_fetch_miss(episode_slot(9, 2, 1), 40)
+            .await
+            .unwrap();
+
+        let body = f.page_at("/ui/watchlist").await;
+        assert_eq!(
+            filters_of(&body),
+            Some(concat!(
+                r#"<nav class="filters" aria-label="Filter">"#,
+                r#"<a class="pill on" href="/ui/watchlist" aria-current="true">All 2</a>"#,
+                r#"<a class="pill" href="/ui/watchlist?show=waiting">Waiting 2</a>"#,
+                r#"<a class="pill" href="/ui/watchlist?show=not-found">Not found yet 1</a>"#,
+                "</nav>",
+            )),
+            "{body}"
+        );
+        let waiting = f.page_at("/ui/watchlist?show=waiting").await;
+        assert_eq!(names_of(&waiting), ["Delta", "Hotel"], "{waiting}");
+        let not_found = f.page_at("/ui/watchlist?show=not-found").await;
+        assert_eq!(names_of(&not_found), ["Hotel"], "{not_found}");
+        assert!(
+            card_of(&not_found, "Hotel")
+                .contains("S02E01 not found yet, S02E02 waiting to be fetched. DMM keeps looking."),
+            "{not_found}"
+        );
+        assert_wording(&not_found);
+    }
+
+    /// Rules 17 and 21: a filter named in the address that holds no title is still drawn, with
+    /// its count of 0, and the page says so in a sentence of its own and links to the whole list.
+    #[tokio::test]
+    async fn a_chosen_filter_with_no_title_says_so_and_links_to_the_whole_list() {
+        let f = fixture().await;
+        two_plain(&f).await;
+        delta_waiting(&f).await;
+        let body = f.page_at("/ui/watchlist?show=fetching").await;
+        assert_eq!(
+            filters_of(&body),
+            Some(concat!(
+                r#"<nav class="filters" aria-label="Filter">"#,
+                r#"<a class="pill" href="/ui/watchlist">All 3</a>"#,
+                r#"<a class="pill on" href="/ui/watchlist?show=fetching" aria-current="true">Fetching 0</a>"#,
+                r#"<a class="pill" href="/ui/watchlist?show=waiting">Waiting 1</a>"#,
+                "</nav>",
+            )),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#"<p class="dim">Nothing on your list is being fetched. <a href="/ui/watchlist">Show the whole list.</a></p>"#),
+            "{body}"
+        );
+        assert!(!body.contains("titles grid"), "{body}");
+        // With no list on the page, "Grid" and "Rows" would switch nothing, so they are not drawn
+        // (the browser suite's walk of every control, finding 12).
+        assert!(!body.contains(r#"class="view-switch""#), "{body}");
+        assert_wording(&body);
+
+        // Each filter's own sentence, on a list of plain films.
+        let plain = fixture().await;
+        two_plain(&plain).await;
+        for (value, sentence) in [
+            ("fetching", "Nothing on your list is being fetched."),
+            ("waiting", "Nothing on your list is waiting to be fetched."),
+            (
+                "not-found",
+                "DMM has found everything on your list that it searched for.",
+            ),
+            ("cannot-fetch", "DMM can fetch everything on your list."),
+        ] {
+            let body = plain.page_at(&format!("/ui/watchlist?show={value}")).await;
+            assert!(
+                body.contains(&format!(
+                    r#"<p class="dim">{sentence} <a href="/ui/watchlist">Show the whole list.</a></p>"#
+                )),
+                "{value}: {body}"
+            );
+            assert_eq!(names_of(&body), Vec::<String>::new(), "{value}: {body}");
+            assert_wording(&body);
+        }
+    }
+
+    /// A `show` value the page does not know draws the whole list, with "All" chosen.
+    #[tokio::test]
+    async fn a_filter_the_page_does_not_know_draws_the_whole_list() {
+        let f = fixture().await;
+        one_in_each_state(&f).await;
+        let whole = f.page_at("/ui/watchlist").await;
+        for path in ["/ui/watchlist?show=nonsense", "/ui/watchlist?show=all"] {
+            let body = f.page_at(path).await;
+            assert_eq!(groups(&body), groups(&whole), "{path}");
+            assert_eq!(filters_of(&body), filters_of(&whole), "{path}");
+        }
+    }
+
+    /// Rule 19 and the review's focus: a removal made under a filter comes back to that filter,
+    /// with its notice under the heading, above the row, since the card is gone; the filter it
+    /// left empty is still drawn, says so, and links to the whole list.
+    #[tokio::test]
+    async fn a_removal_made_under_a_filter_comes_back_to_it_with_its_notice() {
+        let f = fixture().await;
+        two_plain(&f).await;
+        delta_waiting(&f).await;
+        let body = f.page_at("/ui/watchlist?show=waiting").await;
+        let back = "/ui/watchlist?show=waiting#card-m-4";
+        let delta = card_of(&body, "Delta");
+        assert!(
+            delta.contains(&format!(
+                r#"<input type="hidden" name="back" value="{back}">"#
+            )),
+            "{delta}"
+        );
+
+        let form = format!(
+            "media_type=m&tmdb_id=4&back={}",
+            form_urlencoded::byte_serialize(back.as_bytes()).collect::<String>()
+        );
+        let resp = f.post("/ui/list/remove", &form).await;
+        let to = location(&resp).to_string();
+        assert_eq!(
+            to,
+            "/ui/watchlist?show=waiting&did=removed&title=m.4#card-m-4"
+        );
+        let body = f.page_at(&to).await;
+        assert_eq!(notices(&body), [(true, "Delta is off your list.".into())]);
+        let notice = body.find("Delta is off your list.").unwrap();
+        assert!(body.find("<h1>My watchlist</h1>").unwrap() < notice);
+        assert!(
+            notice < body.find(r#"<nav class="filters""#).unwrap(),
+            "{body}"
+        );
+        assert!(
+            filters_of(&body).unwrap().contains(
+                r#"<a class="pill on" href="/ui/watchlist?show=waiting" aria-current="true">Waiting 0</a>"#
+            ),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#"<p class="dim">Nothing on your list is waiting to be fetched. <a href="/ui/watchlist">Show the whole list.</a></p>"#),
+            "{body}"
+        );
+        assert_wording(&body);
+    }
+
+    /// Rule 22: when Sam's progress cannot be read, the page draws one list, and a filter narrows
+    /// it, under the same sentence.
+    #[tokio::test]
+    async fn a_filter_narrows_the_one_list_when_the_progress_cannot_be_read() {
+        let f = fixture().await;
+        one_in_each_state(&f).await;
+        f.store
+            .put_raw_watch_row(&f.sam.id, MediaType::Movie, 3, b"from a later build");
+        let body = f.page_at("/ui/watchlist?show=waiting").await;
+        assert!(
+            body.contains(r#"<p class="problem">Your progress could not be read just now.</p>"#),
+            "{body}"
+        );
+        assert_eq!(names_of(&body), ["Delta"], "{body}");
+        assert!(!body.contains("<h2>"), "{body}");
+        assert!(
+            filters_of(&body).unwrap().contains(
+                r#"<a class="pill on" href="/ui/watchlist?show=waiting" aria-current="true">Waiting 1</a>"#
+            ),
+            "{body}"
+        );
+        assert_wording(&body);
+    }
+
+    /// Sam's film `id`, named `name`, on his list and then removed `days` ago.
+    async fn sam_removed(f: &Fixture, id: u64, name: &str, days: u64) {
+        sams_films(f, &[(id, name)]).await;
+        let change = ListChange::Remove {
+            user_id: f.sam.id.clone(),
+            media_type: MediaType::Movie,
+            tmdb_id: id,
+            reason: LeftReason::Removed,
+        };
+        let at = crate::now_unix_secs() - days * 86_400;
+        f.store.apply_list_changes(vec![change], at).await.unwrap();
+    }
+
+    /// The line a filtered page ends with when `n` titles left Sam's list in the last seven days.
+    fn left_since(n: &str) -> String {
+        format!(
+            r#"<p class="dim">{n} left your list in the last 7 days. <a href="/ui/watchlist">Show the whole list.</a></p>"#
+        )
+    }
+
+    /// Rule 20 and the controller's ruling on M3 of task 8's review: under a filter, which leaves
+    /// out "Left your list in the last 7 days", the page ends with a line that counts the titles
+    /// that section holds on the whole list and links to it, so a title removed under a filter
+    /// can still be put back. A title that left eight days ago, or that is back on the list, is not
+    /// in the section, so it is not counted.
+    #[tokio::test]
+    async fn under_a_filter_the_titles_that_left_are_counted_and_linked() {
+        let f = fixture().await;
+        one_in_each_state(&f).await;
+        sam_removed(&f, 7, "Golf", 1).await;
+        sam_removed(&f, 8, "Hotel", 8).await;
+        sam_removed(&f, 9, "India", 2).await;
+        list(&f.store, &f.sam, MediaType::Movie, 9, false).await;
+        let body = f.page_at("/ui/watchlist?show=waiting").await;
+        assert!(body.contains(&left_since("1 title")), "{body}");
+        // At the end of the page, after the cards.
+        assert!(
+            body.find(&left_since("1 title")).unwrap() > body.rfind("</article>").unwrap(),
+            "{body}"
+        );
+        assert!(!body.contains("<h2>"), "{body}");
+        assert_wording(&body);
+
+        sam_removed(&f, 10, "Juliett", 3).await;
+        let body = f.page_at("/ui/watchlist?show=waiting").await;
+        assert!(body.contains(&left_since("2 titles")), "{body}");
+        assert_eq!(body.matches("left your list").count(), 1, "{body}");
+
+        // Charlie, the one film being fetched, leaves too: "Fetching", chosen, holds no title, says
+        // so, then counts what left.
+        let charlie = ListChange::Remove {
+            user_id: f.sam.id.clone(),
+            media_type: MediaType::Movie,
+            tmdb_id: 3,
+            reason: LeftReason::Removed,
+        };
+        f.store
+            .apply_list_changes(vec![charlie], crate::now_unix_secs())
+            .await
+            .unwrap();
+        let body = f.page_at("/ui/watchlist?show=fetching").await;
+        let empty = body
+            .find("Nothing on your list is being fetched.")
+            .unwrap_or_else(|| panic!("{body}"));
+        let line = body
+            .find(&left_since("3 titles"))
+            .unwrap_or_else(|| panic!("{body}"));
+        assert!(empty < line, "{body}");
+        assert_wording(&body);
+    }
+
+    /// Under a filter with nothing that left in the last seven days, and on the whole list, which
+    /// shows the section itself, the page draws no such line.
+    #[tokio::test]
+    async fn the_line_of_what_left_is_drawn_only_under_a_filter_and_only_when_a_title_left() {
+        let f = fixture().await;
+        one_in_each_state(&f).await;
+        sam_removed(&f, 8, "Hotel", 8).await;
+        let body = f.page_at("/ui/watchlist?show=waiting").await;
+        assert!(!body.contains("left your list"), "{body}");
+        let body = f.page_at("/ui/watchlist?show=fetching").await;
+        assert!(!body.contains("left your list"), "{body}");
+
+        sam_removed(&f, 7, "Golf", 1).await;
+        let whole = f.page_at("/ui/watchlist").await;
+        assert!(
+            whole.contains("<h2>Left your list in the last 7 days</h2>"),
+            "{whole}"
+        );
+        assert!(!whole.contains("title left your list"), "{whole}");
+        assert!(!whole.contains("titles left your list"), "{whole}");
+    }
+
+    /// The page that refuses a list change leads back to the page the form came from, as one that
+    /// cannot be read does, through the same check of `back`: a refusal under a filter keeps it.
+    #[tokio::test]
+    async fn a_refused_list_change_leads_back_to_the_page_it_came_from() {
+        let f = fixture().await;
+        let jo = person(&f.store, "Jo", Role::User).await;
+        let jo_token = session(&f.store, &jo).await;
+        named(&f.store, MediaType::Movie, 1, "Alpha", None).await;
+        list(&f.store, &f.sam, MediaType::Movie, 1, false).await;
+        let sam = &f.sam.id;
+        for (back, href, words) in [
+            (
+                "%2Fui%2Fwatchlist%3Fshow%3Dwaiting",
+                "/ui/watchlist?show=waiting",
+                "Back to the page you came from.",
+            ),
+            (
+                "https%3A%2F%2Fevil.example",
+                "/ui/watchlist",
+                "Go to your watchlist.",
+            ),
+            ("", "/ui/watchlist", "Go to your watchlist."),
+        ] {
+            let form = format!("media_type=m&tmdb_id=1&user_id={sam}&back={back}");
+            let resp = f.post_as(&jo_token, "/ui/list/remove", &form).await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{back}");
+            let body = body_text(resp).await;
+            assert!(
+                body.contains(&format!(
+                    r#"<p>Only an admin can change another user's list. <a href="{href}">{words}</a></p>"#
+                )),
+                "{back}: {body}"
+            );
+            assert!(!body.contains("evil"), "{back}: {body}");
+        }
     }
 
     #[tokio::test]

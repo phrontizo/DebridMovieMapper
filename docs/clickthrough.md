@@ -15,7 +15,7 @@ Each table is a page and each row a control.
 "Result" says whether the press did what its words promise, by the check the walk makes for it, whether it was refused for a reason the page gives, or whether it failed.
 A link that leaves the pages is listed with where it leads, and not followed.
 
-46 pages, 698 controls on them, 404 presses.
+47 pages, 723 controls on them, 420 presses.
 
 ## signin
 
@@ -164,11 +164,15 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 
 ## watchlist
 
-In the `household` scenario, signed in as the admin: 56 controls, 47 controls pressed here.
+In the `household` scenario, signed in as the admin: 60 controls, 51 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
+| Link "All 11" | GET /ui/watchlist | 200 | /ui/watchlist | "My watchlist" | Done: shows the page it names |
+| Link "Fetching 1" | GET /ui/watchlist?show=fetching | 200 | /ui/watchlist?show=fetching | "My watchlist" | Done: shows the page it names |
+| Link "Not found yet 1" | GET /ui/watchlist?show=not-found | 200 | /ui/watchlist?show=not-found | "My watchlist" | Done: shows the page it names |
+| Link "Cannot be fetched 1" | GET /ui/watchlist?show=cannot-fetch | 200 | /ui/watchlist?show=cannot-fetch | "My watchlist" | Done: shows the page it names |
 | Button "Grid" | nothing |  | /ui/watchlist | "My watchlist" | Done: shows the titles in its view |
 | Button "Rows" | nothing |  | /ui/watchlist | "My watchlist" | Done: shows the titles in its view |
 | Link "Slow Rivers Kept" (Slow Rivers (2022), hidden from a screen reader) | GET /ui/title/s/202 | 200 | /ui/title/s/202 | "Slow Rivers (2022)" | Done: shows the page it names |
@@ -216,6 +220,21 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Keep forever" (Harbour Lights (2014)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=s.201#card-s-201 | "My watchlist"; notice: "Harbour Lights is kept forever." | Done: says the title is kept forever |
 | Button "Remove" (Harbour Lights (2014)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=s.201#card-s-201 | "My watchlist"; notice: "Harbour Lights is off your list." | Done: says the title is off the list |
 | Button "Put back" (Northern Lights You removed it on {date}. It is on no list…) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=back&title=m.102#card-m-102 | "My watchlist"; notice: "Northern Lights is back on your list." | Done: says the title is on the list |
+
+## watchlist-waiting
+
+In the `household` scenario, signed in as the admin: 16 controls, 7 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
+
+| Control | Sent | Answer | Ended on | The page there | Result |
+|---|---|---|---|---|---|
+| Link "All 11" | GET /ui/watchlist | 200 | /ui/watchlist | "My watchlist" | Done: shows the page it names |
+| Link "Fetching 1" | GET /ui/watchlist?show=fetching | 200 | /ui/watchlist?show=fetching | "My watchlist" | Done: shows the page it names |
+| Link "Waiting 0" | GET /ui/watchlist?show=waiting | 200 | /ui/watchlist?show=waiting | "My watchlist" | Done: shows the page it names |
+| Link "Not found yet 1" | GET /ui/watchlist?show=not-found | 200 | /ui/watchlist?show=not-found | "My watchlist" | Done: shows the page it names |
+| Link "Cannot be fetched 1" | GET /ui/watchlist?show=cannot-fetch | 200 | /ui/watchlist?show=cannot-fetch | "My watchlist" | Done: shows the page it names |
+| Link "Show the whole list." | GET /ui/watchlist | 200 | /ui/watchlist | "My watchlist" | Done: shows the page it names |
+| Link "Show the whole list." | GET /ui/watchlist | 200 | /ui/watchlist | "My watchlist" | Done: shows the page it names |
 
 ## search
 
@@ -649,7 +668,7 @@ Its frame, the navigation with "Sign out" and the footer, is pressed here for ev
 
 ## watchlist-member
 
-In the `household` scenario, signed in as the member: 40 controls, 40 controls pressed here.
+In the `household` scenario, signed in as the member: 45 controls, 45 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is pressed here for every page of this scenario and person, which draw the same 6 controls.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
@@ -659,6 +678,11 @@ Its frame, the navigation with "Sign out" and the footer, is pressed here for ev
 | Link "Search" (navigation) | GET /ui/search | 200 | /ui/search | "Search" | Done: shows the page it names |
 | Button "Menu" (navigation) | nothing |  | /ui/watchlist | "My watchlist" | Done: opens what else the bar holds |
 | Button "Sign out" (navigation) | POST /ui/signout | 303, 200 | /ui/signin | "Sign in" | Done: signs out |
+| Link "All 8" | GET /ui/watchlist | 200 | /ui/watchlist | "My watchlist" | Done: shows the page it names |
+| Link "Fetching 1" | GET /ui/watchlist?show=fetching | 200 | /ui/watchlist?show=fetching | "My watchlist" | Done: shows the page it names |
+| Link "Waiting 2" | GET /ui/watchlist?show=waiting | 200 | /ui/watchlist?show=waiting | "My watchlist" | Done: shows the page it names |
+| Link "Not found yet 1" | GET /ui/watchlist?show=not-found | 200 | /ui/watchlist?show=not-found | "My watchlist" | Done: shows the page it names |
+| Link "Cannot be fetched 2" | GET /ui/watchlist?show=cannot-fetch | 200 | /ui/watchlist?show=cannot-fetch | "My watchlist" | Done: shows the page it names |
 | Button "Grid" | nothing |  | /ui/watchlist | "My watchlist" | Done: shows the titles in its view |
 | Button "Rows" | nothing |  | /ui/watchlist | "My watchlist" | Done: shows the titles in its view |
 | Link "Paper Kites Waiting" (Paper Kites (2021), hidden from a screen reader) | GET /ui/title/m/103 | 200 | /ui/title/m/103 | "Paper Kites (2021)" | Done: shows the page it names |

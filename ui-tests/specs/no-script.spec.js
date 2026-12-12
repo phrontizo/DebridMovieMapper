@@ -1,6 +1,7 @@
 // With JavaScript off: the pages load, a form posts and redirects, every form that waits on another
 // service (finding 6 of the audit) posts and redirects as before, the Grid and Rows switch is
-// absent, and the availability link works as a plain link.
+// absent, My watchlist's filters work as plain links, and the availability link works as a plain
+// link.
 import { test, expect } from '@playwright/test';
 import { at, scenario, signIn, start } from '../lib/scenario.js';
 import { walkSetup } from '../lib/setup.js';
@@ -8,6 +9,11 @@ import { walkSetup } from '../lib/setup.js';
 const s = scenario(test, 'household');
 
 test.use({ javaScriptEnabled: false });
+
+/** `text` as a regular expression that matches it as it is, whatever characters it holds. */
+function literally(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
 /**
  * What the request `send` makes to `path` with `method` is answered with: its status and where it
@@ -207,7 +213,7 @@ test('a form posts and redirects', async ({ page, context }) => {
   const name = s.titles.in_a_set.name;
   await page.goto(at(s, '/ui/library'));
   const card = page.locator('article.card').filter({
-    has: page.getByRole('heading', { name: new RegExp(`^${name}\\b`) }),
+    has: page.getByRole('heading', { name: new RegExp(`^${literally(name)}\\b`) }),
   });
   const posted = page.waitForResponse((r) => r.request().method() === 'POST');
   await card.getByRole('button', { name: 'Add to my list' }).click();
@@ -222,6 +228,45 @@ test('a form posts and redirects', async ({ page, context }) => {
   await expect(card.getByRole('status')).toHaveText(`${name} is on your list.`);
   await expect(page.getByRole('status')).toHaveCount(1);
   await expect(card.getByRole('button', { name: 'Remove' })).toBeVisible();
+});
+
+test("My watchlist's filters work as plain links, and a removal under one comes back to it", async ({ page, context }) => {
+  // A household of its own, since the test changes a list the file's other tests share.
+  const h = await start('household');
+  await signIn(context, h, 'member');
+  await page.goto(at(h, '/ui/watchlist'));
+  const row = page.getByRole('navigation', { name: 'Filter' });
+  const all = await page.locator('article.card').count();
+  const waiting = row.getByRole('link', { name: /^Waiting \d+$/ });
+  const count = Number((await waiting.textContent()).match(/\d+$/)[0]);
+  expect(count).toBeGreaterThan(0);
+  await waiting.click();
+  await expect(page).toHaveURL(at(h, '/ui/watchlist?show=waiting'));
+  await expect(row.locator('[aria-current="true"]')).toHaveText(`Waiting ${count}`);
+  await expect(page.locator('article.card')).toHaveCount(count);
+
+  // "Remove" on the film that waits comes back to the filter, with the notice under the heading,
+  // since its card is gone (rule 19 of the watchlist-fetch-states design).
+  const title = h.titles.waiting;
+  const card = page.locator('article.card').filter({
+    has: page.getByRole('heading', { name: new RegExp(`^${literally(title.name)}\\b`) }),
+  });
+  const removed = await answer(page, 'POST', '/ui/list/remove', () => card.getByRole('button', { name: 'Remove' }).click());
+  const value = title.path.replace(/^\/ui\/title\/([ms])\/(\d+)$/, '$1.$2');
+  const id = title.path.replace(/^\/ui\/title\/([ms])\/(\d+)$/, 'card-$1-$2');
+  expect(removed).toEqual({ status: 303, location: `/ui/watchlist?show=waiting&did=removed&title=${value}#${id}` });
+  await expect(page.getByRole('status')).toHaveText(`${title.name} is off your list.`);
+  await expect(row.locator('[aria-current="true"]')).toHaveText(`Waiting ${count - 1}`);
+  await expect(page.locator('article.card')).toHaveCount(count - 1);
+
+  // The page ends with a line that counts what left the list, the film just removed among them,
+  // and leads to the whole list, where "Left your list in the last 7 days" holds it.
+  const line = page.locator('p', { hasText: /^\d+ titles? left your list in the last 7 days\./ });
+  await expect(line).toHaveCount(1);
+  await line.getByRole('link', { name: 'Show the whole list.' }).click();
+  await expect(page).toHaveURL(at(h, '/ui/watchlist'));
+  await expect(page.locator('article.card')).toHaveCount(all - 1);
+  await expect(page.locator('section.left')).toContainText(title.name);
 });
 
 test('the availability link works as a plain link', async ({ page, context }) => {

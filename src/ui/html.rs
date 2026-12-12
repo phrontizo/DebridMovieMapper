@@ -344,6 +344,24 @@ fn card_markup(card: &Card, page: &str, notice: Option<&Notice>) -> Markup {
     }
 }
 
+/// The row of filters over a page's titles, as the Library and My watchlist draw it: one link for
+/// each filter, given as its address, its words and whether it is the one chosen, which is drawn
+/// as chosen and marked for a screen reader. A filter is a link and never a form, so it works
+/// without the script.
+pub(crate) fn filter_row(filters: impl IntoIterator<Item = (String, String, bool)>) -> Markup {
+    html! {
+        nav.filters aria-label="Filter" {
+            @for (href, words, chosen) in filters {
+                @if chosen {
+                    a.pill.on href=(href) aria-current="true" { (words) }
+                } @else {
+                    a.pill href=(href) { (words) }
+                }
+            }
+        }
+    }
+}
+
 /// The buttons that switch a title list between its views. Hidden until `app.js` shows them, so a
 /// browser without the script has no buttons that do nothing.
 pub(crate) fn view_switch() -> Markup {
