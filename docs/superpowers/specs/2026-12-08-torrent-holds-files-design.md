@@ -394,6 +394,7 @@ A reviewer read the first draft as a builder and found places where a plan would
 - 8 December 2026: one record per torrent, with its files inside.
 - 9 December 2026: the live binaries run while hydra's stack is stopped, and the owner added a stop and a start to hydra's command wrapper for it.
 - 10 December 2026: the design is approved, and subagents build it, Sonnet for mechanical work and Opus for work that needs judgement.
+- 12 December 2026: the takeover of a torrent that a listing missed, which the plan lists under "Left open when the branch was merged", is fixed when the next part is built.
 
 ## Left to the builder
 

@@ -746,3 +746,45 @@ Mechanical. No behaviour changes.
 - [ ] **Step 1: Rule 20 on the owner's database.** Copy hydra's database out twice into the scratch folder. With a scratch crate that depends on a worktree at `2bfb60e`, open one copy and print every path of the tree it builds (`load_all_matches`, `all_selection`, the stored episode naming, `DebridVfs::build_with`), sorted. With the same crate pointed at this branch, open the other copy, which runs the step, and print the tree built from the records and the cache. The two lists must be the same line for line. Print counts and differing paths only, never a token or a setting. Delete both copies and the saved `.v9` file at once.
 - [ ] **Step 2: The live binaries,** inside a stop of hydra's stack, as in Task 15.
 - [ ] **Step 3: Tell the owner** what the two checks showed, and wait for the owner's word before any push or redeploy.
+
+## Left open when the branch was merged
+
+The branch was merged into `v2` on 11 December 2026 and deployed to the owner's library on 12 December.
+Everything below was known at the merge or seen at the deploy, and was left as it is.
+It is listed so that a later review can tell a known limit from a new finding.
+
+### To be fixed when the next part is built
+
+The owner decided on 12 December 2026 that this is fixed in the build of the next part of stage 2.
+
+- A re-add of a lapsed copy can take over a torrent that is still in the account. `acquire_under` adds a candidate again when its counting record holds the title and its torrent is absent from the trusted listing (`Seen::Lapsed`, `src/acquire.rs` near 1172), and on TorBox an add of a hash that is present returns the torrent that is there. When the listing missed a present torrent, one of two things follows. Either `discard_added` deletes the torrent as a set and forgets its record (rules 34 and 35). Or `record_added` writes a fetched, `Pending` record of one title over its record, so that a torrent added directly loses its origin, the protection of rule 31 and ruling 23, and its other titles' standing as its own, and a failed check then deletes it. Either needs the scan to have accepted an empty listing (three over ten minutes), or two listings in a row that both miss the torrent. The whole-branch review proposed the fix: when the add replaced a lapsed record, skip the set deletion of rules 34 and 35, and keep the lapsed record's origin and placements.
+
+### Limits that stand
+
+- Ruling 23 keeps a hand-added torrent for good when it holds a second video of 700 MB or more whose name is undated, or dated with a title or year that differs from TMDB's (an article, a subtitle, an original-language title, a cut's own year), or which sits beside a film that TMDB gives no date. `observe` still reaps such a torrent when it dies at the debrid service.
+- Placing: in a torrent with a dated film, an undated file with no keyword such as "extras" is searched by its own name and can land on a title of that name. In a torrent of two or more certain titles, an undated extra of 700 MB or more is searched by its own name, a codeless pack of large episodes is searched once per episode, and a film under 700 MB with no year in its name is placed on nothing.
+- The account move asks for no title that is past its delay, so an unsplit set kept only for such a title stays in the old account. A hash that the old account's record says DMM fetched, and that the user had also added by hand in the new account, comes back pending and is checked, and a failed check deletes it.
+- The schema step saves no copy of a file with no version stamp (a 1.x database); the README's section on moving from version 1 tells the owner to copy the file first. Where a version 9 database's cached identification and its owned record disagree on a title's name, the step takes the name from the owned record (`src/schema_v10.rs`) and the title's folder changes. No database is known to hold the case.
+- The reqwest clients of the test fixtures honour the `*_PROXY` variables, as they did before this plan.
+
+### In the owner's `DESIGN.md`
+
+- Line 213 still names the Trakt tables among those that fit at 320 pixels, and Task 2 removed them.
+- Lines 49, 96 and 102 were changed by this build, and each says so: the word "set" and its sentences, the caution colour's line, which no longer names the page that confirms a move, and "In a set" in place of "Collection". The owner has not read them on the pages.
+
+### Task sections above that the code has moved past
+
+Where a section and a ruling differ, the ruling is what was built.
+
+- Task 4, and "How the build stays whole": `all_owned`, `all_owned_gives_one_copy_per_title_of_a_set` and `OwnedRecord` became `all_copies`, `all_copies_gives_one_copy_per_title_of_a_set` and `TitleCopy` in Task 20.
+- Task 7: `place_torrent` takes a fifth argument, `tmdb_down: &AtomicBool` (ruling 18).
+- Task 11: `list_rule_removals` also leaves out a set DMM could not split (ruling 23).
+- Task 16: the prune also leaves the swapped title out of `kept`, keeps ruling 26's carve-out for torrents whose files are unread, and takes ruling 27's lock.
+- Task 18: the moved record's files are named as the new account lists them (ruling 25), where the section says they stay as they were.
+- Task 19: `stays_with` takes `&TorrentsByTitle`, `&HashMap<TitleKey, Option<u64>>` and a moment `at`, and orders the torrents by how long their kept titles last. The section does not have `CardStatus::InAnUnsplitSet`.
+
+### Seen on hydra at the deploy
+
+- For up to one scan interval after dedup deletes a torrent, the tree still points at it, because a tick builds the tree before dedup runs. A read in that minute fails, and the instant repair does not find the torrent. The build before this plan ran a tick in the same order.
+- At start-up the tree is built from the saved listings before the first scan, and they include torrents the debrid service no longer holds complete. The first scan drops those about two seconds later and tells Jellyfin of the change. Two torrents did this on 12 December 2026; whether the build before this plan did the same was not checked.
+- Dedup counts a copy of the same rank as serving an episode as well, whatever its score (rule 29). On hydra it removed the pack that served 290 episodes of one show and kept an older pack whose files for them are the same size to the byte. The removed pack had the higher score, so the first upgrade pass after the removal shows whether ruling 29's question keeps DMM from fetching it again.
