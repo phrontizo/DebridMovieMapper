@@ -144,6 +144,11 @@ const TITLES_TABLE: BytesTable = TableDefinition::new("titles");
 /// has no IMDB id (a mark, `FetchMiss::no_imdb_id`). Slot key (`movie_slot` / `episode_slot`) ->
 /// serde_json(FetchMiss).
 const FETCH_MISSES_TABLE: BytesTable = TableDefinition::new("fetch_misses");
+/// The episodes the episode monitor last planned to fetch for each listed show: the show's TMDB id
+/// in decimal -> serde_json(EpisodePlan). Rebuildable: one run of the monitor writes it again.
+/// Added without a schema bump: `ensure_schema` creates it on every open, and an older build never
+/// opens it.
+const EPISODE_PLANS_TABLE: BytesTable = TableDefinition::new("episode_plans");
 /// Hashes the reconcile job, a fetch, dedup or `observe` removed from the library: lowercased hash
 /// -> unix secs of the removal.
 /// The account mirror refuses a hash removed at or after its listing was fetched.
@@ -710,7 +715,8 @@ fn apply_list_changes_in(
 
 // These types are stored as JSON rows: the torrent's record of `torrents.rs` (`TorrentRecord` with
 // `HeldTitle`, `FetchedFor`, `Files`, `FileRecord`, `Placement`, `TitleRef` and `Origin`), with
-// `OwnedStatus` and `release::QualitySummary` inside it; `StagingIntent` and `SelectionEntry` below;
+// `OwnedStatus` and `release::QualitySummary` inside it; `StagingIntent`, `SelectionEntry` and
+// `EpisodePlan` below;
 // the record types of `watchlist.rs`, `users.rs`, `setup.rs`, `watch_state.rs`, `titles.rs` and
 // `account_move.rs`, where `AcquireRequest` sits inside a move's item; and the `torrent_infos`
 // rows (`rd_client::TorrentInfo`). A new enum variant, or a new field without `#[serde(default)]`,
@@ -770,6 +776,40 @@ pub fn movie_slot(tmdb_id: u64) -> String {
 /// Slot key for one episode's selection entry.
 pub fn episode_slot(tmdb_id: u64, season: u32, episode: u32) -> String {
     format!("e|{}|{}|{}", tmdb_id, season, episode)
+}
+/// The show's TMDB id, the season and the episode of an episode's slot key, the reverse of
+/// [`episode_slot`]; `None` for a film's slot or a key of any other shape.
+pub fn episode_of_slot(slot: &str) -> Option<(u64, u32, u32)> {
+    fn number<T: std::str::FromStr>(part: &str) -> Option<T> {
+        (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| part.parse().ok())
+            .flatten()
+    }
+    let parts: Vec<&str> = slot.split('|').collect();
+    match parts.as_slice() {
+        ["e", id, season, episode] => Some((number(id)?, number(season)?, number(episode)?)),
+        _ => None,
+    }
+}
+
+/// The episodes the episode monitor planned to fetch for one show (the `episode_plans` value): the
+/// aired episodes its listers want that no copy supplies, whether or not the run's budget reached
+/// them. Written by the last run that read all of the show's aired episodes.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct EpisodePlan {
+    /// `(season, episode)`, in aired order.
+    pub episodes: Vec<(u32, u32)>,
+    /// When the run planned them (unix secs).
+    pub planned_at: u64,
+}
+
+/// Test fixture: the plan of `episodes`, planned at `planned_at`.
+#[cfg(test)]
+pub(crate) fn episode_plan(episodes: &[(u32, u32)], planned_at: u64) -> EpisodePlan {
+    EpisodePlan {
+        episodes: episodes.to_vec(),
+        planned_at,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1573,6 +1613,7 @@ impl Store {
             write_txn.open_table(WATCH_STATE_TABLE)?; // create if absent
             write_txn.open_table(TITLES_TABLE)?; // create if absent
             write_txn.open_table(FETCH_MISSES_TABLE)?; // create if absent
+            write_txn.open_table(EPISODE_PLANS_TABLE)?; // create if absent
             write_txn.open_table(REMOVED_HASHES_TABLE)?; // create if absent
             let mut meta = write_txn.open_table(META_TABLE)?; // create if absent
 
@@ -3719,6 +3760,21 @@ impl Store {
             .collect()
     }
 
+    /// Every watchlist entry, as [`Store::all_list_entries`] reads them, except that a
+    /// transaction, table or row read that fails fails the call instead of reading as no entry.
+    /// A row that does not decode is logged by its key and skipped. The episode monitor reads it,
+    /// so that a list it could not read never removes the episode plans of the shows on it.
+    pub async fn try_all_list_entries(&self) -> Result<Vec<ListEntry>, AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let txn = db.begin_read().map_err(db_err)?;
+            decoded_rows::<ListEntry>(&txn, WATCHLIST_TABLE, "watchlist")
+                .map(|rows| rows.into_iter().map(|(_, e)| e).collect())
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
     /// Every record of an entry that left a list, ordered by key.
     pub async fn all_left(&self) -> Vec<LeftRecord> {
         let db = self.db.clone();
@@ -4778,6 +4834,79 @@ impl Store {
         })
         .await;
         Self::flatten_join(result)
+    }
+
+    /// Store `plan` as show `tmdb_id`'s episode plan, in place of the one it had.
+    pub async fn put_episode_plan(&self, tmdb_id: u64, plan: EpisodePlan) -> Result<(), AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<(), AppError> {
+            let bytes = serde_json::to_vec(&plan).map_err(|e| {
+                AppError::Task(format!(
+                    "episode_plans row {tmdb_id} did not serialise: {e}"
+                ))
+            })?;
+            let txn = db.begin_write().map_err(db_err)?;
+            txn.open_table(EPISODE_PLANS_TABLE)
+                .map_err(db_err)?
+                .insert(tmdb_id.to_string().as_str(), bytes.as_slice())
+                .map_err(db_err)?;
+            txn.commit().map_err(db_err)?;
+            Ok(())
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
+    /// Remove show `tmdb_id`'s episode plan; `Ok` when it has none.
+    pub async fn remove_episode_plan(&self, tmdb_id: u64) -> Result<(), AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
+            let txn = db.begin_write()?;
+            txn.open_table(EPISODE_PLANS_TABLE)?
+                .remove(tmdb_id.to_string().as_str())?;
+            txn.commit()?;
+            Ok(())
+        })
+        .await;
+        Self::flatten_join(result)
+    }
+
+    /// Remove the episode plan of every show that is not in `shows`, in one write transaction. A
+    /// row whose key is not a TMDB id names no show, so it goes too.
+    pub async fn keep_episode_plans(
+        &self,
+        shows: std::collections::HashSet<u64>,
+    ) -> Result<(), AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
+            let txn = db.begin_write()?;
+            txn.open_table(EPISODE_PLANS_TABLE)?
+                .retain(|key, _| key.parse::<u64>().is_ok_and(|id| shows.contains(&id)))?;
+            txn.commit()?;
+            Ok(())
+        })
+        .await;
+        Self::flatten_join(result)
+    }
+
+    /// Every stored episode plan, by the show's TMDB id. A row that does not decode, or whose key
+    /// is not a TMDB id, is logged and skipped.
+    pub async fn all_episode_plans(&self) -> HashMap<u64, EpisodePlan> {
+        let db = self.db.clone();
+        let r = tokio::task::spawn_blocking(move || {
+            Self::scan_json::<EpisodePlan>(&db, EPISODE_PLANS_TABLE, "episode_plans")
+        })
+        .await;
+        Self::join_or_default("all_episode_plans", r)
+            .into_iter()
+            .filter_map(|(key, plan)| match key.parse::<u64>() {
+                Ok(id) => Some((id, plan)),
+                Err(_) => {
+                    error!("episode_plans row {key} has an unreadable key (skipped)");
+                    None
+                }
+            })
+            .collect()
     }
 
     /// Remove a user, their sessions, their entries, their `list_left` rows and their watch state in one write
@@ -6212,6 +6341,32 @@ mod tests {
             "", "m|", "m|x", "e|7", "e|7|1", "e||1|2", "x|1", "s|7", "m|5|1",
         ] {
             assert_eq!(title_of_miss_slot(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_episode_slot_names_its_show_and_episode() {
+        assert_eq!(episode_of_slot(&episode_slot(7, 1, 2)), Some((7, 1, 2)));
+        assert_eq!(
+            episode_of_slot(&episode_slot(70, 12, 105)),
+            Some((70, 12, 105))
+        );
+        assert_eq!(episode_of_slot(&movie_slot(7)), None, "a film's slot");
+        for bad in [
+            "",
+            "e|",
+            "e|7",
+            "e|7|1",
+            "e||1|2",
+            "e|7||2",
+            "e|7|1|",
+            "e|7|1|2|3",
+            "e|x|1|2",
+            "e|+7|1|2",
+            "s|7|1|2",
+            "e|7|1|99999999999",
+        ] {
+            assert_eq!(episode_of_slot(bad), None, "{bad}");
         }
     }
 
@@ -11194,6 +11349,28 @@ mod tests {
         assert_eq!(st.all_leaving().await.len(), 2, "all_leaving skips the row");
     }
 
+    /// `try_all_list_entries` returns what `all_list_entries` returns, a row that does not decode
+    /// skipped by both, and fails on a table it cannot read, which `all_list_entries` reads as
+    /// empty.
+    #[tokio::test]
+    async fn try_all_list_entries_skips_a_row_that_does_not_decode_and_fails_on_an_unreadable_table(
+    ) {
+        let st = Store::in_memory();
+        st.apply_list_changes(
+            vec![ListChange::Add(entry_fixture("u1", MediaType::Show, 7))],
+            1,
+        )
+        .await
+        .unwrap();
+        st.put_undecodable_list_row(ListTable::Entries);
+        let entries = st.try_all_list_entries().await.unwrap();
+        assert_eq!(entries, st.all_list_entries().await);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        st.make_watchlist_table_unreadable();
+        assert!(st.try_all_list_entries().await.is_err());
+        assert!(st.all_list_entries().await.is_empty());
+    }
+
     /// `try_leaving_since` reads one title's row by its key: a malformed row of another title does
     /// not matter, a film and a show of one id are told apart, and an unreadable table fails.
     #[tokio::test]
@@ -11698,6 +11875,108 @@ mod tests {
         assert!(left.contains_key(&movie_slot(70)));
         st.clear_fetch_miss(movie_slot(70)).await.unwrap();
         assert_eq!(st.all_fetch_misses().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_episode_plan_is_read_back_and_a_second_put_replaces_it() {
+        let st = Store::in_memory();
+        st.put_episode_plan(7, episode_plan(&[(1, 2), (1, 3)], 100))
+            .await
+            .unwrap();
+        assert_eq!(
+            st.all_episode_plans().await,
+            HashMap::from([(7, episode_plan(&[(1, 2), (1, 3)], 100))])
+        );
+        st.put_episode_plan(7, episode_plan(&[(2, 1)], 200))
+            .await
+            .unwrap();
+        assert_eq!(
+            st.all_episode_plans().await,
+            HashMap::from([(7, episode_plan(&[(2, 1)], 200))])
+        );
+    }
+
+    #[tokio::test]
+    async fn removing_an_episode_plan_leaves_the_others_and_an_absent_one_is_ok() {
+        let st = Store::in_memory();
+        st.put_episode_plan(7, episode_plan(&[(1, 1)], 1))
+            .await
+            .unwrap();
+        st.put_episode_plan(8, episode_plan(&[(1, 1)], 1))
+            .await
+            .unwrap();
+        st.remove_episode_plan(7).await.unwrap();
+        assert_eq!(
+            st.all_episode_plans().await,
+            HashMap::from([(8, episode_plan(&[(1, 1)], 1))])
+        );
+        st.remove_episode_plan(9).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn keeping_episode_plans_removes_every_show_not_kept() {
+        let st = Store::in_memory();
+        st.put_episode_plan(7, episode_plan(&[(1, 1)], 1))
+            .await
+            .unwrap();
+        st.put_episode_plan(8, episode_plan(&[(1, 2)], 1))
+            .await
+            .unwrap();
+        st.keep_episode_plans(std::collections::HashSet::from([7, 9]))
+            .await
+            .unwrap();
+        assert_eq!(
+            st.all_episode_plans().await,
+            HashMap::from([(7, episode_plan(&[(1, 1)], 1))])
+        );
+    }
+
+    #[tokio::test]
+    async fn all_episode_plans_skips_a_row_that_does_not_decode() {
+        let st = Store::in_memory();
+        st.put_episode_plan(7, episode_plan(&[(1, 1)], 1))
+            .await
+            .unwrap();
+        let txn = st.db.begin_write().unwrap();
+        put_raw_in(&txn, "episode_plans", "8", b"not a plan");
+        put_raw_in(
+            &txn,
+            "episode_plans",
+            "show",
+            b"{\"episodes\":[],\"planned_at\":1}",
+        );
+        txn.commit().unwrap();
+        assert_eq!(
+            st.all_episode_plans().await,
+            HashMap::from([(7, episode_plan(&[(1, 1)], 1))])
+        );
+    }
+
+    /// The table is created when a database is opened, a new one or one an earlier build of
+    /// version 10 wrote without it, and the schema's version stays 10.
+    #[tokio::test]
+    async fn a_database_opened_by_this_build_has_the_episode_plans_table() {
+        let fresh = TempDb::new("episode_plans_fresh");
+        drop(Store::open(&fresh.path).unwrap());
+        let (tables, version) = tables_and_version(&fresh.path);
+        assert!(tables.contains(&"episode_plans".to_string()), "{tables:?}");
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(version, 10);
+
+        let earlier = TempDb::new("episode_plans_earlier_v10");
+        {
+            let db = Database::create(&earlier.path).unwrap();
+            let txn = db.begin_write().unwrap();
+            txn.open_table(META_TABLE)
+                .unwrap()
+                .insert(SCHEMA_VERSION_KEY, &10u64)
+                .unwrap();
+            txn.commit().unwrap();
+        }
+        drop(Store::open(&earlier.path).unwrap());
+        let (tables, version) = tables_and_version(&earlier.path);
+        assert!(tables.contains(&"episode_plans".to_string()), "{tables:?}");
+        assert_eq!(version, 10);
     }
 
     #[tokio::test]
