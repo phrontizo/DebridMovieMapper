@@ -185,7 +185,12 @@ The first start writes the record whatever it lacks, so after a start that lacke
   It fetches the aired episodes of listed shows and takes a finished show off the lists of the users who finished it.
 - `JELLYFIN_SYNC_INTERVAL_SECS` (default `300`, minimum `60`) — how often the Jellyfin sync runs.
   While events from Jellyfin's Webhook plugin arrive, the job still wakes this often but does its full read once an hour (`scheduler.md`).
-- `STALL_TIMEOUT_SECS` (default: 1800, minimum: 60) — seconds without download progress before a Pending torrent is re-acquired.
+- `STALL_TIMEOUT_SECS` (default: 86400, which is 24 hours, minimum: 60) — how long, in seconds, a copy may go with nothing of it arriving at the debrid service, whether DMM fetched it or it was added directly.
+  When the time passes, DMM deletes the copy and fetches another release in its place, unless the title is leaving the library or first-start setup is not finished.
+  A copy that is still arriving, however slowly, is left alone.
+  The default was 1800 before the build of 12 December 2026.
+  A record that holds 1800 is raised to 86400 at the first start of that build, once, and any other stored value stays (`settings::load_or_seed`, `docs/modules/settings.md`).
+  An admin who sets 1800 afterwards keeps it.
 - `ACQUIRE_DEAD_TIMEOUT_SECS` (default: 600, minimum: 120) — seconds an optimistically-added `Pending` torrent may remain unresolved before `observe` reaps it as dead, blacklists the hash, and re-scrapes.
 - `MAX_ACQUIRE_ATTEMPTS` (default: 5, minimum: 1) — how many failed adds one acquisition pass allows, moving to the next candidate when the add itself fails (an add the provider reports busy, e.g. TorBox at its active-download limit, stops the acquisition instead; see `docs/modules/acquire.md`).
   For a film it also moves on when the added release holds several films while a single-film release is untried, or names no file after the film; such a release is deleted again and spends no attempt.

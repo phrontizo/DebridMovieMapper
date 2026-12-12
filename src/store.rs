@@ -1337,6 +1337,10 @@ pub struct Store {
     /// for no end ([`Store::fail_setup_mark_reads_after`]). Shared by every clone.
     #[cfg(test)]
     setup_mark_reads_left: Arc<std::sync::atomic::AtomicUsize>,
+    /// The `ui_settings` key whose row every read fails, if any
+    /// ([`Store::fail_ui_setting_row_reads`]). Shared by every clone.
+    #[cfg(test)]
+    failing_ui_setting_row: Arc<std::sync::Mutex<Option<&'static str>>>,
 }
 
 /// Per lowercased hash: when this process opened its staging intent (monotonic) and the claim's
@@ -1384,6 +1388,8 @@ impl Store {
             local_staging: LocalStaging::default(),
             #[cfg(test)]
             setup_mark_reads_left: Arc::new(usize::MAX.into()),
+            #[cfg(test)]
+            failing_ui_setting_row: Arc::default(),
         })
     }
 
@@ -1405,6 +1411,7 @@ impl Store {
             db,
             local_staging: LocalStaging::default(),
             setup_mark_reads_left: Arc::new(usize::MAX.into()),
+            failing_ui_setting_row: Arc::default(),
         })
     }
 
@@ -5147,6 +5154,12 @@ impl Store {
         &self,
         key: &'static str,
     ) -> Result<Option<Vec<u8>>, AppError> {
+        #[cfg(test)]
+        if *self.failing_ui_setting_row.lock().unwrap() == Some(key) {
+            return Err(AppError::Task(format!(
+                "ui_settings row {key} could not be read"
+            )));
+        }
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<_, AppError> {
             let txn = db.begin_read().map_err(db_err)?;
@@ -5167,6 +5180,13 @@ impl Store {
             .insert(key, bytes)
             .unwrap();
         txn.commit().unwrap();
+    }
+
+    /// Test helper: from now on every [`Store::try_ui_setting_row`] of `key` fails, as a read the
+    /// database refuses does; `None` lets every read through again.
+    #[cfg(test)]
+    pub(crate) fn fail_ui_setting_row_reads(&self, key: Option<&'static str>) {
+        *self.failing_ui_setting_row.lock().unwrap() = key;
     }
 
     /// Test helper: write `bytes` as the `ui_settings` row of `key`, as they are.

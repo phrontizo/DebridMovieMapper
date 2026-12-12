@@ -23,9 +23,11 @@ pub(crate) const SCAN_INTERVAL_SECS: Limits<u64> = Limits {
     min: 10,
     max: None,
 };
-/// `STALL_TIMEOUT_SECS`. 0 would declare every Pending torrent stalled at once.
+/// `STALL_TIMEOUT_SECS`. 0 would declare every Pending torrent stalled at once. The default is 24
+/// hours, since a seeder may be switched off overnight. It used to be 1800, and
+/// `settings::load_or_seed` raises a stored 1800 to this default once.
 pub(crate) const STALL_TIMEOUT_SECS: Limits<u64> = Limits {
-    default: 1800,
+    default: 86_400,
     min: 60,
     max: None,
 };
@@ -1595,7 +1597,7 @@ mod tests {
         assert_eq!(a.prefs.subtitle, SubReq::None);
         assert!(a.prefs.prefer_hevc);
         assert!(!a.prefs.prefer_hdr);
-        assert_eq!(a.stall_timeout_secs, 1800);
+        assert_eq!(a.stall_timeout_secs, 86_400);
         assert_eq!(a.max_acquire_attempts, 5);
         assert_eq!(a.scraper_addon_url, None);
         assert_eq!(a.scraper_proxy_url, None);
@@ -1679,7 +1681,7 @@ mod tests {
 
     #[test]
     fn acquisition_non_numeric_strings_fall_back_to_defaults() {
-        // A non-numeric STALL_TIMEOUT_SECS / MAX_ACQUIRE_ATTEMPTS must warn-and-default (1800 / 5),
+        // A non-numeric STALL_TIMEOUT_SECS / MAX_ACQUIRE_ATTEMPTS must warn-and-default (86 400 / 5),
         // symmetric with SCAN_INTERVAL_SECS="abc"→60. Without this an operator typo could silently
         // produce a 0/garbage timeout.
         let a = AcquisitionConfig::from_parts(
@@ -1691,7 +1693,7 @@ mod tests {
             Some("abc".into()),
             Some("xyz".into()),
         );
-        assert_eq!(a.stall_timeout_secs, 1800);
+        assert_eq!(a.stall_timeout_secs, 86_400);
         assert_eq!(a.max_acquire_attempts, 5);
     }
 

@@ -76,7 +76,8 @@ The `sessions` table holds `SessionRecord`s keyed by session token (`put_session
 The `ui_settings` table holds string values keyed by setting name (`ui_setting`, `set_ui_setting`); one of them, under `settings::SETTINGS_KEY`, is the settings record as JSON text (`settings.md`).
 `try_ui_setting` reads one as `ui_setting` does, but fails on a read error or a row that does not decode, where `ui_setting` reads as none, and its error names the key only; the settings record is read with it, so a record that cannot be read is never taken for none and seeded over.
 `ui_setting` reads through `try_ui_setting` and logs such a failure at error with the setting's key and nothing of the row, which can hold a secret such as the webhook's (`a_damaged_ui_setting_is_logged_by_its_key_and_never_its_content`).
-`try_ui_setting_row` returns a row's stored bytes undecoded, for a caller that tells a row that does not decode from one that cannot be read (`account_move::load_state`).
+`try_ui_setting_row` returns a row's stored bytes undecoded, for a caller that tells a row that does not decode from one that cannot be read (`account_move::load_state`), or that needs only to know whether a row is there (`settings::load_or_seed`, for the stall timeout's one raise).
+In tests, `fail_ui_setting_row_reads(Some(key))` makes every `try_ui_setting_row` of that key fail, and `None` lets the reads through again.
 `put_raw_ui_setting_row` and `raw_ui_setting_row` are its `#[cfg(test)]` helpers, which write and read a row's bytes as they are.
 Another value, under `account_move::MOVE_KEY`, is the state of a move to another debrid account as JSON text (`account_move.md`).
 
