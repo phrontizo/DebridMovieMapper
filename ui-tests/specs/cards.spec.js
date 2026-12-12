@@ -329,3 +329,55 @@ test('finding 42 of the follow-up: the room under a notice in a card holds the t
 test('finding 42 of the follow-up: in the rows view "Keep forever" comes back to its card at the margin, its notice in the window', async ({ page, context }, testInfo) => {
   await keep(testInfo, 'followup-42-rows', await keepAndLand(page, context, 'under_way', { script: true, rows: true }));
 });
+
+// Rule 14 of the watchlist-fetch-states design: a show's line names the episodes it is missing by
+// state. The longest the household draws is Zodiac Coast's in the admin's library, after the two
+// lists it is on, and Jo's own list draws it before the other list. At 320 pixels, in the grid and
+// in the rows, the line stays inside its card and the page does not scroll sideways.
+test("the longest line of a show's missing episodes fits its card at 320 pixels", async ({ page, context }, testInfo) => {
+  const size = page.viewportSize();
+  await page.setViewportSize({ width: 320, height: size.height });
+  const title = s.titles.missing_episodes;
+  const episodes = 'S02E01 not found yet, S02E02 being fetched, S02E03 waiting to be fetched. DMM keeps looking.';
+  // The text is measured, not the paragraph's box, which is as wide as its column whatever its
+  // words do. `.reason` does not wrap inside a word, so a word wider than the grid's narrowest
+  // column spills out of the paragraph (`spills`), and in the rows it widens the text's column
+  // past the card, which takes the text's own box (a range over it) out of the card's (`inside`).
+  const fits = (card) =>
+    card.evaluate((el) => {
+      const box = el.getBoundingClientRect();
+      const reason = el.querySelector('.reason');
+      const range = document.createRange();
+      range.selectNodeContents(reason);
+      const text = range.getBoundingClientRect();
+      const root = document.documentElement;
+      return {
+        inside: text.left >= box.left - 0.5 && text.right <= box.right + 0.5,
+        spills: reason.scrollWidth - reason.clientWidth,
+        sideways: root.scrollWidth - root.clientWidth,
+      };
+    });
+  const seen = [];
+  for (const [who, path, line] of [
+    ['admin', '/ui/library', `On James's and Jo's lists, ${episodes}`],
+    ['member', '/ui/watchlist', `${episodes} Also on James's list.`],
+  ]) {
+    await context.clearCookies();
+    await signIn(context, s, who);
+    await page.goto(at(s, path));
+    const card = page.locator(`article#${cardId(title.path)}`);
+    await expect(card.locator('.reason')).toHaveText(line);
+    await expect(card.locator('.ribbon')).toHaveText('Not found yet');
+    for (const view of ['Grid', 'Rows']) {
+      await page.getByRole('group', { name: 'View' }).getByRole('button', { name: view }).click();
+      await expect(page.locator('.titles').first()).toHaveClass(new RegExp(`\\b${view.toLowerCase()}\\b`));
+      const m = await fits(card);
+      seen.push({ who, path, view, ...m });
+      expect(m.inside, `${path} in ${view}: the line's text stays inside its card`).toBe(true);
+      expect(m.spills, `${path} in ${view}: the line's text stays inside its paragraph`).toBeLessThanOrEqual(0);
+      expect(m.sideways, `${path} in ${view}: the page does not scroll sideways`).toBeLessThanOrEqual(0);
+    }
+  }
+  await keep(testInfo, 'missing-episodes-line', seen);
+  await page.setViewportSize(size);
+});

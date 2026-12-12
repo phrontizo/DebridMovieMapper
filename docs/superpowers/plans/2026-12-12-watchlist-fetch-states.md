@@ -237,7 +237,8 @@ Its description is in `docs/superpowers/plans/2026-12-10-torrent-holds-files.md`
   - three being fetched: "S02E05, S02E06 and S02E07 being fetched"
   - five waiting: "5 episodes waiting to be fetched"
   - one not found and two waiting: "S02E05 not found yet, S02E06 and S02E07 waiting to be fetched. DMM keeps looking."
-  - one that cannot be fetched: "S02E05 cannot be fetched: its details are incomplete"
+  - one that cannot be fetched: "S02E05 cannot be fetched. The show's details are incomplete."
+  - one that cannot be fetched and one being fetched: "S02E01 cannot be fetched, S02E02 being fetched. The show's details are incomplete." (changed in the review of Task 7: the reason closes the line and names the show)
 - [ ] **Step 3: Tests through `read_library`**: a listed show with an available season 1, a stored plan of (2, 1) and (2, 2), and a miss on (2, 1) has a card whose status is `NotFoundYet { again: None }`, whose `missing` holds the two groups, and whose line on the Library page is "On your list, S02E01 not found yet, S02E02 waiting to be fetched. DMM keeps looking."; on My watchlist the same card's line has no "On your list". A kept show with a missing episode shows the episode's ribbon (rule 13). A show with no stored plan and no copy on its way reads as before.
 - [ ] **Step 4: See them fail, then write it.** `read_library` reads the plans once and keeps a show's misses by episode. `card_of` sets `status` from the first state of `missing` when it is not empty, and the card's line uses `missing_words` where it uses `listed_state_words` today (decision 9).
 - [ ] **Step 5: A title's page** says the same line as a sentence under the title, where a title's state is said today. Test: the page of the show of Step 3 contains "S02E01 not found yet, S02E02 waiting to be fetched. DMM keeps looking."

@@ -1003,6 +1003,23 @@ impl Copy {
 /// episode it provides.
 async fn hold(store: &Store, title: (MediaType, u64), name: &str, copy: Copy, now: u64) {
     let hash = hash_of(&title);
+    hold_as(store, hash, title, name, copy, now).await;
+}
+
+/// The hash of a second copy of the show `id`, beside the one [`hash_of`] names.
+fn second_hash_of(id: u64) -> String {
+    format!("{:040x}", (2u64 << 32) + id)
+}
+
+/// [`hold`], under `hash`, for a title the library holds more than one copy of.
+async fn hold_as(
+    store: &Store,
+    hash: String,
+    title: (MediaType, u64),
+    name: &str,
+    copy: Copy,
+    now: u64,
+) {
     let release = format!("{}.1080p.BluRay.x264", name.replace(' ', "."));
     let meta = MediaMetadata {
         title: name.into(),
@@ -1742,6 +1759,155 @@ async fn household_of(jellyfin: bool) -> Scenario {
     app.engine.note_download_progress(&hash_of(&fetching), 42.5);
     titles.insert("fetching".into(), title_json(&fetching, "Deep Field"));
 
+    // Three running shows whose first season the library holds and that miss episodes of the
+    // second (rules 10 to 15 of the watchlist-fetch-states design), named to come after Zero
+    // Meridian, so that the cards above stay where they were. A show marked for having no IMDB id
+    // holds every episode its plan names back, so the four states take two shows: Zodiac Coast,
+    // on Jo's list and James's, whose plan names S02E01, which a search missed, and S02E03, and
+    // whose S02E02 is coming in, and Zone Seven, on Jo's list, whose plan names S02E01 and which a
+    // run marked. Zuma Point, which James keeps, misses only S02E01, which is coming in, so its
+    // ribbon is "Fetching" in place of "Kept".
+    let season_one = episodes(&[(1, 6)]);
+    let missing_show = |id: u64, name: &'static str, imdb: Option<String>| {
+        put(
+            show(id),
+            TitleRecord {
+                status: Some(ShowStatus::Returning),
+                episode_count: Some(12),
+                aired_episode_count: Some(9),
+                ..record(
+                    name,
+                    "2024",
+                    Some(format!("/{}.png", name.to_lowercase().replace(' ', "-")).as_str()),
+                    imdb,
+                    now,
+                )
+            },
+        )
+    };
+    let coming = |episode: (u32, u32)| Copy {
+        status: OwnedStatus::Pending,
+        provides: vec![episode],
+        listed: false,
+        origin: Origin::Fetched,
+    };
+    let held_season = || Copy {
+        provides: season_one.clone(),
+        ..Copy::held()
+    };
+    let missing_episodes = show(207);
+    missing_show(207, "Zodiac Coast", Some(imdb_of(207))).await;
+    hold(
+        &store,
+        missing_episodes.clone(),
+        "Zodiac Coast",
+        held_season(),
+        now,
+    )
+    .await;
+    hold_as(
+        &store,
+        second_hash_of(207),
+        missing_episodes.clone(),
+        "Zodiac Coast",
+        coming((2, 2)),
+        now,
+    )
+    .await;
+    list(
+        &store,
+        &jo,
+        &missing_episodes,
+        EntryOrigin::Ui,
+        false,
+        ago(4),
+    )
+    .await;
+    list(
+        &store,
+        &james,
+        &missing_episodes,
+        EntryOrigin::Ui,
+        false,
+        ago(4),
+    )
+    .await;
+    store
+        .put_episode_plan(207, crate::store::episode_plan(&[(2, 1), (2, 3)], ago(1)))
+        .await
+        .unwrap();
+    store
+        .record_fetch_miss(crate::store::episode_slot(207, 2, 1), ago(1))
+        .await
+        .unwrap();
+    titles.insert(
+        "missing_episodes".into(),
+        title_json(&missing_episodes, "Zodiac Coast"),
+    );
+    let missing_cannot_fetch = show(208);
+    missing_show(208, "Zone Seven", None).await;
+    hold(
+        &store,
+        missing_cannot_fetch.clone(),
+        "Zone Seven",
+        held_season(),
+        now,
+    )
+    .await;
+    list(
+        &store,
+        &jo,
+        &missing_cannot_fetch,
+        EntryOrigin::Ui,
+        false,
+        ago(4),
+    )
+    .await;
+    store
+        .put_episode_plan(208, crate::store::episode_plan(&[(2, 1)], ago(1)))
+        .await
+        .unwrap();
+    store
+        .record_no_imdb_id(crate::store::episode_slot(208, 2, 1), ago(1))
+        .await
+        .unwrap();
+    titles.insert(
+        "missing_cannot_fetch".into(),
+        title_json(&missing_cannot_fetch, "Zone Seven"),
+    );
+    let missing_fetching = show(209);
+    missing_show(209, "Zuma Point", Some(imdb_of(209))).await;
+    hold(
+        &store,
+        missing_fetching.clone(),
+        "Zuma Point",
+        held_season(),
+        now,
+    )
+    .await;
+    hold_as(
+        &store,
+        second_hash_of(209),
+        missing_fetching.clone(),
+        "Zuma Point",
+        coming((2, 1)),
+        now,
+    )
+    .await;
+    list(
+        &store,
+        &james,
+        &missing_fetching,
+        EntryOrigin::Ui,
+        true,
+        ago(4),
+    )
+    .await;
+    titles.insert(
+        "missing_fetching".into(),
+        title_json(&missing_fetching, "Zuma Point"),
+    );
+
     // A running show Alex is up to date with: all 9 of its aired episodes watched, and the next
     // airs in three days.
     let up_to_date = show(205);
@@ -2252,6 +2418,9 @@ mod tests {
             ("cannot_fetch", "Cannot be fetched"),
             ("in_a_set", "In a set"),
             ("unsplit_set", "In a set"),
+            ("missing_episodes", "Not found yet"),
+            ("missing_cannot_fetch", "Cannot be fetched"),
+            ("missing_fetching", "Fetching"),
         ] {
             let name = s.json["titles"][key]["name"].as_str().unwrap();
             let card = crate::ui::test_support::card_of(&library, name);
@@ -2497,6 +2666,9 @@ mod tests {
             // Every listed title has a key, so `listers.spec.js` can match each initial it draws.
             ("set_kept", &["James"][..]),
             ("search_only", &[][..]),
+            ("missing_episodes", &["James", "Jo"][..]),
+            ("missing_cannot_fetch", &["Jo"][..]),
+            ("missing_fetching", &["James"][..]),
         ] {
             assert_eq!(s.json["titles"][key]["listers"], json!(listers), "{key}");
         }
@@ -2619,6 +2791,58 @@ mod tests {
             "{slow_rivers}"
         );
         assert!(slow_rivers.contains("Last watched S01E06"), "{slow_rivers}");
+
+        // The shows that miss episodes carry the ribbon of their first missing episode's state,
+        // and their line names the episodes of each state (rules 13 and 14 of the
+        // watchlist-fetch-states design): in the library after whose lists they are on, on Jo's own
+        // list before the others, and on a title's page as its status line (rule 15).
+        let zodiac = "S02E01 not found yet, S02E02 being fetched, S02E03 waiting to be fetched. \
+                      DMM keeps looking.";
+        let zone = "S02E01 cannot be fetched. The show's details are incomplete.";
+        for (key, ribbon, line) in [
+            (
+                "missing_episodes",
+                ("ribbon ribbon-miss", "Not found yet"),
+                format!("On James's and Jo's lists, {zodiac}"),
+            ),
+            (
+                "missing_cannot_fetch",
+                ("ribbon ribbon-miss", "Cannot be fetched"),
+                format!("On Jo's list, {zone}"),
+            ),
+            (
+                "missing_fetching",
+                ("ribbon ribbon-fetch", "Fetching"),
+                "On James's list, S02E01 being fetched".to_string(),
+            ),
+        ] {
+            let card = crate::ui::test_support::card_of(&library, &name(key));
+            let ribbon = (ribbon.0.to_string(), ribbon.1.to_string());
+            assert_eq!(ribbon_in(card), Some(ribbon), "{key}: {card}");
+            assert!(
+                card.contains(&format!(r#"<p class="reason">{line}</p>"#)),
+                "{key}: {line}: {card}"
+            );
+            let page = page_of(&s, "admin", &path_of(&s, key)).await;
+            assert!(
+                page.contains(&format!(r#"<p class="status">{line}</p>"#)),
+                "{key}: {line}: {page}"
+            );
+        }
+        let jos = page_of(&s, "member", "/ui/watchlist").await;
+        for (key, line) in [
+            (
+                "missing_episodes",
+                format!("{zodiac} Also on James's list."),
+            ),
+            ("missing_cannot_fetch", zone.to_string()),
+        ] {
+            let card = crate::ui::test_support::card_of(&jos, &name(key));
+            assert!(
+                card.contains(&format!(r#"<p class="reason">{line}</p>"#)),
+                "{key}: {line}: {card}"
+            );
+        }
         let finished = page_of(&s, "admin", "/ui/finished").await;
         assert!(finished.contains("Harbour Lights"), "{finished}");
 
@@ -2706,6 +2930,15 @@ mod tests {
             (
                 "unfinished",
                 "<li>Film · 1080p BluRay · being fetched (63%)</li>".to_string(),
+            ),
+            // A show missing episodes draws the season it holds and the episode coming in.
+            (
+                "missing_episodes",
+                "<li>6 episodes, season 1 · 1080p BluRay · added directly</li>".to_string(),
+            ),
+            (
+                "missing_episodes",
+                "<li>1 episode, season 2 · 1080p BluRay · being fetched</li>".to_string(),
             ),
         ] {
             let body = page_of(&s, "admin", &path_of(&s, title)).await;

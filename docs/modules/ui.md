@@ -694,7 +694,7 @@ A listed title with no available copy is, in this order:
 "Not found yet" (`NotFoundYet`) when a search missed (a fetch miss for the movie, or for any of the show's episodes);
 "Waiting" (`Waiting`) when the library holds no copy of it, so DMM looks for it at its next run (finding 37 of the follow-up);
 and "Fetching" (`Fetching`) when its copy is coming in or is not available.
-Any other listed title is kept when a user keeps it forever, and listed otherwise.
+Any other listed title is kept when a user keeps it forever, and listed otherwise, unless it is a show missing episodes (below).
 `load_library` reads the fetch misses once: for each title, whether any slot holds a mark, and when the earliest slot a search missed is tried again (`fetch_pacing::next_try_at`).
 It reads the title records it already reads for the cards for the second case of "Cannot be fetched", and writes nothing for it (`a_listed_title_whose_record_tmdb_gave_without_an_imdb_id_cannot_be_fetched`).
 For a film, when that try falls on a later day than the page's, by the clock `short_date` writes (`model::on_a_later_day`), "Not found yet" carries it (`NotFoundYet { again }`); on the day itself, when the day cannot be told, or when the try was due before, it carries none.
@@ -716,21 +716,38 @@ A copy `observe` leaves in place, because its title has no IMDB id or first-star
 After a restart, a torrent whose stuck time was restored from the database counts as unfinished until the scan notes its first listing, which is how it stood when DMM last looked (`a_settled_copy_whose_stuck_time_was_restored_is_not_available`).
 A settled copy whose torrent was unfinished but moving when DMM stopped has no stored time, so after a restart it reads as one to watch until the scan notes its first listing, at most one scan interval.
 A suspect empty listing is not noted, so the listing before it still decides.
+
+A listed show with an available copy can still miss episodes (rules 10 to 15 of the watchlist-fetch-states design).
+`load_library` reads the episode plans once (`Store::all_episode_plans`), and keeps the misses of each show by episode (`store::episode_of_slot`), leaving out a mark of no IMDB id, which counts for the whole show.
+`model::episode_states` gives each episode no available copy supplies a state when the show's plan names it or a copy of it is on its way.
+The state is the first that fits: "Cannot be fetched" when the plan names it and a slot of the show carries a mark; "Not found yet" when the plan names it and its slot holds a miss; "Fetching" when a copy of it is on its way; "Waiting" when the plan names it.
+The episodes a copy supplies are its `TitleCopy::provides`, the episodes the scan placed its files on through `vfs::parse_se_all`, which the library's tree serves too, so a card never names as missing an episode the library holds.
+A show with no available copy has the title's state, as above, and so does a show with an available copy whose episodes DMM could not read, since that copy may hold the very episodes the plan names (`a_listed_shows_card_names_the_episodes_it_is_missing`).
+A show with no stored plan can still miss an episode that is on its way.
+`Card::missing` holds the episodes by state, in the order "Cannot be fetched", "Not found yet", "Fetching", "Waiting" (`model::FetchState`), and the card's status is the first one's, in place of "Kept" or of no ribbon.
+That "Not found yet" names no day, as no show's does.
+`Card::states` gives the states of the missing episodes, or else the title's own state when it has one.
+A `Verified` copy that `observe` leaves in place, because its title has no IMDB id, is on its way for as long as it is unfinished, so the episodes only it holds read "Fetching" for that long.
 `model::reason_text` writes the sentence for each status, and the first name in a card's `lister_names` is the viewer's when they list the title.
 It is the one line of a card that names who lists the title, so a title that is kept, waits, is being fetched, is not found yet or cannot be fetched says whose list it is on too (finding 4 of the audit).
 The viewer's list reads "On your list", "On your list and Jo's" with one other, and "On your list and on James's and Jo's" with two or more, so the line parses with any number of others; without the viewer it reads "On Jo's list", "On James's and Jo's lists" or "On Alex's, James's and Jo's lists" (finding 39 of the follow-up).
-What follows the names comes from `model::listed_state_words`, the one place that holds the words of those five states:
+What follows the names comes from `model::listed_state_words`, which adds the words of "kept forever" to those of the four states `FetchState::words` holds, the one place they are written, and adds what follows them:
 "On your list and on James's and Jo's, kept forever";
 "On your list, waiting to be fetched";
 "On your list and Jo's, being fetched" (the title does not fetch, so the line says "being fetched", and the ribbon says "Fetching", DMM at work);
 "On Jo's list, not found yet. DMM looks again on 7 Dec." for a film whose next search falls on a later day, and "On Jo's list, not found yet. DMM keeps looking." for any other film and for every show;
 and "On your list, cannot be fetched: its details are incomplete".
 With no name to give, the line is those words alone, with a capital: "Cannot be fetched: its details are incomplete".
+A show missing episodes says them in place of those words (`model::missing_words`): the episodes of each state in the order of `Card::missing`, up to three by their codes and beyond that by their number, then the state's words, and "DMM keeps looking." at the end when one is not found yet.
+The reason an episode cannot be fetched is not in its group: it ends the line as a sentence of its own that names the show, "The show's details are incomplete."
+A show never ends with both sentences, since its mark holds back every episode its plan names, so none of them is "not found yet".
+So its line reads "On your list, S02E01 not found yet, S02E02 waiting to be fetched. DMM keeps looking.", "On your list, S02E01 cannot be fetched, S02E02 being fetched. The show's details are incomplete." or "On Jo's list, 5 episodes waiting to be fetched", and a title's page says the same under the name.
 A title is kept when any of its listers keeps it, so a kept title the viewer lists and does not keep says whose keep it is after the lists, "On your list and Jo's, kept forever by Jo" or "On your list and on James's and Jo's, kept forever by James and Jo", and its line does not read as the viewer's own mark above their "Keep forever" (`model::card_reason`, from `Card::keeper_names`, the other keepers by name, read from the same list snapshot; round 1 of task 9, W-M3).
 Where the viewer keeps the title, whoever else does, or does not list it, the words are as above.
 On My watchlist, where every title is the viewer's, a card's line never says "your list" (`model::own_list_line`, finding 39 of the follow-up).
 It names only the others who list the title: "Also on Jo's list", "Also on James's and Jo's lists".
 A title with a state says the state first, with a capital, then the others after a comma, "Kept forever, also on Jo's list".
+A show missing episodes says them first in the same way: "S02E01 not found yet, S02E02 being fetched. DMM keeps looking. Also on Jo's list." and "S02E01 cannot be fetched. The show's details are incomplete. Also on Jo's list."
 After words that end in a full stop, or that hold a colon, after which "also" would read as said of what follows it, the others are a sentence of their own: "Not found yet. DMM looks again on 7 Dec. Also on Jo's list." and "Cannot be fetched: its details are incomplete. Also on Jo's list." (round 1 of task 9, W-I1).
 A kept title the viewer does not keep says whose keep it is after the others: "Also on Jo's list, where it is kept forever" with one other, "Also on James's and Jo's lists, kept forever by Jo", and "… kept forever by both" when the two others both keep it.
 A plain listed title nobody else lists has no such line.

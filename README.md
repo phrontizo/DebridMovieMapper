@@ -456,6 +456,10 @@ A film whose next search is due today, was due before or falls on a day that can
 A run marks such a title when it tries it; until then every page reads it from the title's details as TMDB gave them, and a title whose details gain an IMDB id says "Waiting" again.
 DMM asks TMDB again a day later, then weekly, and spends none of a run's searches on the title in between.
 "Not found yet" and "Cannot be fetched" are red: a listed title has no copy and DMM is not getting one.
+A show on a list that has a copy to watch can still miss aired episodes, and then its card names them by state, such as "On your list, S02E05 not found yet, S02E06 and S02E07 waiting to be fetched. DMM keeps looking.", and counts them beyond three, such as "5 episodes waiting to be fetched".
+When the show has no IMDB id, its line ends with the reason, such as "S02E01 cannot be fetched. The show's details are incomplete.".
+Its ribbon is the first of "Cannot be fetched", "Not found yet", "Fetching" and "Waiting" that any of those episodes is in, also on a show you keep forever, and its page says the same line.
+The episodes come from what the episode monitor planned to fetch at its last run and from the copies on their way; a show whose copy's episodes DMM could not read from its file names shows none.
 "In a set" marks a title on no list that stays because of a torrent holding it, a set: one that also holds a title that is on a list, about to go on the designated user's list, or still in its removal delay at the moment this title would leave, or one DMM could not split (below).
 For the first, the card of such a title names the title that keeps it, "In a set with Quantum of Solace, so it stays", or gives the set's size when the set holds several such titles, "In a set of 24 films, so it stays" (or "of 3 titles" when the set holds a show).
 Its page says it leaves when the set does.

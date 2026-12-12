@@ -443,6 +443,7 @@ fn card_for(hit: &Hit, library: &Library) -> Card {
         progress: None,
         coming: None,
         group_order: None,
+        missing: Vec::new(),
     }
 }
 

@@ -234,6 +234,33 @@ test("a film a set keeps says why it stays, and its copy's line says how it came
   ]);
 });
 
+// Rules 13 to 15 of the watchlist-fetch-states design. The household holds the first season of
+// Zodiac Coast, which Jo and James list, and a copy of S02E02 coming in; the episode monitor
+// planned S02E01, which a search missed, and S02E03. Its card and its page say the same line, the
+// missing episodes by state after the lists, under the ribbon of the first state, and the page
+// draws both copies.
+test("a show's page names the episodes it is missing, as its card does", async ({ page, context }) => {
+  await signIn(context, s, 'admin');
+  const title = s.titles.missing_episodes;
+  const line =
+    "On James's and Jo's lists, S02E01 not found yet, S02E02 being fetched, S02E03 waiting to be fetched. DMM keeps looking.";
+  await page.goto(at(s, '/ui/library'));
+  const card = page.locator('article.card').filter({
+    has: page.getByRole('heading', { name: new RegExp(`^${title.name}\\b`) }),
+  });
+  await expect(card.locator('.reason')).toHaveText(line);
+  await expect(card.locator('.ribbon')).toHaveText('Not found yet');
+
+  await page.goto(at(s, title.path));
+  await expect(page.locator('.title-page .status')).toHaveText(line);
+  await expect(page.locator('.title-page .poster .ribbon')).toHaveText('Not found yet');
+  const holds = page.locator('section').filter({ has: page.getByRole('heading', { name: 'What the library holds' }) });
+  expect((await holds.getByRole('listitem').allTextContents()).sort()).toEqual([
+    '1 episode, season 2 · 1080p BluRay · being fetched',
+    '6 episodes, season 1 · 1080p BluRay · added directly',
+  ]);
+});
+
 // Ruling 23 of the torrent-holds-files plan. The household holds a film added at the debrid
 // service in one torrent with a second film whose names give no year, which DMM could not split.
 // Nobody lists it and its delay ran out long ago. Its card and its page say it stays, the page

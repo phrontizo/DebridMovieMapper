@@ -641,6 +641,7 @@ mod tests {
             progress: None,
             coming: None,
             group_order: None,
+            missing: Vec::new(),
         }
     }
 

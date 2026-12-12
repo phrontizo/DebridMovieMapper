@@ -15,7 +15,7 @@ Each table is a page and each row a control.
 "Result" says whether the press did what its words promise, by the check the walk makes for it, whether it was refused for a reason the page gives, or whether it failed.
 A link that leaves the pages is listed with where it leads, and not followed.
 
-46 pages, 681 controls on them, 387 presses.
+46 pages, 698 controls on them, 404 presses.
 
 ## signin
 
@@ -27,7 +27,7 @@ In the `household` scenario, with nobody signed in: 1 control, 1 control pressed
 
 ## library
 
-In the `household` scenario, signed in as the admin: 102 controls, 102 controls pressed here.
+In the `household` scenario, signed in as the admin: 111 controls, 111 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is pressed here for every page of this scenario and person, which draw the same 9 controls.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
@@ -133,6 +133,15 @@ Its frame, the navigation with "Sign out" and the footer, is pressed here for ev
 | Link "Zero Meridian Fetching" (Zero Meridian (2014), hidden from a screen reader) | GET /ui/title/m/119 | 200 | /ui/title/m/119 | "Zero Meridian (2014)" | Done: shows the page it names |
 | Link "Zero Meridian (2014)" (Zero Meridian (2014)) | GET /ui/title/m/119 | 200 | /ui/title/m/119 | "Zero Meridian (2014)" | Done: shows the page it names |
 | Button "Add to my list" (Zero Meridian (2014)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.119#card-m-119 | "Library"; notice: "Zero Meridian is on your list." | Done: says the title is on the list |
+| Link "Zodiac Coast Not found yet" (Zodiac Coast (2024), hidden from a screen reader) | GET /ui/title/s/207 | 200 | /ui/title/s/207 | "Zodiac Coast (2024)" | Done: shows the page it names |
+| Link "Zodiac Coast (2024)" (Zodiac Coast (2024)) | GET /ui/title/s/207 | 200 | /ui/title/s/207 | "Zodiac Coast (2024)" | Done: shows the page it names |
+| Button "Add to my list" (Zodiac Coast (2024)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=s.207#card-s-207 | "Library"; notice: "Zodiac Coast is on your list." | Done: says the title is on the list |
+| Link "Zone Seven Cannot be fetched" (Zone Seven (2024), hidden from a screen reader) | GET /ui/title/s/208 | 200 | /ui/title/s/208 | "Zone Seven (2024)" | Done: shows the page it names |
+| Link "Zone Seven (2024)" (Zone Seven (2024)) | GET /ui/title/s/208 | 200 | /ui/title/s/208 | "Zone Seven (2024)" | Done: shows the page it names |
+| Button "Add to my list" (Zone Seven (2024)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=s.208#card-s-208 | "Library"; notice: "Zone Seven is on your list." | Done: says the title is on the list |
+| Link "Zuma Point Fetching" (Zuma Point (2024), hidden from a screen reader) | GET /ui/title/s/209 | 200 | /ui/title/s/209 | "Zuma Point (2024)" | Done: shows the page it names |
+| Link "Zuma Point (2024)" (Zuma Point (2024)) | GET /ui/title/s/209 | 200 | /ui/title/s/209 | "Zuma Point (2024)" | Done: shows the page it names |
+| Button "Add to my list" (Zuma Point (2024)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=s.209#card-s-209 | "Library"; notice: "Zuma Point is on your list." | Done: says the title is on the list |
 | Link "About" (footer) | GET /ui/about | 200 | /ui/about | "About" | Done: shows the page it names |
 
 ## library-leaving
@@ -640,7 +649,7 @@ Its frame, the navigation with "Sign out" and the footer, is pressed here for ev
 
 ## watchlist-member
 
-In the `household` scenario, signed in as the member: 32 controls, 32 controls pressed here.
+In the `household` scenario, signed in as the member: 40 controls, 40 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is pressed here for every page of this scenario and person, which draw the same 6 controls.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
@@ -660,6 +669,14 @@ Its frame, the navigation with "Sign out" and the footer, is pressed here for ev
 | Link "Far Meadow (2019)" (Far Meadow (2019)) | GET /ui/title/s/206 | 200 | /ui/title/s/206 | "Far Meadow (2019)" | Done: shows the page it names |
 | Button "Keep forever" (Far Meadow (2019)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=s.206#card-s-206 | "My watchlist"; notice: "Far Meadow is kept forever." | Done: says the title is kept forever |
 | Button "Remove" (Far Meadow (2019)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=s.206#card-s-206 | "My watchlist"; notice: "Far Meadow is off your list." | Done: says the title is off the list |
+| Link "Zodiac Coast Not found yet" (Zodiac Coast (2024), hidden from a screen reader) | GET /ui/title/s/207 | 200 | /ui/title/s/207 | "Zodiac Coast (2024)" | Done: shows the page it names |
+| Link "Zodiac Coast (2024)" (Zodiac Coast (2024)) | GET /ui/title/s/207 | 200 | /ui/title/s/207 | "Zodiac Coast (2024)" | Done: shows the page it names |
+| Button "Keep forever" (Zodiac Coast (2024)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=s.207#card-s-207 | "My watchlist"; notice: "Zodiac Coast is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (Zodiac Coast (2024)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=s.207#card-s-207 | "My watchlist"; notice: "Zodiac Coast is off your list." | Done: says the title is off the list |
+| Link "Zone Seven Cannot be fetched" (Zone Seven (2024), hidden from a screen reader) | GET /ui/title/s/208 | 200 | /ui/title/s/208 | "Zone Seven (2024)" | Done: shows the page it names |
+| Link "Zone Seven (2024)" (Zone Seven (2024)) | GET /ui/title/s/208 | 200 | /ui/title/s/208 | "Zone Seven (2024)" | Done: shows the page it names |
+| Button "Keep forever" (Zone Seven (2024)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=s.208#card-s-208 | "My watchlist"; notice: "Zone Seven is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (Zone Seven (2024)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=s.208#card-s-208 | "My watchlist"; notice: "Zone Seven is off your list." | Done: says the title is off the list |
 | Link "Small Hours" (Small Hours (2020), hidden from a screen reader) | GET /ui/title/m/108 | 200 | /ui/title/m/108 | "Small Hours (2020)" | Done: shows the page it names |
 | Link "Small Hours (2020)" (Small Hours (2020)) | GET /ui/title/m/108 | 200 | /ui/title/m/108 | "Small Hours (2020)" | Done: shows the page it names |
 | Button "Keep forever" (Small Hours (2020)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=m.108#card-m-108 | "My watchlist"; notice: "Small Hours is kept forever." | Done: says the title is kept forever |

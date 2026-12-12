@@ -34,6 +34,16 @@ Once the debrid service has all of the copy again, it is one to watch again.
 `observe` replaces the copy if it stays stuck for `STALL_TIMEOUT_SECS`, or at its next pass if the debrid service reports it dead (rule 5).
 A copy `observe` leaves in place, because its title has no IMDB id or first-start setup is not finished, keeps its title at "Fetching" for as long as it stays.
 
+A listed show with a copy to watch can still miss episodes, and its card says which (rules 10 to 15).
+An episode no available copy supplies has a state when the episode monitor's last plan for the show names it (the `episode_plans` table) or a copy of it is on its way.
+It cannot be fetched when the plan names it and the show was marked for having no IMDB id, is not found yet when the plan names it and a search of it missed, is being fetched when a copy of it is on its way, and waits when the plan names it.
+The card takes the ribbon of the first of those states that any of its episodes is in, in place of "Kept", and its line names the episodes of each state: "On your list, S02E05 not found yet, S02E06 and S02E07 waiting to be fetched. DMM keeps looking.", or "5 episodes waiting to be fetched" beyond three.
+The reason an episode cannot be fetched closes the line as a sentence that names the show: "S02E01 cannot be fetched, S02E02 being fetched. The show's details are incomplete."
+A title's page says the same line under the name.
+The episodes a copy supplies are those the library's tree places its files on, and a show whose available copy's episodes DMM could not read names none, so a card never names as missing an episode the library holds.
+A show with no copy to watch has the title's state, as before.
+The pages read the plans from the database and ask TMDB nothing.
+
 ## The rules
 
 1. A title is kept while it is on at least one user's list.

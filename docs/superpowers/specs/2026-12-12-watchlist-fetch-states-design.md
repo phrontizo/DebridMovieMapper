@@ -96,6 +96,8 @@ A copy DMM had accepted, which later goes back to unfinished, is never replaced,
     It takes the place of "Kept", as a title's state does today.
 14. Its card's line names the episodes of each state, in that order: up to three by their codes ("S02E05 and S02E06 not found yet"), and by their number beyond that ("5 episodes waiting to be fetched").
     The words of each state are those a title's state has today, and "DMM keeps looking." follows "not found yet" as it does for a show today.
+    The reason an episode cannot be fetched is not in its group: it closes the line as a sentence that names the show, as "DMM keeps looking." does, so that it is not read as said of the group after it: "S02E01 cannot be fetched, S02E02 being fetched. The show's details are incomplete." (the controller's decision in the review of Task 7).
+    A line never has both closing sentences, since a show's mark makes every episode its record names "Cannot be fetched" (rule 10).
 15. The ribbon and the line are the card's, so the Library page and the search's results show them too, and a title's page says the same in a sentence.
 
 ### The filters

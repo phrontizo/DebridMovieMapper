@@ -2271,6 +2271,63 @@ mod tests {
         reads_as_a_page_should(&body);
     }
 
+    /// Rule 15 of the watchlist-fetch-states design: the page of a listed show with an available
+    /// season, a stored plan of two episodes and a miss on the first says what its card says, the
+    /// missing episodes by state, in its status line under the name, under the ribbon of the first.
+    #[tokio::test]
+    async fn a_shows_page_names_the_episodes_it_is_missing() {
+        use crate::store::{episode_plan, episode_slot};
+        use crate::torrents::fixtures::{added_directly, episode_file, show};
+        let r = rig(Arc::new(MockScraper::default())).await;
+        known(
+            &r.store,
+            MediaType::Show,
+            7,
+            "Long Night",
+            Some("tt0000007"),
+        )
+        .await;
+        let season_one = added_directly(
+            vec![show(7, "Long Night", "2020")],
+            (1..=3)
+                .map(|e| {
+                    episode_file(
+                        &format!("/Long.Night.S01E0{e}.mkv"),
+                        1_000_000_000,
+                        7,
+                        &[(1, e)],
+                    )
+                })
+                .collect(),
+        );
+        crate::ui::model::test_support::hold_torrent(&r.store, &hash(77), season_one).await;
+        listed(&r.store, &r.sam, (MediaType::Show, 7), EntryOrigin::Ui, 10).await;
+        r.store
+            .put_episode_plan(7, episode_plan(&[(2, 1), (2, 2)], 50))
+            .await
+            .unwrap();
+        r.store
+            .record_fetch_miss(episode_slot(7, 2, 1), 40)
+            .await
+            .unwrap();
+
+        let (status, body) = r.page("/ui/title/s/7").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            body.contains(
+                r#"<p class="status">On your list, S02E01 not found yet, S02E02 waiting to be fetched. DMM keeps looking.</p>"#
+            ),
+            "{body}"
+        );
+        assert!(
+            body.contains(
+                r#"<span class="ribbon ribbon-miss" aria-hidden="true">Not found yet</span>"#
+            ),
+            "{body}"
+        );
+        reads_as_a_page_should(&body);
+    }
+
     /// Rule 7 and ruling 16: a record that is only shown, as the scan writes one for a torrent the
     /// engine rejected, counts for nothing, so the page of the title it holds says the library
     /// does not hold it, draws no copy of it and offers the check of what can be fetched.

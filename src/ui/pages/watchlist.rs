@@ -721,10 +721,10 @@ fn grouped(cards: Vec<Card>) -> Vec<(Stage, Vec<Card>)> {
         {
             card.progress = None;
         }
-        // A kept card whose own line says "Kept forever" says it once; one whose line gives
-        // another state, such as that it waits to be fetched, says why it stays (round 1 of task
-        // 9, W-M4).
-        if stage == Stage::Watched && card.kept_by_me && card.status != CardStatus::Kept {
+        // A kept card whose own line says "Kept forever" says it once; one whose line gives a
+        // state that keeps the viewer from watching, such as that it waits to be fetched or that
+        // an episode of it does, says why it stays (round 1 of task 9, W-M4).
+        if stage == Stage::Watched && card.kept_by_me && !card.states().is_empty() {
             card.notes.push(KEPT.to_string());
         }
         if let Some((_, group)) = groups.iter_mut().find(|(s, _)| *s == stage) {

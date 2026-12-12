@@ -6,7 +6,7 @@ use crate::app_state::AppState;
 use crate::error::AppError;
 use crate::keeping::{self, StaysWith, TitleKey};
 use crate::release::{quality_rank, QualitySummary};
-use crate::store::{title_of_miss_slot, ListSnapshot, OwnedStatus};
+use crate::store::{episode_of_slot, title_of_miss_slot, ListSnapshot, OwnedStatus};
 use crate::tasks::media_type_of;
 use crate::titles::TitleRecord;
 use crate::tmdb_client::{NextEpisode, ShowStatus};
@@ -277,19 +277,191 @@ pub(crate) const UNSPLIT_SET_SENTENCE: &str = "It is on no list, but stays: its 
 /// 7 Dec." for a film a search missed whose next search falls on a later day, "not found yet. DMM
 /// keeps looking." for any other title a search missed, and "cannot be fetched: its details are
 /// incomplete" for one with no IMDB id (findings 34 and 37 of the follow-up). `None` for a plain
-/// listed title and for every status of a title on no list.
+/// listed title and for every status of a title on no list. The four states' words are
+/// [`FetchState::words`], which a show's line for its missing episodes says too.
 pub(crate) fn listed_state_words(status: &CardStatus) -> Option<String> {
+    if *status == CardStatus::Kept {
+        return Some("kept forever".to_string());
+    }
+    let words = FetchState::of_status(status)?.words();
     Some(match status {
-        CardStatus::Kept => "kept forever".to_string(),
-        CardStatus::Waiting => "waiting to be fetched".to_string(),
-        CardStatus::Fetching => "being fetched".to_string(),
         CardStatus::NotFoundYet { again: Some(on) } => {
-            format!("not found yet. DMM looks again on {}.", short_date(*on))
+            format!("{words}. DMM looks again on {}.", short_date(*on))
         }
-        CardStatus::NotFoundYet { again: None } => "not found yet. DMM keeps looking.".to_string(),
-        CardStatus::CannotBeFetched => "cannot be fetched: its details are incomplete".to_string(),
-        _ => return None,
+        CardStatus::NotFoundYet { again: None } => format!("{words}. DMM keeps looking."),
+        CardStatus::CannotBeFetched => format!("{words}: its details are incomplete"),
+        _ => words.to_string(),
     })
+}
+
+/// What keeps a person from watching a listed title, or one episode of a listed show, declared in
+/// the order of rule 13 of the watchlist-fetch-states design: a show's ribbon is the first of them
+/// that any of its episodes is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum FetchState {
+    CannotBeFetched,
+    NotFoundYet,
+    Fetching,
+    Waiting,
+}
+
+impl FetchState {
+    /// The state a title's own status says; `None` for a status that is none of the four.
+    pub(crate) fn of_status(status: &CardStatus) -> Option<FetchState> {
+        match status {
+            CardStatus::CannotBeFetched => Some(FetchState::CannotBeFetched),
+            CardStatus::NotFoundYet { .. } => Some(FetchState::NotFoundYet),
+            CardStatus::Fetching => Some(FetchState::Fetching),
+            CardStatus::Waiting => Some(FetchState::Waiting),
+            _ => None,
+        }
+    }
+
+    /// The status of a card whose first state is this one. "Not found yet" names no day, as a
+    /// show's never does ([`TitleFacts::looks_again_on`]).
+    pub(crate) fn status(self) -> CardStatus {
+        match self {
+            FetchState::CannotBeFetched => CardStatus::CannotBeFetched,
+            FetchState::NotFoundYet => CardStatus::NotFoundYet { again: None },
+            FetchState::Fetching => CardStatus::Fetching,
+            FetchState::Waiting => CardStatus::Waiting,
+        }
+    }
+
+    /// The words of this state, in the one place that holds them: a title's line says them
+    /// ([`listed_state_words`]), and so does a show's line after the episodes in this state
+    /// (rule 14). What follows them, the reason a title cannot be fetched or "DMM keeps looking.",
+    /// is the caller's.
+    fn words(self) -> &'static str {
+        match self {
+            FetchState::CannotBeFetched => "cannot be fetched",
+            FetchState::NotFoundYet => "not found yet",
+            FetchState::Fetching => "being fetched",
+            FetchState::Waiting => "waiting to be fetched",
+        }
+    }
+}
+
+/// What is known about a listed show, enough to give each episode it is missing a state
+/// ([`episode_states`]).
+pub(crate) struct ShowFacts<'a> {
+    /// The episodes the episode monitor last planned to fetch (`store::EpisodePlan`); `None` when
+    /// the show has no stored plan.
+    pub plan: Option<&'a [(u32, u32)]>,
+    /// A slot of the show carries the mark of a title with no IMDB id, which holds back the whole
+    /// show (`fetch_pacing::FetchMiss::no_imdb_id`).
+    pub marked: bool,
+    /// The episodes whose slot holds a miss.
+    pub missed: &'a HashSet<(u32, u32)>,
+    /// Each copy of the show: the episodes it supplies, as the library's tree places its files
+    /// (`TitleCopy::provides`, empty when DMM could not read them), and its standing.
+    pub copies: &'a [(Vec<(u32, u32)>, CopyStanding)],
+}
+
+/// The state of each episode of a listed show that no available copy supplies, sorted by episode
+/// (rules 10 to 12 of the watchlist-fetch-states design). An episode has one when the plan names
+/// it or a copy of it is on its way: "Cannot be fetched" when the plan names it and the show is
+/// marked, "Not found yet" when the plan names it and its slot holds a miss, "Fetching" when a copy
+/// of it is on its way, and "Waiting" when the plan names it. Empty for a show with no available
+/// copy, which has the title's state, and for one with an available copy whose episodes DMM could
+/// not read, since that copy may hold the very episodes the plan names.
+pub(crate) fn episode_states(show: &ShowFacts) -> Vec<((u32, u32), FetchState)> {
+    let supplied = |standing: CopyStanding| {
+        show.copies
+            .iter()
+            .filter(move |(_, s)| *s == standing)
+            .map(|(episodes, _)| episodes)
+    };
+    if supplied(CopyStanding::Available).next().is_none()
+        || supplied(CopyStanding::Available).any(|episodes| episodes.is_empty())
+    {
+        return Vec::new();
+    }
+    let held: HashSet<(u32, u32)> = supplied(CopyStanding::Available)
+        .flatten()
+        .copied()
+        .collect();
+    let coming: HashSet<(u32, u32)> = supplied(CopyStanding::OnItsWay)
+        .flatten()
+        .copied()
+        .collect();
+    let planned: HashSet<(u32, u32)> = show.plan.unwrap_or_default().iter().copied().collect();
+    let episodes: BTreeSet<(u32, u32)> = planned
+        .union(&coming)
+        .filter(|episode| !held.contains(episode))
+        .copied()
+        .collect();
+    episodes
+        .into_iter()
+        .map(|episode| {
+            let state = if planned.contains(&episode) && show.marked {
+                FetchState::CannotBeFetched
+            } else if planned.contains(&episode) && show.missed.contains(&episode) {
+                FetchState::NotFoundYet
+            } else if coming.contains(&episode) {
+                FetchState::Fetching
+            } else {
+                FetchState::Waiting
+            };
+            (episode, state)
+        })
+        .collect()
+}
+
+/// The episodes of a show in one state, for its card's line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Missing {
+    pub state: FetchState,
+    /// Sorted.
+    pub episodes: Vec<(u32, u32)>,
+}
+
+/// `states`, as [`episode_states`] gives them, gathered by state in the order of rule 13.
+fn missing_of(states: Vec<((u32, u32), FetchState)>) -> Vec<Missing> {
+    let mut by_state: BTreeMap<FetchState, Vec<(u32, u32)>> = BTreeMap::new();
+    for (episode, state) in states {
+        by_state.entry(state).or_default().push(episode);
+    }
+    by_state
+        .into_iter()
+        .map(|(state, episodes)| Missing { state, episodes })
+        .collect()
+}
+
+/// A show's line for the episodes it is missing (rule 14): each state's episodes, in the order of
+/// rule 13, up to three by their codes and beyond that by their number, then the state's words:
+/// "S02E05 not found yet, S02E06 and S02E07 waiting to be fetched", "5 episodes being fetched".
+/// "DMM keeps looking." ends a line that has an episode not found yet, as it ends the line of a
+/// show not found yet, and "The show's details are incomplete." one that has an episode that
+/// cannot be fetched. A show never has both, since its mark holds back every episode its plan
+/// names (rule 10). The line takes the place of a title's state words after whose list the show
+/// is on.
+pub(crate) fn missing_words(missing: &[Missing]) -> String {
+    let groups: Vec<String> = missing
+        .iter()
+        .map(|m| {
+            let named = if m.episodes.len() > 3 {
+                format!("{} episodes", m.episodes.len())
+            } else {
+                let codes: Vec<String> = m
+                    .episodes
+                    .iter()
+                    .map(|&(season, episode)| episode_code(season, episode))
+                    .collect();
+                in_a_sentence(&codes)
+            };
+            format!("{named} {}", m.state.words())
+        })
+        .collect();
+    let line = groups.join(", ");
+    let has = |state: FetchState| missing.iter().any(|m| m.state == state);
+    if has(FetchState::CannotBeFetched) {
+        format!("{line}. The show's details are incomplete.")
+    } else if has(FetchState::NotFoundYet) {
+        format!("{line}. DMM keeps looking.")
+    } else {
+        line
+    }
 }
 
 /// Whose list a title is on, then `then`: "On your list and Jo's, `then`", or `then` alone, with a
@@ -379,13 +551,19 @@ pub(crate) fn own_list_line(
             _ => Some(reason_text(status, others, false)),
         };
     };
-    let state = capitalised(&state);
-    Some(match also {
+    Some(state_then_others(capitalised(&state), also))
+}
+
+/// A state's words on My watchlist, then the others who list the title, `also` ([`also_on`]):
+/// after a comma, or as a sentence of their own after words that end in a full stop or hold a
+/// colon ([`own_list_line`]).
+fn state_then_others(state: String, also: Option<String>) -> String {
+    match also {
         None => state,
         Some(also) if state.ends_with('.') => format!("{state} {}.", capitalised(&also)),
         Some(also) if state.contains(':') => format!("{state}. {}.", capitalised(&also)),
         Some(also) => format!("{state}, {also}"),
-    })
+    }
 }
 
 impl Card {
@@ -393,7 +571,8 @@ impl Card {
     /// viewer's, so the viewer, who leads `lister_names` on a title they list, leaves it, and with
     /// them their initial; the reason becomes [`own_list_line`]'s line, which is empty for a plain
     /// title nobody else lists, and the markup then draws no reason line. A title others keep and
-    /// the viewer does not says whose keep it is.
+    /// the viewer does not says whose keep it is. A show missing episodes says them in place of a
+    /// title's state ([`missing_words`]), then the others.
     pub(crate) fn on_own_list(mut self) -> Card {
         if self.on_my_list && !self.lister_names.is_empty() {
             self.lister_names.remove(0);
@@ -403,8 +582,25 @@ impl Card {
         } else {
             &self.keeper_names
         };
-        self.reason = own_list_line(&self.status, &self.lister_names, keepers).unwrap_or_default();
+        self.reason = if self.missing.is_empty() {
+            own_list_line(&self.status, &self.lister_names, keepers).unwrap_or_default()
+        } else {
+            state_then_others(
+                capitalised(&missing_words(&self.missing)),
+                also_on(&self.lister_names),
+            )
+        };
         self
+    }
+
+    /// The states that keep the viewer from watching the title: those of the episodes a show is
+    /// missing ([`Card::missing`]), and otherwise the title's own state when it has one.
+    pub(crate) fn states(&self) -> Vec<FetchState> {
+        if self.missing.is_empty() {
+            FetchState::of_status(&self.status).into_iter().collect()
+        } else {
+            self.missing.iter().map(|m| m.state).collect()
+        }
     }
 }
 
@@ -854,6 +1050,10 @@ pub(crate) struct Card {
     /// `progress`, so `None` on a title the viewer does not list and whenever their watch state
     /// was not read.
     pub group_order: Option<GroupOrder>,
+    /// The episodes a listed show is missing, by state in the order of rule 13 of the
+    /// watchlist-fetch-states design ([`episode_states`]); the card's status is the first one's,
+    /// and its line names them. Empty for a film and for a show with no episode in a state.
+    pub missing: Vec<Missing>,
 }
 
 /// A poster file name TMDB's image host and this service's poster route both accept: letters,
@@ -892,6 +1092,8 @@ struct TitleEntry {
     /// The ids of the users who keep it forever.
     keepers: Vec<String>,
     detail: Option<String>,
+    /// The episodes a listed show is missing ([`Card::missing`]).
+    missing: Vec<Missing>,
 }
 
 /// Every title in the library and every listed title, plus the items the library could not
@@ -924,10 +1126,10 @@ pub(crate) struct Library {
 /// Read the library as `viewer` sees it at `now`, with the removal delay of `config`, the
 /// request's reading of the configuration, behind each leaving date. Each store table it needs is
 /// read once, whatever the number of titles: the lists, the torrent records, the title records, the
-/// fetch misses, the cached listings, the users and the viewer's watch state. Fails when the
-/// lists cannot be read, so a title is never shown as on no list because of a failed read. When
-/// the viewer's watch state cannot be read, the failure is logged at warn and the library is read
-/// without it ([`Library::progress_read`]).
+/// fetch misses, the episode plans, the cached listings, the users and the viewer's watch state.
+/// Fails when the lists cannot be read, so a title is never shown as on no list because of a
+/// failed read. When the viewer's watch state cannot be read, the failure is logged at warn and
+/// the library is read without it ([`Library::progress_read`]).
 pub(crate) async fn load_library(
     app: &AppState,
     config: &crate::config::Config,
@@ -975,10 +1177,18 @@ async fn read_library(
     // What the runs recorded of each title's slots, a movie's or any of a show's episodes': when
     // the earliest slot a search missed is searched again, and whether a try found no IMDB id.
     let mut recorded: HashMap<(MediaType, u64), (Option<u64>, bool)> = HashMap::new();
+    // The episodes of each show whose slot holds a miss, by the show's TMDB id.
+    let mut missed_episodes: HashMap<u64, HashSet<(u32, u32)>> = HashMap::new();
     for (slot, miss) in store.all_fetch_misses().await {
         let Some(title) = title_of_miss_slot(&slot) else {
             continue;
         };
+        if let Some((show, season, episode)) = episode_of_slot(&slot).filter(|_| !miss.no_imdb_id) {
+            missed_episodes
+                .entry(show)
+                .or_default()
+                .insert((season, episode));
+        }
         let (next_try, no_imdb_id) = recorded.entry(title).or_default();
         if miss.no_imdb_id {
             *no_imdb_id = true;
@@ -987,6 +1197,8 @@ async fn read_library(
             *next_try = Some(next_try.map_or(at, |earlier| earlier.min(at)));
         }
     }
+    // The episodes the episode monitor last planned to fetch for each show.
+    let plans = store.all_episode_plans().await;
     let infos = store.load_all_infos().await;
     let users = store.all_users().await;
 
@@ -1102,6 +1314,23 @@ async fn read_library(
                 .filter(|at| key.0 == MediaType::Movie && on_a_later_day(*at, now)),
             cannot_fetch,
         };
+        // A listed show's episodes in a state, from its stored plan, the misses on its episodes'
+        // slots and the episodes each copy supplies, as the library's tree places its files.
+        let missing = if key.0 == MediaType::Show && facts.listed {
+            let shown: Vec<(Vec<(u32, u32)>, CopyStanding)> = copies
+                .iter()
+                .map(|(_, copy, standing)| (copy.provides.clone(), *standing))
+                .collect();
+            let none = HashSet::new();
+            missing_of(episode_states(&ShowFacts {
+                plan: plans.get(&key.1).map(|plan| plan.episodes.as_slice()),
+                marked,
+                missed: missed_episodes.get(&key.1).unwrap_or(&none),
+                copies: &shown,
+            }))
+        } else {
+            Vec::new()
+        };
         // The copy dedup and the selection pass call best.
         let detail = copies
             .iter()
@@ -1122,6 +1351,7 @@ async fn read_library(
                 .map(|(user, _)| user.clone())
                 .collect(),
             detail,
+            missing,
         });
     }
 
@@ -1239,7 +1469,12 @@ impl Library {
         lister_names.extend(others_of(&t.listers));
         let kept_by_me = t.keepers.contains(&viewer.id);
         let keeper_names = others_of(&t.keepers);
-        let status = status_of(&t.facts, self.removal_delay_secs);
+        // A show missing episodes takes the ribbon of the first state they are in, in place of
+        // "Kept" or no ribbon (rule 13).
+        let status = match t.missing.first() {
+            Some(first) => first.state.status(),
+            None => status_of(&t.facts, self.removal_delay_secs),
+        };
         let others_keeping: &[String] = if kept_by_me { &[] } else { &keeper_names };
         // A set's one kept title is named by the name its own card gives it; `reason_text` knows
         // no title's name, so the card's line is written here.
@@ -1251,8 +1486,13 @@ impl Library {
                 .map(str::to_string),
             _ => None,
         };
+        // A show's missing episodes take the place of a title's state words after whose list it is
+        // on (rule 14).
         let reason = match &status {
             CardStatus::InASet(set) => in_a_set_line(set, set_with.as_deref()),
+            _ if !t.missing.is_empty() => {
+                whose_then(&lister_names, on_my_list, &missing_words(&t.missing))
+            }
             _ => card_reason(&status, &lister_names, on_my_list, others_keeping),
         };
         // Only the viewer's own progress, and only on a title they list. When their watch state
@@ -1289,6 +1529,7 @@ impl Library {
             progress,
             coming,
             group_order,
+            missing: t.missing.clone(),
         }
     }
 
@@ -1312,6 +1553,7 @@ impl Library {
             progress: None,
             coming: None,
             group_order: None,
+            missing: Vec::new(),
         }));
         cards.sort_by_cached_key(name_key);
         cards
@@ -1930,6 +2172,169 @@ mod tests {
         );
     }
 
+    /// Rules 10 to 12 of the watchlist-fetch-states design: an episode no available copy supplies
+    /// has a state when the plan names it or a copy of it is on its way, the first of "Cannot be
+    /// fetched", "Not found yet", "Fetching" and "Waiting" that fits. An episode an available copy
+    /// supplies, or one only a gone copy holds, has none; a show whose available copy's episodes
+    /// could not be read, or with no available copy, gives no episode a state.
+    #[test]
+    fn an_episodes_state_comes_from_the_plan_its_slot_and_the_shows_copies() {
+        use CopyStanding::{Available, Gone, OnItsWay};
+        use FetchState::*;
+        let season_one: Vec<(u32, u32)> = (1..=6).map(|e| (1, e)).collect();
+        let held = (season_one, Available);
+        let no_miss = HashSet::new();
+        let missed = HashSet::from([(2, 5)]);
+        let states = |plan: &[(u32, u32)],
+                      marked: bool,
+                      missed: &HashSet<(u32, u32)>,
+                      copies: &[(Vec<(u32, u32)>, CopyStanding)]| {
+            episode_states(&ShowFacts {
+                plan: Some(plan),
+                marked,
+                missed,
+                copies,
+            })
+        };
+        let only_held = [held.clone()];
+
+        // The plan names it, and nothing else is known of it: it waits.
+        assert_eq!(
+            states(&[(2, 5)], false, &no_miss, &only_held),
+            [((2, 5), Waiting)]
+        );
+        // Its slot holds a miss: not found yet.
+        assert_eq!(
+            states(&[(2, 5)], false, &missed, &only_held),
+            [((2, 5), NotFoundYet)]
+        );
+        // The show is marked: every episode the plan names cannot be fetched, one with a miss too.
+        assert_eq!(
+            states(&[(2, 5), (2, 6)], true, &missed, &only_held),
+            [((2, 5), CannotBeFetched), ((2, 6), CannotBeFetched)]
+        );
+        // A copy on its way holds an episode the plan does not name: it is being fetched, and the
+        // states come sorted by episode.
+        let coming = [held.clone(), (vec![(2, 6)], OnItsWay)];
+        assert_eq!(
+            states(&[(2, 5)], false, &no_miss, &coming),
+            [((2, 5), Waiting), ((2, 6), Fetching)]
+        );
+        assert_eq!(
+            episode_states(&ShowFacts {
+                plan: None,
+                marked: false,
+                missed: &no_miss,
+                copies: &coming,
+            }),
+            [((2, 6), Fetching)]
+        );
+        // A copy on its way holds an episode the plan still names and whose slot holds a miss: not
+        // found yet comes first.
+        let coming = [held.clone(), (vec![(2, 5)], OnItsWay)];
+        assert_eq!(
+            states(&[(2, 5)], false, &missed, &coming),
+            [((2, 5), NotFoundYet)]
+        );
+        // An available copy holds what the plan still names: no state.
+        let arrived = [held.clone(), (vec![(2, 5)], Available)];
+        assert!(states(&[(2, 5)], false, &missed, &arrived).is_empty());
+        // A gone copy holds an episode the plan does not name: no state.
+        let gone = [held.clone(), (vec![(3, 1)], Gone)];
+        assert!(states(&[], false, &no_miss, &gone).is_empty());
+        // Rule 11: an available copy whose episodes DMM could not read may hold the very episodes
+        // the plan names, so no episode has a state, beside a copy that names its episodes too.
+        let unread = (Vec::new(), Available);
+        let plan = [(2, 1), (2, 2), (2, 3)];
+        assert!(states(&plan, false, &no_miss, std::slice::from_ref(&unread)).is_empty());
+        assert!(states(&plan, false, &no_miss, &[held, unread]).is_empty());
+        // Rule 12: with no available copy the show has the title's state.
+        let none_available = [(vec![(1, 1)], OnItsWay), (vec![(1, 2)], Gone)];
+        assert!(states(&plan, false, &missed, &none_available).is_empty());
+    }
+
+    /// Rule 14 of the watchlist-fetch-states design: a show's line names the episodes of each
+    /// state, in the order of rule 13, up to three by their codes and beyond that by their number,
+    /// in the words of a title's state. "DMM keeps looking." ends a line with an episode not found,
+    /// and "The show's details are incomplete." one with an episode that cannot be fetched.
+    #[test]
+    fn a_shows_line_names_its_missing_episodes_by_state() {
+        let missing = |state: FetchState, episodes: &[(u32, u32)]| Missing {
+            state,
+            episodes: episodes.to_vec(),
+        };
+        let cases = [
+            (
+                vec![missing(FetchState::NotFoundYet, &[(2, 5)])],
+                "S02E05 not found yet. DMM keeps looking.",
+            ),
+            (
+                vec![missing(FetchState::Waiting, &[(2, 5), (2, 6)])],
+                "S02E05 and S02E06 waiting to be fetched",
+            ),
+            (
+                vec![missing(FetchState::Fetching, &[(2, 5), (2, 6), (2, 7)])],
+                "S02E05, S02E06 and S02E07 being fetched",
+            ),
+            (
+                vec![missing(
+                    FetchState::Waiting,
+                    &[(2, 5), (2, 6), (2, 7), (2, 8), (2, 9)],
+                )],
+                "5 episodes waiting to be fetched",
+            ),
+            (
+                vec![
+                    missing(FetchState::NotFoundYet, &[(2, 5)]),
+                    missing(FetchState::Waiting, &[(2, 6), (2, 7)]),
+                ],
+                "S02E05 not found yet, S02E06 and S02E07 waiting to be fetched. DMM keeps looking.",
+            ),
+            (
+                vec![missing(FetchState::CannotBeFetched, &[(2, 5)])],
+                "S02E05 cannot be fetched. The show's details are incomplete.",
+            ),
+            (
+                vec![
+                    missing(FetchState::CannotBeFetched, &[(2, 1)]),
+                    missing(FetchState::Fetching, &[(2, 2)]),
+                ],
+                "S02E01 cannot be fetched, S02E02 being fetched. The show's details are incomplete.",
+            ),
+        ];
+        for (missing, words) in cases {
+            assert_eq!(missing_words(&missing), words, "{missing:?}");
+        }
+    }
+
+    /// The four states are declared in the order of rule 13, and each is a title's status and back.
+    #[test]
+    fn a_fetch_state_is_a_titles_status_and_back() {
+        use FetchState::*;
+        assert!(CannotBeFetched < NotFoundYet && NotFoundYet < Fetching && Fetching < Waiting);
+        for state in [CannotBeFetched, NotFoundYet, Fetching, Waiting] {
+            assert_eq!(FetchState::of_status(&state.status()), Some(state));
+        }
+        assert_eq!(
+            NotFoundYet.status(),
+            CardStatus::NotFoundYet { again: None }
+        );
+        assert_eq!(
+            FetchState::of_status(&CardStatus::NotFoundYet {
+                again: Some(1_700_000_000)
+            }),
+            Some(NotFoundYet)
+        );
+        for status in [
+            CardStatus::Listed,
+            CardStatus::Kept,
+            CardStatus::Leaving { on: 1 },
+            CardStatus::NotInLibrary,
+        ] {
+            assert_eq!(FetchState::of_status(&status), None, "{status:?}");
+        }
+    }
+
     /// Finding 37 of the follow-up: a day after today, by the clock the cards write dates by, is a
     /// later day; today, a day gone and a time that cannot be told are not.
     #[test]
@@ -2065,6 +2470,7 @@ mod tests {
             progress: None,
             coming: None,
             group_order: None,
+            missing: Vec::new(),
         };
         let shared = card(CardStatus::Kept, &["Sam", "James", "Jo"]).on_own_list();
         assert_eq!(shared.lister_names, ["James", "Jo"]);
@@ -2345,6 +2751,7 @@ mod tests {
             progress: None,
             coming: None,
             group_order: Some(order),
+            missing: Vec::new(),
         };
         let played = |at: Option<u64>| GroupOrder {
             last_played: at,
@@ -3549,6 +3956,191 @@ mod tests {
             .note_listing(&[listed_torrent(&hash(1), "downloaded", 100.0)], 100);
         let cards = library_for(&l, &sam).await.cards();
         assert_eq!(by_id(&cards, 1).status, CardStatus::Listed);
+    }
+
+    /// Hold a settled copy of the show `id`, which the debrid service lists, whose files the
+    /// library places on `episodes`, read as `provides` is.
+    async fn hold_episodes(store: &crate::store::Store, id: u64, episodes: &[(u32, u32)]) {
+        let copy = TitleCopy {
+            provides: episodes.to_vec(),
+            ..record(MediaType::Show, id, OwnedStatus::Verified)
+        };
+        store.put_owned(hash(id), copy).await.unwrap();
+        store
+            .put_infos(vec![(format!("id-{}", hash(id)), info(&hash(id), "pack"))])
+            .await
+            .unwrap();
+    }
+
+    /// Rules 10 to 15 of the watchlist-fetch-states design, through the library: a listed show with
+    /// an available season, a stored plan and a miss on one planned episode takes the ribbon of
+    /// its first missing episode's state, and its line names the episodes of each state after
+    /// whose list it is on, or, on My watchlist, alone. A kept show missing an episode takes that
+    /// episode's ribbon in place of "Kept" (rule 13). A show with no stored plan and no copy on its
+    /// way, and one whose available copy names no episode, read as before. A show's states are its
+    /// missing episodes', and a film's its own. A marked show's line gives the reason after its
+    /// episodes, in a sentence that names the show.
+    #[tokio::test]
+    async fn a_listed_shows_card_names_the_episodes_it_is_missing() {
+        use crate::store::{episode_plan, episode_slot};
+        let l = lib().await;
+        let s = &l.store;
+        let sam = person(s, "Sam").await;
+        let season_one: Vec<(u32, u32)> = (1..=6).map(|e| (1, e)).collect();
+        // 1: Sam's, an available season 1, a plan of two episodes of season 2 and a miss on the
+        // first.
+        hold_episodes(s, 1, &season_one).await;
+        list(s, &sam, MediaType::Show, 1, false).await;
+        s.put_episode_plan(1, episode_plan(&[(2, 1), (2, 2)], 50))
+            .await
+            .unwrap();
+        s.record_fetch_miss(episode_slot(1, 2, 1), 40)
+            .await
+            .unwrap();
+        // 2: the same, kept forever, with one episode planned.
+        hold_episodes(s, 2, &season_one).await;
+        list(s, &sam, MediaType::Show, 2, true).await;
+        s.put_episode_plan(2, episode_plan(&[(2, 1)], 50))
+            .await
+            .unwrap();
+        // 3: an available season 1, with no stored plan and no copy on its way.
+        hold_episodes(s, 3, &season_one).await;
+        list(s, &sam, MediaType::Show, 3, false).await;
+        // 4: an available copy whose episodes DMM could not read, with a plan and a miss.
+        hold_episodes(s, 4, &[]).await;
+        list(s, &sam, MediaType::Show, 4, false).await;
+        s.put_episode_plan(4, episode_plan(&[(2, 1)], 50))
+            .await
+            .unwrap();
+        s.record_fetch_miss(episode_slot(4, 2, 1), 40)
+            .await
+            .unwrap();
+        // 5: a film with no copy.
+        list(s, &sam, MediaType::Movie, 5, false).await;
+        // 6: Sam's and Jo's, an available season 1 and one episode of season 2 planned, marked
+        // for having no IMDB id.
+        let jo = person(s, "Jo").await;
+        hold_episodes(s, 6, &season_one).await;
+        list(s, &sam, MediaType::Show, 6, false).await;
+        list(s, &jo, MediaType::Show, 6, false).await;
+        s.put_episode_plan(6, episode_plan(&[(2, 1)], 50))
+            .await
+            .unwrap();
+        s.record_no_imdb_id(episode_slot(6, 2, 1), 40)
+            .await
+            .unwrap();
+
+        let library = library_for(&l, &sam).await;
+        let card = |media_type: MediaType, id: u64| library.card((media_type, id)).unwrap();
+        let missing = card(MediaType::Show, 1);
+        assert_eq!(missing.status, CardStatus::NotFoundYet { again: None });
+        assert_eq!(
+            missing.missing,
+            [
+                Missing {
+                    state: FetchState::NotFoundYet,
+                    episodes: vec![(2, 1)],
+                },
+                Missing {
+                    state: FetchState::Waiting,
+                    episodes: vec![(2, 2)],
+                },
+            ]
+        );
+        assert_eq!(
+            missing.states(),
+            [FetchState::NotFoundYet, FetchState::Waiting]
+        );
+        assert_eq!(
+            missing.reason,
+            "On your list, S02E01 not found yet, S02E02 waiting to be fetched. DMM keeps looking."
+        );
+        assert_eq!(
+            missing.on_own_list().reason,
+            "S02E01 not found yet, S02E02 waiting to be fetched. DMM keeps looking."
+        );
+        let kept = card(MediaType::Show, 2);
+        assert_eq!(kept.status, CardStatus::Waiting);
+        assert_eq!(kept.reason, "On your list, S02E01 waiting to be fetched");
+        assert!(kept.kept_by_me);
+        for id in [3, 4] {
+            let plain = card(MediaType::Show, id);
+            assert_eq!(plain.status, CardStatus::Listed, "{id}");
+            assert_eq!(plain.reason, "On your list", "{id}");
+            assert!(plain.missing.is_empty(), "{id}");
+            assert!(plain.states().is_empty(), "{id}");
+        }
+        let film = card(MediaType::Movie, 5);
+        assert!(film.missing.is_empty());
+        assert_eq!(film.states(), [FetchState::Waiting]);
+        // The reason an episode cannot be fetched is a sentence of its own that names the show,
+        // and the others who list it follow it as one more.
+        let marked = card(MediaType::Show, 6);
+        assert_eq!(marked.status, CardStatus::CannotBeFetched);
+        assert_eq!(
+            marked.reason,
+            "On your list and Jo's, S02E01 cannot be fetched. The show's details are incomplete."
+        );
+        assert_eq!(
+            marked.on_own_list().reason,
+            "S02E01 cannot be fetched. The show's details are incomplete. Also on Jo's list."
+        );
+    }
+
+    /// The episodes a show's copy supplies are those its files are placed on, as the library's tree
+    /// serves them, a file of two episodes included, so a card never names as missing an episode
+    /// the library holds. A copy on its way gives its episodes "Fetching", and another user's line
+    /// names whose list the show is on.
+    #[tokio::test]
+    async fn a_shows_missing_episodes_are_those_no_placed_file_supplies() {
+        use crate::store::episode_plan;
+        use crate::torrents::fixtures::{added_directly, episode_file, show};
+        let l = lib().await;
+        let s = &l.store;
+        let sam = person(s, "Sam").await;
+        let jo = person(s, "Jo").await;
+        let pack = added_directly(
+            vec![show(9, "Long Night", "2020")],
+            vec![
+                episode_file("/Long.Night.S02E01.mkv", 1_000, 9, &[(2, 1)]),
+                episode_file("/Long.Night.S02E02E03.mkv", 2_000, 9, &[(2, 2), (2, 3)]),
+            ],
+        );
+        hold_torrent(s, &hash(9), pack).await;
+        // An episode on its way, which the plan does not name, as the monitor plans none a copy
+        // supplies.
+        let coming = TitleCopy {
+            provides: vec![(2, 5)],
+            ..record(MediaType::Show, 9, OwnedStatus::Pending)
+        };
+        s.put_owned(hash(109), coming).await.unwrap();
+        list(s, &jo, MediaType::Show, 9, false).await;
+        s.put_episode_plan(9, episode_plan(&[(2, 2), (2, 3), (2, 4)], 50))
+            .await
+            .unwrap();
+
+        let card = library_for(&l, &sam)
+            .await
+            .card((MediaType::Show, 9))
+            .unwrap();
+        assert_eq!(card.status, CardStatus::Fetching);
+        assert_eq!(
+            card.missing,
+            [
+                Missing {
+                    state: FetchState::Fetching,
+                    episodes: vec![(2, 5)],
+                },
+                Missing {
+                    state: FetchState::Waiting,
+                    episodes: vec![(2, 4)],
+                },
+            ]
+        );
+        assert_eq!(
+            card.reason,
+            "On Jo's list, S02E05 being fetched, S02E04 waiting to be fetched"
+        );
     }
 
     #[tokio::test]
