@@ -28,6 +28,12 @@ A title another lister keeps and the viewer does not says whose keep it is, such
 A title's page says the viewer's progress under the title's kind when they list the title or have watched any of it, and gives each other lister's under "Who lists it".
 When the viewer's watch state cannot be read, no page says anything of their progress, and My watchlist draws one list with no groups (`docs/modules/ui.md`).
 
+A listed title has a copy to watch when one of its copies is available: checked, among the cached listings, and not shown unfinished by the last listing the scan noted (rule 7 of `docs/superpowers/specs/2026-12-12-watchlist-fetch-states-design.md`).
+A copy that is `Pending`, or whose torrent that listing showed unfinished, is on its way, so a title whose one settled copy went back to unfinished at the debrid service reads "Fetching" on every page (rule 8).
+Once the debrid service has all of the copy again, it is one to watch again.
+`observe` replaces the copy if it stays stuck for `STALL_TIMEOUT_SECS`, or at its next pass if the debrid service reports it dead (rule 5).
+A copy `observe` leaves in place, because its title has no IMDB id or first-start setup is not finished, keeps its title at "Fetching" for as long as it stays.
+
 ## The rules
 
 1. A title is kept while it is on at least one user's list.

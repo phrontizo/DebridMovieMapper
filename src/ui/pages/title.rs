@@ -11,7 +11,7 @@ use crate::config::Config;
 use crate::keeping::{self, TitleKey};
 use crate::release::{quality_rank, QualitySummary};
 use crate::scraper::MediaKind;
-use crate::store::{ListSnapshot, OwnedStatus};
+use crate::store::ListSnapshot;
 use crate::tasks::{build_acquire_request, group_owned, RecordCoverage};
 use crate::titles::{ensure_title_for_page, TitleRecord};
 use crate::tmdb_client::{is_youtube_key, ShowStatus};
@@ -19,8 +19,9 @@ use crate::torrents::{Origin, TorrentRecord};
 use crate::ui::html::{layout, list_form, ribbon_mark, title_path, Nav, ADDING};
 use crate::ui::http::{media_code, page, safe_back, Form};
 use crate::ui::model::{
-    a_set_of, is_poster_file, load_library, next_episode_text, possessives, progress_text,
-    reason_text, season_coming, short_date, Card, CardStatus, SeasonComing, Stage, UNKNOWN_TITLE,
+    a_set_of, is_on_its_way, is_poster_file, load_library, next_episode_text, possessives,
+    progress_text, reason_text, season_coming, short_date, Card, CardStatus, SeasonComing, Stage,
+    UNKNOWN_TITLE,
 };
 use crate::ui::pages::watchlist::{fate_of, listed_since, Whose};
 use crate::ui::Ctx;
@@ -513,14 +514,17 @@ fn episodes_text(episodes: &[(u32, u32)]) -> String {
 /// One copy of `title` as "What the library holds" says it, from `torrent`, the record of the
 /// torrent that holds it: what it holds and its quality; then "part of a set of 24 films" when the
 /// torrent holds more than one title (ruling 10 of the plan); then, once it is in (`Verified`),
-/// how the torrent came to hold it (rule 58), or, while its record is `Pending`, that it is being
-/// fetched. `progress` is the percentage the fetch engine's last scan saw it downloading at
-/// (`AcquisitionEngine::download_progress`), shown rounded down in brackets while it is below
-/// 100: "being fetched (42%)". `name_of` names a title as its card does.
+/// how the torrent came to hold it (rule 58), or, while it is on its way, that it is being
+/// fetched. A copy is on its way while its record is `Pending`, or when `unfinished`, the last
+/// listing the scan noted having shown its torrent not complete (rule 8 of the
+/// watchlist-fetch-states design). `progress` is the percentage the fetch engine's last scan saw
+/// it downloading at (`AcquisitionEngine::download_progress`), shown rounded down in brackets
+/// while it is below 100: "being fetched (42%)". `name_of` names a title as its card does.
 fn copy_line(
     title: &TitleKey,
     episodes: &[(u32, u32)],
     torrent: &TorrentRecord,
+    unfinished: bool,
     progress: Option<f64>,
     name_of: impl Fn(&TitleKey) -> Option<String>,
 ) -> String {
@@ -543,12 +547,13 @@ fn copy_line(
     }
     // While the copy is coming in, "being fetched" says it, and "fetched for a list" would say
     // "fetched" again in another tense (fix round 1, P-M7).
-    parts.push(match (&torrent.status, progress) {
-        (OwnedStatus::Pending, Some(percent)) if percent < 100.0 => {
+    let on_its_way = is_on_its_way(torrent.status, unfinished);
+    parts.push(match progress {
+        Some(percent) if on_its_way && percent < 100.0 => {
             format!("being fetched ({}%)", percent.floor() as u32)
         }
-        (OwnedStatus::Pending, _) => "being fetched".to_string(),
-        (OwnedStatus::Verified, _) => arrival(title, torrent, name_of),
+        _ if on_its_way => "being fetched".to_string(),
+        _ => arrival(title, torrent, name_of),
     });
     parts.join(" · ")
 }
@@ -585,11 +590,13 @@ fn arrival(
 /// One line per copy of `title` the library holds, the best first as dedup ranks them, or `None`
 /// when it holds none. Each copy is a counting torrent of `records` that holds the title
 /// (`TorrentRecord::copy_of`), and a show copy holds the episodes its record supplies, as the
-/// episode monitor counts them (`tasks::group_owned`). `progress` gives a copy's download progress
+/// episode monitor counts them (`tasks::group_owned`). `unfinished` says by a copy's hash whether
+/// the last listing showed its torrent not complete, `progress` gives a copy's download progress
 /// by its hash, and `name_of` names a title as its card does.
 fn holds_lines(
     records: &[(String, TorrentRecord)],
     title: &TitleKey,
+    unfinished: impl Fn(&str) -> bool,
     progress: impl Fn(&str) -> Option<f64>,
     name_of: impl Fn(&TitleKey) -> Option<String>,
 ) -> Option<Vec<String>> {
@@ -618,7 +625,16 @@ fn holds_lines(
     Some(
         copies
             .into_iter()
-            .map(|(c, rec)| copy_line(title, &c.episodes, rec, progress(&c.hash), &name_of))
+            .map(|(c, rec)| {
+                copy_line(
+                    title,
+                    &c.episodes,
+                    rec,
+                    unfinished(&c.hash),
+                    progress(&c.hash),
+                    &name_of,
+                )
+            })
             .collect(),
     )
 }
@@ -676,10 +692,11 @@ async fn show(
     if record.is_none() && card.is_none() {
         return not_found(Some(&ctx.user));
     }
-    // The figure the fetch engine's last scan saw: the page asks the provider nothing.
+    // What the fetch engine's last scan saw: the page asks the debrid service nothing.
     let holds = holds_lines(
         &store.all_torrents().await,
         &title,
+        |hash| ctx.app.engine.unfinished().is_unfinished(hash),
         |hash| ctx.app.engine.download_progress(hash),
         |key| library.name_of(key).map(str::to_string),
     );
@@ -1761,10 +1778,11 @@ mod tests {
 
     /// A copy's line ends "being fetched" while its record is `Pending`, with how far its download
     /// had got when the last scan saw it downloading, rounded down and only below 100. A checked
-    /// copy has no such ending, whatever the engine holds. Finding 38 of the follow-up: the share
-    /// stands in brackets after "being fetched", which is the one word the pages use for the act.
-    /// Fix round 1, P-M7: while a copy is coming in, its line leaves out "fetched for a list",
-    /// which would say "fetched" twice in two tenses; once it is in, the line ends with it.
+    /// copy whose torrent the last listing showed complete has no such ending, whatever the engine
+    /// holds. Finding 38 of the follow-up: the share stands in brackets after "being fetched",
+    /// which is the one word the pages use for the act. Fix round 1, P-M7: while a copy is coming
+    /// in, its line leaves out "fetched for a list", which would say "fetched" twice in two tenses;
+    /// once it is in, the line ends with it.
     #[test]
     fn a_copy_being_fetched_says_how_far_its_download_has_got() {
         let line = |status: OwnedStatus, progress: Option<f64>| {
@@ -1776,7 +1794,14 @@ mod tests {
                 vec![],
             );
             let torrent = TorrentRecord::single_title(&rec);
-            copy_line(&(MediaType::Movie, 1), &[], &torrent, progress, |_| None)
+            copy_line(
+                &(MediaType::Movie, 1),
+                &[],
+                &torrent,
+                false,
+                progress,
+                |_| None,
+            )
         };
         let fetching = "Film · 1080p WEB · being fetched";
         assert_eq!(
@@ -1788,6 +1813,35 @@ mod tests {
         let checked = "Film · 1080p WEB · fetched for a list";
         assert_eq!(line(OwnedStatus::Verified, Some(42.9)), checked);
         assert_eq!(line(OwnedStatus::Verified, None), checked);
+    }
+
+    /// Rule 8: a checked copy whose torrent the last listing showed not complete is coming in
+    /// again, so its line ends "being fetched" as a `Pending` copy's does, with the engine's figure
+    /// when it has one below 100.
+    #[test]
+    fn a_checked_copy_shown_unfinished_is_being_fetched() {
+        let line = |progress: Option<f64>| {
+            let rec = copy(
+                (MediaType::Movie, 1),
+                OwnedStatus::Verified,
+                Origin::Fetched,
+                Some((1080, 3_000)),
+                vec![],
+            );
+            let torrent = TorrentRecord::single_title(&rec);
+            copy_line(
+                &(MediaType::Movie, 1),
+                &[],
+                &torrent,
+                true,
+                progress,
+                |_| None,
+            )
+        };
+        let fetching = "Film · 1080p WEB · being fetched";
+        assert_eq!(line(Some(42.9)), format!("{fetching} (42%)"));
+        assert_eq!(line(None), fetching);
+        assert_eq!(line(Some(100.0)), fetching);
     }
 
     /// When the lists cannot be read, a title's page answers 503, says so in the pages' words and
@@ -1811,7 +1865,7 @@ mod tests {
 
     /// The line of a copy of the film `id` in `torrent`, with the names the set's films have.
     fn line_of(id: u64, torrent: &TorrentRecord) -> String {
-        let line = copy_line(&(MediaType::Movie, id), &[], torrent, None, |key| {
+        let line = copy_line(&(MediaType::Movie, id), &[], torrent, false, None, |key| {
             torrent
                 .titles
                 .iter()
@@ -1923,7 +1977,14 @@ mod tests {
             "Film · 1080p BluRay · part of a set of 3 titles · added directly"
         );
         assert_eq!(
-            copy_line(&(MediaType::Show, 3), &[(1, 1)], &torrent, None, |_| None),
+            copy_line(
+                &(MediaType::Show, 3),
+                &[(1, 1)],
+                &torrent,
+                false,
+                None,
+                |_| None
+            ),
             "1 episode, season 1 · Unknown quality · part of a set of 3 titles · added directly"
         );
     }
@@ -1973,6 +2034,48 @@ mod tests {
 
         let (status, body) = r.page("/ui/title/m/1").await;
 
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            items(&body, "holds"),
+            vec!["Film · 1080p WEB · being fetched (42%)"]
+        );
+        reads_as_a_page_should(&body);
+    }
+
+    /// Rule 8: a settled copy whose torrent the last listing showed not complete is coming in
+    /// again, so its line says "being fetched", with how far it had got when the engine's last
+    /// scan gave a figure, in place of how it arrived.
+    #[tokio::test]
+    async fn the_page_says_a_settled_copy_shown_unfinished_is_being_fetched() {
+        let r = rig(Arc::new(MockScraper::default())).await;
+        known(&r.store, MediaType::Movie, 1, "Alpha", Some("tt0000001")).await;
+        let rec = copy(
+            (MediaType::Movie, 1),
+            OwnedStatus::Verified,
+            Origin::Fetched,
+            Some((1080, 3_000)),
+            vec![],
+        );
+        r.store.put_owned(hash(11), rec).await.unwrap();
+        let listing = crate::rd_client::Torrent {
+            id: "tid-11".into(),
+            hash: hash(11),
+            status: "downloading".into(),
+            progress: 42.9,
+            seeders: Some(0),
+            speed: Some(0),
+            ..Default::default()
+        };
+        r.app.engine.unfinished().note_listing(&[listing], 100);
+
+        let (_, body) = r.page("/ui/title/m/1").await;
+        assert_eq!(
+            items(&body, "holds"),
+            vec!["Film · 1080p WEB · being fetched"]
+        );
+
+        r.app.engine.note_download_progress(&hash(11), 42.9);
+        let (status, body) = r.page("/ui/title/m/1").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             items(&body, "holds"),

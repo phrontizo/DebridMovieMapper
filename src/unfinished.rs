@@ -181,7 +181,7 @@ impl Unfinished {
 
     /// Whether the last listing noted showed the torrent `hash` not complete, stuck or moving. A
     /// restored time counts as such a listing until the first listing is noted.
-    pub fn is_unfinished(&self, hash: &str) -> bool {
+    pub(crate) fn is_unfinished(&self, hash: &str) -> bool {
         self.seen().contains_key(hash.to_ascii_lowercase().as_str())
     }
 

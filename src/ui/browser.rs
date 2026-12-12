@@ -1512,6 +1512,40 @@ async fn household_of(jellyfin: bool) -> Scenario {
         );
     }
 
+    // A film James lists whose one copy was settled, and whose torrent the last listing showed not
+    // complete again, stuck at 63 percent: its copy is not one to watch, so DMM is fetching it
+    // (rules 7 and 8 of the watchlist-fetch-states design). Named to come after Yarrow, so that the
+    // cards above stay where they were.
+    let unfinished = movie(119);
+    film(119, "Zero Meridian", "2014", Some("/zero-meridian.png")).await;
+    hold(
+        &store,
+        unfinished.clone(),
+        "Zero Meridian",
+        Copy::held(),
+        now,
+    )
+    .await;
+    list(&store, &james, &unfinished, EntryOrigin::Ui, false, ago(6)).await;
+    app.engine.unfinished().note_listing(
+        &[crate::rd_client::Torrent {
+            id: format!("id-{}", hash_of(&unfinished)),
+            hash: hash_of(&unfinished),
+            status: "downloading".into(),
+            progress: 63.0,
+            seeders: Some(0),
+            speed: Some(0),
+            ..Default::default()
+        }],
+        ago(1),
+    );
+    app.engine
+        .note_download_progress(&hash_of(&unfinished), 63.0);
+    titles.insert(
+        "unfinished".into(),
+        title_json(&unfinished, "Zero Meridian"),
+    );
+
     // A show that has ended, which Alex had watched to the end before setup put it on Alex's list:
     // the entry counts from setup, as setup writes one for a finished title, so the episode
     // monitor leaves it, and the Finished titles page offers it.
@@ -2214,6 +2248,7 @@ mod tests {
             ("kept", "Kept"),
             ("waiting", "Waiting"),
             ("fetching", "Fetching"),
+            ("unfinished", "Fetching"),
             ("cannot_fetch", "Cannot be fetched"),
             ("in_a_set", "In a set"),
             ("unsplit_set", "In a set"),
@@ -2660,6 +2695,17 @@ mod tests {
             (
                 "under_way",
                 r#"<p class="status">On your list and Jo's, kept forever by Jo</p>"#.to_string(),
+            ),
+            // A settled copy whose torrent went back to unfinished is being fetched again, on the
+            // status line and on its copy's line (rules 7 and 8 of the watchlist-fetch-states
+            // design).
+            (
+                "unfinished",
+                r#"<p class="status">On James's list, being fetched</p>"#.to_string(),
+            ),
+            (
+                "unfinished",
+                "<li>Film · 1080p BluRay · being fetched (63%)</li>".to_string(),
             ),
         ] {
             let body = page_of(&s, "admin", &path_of(&s, title)).await;

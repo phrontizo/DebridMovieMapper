@@ -448,7 +448,7 @@ Every page names DMM: at the start of the bar on a wider screen, at the foot of 
 
 A title shows one status: on a list, kept forever, leaving on a date, waiting, fetching, not found yet, cannot be fetched, in a set or unmatched.
 "Waiting" means the title is on a list and the library holds no copy yet; DMM looks for it at its next run.
-"Fetching" means a copy is coming in.
+"Fetching" means a copy is coming in, also when a copy that had arrived is no longer complete at the debrid service.
 "Not found yet" means the title is on a list and the last search found no usable copy; DMM tries again a day later, then weekly.
 For a film the card says on which day, such as "On your list, not found yet. DMM looks again on 7 Dec.", when that day is after today.
 A film whose next search is due today, was due before or falls on a day that cannot be told, and every show, say "DMM keeps looking." instead: DMM goes on to a show's other episodes, which it can search sooner than any one miss says.

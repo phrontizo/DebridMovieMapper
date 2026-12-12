@@ -54,11 +54,50 @@ pub(crate) enum CardStatus {
     NotInLibrary,
 }
 
+/// Where one copy of a title stands, as the pages count it (rules 7 and 8 of the
+/// watchlist-fetch-states design).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CopyStanding {
+    /// One to watch: settled, among the stored details, and shown complete by the last listing.
+    Available,
+    /// Coming in: its record is `Pending`, or the last listing showed its torrent not complete.
+    OnItsWay,
+    /// Neither: a settled copy whose torrent has left the account.
+    Gone,
+}
+
+/// The standing of a copy whose record is `status`, whose torrent is among the stored details
+/// when `in_details`, and which the last listing the scan noted showed not complete when
+/// `unfinished` (`Unfinished::is_unfinished`). A copy [`is_on_its_way`] is on its way, a
+/// `Verified` one among the stored details and shown complete is available, and any other is
+/// gone.
+pub(crate) fn copy_standing(
+    status: OwnedStatus,
+    in_details: bool,
+    unfinished: bool,
+) -> CopyStanding {
+    if is_on_its_way(status, unfinished) {
+        CopyStanding::OnItsWay
+    } else if in_details {
+        CopyStanding::Available
+    } else {
+        CopyStanding::Gone
+    }
+}
+
+/// Whether a copy whose record is `status`, and whose torrent the last listing the scan noted
+/// showed not complete when `unfinished`, is on its way (rule 8): its record is `Pending`, or it
+/// is unfinished. A title's page asks it of each copy's line, so the line and the card agree.
+pub(crate) fn is_on_its_way(status: OwnedStatus, unfinished: bool) -> bool {
+    status == OwnedStatus::Pending || unfinished
+}
+
 /// What is known about one title, enough to decide its status.
 pub(crate) struct TitleFacts {
     pub listed: bool,
     pub kept: bool,
     pub in_library: bool,
+    /// One of its copies is available ([`CopyStanding::Available`]).
     pub available: bool,
     pub leaving_since: Option<u64>,
     /// The set that keeps the title, when it is on no list and stays because of one.
@@ -951,24 +990,33 @@ async fn read_library(
     let infos = store.load_all_infos().await;
     let users = store.all_users().await;
 
-    // Each title's copies, by hash: a torrent of several titles gives a copy of each of them
-    // (`TorrentRecord::copy_of`), with that title's own quality.
-    let mut copies_of: BTreeMap<TitleKey, Vec<(String, TitleCopy)>> = BTreeMap::new();
-    for (hash, rec) in &torrents {
-        for title in &rec.titles {
-            if let Some(copy) = rec.copy_of(title.kind, title.tmdb_id) {
-                copies_of
-                    .entry((media_type_of(title.kind), title.tmdb_id))
-                    .or_default()
-                    .push((hash.to_ascii_lowercase(), copy));
-            }
-        }
-    }
-    // A copy is available when it is checked and the provider still lists it.
+    // The torrents among the stored details.
     let present: HashSet<String> = infos
         .values()
         .map(|info| info.hash.to_ascii_lowercase())
         .collect();
+    // Each title's copies, by hash, each with its standing: a torrent of several titles gives a
+    // copy of each of them (`TorrentRecord::copy_of`), with that title's own quality. What the
+    // last listing showed comes from the fetch engine's memory; the page asks the debrid service
+    // nothing.
+    let unfinished = app.engine.unfinished();
+    let mut copies_of: BTreeMap<TitleKey, Vec<(String, TitleCopy, CopyStanding)>> = BTreeMap::new();
+    for (hash, rec) in &torrents {
+        let hash = hash.to_ascii_lowercase();
+        for title in &rec.titles {
+            if let Some(copy) = rec.copy_of(title.kind, title.tmdb_id) {
+                let standing = copy_standing(
+                    copy.status,
+                    present.contains(&hash),
+                    unfinished.is_unfinished(&hash),
+                );
+                copies_of
+                    .entry((media_type_of(title.kind), title.tmdb_id))
+                    .or_default()
+                    .push((hash.clone(), copy, standing));
+            }
+        }
+    }
     // What keeps each title, and until when (rule 23), and the torrents in the account by the
     // titles they hold, for the titles on no list that a set keeps (rule 57 and ruling 23).
     let (on_a_list, leaving) = keeping::listed_and_leaving(&lists);
@@ -991,12 +1039,12 @@ async fn read_library(
     let keys: BTreeSet<(MediaType, u64)> = copies_of.keys().chain(listed.keys()).cloned().collect();
     let mut titles = Vec::with_capacity(keys.len());
     for key in keys {
-        let copies: &[(String, TitleCopy)] =
+        let copies: &[(String, TitleCopy, CopyStanding)] =
             copies_of.get(&key).map(Vec::as_slice).unwrap_or_default();
         let record = records.get(&key).filter(|r| !r.title.trim().is_empty());
         let identified = copies
             .iter()
-            .map(|(_, r)| &r.request.metadata)
+            .map(|(_, r, _)| &r.request.metadata)
             .find(|m| !m.title.trim().is_empty());
         let named = record.is_some() || identified.is_some();
         let (name, year) = match (record, identified) {
@@ -1042,7 +1090,7 @@ async fn read_library(
             in_library: !copies.is_empty(),
             available: copies
                 .iter()
-                .any(|(h, r)| r.status == OwnedStatus::Verified && present.contains(h)),
+                .any(|(_, _, standing)| *standing == CopyStanding::Available),
             leaving_since: leaving.get(&key).copied(),
             stays_with,
             in_an_unsplit_set,
@@ -1057,8 +1105,8 @@ async fn read_library(
         // The copy dedup and the selection pass call best.
         let detail = copies
             .iter()
-            .max_by_key(|(_, r)| quality_rank(r.quality.as_ref()))
-            .and_then(|(_, r)| r.quality.as_ref())
+            .max_by_key(|(_, r, _)| quality_rank(r.quality.as_ref()))
+            .and_then(|(_, r, _)| r.quality.as_ref())
             .map(QualitySummary::label);
         titles.push(TitleEntry {
             key,
@@ -1623,6 +1671,31 @@ mod tests {
             }),
             CardStatus::Listed
         );
+    }
+
+    /// Rules 7 and 8: a copy is on its way while its record is `Pending` or the last listing showed
+    /// its torrent not complete, available when it is `Verified`, among the stored details and
+    /// shown complete, and gone when it is `Verified` and its torrent is neither among the stored
+    /// details nor shown unfinished.
+    #[test]
+    fn a_copys_standing_for_each_record_details_and_listing() {
+        use CopyStanding::{Available, Gone, OnItsWay};
+        for (status, in_details, unfinished, standing) in [
+            (OwnedStatus::Pending, false, false, OnItsWay),
+            (OwnedStatus::Pending, false, true, OnItsWay),
+            (OwnedStatus::Pending, true, false, OnItsWay),
+            (OwnedStatus::Pending, true, true, OnItsWay),
+            (OwnedStatus::Verified, false, false, Gone),
+            (OwnedStatus::Verified, false, true, OnItsWay),
+            (OwnedStatus::Verified, true, false, Available),
+            (OwnedStatus::Verified, true, true, OnItsWay),
+        ] {
+            assert_eq!(
+                copy_standing(status, in_details, unfinished),
+                standing,
+                "{status:?}, in the details: {in_details}, unfinished: {unfinished}"
+            );
+        }
     }
 
     #[test]
@@ -3389,6 +3462,93 @@ mod tests {
         assert_eq!(kept.status, CardStatus::Kept);
         assert!(kept.kept_by_me);
         assert_eq!(kept.reason, "On your list, kept forever");
+    }
+
+    /// The torrent `hash` as a listing of the account gives it, with `status` and `progress`, and
+    /// with no seeders and a speed of 0.
+    fn listed_torrent(hash: &str, status: &str, progress: f64) -> crate::rd_client::Torrent {
+        crate::rd_client::Torrent {
+            id: format!("id-{hash}"),
+            hash: hash.into(),
+            status: status.into(),
+            progress,
+            seeders: Some(0),
+            speed: Some(0),
+            ..Default::default()
+        }
+    }
+
+    /// Rule 7: a `Verified` copy among the stored details whose torrent the last listing showed not
+    /// complete is not one to watch. A listed film whose only copy it is is being fetched, where it
+    /// was a plain listed film before that listing, and a second copy that is available makes the
+    /// film a plain listed one.
+    #[tokio::test]
+    async fn a_settled_copy_the_last_listing_shows_unfinished_is_not_available() {
+        let l = lib().await;
+        let sam = person(&l.store, "Sam").await;
+        for id in [1, 2] {
+            hold(&l.store, MediaType::Movie, id).await;
+            list(&l.store, &sam, MediaType::Movie, id, false).await;
+        }
+        // Film 2 has a second copy, settled and complete.
+        let second = hash(102);
+        l.store
+            .put_owned(
+                second.clone(),
+                record(MediaType::Movie, 2, OwnedStatus::Verified),
+            )
+            .await
+            .unwrap();
+        l.store
+            .put_infos(vec![(format!("id-{second}"), info(&second, "file.mkv"))])
+            .await
+            .unwrap();
+        let before = library_for(&l, &sam).await.cards();
+        assert_eq!(by_id(&before, 1).status, CardStatus::Listed);
+
+        l.app.engine.unfinished().note_listing(
+            &[
+                listed_torrent(&hash(1), "downloading", 40.0),
+                listed_torrent(&hash(2), "downloading", 40.0),
+                listed_torrent(&second, "downloaded", 100.0),
+            ],
+            100,
+        );
+
+        let cards = library_for(&l, &sam).await.cards();
+        let only = by_id(&cards, 1);
+        assert_eq!(only.status, CardStatus::Fetching);
+        assert_eq!(only.reason, "On your list, being fetched");
+        assert_eq!(by_id(&cards, 2).status, CardStatus::Listed);
+    }
+
+    /// After a restart, a torrent whose stuck time was restored from the database counts as not
+    /// complete until the scan notes its first listing, as it was when DMM last looked: its copy is
+    /// not one to watch until then.
+    #[tokio::test]
+    async fn a_settled_copy_whose_stuck_time_was_restored_is_not_available() {
+        let l = lib().await;
+        let sam = person(&l.store, "Sam").await;
+        hold(&l.store, MediaType::Movie, 1).await;
+        list(&l.store, &sam, MediaType::Movie, 1, false).await;
+        l.app.engine.unfinished().restore(HashMap::from([(
+            hash(1),
+            crate::unfinished::StuckSince {
+                since: 50,
+                progress: 40.0,
+            },
+        )]));
+
+        let cards = library_for(&l, &sam).await.cards();
+        assert_eq!(by_id(&cards, 1).status, CardStatus::Fetching);
+
+        // The first listing shows the torrent complete.
+        l.app
+            .engine
+            .unfinished()
+            .note_listing(&[listed_torrent(&hash(1), "downloaded", 100.0)], 100);
+        let cards = library_for(&l, &sam).await.cards();
+        assert_eq!(by_id(&cards, 1).status, CardStatus::Listed);
     }
 
     #[tokio::test]

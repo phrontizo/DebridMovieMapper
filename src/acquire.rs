@@ -322,8 +322,9 @@ pub struct AcquisitionEngine {
     /// long an optimistically-added torrent may stay Pending without resolving its file list, or
     /// seeding, before `observe` reaps it as dead and re-scrapes).
     config: crate::config::ConfigHandle,
-    /// lowercased hash -> the download progress, in percent, the last scan saw for a `Pending` copy
-    /// still downloading at the provider, for a title's page ([`Self::download_progress`]).
+    /// lowercased hash -> the download progress, in percent, the last scan saw for a copy, `Pending`
+    /// or settled, still downloading at the provider, for a title's page
+    /// ([`Self::download_progress`]).
     /// `observe` writes it as soon as it has the copy's listing entry, and drops it as soon as it
     /// sees the copy is no longer downloading. In memory only, and never held across an await.
     downloading: std::sync::Mutex<HashMap<String, f64>>,
@@ -814,9 +815,9 @@ impl AcquisitionEngine {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// The download progress, in percent, that the last scan saw for the copy `hash` while it was
-    /// a `Pending` copy still downloading at the provider, or `None`: a title's page shows it. It
-    /// sends no request and holds the lock only to read.
+    /// The download progress, in percent, that the last scan saw for the copy `hash`, `Pending` or
+    /// settled, while it was still downloading at the provider, or `None`: a title's page shows it.
+    /// It sends no request and holds the lock only to read.
     pub fn download_progress(&self, hash: &str) -> Option<f64> {
         self.downloads()
             .get(hash.to_ascii_lowercase().as_str())
@@ -2087,10 +2088,11 @@ impl AcquisitionEngine {
                 "magnet_error" | "dead" | "error" | "virus"
             );
             // A title's page gives a copy's download progress only while the last scan saw it
-            // downloading: a `Pending` copy the provider lists as neither downloaded nor dead gets
-            // this scan's figure here, whichever way the pass leaves it below, and a checked copy,
-            // or one listed as downloaded or dead, has none.
-            if rec.status == OwnedStatus::Pending && !dead && t.status != "downloaded" {
+            // downloading: a copy the provider lists as neither downloaded nor dead gets this
+            // scan's figure here, whichever way the pass leaves it below, a settled copy whose
+            // torrent went back to unfinished among them, and one listed as downloaded or dead has
+            // none.
+            if !dead && t.status != "downloaded" {
                 self.note_downloading(hash, t.progress);
             } else {
                 self.forget_downloading(hash);
@@ -8963,6 +8965,43 @@ mod tests {
             .await;
         assert_eq!(eng.download_progress("h1"), Some(50.0));
         assert_eq!(eng.download_progress("h2"), None);
+    }
+
+    /// A settled copy whose torrent the listing shows downloading again has the scan's figure
+    /// too, so a title's page can say how far it has got, and it stays settled.
+    #[tokio::test]
+    async fn a_settled_copy_listed_downloading_has_its_progress() {
+        let st = store();
+        st.put_owned(
+            "h1".into(),
+            TitleCopy {
+                request: req(),
+                origin: Origin::AddedDirectly,
+                added_at: now_secs(),
+                status: OwnedStatus::Verified,
+                provides: vec![],
+                quality: None,
+            },
+        )
+        .await
+        .unwrap();
+        let eng = engine(
+            provider_returning("downloading", "h1"),
+            Arc::new(MockScraper::default()),
+            Arc::new(OkValidator(true)),
+            Arc::new(CannedProber(Err(ProbeError::Transient))),
+            st.clone(),
+        );
+        eng.observe(&[torrent("tid_h1", "h1", "downloading", 42.9)])
+            .await;
+        assert_eq!(eng.download_progress("h1"), Some(42.9));
+        assert_eq!(
+            st.get_owned("h1".into()).await.unwrap().status,
+            OwnedStatus::Verified
+        );
+        eng.observe(&[torrent("tid_h1", "h1", "downloaded", 100.0)])
+            .await;
+        assert_eq!(eng.download_progress("h1"), None);
     }
 
     /// Once a scan sees the copy downloaded, about to be checked, it has no figure, though it is

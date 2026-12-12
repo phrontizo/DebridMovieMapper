@@ -15,7 +15,7 @@ Each table is a page and each row a control.
 "Result" says whether the press did what its words promise, by the check the walk makes for it, whether it was refused for a reason the page gives, or whether it failed.
 A link that leaves the pages is listed with where it leads, and not followed.
 
-46 pages, 678 controls on them, 384 presses.
+46 pages, 681 controls on them, 387 presses.
 
 ## signin
 
@@ -27,7 +27,7 @@ In the `household` scenario, with nobody signed in: 1 control, 1 control pressed
 
 ## library
 
-In the `household` scenario, signed in as the admin: 99 controls, 99 controls pressed here.
+In the `household` scenario, signed in as the admin: 102 controls, 102 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is pressed here for every page of this scenario and person, which draw the same 9 controls.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
@@ -130,6 +130,9 @@ Its frame, the navigation with "Sign out" and the footer, is pressed here for ev
 | Link "Yarrow" (Yarrow (2022), hidden from a screen reader) | GET /ui/title/m/115 | 200 | /ui/title/m/115 | "Yarrow (2022)" | Done: shows the page it names |
 | Link "Yarrow (2022)" (Yarrow (2022)) | GET /ui/title/m/115 | 200 | /ui/title/m/115 | "Yarrow (2022)" | Done: shows the page it names |
 | Button "Add to my list" (Yarrow (2022)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.115#card-m-115 | "Library"; notice: "Yarrow is on your list." | Done: says the title is on the list |
+| Link "Zero Meridian Fetching" (Zero Meridian (2014), hidden from a screen reader) | GET /ui/title/m/119 | 200 | /ui/title/m/119 | "Zero Meridian (2014)" | Done: shows the page it names |
+| Link "Zero Meridian (2014)" (Zero Meridian (2014)) | GET /ui/title/m/119 | 200 | /ui/title/m/119 | "Zero Meridian (2014)" | Done: shows the page it names |
+| Button "Add to my list" (Zero Meridian (2014)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.119#card-m-119 | "Library"; notice: "Zero Meridian is on your list." | Done: says the title is on the list |
 | Link "About" (footer) | GET /ui/about | 200 | /ui/about | "About" | Done: shows the page it names |
 
 ## library-leaving

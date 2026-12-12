@@ -22,6 +22,7 @@ Two torrents with the same hash count as one: complete when either is, with the 
 `stuck_since(hash)` gives the start of the present run, and `None` for a torrent that moves, is complete or was not listed.
 `observe` gives up a copy whose run started `STALL_TIMEOUT_SECS` or more before now (`acquire.md`).
 `is_unfinished(hash)` says whether the last listing noted showed the torrent not complete, stuck or moving.
+The pages' shared model reads it to give each copy its standing, so a settled copy whose torrent it names is on its way and not one to watch (rules 7 and 8, `ui.md`).
 `clear()` forgets everything, the unwritten changes below included; `AcquisitionEngine::forget_account` calls it at a switch to another debrid account.
 
 ## What is stored
