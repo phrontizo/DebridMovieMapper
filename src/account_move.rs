@@ -1976,6 +1976,33 @@ mod tests {
         switched_whole(&app, &store, &old).await;
     }
 
+    /// A switch leaves no stuck time, in the store or in the engine: the old account's listings
+    /// counted them, and the new account may list the same hashes.
+    #[tokio::test]
+    async fn a_switch_leaves_no_stuck_time() {
+        let store = Store::in_memory();
+        let old: Arc<dyn DebridProvider> = Arc::new(MockProvider::default());
+        let app = app_on(store.clone(), old, None).await;
+        let stuck = Torrent {
+            id: "1".into(),
+            hash: "aaaa".into(),
+            status: "downloading".into(),
+            progress: 40.0,
+            ..Torrent::default()
+        };
+        let changes = app.engine.unfinished().note_listing(&[stuck], 1000);
+        store.apply_stuck_changes(changes).await.unwrap();
+        assert_eq!(store.all_stuck_since().len(), 1);
+
+        start_against_stored(&app, new_debrid(), "acct-new".into())
+            .await
+            .unwrap();
+
+        assert!(store.all_stuck_since().is_empty());
+        assert_eq!(app.engine.unfinished().stuck_since("aaaa"), None);
+        assert!(!app.engine.unfinished().is_unfinished("aaaa"));
+    }
+
     /// Decision 1: a client that cannot be built, or a transaction the store refuses, changes
     /// nothing: the clients, the configuration, the record, the copies and the move's state are as
     /// they were.

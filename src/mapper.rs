@@ -47,6 +47,7 @@ pub mod tmdb_client;
 pub mod torbox_client;
 pub mod torrents;
 pub mod ui;
+pub mod unfinished;
 pub mod upgrade;
 pub mod users;
 pub mod vfs;

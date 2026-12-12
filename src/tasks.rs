@@ -312,6 +312,32 @@ fn empty_listing_is_suspect(
         && (consecutive_empty < EMPTY_LISTINGS_BEFORE_TRUSTED || empty_for < MIN_EMPTY_DURATION)
 }
 
+/// Note `listing`, fetched at `listing_at`, in `unfinished`, which keeps since when each unfinished
+/// torrent has been stuck, and store the changes it returns, behind the changes an earlier failed
+/// write left (`None`: a listing not to note, whose tick still writes those). A failed write is
+/// logged at warn and its changes are kept to be written again, and the scan goes on.
+async fn note_unfinished(
+    store: &Store,
+    unfinished: &crate::unfinished::Unfinished,
+    listing: Option<&[Torrent]>,
+    listing_at: u64,
+) {
+    let mut changes = unfinished.take_unwritten();
+    if let Some(torrents) = listing {
+        changes.extend(unfinished.note_listing(torrents, listing_at));
+    }
+    if changes.is_empty() {
+        return;
+    }
+    if let Err(e) = store.apply_stuck_changes(changes.clone()).await {
+        warn!(
+            "scan: the stuck times of unfinished torrents could not be stored, so {} change(s) wait for the next scan: {e}",
+            changes.len()
+        );
+        unfinished.keep_unwritten(changes);
+    }
+}
+
 /// Sleep until the next scan tick: `SCAN_INTERVAL_SECS`, read from `config` as the wait starts. A
 /// change on `changed` that gives a new interval waits that out from the change, and a change of
 /// `nudge` (`AppState::scan_nudge`) ends the wait at once (`scheduler::wait_interval`). `false` when
@@ -877,7 +903,8 @@ async fn record_missing_identity(
     true
 }
 
-/// One scan tick: list the provider, resolve pending acquisitions (`observe`), and — on a trusted
+/// One scan tick: list the provider, note the listing's unfinished torrents unless it is a suspect
+/// empty one ([`note_unfinished`]), resolve pending acquisitions (`observe`), and — on a trusted
 /// listing — sweep abandoned staging intents, place the files of the torrents no record holds
 /// placed, rebuild the VFS, mirror (and put the titles new to the library on the designated
 /// user's list), dedup, repoint selections and
@@ -1034,6 +1061,10 @@ async fn scan_tick(
     // tick, so the tick after setup finishes runs as before.
     let setup_finished = store.setup_finished_at().await.is_some();
     engine.set_fetching_enabled(setup_finished);
+    // A suspect empty listing is not noted: it would forget every stuck torrent and start its time
+    // again at the next listing that shows it.
+    let to_note = (!listing_is_suspect(store, &torrents).await).then_some(torrents.as_slice());
+    note_unfinished(store, engine.unfinished(), to_note, listing_at).await;
     // The hashes whose listed torrents `observe` deleted (a rejected or dead release), dropped from
     // the listing below so this tick never shows, mirrors or dedups them.
     // A waiting switch ends `observe` before its next copy, the rest left for the next tick.
@@ -17755,6 +17786,254 @@ mod scan_tick_tests {
         assert!(
             !listing_is_suspect(&store, &[]).await,
             "an account accepted as empty"
+        );
+    }
+
+    /// Rule 2: a scan tick notes its listing before `observe`, so an unfinished torrent with no
+    /// seeders and a speed of 0 is stuck from that listing, and the time is stored for a restart.
+    #[tokio::test]
+    async fn a_scan_notes_an_unfinished_torrent_and_stores_its_time() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        let stuck = Torrent {
+            id: "tstuck".into(),
+            hash: "HSTUCK".into(),
+            status: "downloading".into(),
+            progress: 40.0,
+            seeders: Some(0),
+            speed: Some(0),
+            ..Default::default()
+        };
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            torrents: vec![listed("t1", "h1"), stuck],
+            ..Default::default()
+        });
+        let app = app(store.clone(), provider, None, false).await;
+        let mut state = ScanState::new(HashMap::new());
+
+        let before = crate::now_unix_secs();
+        scan_tick(&app, &mut state, &mut shutdown).await;
+        let after = crate::now_unix_secs();
+
+        let unfinished = app.engine.unfinished();
+        let since = unfinished
+            .stuck_since("hstuck")
+            .expect("stuck from this listing");
+        assert!((before..=after).contains(&since), "{since}");
+        assert!(!unfinished.is_unfinished("h1"), "a complete torrent");
+        assert_eq!(
+            store.all_stuck_since(),
+            HashMap::from([(
+                "hstuck".to_string(),
+                crate::unfinished::StuckSince {
+                    since,
+                    progress: 40.0
+                }
+            )])
+        );
+    }
+
+    /// A suspect wholesale-empty listing is not noted: the stuck times stay, in the engine and in
+    /// the database, while the scan holds the account's listings. Once the scan has accepted the
+    /// account as empty, the next empty listing forgets them.
+    #[tokio::test]
+    async fn a_suspect_empty_listing_keeps_what_the_scan_remembered() {
+        use crate::unfinished::StuckSince;
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        let t1 = info("t1", "h1", &[("Film.2001.mkv", 1)]);
+        store
+            .put_infos(vec![("t1".into(), t1.clone())])
+            .await
+            .unwrap();
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider::default());
+        let app = app(store.clone(), provider, None, false).await;
+        let unfinished = app.engine.unfinished();
+        let stuck = Torrent {
+            id: "tstuck".into(),
+            hash: "hstuck".into(),
+            status: "downloading".into(),
+            progress: 40.0,
+            ..Default::default()
+        };
+        let changes = unfinished.note_listing(&[stuck], 1000);
+        store.apply_stuck_changes(changes).await.unwrap();
+        let remembered = HashMap::from([(
+            "hstuck".to_string(),
+            StuckSince {
+                since: 1000,
+                progress: 40.0,
+            },
+        )]);
+
+        let mut state = state_knowing(HashMap::from([("t1".to_string(), (t1, movie_meta(1)))]));
+        for _ in 0..3 {
+            let end = scan_tick(&app, &mut state, &mut shutdown).await;
+            assert!(matches!(end, TickEnd::Skipped));
+            assert_eq!(unfinished.stuck_since("hstuck"), Some(1000));
+            assert_eq!(store.all_stuck_since(), remembered);
+        }
+
+        state.first_empty_at = tokio::time::Instant::now().checked_sub(MIN_EMPTY_DURATION);
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        assert!(!listing_is_suspect(&store, &[]).await, "accepted as empty");
+        scan_tick(&app, &mut state, &mut shutdown).await;
+        assert_eq!(unfinished.stuck_since("hstuck"), None);
+        assert!(store.all_stuck_since().is_empty());
+    }
+
+    /// A provider that answers as `inner` and, at each delete, records since when the engine's
+    /// `Unfinished` (once set) holds `hdead` stuck.
+    #[derive(Debug)]
+    struct NotesStuckTimeAtDelete {
+        inner: MockProvider,
+        unfinished: Mutex<Option<Arc<crate::unfinished::Unfinished>>>,
+        at_delete: Mutex<Vec<Option<u64>>>,
+    }
+    #[async_trait::async_trait]
+    impl DebridProvider for NotesStuckTimeAtDelete {
+        fn name(&self) -> &'static str {
+            "notes-stuck-time-at-delete"
+        }
+        async fn get_torrents(&self) -> Result<Vec<Torrent>, reqwest::Error> {
+            self.inner.get_torrents().await
+        }
+        async fn get_torrent_info(&self, id: &str) -> Result<TorrentInfo, reqwest::Error> {
+            self.inner.get_torrent_info(id).await
+        }
+        async fn add_magnet(
+            &self,
+            magnet: &str,
+        ) -> Result<crate::rd_client::AddMagnetResponse, reqwest::Error> {
+            self.inner.add_magnet(magnet).await
+        }
+        async fn select_files(&self, t: &str, f: &str) -> Result<(), reqwest::Error> {
+            self.inner.select_files(t, f).await
+        }
+        async fn delete_torrent(&self, id: &str) -> Result<(), reqwest::Error> {
+            let since = self
+                .unfinished
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|u| u.stuck_since("hdead"));
+            self.at_delete.lock().unwrap().push(since);
+            self.inner.delete_torrent(id).await
+        }
+        async fn resolve_url(
+            &self,
+            l: &crate::provider::FileLocator,
+        ) -> Result<String, crate::error::AppError> {
+            self.inner.resolve_url(l).await
+        }
+        async fn invalidate(&self, l: &crate::provider::FileLocator) {
+            self.inner.invalidate(l).await
+        }
+    }
+
+    /// The tick notes its listing before `observe` runs: when `observe` deletes a dead copy, the
+    /// engine already holds the copy's torrent as stuck from this tick's listing.
+    #[tokio::test]
+    async fn a_scan_notes_its_listing_before_observe_runs() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        store
+            .put_owned("hdead".into(), movie_record(1, OwnedStatus::Verified, 1080))
+            .await
+            .unwrap();
+        let dead = Torrent {
+            id: "tdead".into(),
+            hash: "hdead".into(),
+            status: "dead".into(),
+            ..Default::default()
+        };
+        let provider = Arc::new(NotesStuckTimeAtDelete {
+            inner: MockProvider {
+                torrents: vec![listed("t1", "h1"), dead],
+                ..Default::default()
+            },
+            unfinished: Mutex::new(None),
+            at_delete: Mutex::new(Vec::new()),
+        });
+        let as_provider: Arc<dyn DebridProvider> = provider.clone();
+        let app = app(store.clone(), as_provider, None, false).await;
+        *provider.unfinished.lock().unwrap() = Some(app.engine.unfinished().clone());
+        let mut state = ScanState::new(HashMap::new());
+
+        let before = crate::now_unix_secs();
+        scan_tick(&app, &mut state, &mut shutdown).await;
+        let after = crate::now_unix_secs();
+
+        let at_delete = provider.at_delete.lock().unwrap().clone();
+        assert_eq!(at_delete.len(), 1, "observe deleted the dead copy");
+        let since = at_delete[0].expect("the listing was noted before observe deleted the copy");
+        assert!((before..=after).contains(&since), "{since}");
+    }
+
+    /// A write of the stuck times that fails lets the tick go on to its end, and its changes are
+    /// written again, ahead of the next tick's and in order, so the table ends as two successful
+    /// writes would leave it: a run that ended stays removed, and a run that ended and started
+    /// again holds its new start.
+    #[tokio::test]
+    async fn a_failed_write_of_the_stuck_times_lets_the_tick_go_on_and_is_made_at_the_next_tick() {
+        use crate::unfinished::{StuckChange, StuckSince};
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        let at = |since, progress| StuckSince { since, progress };
+        let fallen_silent = |progress| Torrent {
+            id: "ta".into(),
+            hash: "ha".into(),
+            status: "downloading".into(),
+            progress,
+            seeders: Some(0),
+            speed: Some(0),
+            ..Default::default()
+        };
+        let moving = Torrent {
+            seeders: Some(2),
+            speed: Some(900),
+            ..fallen_silent(40.0)
+        };
+        let provider: Arc<dyn DebridProvider> = Arc::new(ListingSeq {
+            inner: MockProvider::default(),
+            listings: Mutex::new(VecDeque::from([
+                // "ha" moves and "hb" has left: both runs end.
+                Ok(vec![listed("t1", "h1"), moving]),
+                // "ha" is stuck again.
+                Ok(vec![listed("t1", "h1"), fallen_silent(40.0)]),
+            ])),
+        });
+        let app = app(store.clone(), provider, None, false).await;
+        let unfinished = app.engine.unfinished();
+        let stored = HashMap::from([
+            ("ha".to_string(), at(1000, 40.0)),
+            ("hb".to_string(), at(1000, 10.0)),
+        ]);
+        unfinished.restore(stored.clone());
+        store
+            .apply_stuck_changes(
+                stored
+                    .iter()
+                    .map(|(h, s)| StuckChange::Put(h.clone(), s.clone()))
+                    .collect(),
+            )
+            .await
+            .unwrap();
+        let mut state = ScanState::new(HashMap::new());
+
+        store.fail_stuck_writes(1);
+        let end = scan_tick(&app, &mut state, &mut shutdown).await;
+        assert!(matches!(end, TickEnd::Done(_)), "the tick went on");
+        assert!(app.first_scan.is_done(), "to its end");
+        assert_eq!(store.all_stuck_since(), stored, "nothing was written");
+        assert_eq!(unfinished.stuck_since("ha"), None);
+
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        let since = unfinished.stuck_since("ha").expect("stuck again");
+        assert!(since > 1000, "{since}");
+        assert_eq!(
+            store.all_stuck_since(),
+            HashMap::from([("ha".to_string(), at(since, 40.0))])
         );
     }
 

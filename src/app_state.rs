@@ -204,6 +204,8 @@ impl AppState {
             store.clone(),
             config.clone(),
         ));
+        // The times stuck torrents had counted when the last process stopped (rule 3).
+        engine.unfinished().restore(store.all_stuck_since());
         let run_gate = Arc::new(crate::account_move::RunGate::default());
         // The engine's own sender, so the reconcile job `observe` wakes is the one the scheduler runs.
         let reconcile_nudge = engine.reconcile_nudge().clone();
@@ -927,6 +929,58 @@ mod tests {
         assert!(!scan.is_done());
         assert_eq!(scan.progress(), (0, 0));
         assert!(!scan.has_failed());
+    }
+
+    /// Rule 3: a start hands the engine the stuck times the database holds, so a restart does not
+    /// start them again.
+    #[tokio::test]
+    async fn a_start_restores_the_stored_stuck_times() {
+        use crate::unfinished::{StuckChange, StuckSince};
+        let store = Store::in_memory();
+        let stuck = StuckSince {
+            since: 1000,
+            progress: 40.0,
+        };
+        store
+            .apply_stuck_changes(vec![StuckChange::Put("abc".into(), stuck)])
+            .await
+            .unwrap();
+
+        let app = AppState::build(store, &settings("tok1", None), env()).unwrap();
+        assert_eq!(app.engine.unfinished().stuck_since("abc"), Some(1000));
+        assert!(app.engine.unfinished().is_unfinished("abc"));
+    }
+
+    /// A change of debrid account forgets the engine's stuck times and the changes a failed write
+    /// left to write again: the old account's listings counted them. The switch's own transaction
+    /// empties the table (`Store::begin_account_move`).
+    #[tokio::test]
+    async fn a_change_of_account_forgets_the_stuck_times() {
+        let app = AppState::build(Store::in_memory(), &settings("tok1", None), env()).unwrap();
+        let unfinished = app.engine.unfinished();
+        let stuck = crate::rd_client::Torrent {
+            hash: "abc".into(),
+            status: "downloading".into(),
+            progress: 40.0,
+            ..Default::default()
+        };
+        let moving = crate::rd_client::Torrent {
+            hash: "def".into(),
+            status: "downloading".into(),
+            seeders: Some(2),
+            speed: Some(900),
+            ..Default::default()
+        };
+        let changes = unfinished.note_listing(&[stuck, moving], 1000);
+        unfinished.keep_unwritten(changes);
+        assert_eq!(unfinished.stuck_since("abc"), Some(1000));
+        assert!(unfinished.is_unfinished("def"));
+
+        app.account_changed().await;
+        assert_eq!(unfinished.stuck_since("abc"), None);
+        assert!(!unfinished.is_unfinished("abc"));
+        assert!(!unfinished.is_unfinished("def"));
+        assert_eq!(unfinished.take_unwritten(), vec![]);
     }
 
     /// Rule 38: the nudge `observe` sends once it removes a torrent that held a title it does not

@@ -74,6 +74,14 @@ pub struct Torrent {
     #[serde(default)]
     pub links: Vec<String>,
     pub ended: Option<String>,
+    /// How many seeders the debrid service reports for an unfinished torrent; `None` when the
+    /// listing gives no figure (Real-Debrid gives it only while a torrent downloads).
+    #[serde(default)]
+    pub seeders: Option<u64>,
+    /// The speed, in bytes a second, at which the debrid service reports an unfinished torrent
+    /// arriving; `None` when the listing gives no figure.
+    #[serde(default)]
+    pub speed: Option<u64>,
 }
 
 // Hand-written Debug: `links` are RD restricted capability links (secrets) — print only their
@@ -92,6 +100,8 @@ impl std::fmt::Debug for Torrent {
             .field("added", &self.added)
             .field("links", &format_args!("<{} link(s)>", self.links.len()))
             .field("ended", &self.ended)
+            .field("seeders", &self.seeders)
+            .field("speed", &self.speed)
             .finish()
     }
 }
@@ -2163,6 +2173,19 @@ mod tests {
         assert_eq!(torrent.filename, "");
         assert_eq!(torrent.status, "");
         assert!(torrent.links.is_empty());
+    }
+
+    #[test]
+    fn a_listed_torrent_carries_its_seeders_and_speed_when_given() {
+        let json = r#"{"id":"a","status":"downloading","progress":12.5,"seeders":4,"speed":1200}"#;
+        let torrent: Torrent = serde_json::from_str(json).unwrap();
+        assert_eq!(torrent.seeders, Some(4));
+        assert_eq!(torrent.speed, Some(1200));
+
+        let json = r#"{"id":"b","status":"downloaded","progress":100}"#;
+        let torrent: Torrent = serde_json::from_str(json).unwrap();
+        assert_eq!(torrent.seeders, None);
+        assert_eq!(torrent.speed, None);
     }
 
     #[test]

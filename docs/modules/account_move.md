@@ -23,6 +23,7 @@ It takes these steps in order:
    Each item notes whether the torrent was asked for a title that waited for the designated user at that moment (`MoveItem::on_no_list`), and a release carried over from a move still running keeps the note it was given when that move noted it.
    Before first-start setup is finished the state notes nothing, since no list exists yet and setup's library step reads the new account; the old account's records are forgotten all the same (`before_setup_a_move_notes_nothing_and_forgets_the_old_account`).
 6. In one store transaction (`Store::begin_account_move`, `store.md`) it stores the state, forgets everything the store keeps for the old account and saves the record; a failure changes nothing (`a_move_that_cannot_build_or_save_changes_nothing`).
+   What it forgets includes since when each unfinished torrent has been stuck, so no time the old account's listings counted outlives the switch (`a_switch_leaves_no_stuck_time`).
 7. It puts the new clients in place and sets the configuration (`AppState::put_built`), counts the account as changed and forgets what the engine and the repair manager keep by the old account's ids (`AppState::account_changed`), empties the served tree (`tasks::empty_vfs`), and nudges the scan loop and the move's job (`AppState::scan_nudge`).
 
 No request is sent while either lock is held: the token was tested when the form was sent, and Jellyfin is told what went from a task of its own.

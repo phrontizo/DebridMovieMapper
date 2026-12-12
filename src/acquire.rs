@@ -329,6 +329,9 @@ pub struct AcquisitionEngine {
     /// `observe` writes it as soon as it has the copy's listing entry, and drops it as soon as it
     /// sees the copy is no longer downloading. In memory only, and never held across an await.
     downloading: std::sync::Mutex<HashMap<String, f64>>,
+    /// The torrents the last listing the scan noted showed unfinished, and since when each has
+    /// been stuck ([`Self::unfinished`]).
+    unfinished: Arc<crate::unfinished::Unfinished>,
     /// hash -> deferred-probe state (count + last-probe time): bounds the initial fast re-probe
     /// burst then backs off. A transient-deferring probe is never accepted unverified.
     verify_attempts: Arc<Mutex<HashMap<String, DeferState>>>,
@@ -717,6 +720,7 @@ impl AcquisitionEngine {
             config,
             progress: Arc::new(Mutex::new(HashMap::new())),
             downloading: std::sync::Mutex::new(HashMap::new()),
+            unfinished: Arc::new(crate::unfinished::Unfinished::new()),
             verify_attempts: Arc::new(Mutex::new(HashMap::new())),
             validate_fails: Arc::new(Mutex::new(HashMap::new())),
             info_fail_since: Arc::new(Mutex::new(HashMap::new())),
@@ -733,6 +737,12 @@ impl AcquisitionEngine {
     /// is a clone of it, so a nudge the engine sends reaches the jobs the scheduler runs.
     pub fn reconcile_nudge(&self) -> &tokio::sync::watch::Sender<u64> {
         &self.reconcile_nudge
+    }
+
+    /// The torrents the last listing the scan noted showed unfinished, and since when each has
+    /// been stuck. The scan notes each listing in it, and start-up restores the stored times.
+    pub fn unfinished(&self) -> &Arc<crate::unfinished::Unfinished> {
+        &self.unfinished
     }
 
     /// Whether the file list of the torrent `hash` was found to hold several films (rule 35).
@@ -831,11 +841,12 @@ impl AcquisitionEngine {
 
     /// Forget what the engine keeps of the account it has read, at a switch to another account
     /// (`AppState::account_changed`): the stall and lookup-failure timers, keyed by the old
-    /// account's torrent ids, the download progress of its copies, and the probe back-off and
-    /// title-check strikes of its copies.
+    /// account's torrent ids, the download progress of its copies, its unfinished torrents, and the
+    /// probe back-off and title-check strikes of its copies.
     pub(crate) async fn forget_account(&self) {
         self.progress.lock().await.clear();
         self.downloads().clear();
+        self.unfinished.clear();
         self.info_fail_since.lock().await.clear();
         self.verify_attempts.lock().await.clear();
         self.validate_fails.lock().await.clear();

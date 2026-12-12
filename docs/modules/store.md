@@ -81,7 +81,7 @@ The `ui_settings` table holds string values keyed by setting name (`ui_setting`,
 Another value, under `account_move::MOVE_KEY`, is the state of a move to another debrid account as JSON text (`account_move.md`).
 
 `begin_account_move(state, settings)` begins such a move in one write transaction (rule 31).
-It stores `state` under `MOVE_KEY` and `settings` as the settings record (its text from `settings::encode`), each encoded as `set_ui_setting` encodes a value (`ui_setting_row`), and empties every table that holds the old account's records alone: `torrents`, `selection`, `staging` (with this process's notes of its intents, dropped once the transaction commits), `removed_hashes`, `torrent_infos` and `fetch_misses`.
+It stores `state` under `MOVE_KEY` and `settings` as the settings record (its text from `settings::encode`), each encoded as `set_ui_setting` encodes a value (`ui_setting_row`), and empties every table that holds the old account's records alone: `torrents`, `selection`, `staging` (with this process's notes of its intents, dropped once the transaction commits), `removed_hashes`, `torrent_infos`, `fetch_misses` and `stuck_since` (the old account's listings counted its times, and the new account may list the same hashes, so a row left behind could carry an old run on after a restart; `a_move_forgets_the_stuck_times`).
 It keeps `users`, `sessions`, `watchlist`, `list_left`, `leaving`, `watch_state` and `titles`, which are the users' and no account's, and the other `ui_settings` rows.
 It keeps `blacklist` and `upgrade_checks` too: a release a check rejected for a title is the same release in any account, and the cursor only orders the upgrade pass, whose rows for titles no longer owned the scan loop's daily prune drops.
 `meta` is kept as well, since it names no copy.
@@ -137,6 +137,11 @@ The `removed_hashes` table, created by `ensure_schema` with no migration step, m
 `removed_hashes` returns the table as a map (a read failure reads as no removals).
 `prune_removed_hashes_before` drops the rows older than its cutoff and returns how many it dropped.
 The account mirror reads the table so it never adopts a hash from a listing fetched before its removal (`tasks.md`).
+The `stuck_since` table, created by `ensure_schema` with no schema bump, maps a lowercased hash to a JSON `unfinished::StuckSince`: when the torrent's present run of stuck listings started, and how much of it had arrived (`unfinished.md`).
+`apply_stuck_changes` writes the changes a noted listing returns in one transaction and in their order, so a later change of a hash wins over an earlier one; a `Remove` of a hash with no row is no error.
+`fail_stuck_writes` is its `#[cfg(test)]` helper, which makes the next writes fail with nothing written.
+`all_stuck_since` reads the table as a map, logging and skipping a row that does not decode; it is a blocking read, because `AppState::build`, which restores the times at start-up, is not async.
+`begin_account_move` empties the table in the switch's transaction (below).
 Three more tables hold watch state, title details and fetch misses, created by `ensure_schema` with no migration step.
 The `watch_state` table holds a `TitleWatch` per user and title, keyed by `<user id>|<m|s>|<tmdb id>` like the watchlist (`get_watch`, `all_watch`).
 `try_get_watch` reads one row as `get_watch` does, but fails on a read error or a row that does not decode, where `get_watch` reads as no state; the UI add and a direct add use it to decide whether an entry counts from now, and a Jellyfin link to decide whether an entry comes off.

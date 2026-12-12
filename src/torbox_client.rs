@@ -84,6 +84,29 @@ where
     Ok(n.filter(|n| n.is_finite()).unwrap_or_default())
 }
 
+/// Like [`lenient_int`] for a figure that may be absent (a seeder count, a speed): a JSON number,
+/// or a number sent as a string, keeps its value, a fraction rounded up, so a speed above 0 never
+/// reads as 0; anything else (null, a non-numeric string, a negative number) is `None`, never
+/// failing the surrounding decode. A missing key is `None` through `#[serde(default)]`.
+fn lenient_count<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let (whole, float) = match &value {
+        serde_json::Value::Number(n) => (n.as_u64(), n.as_f64()),
+        serde_json::Value::String(s) => {
+            (s.trim().parse::<u64>().ok(), s.trim().parse::<f64>().ok())
+        }
+        _ => (None, None),
+    };
+    Ok(whole.or_else(|| {
+        float
+            .filter(|n| n.is_finite() && *n >= 0.0)
+            .map(|n| n.ceil() as u64)
+    }))
+}
+
 #[derive(Debug, Deserialize)]
 struct TbFile {
     #[serde(default, deserialize_with = "lenient_int")]
@@ -127,6 +150,13 @@ struct TbTorrent {
     created_at: String,
     #[serde(default, deserialize_with = "null_to_default")]
     files: Vec<TbFile>,
+    // The seeders and the speed TorBox reports, mapped to `Torrent.seeders` and `Torrent.speed`
+    // so the scan can tell an unfinished torrent that is stuck from one still arriving
+    // (`unfinished::Unfinished`).
+    #[serde(default, deserialize_with = "lenient_count")]
+    seeds: Option<u64>,
+    #[serde(default, deserialize_with = "lenient_count")]
+    download_speed: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -290,6 +320,8 @@ fn to_torrent(t: &TbTorrent) -> Torrent {
         status: tb_status(t),
         added: t.created_at.clone(),
         progress: t.progress * 100.0, // 0.0–1.0 fraction → 0–100 percent (RD scale) for stall detection
+        seeders: t.seeds,
+        speed: t.download_speed,
         ..Default::default()
     }
 }
@@ -2393,6 +2425,56 @@ mod tests {
             "download_finished": false, "download_state": "downloading", "files": []}"#;
         let t2: TbTorrent = serde_json::from_str(no_prog).expect("missing progress must decode");
         assert_eq!(to_torrent(&t2).progress, 0.0);
+    }
+
+    #[test]
+    fn maps_seeds_and_speed_of_an_unfinished_torrent() {
+        let decode = |json: &str| -> Torrent {
+            let t: TbTorrent = serde_json::from_str(json)
+                .unwrap_or_else(|e| panic!("{json} must decode leniently: {e}"));
+            to_torrent(&t)
+        };
+        let t = decode(
+            r#"{"id":1,"hash":"h","download_finished":false,"download_state":"incomplete","seeds":0,"download_speed":0}"#,
+        );
+        assert_eq!(t.seeders, Some(0));
+        assert_eq!(t.speed, Some(0));
+
+        let t = decode(
+            r#"{"id":1,"hash":"h","download_finished":false,"download_state":"incomplete"}"#,
+        );
+        assert_eq!(t.seeders, None);
+        assert_eq!(t.speed, None);
+
+        let t = decode(
+            r#"{"id":1,"hash":"h","download_finished":false,"download_state":"downloading","seeds":"3","download_speed":null}"#,
+        );
+        assert_eq!(t.seeders, Some(3));
+        assert_eq!(t.speed, None);
+    }
+
+    /// A figure sent as a float keeps its value: a whole number as itself, and a fraction rounded
+    /// up, so a torrent arriving at a fraction of a byte a second never reads as a speed of 0. A
+    /// negative figure is `None`.
+    #[test]
+    fn maps_seeds_and_speed_sent_as_floats() {
+        let decode = |seeds: &str, speed: &str| -> Torrent {
+            let json = format!(
+                r#"{{"id":1,"hash":"h","download_finished":false,"download_state":"downloading","seeds":{seeds},"download_speed":{speed}}}"#
+            );
+            let t: TbTorrent = serde_json::from_str(&json)
+                .unwrap_or_else(|e| panic!("{json} must decode leniently: {e}"));
+            to_torrent(&t)
+        };
+        let t = decode("3.0", "1234.5");
+        assert_eq!(t.seeders, Some(3));
+        assert_eq!(t.speed, Some(1235));
+        let t = decode(r#""2.0""#, "0.25");
+        assert_eq!(t.seeders, Some(2));
+        assert_eq!(t.speed, Some(1), "a slow torrent still has a speed");
+        let t = decode("0.0", "-1.5");
+        assert_eq!(t.seeders, Some(0));
+        assert_eq!(t.speed, None);
     }
 
     #[test]

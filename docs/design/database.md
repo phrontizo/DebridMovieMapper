@@ -36,6 +36,8 @@ The rest can be rebuilt.
 `sessions` only costs a re-login, and `fetch_misses` only lets a search that found nothing run again.
 `titles` is fetched again from TMDB, except an IMDB id an earlier build's setup imported from a Trakt row: a refresh keeps a stored IMDB id when TMDB returns none (`titles::fetch_record`), the daily prune keeps a record that holds one, and losing the table loses such an id.
 `removed_hashes` keeps a day of removals so the account mirror does not adopt a deleted copy from an older listing.
+`stuck_since` keeps since when each unfinished torrent has been stuck, so a restart does not start the time again; losing it starts every stuck torrent's time again from the next listing.
+It was added without a schema bump, like `staging`: `ensure_schema` creates it on every open, and an older build never opens it.
 `torrent_infos`, `blacklist`, `upgrade_checks` and `staging` are as `docs/architecture.md` describes.
 
 A genuinely corrupt / damaged `metadata.db` (a bad-header `Io(InvalidData)`, a truncated file, redb's `Corrupted`/`RepairAborted`) is **moved aside** to `<db_path>.corrupt` (or `<db_path>.corrupt.<n>` when that name already exists, so an earlier backup is never clobbered) and recreated rather than crashing the service.

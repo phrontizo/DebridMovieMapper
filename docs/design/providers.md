@@ -8,6 +8,8 @@ The shared `Arc<dyn DebridProvider>` is a `connections::SwitchProvider`, which h
 With no client it fails every call at once with a 503 that says no provider is set, which no caller reads as a torrent gone, and a resolve with an `AppError::Config`, which no read takes for a reason to repair (`docs/modules/connections.md`).
 `account_id` gives the id the provider gives the account a token belongs to: Real-Debrid's `GET /user` and TorBox's `GET /user/me`, each sent once.
 The settings record keeps it to tell a token for another account from one for the same, and it is never logged or shown (`docs/modules/settings.md`).
+Each torrent of a listing carries the seeders and the speed the provider reports (`Torrent::seeders`, `Torrent::speed`), which the scan reads to tell a stuck unfinished torrent from one still arriving (`docs/modules/unfinished.md`).
+Real-Debrid gives both only while a torrent downloads, so for its other torrents both are `None`; TorBox gives them for every torrent.
 
 ## TorBox specifics
 
@@ -16,6 +18,8 @@ A finished download is normalised to `status = "downloaded"` even when its cache
 `mylist?id=` (the single-torrent `get_torrent_info`) can answer a spurious 404 ("No torrents found for this user") for a torrent that exists, so every upgrade staging site looks a freshly-added candidate up through `upgrade::staged_torrent_info`, which retries a 404 after 1, 2, 4 and 8 s (other errors return at once), while `await_downloaded` simply re-polls.
 The on-read instant repair retries a 404 on its three lookups too, on a shorter 0.5 s / 1 s schedule (`provider::torrent_info_retrying_not_found` with `repair::REPAIR_INFO_NOT_FOUND_BACKOFF`), since the read is waiting.
 TorBox's `progress` (a `0.0–1.0` fraction) is mapped to the canonical `Torrent.progress` as a `0–100` percentage (matching Real-Debrid) so the acquisition engine's stall detector — which resets only on a progress *change* — sees a moving signal for an actively-downloading uncached torrent (without it, `progress` stayed a constant `0.0` and a legitimate download was falsely reaped + blacklisted after `STALL_TIMEOUT_SECS`).
+TorBox's `seeds` and `download_speed` are mapped to `Torrent.seeders` and `Torrent.speed` (see "Provider abstraction").
+Each is read leniently (`lenient_count`): a whole number, or one sent as a string, keeps its value, a fraction is rounded up, so a speed above 0 never reads as 0, and a missing key, a `null`, a negative number or anything else is `None`.
 The `mylist` response is parsed defensively: per-torrent fields TorBox sends loosely — `size: -1` (metadata not yet resolved) and `files: null` — are tolerated (signed sizes clamped to 0, null fields defaulted) so one malformed entry cannot fail the whole decode and hide the entire library.
 A torrent, file, `createtorrent` or queued id, or a size, sent as a numeric JSON string is read as the number (`lenient_int`), and so is a stringized progress (`lenient_f64`), and a `mylist` listing in which every entry has an unusable id or hash is refused as an `Err` (the tick is skipped, as for any failed listing) rather than returned as an empty account, which the scan loop would trust after 10 minutes.
 An add TorBox queues because the account is at its active-download limit is deleted from the queue and fails as provider-busy, so `acquire` retries later instead of queueing more candidates (see `docs/modules/torbox_client.md`).

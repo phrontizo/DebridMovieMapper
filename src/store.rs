@@ -148,6 +148,12 @@ const FETCH_MISSES_TABLE: BytesTable = TableDefinition::new("fetch_misses");
 /// -> unix secs of the removal.
 /// The account mirror refuses a hash removed at or after its listing was fetched.
 const REMOVED_HASHES_TABLE: TableDefinition<&str, u64> = TableDefinition::new("removed_hashes");
+/// Since when each unfinished torrent has been stuck: lowercased hash ->
+/// serde_json(`unfinished::StuckSince`). Rebuildable: losing it starts each torrent's time again
+/// from the next listing. Emptied by a move to another debrid account
+/// ([`Store::begin_account_move`]). Added without a schema bump: `ensure_schema` creates it on
+/// every open, and an older build never opens it.
+const STUCK_SINCE_TABLE: BytesTable = TableDefinition::new("stuck_since");
 
 /// The three list tables, read together by [`Store::list_snapshot`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1337,6 +1343,10 @@ pub struct Store {
     /// for no end ([`Store::fail_setup_mark_reads_after`]). Shared by every clone.
     #[cfg(test)]
     setup_mark_reads_left: Arc<std::sync::atomic::AtomicUsize>,
+    /// How many of the next writes of the stuck times fail with nothing written
+    /// ([`Store::fail_stuck_writes`]). Shared by every clone.
+    #[cfg(test)]
+    stuck_writes_to_fail: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Per lowercased hash: when this process opened its staging intent (monotonic) and the claim's
@@ -1384,6 +1394,8 @@ impl Store {
             local_staging: LocalStaging::default(),
             #[cfg(test)]
             setup_mark_reads_left: Arc::new(usize::MAX.into()),
+            #[cfg(test)]
+            stuck_writes_to_fail: Arc::default(),
         })
     }
 
@@ -1405,6 +1417,7 @@ impl Store {
             db,
             local_staging: LocalStaging::default(),
             setup_mark_reads_left: Arc::new(usize::MAX.into()),
+            stuck_writes_to_fail: Arc::default(),
         })
     }
 
@@ -1574,6 +1587,7 @@ impl Store {
             write_txn.open_table(TITLES_TABLE)?; // create if absent
             write_txn.open_table(FETCH_MISSES_TABLE)?; // create if absent
             write_txn.open_table(REMOVED_HASHES_TABLE)?; // create if absent
+            write_txn.open_table(STUCK_SINCE_TABLE)?; // create if absent
             let mut meta = write_txn.open_table(META_TABLE)?; // create if absent
 
             // Only (re)stamp when the version actually advanced (fresh DB reads version 0, or a
@@ -4035,6 +4049,77 @@ impl Store {
         Self::flatten_join(result)
     }
 
+    /// Since when each unfinished torrent has been stuck, by lowercased hash, for start-up to hand
+    /// to `Unfinished::restore`. A blocking read, because `AppState::build` is not async. A read
+    /// failure is logged and reads as no times; a row that does not decode is logged and skipped.
+    pub fn all_stuck_since(&self) -> HashMap<String, crate::unfinished::StuckSince> {
+        Self::scan_json(&self.db, STUCK_SINCE_TABLE, "stuck_since")
+            .into_iter()
+            .collect()
+    }
+
+    /// Write the changes a noted listing returned (`Unfinished::note_listing`) in one write
+    /// transaction: a `Put` writes the row of its hash, and a `Remove` drops it, a hash with no row
+    /// included. On `Err` nothing changed.
+    pub(crate) async fn apply_stuck_changes(
+        &self,
+        changes: Vec<crate::unfinished::StuckChange>,
+    ) -> Result<(), AppError> {
+        use crate::unfinished::StuckChange;
+        #[cfg(test)]
+        {
+            use std::sync::atomic::Ordering::SeqCst;
+            let left = self.stuck_writes_to_fail.load(SeqCst);
+            if left > 0 {
+                self.stuck_writes_to_fail.store(left - 1, SeqCst);
+                return Err(AppError::Task(
+                    "the stuck times could not be written".into(),
+                ));
+            }
+        }
+        let rows = changes
+            .into_iter()
+            .map(|change| match change {
+                StuckChange::Put(hash, since) => {
+                    let bytes = serde_json::to_vec(&since).map_err(|e| {
+                        AppError::Task(format!("stuck_since row {hash} did not serialise: {e}"))
+                    })?;
+                    Ok((hash, Some(bytes)))
+                }
+                StuckChange::Remove(hash) => Ok((hash, None)),
+            })
+            .collect::<Result<Vec<_>, AppError>>()?;
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
+            let txn = db.begin_write()?;
+            {
+                let mut table = txn.open_table(STUCK_SINCE_TABLE)?;
+                for (hash, row) in &rows {
+                    match row {
+                        Some(bytes) => {
+                            table.insert(hash.as_str(), bytes.as_slice())?;
+                        }
+                        None => {
+                            table.remove(hash.as_str())?;
+                        }
+                    }
+                }
+            }
+            txn.commit()?;
+            Ok(())
+        })
+        .await;
+        Self::flatten_join(result)
+    }
+
+    /// Test only: fail the next `writes` calls of [`Self::apply_stuck_changes`], each with nothing
+    /// written, as a full disk would.
+    #[cfg(test)]
+    pub(crate) fn fail_stuck_writes(&self, writes: usize) {
+        self.stuck_writes_to_fail
+            .store(writes, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// The three list tables in one read transaction. Fails if any table or any row cannot be read
     /// or decoded: an entry or left record that is not valid JSON, or a leaving key that names no
     /// title. A caller that writes lists from what it reads must not act on part of a table.
@@ -5911,7 +5996,8 @@ impl Store {
     /// forget what the store keeps for the old account alone. That is every torrent's record with
     /// the selection slots, the open staging intents (and this process's notes of them, dropped once
     /// the transaction commits), the removal marks, the cached listings (`torrent_infos`, keyed by
-    /// the old account's ids) and the searches that found nothing. The users and their sessions,
+    /// the old account's ids), the searches that found nothing and the stuck times its listings
+    /// counted (`stuck_since`). The users and their sessions,
     /// lists and watch state, the leaving times, the title records, the blacklist and the upgrade
     /// cursor are kept. On `Err` nothing changed.
     pub async fn begin_account_move(
@@ -5938,6 +6024,7 @@ impl Store {
                 STAGING_TABLE,
                 TORRENT_INFOS_TABLE,
                 FETCH_MISSES_TABLE,
+                STUCK_SINCE_TABLE,
             ] {
                 txn.open_table(table)?.retain(|_, _| false)?;
             }
@@ -9881,6 +9968,34 @@ mod tests {
         assert!(!std::path::Path::new(&format!("{}.v9.1", tmp.path)).exists());
     }
 
+    /// A database this build opens has the `stuck_since` table, keeps its rows across a reopen, and
+    /// still says version 10.
+    #[tokio::test]
+    async fn a_database_this_build_opens_has_the_stuck_since_table_at_version_10() {
+        use crate::unfinished::{StuckChange, StuckSince};
+        let tmp = TempDb::new("stuck_since_table");
+        let stuck = StuckSince {
+            since: 1000,
+            progress: 40.0,
+        };
+        drop(Store::open(&tmp.path).unwrap());
+        let (tables, version) = tables_and_version(&tmp.path);
+        assert_eq!(version, 10);
+        assert!(tables.contains(&"stuck_since".to_string()), "{tables:?}");
+
+        let store = Store::open(&tmp.path).unwrap();
+        store
+            .apply_stuck_changes(vec![StuckChange::Put("a".into(), stuck.clone())])
+            .await
+            .unwrap();
+        drop(store);
+        let store = Store::open(&tmp.path).unwrap();
+        assert_eq!(
+            store.all_stuck_since(),
+            HashMap::from([("a".to_string(), stuck)])
+        );
+    }
+
     /// Ruling 20: an error inside the step that redb reports as a damaged file still fails the
     /// start and leaves the file as it was: the file is not moved aside, and no empty database is
     /// made in its place.
@@ -13277,6 +13392,50 @@ mod removed_and_snapshot_tests {
         assert_eq!(store.removed_hashes().await, expected);
     }
 
+    /// The stuck times are written by the changes a noted listing returns and read back by hash: a
+    /// `Put` writes over the row before, and a `Remove` drops it, one of an absent hash included.
+    #[tokio::test]
+    async fn stuck_since_rows_follow_the_changes() {
+        use crate::unfinished::{StuckChange, StuckSince};
+        let at = |since, progress| StuckSince { since, progress };
+        let store = Store::in_memory();
+        assert!(store.all_stuck_since().is_empty());
+        store
+            .apply_stuck_changes(vec![
+                StuckChange::Put("a".into(), at(1000, 40.0)),
+                StuckChange::Put("b".into(), at(2000, 10.0)),
+            ])
+            .await
+            .unwrap();
+        store
+            .apply_stuck_changes(vec![
+                StuckChange::Put("a".into(), at(1000, 35.0)),
+                StuckChange::Remove("b".into()),
+                StuckChange::Remove("absent".into()),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(
+            store.all_stuck_since(),
+            HashMap::from([("a".to_string(), at(1000, 35.0))])
+        );
+
+        // In order: a later change of a hash wins over an earlier one in the same write.
+        store
+            .apply_stuck_changes(vec![
+                StuckChange::Remove("a".into()),
+                StuckChange::Put("a".into(), at(3000, 0.0)),
+                StuckChange::Put("c".into(), at(3000, 5.0)),
+                StuckChange::Remove("c".into()),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(
+            store.all_stuck_since(),
+            HashMap::from([("a".to_string(), at(3000, 0.0))])
+        );
+    }
+
     /// A store with one entry (u1, movie 1) and one that left (u1, movie 2), so movie 2 is leaving.
     async fn lists_in_use() -> Store {
         let store = Store::in_memory();
@@ -13734,6 +13893,32 @@ mod account_move_tests {
             crate::settings::load(&store).await.unwrap(),
             Some(new_account())
         );
+    }
+
+    /// The move's transaction also forgets since when each of the old account's unfinished
+    /// torrents has been stuck, so no time the old account's listings counted outlives the switch.
+    #[tokio::test]
+    async fn a_move_forgets_the_stuck_times() {
+        use crate::unfinished::{StuckChange, StuckSince};
+        let store = Store::in_memory();
+        library(&store).await;
+        store
+            .apply_stuck_changes(vec![StuckChange::Put(
+                "aaaa".into(),
+                StuckSince {
+                    since: 1000,
+                    progress: 40.0,
+                },
+            )])
+            .await
+            .unwrap();
+
+        store
+            .begin_account_move(one_waiting(), &new_account())
+            .await
+            .unwrap();
+
+        assert!(store.all_stuck_since().is_empty());
     }
 
     /// A move whose transaction fails changes nothing: the old account's records, the users' and
