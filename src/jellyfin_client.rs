@@ -927,12 +927,29 @@ impl JellyfinClient {
             .await
     }
 
+    /// Clear the played mark the user `user_id` has of the item `item_id`, with its resume
+    /// position and its date of last play: `DELETE /UserPlayedItems/{itemId}?userId=…` with the API
+    /// key and no body, the route Jellyfin 10.9 and later mark an item unplayed by. A correction
+    /// alone sends it, for the item whose play moved to another title (rule 27 of the re-match
+    /// design). Each id must be a Jellyfin id, as for [`Self::write_user_data`], and any other is
+    /// refused with no request. It is sent once, with no retry. A status that fails it is an
+    /// `AppError::UpstreamStatus`; no error carries the URL, and nothing is logged.
+    pub async fn clear_played(&self, user_id: &str, item_id: &str) -> Result<(), AppError> {
+        self.write_to_item(
+            "unplayed mark",
+            reqwest::Method::DELETE,
+            "/UserPlayedItems/{item}",
+            user_id,
+            item_id,
+            None,
+        )
+        .await
+    }
+
     /// The two writes' request: `fields` as JSON to `POST /UserItems/{item_id}/UserData` with
     /// `userId` and the API key (Jellyfin 10.11's `ItemsController.UpdateItemUserData`, which an
-    /// API key may send for any user, and which sets only the fields sent). Each id must be a
-    /// Jellyfin id, since it goes into the path and the query, and any other is refused with no
-    /// request. It is sent once, with no retry: the next sync tries it again. A status that fails
-    /// it is an `AppError::UpstreamStatus`; no error carries the URL, and nothing is logged.
+    /// API key may send for any user, and which sets only the fields sent), sent as
+    /// [`Self::write_to_item`] sends it: the next sync tries it again.
     async fn write_user_data(
         &self,
         what: &str,
@@ -940,20 +957,49 @@ impl JellyfinClient {
         item_id: &str,
         fields: serde_json::Value,
     ) -> Result<(), AppError> {
+        self.write_to_item(
+            what,
+            reqwest::Method::POST,
+            "/UserItems/{item}/UserData",
+            user_id,
+            item_id,
+            Some(&fields),
+        )
+        .await
+    }
+
+    /// A write to the user `user_id`'s data of the item `item_id`: `method` to `route`, whose
+    /// `{item}` is the item's id, with `userId` and the API key, and `fields` as JSON when given.
+    /// Each id must be a Jellyfin id, since it goes into the path and the query, and any other is
+    /// refused with no request. It is sent once, with no retry. A status that fails it is an
+    /// `AppError::UpstreamStatus`; no error carries the URL, and nothing is logged.
+    async fn write_to_item(
+        &self,
+        what: &str,
+        method: reqwest::Method,
+        route: &str,
+        user_id: &str,
+        item_id: &str,
+        fields: Option<&serde_json::Value>,
+    ) -> Result<(), AppError> {
         use crate::jellyfin_sync::is_jellyfin_id;
         if !is_jellyfin_id(user_id) || !is_jellyfin_id(item_id) {
             return Err(AppError::Upstream(format!(
                 "Jellyfin {what}: a user or item id that is not a Jellyfin id, so nothing was sent"
             )));
         }
-        let url = format!("{}/UserItems/{item_id}/UserData", self.url);
+        let url = format!("{}{}", self.url, route.replace("{item}", item_id));
         let (status, _) = self
             .exchange(what, 0, || {
-                self.http
-                    .post(&url)
+                let request = self
+                    .http
+                    .request(method.clone(), &url)
                     .header(AUTHORIZATION, self.auth_header.clone())
-                    .query(&[("userId", user_id)])
-                    .json(&fields)
+                    .query(&[("userId", user_id)]);
+                match fields {
+                    Some(fields) => request.json(fields),
+                    None => request,
+                }
             })
             .await?;
         if !status.is_success() {
@@ -2350,6 +2396,66 @@ mod tests {
                 "LastPlayedDate": "2026-11-06T21:20:00Z"
             })
         );
+    }
+
+    /// `clear_played` is `DELETE /UserPlayedItems/{itemId}?userId=…` with the API key and no body,
+    /// which Jellyfin 10.9 and later answer by clearing the user's played mark of the item, its
+    /// position and its date of last play.
+    #[tokio::test]
+    async fn clear_played_sends_the_unplayed_mark_for_the_users_item() {
+        let server = write_server().await;
+        let client = client_for(&server.base);
+        client.clear_played(USER_ID, SINTEL_ID).await.unwrap();
+
+        let sent = writes_sent(&server);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0].0,
+            format!("DELETE /UserPlayedItems/{SINTEL_ID}?userId={USER_ID} HTTP/1.1")
+        );
+        assert_eq!(sent[0].1, None, "no body, so no content type");
+        assert_eq!(
+            sent[0].2.as_deref(),
+            Some("MediaBrowser Token=\"test-key\"")
+        );
+        let request = server.requests.lock().unwrap()[0].clone();
+        assert_eq!(request.split_once("\r\n\r\n").unwrap().1, "", "no body");
+    }
+
+    /// The clear is sent once, with no retry. A status that fails it, such as the 404 of an item
+    /// Jellyfin no longer holds, is an `AppError::UpstreamStatus` whose text holds neither the
+    /// server's address nor the key. An id that is not a Jellyfin id sends nothing.
+    #[tokio::test]
+    async fn clear_played_is_sent_once_and_refused_for_an_id_that_is_not_a_jellyfin_id() {
+        use std::sync::atomic::Ordering;
+        let missing = serve(Vec::new(), Some(Step::status(404))).await;
+        let address = missing.base.trim_start_matches("http://").to_string();
+        let err = client_for(&missing.base)
+            .clear_played(USER_ID, SINTEL_ID)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, AppError::UpstreamStatus { status, .. } if *status == StatusCode::NOT_FOUND),
+            "{err:?}"
+        );
+        let text = format!("{err} {err:?}");
+        assert!(
+            !text.contains(&address) && !text.contains("test-key"),
+            "{text}"
+        );
+        assert_eq!(missing.connections.load(Ordering::SeqCst), 1);
+
+        let server = write_server().await;
+        let client = client_for(&server.base);
+        for (user, item) in [
+            (USER_ID, "../Users"),
+            (USER_ID, "it1"),
+            ("jf1", SINTEL_ID),
+            (USER_ID, &format!("{SINTEL_ID}?x=1")[..]),
+        ] {
+            assert!(client.clear_played(user, item).await.is_err());
+        }
+        assert!(server.heads().is_empty(), "{:?}", server.heads());
     }
 
     /// `server_info` reads the server's id and its version from `GET /System/Info`, sent once.

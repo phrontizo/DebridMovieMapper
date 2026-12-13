@@ -536,7 +536,7 @@ type MergedWatch = std::collections::BTreeMap<String, (Option<TitleWatch>, Title
 
 /// [`Store::merge_watch`]'s body inside `txn`: apply `updates` to `user_id`'s stored watch state
 /// ([`merged_watch`]), then write each title's row only when its state differs from the stored
-/// one, and remove it when it is left with no items.
+/// one, and remove it when it is left with no items and no cut-off.
 fn merge_watch_in(
     txn: &redb::WriteTransaction,
     user_id: &str,
@@ -553,7 +553,7 @@ fn merge_watch_in(
         if !writes_row(stored.as_ref(), w) {
             continue;
         }
-        if w.items.is_empty() {
+        if w.holds_nothing() {
             table.remove(key.as_str()).map_err(db_err)?;
         } else {
             let bytes = serde_json::to_vec(w).map_err(|e| {
@@ -569,11 +569,120 @@ fn merge_watch_in(
     Ok(merged)
 }
 
+/// One play a correction moves (rule 25 of the re-match design): user `user_id`'s item `from`,
+/// a title and its `(season, episode)`, goes to the item `to`, and the item it left keeps a
+/// cut-off at `at`, the time of the correction (rule 26). With `server`, the Jellyfin server the
+/// user's plays are written to, the item that arrives is still to be written to it (rule 27). The
+/// server's id names a household's server, so `Debug` says only whether it is set.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PlayMove {
+    pub user_id: String,
+    pub from: (crate::vfs::MediaType, u64, (u32, u32)),
+    pub to: (crate::vfs::MediaType, u64, (u32, u32)),
+    pub at: u64,
+    pub server: Option<String>,
+}
+
+impl std::fmt::Debug for PlayMove {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlayMove")
+            .field("user_id", &self.user_id)
+            .field("from", &self.from)
+            .field("to", &self.to)
+            .field("at", &self.at)
+            .field("server", &self.server.as_ref().map(|_| "<set>"))
+            .finish()
+    }
+}
+
+/// [`Store::move_plays`]'s body inside `txn`, which a correction's own transaction also runs.
+/// Every item is taken out first and put in its place after, so two items a correction swaps
+/// within one title each arrive where the other was. An item taken out leaves a cut-off at the
+/// move's time (`TitleWatch::take_out`), and a play that arrives there keeps it
+/// (`TitleWatch::put_moved`, ruling 6), so after a swap Jellyfin's old marks of both items count
+/// only when dated later. A move whose item is no longer stored is skipped. With
+/// `server`, the row the item arrives in is reckoned against that server
+/// (`TitleWatch::reckon_against`) and the item is still to be written to it. A row a move reads
+/// that does not decode fails the whole call, so a correction never writes over plays it could
+/// not read. Returns how many plays moved.
+pub(crate) fn move_plays_in(
+    txn: &redb::WriteTransaction,
+    moves: Vec<PlayMove>,
+) -> Result<usize, AppError> {
+    let mut table = txn.open_table(WATCH_STATE_TABLE).map_err(db_err)?;
+    // Each row a move touches, by key: as stored (`None` for no row) and as the moves leave it.
+    let mut rows = std::collections::BTreeMap::<String, (Option<TitleWatch>, TitleWatch)>::new();
+    let mut taken = Vec::new();
+    for m in moves {
+        let (media_type, tmdb_id, (season, episode)) = &m.from;
+        let key = list_key(&m.user_id, media_type, *tmdb_id);
+        let (_, w) = moved_row(&table, &mut rows, key)?;
+        if let Some(item) = w.take_out(*season, *episode, m.at) {
+            taken.push((m, item));
+        }
+    }
+    let moved = taken.len();
+    for (m, item) in taken {
+        let (media_type, tmdb_id, (season, episode)) = &m.to;
+        let key = list_key(&m.user_id, media_type, *tmdb_id);
+        let (_, w) = moved_row(&table, &mut rows, key)?;
+        if let Some(server) = &m.server {
+            w.reckon_against(server);
+        }
+        let arrived = crate::watch_state::ItemWatch {
+            season: *season,
+            episode: *episode,
+            ..item
+        };
+        w.put_moved(arrived, m.server.is_some());
+    }
+    for (key, (stored, w)) in &rows {
+        if !writes_row(stored.as_ref(), w) {
+            continue;
+        }
+        if w.holds_nothing() {
+            table.remove(key.as_str()).map_err(db_err)?;
+        } else {
+            let bytes = serde_json::to_vec(w).map_err(json_err)?;
+            table
+                .insert(key.as_str(), bytes.as_slice())
+                .map_err(db_err)?;
+        }
+    }
+    Ok(moved)
+}
+
+/// The row `key` of `table` among `rows`, read into them the first time a move touches it. A row
+/// that does not decode is the error, named by its key only.
+fn moved_row<'a>(
+    table: &impl ReadableTable<&'static str, &'static [u8]>,
+    rows: &'a mut std::collections::BTreeMap<String, (Option<TitleWatch>, TitleWatch)>,
+    key: String,
+) -> Result<&'a mut (Option<TitleWatch>, TitleWatch), AppError> {
+    use std::collections::btree_map::Entry;
+    match rows.entry(key) {
+        Entry::Occupied(row) => Ok(row.into_mut()),
+        Entry::Vacant(row) => {
+            let key = row.key();
+            let stored =
+                match table.get(key.as_str()).map_err(db_err)? {
+                    Some(v) => Some(serde_json::from_slice::<TitleWatch>(v.value()).map_err(
+                        |_| AppError::Task(format!("watch_state row {key} does not decode")),
+                    )?),
+                    None => None,
+                };
+            let state = stored.clone().unwrap_or_default();
+            Ok(row.insert((stored, state)))
+        }
+    }
+}
+
 /// Whether a title whose row holds `stored` (`None` for no row) and whose state is `merged` once a
 /// reading applies has its row written or removed: written when the state differs from the stored
-/// one, removed when it is left with no items, and left alone otherwise.
+/// one, removed when it is left with no items and no cut-off (`TitleWatch::holds_nothing`), and
+/// left alone otherwise.
 fn writes_row(stored: Option<&TitleWatch>, merged: &TitleWatch) -> bool {
-    match (stored, merged.items.is_empty()) {
+    match (stored, merged.holds_nothing()) {
         (None, true) => false,
         (Some(_), true) => true,
         (Some(stored), false) => stored != merged,
@@ -4614,8 +4723,8 @@ impl Store {
     /// Apply `updates` to one user's watch state in one write transaction. Each title's stored
     /// state is read and changed with `TitleWatch::take_report` (as `TitleWatch::apply` for an
     /// item that is not still to be written to a Jellyfin server), and its row is written back
-    /// only when the result differs; a title left with no items has its row removed. Returns how
-    /// many rows changed. With none changed, nothing is committed.
+    /// only when the result differs; a title left with no items and no cut-off has its row
+    /// removed. Returns how many rows changed. With none changed, nothing is committed.
     pub async fn merge_watch(
         &self,
         user_id: String,
@@ -4756,6 +4865,22 @@ impl Store {
                 txn.commit().map_err(db_err)?;
             }
             Ok(count)
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
+    /// Move the plays `moves` names, in one write transaction ([`move_plays_in`]). Returns how
+    /// many moved; with none, nothing is committed.
+    pub async fn move_plays(&self, moves: Vec<PlayMove>) -> Result<usize, AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<usize, AppError> {
+            let txn = db.begin_write().map_err(db_err)?;
+            let moved = move_plays_in(&txn, moves)?;
+            if moved > 0 {
+                txn.commit().map_err(db_err)?;
+            }
+            Ok(moved)
         })
         .await;
         Self::flatten_join_app(result)
@@ -5686,7 +5811,7 @@ impl Store {
                     }
                 }
                 for (key, w) in &by_key {
-                    if w.items.is_empty() {
+                    if w.holds_nothing() {
                         table.remove(key.as_str()).map_err(db_err)?;
                     } else {
                         let bytes = serde_json::to_vec(w).map_err(json_err)?;
@@ -12075,6 +12200,310 @@ mod tests {
             .is_some());
     }
 
+    /// A move of user `user`'s play of `from` to `to`, made by a correction at 5000.
+    fn play_move(
+        user: &str,
+        from: (MediaType, u64, (u32, u32)),
+        to: (MediaType, u64, (u32, u32)),
+        server: Option<&str>,
+    ) -> PlayMove {
+        PlayMove {
+            user_id: user.into(),
+            from,
+            to,
+            at: 5000,
+            server: server.map(str::to_string),
+        }
+    }
+
+    /// A film's play, played at 4000 and stopped at 600 s.
+    fn film_play(tmdb_id: u64) -> crate::watch_state::WatchUpdate {
+        crate::watch_state::WatchUpdate {
+            media_type: MediaType::Movie,
+            tmdb_id,
+            item: crate::watch_state::ItemWatch {
+                season: 0,
+                episode: 0,
+                played: true,
+                position_secs: 600,
+                last_played_at: Some(4000),
+            },
+        }
+    }
+
+    /// Rules 25 and 26 of the re-match design: a film's play moved to an episode of a show leaves
+    /// the film's row holding only the cut-off, which `try_get_watch`, `watch_of_user` and a later
+    /// reading keep, and puts the item in the show's row at its season and episode with its played
+    /// mark, position and time. With no server it is not unwritten.
+    #[tokio::test]
+    async fn a_films_play_moved_to_an_episode_leaves_the_film_only_its_cut_off() {
+        let st = Store::in_memory();
+        st.merge_watch("u1".into(), vec![film_play(1)])
+            .await
+            .unwrap();
+        let moved = st
+            .move_plays(vec![play_move(
+                "u1",
+                (MediaType::Movie, 1, (0, 0)),
+                (MediaType::Show, 7, (2, 3)),
+                None,
+            )])
+            .await
+            .unwrap();
+        assert_eq!(moved, 1);
+
+        let film = st
+            .try_get_watch("u1".into(), MediaType::Movie, 1)
+            .await
+            .unwrap()
+            .expect("the film's row is kept for its cut-off");
+        assert!(film.items.is_empty());
+        assert_eq!(film.moved_away_at(0, 0), Some(5000));
+        let all = st.watch_of_user("u1".into()).await.unwrap();
+        assert_eq!(all.get(&(MediaType::Movie, 1)), Some(&film));
+
+        let show = &all[&(MediaType::Show, 7)];
+        let arrived = crate::watch_state::ItemWatch {
+            season: 2,
+            episode: 3,
+            played: true,
+            position_secs: 600,
+            last_played_at: Some(4000),
+        };
+        assert_eq!(show.items, vec![arrived]);
+        assert!(show.unwritten.is_empty() && show.server.is_none());
+
+        st.merge_reading("u1".into(), Some("srv-b".into()), vec![])
+            .await
+            .unwrap();
+        let read = st
+            .try_get_watch("u1".into(), MediaType::Movie, 1)
+            .await
+            .unwrap()
+            .expect("a reading keeps a row that holds only a cut-off");
+        assert_eq!(read.moved_away_at(0, 0), Some(5000));
+    }
+
+    /// Rule 27: a play moved for a user whose plays are written to a Jellyfin server arrives
+    /// unwritten against it, so the next sync writes it to the new item.
+    #[tokio::test]
+    async fn a_play_moved_with_a_server_is_still_to_be_written_to_it() {
+        let srv = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let st = Store::in_memory();
+        st.merge_watch("u1".into(), vec![film_play(1)])
+            .await
+            .unwrap();
+        st.move_plays(vec![play_move(
+            "u1",
+            (MediaType::Movie, 1, (0, 0)),
+            (MediaType::Show, 7, (1, 1)),
+            Some(srv),
+        )])
+        .await
+        .unwrap();
+        let unwritten = st.unwritten_items("u1".into(), srv.into()).await.unwrap();
+        assert_eq!(unwritten.len(), 1);
+        let (media_type, tmdb_id, item) = &unwritten[0];
+        assert_eq!(
+            (
+                media_type,
+                *tmdb_id,
+                (item.season, item.episode),
+                item.played
+            ),
+            (&MediaType::Show, 7, (1, 1), true)
+        );
+    }
+
+    /// Rule 26 of the re-match design and ruling 6: two episodes of one show swapped in one call,
+    /// for a user whose plays are written to a Jellyfin server, each arrive where the other was,
+    /// unwritten, and each keep the cut-off the call gave them. Jellyfin still holds the old marks:
+    /// a report of either dated before the correction, or undated, gives no update, and one dated
+    /// later gives one.
+    #[tokio::test]
+    async fn two_episodes_swapped_in_one_call_keep_their_cut_offs() {
+        use crate::jellyfin_client::{JellyfinItem, JellyfinKind};
+        use crate::watch_state::{ItemWatch, WatchUpdate};
+        let srv = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let st = Store::in_memory();
+        let episode = |e: u32, played: bool, position_secs: u64, at: u64| ItemWatch {
+            season: 1,
+            episode: e,
+            played,
+            position_secs,
+            last_played_at: Some(at),
+        };
+        let stored = |item: ItemWatch| WatchUpdate {
+            media_type: MediaType::Show,
+            tmdb_id: 7,
+            item,
+        };
+        st.merge_watch(
+            "u1".into(),
+            vec![
+                stored(episode(1, true, 0, 1000)),
+                stored(episode(2, false, 600, 2000)),
+            ],
+        )
+        .await
+        .unwrap();
+        let moved = st
+            .move_plays(vec![
+                play_move(
+                    "u1",
+                    (MediaType::Show, 7, (1, 1)),
+                    (MediaType::Show, 7, (1, 2)),
+                    Some(srv),
+                ),
+                play_move(
+                    "u1",
+                    (MediaType::Show, 7, (1, 2)),
+                    (MediaType::Show, 7, (1, 1)),
+                    Some(srv),
+                ),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(moved, 2);
+        let show = st
+            .try_get_watch("u1".into(), MediaType::Show, 7)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            show.items,
+            vec![episode(1, false, 600, 2000), episode(2, true, 0, 1000)]
+        );
+        assert_eq!(show.unwritten, vec![(1, 1), (1, 2)]);
+        assert_eq!(
+            (show.moved_away_at(1, 1), show.moved_away_at(1, 2)),
+            (Some(5000), Some(5000))
+        );
+
+        let report = |e: u32, played: bool, position_secs: u64, at: Option<u64>| JellyfinItem {
+            id: format!("e{e}"),
+            kind: JellyfinKind::Episode,
+            path: None,
+            tmdb_id: Some(7),
+            season: Some(1),
+            episode: Some(e),
+            played,
+            position_secs,
+            last_played_at: at,
+        };
+        let previous = HashMap::from([((MediaType::Show, 7), show)]);
+        let updates = |reports: &[JellyfinItem]| {
+            crate::jellyfin_sync::updates_for(reports, "/mnt/media", &previous, Some(9000))
+        };
+        assert!(updates(&[
+            report(1, true, 0, Some(1000)),
+            report(2, false, 600, Some(2000))
+        ])
+        .is_empty());
+        assert!(updates(&[report(1, true, 0, None), report(2, false, 600, None)]).is_empty());
+        let later = updates(&[report(1, true, 0, Some(6000))]);
+        assert_eq!(later.len(), 1);
+        assert_eq!(later[0].item, episode(1, true, 0, 6000));
+    }
+
+    /// A row a move reads that does not decode fails the whole call, which writes nothing: the
+    /// play stays where it was with no cut-off, and the row is left as it is. The error names the
+    /// row by its key only.
+    #[tokio::test]
+    async fn a_move_into_a_row_that_does_not_decode_fails_and_writes_nothing() {
+        let st = Store::in_memory();
+        st.merge_watch("u1".into(), vec![film_play(1)])
+            .await
+            .unwrap();
+        st.put_raw_watch_row("u1", MediaType::Movie, 2, b"not a watch");
+        let before = st
+            .try_get_watch("u1".into(), MediaType::Movie, 1)
+            .await
+            .unwrap();
+        let err = st
+            .move_plays(vec![play_move(
+                "u1",
+                (MediaType::Movie, 1, (0, 0)),
+                (MediaType::Movie, 2, (0, 0)),
+                None,
+            )])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("u1|m|2") && !err.contains("not a watch"),
+            "{err}"
+        );
+        assert_eq!(
+            st.try_get_watch("u1".into(), MediaType::Movie, 1)
+                .await
+                .unwrap(),
+            before
+        );
+        assert!(st
+            .try_get_watch("u1".into(), MediaType::Movie, 2)
+            .await
+            .is_err());
+    }
+
+    /// A move whose item is no longer stored, of a title with no row, of an episode the row does
+    /// not hold or of another user's play, is skipped and changes nothing.
+    #[tokio::test]
+    async fn a_move_of_a_play_that_is_gone_changes_nothing() {
+        let st = Store::in_memory();
+        let mut episode = film_play(7);
+        episode.media_type = MediaType::Show;
+        (episode.item.season, episode.item.episode) = (1, 1);
+        st.merge_watch("u1".into(), vec![film_play(1), episode])
+            .await
+            .unwrap();
+        let before = st.try_all_watch().await.unwrap();
+        let moved = st
+            .move_plays(vec![
+                play_move(
+                    "u1",
+                    (MediaType::Movie, 2, (0, 0)),
+                    (MediaType::Movie, 3, (0, 0)),
+                    None,
+                ),
+                play_move(
+                    "u1",
+                    (MediaType::Show, 7, (1, 5)),
+                    (MediaType::Movie, 3, (0, 0)),
+                    None,
+                ),
+                play_move(
+                    "u2",
+                    (MediaType::Movie, 1, (0, 0)),
+                    (MediaType::Movie, 3, (0, 0)),
+                    None,
+                ),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(moved, 0);
+        assert_eq!(st.try_all_watch().await.unwrap(), before);
+    }
+
+    /// Removing a user removes a row of theirs that holds only a cut-off.
+    #[tokio::test]
+    async fn remove_user_removes_a_row_that_holds_only_a_cut_off() {
+        let st = Store::in_memory();
+        st.merge_watch("u1".into(), vec![film_play(1)])
+            .await
+            .unwrap();
+        st.move_plays(vec![play_move(
+            "u1",
+            (MediaType::Movie, 1, (0, 0)),
+            (MediaType::Movie, 2, (0, 0)),
+            None,
+        )])
+        .await
+        .unwrap();
+        st.remove_user("u1".into(), 6000).await.unwrap();
+        assert!(!st.has_watch_state("u1".into()).await.unwrap());
+    }
+
     #[tokio::test]
     async fn titles_round_trip_per_media_type() {
         use crate::titles::TitleRecord;
@@ -14314,6 +14743,50 @@ mod setup_commit_tests {
             "{logs}"
         );
         assert!(!logs.contains("not a watch"), "{logs}");
+    }
+
+    /// The commit keeps a watch row that holds only a cut-off (rule 26 of the re-match design)
+    /// when what it applies there leaves the row with no item, since a row is removed only when it
+    /// holds nothing.
+    #[tokio::test]
+    async fn the_commit_keeps_a_watch_row_that_holds_only_a_cut_off() {
+        use crate::watch_state::{MovedAway, TitleWatch};
+        let store = Store::in_memory();
+        let user = "a0a0a0a0a0a0a0a0";
+        let cut_off = TitleWatch {
+            moved_away: vec![MovedAway {
+                season: 1,
+                episode: 1,
+                at: 900,
+            }],
+            ..Default::default()
+        };
+        store.put_raw_watch_row(
+            user,
+            MediaType::Show,
+            7,
+            &serde_json::to_vec(&cut_off).unwrap(),
+        );
+        let mut c = commit(1000);
+        c.watch.push((
+            user.into(),
+            WatchUpdate {
+                media_type: MediaType::Show,
+                tmdb_id: 7,
+                item: ItemWatch {
+                    season: 1,
+                    episode: 2,
+                    played: false,
+                    position_secs: 0,
+                    last_played_at: None,
+                },
+            },
+        ));
+        assert!(store.commit_setup(c).await.unwrap());
+        assert_eq!(
+            store.get_watch(user.into(), MediaType::Show, 7).await,
+            Some(cut_off)
+        );
     }
 
     #[test]

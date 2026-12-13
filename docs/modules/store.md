@@ -163,7 +163,7 @@ The `watch_state` table holds a `TitleWatch` per user and title, keyed by `<user
 The pages read the viewer's watch state with it once for the whole page, not once a card, and a page whose read fails says nothing of the viewer's progress (`ui.md`).
 `has_watch_state` says whether a user has any row at all, and fails when the table cannot be read; the Jellyfin sync uses it to tell a user's first reading (`jellyfin_sync.md`).
 `merge_watch` applies a batch of `WatchUpdate`s for one user in one write transaction, reading each title's stored state and applying each update with `TitleWatch::take_report`, which keeps an item still to be written to a Jellyfin server from being cleared (`watch_state.md`).
-It writes a title's row back only when the result differs from what was stored, removes the row of a title left with no items, and returns how many rows changed; with none changed it commits nothing.
+It writes a title's row back only when the result differs from what was stored, removes the row of a title left with no items and no cut-off (`TitleWatch::holds_nothing`), and returns how many rows changed; with none changed it commits nothing.
 A row it cannot decode (written by a later build, say) is written over as if absent and its key is logged at warn, as `commit_setup` does, so one bad row cannot stop that user's sync for good.
 `merge_reading(user, server, updates)` is `merge_watch` for a reading from the Jellyfin server `server`: in the same transaction it first reckons every row of the user against that server (`TitleWatch::reckon_against`), and a title the reading first reports is of that server.
 It returns how many titles' items changed, and commits when it wrote anything, a row reckoned included (`a_reading_reckons_every_row_of_its_user_against_its_server`); with no server it is `merge_watch`.
@@ -172,6 +172,15 @@ A reading that would write is merged again in its write transaction, so a change
 `commit_link` reckons the user's rows against the server its `LinkCommit` names in the same way.
 `unwritten_items(user, server)` reads, in one read transaction, each item still to be written to that server, of the user's rows reckoned against it, the ids compared as `jellyfin_client::same_id` compares them.
 `settle_written(user, server, settled)` stores, in one write transaction, each item `jellyfin_move::write_outstanding` wrote and takes it off the unwritten items, while the stored item is still the one the write was planned from (`TitleWatch::settle`, `the_unwritten_items_are_read_and_settled_by_their_server`).
+`move_plays(moves)` moves the plays a correction names, in one write transaction, and returns how many moved (rules 25 to 27 of the re-match design).
+A `PlayMove` names a user, the title and item a play leaves, the title and item it goes to, the time of the correction and, for a user linked to Jellyfin, the server their plays are written to; its `Debug` says only whether a server is set.
+Its body, `move_plays_in`, takes a transaction, so a correction's own transaction can run it.
+It takes every item out first (`TitleWatch::take_out`) and puts each in its place after (`TitleWatch::put_moved`), so two items swapped within one title each arrive where the other was.
+An arrival ends no cut-off (ruling 6), so after a swap both items keep the cut-off the call gave them, and Jellyfin's old marks for them count only when dated later (`two_episodes_swapped_in_one_call_keep_their_cut_offs`).
+The row an item leaves keeps a cut-off for it and is kept though it has no item left (`a_films_play_moved_to_an_episode_leaves_the_film_only_its_cut_off`).
+With a server, the row an item arrives in is reckoned against it and the item is still to be written to it (`a_play_moved_with_a_server_is_still_to_be_written_to_it`).
+A move whose item is no longer stored is skipped (`a_move_of_a_play_that_is_gone_changes_nothing`).
+A row a move reads that does not decode fails the whole call, which writes nothing, and the error names the row's key only (`a_move_into_a_row_that_does_not_decode_fails_and_writes_nothing`).
 `begin_server_move(settings, users, server)` makes a move to another Jellyfin server in one write transaction (rules 37 and 39): it saves `settings` as the settings record, writes `users`, the records `users::relink_by_name` made again, and notes every stored mark of every user as still to be written to the new server (`TitleWatch::note_unwritten`).
 A watch row that does not decode is logged by its key and left as it is, and a transaction that fails changes nothing (`a_server_move_is_one_transaction`).
 The `titles` table holds the cached `TitleRecord` of a title under its `title_key` (`get_title`, `put_title`, `all_titles`).

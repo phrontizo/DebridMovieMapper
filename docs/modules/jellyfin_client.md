@@ -1,7 +1,7 @@
 # `jellyfin_client.rs`
 
 Optional Jellyfin client.
-It notifies Jellyfin of changed paths, lists Jellyfin's users, reads every movie and episode with one user's watch state, reads the server's id, checks a user's Jellyfin password, and writes a played mark and a resume position for a user (below).
+It notifies Jellyfin of changed paths, lists Jellyfin's users, reads every movie and episode with one user's watch state, reads the server's id, checks a user's Jellyfin password, writes a played mark and a resume position for a user, and clears a user's played mark (below).
 `new()` rejects a key containing `"`, `\` or `,`, which would break the quoted `Token` parameter, and an address that is not a valid URL or does not start with `http://` or `https://`.
 Its error names neither the key nor the address, nor the scheme it found: an address can hold a user name and a password, and a schemeless one parses with the user name as its scheme (`a_refused_address_is_named_in_neither_the_error_nor_the_log`).
 No page shows that error yet.
@@ -67,7 +67,8 @@ The sign-in is tested only against the loopback server, so its 401 and 403 handl
 
 ## Writes
 
-The two writes are the only requests besides the notification and the sign-in that are not a GET, and only `jellyfin_move::write_outstanding` sends them, after a move to another server or a link on a server other than the one a user's state was read from (`jellyfin_move.md`).
+The writes are the only requests besides the notification and the sign-in that are not a GET.
+Only `jellyfin_move::write_outstanding` sends the played mark and the resume position, after a move to another server, a link on a server other than the one a user's state was read from, or a correction that moved a play (`jellyfin_move.md`).
 Both are `POST /UserItems/{itemId}/UserData?userId=…` with the API key and a JSON body, Jellyfin 10.11's `ItemsController.UpdateItemUserData`.
 The route is in Jellyfin's `release-10.9.z` and not in `release-10.8.z`, so the writes need Jellyfin 10.9 or later (`WRITES_FROM`); an older server answers every write with a 404, and a move to one is refused (`ui.md`).
 In 10.11's source (`UserDataManager.SaveUserData` with an `UpdateUserItemDataDto`) that request sets only the fields the body holds, and an API key may send it for any user, since it counts as an administrator (`RequestHelpers.GetUserId`, `AssertCanUpdateUser`).
@@ -80,9 +81,13 @@ The route Jellyfin's clients use to mark an item played, `POST /UserPlayedItems/
 It adds one to the play count whenever it is given a date, resets the resume position, and logs a session for the API key against the user (`RequestHelpers.GetSession`).
 Given no date, it stamps the item with the time of the request when the item had none, and the next reading would store that as a play made just then, which could finish a title on a list or count as the user starting it.
 
-Each id must be a Jellyfin id (`jellyfin_sync::is_jellyfin_id`), since it goes into the path and the query, and any other is refused with no request (`a_write_for_an_id_that_is_not_a_jellyfin_id_sends_nothing`).
-A write is sent once, with no retry, because the next sync tries it again.
-A status that fails it is an `AppError::UpstreamStatus` named "Jellyfin played mark" or "Jellyfin resume position", and neither it nor a transport failure's text holds the key or the address (`a_write_is_sent_once_and_its_failure_names_no_key_and_no_address`).
+`clear_played(user_id, item_id)` is the one write that undoes a mark, and only a correction sends it, for the item whose play moved to another title (rule 27 of the re-match design).
+It is `DELETE /UserPlayedItems/{itemId}?userId=…` with the API key and no body, which Jellyfin 10.9 and later answer by clearing the user's played mark of the item, its resume position and its date of last play (`clear_played_sends_the_unplayed_mark_for_the_users_item`).
+
+Each id must be a Jellyfin id (`jellyfin_sync::is_jellyfin_id`), since it goes into the path and the query, and any other is refused with no request (`a_write_for_an_id_that_is_not_a_jellyfin_id_sends_nothing`, `clear_played_is_sent_once_and_refused_for_an_id_that_is_not_a_jellyfin_id`).
+A write is sent once, with no retry: the next sync tries a played mark or a position again, and a clear that fails leaves rule 26 of the re-match design to keep the old mark from bringing the play back.
+The three share `write_to_item`.
+A status that fails a write is an `AppError::UpstreamStatus` named "Jellyfin played mark", "Jellyfin resume position" or "Jellyfin unplayed mark", and neither it nor a transport failure's text holds the key or the address (`a_write_is_sent_once_and_its_failure_names_no_key_and_no_address`).
 A connect error's `Debug` names the socket address, as every read's does, so a log line shows an error by its `Display`.
 The client logs nothing about a write.
 

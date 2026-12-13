@@ -25,6 +25,9 @@ When the store does hold state for it, the update is kept, which is how marking 
 An item with no `last_played_at` that is played or has a resume position keeps the stored time when its played mark and position are unchanged, and otherwise takes the time the caller gives for an undated change.
 A sync gives the time of the pass; a Jellyfin link (`users::link_jellyfin_with_reading`) gives none, so such a play is stored with no time.
 A stored time that is empty stays empty: a play an earlier build's first-start setup imported from Trakt has no time, and the same state reported again is no news, so it never counts as a play after an entry's `counts_from` or as the user just starting the title.
+A report of an item whose play a correction moved to another title gives no update unless Jellyfin dates it later than the correction (rule 26 of the re-match design, `TitleWatch::moved_away_at`).
+It is judged on the date Jellyfin sent, before an undated report is given the caller's time, because a sync's time is always later than the correction and would let the mark Jellyfin still holds bring the play back.
+The first report dated later is an update, and storing it ends the cut-off (`a_report_of_an_item_a_correction_moved_away_counts_only_when_dated_later`).
 
 `sync_user` takes a full reading of the user (`full_reading`): it reads the user's items from Jellyfin first, holding no lock.
 It then takes the user-changes lock (`users::user_changes_guard`) and reads the user again from the store (`store_reading`).

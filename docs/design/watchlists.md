@@ -243,6 +243,7 @@ The service keeps watch state per user and title (`watch_state.rs`).
 For a movie it holds a played mark, a resume position and a last-played time, and for a show the same three per episode.
 An item with a resume position counts as in progress whether or not it is also marked played.
 The store has no source-specific fields, apart from what a change of Jellyfin server needs: the server a state was last in step with, and the items still to be written to it (below).
+It also keeps the cut-off of each play a correction moved to another title (below).
 
 The store is the service's own record.
 Jellyfin stops reporting an item when its title leaves the library, and the service keeps what it knew.
@@ -275,7 +276,7 @@ Watch marks on such an item are recorded, but they put a title on a list only if
 
 ### Writing to a new Jellyfin server
 
-The service writes to Jellyfin only after a change of server, or a link on the users page to a server other than the one a user's state was read from, which rules 37 to 44 of the settings design describe and the owner decided on 29 November 2026; writing to players in general stays stage 3.
+The service writes to Jellyfin only after a change of server, or a link on the users page to a server other than the one a user's state was read from, which rules 37 to 44 of the settings design describe and the owner decided on 29 November 2026, and for a play a correction moved (below); writing to players in general stays stage 3.
 A new server reports every item it holds as unplayed for its accounts, and before this an unplayed report cleared the stored mark.
 The writes need Jellyfin 10.9 or later, so a move to an older server is refused, when the form is sent and again when the move is confirmed.
 
@@ -287,11 +288,27 @@ The writes need Jellyfin 10.9 or later, so a move to an older server is refused,
   An item the server does not hold yet is written once the server reports it.
 - Until an item is written, an unplayed report from the server does not clear the stored mark.
   Once it is written, an unplayed report means the user marked it unplayed there, as before.
-- A played mark is never undone on either side, and of two resume positions the later one wins on both sides.
+- A played mark is never undone on either side, except by a correction (below), and of two resume positions the later one wins on both sides.
 - A write that fails is tried again at the next sync, and nothing is cleared on a failure.
   A write the server refuses for its item skips that item, three such refusals in a row end the writing for the run with a warning that the writes need Jellyfin 10.9 or later, and any other failure ends it at once.
 - Each write comes back as an event when the Webhook plugin is set up, so after a run that wrote, whatever else happened in it, the next sync reads in full whatever events arrived, and the writing keeps the sync's interval.
   After a move to another server, the next sync reads the new server in full, whatever events it has sent since the move.
+
+### A play a correction moves
+
+When a person corrects what a file is, a user's play of the title the file was shown as can move to the title it is (rules 25 to 27 of the re-match design).
+`Store::move_plays` moves the plays of one correction in one transaction.
+Each item leaves the old title's row and arrives at the new title's season and episode with its played mark, position and time.
+A move whose item is no longer stored is skipped.
+
+- The old row keeps a cut-off for the item at the time of the correction, and is kept for it though it has no item left.
+- A report from Jellyfin of the old item then counts only when Jellyfin dates it later than the correction.
+  The mark Jellyfin still holds for the old item is dated earlier or has no date, so it cannot bring the play back.
+  The first report dated later ends the cut-off.
+  A play that arrives at the item by a move, as in a swap of two episodes, does not end it, and neither does writing that play to Jellyfin.
+- For a user linked to Jellyfin the moved item arrives still to be written to the server, so the new item's unplayed report does not clear it, and a full read writes it there once Jellyfin has the new item.
+- `JellyfinClient::clear_played` is the one request that undoes a watched mark on Jellyfin, and only a correction sends it, once, to clear the old item's played mark and position.
+  When it fails, the cut-off still keeps the old mark from counting.
 
 ## Users and sign-in
 

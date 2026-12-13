@@ -84,7 +84,8 @@ fn titles_by_path(kind: JellyfinKind, path: &str, mount_path: &str) -> Option<Ve
 /// report: one that matches the stored item's played mark and position keeps the stored time,
 /// even when that is empty, and any other active one takes `undated`. A sync passes the time it
 /// gives a change it has just seen; a Jellyfin link passes `None`, so a play with no date is
-/// stored with no time.
+/// stored with no time. A report of an item whose play a correction moved away gives no update
+/// unless Jellyfin dates it later than the correction (`TitleWatch::moved_away_at`).
 pub(crate) fn updates_for(
     items: &[JellyfinItem],
     mount_path: &str,
@@ -124,7 +125,17 @@ pub(crate) fn updates_for(
         let item = folded[&key];
         let (media_type, tmdb_id, season, episode) = key;
         let active = item.played || item.position_secs > 0;
-        let stored = previous.get(&(media_type.clone(), tmdb_id)).and_then(|w| {
+        let row = previous.get(&(media_type.clone(), tmdb_id));
+        // Rule 26 of the re-match design: once a correction moved this item's play away, a report
+        // of it counts only when Jellyfin dates it later than the correction. It is judged on the
+        // date Jellyfin sent, before an undated report is timed below, since that time is the
+        // sync's and always later.
+        if let Some(cut_off) = row.and_then(|w| w.moved_away_at(season, episode)) {
+            if item.last_played_at.is_none_or(|at| at <= cut_off) {
+                continue;
+            }
+        }
+        let stored = row.and_then(|w| {
             w.items
                 .iter()
                 .find(|i| i.season == season && i.episode == episode)
@@ -848,6 +859,67 @@ pub(crate) mod tests {
         let updates = updates_for(&[idle], "/mnt/media", &stored, Some(1000));
         assert_eq!(updates.len(), 1);
         assert!(!updates[0].item.played && updates[0].item.position_secs == 0);
+    }
+
+    /// Rule 26 of the re-match design: a correction at 5000 moved the film's play away, and its
+    /// row holds only the cut-off. A report of the film counts only when dated later: one dated
+    /// 4000 is no news, and so is one with no date, which the reading would otherwise time at the
+    /// sync, 9000. One dated 6000 is an update, and taking it ends the cut-off. A report of
+    /// another item of a title with a cut-off counts as ever.
+    #[test]
+    fn a_report_of_an_item_a_correction_moved_away_counts_only_when_dated_later() {
+        use crate::watch_state::MovedAway;
+        let moved = TitleWatch {
+            moved_away: vec![MovedAway {
+                season: 0,
+                episode: 0,
+                at: 5000,
+            }],
+            ..Default::default()
+        };
+        let stored = HashMap::from([((MediaType::Movie, 45745), moved.clone())]);
+        let reports = |r: JellyfinItem| updates_for(&[r], "/mnt/media", &stored, Some(9000));
+        assert!(reports(movie_report(true, 0, Some(4000))).is_empty());
+        assert!(reports(movie_report(true, 0, None)).is_empty());
+        assert!(reports(movie_report(false, 1200, None)).is_empty());
+
+        let later = reports(movie_report(true, 0, Some(6000)));
+        assert_eq!(later.len(), 1);
+        let reported = ItemWatch {
+            season: 0,
+            episode: 0,
+            played: true,
+            position_secs: 0,
+            last_played_at: Some(6000),
+        };
+        assert_eq!(later[0].item, reported);
+        let mut merged = moved;
+        merged.take_report(later[0].item.clone());
+        assert_eq!(merged.moved_away_at(0, 0), None);
+        assert_eq!(merged.items, vec![reported]);
+
+        let show = TitleWatch {
+            moved_away: vec![MovedAway {
+                season: 1,
+                episode: 1,
+                at: 5000,
+            }],
+            ..Default::default()
+        };
+        let stored = HashMap::from([((MediaType::Show, 1399), show)]);
+        let mut other = item(JellyfinKind::Episode, None, Some(1399), Some(1), Some(2));
+        other.played = true;
+        other.last_played_at = Some(4000);
+        let updates = updates_for(&[other], "/mnt/media", &stored, Some(9000));
+        assert_eq!(updates.len(), 1);
+        assert_eq!(
+            (
+                updates[0].item.season,
+                updates[0].item.episode,
+                updates[0].item.last_played_at
+            ),
+            (1, 2, Some(4000))
+        );
     }
 
     fn movie_report(played: bool, position_secs: u64, at: Option<u64>) -> JellyfinItem {

@@ -15,12 +15,24 @@ pub struct ItemWatch {
     pub last_played_at: Option<u64>,
 }
 
+/// Rule 26 of the re-match design: the item `(season, episode)` of this title was moved to
+/// another title or item by a correction at `at` (unix seconds), and a report of it counts only
+/// when it is dated later.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MovedAway {
+    pub season: u32,
+    pub episode: u32,
+    pub at: u64,
+}
+
 /// The items of one title a user has played or started, sorted by `(season, episode)`, and the
 /// Jellyfin server they are reckoned against (rules 39 to 44 of the settings design).
 ///
 /// `server` is the id of the server this state was last in step with (`JellyfinClient::server_id`),
-/// and `unwritten` holds the items whose stored state is still to be written to it, sorted. A state
-/// stored before either existed reads with neither, and a state with neither is stored as it was
+/// and `unwritten` holds the items whose stored state is still to be written to it, sorted.
+/// `moved_away` holds the cut-off of each item a correction moved away (rule 26 of the re-match
+/// design), sorted, and a state that holds one is kept though it has no item. A state stored
+/// before any of the three existed reads with none, and a state with none is stored as it was
 /// before. The server's id names a household's server, so `Debug` says only whether it is set.
 #[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TitleWatch {
@@ -29,6 +41,8 @@ pub struct TitleWatch {
     pub unwritten: Vec<(u32, u32)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moved_away: Vec<MovedAway>,
 }
 
 impl std::fmt::Debug for TitleWatch {
@@ -37,6 +51,7 @@ impl std::fmt::Debug for TitleWatch {
             .field("items", &self.items)
             .field("unwritten", &self.unwritten)
             .field("server", &self.server.as_ref().map(|_| "<set>"))
+            .field("moved_away", &self.moved_away)
             .finish()
     }
 }
@@ -73,8 +88,19 @@ pub struct WatchUpdate {
 
 impl TitleWatch {
     /// Replace the state of `item`'s (season, episode). An item neither played nor started is
-    /// removed, and is no longer unwritten.
+    /// removed, and is no longer unwritten. Any cut-off for the item ends (rule 26 of the re-match
+    /// design): a report from a sync reaches here only once `jellyfin_sync::updates_for` has found
+    /// it dated later than the cut-off.
     pub fn apply(&mut self, item: ItemWatch) {
+        let key = (item.season, item.episode);
+        self.moved_away.retain(|m| (m.season, m.episode) != key);
+        self.place(item);
+    }
+
+    /// [`Self::apply`], except that any cut-off for the item stays: what a move or a write to the
+    /// server stores is no report, so the mark Jellyfin holds for the item is still to be judged
+    /// against the cut-off.
+    fn place(&mut self, item: ItemWatch) {
         let key = (item.season, item.episode);
         match self
             .items
@@ -179,8 +205,62 @@ impl TitleWatch {
             _ => return false,
         }
         self.unwritten.retain(|k| *k != key);
-        self.apply(written);
+        self.place(written);
         true
+    }
+
+    /// Whether the state holds nothing to keep: no item and no cut-off. Its row is then removed.
+    pub fn holds_nothing(&self) -> bool {
+        self.items.is_empty() && self.moved_away.is_empty()
+    }
+
+    /// Take the item `(season, episode)` out, for a correction at `at` that moves it to another
+    /// title or item: it is no longer unwritten here, and a cut-off at `at` is kept for it (rule
+    /// 26 of the re-match design). Returns the item; with none stored, nothing changes.
+    pub fn take_out(&mut self, season: u32, episode: u32, at: u64) -> Option<ItemWatch> {
+        let key = (season, episode);
+        let found = self
+            .items
+            .binary_search_by_key(&key, |i| (i.season, i.episode))
+            .ok()?;
+        let item = self.items.remove(found);
+        self.unwritten.retain(|k| *k != key);
+        let cut_off = MovedAway {
+            season,
+            episode,
+            at,
+        };
+        match self
+            .moved_away
+            .binary_search_by_key(&key, |m| (m.season, m.episode))
+        {
+            Ok(i) => self.moved_away[i] = cut_off,
+            Err(i) => self.moved_away.insert(i, cut_off),
+        }
+        Some(item)
+    }
+
+    /// Put `item`, moved here by a correction, in its place, and mark it still to be written to
+    /// the server when `unwritten` says so. A cut-off already kept for it stays (rule 26 of the
+    /// re-match design): the mark Jellyfin holds for this item is still the one from before the
+    /// correction that moved its own play away, as in a swap of two items within one title.
+    pub fn put_moved(&mut self, item: ItemWatch, unwritten: bool) {
+        let key = (item.season, item.episode);
+        self.place(item);
+        if unwritten && self.item(key.0, key.1).is_some() {
+            if let Err(i) = self.unwritten.binary_search(&key) {
+                self.unwritten.insert(i, key);
+            }
+        }
+    }
+
+    /// The time of the correction that moved the item `(season, episode)` away, while no report
+    /// dated later has ended the cut-off (rule 26 of the re-match design).
+    pub fn moved_away_at(&self, season: u32, episode: u32) -> Option<u64> {
+        self.moved_away
+            .iter()
+            .find(|m| m.season == season && m.episode == episode)
+            .map(|m| m.at)
     }
 }
 
@@ -422,14 +502,92 @@ mod tests {
         assert!(!w.settle(&planned, written), "settled once");
     }
 
-    /// A row stored before this record existed reads with no unwritten item and no server, and a
-    /// state that has neither is stored exactly as before. `Debug` shows whether a server is set,
-    /// never its id.
+    /// Rule 26 of the re-match design: an item a correction takes out leaves the state and is no
+    /// longer unwritten there, and a cut-off at the correction's time is kept for it alone. Taking
+    /// out an item that is not stored changes nothing.
+    #[test]
+    fn an_item_taken_out_is_returned_and_leaves_a_cut_off() {
+        let mut w = on(Some("a"));
+        w.note_unwritten("b");
+        assert_eq!(w.take_out(1, 1, 5000), Some(item(1, 1, true, 0, Some(100))));
+        assert_eq!(w.items, vec![item(1, 2, false, 600, Some(200))]);
+        assert_eq!(w.unwritten, vec![(1, 2)]);
+        assert_eq!(w.moved_away_at(1, 1), Some(5000));
+        assert_eq!(w.moved_away_at(1, 2), None);
+
+        let before = w.clone();
+        assert_eq!(w.take_out(1, 1, 6000), None);
+        assert_eq!(w.take_out(3, 3, 6000), None);
+        assert_eq!(w, before);
+    }
+
+    /// A state whose last item a correction took out still holds the cut-off, is not a state with
+    /// nothing to keep, and is stored and read back with it.
+    #[test]
+    fn a_state_whose_last_item_left_still_holds_its_cut_off() {
+        let mut w = TitleWatch::default();
+        w.apply(item(0, 0, true, 0, Some(100)));
+        assert!(w.take_out(0, 0, 5000).is_some());
+        assert!(w.items.is_empty());
+        assert!(!w.holds_nothing());
+        let back: TitleWatch = serde_json::from_str(&serde_json::to_string(&w).unwrap()).unwrap();
+        assert_eq!(back.moved_away_at(0, 0), Some(5000));
+        assert!(TitleWatch::default().holds_nothing());
+    }
+
+    /// Rule 26 of the re-match design: an item a correction moves here goes in order and is
+    /// unwritten only when told. A cut-off already kept for it stays, since the mark Jellyfin
+    /// holds for the item is still the old one; only a report dated later ends it.
+    #[test]
+    fn a_moved_item_goes_in_order_and_keeps_its_cut_off() {
+        let mut w = TitleWatch::default();
+        for (s, e) in [(1, 1), (1, 2), (1, 3)] {
+            w.apply(item(s, e, true, 0, Some(100)));
+        }
+        w.take_out(1, 2, 5000);
+        w.put_moved(item(1, 2, false, 300, Some(400)), true);
+        w.put_moved(item(2, 1, true, 0, Some(450)), false);
+        let order: Vec<(u32, u32)> = w.items.iter().map(|i| (i.season, i.episode)).collect();
+        assert_eq!(order, [(1, 1), (1, 2), (1, 3), (2, 1)]);
+        assert_eq!(w.item(1, 2), Some(&item(1, 2, false, 300, Some(400))));
+        assert_eq!(w.unwritten, vec![(1, 2)]);
+        assert_eq!(w.moved_away_at(1, 2), Some(5000));
+        assert_eq!(w.moved_away_at(2, 1), None);
+    }
+
+    /// Rule 26 of the re-match design: settling a moved item written to the server is no report
+    /// from it, so the item's cut-off stays.
+    #[test]
+    fn settling_a_moved_item_keeps_its_cut_off() {
+        let mut w = on(Some("a"));
+        w.take_out(1, 2, 5000);
+        let moved = item(1, 2, true, 0, Some(100));
+        w.put_moved(moved.clone(), true);
+        assert!(w.settle(&moved, moved.clone()));
+        assert!(w.unwritten.is_empty());
+        assert_eq!(w.moved_away_at(1, 2), Some(5000));
+    }
+
+    /// A report the state takes for an item ends that item's cut-off, and no other.
+    #[test]
+    fn applying_an_item_ends_its_cut_off() {
+        let mut w = on(None);
+        w.take_out(1, 1, 5000);
+        w.take_out(1, 2, 5000);
+        w.apply(item(1, 1, true, 0, Some(6000)));
+        assert_eq!(w.moved_away_at(1, 1), None);
+        assert_eq!(w.moved_away_at(1, 2), Some(5000));
+    }
+
+    /// A row stored before this record existed reads with no unwritten item, no server and no
+    /// cut-off, and a state that has none of them is stored exactly as before. `Debug` shows
+    /// whether a server is set, never its id.
     #[test]
     fn a_state_from_before_reads_and_is_stored_as_it_was() {
         let old = r#"{"items":[{"season":0,"episode":0,"played":true,"position_secs":0,"last_played_at":5}]}"#;
         let w: TitleWatch = serde_json::from_str(old).unwrap();
         assert!(w.unwritten.is_empty() && w.server.is_none());
+        assert!(w.moved_away.is_empty());
         assert_eq!(serde_json::to_string(&w).unwrap(), old);
 
         let mut moved = w.clone();
