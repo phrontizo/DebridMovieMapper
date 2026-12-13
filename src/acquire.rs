@@ -1,4 +1,5 @@
 use crate::config::QualityPrefs;
+use crate::corrections::Correction;
 use crate::error::AppError;
 use crate::keeping::TitleKey;
 use crate::probe::{self, ProbeError, Track, Verify};
@@ -310,6 +311,17 @@ struct Scraped {
     shown_sets: HashSet<String>,
 }
 
+/// Why [`AcquisitionEngine::rank_candidates`] has no candidates to give: the corrections could not
+/// be read, so no search was made (one row that does not decode fails every title's read), or the
+/// search failed.
+#[derive(Debug, thiserror::Error)]
+pub enum RankError {
+    #[error("the corrections could not be read ({0})")]
+    Corrections(AppError),
+    #[error("{0}")]
+    Search(AppError),
+}
+
 pub struct AcquisitionEngine {
     provider: Arc<dyn DebridProvider>,
     scraper: Arc<dyn Scraper>,
@@ -510,16 +522,23 @@ pub(crate) fn requests_no_episode(req: &AcquireRequest) -> bool {
     req.kind == MediaKind::Series && (req.season.is_none() || req.episode.is_none())
 }
 
-/// The file ids a fetch for `req` selects: for a film, the file it checks
-/// ([`crate::placing::fetch_target`]) alone, the largest video unless the torrent holds several of
-/// feature length (rule 34), so on Real-Debrid only the listed film's file is held; for a show,
+/// The file ids a fetch for `req` selects: for a film, the file it checks alone, which is the file
+/// the release's `corrections` place on the film (rule 16 of the re-match design), else
+/// [`crate::placing::fetch_target`]'s among the files no correction places ([`named_target`]), the
+/// largest video unless the torrent holds several of feature length (rule 34), so on Real-Debrid
+/// only the listed film's file is held; for a show,
 /// ALL video files (so a season pack downloads fully on providers that don't auto-select, and every
 /// episode it holds is placed). `observe` checks that same file, and the addon's file hint plays no
 /// part in either, so a hint that points at a sample can't leave the checked file unselected (a
 /// broken locator, a stuck `Pending`).
-fn select_ids_for(info: &TorrentInfo, req: &AcquireRequest) -> Vec<u32> {
+fn select_ids_for(
+    info: &TorrentInfo,
+    req: &AcquireRequest,
+    corrections: &[Correction],
+) -> Vec<u32> {
     match req.kind {
-        MediaKind::Movie => crate::placing::fetch_target(info, req)
+        MediaKind::Movie => crate::corrections::checked_file(corrections, info, req)
+            .or_else(|| named_target(info, req, corrections))
             .map(|f| vec![f.id])
             .unwrap_or_default(),
         MediaKind::Series => info
@@ -539,6 +558,7 @@ fn select_ids_for_record(
     info: &TorrentInfo,
     record: &TorrentRecord,
     req: &AcquireRequest,
+    corrections: &[Correction],
 ) -> Vec<u32> {
     let mut ids: Vec<u32> = match &record.files {
         Files::Read(files) => files
@@ -551,7 +571,7 @@ fn select_ids_for_record(
     ids.sort_unstable();
     ids.dedup();
     if ids.is_empty() {
-        select_ids_for(info, req)
+        select_ids_for(info, req, corrections)
     } else {
         ids
     }
@@ -636,6 +656,68 @@ pub(crate) fn requested_episode_file(
     show_episode_files(info)
         .into_iter()
         .find(|(s, e, _)| Some(*s) == req.season && Some(*e) == req.episode)
+}
+
+/// The file of `info` a fetch for `req` checks by its name ([`crate::placing::fetch_target`]),
+/// among the listed files no correction of the release places: a file a person said is something
+/// else is never taken for the request by its name (rule 16 of the re-match design). Called once
+/// [`crate::corrections::checked_file`] has found no file the corrections place on the request.
+pub(crate) fn named_target<'a>(
+    info: &'a TorrentInfo,
+    req: &AcquireRequest,
+    corrections: &[Correction],
+) -> Option<&'a crate::rd_client::TorrentFile> {
+    if corrections.is_empty() {
+        return crate::placing::fetch_target(info, req);
+    }
+    let corrected = crate::corrections::by_listed_path(corrections, info);
+    let uncorrected = TorrentInfo {
+        files: info
+            .files
+            .iter()
+            .filter(|f| !corrected.contains_key(&f.path))
+            .cloned()
+            .collect(),
+        ..info.clone()
+    };
+    let path = crate::placing::fetch_target(&uncorrected, req)?
+        .path
+        .clone();
+    info.files.iter().find(|f| f.path == path)
+}
+
+/// The selected files of `info` that supply the show `tmdb_id`'s episodes, in listing order: a file
+/// a release's `corrections` place gives the episodes of the show its correction names, and nothing
+/// when it names none (rule 16 of the re-match design); any other file the episodes its name gives
+/// ([`show_episode_files`]).
+pub(crate) fn episode_files_as_corrected(
+    info: &TorrentInfo,
+    corrections: &[Correction],
+    tmdb_id: u64,
+) -> Vec<(u32, u32, String)> {
+    let named = show_episode_files(info);
+    if corrections.is_empty() {
+        return named;
+    }
+    let corrected = crate::corrections::by_listed_path(corrections, info);
+    let mut out = Vec::new();
+    for f in info
+        .files
+        .iter()
+        .filter(|f| f.selected == 1 && crate::vfs::is_video_file(&f.path))
+    {
+        match corrected.get(&f.path).map(|c| &c.to) {
+            Some(crate::torrents::Placement::Episodes {
+                tmdb_id: id,
+                episodes,
+            }) if *id == tmdb_id => {
+                out.extend(episodes.iter().map(|&(s, e)| (s, e, f.path.clone())));
+            }
+            Some(_) => {}
+            None => out.extend(named.iter().filter(|(_, _, p)| *p == f.path).cloned()),
+        }
+    }
+    out
 }
 
 /// The size floor of a feature-length video: smaller ones are samples / extras / featurettes.
@@ -865,12 +947,13 @@ impl AcquisitionEngine {
     /// The scrape, filter and rank that `acquire` starts with, on its own: the candidates
     /// [`Self::acquire`] would try for `req`, best first, without those on the title's blacklist or
     /// those the filters refuse. `acquire` runs these same steps. It adds and records nothing, so
-    /// it runs whether or not fetching is on ([`Self::set_fetching_enabled`]). A failed scrape is
-    /// the error. It ranks with the quality prefs the configuration holds when it starts.
+    /// it runs whether or not fetching is on ([`Self::set_fetching_enabled`]). A failed scrape, or
+    /// corrections that could not be read, is the error. It ranks with the quality prefs the
+    /// configuration holds when it starts.
     pub async fn rank_candidates(
         &self,
         req: &AcquireRequest,
-    ) -> Result<Vec<ReleaseInfo>, AppError> {
+    ) -> Result<Vec<ReleaseInfo>, RankError> {
         let config = self.config.get();
         self.rank_candidates_under(&config, req).await
     }
@@ -880,7 +963,7 @@ impl AcquisitionEngine {
         &self,
         config: &crate::config::Config,
         req: &AcquireRequest,
-    ) -> Result<Vec<ReleaseInfo>, AppError> {
+    ) -> Result<Vec<ReleaseInfo>, RankError> {
         Ok(self
             .scrape_and_rank(&config.acquisition.prefs, req)
             .await?
@@ -893,11 +976,24 @@ impl AcquisitionEngine {
         &self,
         prefs: &QualityPrefs,
         req: &AcquireRequest,
-    ) -> Result<Scraped, AppError> {
+    ) -> Result<Scraped, RankError> {
+        // Rule 20 of the re-match design: a release a person corrected away from this title (or
+        // the requested episode) is not taken for it. The table is read before the search, and a
+        // read that fails makes none: one row that does not decode fails every title's read.
+        let corrected_away = self
+            .store
+            .corrected_away_from(req.kind, req.tmdb_id)
+            .await
+            .map_err(RankError::Corrections)?;
+        let wanted: Vec<(u32, u32)> = match (req.season, req.episode) {
+            (Some(s), Some(e)) => vec![(s, e)],
+            _ => Vec::new(),
+        };
         let candidates = self
             .scraper
             .find(&req.imdb_id, req.kind, req.season, req.episode)
-            .await?;
+            .await
+            .map_err(RankError::Search)?;
         debug!(
             "acquire: tmdb {} ({}) — scraped {} candidates",
             req.tmdb_id,
@@ -912,11 +1008,20 @@ impl AcquisitionEngine {
             .await;
         let mut parsed: Vec<ReleaseInfo> = Vec::new();
         let mut blacklisted = 0usize;
+        let mut refused = 0usize;
         let mut shown_sets = HashSet::new();
         for c in &candidates {
             let r = release::parse(c);
-            if blacklist.contains(&r.info_hash.to_ascii_lowercase()) {
+            let hash = r.info_hash.to_ascii_lowercase();
+            if blacklist.contains(&hash) {
                 blacklisted += 1;
+                continue;
+            }
+            if corrected_away
+                .get(&hash)
+                .is_some_and(|away| away.refuses(&wanted))
+            {
+                refused += 1;
                 continue;
             }
             if release::search_result_shows_a_set(c) {
@@ -933,10 +1038,11 @@ impl AcquisitionEngine {
         );
         let ranked = release::rank(parsed, &prefs);
         debug!(
-            "acquire: tmdb {} — {} ranked after filters ({} blacklisted); top: [{}]",
+            "acquire: tmdb {} — {} ranked after filters ({} blacklisted, {} corrected away); top: [{}]",
             req.tmdb_id,
             ranked.len(),
             blacklisted,
+            refused,
             ranked
                 .iter()
                 .take(3)
@@ -1046,7 +1152,14 @@ impl AcquisitionEngine {
             shown_sets,
         } = match self.scrape_and_rank(&config.acquisition.prefs, &req).await {
             Ok(scraped) => scraped,
-            Err(e) => {
+            Err(RankError::Corrections(e)) => {
+                warn!(
+                    "acquire: tmdb {} — the corrections could not be read ({e}); no title is searched for until they can be",
+                    req.tmdb_id
+                );
+                return AcquireOutcome::TemporarilyUnavailable;
+            }
+            Err(RankError::Search(e)) => {
                 warn!("scrape failed for {}: {}", req.imdb_id, e);
                 return AcquireOutcome::TemporarilyUnavailable;
             }
@@ -1198,6 +1311,24 @@ impl AcquisitionEngine {
                 }
                 None => Seen::Nothing,
             };
+            // A film's release that a person corrected is never judged a set by the names of its
+            // files (decision 8 of the re-match plan); its corrections are read before the add, and
+            // a read that fails adds nothing.
+            let corrected = if film {
+                match self.store.corrections_of(cand.info_hash.clone()).await {
+                    Ok(corrections) => !corrections.is_empty(),
+                    Err(e) => {
+                        warn!(
+                            "acquire: tmdb {} — the corrections of {} could not be read ({e}); not adding it, retrying later",
+                            req.tmdb_id,
+                            cand.info_hash.get(..8).unwrap_or(&cand.info_hash)
+                        );
+                        return AcquireOutcome::TemporarilyUnavailable;
+                    }
+                }
+            } else {
+                false
+            };
             debug!(
                 "acquire: tmdb {} — trying {}",
                 req.tmdb_id,
@@ -1251,7 +1382,7 @@ impl AcquisitionEngine {
             if let Some(info) = adding
                 .info
                 .as_ref()
-                .filter(|info| film && count_feature_videos(info) > 1)
+                .filter(|info| film && !corrected && count_feature_videos(info) > 1)
             {
                 self.note_set(&cand.info_hash);
                 let holds_the_film = crate::placing::fetch_target(info, &req).is_some();
@@ -1508,10 +1639,23 @@ impl AcquisitionEngine {
         if let Some(info) = &adding.info {
             record.name_files_as_listed(info);
         }
-        let selected = adding
-            .info
-            .as_ref()
-            .map(|info| select_ids_for_record(info, &record, req));
+        // The file a correction places on the film is the one selected (rule 16 of the re-match
+        // design). When the corrections cannot be read nothing is selected here; `observe` selects
+        // once it can read them.
+        let selected = match &adding.info {
+            Some(info) => match self.store.corrections_of(hash.to_string()).await {
+                Ok(corrections) => Some(select_ids_for_record(info, &record, req, &corrections)),
+                Err(e) => {
+                    warn!(
+                        "acquire: tmdb {} — the corrections of {} could not be read ({e}); selecting its files later",
+                        req.tmdb_id,
+                        hash.get(..8).unwrap_or(hash)
+                    );
+                    None
+                }
+            },
+            None => None,
+        };
         // Record Pending immediately (the verdict belongs to observe). If a write fails, roll the
         // add back (as the upgrade engine's `record_staged` does): an untracked torrent would be
         // skipped by every later acquire as already in the account, and the account mirror would
@@ -1706,7 +1850,8 @@ impl AcquisitionEngine {
     /// ([`Self::audio_unchecked`]), otherwise `false`. Returns whether the record was settled:
     /// `false`, with nothing written, when it is gone (removed while the probe ran), when it no
     /// longer holds the title it was fetched for (the next tick rejects it for that title), or when
-    /// the write failed (the next tick checks it again).
+    /// the write failed (the next tick checks it again). A file the release's `corrections` place
+    /// supplies the episodes they name, and none its name gives (rule 16 of the re-match design).
     async fn record_verified(
         &self,
         hash: &str,
@@ -1714,6 +1859,7 @@ impl AcquisitionEngine {
         info: &TorrentInfo,
         selected_path: &str,
         unverified: bool,
+        corrections: &[Correction],
     ) -> bool {
         let req = &settling.req;
         // Compute the episode set for a series (this hash's `provides` — the season-pack churn fix);
@@ -1738,7 +1884,7 @@ impl AcquisitionEngine {
                     })
                     .collect()
             }
-            MediaKind::Series => show_episode_files(info),
+            MediaKind::Series => episode_files_as_corrected(info, corrections, req.tmdb_id),
         };
 
         // One atomic read-modify-write FIRST, so status (+ series `provides`) and the cached-quality
@@ -2008,6 +2154,24 @@ impl AcquisitionEngine {
         } else {
             Some(HashSet::new())
         };
+        // What people said the files of each release are, by lowercased hash, read when a copy is
+        // still being checked: a copy is checked by its corrections before any name (rule 16 of
+        // the re-match design). When the read fails, the copies being checked wait for the next
+        // tick.
+        let corrections: Option<HashMap<String, Vec<Correction>>> = if records
+            .iter()
+            .any(|(_, r)| r.counts() && r.status == OwnedStatus::Pending)
+        {
+            match self.store.try_all_corrections().await {
+                Ok(all) => Some(all),
+                Err(e) => {
+                    warn!("observe: the corrections could not be read ({e}); the copies being checked wait for the next tick");
+                    None
+                }
+            }
+        } else {
+            Some(HashMap::new())
+        };
         // Set once a title check this tick finds TMDB unreachable (see the validation step).
         let mut tmdb_down = false;
         for (hash, rec) in &records {
@@ -2168,6 +2332,13 @@ impl AcquisitionEngine {
                 continue;
             };
             let brought_by_a_move = moving.contains(hash.as_str());
+            let Some(corrections) = &corrections else {
+                continue;
+            };
+            let corrected: &[Correction] = corrections
+                .get(&hash.to_ascii_lowercase())
+                .map(Vec::as_slice)
+                .unwrap_or_default();
             // Pending: fetch info to inspect files.
             let info = match self.provider.get_torrent_info(&t.id).await {
                 Ok(i) => {
@@ -2251,10 +2422,13 @@ impl AcquisitionEngine {
             // as a set. Nor is one a move brought over, whether DMM fetched it or not (ruling 25):
             // the old account had accepted it, and it may hold other titles that are kept. Nor is
             // a lapsed copy `acquire` added back (`re_added`): the listing may have missed the
-            // torrent, and TorBox answers the add of a hash it holds with that torrent.
+            // torrent, and TorBox answers the add of a hash it holds with that torrent. Nor is a
+            // release a person corrected, which its file names do not judge (decision 8 of the
+            // re-match plan).
             if rec.origin == Origin::Fetched
                 && !brought_by_a_move
                 && rec.re_added.is_none()
+                && corrected.is_empty()
                 && req.kind == MediaKind::Movie
                 && !self.is_known_set(hash)
                 && count_feature_videos(&info) > 1
@@ -2312,7 +2486,7 @@ impl AcquisitionEngine {
                 // No candidate hint preserved in the record; select as the add selects: the files
                 // a record whose files are read places (a torrent a move brought over), else what a
                 // fetch selects (the film's file, all videos for series).
-                let ids = select_ids_for_record(&info, rec, req);
+                let ids = select_ids_for_record(&info, rec, req, corrected);
                 debug!(
                     "observe: hash {} nothing selected yet — selecting {} file(s)",
                     hash,
@@ -2329,11 +2503,12 @@ impl AcquisitionEngine {
                 continue; // re-inspect next tick after selection settles
             }
             // An unread pack a move brought over whose record knows no episode it holds: checked
-            // by the first episode its selected files name, or, when they name none, settled
-            // unchecked.
+            // by the first episode its selected files supply, as the release's corrections say
+            // and else as their names do (`episode_files_as_corrected`), or, when they supply
+            // none, settled unchecked.
             let moved = match moved {
                 Some(MovedCheck::ByListing) => {
-                    match show_episode_files(&info)
+                    match episode_files_as_corrected(&info, corrected, settling.req.tmdb_id)
                         .into_iter()
                         .map(|(s, e, _)| (s, e))
                         .min()
@@ -2355,14 +2530,50 @@ impl AcquisitionEngine {
             // largest file against the requested (s,e) would misfire — a pack holds many
             // episodes), or a file with no episode code that names it (`show_episode_files`). A
             // torrent a move brought over that DMM did not fetch for a title: the record's copy of
-            // its first listed title, as the debrid service lists it (decision 5).
+            // its first listed title, as the debrid service lists it (decision 5). Before all of
+            // these, the file the release's corrections place on the request, whatever its name
+            // says; and a file they place elsewhere is never taken by its name (rule 16 of the
+            // re-match design, `named_target`).
+            let corrected_file = match &moved {
+                Some(MovedCheck::Unchecked) => None,
+                _ => crate::corrections::checked_file(corrected, &info, req),
+            };
+            // A corrected file the debrid service lists but does not hold selected is selected,
+            // and the copy waits for the next tick rather than be judged by a name meanwhile. One
+            // whose selection never takes is given up as stuck once the dead-timeout is past.
+            if let Some(file) = corrected_file.filter(|f| f.selected != 1) {
+                if now_secs().saturating_sub(rec.added_at) > dead_timeout.as_secs() {
+                    self.reject(config, hash, ids, &settling, "SelectStuck", &mut deleted)
+                        .await;
+                    continue;
+                }
+                let mut select = select_ids_for_record(&info, rec, req, corrected);
+                if !select.contains(&file.id) {
+                    select.push(file.id);
+                }
+                debug!(
+                    "observe: hash {} its corrected file is not selected — selecting {} file(s)",
+                    hash,
+                    select.len()
+                );
+                let csv = select
+                    .iter()
+                    .map(|i| i.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let _ = self.provider.select_files(&t.id, &csv).await;
+                continue;
+            }
+            let corrected_file = corrected_file.map(|f| f.path.clone());
+            let checked_by_correction = corrected_file.is_some();
             let selected_path = match &moved {
+                _ if corrected_file.is_some() => corrected_file,
                 Some(MovedCheck::Copy { path, bytes, .. }) => listed_file(&info, path, *bytes)
                     .filter(|f| f.selected == 1)
                     .map(|f| f.path.clone()),
                 Some(MovedCheck::Unchecked) => None,
                 Some(MovedCheck::ByListing) | None => {
-                    crate::placing::fetch_target(&info, req).map(|f| f.path.clone())
+                    named_target(&info, req, corrected).map(|f| f.path.clone())
                 }
             };
             let Some(selected_path) = selected_path else {
@@ -2427,8 +2638,11 @@ impl AcquisitionEngine {
             // validation passes, so a recorded `defer_state` already implies a prior pass.
             if defer_state.is_none() {
                 // Once one check this tick found TMDB unreachable, don't spend another full retry
-                // cycle on each remaining record: they wait for the next tick too.
-                let check = if tmdb_down {
+                // cycle on each remaining record: they wait for the next tick too. A file a person
+                // said is this title's is not judged by its name.
+                let check = if checked_by_correction {
+                    TitleCheck::Match
+                } else if tmdb_down {
                     TitleCheck::Unavailable
                 } else {
                     // The whole path and the torrent name: a file with no episode code may take its
@@ -2515,7 +2729,14 @@ impl AcquisitionEngine {
                     let unverified = matches!(verdict, VerifyResult::Accept)
                         || self.audio_unchecked(&config.acquisition.prefs, req);
                     if self
-                        .record_verified(hash, &settling, &info, &selected_path, unverified)
+                        .record_verified(
+                            hash,
+                            &settling,
+                            &info,
+                            &selected_path,
+                            unverified,
+                            corrected,
+                        )
                         .await
                     {
                         info!(
@@ -3117,7 +3338,38 @@ mod tests {
             ..Default::default()
         };
         // The feature (largest video) is always chosen — never the smaller sample.
-        assert_eq!(select_ids_for(&info, &req()), vec![2]);
+        assert_eq!(select_ids_for(&info, &req(), &[]), vec![2]);
+    }
+
+    /// Rule 16 at the add: a fetch for a film selects the file the release's corrections place on
+    /// it, though no file's name gives the film and a larger feature is there.
+    #[test]
+    fn the_corrected_file_is_the_one_selected_at_the_add() {
+        let info = TI {
+            files: vec![
+                TorrentFile {
+                    id: 1,
+                    path: "Skyfall.2012.1080p.mkv".into(),
+                    bytes: 9_000_000_000,
+                    selected: 1,
+                },
+                TorrentFile {
+                    id: 2,
+                    path: "Casino.Royale.2006.1080p.mkv".into(),
+                    bytes: 8_000_000_000,
+                    selected: 1,
+                },
+            ],
+            ..Default::default()
+        };
+        let corrections = [crate::corrections::fixtures::correction(
+            "Casino.Royale.2006.1080p.mkv",
+            8_000_000_000,
+            crate::torrents::Placement::Film { tmdb_id: 36557 },
+            crate::torrents::Placement::Film { tmdb_id: 27205 },
+        )];
+        assert_eq!(select_ids_for(&info, &req(), &[]), Vec::<u32>::new());
+        assert_eq!(select_ids_for(&info, &req(), &corrections), vec![2]);
     }
 
     #[test]
@@ -11279,6 +11531,141 @@ mod tests {
         );
     }
 
+    /// A correction of `h1`'s file from the film [`req`] names (27205) to the film 99.
+    fn h1_moved_away_from_the_film() -> crate::corrections::Correction {
+        crate::corrections::fixtures::correction(
+            "Movie.2023.1080p.x265.mkv",
+            10,
+            crate::torrents::Placement::Film { tmdb_id: 27205 },
+            crate::torrents::Placement::Film { tmdb_id: 99 },
+        )
+    }
+
+    /// An engine whose scraper offers `h1` alone and whose provider adds it, on `st`.
+    fn engine_offering_h1(st: &Store) -> (AcquisitionEngine, Arc<MockScraper>) {
+        let scraper = Arc::new(MockScraper {
+            candidates: vec![cand("h1", true)],
+            ..Default::default()
+        });
+        let eng = engine(
+            provider_adding("downloaded", "h1"),
+            scraper.clone(),
+            Arc::new(OkValidator(true)),
+            Arc::new(CannedProber(Ok(vec![]))),
+            st.clone(),
+        );
+        (eng, scraper)
+    }
+
+    /// Rule 20: a release a file of which was corrected away from a film is never fetched for that
+    /// film again, though no record of it is left, and the search counts as one that found
+    /// nothing.
+    #[tokio::test]
+    async fn a_release_corrected_away_from_a_film_is_not_fetched_for_it() {
+        let st = store();
+        st.put_corrections("h1".into(), vec![h1_moved_away_from_the_film()])
+            .await
+            .unwrap();
+        let (eng, _) = engine_offering_h1(&st);
+        assert_eq!(
+            eng.acquire(req()).await,
+            AcquireOutcome::NoAcceptableRelease
+        );
+        assert!(st.get_torrent("h1".into()).await.is_none());
+    }
+
+    /// Rule 20 refuses the release only for the title it was corrected away from.
+    #[tokio::test]
+    async fn the_same_release_is_fetched_for_another_title() {
+        let st = store();
+        st.put_corrections("h1".into(), vec![h1_moved_away_from_the_film()])
+            .await
+            .unwrap();
+        let (eng, _) = engine_offering_h1(&st);
+        let film_99 = AcquireRequest {
+            tmdb_id: 99,
+            metadata: MediaMetadata {
+                external_id: Some("tmdb:99".into()),
+                ..meta()
+            },
+            ..req()
+        };
+        assert_eq!(
+            eng.acquire(film_99).await,
+            AcquireOutcome::Pending("h1".into())
+        );
+    }
+
+    /// Rule 20: a file corrected away from one episode refuses the release for that episode and
+    /// no other.
+    #[tokio::test]
+    async fn an_episode_corrected_away_refuses_only_that_episode() {
+        let st = store();
+        st.put_corrections(
+            "h1".into(),
+            vec![crate::corrections::fixtures::correction(
+                "Movie.2023.1080p.x265.mkv",
+                10,
+                crate::torrents::Placement::Episodes {
+                    tmdb_id: 27205,
+                    episodes: vec![(1, 2)],
+                },
+                crate::torrents::Placement::Episodes {
+                    tmdb_id: 1399,
+                    episodes: vec![(1, 1)],
+                },
+            )],
+        )
+        .await
+        .unwrap();
+        let (eng, _) = engine_offering_h1(&st);
+        let episode = |e: u32| AcquireRequest {
+            episode: Some(e),
+            ..show_req()
+        };
+        assert_eq!(
+            eng.acquire(episode(2)).await,
+            AcquireOutcome::NoAcceptableRelease
+        );
+        assert_eq!(
+            eng.acquire(episode(3)).await,
+            AcquireOutcome::Pending("h1".into())
+        );
+    }
+
+    /// Rule 21: refusing a release a correction moved away from a title writes nothing to the
+    /// blacklist.
+    #[tokio::test]
+    async fn the_blacklist_is_not_written() {
+        let st = store();
+        st.put_corrections("h1".into(), vec![h1_moved_away_from_the_film()])
+            .await
+            .unwrap();
+        let (eng, _) = engine_offering_h1(&st);
+        eng.acquire(req()).await;
+        for tmdb_id in [27205, 99] {
+            assert!(st
+                .blacklisted_hashes_for(MediaKind::Movie, tmdb_id)
+                .await
+                .is_empty());
+        }
+    }
+
+    /// Decision 7: when the corrections cannot be read, the title is not searched for in this run,
+    /// and nothing is added.
+    #[tokio::test]
+    async fn a_correction_read_that_fails_skips_the_search() {
+        let st = store();
+        st.put_raw_row("corrections", "hbad", b"not a correction");
+        let (eng, scraper) = engine_offering_h1(&st);
+        assert_eq!(
+            eng.acquire(req()).await,
+            AcquireOutcome::TemporarilyUnavailable
+        );
+        assert_eq!(scraper.call_count(), 0, "no search");
+        assert!(st.get_torrent("h1".into()).await.is_none());
+    }
+
     #[tokio::test]
     async fn observe_wrong_title_reacquires_the_next_candidate_end_to_end() {
         // The self-healing round-trip: h1 fails title-validation (two strikes) → blacklist + delete +
@@ -11927,6 +12314,673 @@ mod tests {
         assert_eq!(*provider.added.lock().unwrap(), vec!["hsingle".to_string()]);
     }
 
+    // ── rule 16: a corrected copy is checked by its correction ────────────────────────────────
+
+    /// Spectre, the film the corrected copies below are.
+    const SPECTRE: u64 = 206647;
+    /// Skyfall, the film their file's name gives.
+    const SKYFALL: u64 = 37724;
+    const SKYFALL_FILE: &str = "Skyfall.2012.1080p.BluRay.x264.mkv";
+    const SKYFALL_BYTES: u64 = 9_000_000_000;
+
+    fn spectre() -> crate::torrents::HeldTitle {
+        crate::torrents::fixtures::film(SPECTRE, "Spectre", "2015")
+    }
+
+    /// A title check that never matches, counting the times it is asked.
+    #[derive(Default)]
+    struct NeverMatches(std::sync::atomic::AtomicU32);
+    #[async_trait]
+    impl TitleValidator for NeverMatches {
+        async fn validate(
+            &self,
+            _f: &str,
+            _n: &str,
+            _t: u64,
+            _k: MediaKind,
+            _s: Option<u32>,
+            _e: Option<u32>,
+        ) -> TitleCheck {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            TitleCheck::Mismatch
+        }
+    }
+    impl NeverMatches {
+        fn asked(&self) -> u32 {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// The correction of [`SKYFALL_FILE`], which DMM showed as Skyfall, to Spectre.
+    fn skyfall_corrected_to_spectre() -> crate::corrections::Correction {
+        crate::corrections::Correction {
+            title: Some(spectre()),
+            was_title: Some(crate::torrents::fixtures::film(SKYFALL, "Skyfall", "2012")),
+            ..crate::corrections::fixtures::correction(
+                SKYFALL_FILE,
+                SKYFALL_BYTES,
+                crate::torrents::Placement::Film { tmdb_id: SKYFALL },
+                crate::torrents::Placement::Film { tmdb_id: SPECTRE },
+            )
+        }
+    }
+
+    /// The torrent `tid_<hash>` of `hash`, downloaded, as the debrid service lists it, holding
+    /// `files` (path, bytes), each selected; it is added as that torrent too.
+    fn listing_of_copy(hash: &str, files: &[(&str, u64)]) -> Arc<MockProvider> {
+        Arc::new(copy_at_the_service(hash, files, true))
+    }
+
+    /// [`listing_of_copy`]'s provider, whose account lists the torrent when `listed`.
+    fn copy_at_the_service(hash: &str, files: &[(&str, u64)], listed: bool) -> MockProvider {
+        let id = format!("tid_{hash}");
+        MockProvider {
+            torrents: if listed {
+                vec![torrent(&id, hash, "downloaded", 100.0)]
+            } else {
+                vec![]
+            },
+            add_magnet: Some(AddMagnetResponse {
+                id: id.clone(),
+                uri: String::new(),
+            }),
+            torrent_info: Some(TI {
+                id,
+                hash: hash.into(),
+                status: "downloaded".into(),
+                files: (1u32..)
+                    .zip(files)
+                    .map(|(id, (path, bytes))| TorrentFile {
+                        id,
+                        path: (*path).into(),
+                        bytes: *bytes,
+                        selected: 1,
+                    })
+                    .collect(),
+                links: files
+                    .iter()
+                    .map(|(p, _)| format!("https://cdn/{p}"))
+                    .collect(),
+                ..Default::default()
+            }),
+            resolved_url: Some("https://cdn/file".into()),
+            ..Default::default()
+        }
+    }
+
+    /// Spectre's copy `hcor`, its one file named for Skyfall and corrected to Spectre, `Pending`
+    /// as `record` has it, with the corrections in `corrections`, checked by two ticks of
+    /// `observe` whose title check never matches. Returns the provider, the title check and the
+    /// prober.
+    async fn corrected_copy_checked(
+        st: &Store,
+        record: TorrentRecord,
+        corrections: Vec<crate::corrections::Correction>,
+        prober: Arc<dyn Prober>,
+    ) -> (Arc<MockProvider>, Arc<NeverMatches>) {
+        st.put_torrent("hcor".into(), record).await.unwrap();
+        st.put_corrections("hcor".into(), corrections)
+            .await
+            .unwrap();
+        let provider = listing_of_copy("hcor", &[(SKYFALL_FILE, SKYFALL_BYTES)]);
+        let validator = Arc::new(NeverMatches::default());
+        let eng = engine(
+            provider.clone(),
+            Arc::new(MockScraper::default()),
+            validator.clone(),
+            prober,
+            st.clone(),
+        );
+        for _ in 0..2 {
+            eng.observe(&provider.torrents).await;
+        }
+        (provider, validator)
+    }
+
+    /// Spectre's copy added directly, its file read and placed on Spectre as its correction says,
+    /// `Pending` again and added now, with Spectre on a list.
+    async fn spectre_added_directly_pending(st: &Store) -> TorrentRecord {
+        crate::tasks::test_support::list(
+            st,
+            "alex",
+            crate::vfs::MediaType::Movie,
+            SPECTRE,
+            crate::watchlist::EntryOrigin::Ui,
+            1,
+        )
+        .await;
+        TorrentRecord {
+            status: OwnedStatus::Pending,
+            added_at: now_secs(),
+            ..crate::torrents::fixtures::added_directly(
+                vec![spectre()],
+                vec![crate::torrents::fixtures::film_file(
+                    SKYFALL_FILE,
+                    SKYFALL_BYTES,
+                    SPECTRE,
+                )],
+            )
+        }
+    }
+
+    /// What every corrected copy that passes its check shows: the title check was not asked, the
+    /// probe was, the copy is settled, nothing was deleted, and neither film's blacklist holds it.
+    async fn settled_by_its_correction(
+        st: &Store,
+        provider: &MockProvider,
+        validator: &NeverMatches,
+        prober: &RecordingProber,
+    ) {
+        assert_eq!(validator.asked(), 0, "the title check reads the correction");
+        assert_eq!(prober.urls.lock().unwrap().len(), 1, "the probe runs");
+        assert_eq!(
+            st.get_torrent("hcor".into()).await.map(|r| r.status),
+            Some(OwnedStatus::Verified)
+        );
+        assert!(provider.deleted.lock().unwrap().is_empty());
+        for film in [SPECTRE, SKYFALL] {
+            assert!(st
+                .blacklisted_hashes_for(MediaKind::Movie, film)
+                .await
+                .is_empty());
+        }
+    }
+
+    /// Rule 16: a corrected copy added directly that a move brought over is checked by its
+    /// correction and not by its file's name, which gives Skyfall; its probe still runs. Before
+    /// the correction was read here, the check deleted it as the wrong title.
+    #[tokio::test]
+    async fn a_corrected_copy_brought_by_a_move_is_checked_by_its_correction() {
+        let st = store();
+        let record = spectre_added_directly_pending(&st).await;
+        waiting_in_a_move(&st, "hcor").await;
+        let prober = Arc::new(RecordingProber::default());
+        let (provider, validator) = corrected_copy_checked(
+            &st,
+            record,
+            vec![skyfall_corrected_to_spectre()],
+            prober.clone(),
+        )
+        .await;
+        settled_by_its_correction(&st, &provider, &validator, &prober).await;
+    }
+
+    /// Rule 16: so is a corrected copy added directly that lapsed while it was being checked, and
+    /// that a fetch added back.
+    #[tokio::test]
+    async fn a_lapsed_corrected_copy_that_was_pending_is_checked_by_its_correction() {
+        let st = store();
+        let record = TorrentRecord {
+            re_added: Some(OwnedStatus::Pending),
+            ..spectre_added_directly_pending(&st).await
+        };
+        let prober = Arc::new(RecordingProber::default());
+        let (provider, validator) = corrected_copy_checked(
+            &st,
+            record,
+            vec![skyfall_corrected_to_spectre()],
+            prober.clone(),
+        )
+        .await;
+        settled_by_its_correction(&st, &provider, &validator, &prober).await;
+    }
+
+    /// Spectre's copy DMM fetched for Spectre, its file named for Skyfall and placed on Spectre,
+    /// still being checked.
+    fn spectre_fetched_pending() -> TorrentRecord {
+        TorrentRecord {
+            status: OwnedStatus::Pending,
+            added_at: now_secs(),
+            ..crate::torrents::fixtures::fetched(
+                &spectre(),
+                vec![spectre()],
+                vec![crate::torrents::fixtures::film_file(
+                    SKYFALL_FILE,
+                    SKYFALL_BYTES,
+                    SPECTRE,
+                )],
+            )
+        }
+    }
+
+    /// Rule 16: a copy fetched for Spectre whose file is named for Skyfall and corrected to
+    /// Spectre passes the title check, and Spectre's slot names that file.
+    #[tokio::test]
+    async fn a_corrected_copy_fetched_for_what_it_is_passes_the_title_check() {
+        let st = store();
+        let prober = Arc::new(RecordingProber::default());
+        let (provider, validator) = corrected_copy_checked(
+            &st,
+            spectre_fetched_pending(),
+            vec![skyfall_corrected_to_spectre()],
+            prober.clone(),
+        )
+        .await;
+        settled_by_its_correction(&st, &provider, &validator, &prober).await;
+        let slot = st
+            .get_selection(crate::store::movie_slot(SPECTRE))
+            .await
+            .expect("Spectre's slot");
+        assert_eq!(
+            (slot.hash.as_str(), slot.file_path.as_str()),
+            ("hcor", SKYFALL_FILE)
+        );
+    }
+
+    /// Rule 16: the probe of a corrected copy still runs, and a copy it rejects is rejected as any
+    /// copy is.
+    #[tokio::test]
+    async fn a_corrected_copy_that_fails_its_probe_is_still_rejected() {
+        let st = store();
+        let prober = Arc::new(CannedProber(Ok(vec![Track {
+            kind: crate::probe::TrackKind::Audio,
+            language: Some("fra".into()),
+        }])));
+        let (provider, validator) = corrected_copy_checked(
+            &st,
+            spectre_fetched_pending(),
+            vec![skyfall_corrected_to_spectre()],
+            prober,
+        )
+        .await;
+        assert_eq!(validator.asked(), 0, "the title check reads the correction");
+        assert_eq!(st.get_torrent("hcor".into()).await, None);
+        assert_eq!(
+            *provider.deleted.lock().unwrap(),
+            vec!["tid_hcor".to_string()]
+        );
+        assert!(
+            st.is_blacklisted(MediaKind::Movie, SPECTRE, "hcor".into())
+                .await
+        );
+    }
+
+    /// Rule 16 for an episode: a copy fetched for S01E02 of a show whose only file is named
+    /// S01E05 and corrected to S01E02 is not missing the episode, though the time it may take to
+    /// come in is long past. Its file serves S01E02 and not S01E05.
+    #[tokio::test]
+    async fn a_corrected_episode_is_not_missing() {
+        const SHOW: u64 = 1399;
+        const FILE: &str = "Show.S01E05.1080p.mkv";
+        let st = store();
+        let show = crate::torrents::fixtures::show(SHOW, "Show", "2011");
+        let record = TorrentRecord {
+            status: OwnedStatus::Pending,
+            added_at: 1,
+            fetched_for: Some(crate::torrents::FetchedFor {
+                kind: MediaKind::Series,
+                tmdb_id: SHOW,
+                season: Some(1),
+                episode: Some(2),
+            }),
+            ..crate::torrents::fixtures::fetched(
+                &show,
+                vec![show.clone()],
+                vec![crate::torrents::fixtures::episode_file(
+                    FILE,
+                    2_000_000_000,
+                    SHOW,
+                    &[(1, 2)],
+                )],
+            )
+        };
+        st.put_torrent("hep".into(), record).await.unwrap();
+        st.put_corrections(
+            "hep".into(),
+            vec![crate::corrections::fixtures::correction(
+                FILE,
+                2_000_000_000,
+                crate::torrents::Placement::Episodes {
+                    tmdb_id: SHOW,
+                    episodes: vec![(1, 5)],
+                },
+                crate::torrents::Placement::Episodes {
+                    tmdb_id: SHOW,
+                    episodes: vec![(1, 2)],
+                },
+            )],
+        )
+        .await
+        .unwrap();
+        let provider = listing_of_copy("hep", &[(FILE, 2_000_000_000)]);
+        let validator = Arc::new(NeverMatches::default());
+        let prober = Arc::new(RecordingProber::default());
+        let eng = engine(
+            provider.clone(),
+            Arc::new(MockScraper::default()),
+            validator.clone(),
+            prober.clone(),
+            st.clone(),
+        );
+        eng.observe(&provider.torrents).await;
+        assert_eq!(validator.asked(), 0);
+        assert_eq!(prober.urls.lock().unwrap().len(), 1);
+        assert!(provider.deleted.lock().unwrap().is_empty());
+        assert_eq!(
+            st.get_torrent("hep".into()).await.map(|r| r.status),
+            Some(OwnedStatus::Verified)
+        );
+        assert_eq!(
+            st.get_selection(crate::store::episode_slot(SHOW, 1, 2))
+                .await
+                .map(|e| (e.hash, e.file_path)),
+            Some(("hep".to_string(), FILE.to_string()))
+        );
+        assert_eq!(
+            st.get_selection(crate::store::episode_slot(SHOW, 1, 5))
+                .await,
+            None
+        );
+    }
+
+    /// Two feature-length files, Skyfall's (corrected to Spectre) and Casino Royale's, as a
+    /// release of several films lists them.
+    const TWO_FILMS: [(&str, u64); 2] = [
+        (SKYFALL_FILE, SKYFALL_BYTES),
+        ("Casino.Royale.2006.1080p.mkv", 8_000_000_000),
+    ];
+
+    /// Decision 8: a release with a correction is never set aside as a set by the names of its
+    /// files. Fetched for Spectre, though no file's name gives Spectre, it is checked by the
+    /// correction and kept.
+    #[tokio::test]
+    async fn a_corrected_copy_is_not_deleted_as_a_set_in_observe() {
+        let st = store();
+        st.put_torrent("hcor".into(), spectre_fetched_pending())
+            .await
+            .unwrap();
+        st.put_corrections("hcor".into(), vec![skyfall_corrected_to_spectre()])
+            .await
+            .unwrap();
+        let provider = listing_of_copy("hcor", &TWO_FILMS);
+        let validator = Arc::new(NeverMatches::default());
+        let prober = Arc::new(RecordingProber::default());
+        let eng = engine(
+            provider.clone(),
+            Arc::new(MockScraper::default()),
+            validator.clone(),
+            prober.clone(),
+            st.clone(),
+        );
+        eng.observe(&provider.torrents).await;
+        settled_by_its_correction(&st, &provider, &validator, &prober).await;
+        assert!(provider.added.lock().unwrap().is_empty());
+    }
+
+    /// Decision 8 at the add: a fetch for Spectre adds the corrected release and keeps it, though
+    /// its file list holds two films and neither file's name gives Spectre.
+    #[tokio::test]
+    async fn a_corrected_copy_is_not_deleted_as_a_set_at_the_add() {
+        let st = store();
+        st.put_corrections("hcor".into(), vec![skyfall_corrected_to_spectre()])
+            .await
+            .unwrap();
+        let provider = Arc::new(copy_at_the_service("hcor", &TWO_FILMS, false));
+        let eng = engine(
+            provider.clone(),
+            Arc::new(MockScraper {
+                candidates: vec![cand("hcor", true)],
+                ..Default::default()
+            }),
+            Arc::new(NeverMatches::default()),
+            Arc::new(RecordingProber::default()),
+            st.clone(),
+        );
+        assert_eq!(
+            eng.acquire(spectre_req()).await,
+            AcquireOutcome::Pending("hcor".into())
+        );
+        assert!(provider.deleted.lock().unwrap().is_empty());
+        assert_eq!(
+            st.get_torrent("hcor".into()).await.map(|r| r.status),
+            Some(OwnedStatus::Pending)
+        );
+    }
+
+    /// A fetch's request for Spectre.
+    fn spectre_req() -> AcquireRequest {
+        let title = spectre();
+        AcquireRequest {
+            imdb_id: title.imdb_id.clone(),
+            tmdb_id: SPECTRE,
+            kind: MediaKind::Movie,
+            season: None,
+            episode: None,
+            original_language: title.original_language.clone(),
+            spoken_languages: Some(vec![]),
+            metadata: title.metadata(),
+        }
+    }
+
+    /// `hcor` as the debrid service lists it, downloaded, holding `files` (path, bytes,
+    /// selected), with ids from 1.
+    fn corrected_copy_info(files: &[(&str, u64, u32)]) -> TI {
+        TI {
+            id: "tid_hcor".into(),
+            hash: "hcor".into(),
+            status: "downloaded".into(),
+            files: (1u32..)
+                .zip(files)
+                .map(|(id, (path, bytes, selected))| TorrentFile {
+                    id,
+                    path: (*path).into(),
+                    bytes: *bytes,
+                    selected: *selected,
+                })
+                .collect(),
+            links: files
+                .iter()
+                .map(|(p, _, _)| format!("https://cdn/{p}"))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    /// Rule 16 at the add: on Real-Debrid, which holds only what is selected, a fetch for Spectre
+    /// of a release of two films selects the file a correction places on Spectre, and that file
+    /// alone, though no file's name gives Spectre.
+    #[tokio::test]
+    async fn the_add_selects_the_file_a_correction_places_on_the_film() {
+        let st = store();
+        st.put_corrections("hcor".into(), vec![skyfall_corrected_to_spectre()])
+            .await
+            .unwrap();
+        let provider = Arc::new(OneTorrent::new(
+            "real-debrid",
+            corrected_copy_info(&[
+                (SKYFALL_FILE, SKYFALL_BYTES, 0),
+                ("Casino.Royale.2006.1080p.mkv", 8_000_000_000, 0),
+            ]),
+        ));
+        let eng = engine(
+            provider.clone(),
+            Arc::new(MockScraper {
+                candidates: vec![cand("hcor", true)],
+                ..Default::default()
+            }),
+            Arc::new(NeverMatches::default()),
+            Arc::new(RecordingProber::default()),
+            st.clone(),
+        );
+        assert_eq!(
+            eng.acquire(spectre_req()).await,
+            AcquireOutcome::Pending("hcor".into())
+        );
+        assert_eq!(*provider.selections.lock().unwrap(), vec!["1".to_string()]);
+        assert_eq!(provider.held(), vec![1]);
+    }
+
+    /// Rule 16 for a corrected file the debrid service lists but does not hold selected:
+    /// `observe` selects it and waits a tick, and never judges the copy by a file's name
+    /// meanwhile, so it is never rejected as the wrong title.
+    #[tokio::test]
+    async fn a_corrected_file_not_selected_is_selected_and_not_judged_by_a_name() {
+        let st = store();
+        st.put_torrent("hcor".into(), spectre_fetched_pending())
+            .await
+            .unwrap();
+        st.put_corrections("hcor".into(), vec![skyfall_corrected_to_spectre()])
+            .await
+            .unwrap();
+        let provider = Arc::new(OneTorrent::new(
+            "real-debrid",
+            corrected_copy_info(&[
+                (SKYFALL_FILE, SKYFALL_BYTES, 0),
+                ("Featurette.mkv", 300_000_000, 1),
+            ]),
+        ));
+        let validator = Arc::new(NeverMatches::default());
+        let eng = engine(
+            provider.clone(),
+            Arc::new(MockScraper::default()),
+            validator.clone(),
+            Arc::new(RecordingProber::default()),
+            st.clone(),
+        );
+        let listing = vec![torrent("tid_hcor", "hcor", "downloaded", 100.0)];
+        for _ in 0..2 {
+            eng.observe(&listing).await;
+        }
+        assert_eq!(validator.asked(), 0, "no name was judged");
+        assert_eq!(*provider.selections.lock().unwrap(), vec!["1".to_string()]);
+        assert!(provider.deleted.lock().unwrap().is_empty());
+        assert!(st.get_torrent("hcor".into()).await.is_some());
+        assert!(
+            !st.is_blacklisted(MediaKind::Movie, SPECTRE, "hcor".into())
+                .await
+        );
+    }
+
+    /// Rule 16 in the check by name: a release fetched for Spectre that holds two files named for
+    /// Spectre, the larger of which a person corrected to Skyfall, lapsed and was added back. It is
+    /// checked on the smaller file, and Spectre's slot names that file and not the one the person
+    /// said is Skyfall.
+    #[tokio::test]
+    async fn a_file_corrected_to_another_film_is_not_checked_by_its_name() {
+        const LARGER: &str = "Spectre.2015.2160p.UHD.BluRay.mkv";
+        const LARGER_BYTES: u64 = 20_000_000_000;
+        const SMALLER: &str = "Spectre.2015.1080p.BluRay.mkv";
+        const SMALLER_BYTES: u64 = 9_000_000_000;
+        let st = store();
+        let skyfall = crate::torrents::fixtures::film(SKYFALL, "Skyfall", "2012");
+        let record = TorrentRecord {
+            status: OwnedStatus::Pending,
+            added_at: now_secs(),
+            re_added: Some(OwnedStatus::Pending),
+            ..crate::torrents::fixtures::fetched(
+                &spectre(),
+                vec![spectre(), skyfall.clone()],
+                vec![
+                    crate::torrents::fixtures::film_file(LARGER, LARGER_BYTES, SKYFALL),
+                    crate::torrents::fixtures::film_file(SMALLER, SMALLER_BYTES, SPECTRE),
+                ],
+            )
+        };
+        st.put_torrent("hcor".into(), record).await.unwrap();
+        st.put_corrections(
+            "hcor".into(),
+            vec![crate::corrections::Correction {
+                title: Some(skyfall),
+                was_title: Some(spectre()),
+                ..crate::corrections::fixtures::correction(
+                    LARGER,
+                    LARGER_BYTES,
+                    crate::torrents::Placement::Film { tmdb_id: SPECTRE },
+                    crate::torrents::Placement::Film { tmdb_id: SKYFALL },
+                )
+            }],
+        )
+        .await
+        .unwrap();
+        let provider = listing_of_copy("hcor", &[(LARGER, LARGER_BYTES), (SMALLER, SMALLER_BYTES)]);
+        let eng = engine(
+            provider.clone(),
+            Arc::new(MockScraper::default()),
+            Arc::new(OkValidator(true)),
+            Arc::new(RecordingProber::default()),
+            st.clone(),
+        );
+        eng.observe(&provider.torrents).await;
+        assert_eq!(
+            st.get_torrent("hcor".into()).await.map(|r| r.status),
+            Some(OwnedStatus::Verified)
+        );
+        assert_eq!(
+            st.get_selection(crate::store::movie_slot(SPECTRE))
+                .await
+                .map(|s| (s.hash, s.file_path)),
+            Some(("hcor".to_string(), SMALLER.to_string()))
+        );
+        assert!(provider.deleted.lock().unwrap().is_empty());
+    }
+
+    /// Decision 7 in `observe`: when the corrections cannot be read, a copy still being checked
+    /// waits for the next tick: nothing of it is checked, probed or deleted.
+    #[tokio::test]
+    async fn a_copy_being_checked_waits_while_the_corrections_cannot_be_read() {
+        let st = store();
+        st.put_torrent("hcor".into(), spectre_fetched_pending())
+            .await
+            .unwrap();
+        st.put_raw_row("corrections", "hbad", b"not a correction");
+        let provider = listing_of_copy("hcor", &[(SKYFALL_FILE, SKYFALL_BYTES)]);
+        let validator = Arc::new(NeverMatches::default());
+        let prober = Arc::new(RecordingProber::default());
+        let eng = engine(
+            provider.clone(),
+            Arc::new(MockScraper::default()),
+            validator.clone(),
+            prober.clone(),
+            st.clone(),
+        );
+        for _ in 0..2 {
+            eng.observe(&provider.torrents).await;
+        }
+        assert_eq!(validator.asked(), 0);
+        assert!(prober.urls.lock().unwrap().is_empty());
+        assert!(provider.deleted.lock().unwrap().is_empty());
+        assert_eq!(
+            st.get_torrent("hcor".into()).await.map(|r| r.status),
+            Some(OwnedStatus::Pending)
+        );
+    }
+
+    /// Rule 16 for the record rule 17 leaves: a copy DMM fetched for Skyfall, corrected to
+    /// Spectre and so now added directly with nothing it was fetched for, which a move brought
+    /// over, is checked by its correction and kept. Nothing is fetched or blacklisted for either
+    /// film.
+    #[tokio::test]
+    async fn a_fetched_copy_whose_wanted_title_a_correction_took_away_is_not_rejected() {
+        let st = store();
+        let record = spectre_added_directly_pending(&st).await;
+        waiting_in_a_move(&st, "hcor").await;
+        let fetched_for_skyfall = crate::corrections::Correction {
+            origin: Origin::Fetched,
+            fetched_for: Some(crate::torrents::FetchedFor {
+                kind: MediaKind::Movie,
+                tmdb_id: SKYFALL,
+                season: None,
+                episode: None,
+            }),
+            ..skyfall_corrected_to_spectre()
+        };
+        let prober = Arc::new(RecordingProber::default());
+        let (provider, validator) = corrected_copy_checked(
+            &st,
+            record.clone(),
+            vec![fetched_for_skyfall],
+            prober.clone(),
+        )
+        .await;
+        settled_by_its_correction(&st, &provider, &validator, &prober).await;
+        assert!(provider.added.lock().unwrap().is_empty());
+        let kept = st.get_torrent("hcor".into()).await.unwrap();
+        assert_eq!(
+            (kept.origin, kept.fetched_for, kept.titles),
+            (Origin::AddedDirectly, None, record.titles)
+        );
+    }
+
     /// A pack added directly that a move brought over with its files unread names no episode it
     /// was fetched for (ruling 14), and `observe` checks it as before, by the file of an episode:
     /// the first one its record knows it holds, else the first one the new account's listing
@@ -12037,6 +13091,106 @@ mod tests {
             );
         }
         assert!(provider.deleted.lock().unwrap().is_empty());
+    }
+
+    /// Rule 16 for a pack a move brought over unread: the episode it is checked by is the first
+    /// its files supply as its corrections say. Its lowest-named file, S01E01, a person said is
+    /// nothing, so it is checked by S01E02 and kept, though it was added long past the dead
+    /// timeout, and not deleted as missing S01E01.
+    #[tokio::test]
+    async fn a_moved_unread_pack_is_checked_by_an_episode_its_corrections_leave_it() {
+        /// The path, season and episode of a title check.
+        type Check = (String, Option<u32>, Option<u32>);
+        /// Matches every title and records each check.
+        #[derive(Default)]
+        struct Checked(std::sync::Mutex<Vec<Check>>);
+        #[async_trait]
+        impl TitleValidator for Checked {
+            async fn validate(
+                &self,
+                file_path: &str,
+                _torrent_name: &str,
+                _tmdb_id: u64,
+                _kind: MediaKind,
+                season: Option<u32>,
+                episode: Option<u32>,
+            ) -> TitleCheck {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((file_path.to_string(), season, episode));
+                TitleCheck::Match
+            }
+        }
+        let st = store();
+        st.put_owned(
+            "hpack".into(),
+            TitleCopy {
+                request: AcquireRequest {
+                    season: None,
+                    episode: None,
+                    ..series_req_for(1)
+                },
+                origin: Origin::AddedDirectly,
+                added_at: 0,
+                status: OwnedStatus::Pending,
+                provides: vec![],
+                quality: None,
+            },
+        )
+        .await
+        .unwrap();
+        st.put_corrections(
+            "hpack".into(),
+            vec![crate::corrections::fixtures::correction(
+                "/Show.S01E01.mkv",
+                900_000_000,
+                crate::torrents::Placement::Episodes {
+                    tmdb_id: 27205,
+                    episodes: vec![(1, 1)],
+                },
+                crate::torrents::Placement::Nothing { beside: None },
+            )],
+        )
+        .await
+        .unwrap();
+        let provider = Arc::new(MockProvider {
+            torrents: vec![torrent("hpack", "hpack", "downloaded", 100.0)],
+            torrent_info_by_id: HashMap::from([(
+                "hpack".to_string(),
+                TI {
+                    id: "hpack".into(),
+                    hash: "hpack".into(),
+                    filename: "Show.S01".into(),
+                    status: "downloaded".into(),
+                    files: vec![
+                        video(1, "/Show.S01E01.mkv", 900_000_000, 1),
+                        video(2, "/Show.S01E02.mkv", 900_000_000, 1),
+                    ],
+                    ..Default::default()
+                },
+            )]),
+            resolved_url: Some("https://cdn/episode".into()),
+            ..Default::default()
+        });
+        let validator = Arc::new(Checked::default());
+        let eng = engine(
+            provider.clone(),
+            Arc::new(MockScraper::default()),
+            validator.clone(),
+            Arc::new(CannedProber(Ok(vec![]))),
+            st.clone(),
+        );
+        eng.observe(&provider.torrents).await;
+        assert_eq!(
+            *validator.0.lock().unwrap(),
+            vec![("/Show.S01E02.mkv".to_string(), Some(1), Some(2))]
+        );
+        assert!(provider.deleted.lock().unwrap().is_empty());
+        assert_eq!(
+            st.get_torrent("hpack".into()).await.map(|r| r.status),
+            Some(OwnedStatus::Verified)
+        );
     }
 
     /// Rules 33 to 35: a set fetched for a film while no single-film release is left is checked

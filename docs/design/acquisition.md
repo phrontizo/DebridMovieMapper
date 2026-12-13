@@ -56,6 +56,18 @@ A release `acquire` deletes again gets a removal mark, so the account mirror doe
 A set whose file list came only after the add is judged by `observe` before anything is selected: while a single-film release is untried, it too is deleted again and set aside without a blacklisting, and it gets a removal mark as well.
 A set the scan has placed before `observe` judges it is not judged so: placed without the film it was fetched for, it is rejected as `WrongTitle`, deleted and blacklisted (`docs/modules/acquire.md`).
 
+**Corrections** (rules 16, 20 and 21 of `docs/superpowers/specs/2026-12-13-re-match-design.md`): a release is never taken for a title that a correction moved one of its files away from, though no record of the release is left.
+For a film that is any request for the film, for a show corrected as a whole any request for the show, and for one episode a request for that episode; a season pack is a request for each episode of its season.
+A correction that only moved the title to another file of the same release refuses nothing.
+`acquire` and every upgrade staging site read this from `Store::corrected_away_from` where they read the blacklist, and write nothing to the blacklist for it.
+When the corrections cannot be read, the search is not made: one row that does not decode fails every read of the table, so no title is fetched or upgraded until it is repaired.
+A copy whose release has corrections is checked by them: a file they place on the title being checked is the one checked, its title check answers that it matches without reading its name, and its probe runs as for any copy.
+When no file is placed on that title, the check by name passes over every file a correction places elsewhere.
+A corrected file that is listed but not selected is selected first, and the copy waits a tick; it is never judged by a name meanwhile.
+So a corrected copy that comes back for a check, after a lapse and a re-add or after an account move, is not deleted as the wrong title, and a corrected film's release is never set aside as a set by the names of its files.
+The upgrade engine chooses files the same way (ruling 8): the film it stages is checked on the file the corrections place on it, else on the file a fetch checks by its name, and a staged pack's episodes come from the corrections before the names, at the per-episode phases, pack correction and consolidation, so its slots name the files as corrected.
+Consolidation's check that no file of the pack plays below an owned copy reads the files as corrected too, and a staged film release with any correction is not set aside as a set by its files' names, as at the fetch.
+
 **Selection inversion:** "which release represents this title/episode" is a persisted `selection` table (slot → `{hash, file_path}`) that `vfs::build` consults on every scan; a slot with no managed selection keeps the pre-SP3 behaviour (for a movie, the streamable torrent that holds the most bytes of it, where a torrent of several titles counts with the film's file and a torrent of one title with its whole size; every distinct file name of an unmanaged show episode, which under canonical episode names is one file per episode).
 
 **`provides` kills season-pack churn:** the union of `provides` across a show's owned hashes is the owned-episode set — a season pack reports all its episodes as owned so `monitor_episodes` never re-acquires them.
