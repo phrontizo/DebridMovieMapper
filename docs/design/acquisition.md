@@ -60,7 +60,8 @@ A set the scan has placed before `observe` judges it is not judged so: placed wi
 For a film that is any request for the film, for a show corrected as a whole any request for the show, and for one episode a request for that episode; a season pack is a request for each episode of its season.
 A correction that only moved the title to another file of the same release refuses nothing.
 `acquire` and every upgrade staging site read this from `Store::corrected_away_from` where they read the blacklist, and write nothing to the blacklist for it.
-When the corrections cannot be read, the search is not made: one row that does not decode fails every read of the table, so no title is fetched or upgraded until it is repaired.
+A release whose corrections row does not decode is refused for every title, as one corrected away from the whole title is, and no check rejects, deletes or blacklists a copy of it by its names: `observe` leaves such a copy as it is, though a dead or stuck one is still reaped.
+When the corrections table cannot be read at all, the search is not made, so no title is fetched or upgraded until it can be.
 A copy whose release has corrections is checked by them: a file they place on the title being checked is the one checked, its title check answers that it matches without reading its name, and its probe runs as for any copy.
 When no file is placed on that title, the check by name passes over every file a correction places elsewhere.
 A corrected file that is listed but not selected is selected first, and the copy waits a tick; it is never judged by a name meanwhile.
@@ -113,6 +114,8 @@ So a single-film copy goes when a set serves its film at least as well, and the 
 Whether a copy is needed is judged against the torrents that remain: of two torrents that duplicate each other exactly one goes, and two sets that each hold the only copy of a kept film both stay.
 A torrent added directly that holds a file DMM could not place is never removed by dedup, though the list rule still removes it unless it is also a set DMM could not split (rule 31, `keeping::protected`).
 Nor is a torrent whose files DMM has not read (rule 25).
+A copy of a release whose corrections row does not decode is left out of dedup altogether, as a copy repair hides is: the tree does not serve it, so it makes no other copy redundant and is not removed (ruling 10 of the re-match plan).
+The selection repoint does not move a slot onto such a copy either.
 A set DMM could not split is protected too, and the list rule never removes it either (ruling 23 of the plan, `docs/design/watchlists.md`): a torrent added directly that DMM reads as one film, with another video of 700 MB or more beside the film or beside nothing whose name is not the film's own title and year.
 Dedup removes nothing before first-start setup is finished, on a suspect listing, while the library is being read, or while `DEDUP_REMOVE_DUPLICATES` is off.
 

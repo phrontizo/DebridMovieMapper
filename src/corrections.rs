@@ -9,7 +9,7 @@ use crate::scraper::MediaKind;
 use crate::store::AcquireRequest;
 use crate::torrents::{FetchedFor, HeldTitle, Origin, Placement};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Whether a correction was made to one file, or as part of a correction to a whole title (rule
 /// 9), which is one correction per file of the title, all with the same user and time.
@@ -45,6 +45,24 @@ pub struct Correction {
     pub origin: Origin,
     /// What the torrent was fetched for before it was first corrected.
     pub fetched_for: Option<FetchedFor>,
+}
+
+/// Every release's corrections, as [`crate::store::Store::try_all_corrections`] reads them, each
+/// release by its lowercased hash. A release whose row does not decode is in `unreadable` and not
+/// in `by_hash`: it is taken as corrected in a way DMM cannot read, so none of its files is placed
+/// or served by its name, and no fetch takes it for any title.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AllCorrections {
+    pub by_hash: HashMap<String, Vec<Correction>>,
+    pub unreadable: HashSet<String>,
+}
+
+impl AllCorrections {
+    /// Whether the release `hash` has at least one correction, or a row that does not decode.
+    pub fn has_any(&self, hash: &str) -> bool {
+        let hash = hash.to_ascii_lowercase();
+        self.unreadable.contains(&hash) || self.by_hash.get(&hash).is_some_and(|c| !c.is_empty())
+    }
 }
 
 /// Each correction under the path of the file of `info` it names (rule 3): the file listed at its

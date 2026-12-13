@@ -716,6 +716,27 @@ pub async fn repoint_to_better_copies(
     if present.is_empty() {
         return 0;
     }
+    // The tree serves no copy of a release whose corrections row does not decode, so no slot is
+    // moved onto one or created on one. Without the corrections those copies cannot be told
+    // apart, so nothing moves this tick.
+    let corrections = match store.try_all_corrections().await {
+        Ok(corrections) => corrections,
+        Err(e) => {
+            warn!("selection: the corrections could not be read ({e}); no slot is moved this tick");
+            return 0;
+        }
+    };
+    let present: Vec<&TorrentInfo> = present
+        .into_iter()
+        .filter(|info| {
+            !corrections
+                .unreadable
+                .contains(&info.hash.to_ascii_lowercase())
+        })
+        .collect();
+    if present.is_empty() {
+        return 0;
+    }
     let records = store.all_torrents().await;
     let selection = store.all_selection().await;
     let creations = plan_missing_episode_slots(&records, &selection, &present, rules, prefs);
@@ -1759,6 +1780,98 @@ mod tests {
             store.get_selection(episode_slot(7, 1, 1)).await,
             Some(sel("pack", "Show.S01E01.BluRay.mkv")),
             "the slot is unchanged"
+        );
+    }
+
+    /// Ruling 10: the repoint never moves a slot onto a copy of a release whose corrections row
+    /// does not decode, which the tree cannot serve. With only such a better copy the slot stays
+    /// where it is; with another better copy the tree can serve, the slot goes to that one.
+    #[tokio::test]
+    async fn the_executor_never_repoints_onto_a_copy_whose_corrections_row_does_not_decode() {
+        let (store, mut current) = better_copy_fixture().await;
+        store.put_raw_row("corrections", "remux", b"not a correction");
+        let idle = ReadActivity::without_startup_grace();
+        let window = Duration::from_secs(300);
+        assert_eq!(
+            repoint_to_better_copies(
+                &store,
+                &idle,
+                window,
+                &HashSet::new(),
+                &current,
+                OFF,
+                &prefs()
+            )
+            .await,
+            0
+        );
+        assert_eq!(
+            store.get_selection(episode_slot(7, 1, 1)).await,
+            Some(sel("pack", "Show.S01E01.BluRay.mkv"))
+        );
+
+        // A second remux, of a release whose corrections read.
+        let meta = rec(MediaKind::Series, 7, vec![], None).request.metadata;
+        let mut other = info("other", &[("Show.S01E01.REMUX.mkv", 5)]);
+        other.id = "id-other".into();
+        store
+            .put_torrent(
+                "other".into(),
+                placed(
+                    &rec(MediaKind::Series, 7, eps(1, 1), q(1080, 8_000, 1)),
+                    Some(&other),
+                ),
+            )
+            .await
+            .unwrap();
+        current.extend(crate::tasks::test_support::shown_as_identified(vec![(
+            other, meta,
+        )]));
+        assert_eq!(
+            repoint_to_better_copies(
+                &store,
+                &idle,
+                window,
+                &HashSet::new(),
+                &current,
+                OFF,
+                &prefs()
+            )
+            .await,
+            1
+        );
+        assert_eq!(
+            store.get_selection(episode_slot(7, 1, 1)).await,
+            Some(sel("other", "Show.S01E01.REMUX.mkv"))
+        );
+    }
+
+    /// A repoint that cannot read the corrections table moves and creates no slot, and says so at
+    /// warn, since it cannot tell which copies the tree can serve.
+    #[tokio::test]
+    async fn the_executor_moves_no_slot_while_the_corrections_table_cannot_be_read() {
+        let (store, current) = better_copy_fixture().await;
+        store.remove_selection(episode_slot(7, 1, 1)).await.unwrap();
+        store.make_corrections_table_unreadable();
+        let idle = ReadActivity::without_startup_grace();
+        let (moved, logs) = crate::test_log::capture_async(
+            tracing::Level::WARN,
+            repoint_to_better_copies(
+                &store,
+                &idle,
+                Duration::from_secs(300),
+                &HashSet::new(),
+                &current,
+                OFF,
+                &prefs(),
+            ),
+        )
+        .await;
+        assert_eq!(moved, 0);
+        assert_eq!(store.get_selection(episode_slot(7, 1, 1)).await, None);
+        assert!(
+            logs.contains("selection: the corrections could not be read"),
+            "{logs}"
         );
     }
 

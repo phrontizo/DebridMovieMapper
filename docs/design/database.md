@@ -27,7 +27,7 @@ Authoritative tables hold what exists nowhere else:
 - `corrections` holds what a person said a release's files are, by the release's hash.
   A row outlives the torrent's record, and only a person removes one.
   It was added without a schema bump: `ensure_schema` creates it on every open, and an older build never opens it.
-  A row that does not decode fails every read of it, so nothing places a corrected file by its name because its correction could not be read.
+  A row that does not decode fails its own release: nothing places, serves or fetches that release until the row is repaired, and every other release is read as usual.
 - `users` holds the accounts.
 - `watchlist`, `list_left` and `leaving` hold who lists what, what left each list and when each unlisted title started leaving.
 - `watch_state` holds what each user has watched, which Jellyfin stops reporting once a title leaves the library.

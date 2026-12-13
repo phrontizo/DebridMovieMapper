@@ -151,9 +151,11 @@ The `stuck_since` table, created by `ensure_schema` with no schema bump, maps a 
 The `corrections` table, created by `ensure_schema` with no schema bump, maps a release's lowercased hash to a JSON list of its `corrections::Correction`s, one per file a person said is something else (`corrections.md`).
 It is authoritative: only a person removes a correction, and the row outlives the torrent's record.
 `corrections_of(hash)` reads one release's list, and none when it has no row.
-`try_all_corrections` reads every row, by hash.
-`corrected_away_from(kind, tmdb_id)` gives, by hash, every release whose corrections moved a file away from that title, with what they moved (`corrections::away_from`, rule 20 of the re-match design).
-All three fail on a read error and on a row that does not decode, and the error names the release by the first eight characters of its hash, so nothing places a corrected file by its name because its correction could not be read (`a_corrections_row_that_does_not_decode_fails_the_reads`).
+It fails on a read error and on a row that does not decode, and the error names the release by the first eight characters of its hash.
+`try_all_corrections` reads every row into a `corrections::AllCorrections`: the lists by hash, and apart from them the hashes whose row does not decode (`unreadable`).
+`corrected_away_from(kind, tmdb_id)` gives, by hash, every release whose corrections moved a file away from that title, with what they moved (`corrections::away_from`, rule 20 of the re-match design), and `Away::Whole` for every release whose row does not decode, whatever the title.
+So a damaged row fails its own release and no other (`a_corrections_row_that_does_not_decode_fails_its_own_release`).
+Both fail only when the read fails as a whole, when the table cannot be opened or a transaction fails (`a_corrections_table_that_cannot_be_read_fails_every_read`, which `make_corrections_table_unreadable` and `make_corrections_table_readable`, two `#[cfg(test)]` helpers, bring about).
 `put_corrections(hash, corrections)` writes a release's list over the one it had, and an empty list removes the row.
 It is a `#[cfg(test)]` helper, for the tests and the browser suite's fixture.
 Three more tables hold watch state, title details and fetch misses, created by `ensure_schema` with no migration step.

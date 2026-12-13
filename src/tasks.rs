@@ -112,13 +112,14 @@ struct Placer<'a> {
     prefs: &'a crate::config::QualityPrefs,
     tmdb_down: &'a std::sync::atomic::AtomicBool,
     removed_lately: &'a std::collections::HashSet<String>,
-    corrections: &'a HashMap<String, Vec<crate::corrections::Correction>>,
+    corrections: &'a crate::corrections::AllCorrections,
 }
 
 impl Placer<'_> {
     /// The corrections of the release whose lowercased hash is `hash`.
     fn corrections_of(&self, hash: &str) -> &[crate::corrections::Correction] {
         self.corrections
+            .by_hash
             .get(hash)
             .map(Vec::as_slice)
             .unwrap_or_default()
@@ -134,6 +135,9 @@ enum Unplaced {
     /// A correction of the release finds no listed file while a file is listed with no size yet
     /// ([`Placing::SizesUnknown`]).
     SizesUnknown,
+    /// The release's corrections could not be read: its row does not decode, so none of its files
+    /// is placed until it reads again.
+    CorrectionsUnread,
 }
 
 /// Rule 9 for one listed torrent whose files are to be placed, with rules 13 and 16. Its files are
@@ -146,7 +150,9 @@ enum Unplaced {
 /// status unchanged, and one whose files are read through [`Store::replace_files`], which writes
 /// only a change. A torrent with no record is left to the account mirror, and one that DMM removed
 /// within the listing's lag is not placed afresh (ruling 9): what the scan remembers of it comes
-/// back as it is. An [`Unplaced`] error says why nothing was placed; nothing is written then.
+/// back as it is. A release whose corrections row does not decode has none of its files placed
+/// ([`Unplaced::CorrectionsUnread`]). An [`Unplaced`] error says why nothing was placed; nothing
+/// is written then.
 async fn place_listed(
     placer: &Placer<'_>,
     info: &crate::rd_client::TorrentInfo,
@@ -154,6 +160,9 @@ async fn place_listed(
     remembered: Option<&Placed>,
 ) -> Result<Placed, Unplaced> {
     let hash = info.hash.to_ascii_lowercase();
+    if placer.corrections.unreadable.contains(&hash) {
+        return Err(Unplaced::CorrectionsUnread);
+    }
     if record.is_none() && placer.removed_lately.contains(&hash) {
         return Ok(remembered.cloned().unwrap_or_else(nothing_placed));
     }
@@ -264,8 +273,10 @@ enum Read {
     /// TMDB could not be asked: shown with nothing placed, under its fallback, and placed again
     /// after [`TMDB_RETRY_AFTER`] (rule 15).
     TmdbUnavailable(ShownTorrent),
-    /// Not placed, as the tick could not read the corrections: shown with nothing placed, under
-    /// its fallback, and placed by the next tick that can read them.
+    /// Not placed, as the tick could not read the corrections, or its release's row does not
+    /// decode ([`Unplaced::CorrectionsUnread`]): kept with nothing placed, with its listing kept,
+    /// and placed by the next tick that can read them. The tree serves none of it
+    /// ([`served_torrents`]).
     CorrectionsUnread(ShownTorrent),
     /// Not placed, as a correction of it waits for a file's size ([`Unplaced::SizesUnknown`]):
     /// shown with nothing placed, under its fallback, with its listing kept, and read again on the
@@ -520,6 +531,10 @@ struct ScanState {
         Arc<crate::jellyfin_client::JellyfinClient>,
         tokio::time::Instant,
     )>,
+    /// The releases, by lowercased hash, whose corrections row did not decode at the last read of
+    /// the corrections that did not fail as a whole, so each is logged when it is first found
+    /// ([`note_unreadable_corrections`]) and not on every tick.
+    unreadable_corrections: std::collections::HashSet<String>,
     /// How many of the next VFS builds fail as a failed build does, without building: a build that
     /// fails cannot be brought about otherwise.
     #[cfg(test)]
@@ -541,10 +556,34 @@ impl ScanState {
             names_change_waiting: false,
             account_changes: 0,
             server_id_failed: None,
+            unreadable_corrections: std::collections::HashSet::new(),
             #[cfg(test)]
             failing_builds: 0,
         }
     }
+}
+
+/// Log at warn each release whose corrections row does not decode in `corrections` and did not at
+/// the tick's last read, by the first eight characters of its hash, and remember the tick's set,
+/// so a row that is repaired and later fails again is logged again.
+fn note_unreadable_corrections(
+    state: &mut ScanState,
+    corrections: &crate::corrections::AllCorrections,
+) {
+    let mut found: Vec<&String> = corrections
+        .unreadable
+        .difference(&state.unreadable_corrections)
+        .collect();
+    found.sort();
+    for hash in found {
+        warn!(
+            "scan: the corrections of release {} cannot be read; none of its files is placed or served, and nothing fetches it, until its row is repaired",
+            hash.get(..8).unwrap_or(hash)
+        );
+    }
+    state
+        .unreadable_corrections
+        .clone_from(&corrections.unreadable);
 }
 
 /// The episode naming a scan tick builds the tree in (rule 21 of the settings design). The tick's
@@ -607,24 +646,24 @@ fn holds_no_file(node: &crate::vfs::VfsNode) -> bool {
 }
 
 /// [`update_vfs`] for a scan tick, in the tick's naming and with the tick's `corrections` (`None`
-/// when the tick could not read them). `tick_names` holds the naming once decided: the tick's
-/// first build decides it ([`tick_episode_names`] under `config`, the tick's snapshot) and
-/// every later build of the tick reuses it. Once the tree is built in it, that naming is the naming
-/// served, and a build that changes the naming served logs at info that the change has been
-/// applied. A build that fails leaves the naming served as it was, as it leaves the tree, and
-/// empties `tick_names`, so the tick's next build decides again with a fresh check for an idle
-/// library. Without the corrections nothing is built and the tree is left as it was, since a
-/// corrected file would be served under its own name (rule 14 of the re-match design).
+/// when the tick could not read them, which the tick logs once). `tick_names` holds the naming
+/// once decided: the tick's first build decides it ([`tick_episode_names`] under `config`, the
+/// tick's snapshot) and every later build of the tick reuses it. Once the tree is built in it,
+/// that naming is the naming served, and a build that changes the naming served logs at info that
+/// the change has been applied. A build that fails leaves the naming served as it was, as it
+/// leaves the tree, and empties `tick_names`, so the tick's next build decides again with a fresh
+/// check for an idle library. Without the corrections nothing is built and the tree is left as it
+/// was, since a corrected file would be served under its own name (rule 14 of the re-match design).
 async fn update_tick_vfs(
     app: &AppState,
     state: &mut ScanState,
     config: &crate::config::Config,
     tick_names: &mut Option<crate::vfs::EpisodeNames>,
     current_data: &[ShownTorrent],
-    corrections: Option<&HashMap<String, Vec<crate::corrections::Correction>>>,
+    corrections: Option<&crate::corrections::AllCorrections>,
 ) {
+    // The tick logged the failed read once, when it read them.
     let Some(corrections) = corrections else {
-        warn!("scan: the corrections could not be read; the tree is left as it was");
         return;
     };
     let names = match *tick_names {
@@ -694,8 +733,10 @@ const PRUNE_EVERY: Duration = Duration::from_secs(86_400);
 /// after [`INFO_REFRESH_AFTER`]. A fetch that fails or still lists none changes nothing either: a
 /// cached list is never swapped for an empty one, and a record keeps its placements. A torrent
 /// with no record that DMM removed within the listing's lag stays due and is not fetched until the
-/// lag has passed, so its files are not placed afresh (ruling 9). Torrents no longer listed, or
-/// whose files came back, are forgotten.
+/// lag has passed, so its files are not placed afresh (ruling 9). A fresh list of a release whose
+/// corrections row does not decode is kept with nothing placed, and a later tick places it from
+/// that list once the row reads again. Torrents no longer listed, or whose files came back, are
+/// forgotten.
 async fn refresh_fileless_infos(
     provider: &dyn DebridProvider,
     placer: &Placer<'_>,
@@ -733,7 +774,13 @@ async fn refresh_fileless_infos(
                 let record = placer.store.get_torrent(fresh.hash.clone()).await;
                 let remembered = state.seen_torrents.get(&id).map(|(_, placed)| placed);
                 let placed = match place_listed(placer, &fresh, record.as_ref(), remembered).await {
-                    Ok(placed) => placed,
+                    Ok(placed) => {
+                        info!(
+                            "scan: torrent {} ({}) lists its files again; placing them",
+                            id, fresh.filename
+                        );
+                        placed
+                    }
                     Err(Unplaced::TmdbUnavailable) => {
                         warn!(
                             "scan: torrent {} ({}) lists its files again, but TMDB is unreachable; placing them in {}s",
@@ -754,11 +801,16 @@ async fn refresh_fileless_infos(
                         next.insert(id, now + INFO_REFRESH_AFTER);
                         continue;
                     }
+                    // Its files are back but none can be placed: the listing is kept with nothing
+                    // placed, and a later tick places them from it once its row reads again.
+                    Err(Unplaced::CorrectionsUnread) => {
+                        debug!(
+                            "scan: torrent {} lists its files again; its corrections cannot be read, so none is placed",
+                            id
+                        );
+                        nothing_placed()
+                    }
                 };
-                info!(
-                    "scan: torrent {} ({}) lists its files again; placing them",
-                    id, fresh.filename
-                );
                 if let Err(e) = placer
                     .store
                     .put_infos(vec![(id.clone(), fresh.clone())])
@@ -1227,17 +1279,21 @@ async fn scan_tick(
     // which no placing of the tick that would search asks TMDB again.
     let tmdb_down = std::sync::atomic::AtomicBool::new(false);
     // What people said files are decides before any name is read (rule 6 of the re-match design),
-    // so a tick that cannot read the corrections places no torrent, and the next one that can
-    // places them.
+    // so a tick that cannot read the corrections places no torrent and leaves the tree as it was,
+    // and the next one that can places them. A release whose own row does not decode has none of
+    // its files placed or served, and every other release is placed as usual.
     let corrections = match store.try_all_corrections().await {
-        Ok(corrections) => Some(corrections),
+        Ok(corrections) => {
+            note_unreadable_corrections(state, &corrections);
+            Some(corrections)
+        }
         Err(e) => {
-            warn!("scan: the corrections could not be read ({e}); placing no torrent this tick");
+            warn!("scan: the corrections could not be read ({e}); placing no torrent and leaving the tree as it was this tick");
             None
         }
     };
     let can_place = corrections.is_some();
-    let no_corrections = HashMap::new();
+    let no_corrections = crate::corrections::AllCorrections::default();
     let placer = Placer {
         store,
         tmdb: tmdb_client,
@@ -1316,13 +1372,14 @@ async fn scan_tick(
             let placing = if can_place {
                 place_listed(&placer, &new_info, record, Some(&old_placed)).await
             } else {
-                // Nothing is placed while the corrections cannot be read: it is shown as it was.
-                Ok(record
-                    .and_then(TorrentRecord::placed)
-                    .unwrap_or_else(|| old_placed.clone()))
+                Err(Unplaced::CorrectionsUnread)
             };
             let placed = match placing {
                 Ok(placed) => placed,
+                // Nothing is placed while its corrections cannot be read: it is shown as it was.
+                Err(Unplaced::CorrectionsUnread) => record
+                    .and_then(TorrentRecord::placed)
+                    .unwrap_or_else(|| old_placed.clone()),
                 // The batch shows it with the listing read here, and it waits for the sizes there.
                 Err(Unplaced::SizesUnknown) => {
                     to_place.push(((*torrent).clone(), Some(new_info)));
@@ -1388,6 +1445,15 @@ async fn scan_tick(
                     (shown.info.clone(), shown.placed.clone()),
                 );
                 current_data.push(*shown);
+            }
+            // Its corrections row does not decode: kept with nothing placed, which the tree does
+            // not serve, and placed from this listing by the first tick that reads the row again.
+            Listed::ToPlace if placer.corrections.unreadable.contains(&hash) => {
+                current_data.push(ShownTorrent {
+                    fallback: fallback_of(&info, records.get(&hash)),
+                    info,
+                    placed: nothing_placed(),
+                });
             }
             // A correction of it waits for a file's size: shown with nothing placed, and its files
             // read again on the refresh's backoff, not placed on every tick.
@@ -1478,7 +1544,9 @@ async fn scan_tick(
                             Some(Ok(placed)) => Read::Shown(ShownTorrent { placed, ..unplaced }),
                             Some(Err(Unplaced::TmdbUnavailable)) => Read::TmdbUnavailable(unplaced),
                             Some(Err(Unplaced::SizesUnknown)) => Read::SizesUnknown(unplaced),
-                            None => Read::CorrectionsUnread(unplaced),
+                            Some(Err(Unplaced::CorrectionsUnread)) | None => {
+                                Read::CorrectionsUnread(unplaced)
+                            }
                         }
                     }
                 };
@@ -1549,8 +1617,11 @@ async fn scan_tick(
                     );
                     Some((id, shown))
                 }
-                // Its listing is kept, so the next tick places it without asking for it again.
+                // Its listing is kept, so the next tick places it without asking for it again. A
+                // TMDB retry it waited on ends: the next tick keeps it from that listing, and the
+                // first tick that reads its corrections places it.
                 Ok((id, Read::CorrectionsUnread(shown))) => {
+                    state.tmdb_retry.remove(&id);
                     pending_db_writes.push((id.clone(), shown.info.clone()));
                     Some((id, shown))
                 }
@@ -1948,7 +2019,7 @@ pub(crate) async fn empty_vfs(app: &AppState) {
         app.jellyfin_client.get(),
         &app.store,
         names,
-        &HashMap::new(),
+        &crate::corrections::AllCorrections::default(),
     )
     .await;
 }
@@ -1965,14 +2036,10 @@ async fn update_vfs(
     jellyfin: Option<Arc<crate::jellyfin_client::JellyfinClient>>,
     store: &Store,
     names: crate::vfs::EpisodeNames,
-    corrections: &HashMap<String, Vec<crate::corrections::Correction>>,
+    corrections: &crate::corrections::AllCorrections,
 ) -> Option<Vec<crate::vfs::VfsChange>> {
     let hidden_ids = repair_manager.hidden_torrent_ids().await;
-    let filtered: Vec<ShownTorrent> = current_data
-        .iter()
-        .filter(|shown| !hidden_ids.contains(&shown.info.id))
-        .cloned()
-        .collect();
+    let filtered = served_torrents(current_data, &hidden_ids, corrections);
     let corrected = corrected_files(&filtered, corrections);
     // SP3: resolve the live-selection map so build() shows the managed release per slot.
     let selection: crate::vfs::SelectionMap = store.all_selection().await.into_iter().collect();
@@ -2015,6 +2082,29 @@ async fn update_vfs(
     Some(changes)
 }
 
+/// The torrents of `current_data` the tree serves: every one but those a repair hides
+/// (`hidden_ids`), those whose release's corrections row does not decode, whatever a record places
+/// of them, and those whose release has corrections and that would be shown by their fallback
+/// ([`ShownTorrent::shown_by_fallback`]), under a folder named from the torrent and each file
+/// under its own name, which a person said is not what it is (rule 14 of the re-match design). A
+/// torrent with no corrections is shown by its fallback as before.
+fn served_torrents(
+    current_data: &[ShownTorrent],
+    hidden_ids: &std::collections::HashSet<String>,
+    corrections: &crate::corrections::AllCorrections,
+) -> Vec<ShownTorrent> {
+    current_data
+        .iter()
+        .filter(|shown| !hidden_ids.contains(&shown.info.id))
+        .filter(|shown| {
+            let hash = shown.info.hash.to_ascii_lowercase();
+            !corrections.unreadable.contains(&hash)
+                && !(corrections.has_any(&hash) && shown.shown_by_fallback())
+        })
+        .cloned()
+        .collect()
+}
+
 /// The files of `torrents` a person corrected, each as its torrent's hash in lower case and its
 /// path in the listing, which the tree names by their placement (rule 14 of the re-match design).
 /// Each release's corrections are paired with its whole listing (`corrections::by_listed_path`), so
@@ -2022,12 +2112,12 @@ async fn update_vfs(
 /// and size each keep their own.
 fn corrected_files(
     torrents: &[ShownTorrent],
-    corrections: &HashMap<String, Vec<crate::corrections::Correction>>,
+    corrections: &crate::corrections::AllCorrections,
 ) -> std::collections::HashSet<(String, String)> {
     let mut corrected = std::collections::HashSet::new();
     for shown in torrents {
         let hash = shown.info.hash.to_ascii_lowercase();
-        let Some(of_release) = corrections.get(&hash) else {
+        let Some(of_release) = corrections.by_hash.get(&hash) else {
             continue;
         };
         for path in crate::corrections::by_listed_path(of_release, &shown.info).into_keys() {
@@ -3617,6 +3707,8 @@ pub(crate) fn serving_torrents<'a>(
 /// Which titles are kept comes from one read of the lists ([`Store::list_snapshot`]) and of the
 /// records ([`Store::try_all_torrents`]), through [`crate::keeping::kept_titles`]. When either read
 /// fails the pass plans nothing, since a title read as kept by no list could lose its only copy.
+/// It plans nothing either when the corrections table cannot be read, since it then cannot tell
+/// which copies the tree serves (below).
 /// Before it deletes, it asks [`needed_torrents`] once more with every planned removal left out,
 /// and keeps any torrent that still holds a needed copy.
 ///
@@ -3625,8 +3717,10 @@ pub(crate) fn serving_torrents<'a>(
 /// not-yet-downloaded torrent, or one the tick has no files for (its cached info lists no video
 /// file, or its info lookup failed), is skipped like a `Pending` one — never ranked, removed or
 /// counted as serving its film or episode — until a later tick can serve and judge it, so a
-/// playable copy is never deleted in favour of one nobody can play. The removal still deletes
-/// every listed torrent id of a removed hash.
+/// playable copy is never deleted in favour of one nobody can play. A copy of a release whose
+/// corrections row does not decode is left out the same way, since the tree does not serve it
+/// (ruling 10 of the re-match plan). The removal still deletes every listed torrent id of a
+/// removed hash.
 pub(crate) async fn dedup_owned(
     app: &AppState,
     config: &crate::config::Config,
@@ -3636,8 +3730,7 @@ pub(crate) async fn dedup_owned(
     removing: bool,
 ) {
     // The copies the VFS can serve this tick, with their file lists.
-    let serving = serving_torrents(torrents, hidden_ids, current.iter().map(|(info, _)| info));
-    let present: std::collections::HashSet<String> = serving.keys().cloned().collect();
+    let mut serving = serving_torrents(torrents, hidden_ids, current.iter().map(|(info, _)| info));
     // Every listed id per hash: a hash can be listed under several torrent ids (the scan loop's
     // same-hash duplicates), and each must go, or the survivor is re-mirrored next tick.
     let mut id_by_hash: HashMap<String, Vec<String>> = HashMap::new();
@@ -3668,6 +3761,17 @@ pub(crate) async fn dedup_owned(
             return;
         }
     };
+    // Ruling 10: the tree serves no copy of a release whose corrections row does not decode, so
+    // such a copy serves nothing here either. Without the corrections it cannot be told which
+    // copies those are, so nothing is planned.
+    match app.store.try_all_corrections().await {
+        Ok(corrections) => serving.retain(|hash, _| !corrections.unreadable.contains(hash)),
+        Err(e) => {
+            warn!("dedup: the corrections could not be read ({e}); nothing is planned this pass");
+            return;
+        }
+    }
+    let present: std::collections::HashSet<String> = serving.keys().cloned().collect();
     let now = crate::now_unix_secs();
     let (listed, leaving) = crate::keeping::listed_and_leaving(&lists);
     let kept = crate::keeping::kept_titles(
@@ -16480,6 +16584,67 @@ mod dedup_owned_tests {
         }
     }
 
+    /// Ruling 10: a copy of a release whose corrections row does not decode is one the tree
+    /// cannot serve, so dedup leaves it out. The better copy being of such a release does not
+    /// make the served copy redundant, and dedup does not remove the unreadable copy either, even
+    /// when it is the worse of the two and a better copy serves its film.
+    #[tokio::test]
+    async fn dedup_leaves_out_a_copy_whose_corrections_row_does_not_decode() {
+        for unreadable in ["better", "worse"] {
+            let (store, deleted, torrents, provider) = fixture().await;
+            store.put_raw_row("corrections", unreadable, b"not a correction");
+            let app = build_app(store.clone(), provider, true).await;
+            dedup_owned(
+                &app,
+                &app.config.get(),
+                &torrents,
+                &std::collections::HashSet::new(),
+                &servable(&torrents),
+                app.config.get().dedup_remove_duplicates,
+            )
+            .await;
+            assert!(
+                deleted.lock().unwrap().is_empty(),
+                "{unreadable}: nothing deleted"
+            );
+            assert!(
+                store.get_owned("worse".into()).await.is_some(),
+                "{unreadable}"
+            );
+            assert!(
+                store.get_owned("better".into()).await.is_some(),
+                "{unreadable}"
+            );
+        }
+    }
+
+    /// A dedup pass that cannot read the corrections table plans nothing, as when it cannot read
+    /// the records or the lists, and says so at warn.
+    #[tokio::test]
+    async fn dedup_plans_nothing_while_the_corrections_table_cannot_be_read() {
+        let (store, deleted, torrents, provider) = fixture().await;
+        store.make_corrections_table_unreadable();
+        let app = build_app(store.clone(), provider, true).await;
+        let ((), logs) = crate::test_log::capture_async(
+            tracing::Level::WARN,
+            dedup_owned(
+                &app,
+                &app.config.get(),
+                &torrents,
+                &std::collections::HashSet::new(),
+                &servable(&torrents),
+                app.config.get().dedup_remove_duplicates,
+            ),
+        )
+        .await;
+        assert!(deleted.lock().unwrap().is_empty(), "nothing deleted");
+        assert!(store.get_owned("worse".into()).await.is_some());
+        assert!(
+            logs.contains("dedup: the corrections could not be read"),
+            "{logs}"
+        );
+    }
+
     /// Two present copies of the same title; selection points at the kept (better) one so quality
     /// decides. Build the store + a MockProvider listing both, plus the deleted-id sink.
     async fn fixture() -> (
@@ -17672,7 +17837,7 @@ mod scan_tick_tests {
                 None,
                 &state.store,
                 state.config.get().episode_file_names,
-                &HashMap::new(),
+                &Default::default(),
             )
             .await
             .expect("the tree is built")
@@ -18329,7 +18494,7 @@ mod scan_tick_tests {
             None,
             &store,
             Canonical,
-            &HashMap::new(),
+            &Default::default(),
         )
         .await;
         assert!(built.is_some());
@@ -19112,7 +19277,7 @@ mod scan_tick_tests {
                 prefs: &prefs,
                 tmdb_down: &down,
                 removed_lately: &removed_lately,
-                corrections: &HashMap::new(),
+                corrections: &Default::default(),
             };
             refresh_fileless_infos(
                 &provider,
@@ -19170,7 +19335,7 @@ mod scan_tick_tests {
             prefs: &prefs,
             tmdb_down: &down,
             removed_lately: &removed_lately,
-            corrections: &HashMap::new(),
+            corrections: &Default::default(),
         };
 
         // Added directly, its files unread: placing them searches.
@@ -19334,7 +19499,7 @@ mod scan_tick_tests {
             prefs: &prefs,
             tmdb_down: &down,
             removed_lately: &removed_lately,
-            corrections: &HashMap::new(),
+            corrections: &Default::default(),
         };
         // A fetched torrent is asked again an hour on; one not fetched keeps its due time.
         let backed_off = |state: &ScanState, since: tokio::time::Instant| {
@@ -21837,7 +22002,7 @@ mod scan_tick_tests {
         );
     }
 
-    /// Rule 6 of the re-match design and decision 1: a tick that cannot read the corrections
+    /// Rule 6 of the re-match design and decision 1: a tick that cannot read the corrections table
     /// places no torrent, so none is placed by its name, nothing is written for it, and it logs
     /// no placing. The listings it read are kept, so the next tick that can read the corrections
     /// places them without asking the debrid service again, and with no wait for a TMDB retry.
@@ -21849,13 +22014,7 @@ mod scan_tick_tests {
             .put_torrent("hlapsed".into(), lapsed_corrected_record())
             .await
             .unwrap();
-        for hash in ["hlapsed", "hnew"] {
-            store
-                .put_corrections(hash.into(), vec![to_inception(MISNAMED, 9 * GB)])
-                .await
-                .unwrap();
-        }
-        store.put_raw_row("corrections", "hbroken0", b"not a correction");
+        store.make_corrections_table_unreadable();
         let tmdb = LoopbackTmdb::knowing(&[SKYFALL, INCEPTION]).await;
         let listing = listing_of(&[
             misnamed_release("tlapsed", "hlapsed", 9 * GB),
@@ -21890,10 +22049,13 @@ mod scan_tick_tests {
         );
         assert!(state.tmdb_retry.is_empty(), "{:?}", state.tmdb_retry.keys());
 
-        store
-            .put_corrections("hbroken0".into(), Vec::new())
-            .await
-            .unwrap();
+        store.make_corrections_table_readable();
+        for hash in ["hlapsed", "hnew"] {
+            store
+                .put_corrections(hash.into(), vec![to_inception(MISNAMED, 9 * GB)])
+                .await
+                .unwrap();
+        }
         done(scan_tick(&app, &mut state, &mut shutdown).await);
 
         assert!(tmdb.searches().is_empty(), "{:?}", tmdb.searches());
@@ -21938,6 +22100,18 @@ mod scan_tick_tests {
             )
             .await
             .unwrap();
+        store.make_corrections_table_unreadable();
+        let tmdb = LoopbackTmdb::knowing(&[SOME_SHOW]).await;
+        let listing = listing_of(&[named("tshow", "hshow", "Some.Show.S01.720p", &[(FILE, GB)])]);
+        let app = scanning(&store, listing, &tmdb).await;
+        save_episode_names(&app, crate::vfs::EpisodeNames::Original);
+        let mut state = ScanState::new(HashMap::new());
+
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+
+        assert_eq!(folders(&app, "Shows").await, Vec::<String>::new());
+
+        store.make_corrections_table_readable();
         // Corrected under Real-Debrid's path, which holds no torrent folder.
         store
             .put_corrections(
@@ -21957,26 +22131,302 @@ mod scan_tick_tests {
             )
             .await
             .unwrap();
-        store.put_raw_row("corrections", "hbroken0", b"not a correction");
-        let tmdb = LoopbackTmdb::knowing(&[SOME_SHOW]).await;
-        let listing = listing_of(&[named("tshow", "hshow", "Some.Show.S01.720p", &[(FILE, GB)])]);
-        let app = scanning(&store, listing, &tmdb).await;
-        save_episode_names(&app, crate::vfs::EpisodeNames::Original);
-        let mut state = ScanState::new(HashMap::new());
-
-        done(scan_tick(&app, &mut state, &mut shutdown).await);
-
-        assert_eq!(folders(&app, "Shows").await, Vec::<String>::new());
-
-        store
-            .put_corrections("hbroken0".into(), Vec::new())
-            .await
-            .unwrap();
         done(scan_tick(&app, &mut state, &mut shutdown).await);
 
         assert_eq!(
             served_season_01(&app).await,
             ["Some Show (2019) - S01E06.mkv"]
+        );
+    }
+
+    /// The hash of a release whose corrections row does not decode.
+    const BROKEN: &str = "hbroken0beef";
+
+    /// The hashes of every file `app`'s tree serves, sorted, each once.
+    async fn served_hashes(app: &AppState) -> Vec<String> {
+        fn walk(node: &crate::vfs::VfsNode, out: &mut Vec<String>) {
+            match node {
+                crate::vfs::VfsNode::Directory { children } => {
+                    children.values().for_each(|child| walk(child, out))
+                }
+                crate::vfs::VfsNode::MediaFile { locator, .. } => out.push(locator.hash.clone()),
+                _ => {}
+            }
+        }
+        let mut hashes = Vec::new();
+        walk(&app.vfs.read().await.root, &mut hashes);
+        hashes.sort();
+        hashes.dedup();
+        hashes
+    }
+
+    /// Ruling 9: a release whose corrections row does not decode has none of its files placed, and
+    /// is read by its name by nothing, while the other new torrents of the tick are placed. Its
+    /// listing is kept, so later ticks ask the debrid service nothing more for it than for a
+    /// torrent already listed, and the first tick that reads its row places it from that listing.
+    /// The release is logged at warn once, by the first eight characters of its hash, and not on
+    /// every tick.
+    #[tokio::test]
+    async fn a_release_whose_corrections_row_does_not_decode_is_placed_once_it_reads_again() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        store
+            .put_corrections("hnew".into(), vec![to_inception(MISNAMED, 9 * GB)])
+            .await
+            .unwrap();
+        store.put_raw_row("corrections", BROKEN, b"not a correction");
+        let tmdb = LoopbackTmdb::knowing(&[SKYFALL, INCEPTION]).await;
+        let listing = listing_of(&[
+            misnamed_release("tbroken", BROKEN, 9 * GB),
+            misnamed_release("tnew", "hnew", 9 * GB),
+        ]);
+        let info_calls = listing.info_calls.clone();
+        let reads = |id: &str| {
+            info_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| *c == id)
+                .count()
+        };
+        let app = scanning(&store, listing, &tmdb).await;
+        let mut state = ScanState::new(HashMap::new());
+
+        let mut warnings = String::new();
+        for _ in 0..3 {
+            let (end, logs) = crate::test_log::capture_async(
+                tracing::Level::WARN,
+                scan_tick(&app, &mut state, &mut shutdown),
+            )
+            .await;
+            done(end);
+            warnings.push_str(&logs);
+        }
+
+        assert!(tmdb.searches().is_empty(), "{:?}", tmdb.searches());
+        let placed = store.get_torrent("hnew".into()).await.expect("placed");
+        assert_eq!(
+            placements(&placed),
+            vec![(MISNAMED.to_string(), film_placement(27205))]
+        );
+        assert!(store.get_torrent(BROKEN.into()).await.is_none());
+        assert_eq!((reads("tbroken"), reads("tnew")), (1, 1), "each read once");
+        assert_eq!(warnings.matches("hbroken0").count(), 1, "{warnings}");
+        assert!(!warnings.contains("hbroken0b"), "{warnings}");
+
+        store
+            .put_corrections(BROKEN.into(), vec![to_inception(MISNAMED, 9 * GB)])
+            .await
+            .unwrap();
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+
+        assert!(tmdb.searches().is_empty(), "{:?}", tmdb.searches());
+        assert_eq!(reads("tbroken"), 1, "placed from the listing kept");
+        let rec = store
+            .get_torrent(BROKEN.into())
+            .await
+            .expect("placed once its row reads");
+        assert_eq!(
+            placements(&rec),
+            vec![(MISNAMED.to_string(), film_placement(27205))]
+        );
+    }
+
+    /// A release that waited on a TMDB retry when its corrections row stopped decoding goes through
+    /// the placing batch once, when its retry is due, and then leaves the retries: later ticks keep
+    /// it from its listing with nothing placed, as any release whose row does not decode, so they
+    /// log no placing for it, and the first tick that reads its row places it.
+    #[tokio::test]
+    async fn a_release_on_a_tmdb_retry_whose_corrections_row_does_not_decode_leaves_the_retries() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        store.put_raw_row("corrections", BROKEN, b"not a correction");
+        let tmdb = LoopbackTmdb::knowing(&[SKYFALL, INCEPTION]).await;
+        let release = misnamed_release("tbroken", BROKEN, 9 * GB);
+        let listing = listing_of(std::slice::from_ref(&release));
+        let info_calls = listing.info_calls.clone();
+        let app = scanning(&store, listing, &tmdb).await;
+        let mut state = ScanState::new(HashMap::new());
+        state
+            .tmdb_retry
+            .insert("tbroken".into(), (tokio::time::Instant::now(), release));
+
+        let mut logs = String::new();
+        for _ in 0..3 {
+            let (end, tick) = crate::test_log::capture_async(
+                tracing::Level::INFO,
+                scan_tick(&app, &mut state, &mut shutdown),
+            )
+            .await;
+            done(end);
+            logs.push_str(&tick);
+        }
+
+        assert_eq!(logs.matches("Placing the files of").count(), 1, "{logs}");
+        assert!(!state.tmdb_retry.contains_key("tbroken"));
+        assert!(tmdb.searches().is_empty(), "{:?}", tmdb.searches());
+        assert!(
+            info_calls.lock().unwrap().is_empty(),
+            "no listing asked for"
+        );
+        assert!(store.get_torrent(BROKEN.into()).await.is_none());
+
+        store
+            .put_corrections(BROKEN.into(), vec![to_inception(MISNAMED, 9 * GB)])
+            .await
+            .unwrap();
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+
+        let rec = store
+            .get_torrent(BROKEN.into())
+            .await
+            .expect("placed once its row reads");
+        assert_eq!(
+            placements(&rec),
+            vec![(MISNAMED.to_string(), film_placement(27205))]
+        );
+    }
+
+    /// Ruling 9: the tree serves no file of a release whose corrections row does not decode,
+    /// whether a record places its files or the release has no record and would be shown by its
+    /// fallback, and serves every other torrent. The start-up build leaves it out too.
+    #[tokio::test]
+    async fn a_release_whose_corrections_row_does_not_decode_is_not_served() {
+        const OTHER: &str = "hbroken1beef";
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        store
+            .put_torrent(
+                BROKEN.into(),
+                crate::torrents::fixtures::added_directly(
+                    vec![crate::torrents::fixtures::film(37724, "Skyfall", "2012")],
+                    vec![crate::torrents::fixtures::film_file(
+                        MISNAMED,
+                        9 * GB,
+                        37724,
+                    )],
+                ),
+            )
+            .await
+            .unwrap();
+        for hash in [BROKEN, OTHER] {
+            store.put_raw_row("corrections", hash, b"not a correction");
+        }
+        let tmdb = LoopbackTmdb::knowing(&[SKYFALL, SOME_SHOW]).await;
+        let pack = named(
+            "tpack",
+            "hpack",
+            "Some.Show.S01.720p",
+            &[("Some.Show.S01.720p/Some.Show.S01E01.720p.mkv", GB)],
+        );
+        let listing = listing_of(&[
+            misnamed_release("tbroken", BROKEN, 9 * GB),
+            misnamed_release("tother", OTHER, 9 * GB),
+            pack.clone(),
+        ]);
+        let app = scanning(&store, listing, &tmdb).await;
+        let mut state = ScanState::new(HashMap::new());
+
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+
+        assert_eq!(served_hashes(&app).await, ["hpack"]);
+        assert_eq!(folders(&app, "Movies").await, Vec::<String>::new());
+
+        let restarted = scanning(&store, MockProvider::default(), &tmdb).await;
+        let state = start_scan_state(&restarted).await;
+        assert!(state.served_names.is_some(), "the start-up build ran");
+        assert_eq!(served_hashes(&restarted).await, ["hpack"]);
+    }
+
+    /// The tree's fallback, which shows a torrent none of whose files is placed under a folder
+    /// named from the torrent and each file under its own name, does not show a release that has
+    /// corrections: a person said what its files are, and its names may say otherwise. A release
+    /// with no corrections is still shown by it.
+    #[tokio::test]
+    async fn the_fallback_does_not_show_a_release_that_has_corrections() {
+        let store = Store::in_memory();
+        let app = app(
+            store.clone(),
+            Arc::new(MockProvider::default()),
+            None,
+            false,
+        )
+        .await;
+        let unplaced = |info: TorrentInfo| ShownTorrent {
+            fallback: fallback_of(&info, None),
+            info,
+            placed: nothing_placed(),
+        };
+        let plain = named(
+            "tplain",
+            "hplain",
+            "Inception.2010.1080p",
+            &[("Inception.2010.1080p/Inception.2010.1080p.mkv", 9 * GB)],
+        );
+        let corrections = crate::corrections::AllCorrections {
+            by_hash: HashMap::from([(
+                WAITING.to_string(),
+                vec![to_inception("Skyfall.2012.1080p.mkv", 9 * GB)],
+            )]),
+            unreadable: Default::default(),
+        };
+
+        update_vfs(
+            &app.vfs,
+            &[
+                unplaced(misnamed_release("twaiting", WAITING, 9 * GB)),
+                unplaced(plain),
+            ],
+            &app.repair_manager,
+            None,
+            &store,
+            crate::vfs::EpisodeNames::Original,
+            &corrections,
+        )
+        .await
+        .expect("the tree is built");
+
+        assert_eq!(served_hashes(&app).await, ["hplain"]);
+    }
+
+    /// Decision 1 for a read that fails as a whole: a tick that cannot read the corrections table
+    /// leaves a populated tree as it was, though its listing holds new torrents, and says so at
+    /// warn once in the tick, not at each of its tree updates.
+    #[tokio::test]
+    async fn a_corrections_read_that_fails_as_a_whole_keeps_a_populated_tree() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        let tmdb = LoopbackTmdb::knowing(&[SOME_SHOW]).await;
+        let episode = |e: u32| {
+            let path = format!("Some.Show.S01.720p/Some.Show.S01E{e:02}.720p.mkv");
+            named(
+                &format!("t{e}"),
+                &format!("h{e}"),
+                "Some.Show.S01.720p",
+                &[(path.as_str(), GB)],
+            )
+        };
+        let infos: Vec<TorrentInfo> = (1..=12).map(episode).collect();
+        let all: Vec<&TorrentInfo> = infos.iter().collect();
+        let app = scanning(&store, relisted(&infos, &all[..1], &all), &tmdb).await;
+        let mut state = ScanState::new(HashMap::new());
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        let built = app.vfs.read().await.root.clone();
+        assert_eq!(served_hashes(&app).await, ["h1"]);
+
+        store.make_corrections_table_unreadable();
+        let (end, logs) = crate::test_log::capture_async(
+            tracing::Level::WARN,
+            scan_tick(&app, &mut state, &mut shutdown),
+        )
+        .await;
+        done(end);
+
+        assert_eq!(app.vfs.read().await.root, built, "the tree is as it was");
+        assert_eq!(
+            logs.matches("leaving the tree as it was").count(),
+            1,
+            "{logs}"
         );
     }
 
@@ -22245,8 +22695,8 @@ mod scan_tick_tests {
         assert!(tmdb.searches().is_empty(), "{:?}", tmdb.searches());
     }
 
-    /// A start that cannot read the corrections builds no tree, as a scan tick builds none then,
-    /// so it neither says it pre-populated the tree nor takes a naming as served.
+    /// A start that cannot read the corrections table builds no tree, as a scan tick builds none
+    /// then, so it neither says it pre-populated the tree nor takes a naming as served.
     #[tokio::test]
     async fn a_start_that_cannot_read_the_corrections_leaves_the_tree_empty() {
         let store = Store::in_memory();
@@ -22257,7 +22707,7 @@ mod scan_tick_tests {
             &[("Some.Show.S01.720p/Some.Show.S01E01.720p.mkv", GB)],
         );
         store.put_infos(vec![("tpack".into(), pack)]).await.unwrap();
-        store.put_raw_row("corrections", "hbroken0", b"not a correction");
+        store.make_corrections_table_unreadable();
         let app = app(
             store.clone(),
             Arc::new(MockProvider::default()),

@@ -41,4 +41,33 @@ A file that was beside a title or on nothing moved nothing away, and a release t
 `checked_file(corrections, info, req)` is the file of a listing that the corrections place as the film a request names, or on the episode it names (rule 16): the largest such file, found as `by_listed_path` finds it.
 A request for a show that names no episode, and a title no correction places a file on, give none.
 
+## A row that cannot be read
+
+`AllCorrections` is every release's corrections as `Store::try_all_corrections` reads them: `by_hash`, the lists by lowercased hash, and `unreadable`, the hashes whose row does not decode.
+`has_any(hash)` is true for a release with at least one correction and for one whose row does not decode.
+
+A row that does not decode fails its own release and no other.
+That release is taken as corrected in a way DMM cannot read:
+
+1. The scan places none of its files.
+   Its listing is kept, it costs the debrid service no further call while it waits, and the first tick that reads its row again places it (`tasks.md`).
+2. The tree serves none of its files, whether or not a record places them, and serves every other torrent as usual (`tasks.md`).
+3. No fetch and no upgrade takes it for any title: `Store::corrected_away_from` gives it as `Away::Whole` for every title asked about.
+4. No check rejects, deletes or blacklists a copy of it, as the wrong title, as a set or for a missing episode.
+   `observe` leaves such a copy as it is for the tick and observes the other copies as usual; a dead or stuck copy is still reaped as any copy is (`acquire.md`).
+5. `Store::corrections_of(hash)` still fails for it, so no correction can be made or removed on it.
+
+Since the tree cannot serve such a copy, no other copy is removed or passed over because of it (ruling 10).
+Dedup leaves it out: it makes no other copy redundant, and dedup does not remove it (`tasks.md`).
+The selection repoint does not move a slot onto it (`selection.md`).
+
+The cost is that a release with a damaged row is hidden and frozen until the row is repaired.
+That cost is accepted, and it reaches past the tree.
+A `Pending` copy of it stays `Pending`, since `observe` does not check it.
+While its record holds a title, `acquire` answers `Acquired` for that title (rule 32, `acquire.md`), so no fetch takes another release for it, even when that copy was the title's only one and the tree serves nothing of it.
+A move to another debrid account that brought such a release over waits for it, as for any `Pending` record (`account_move.md`).
+The watchlist rule and an upgrade's swap and prune still treat its copy as any copy, since they go by the record, which was written in the same transaction as the correction.
+What they can do is remove the hidden copy, which loses nothing the library serves.
+Only a read that fails as a whole, when the table cannot be opened or read, stops every placing, every search and every build of the tree.
+
 Tests elsewhere in the crate make corrections with `fixtures::correction`.

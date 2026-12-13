@@ -311,9 +311,9 @@ struct Scraped {
     shown_sets: HashSet<String>,
 }
 
-/// Why [`AcquisitionEngine::rank_candidates`] has no candidates to give: the corrections could not
-/// be read, so no search was made (one row that does not decode fails every title's read), or the
-/// search failed.
+/// Why [`AcquisitionEngine::rank_candidates`] has no candidates to give: the corrections table
+/// could not be read, so no search was made, or the search failed. A single row that does not
+/// decode fails only its own release, which the ranking leaves out.
 #[derive(Debug, thiserror::Error)]
 pub enum RankError {
     #[error("the corrections could not be read ({0})")]
@@ -978,8 +978,9 @@ impl AcquisitionEngine {
         req: &AcquireRequest,
     ) -> Result<Scraped, RankError> {
         // Rule 20 of the re-match design: a release a person corrected away from this title (or
-        // the requested episode) is not taken for it. The table is read before the search, and a
-        // read that fails makes none: one row that does not decode fails every title's read.
+        // the requested episode) is not taken for it, nor is one whose corrections row does not
+        // decode, whatever the title. The table is read before the search, and a read that fails
+        // as a whole makes none.
         let corrected_away = self
             .store
             .corrected_away_from(req.kind, req.tmdb_id)
@@ -1154,7 +1155,7 @@ impl AcquisitionEngine {
             Ok(scraped) => scraped,
             Err(RankError::Corrections(e)) => {
                 warn!(
-                    "acquire: tmdb {} — the corrections could not be read ({e}); no title is searched for until they can be",
+                    "acquire: tmdb {} — the corrections table could not be read ({e}); no title is searched for until it can be",
                     req.tmdb_id
                 );
                 return AcquireOutcome::TemporarilyUnavailable;
@@ -2158,7 +2159,7 @@ impl AcquisitionEngine {
         // still being checked: a copy is checked by its corrections before any name (rule 16 of
         // the re-match design). When the read fails, the copies being checked wait for the next
         // tick.
-        let corrections: Option<HashMap<String, Vec<Correction>>> = if records
+        let corrections: Option<crate::corrections::AllCorrections> = if records
             .iter()
             .any(|(_, r)| r.counts() && r.status == OwnedStatus::Pending)
         {
@@ -2170,7 +2171,7 @@ impl AcquisitionEngine {
                 }
             }
         } else {
-            Some(HashMap::new())
+            Some(Default::default())
         };
         // Set once a title check this tick finds TMDB unreachable (see the validation step).
         let mut tmdb_down = false;
@@ -2311,6 +2312,20 @@ impl AcquisitionEngine {
             if rec.status == OwnedStatus::Verified {
                 continue;
             }
+            // A release whose corrections row does not decode is corrected in a way DMM cannot
+            // read, so no check of it may judge it by its names: it is left as it is, and checked
+            // once its row reads again. A dead or stuck copy of it was reaped above, as any is.
+            if corrections
+                .as_ref()
+                .is_some_and(|c| c.unreadable.contains(&hash.to_ascii_lowercase()))
+            {
+                debug!(
+                    "observe: tmdb {} — the corrections of {} cannot be read; leaving it as it is",
+                    req.tmdb_id,
+                    hash.get(..8).unwrap_or(hash)
+                );
+                continue;
+            }
             // A lapsed copy added directly that `acquire` added back while it was settled, which
             // the debrid service already holds whole, has nothing left to show: it is settled at
             // once, so a lookup of its file list that fails cannot delete it. The checks below
@@ -2336,6 +2351,7 @@ impl AcquisitionEngine {
                 continue;
             };
             let corrected: &[Correction] = corrections
+                .by_hash
                 .get(&hash.to_ascii_lowercase())
                 .map(Vec::as_slice)
                 .unwrap_or_default();
@@ -11651,12 +11667,12 @@ mod tests {
         }
     }
 
-    /// Decision 7: when the corrections cannot be read, the title is not searched for in this run,
-    /// and nothing is added.
+    /// Decision 7: when the corrections table cannot be read, the title is not searched for in
+    /// this run, and nothing is added.
     #[tokio::test]
     async fn a_correction_read_that_fails_skips_the_search() {
         let st = store();
-        st.put_raw_row("corrections", "hbad", b"not a correction");
+        st.make_corrections_table_unreadable();
         let (eng, scraper) = engine_offering_h1(&st);
         assert_eq!(
             eng.acquire(req()).await,
@@ -11664,6 +11680,34 @@ mod tests {
         );
         assert_eq!(scraper.call_count(), 0, "no search");
         assert!(st.get_torrent("h1".into()).await.is_none());
+    }
+
+    /// Ruling 9: a release whose corrections row does not decode is refused for any title, a film
+    /// or an episode, as a release corrected away from the whole of it is, and the search still
+    /// takes another release.
+    #[tokio::test]
+    async fn a_search_leaves_out_a_release_whose_corrections_row_does_not_decode() {
+        for request in [req(), show_req()] {
+            let st = store();
+            st.put_raw_row("corrections", "h1", b"not a correction");
+            let eng = engine(
+                provider_adding("downloaded", "h2"),
+                Arc::new(MockScraper {
+                    candidates: vec![cand("h1", true), cand("h2", true)],
+                    ..Default::default()
+                }),
+                Arc::new(OkValidator(true)),
+                Arc::new(CannedProber(Ok(vec![]))),
+                st.clone(),
+            );
+            assert_eq!(
+                eng.acquire(request.clone()).await,
+                AcquireOutcome::Pending("h2".into()),
+                "{:?}",
+                request.kind
+            );
+            assert!(st.get_torrent("h1".into()).await.is_none());
+        }
     }
 
     #[tokio::test]
@@ -12914,15 +12958,15 @@ mod tests {
         assert!(provider.deleted.lock().unwrap().is_empty());
     }
 
-    /// Decision 7 in `observe`: when the corrections cannot be read, a copy still being checked
-    /// waits for the next tick: nothing of it is checked, probed or deleted.
+    /// Decision 7 in `observe`: when the corrections table cannot be read, a copy still being
+    /// checked waits for the next tick: nothing of it is checked, probed or deleted.
     #[tokio::test]
     async fn a_copy_being_checked_waits_while_the_corrections_cannot_be_read() {
         let st = store();
         st.put_torrent("hcor".into(), spectre_fetched_pending())
             .await
             .unwrap();
-        st.put_raw_row("corrections", "hbad", b"not a correction");
+        st.make_corrections_table_unreadable();
         let provider = listing_of_copy("hcor", &[(SKYFALL_FILE, SKYFALL_BYTES)]);
         let validator = Arc::new(NeverMatches::default());
         let prober = Arc::new(RecordingProber::default());
@@ -12942,6 +12986,62 @@ mod tests {
         assert_eq!(
             st.get_torrent("hcor".into()).await.map(|r| r.status),
             Some(OwnedStatus::Pending)
+        );
+    }
+
+    /// Ruling 9 in `observe`: a copy still being checked whose release's corrections row does
+    /// not decode is left as it is, `Pending`: nothing of it is checked by its name, and nothing
+    /// is deleted or blacklisted. Another copy is checked by its correction and settled in the
+    /// same runs.
+    #[tokio::test]
+    async fn a_copy_whose_corrections_row_does_not_decode_is_left_as_it_is() {
+        let st = store();
+        for hash in ["hbroken", "hcor"] {
+            st.put_torrent(hash.into(), spectre_fetched_pending())
+                .await
+                .unwrap();
+        }
+        st.put_corrections("hcor".into(), vec![skyfall_corrected_to_spectre()])
+            .await
+            .unwrap();
+        st.put_raw_row("corrections", "hbroken", b"not a correction");
+        let files = [(SKYFALL_FILE, SKYFALL_BYTES)];
+        let broken = copy_at_the_service("hbroken", &files, true);
+        let corrected = copy_at_the_service("hcor", &files, true);
+        let provider = Arc::new(MockProvider {
+            torrents: [broken.torrents.clone(), corrected.torrents.clone()].concat(),
+            torrent_info_by_id: [broken.torrent_info, corrected.torrent_info.clone()]
+                .into_iter()
+                .flatten()
+                .map(|info| (info.id.clone(), info))
+                .collect(),
+            ..corrected
+        });
+        let validator = Arc::new(NeverMatches::default());
+        let prober = Arc::new(RecordingProber::default());
+        let eng = engine(
+            provider.clone(),
+            Arc::new(MockScraper::default()),
+            validator.clone(),
+            prober.clone(),
+            st.clone(),
+        );
+        for _ in 0..2 {
+            eng.observe(&provider.torrents).await;
+        }
+        assert_eq!(validator.asked(), 0, "no name was checked");
+        assert!(provider.deleted.lock().unwrap().is_empty());
+        assert!(
+            !st.is_blacklisted(MediaKind::Movie, SPECTRE, "hbroken".into())
+                .await
+        );
+        assert_eq!(
+            st.get_torrent("hbroken".into()).await.map(|r| r.status),
+            Some(OwnedStatus::Pending)
+        );
+        assert_eq!(
+            st.get_torrent("hcor".into()).await.map(|r| r.status),
+            Some(OwnedStatus::Verified)
         );
     }
 

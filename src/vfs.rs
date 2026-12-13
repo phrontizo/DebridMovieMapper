@@ -698,6 +698,14 @@ pub struct ShownTorrent {
     pub fallback: MediaMetadata,
 }
 
+impl ShownTorrent {
+    /// Whether the tree would show it by its fallback: none of its listed video files is placed on
+    /// a title it holds or beside one, so it is shown whole, each file under its own name.
+    pub fn shown_by_fallback(&self) -> bool {
+        PlacedTorrent::new(self).largest_placed_title.is_none()
+    }
+}
+
 pub struct DebridVfs {
     pub root: VfsNode,
     pub timestamps: HashMap<String, SystemTime>,
@@ -4453,6 +4461,35 @@ mod tests {
         for names in BOTH_NAMINGS {
             assert_eq!(served(&slots, names), ["h_e03", "h_e04"], "{names:?}");
         }
+    }
+
+    /// A torrent is shown by its fallback while none of its listed video files is placed on a
+    /// title it holds or beside one: with nothing placed, with its files placed on nothing, and
+    /// with its only placed file no longer listed. One file placed on its title, or beside it, is
+    /// enough to show it under that title.
+    #[test]
+    fn a_torrent_is_shown_by_its_fallback_while_no_listed_file_is_placed_on_a_title() {
+        use crate::torrents::fixtures::{beside, unplaced};
+        const FILE: &str = "Show.S01E05.mkv";
+        let shown = |titles, files| placed_torrent(titles, files);
+        assert!(shown(vec![], vec![]).shown_by_fallback());
+        assert!(shown(vec![breaking_bad()], vec![unplaced(FILE, GB)]).shown_by_fallback());
+        let mut gone = shown(
+            vec![breaking_bad()],
+            vec![episode_file(FILE, GB, 1396, &[(1, 5)])],
+        );
+        gone.info.files[0].path = "Other.mkv".into();
+        assert!(gone.shown_by_fallback());
+        assert!(!shown(
+            vec![breaking_bad()],
+            vec![episode_file(FILE, GB, 1396, &[(1, 5)])]
+        )
+        .shown_by_fallback());
+        assert!(!shown(
+            vec![breaking_bad()],
+            vec![beside(FILE, GB, MediaKind::Series, 1396)]
+        )
+        .shown_by_fallback());
     }
 
     #[test]

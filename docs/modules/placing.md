@@ -19,6 +19,7 @@ A torrent that is one group is searched inside a `tmdb_client::track_search_fail
 A correction is what a person said one file of a release is (`corrections.md`), and the rules here are those of the re-match design, `docs/superpowers/specs/2026-12-13-re-match-design.md`.
 Each correction finds its file in the listing through `corrections::by_listed_path`, which pairs the whole listing: the file at the correction's path, else one of its name and size at the closest path.
 A corrected file is placed as its correction says before anything else is read (rule 6).
+The scan does not call `place_torrent` for a release whose corrections row does not decode, so none of its files is placed by its name (`tasks.md`).
 Its name, the fetch request and what `known` holds of it are not read, and TMDB is not asked about it.
 It keeps the quality `known` holds of it, since the quality is the file's whatever it is a copy of.
 The torrent holds the title the correction names as the correction stores it, with its IMDB id and languages (rule 4), ahead of the record's own titles and those a search found.

@@ -2056,8 +2056,8 @@ fn ordering_prefs(
 }
 
 /// The releases a person corrected away from the title `media` `tmdb_id`, by lowercased hash (rule
-/// 20 of the re-match design). A read that fails defers: one row that does not decode fails every
-/// title's read, so nothing is staged until the corrections can be read.
+/// 20 of the re-match design), with every release whose corrections row does not decode. A read
+/// that fails as a whole defers, so nothing is staged until the table can be read.
 async fn corrected_away_from(
     app: &UpgradePass<'_>,
     media: MediaKind,
@@ -2068,7 +2068,7 @@ async fn corrected_away_from(
         .await
         .map_err(|e| {
             warn!(
-                "upgrade: tmdb {tmdb_id} — the corrections could not be read ({e}); no title is searched for until they can be"
+                "upgrade: tmdb {tmdb_id} — the corrections table could not be read ({e}); no title is searched for until it can be"
             );
             UpgradeSkip::Deferred("the corrections could not be read".into())
         })
@@ -22987,17 +22987,62 @@ mod tests {
         );
     }
 
-    /// Decision 7: when the corrections cannot be read, the film's upgrade is put off to a later
-    /// tick and nothing is staged.
+    /// Decision 7: when the corrections table cannot be read, the film's upgrade is put off to a
+    /// later tick and nothing is staged.
     #[tokio::test]
     async fn a_correction_read_that_fails_defers_the_film_s_upgrade() {
         let store = mem_store().await;
         let hold = hold_the_film(&store).await;
-        store.put_raw_row("corrections", "hbad", b"not a correction");
+        store.make_corrections_table_unreadable();
         let (res, added) =
             film_upgrade_with_the_remux_on_offer(&store, &hold, TitleCheck::Match).await;
         assert!(matches!(res, Err(UpgradeSkip::Deferred(_))), "{res:?}");
         assert!(added.is_empty(), "never staged: {added:?}");
+    }
+
+    /// Ruling 9: a better release whose corrections row does not decode is not staged for the
+    /// film, as a release corrected away from it is not, and the next better release is staged
+    /// and adopted.
+    #[tokio::test]
+    async fn a_release_whose_corrections_row_does_not_decode_is_not_staged() {
+        let store = mem_store().await;
+        let hold = hold_the_film(&store).await;
+        store.put_raw_row("corrections", "hbad", b"not a correction");
+        let added = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            added: added.clone(),
+            ..staging_mock(vec![hold_torrent()], remux_info())
+        });
+        let app = app_with_validator(
+            Arc::new(MockScraper {
+                candidates: vec![
+                    RawCandidate {
+                        info_hash: "hbad".into(),
+                        ..remux_candidate()
+                    },
+                    remux_candidate(),
+                ],
+                ..Default::default()
+            }),
+            provider,
+            store.clone(),
+            passing_prober(),
+            Arc::new(FixedValidator(TitleCheck::Match)),
+        );
+        let res = try_upgrade_movie(
+            &UpgradePass::new(&app),
+            27205,
+            &["hold".to_string()],
+            &hold,
+            Duration::from_secs(0),
+        )
+        .await;
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(*added.lock().unwrap(), vec!["hnew".to_string()]);
+        assert_eq!(
+            store.get_selection(movie_slot(27205)).await.unwrap().hash,
+            "hnew"
+        );
     }
 
     /// Rule 16 and decision 8: a staged release whose corrections place its file on the film
@@ -23451,13 +23496,13 @@ mod tests {
         }
     }
 
-    /// Decision 7 at consolidation: when the corrections cannot be read, nothing is staged and
-    /// the show is put off to a later tick.
+    /// Decision 7 at consolidation: when the corrections table cannot be read, nothing is staged
+    /// and the show is put off to a later tick.
     #[tokio::test]
     async fn consolidation_defers_when_the_corrections_cannot_be_read() {
         let store = mem_store().await;
         seed_two_scattered_episodes(&store).await;
-        store.put_raw_row("corrections", "hbad", b"not a correction");
+        store.make_corrections_table_unreadable();
         let added = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
             torrents: show_listing(),
@@ -23495,15 +23540,13 @@ mod tests {
         }
     }
 
-    /// Decision 7 in the correction of a pack above the ceiling: when the corrections cannot be
-    /// read, nothing is staged and the pack is put off to a later tick.
+    /// Decision 7 in the correction of a pack above the ceiling: when the corrections table
+    /// cannot be read, nothing is staged and the pack is put off to a later tick.
     #[tokio::test]
     async fn pack_correction_defers_when_the_corrections_cannot_be_read() {
         let mut h = show_harness_pack_2160_with_1080_candidate().await;
         h.set_allow_downgrade(true);
-        h.app
-            .store
-            .put_raw_row("corrections", "hbad", b"not a correction");
+        h.app.store.make_corrections_table_unreadable();
         let owned = vec![(
             h.pack_hash.clone(),
             h.app.store.get_owned(h.pack_hash.clone()).await.unwrap(),
@@ -23590,8 +23633,8 @@ mod tests {
         assert_eq!(slot_hash(&f.store, 1).await, "s1");
     }
 
-    /// Decision 7 in phase (1): when the corrections cannot be read, nothing is staged and the
-    /// show visit is put off to a later tick.
+    /// Decision 7 in phase (1): when the corrections table cannot be read, nothing is staged and
+    /// the show visit is put off to a later tick.
     #[tokio::test]
     async fn an_episode_s_upgrade_defers_when_the_corrections_cannot_be_read() {
         let f = pack_fixture(
@@ -23603,8 +23646,7 @@ mod tests {
             false,
         )
         .await;
-        f.store
-            .put_raw_row("corrections", "hbad", b"not a correction");
+        f.store.make_corrections_table_unreadable();
         let pass = upgrade_show_episodes_and_packs(
             &UpgradePass::new(&f.app),
             SHOW_TMDB,
@@ -23617,8 +23659,8 @@ mod tests {
         assert_eq!(slot_hash(&f.store, 1).await, "s1");
     }
 
-    /// Decision 7 in phase (2): when the corrections cannot be read, no single is staged from a
-    /// pack and the show visit is put off to a later tick.
+    /// Decision 7 in phase (2): when the corrections table cannot be read, no single is staged
+    /// from a pack and the show visit is put off to a later tick.
     #[tokio::test]
     async fn a_pack_split_defers_when_the_corrections_cannot_be_read() {
         let f = pack_fixture(
@@ -23644,8 +23686,7 @@ mod tests {
             .put_torrent(PACK.into(), pack.clone())
             .await
             .unwrap();
-        f.store
-            .put_raw_row("corrections", "hbad", b"not a correction");
+        f.store.make_corrections_table_unreadable();
         let pass = upgrade_show_episodes_and_packs(
             &UpgradePass::new(&f.app),
             SHOW_TMDB,

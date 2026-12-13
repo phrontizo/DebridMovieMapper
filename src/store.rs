@@ -1,4 +1,4 @@
-use crate::corrections::{Away, Correction};
+use crate::corrections::{AllCorrections, Away, Correction};
 use crate::error::AppError;
 use crate::fetch_pacing::FetchMiss;
 use crate::rd_client::TorrentInfo;
@@ -3695,8 +3695,8 @@ impl Store {
     // ── corrections (`corrections`) ───────────────────────────────────────────
 
     /// The corrections of the release `hash`; none when it has none. A row that does not decode
-    /// fails the call, so nothing places a corrected file by its name because its correction could
-    /// not be read. The error names the release by the first eight characters of its hash.
+    /// fails the call, so no correction is made or removed on a release whose corrections cannot be
+    /// read. The error names the release by the first eight characters of its hash.
     pub async fn corrections_of(&self, hash: String) -> Result<Vec<Correction>, AppError> {
         let key = hash.to_ascii_lowercase();
         let db = self.db.clone();
@@ -3712,20 +3712,27 @@ impl Store {
         Self::flatten_join_app(result)
     }
 
-    /// Every release's corrections, by its lowercased hash. A read that fails, or a row that does
-    /// not decode, fails the call (see [`Self::corrections_of`]).
-    pub async fn try_all_corrections(&self) -> Result<HashMap<String, Vec<Correction>>, AppError> {
+    /// Every release's corrections, by its lowercased hash. A row that does not decode fails its
+    /// own release and no other: its hash goes into `unreadable`
+    /// ([`crate::corrections::AllCorrections`]). A read that fails as a whole, the table that
+    /// cannot be opened or a transaction that fails, fails the call.
+    pub async fn try_all_corrections(&self) -> Result<AllCorrections, AppError> {
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<_, AppError> {
             let txn = db.begin_read().map_err(db_err)?;
             let table = txn.open_table(CORRECTIONS_TABLE).map_err(db_err)?;
-            let mut out = HashMap::new();
+            let mut out = AllCorrections::default();
             for row in table.iter().map_err(db_err)? {
                 let (k, v) = row.map_err(db_err)?;
-                out.insert(
-                    k.value().to_string(),
-                    decode_corrections(k.value(), v.value())?,
-                );
+                let hash = k.value().to_string();
+                match decode_corrections(&hash, v.value()) {
+                    Ok(corrections) => {
+                        out.by_hash.insert(hash, corrections);
+                    }
+                    Err(_) => {
+                        out.unreadable.insert(hash);
+                    }
+                }
             }
             Ok(out)
         })
@@ -3735,20 +3742,24 @@ impl Store {
 
     /// Rule 20: every release whose corrections moved a file away from the title `kind`
     /// `tmdb_id`, by its lowercased hash, with what they moved away
-    /// ([`crate::corrections::away_from`]). Read beside [`Self::blacklisted_hashes_for`]; it fails
-    /// as [`Self::try_all_corrections`] does.
+    /// ([`crate::corrections::away_from`]), and every release whose row does not decode as
+    /// [`Away::Whole`], whatever the title: what its corrections say cannot be read, so it is taken
+    /// for none. Read beside [`Self::blacklisted_hashes_for`]; it fails as
+    /// [`Self::try_all_corrections`] does.
     pub async fn corrected_away_from(
         &self,
         kind: crate::scraper::MediaKind,
         tmdb_id: u64,
     ) -> Result<HashMap<String, Away>, AppError> {
-        Ok(self
-            .try_all_corrections()
-            .await?
+        let all = self.try_all_corrections().await?;
+        let unreadable = all.unreadable.into_iter().map(|hash| (hash, Away::Whole));
+        Ok(all
+            .by_hash
             .into_iter()
             .filter_map(|(hash, corrections)| {
                 crate::corrections::away_from(&corrections, kind, tmdb_id).map(|away| (hash, away))
             })
+            .chain(unreadable)
             .collect())
     }
 
@@ -4536,6 +4547,28 @@ impl Store {
             .unwrap()
             .insert("x", b"not a time".as_slice())
             .unwrap();
+        txn.commit().unwrap();
+    }
+
+    /// Test helper: replace the `corrections` table with one of another value type, so no reader
+    /// can open it and every read of the corrections fails as a whole.
+    #[cfg(test)]
+    pub(crate) fn make_corrections_table_unreadable(&self) {
+        let txn = self.db.begin_write().unwrap();
+        txn.delete_table(CORRECTIONS_TABLE).unwrap();
+        let other: TableDefinition<&str, u64> = TableDefinition::new("corrections");
+        txn.open_table(other).unwrap().insert("x", 1).unwrap();
+        txn.commit().unwrap();
+    }
+
+    /// Test helper: undo [`Self::make_corrections_table_unreadable`], leaving an empty
+    /// `corrections` table: the rows it held before are gone.
+    #[cfg(test)]
+    pub(crate) fn make_corrections_table_readable(&self) {
+        let txn = self.db.begin_write().unwrap();
+        let other: TableDefinition<&str, u64> = TableDefinition::new("corrections");
+        txn.delete_table(other).unwrap();
+        txn.open_table(CORRECTIONS_TABLE).unwrap();
         txn.commit().unwrap();
     }
 
@@ -12995,7 +13028,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            st.try_all_corrections().await.unwrap(),
+            st.try_all_corrections().await.unwrap().by_hash,
             HashMap::from([("aaaa".to_string(), pilot)])
         );
     }
@@ -13012,7 +13045,7 @@ mod tests {
         st.put_corrections("aaaa".into(), vec![]).await.unwrap();
         assert_eq!(st.corrections_of("aaaa".into()).await.unwrap(), vec![]);
         assert_eq!(
-            st.try_all_corrections().await.unwrap(),
+            st.try_all_corrections().await.unwrap().by_hash,
             HashMap::from([("bbbb".to_string(), pilot)])
         );
         let txn = st.db.begin_read().unwrap();
@@ -13020,11 +13053,15 @@ mod tests {
         assert!(table.get("aaaa").unwrap().is_none(), "the row is gone");
     }
 
-    /// Decision 1: a row that does not decode fails every read that would take it in, so nothing
-    /// places a corrected file by its name because its correction could not be read. Another
-    /// release's row still reads.
+    /// Decision 1 as ruling 9 narrowed it: a row that does not decode fails its own release and no
+    /// other. Reading that release alone fails, and the error names it by eight characters of its
+    /// hash. Reading every release gives the good row's corrections and puts the bad release among
+    /// the unreadable ones, and `corrected_away_from` refuses that release for any film and any show,
+    /// beside what the good row refuses.
     #[tokio::test]
-    async fn a_corrections_row_that_does_not_decode_fails_the_reads() {
+    async fn a_corrections_row_that_does_not_decode_fails_its_own_release() {
+        use crate::corrections::Away;
+        use crate::scraper::MediaKind;
         let st = Store::in_memory();
         let (skyfall, _) = two_corrections();
         st.put_corrections("aaaa".into(), skyfall.clone())
@@ -13042,12 +13079,52 @@ mod tests {
             err.contains("bbbbbbbb") && !err.contains("cccc"),
             "names the release by eight characters: {err}"
         );
+        assert_eq!(st.corrections_of("aaaa".into()).await.unwrap(), skyfall);
+
+        let all = st.try_all_corrections().await.unwrap();
+        assert_eq!(
+            all.by_hash,
+            HashMap::from([("aaaa".to_string(), skyfall.clone())])
+        );
+        assert_eq!(all.unreadable, ["bbbbbbbbcccc".to_string()].into());
+        assert!(all.has_any("bbbbbbbbcccc") && all.has_any("AAAA"));
+        assert!(!all.has_any("dddd"));
+
+        assert_eq!(
+            st.corrected_away_from(MediaKind::Movie, 37724)
+                .await
+                .unwrap(),
+            HashMap::from([
+                ("aaaa".to_string(), Away::Whole),
+                ("bbbbbbbbcccc".to_string(), Away::Whole),
+            ])
+        );
+        for (kind, tmdb_id) in [(MediaKind::Movie, 1), (MediaKind::Series, 1396)] {
+            assert_eq!(
+                st.corrected_away_from(kind, tmdb_id).await.unwrap(),
+                HashMap::from([("bbbbbbbbcccc".to_string(), Away::Whole)]),
+                "{kind:?} {tmdb_id}"
+            );
+        }
+    }
+
+    /// A read of the corrections that fails as a whole, the table that cannot be opened, fails
+    /// every read of them.
+    #[tokio::test]
+    async fn a_corrections_table_that_cannot_be_read_fails_every_read() {
+        let st = Store::in_memory();
+        let (skyfall, _) = two_corrections();
+        st.put_corrections("aaaa".into(), skyfall).await.unwrap();
+        st.make_corrections_table_unreadable();
         assert!(st.try_all_corrections().await.is_err());
         assert!(st
             .corrected_away_from(crate::scraper::MediaKind::Movie, 37724)
             .await
             .is_err());
-        assert_eq!(st.corrections_of("aaaa".into()).await.unwrap(), skyfall);
+        assert!(st.corrections_of("aaaa".into()).await.is_err());
+
+        st.make_corrections_table_readable();
+        assert_eq!(st.try_all_corrections().await.unwrap(), Default::default());
     }
 
     /// Rule 20: the releases whose corrections moved a file away from film 37724, and no other.
@@ -15341,7 +15418,7 @@ mod account_move_tests {
             .unwrap();
 
         assert_eq!(
-            store.try_all_corrections().await.unwrap(),
+            store.try_all_corrections().await.unwrap().by_hash,
             HashMap::from([("aaaa".to_string(), corrections)])
         );
     }

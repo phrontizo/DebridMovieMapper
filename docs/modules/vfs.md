@@ -16,6 +16,8 @@ A file whose name carries episode codes goes by the episodes it is placed on, a 
 A file placed on nothing and beside no title is shown with the title of its torrent's largest listed file placed on or beside a title: in the film's folder while that torrent serves it, or where a code-less file of the show goes (rule 19).
 A torrent none of whose listed files is placed on or beside a title is grouped and shown under its fallback, every video file read by name, as an unmatched torrent is.
 That includes a torrent whose record names only paths the listing no longer has, and one whose listed files are all placed on nothing.
+`ShownTorrent::shown_by_fallback` says whether a torrent would be shown so (`a_torrent_is_shown_by_its_fallback_while_no_listed_file_is_placed_on_a_title`).
+The scan reads it to leave out of the build a release that has corrections and would be shown by its fallback, under names a person said are wrong (`tasks.md`).
 In a torrent with a listed file placed on or beside a title, a listed file with no placement is not shown until the scan places it.
 The scan loop calls `build_corrected`, which is `build_placed` with the files a person corrected, each named by its torrent's hash in lower case and its listed path (`tasks.md`).
 A corrected file placed on episodes its name does not give goes by its placement alone (rule 14 of the design `docs/superpowers/specs/2026-12-13-re-match-design.md`): it is served in the season folder of its placement, under the canonical name of those episodes whatever `EPISODE_FILE_NAMES` says, and the selection gate reads every episode it is placed on.
