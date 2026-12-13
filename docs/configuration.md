@@ -123,7 +123,7 @@ The first start writes the record whatever it lacks, so after a start that lacke
   Titles added in the UI go first, and the rest wait for a later run.
 - `EPISODE_FILE_NAMES` (default: `canonical`) — how the VFS names episode files.
   `canonical` serves `Show (Year) - S01E02.mkv`, built from the episode the service reads the file as (see `docs/modules/vfs.md`), so Kodi, Jellyfin and Plex read the same episode; Kodi's default rules otherwise read more episodes out of an episode title such as `Inside the Episode S2 E1`.
-  `original` serves the torrents' own file names.
+  `original` serves the torrents' own file names, except an episode file someone corrected to an episode its name does not give: that one gets the `canonical` name, in the season folder of the episode it was corrected to, so the media server reads the corrected episode (rule 14 of `docs/superpowers/specs/2026-12-13-re-match-design.md`).
   A file the service can't number keeps its own name either way.
   Switching renames the library's episode files: every media server sees them as new files, and Kodi, which keys watched state by path, loses its watched marks unless it syncs them (for example through a Kodi add-on that syncs watched state).
   Parsed by `config::parse_episode_file_names` (anything else falls back to `canonical` with a warning).

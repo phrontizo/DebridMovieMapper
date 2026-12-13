@@ -13,6 +13,7 @@ The path must lie under the mount path as a whole path prefix, so `/media` cover
 The first folder below the mount is `Movies` (for a movie) or `Shows` (for an episode), and the next folder name must end in exactly ` [tmdbid-N]`, the form `vfs.rs` writes for an identified title.
 A name with text after the bracket, a non-digit in the id or no title before the suffix does not match.
 A show's file name goes through `vfs::parse_se_all`, so a double episode yields two items.
+A file a person corrected to another episode is served under a name that gives the corrected episode, under either episode naming (`vfs.md`), so a play of it counts for that episode (`titles_by_path_reads_the_corrected_episode_from_the_served_name`).
 When the path gives no mapping, the item falls back to Jellyfin's TMDB id (a movie's own, a series' for an episode) with its season and episode.
 An item with neither is left out.
 

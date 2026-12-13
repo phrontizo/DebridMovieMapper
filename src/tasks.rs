@@ -460,7 +460,9 @@ async fn start_scan_state(app: &AppState) -> ScanState {
         // Pre-populate the VFS from persisted data so the first scan's diff
         // only captures genuinely new/changed content, not the entire library.
         served_names = prepopulate_vfs(app, &shown).await;
-        info!("Pre-populated VFS with {} persisted entries", shown.len());
+        if served_names.is_some() {
+            info!("Pre-populated VFS with {} persisted entries", shown.len());
+        }
     }
     ScanState {
         served_names,
@@ -604,20 +606,27 @@ fn holds_no_file(node: &crate::vfs::VfsNode) -> bool {
     }
 }
 
-/// [`update_vfs`] for a scan tick, in the tick's naming. `tick_names` holds it once decided: the
-/// tick's first build decides it ([`tick_episode_names`] under `config`, the tick's snapshot) and
+/// [`update_vfs`] for a scan tick, in the tick's naming and with the tick's `corrections` (`None`
+/// when the tick could not read them). `tick_names` holds the naming once decided: the tick's
+/// first build decides it ([`tick_episode_names`] under `config`, the tick's snapshot) and
 /// every later build of the tick reuses it. Once the tree is built in it, that naming is the naming
 /// served, and a build that changes the naming served logs at info that the change has been
 /// applied. A build that fails leaves the naming served as it was, as it leaves the tree, and
 /// empties `tick_names`, so the tick's next build decides again with a fresh check for an idle
-/// library.
+/// library. Without the corrections nothing is built and the tree is left as it was, since a
+/// corrected file would be served under its own name (rule 14 of the re-match design).
 async fn update_tick_vfs(
     app: &AppState,
     state: &mut ScanState,
     config: &crate::config::Config,
     tick_names: &mut Option<crate::vfs::EpisodeNames>,
     current_data: &[ShownTorrent],
+    corrections: Option<&HashMap<String, Vec<crate::corrections::Correction>>>,
 ) {
+    let Some(corrections) = corrections else {
+        warn!("scan: the corrections could not be read; the tree is left as it was");
+        return;
+    };
     let names = match *tick_names {
         Some(names) => names,
         None => *tick_names.insert(tick_episode_names(app, state, config).await),
@@ -640,6 +649,7 @@ async fn update_tick_vfs(
             app.jellyfin_client.get(),
             &app.store,
             names,
+            corrections,
         )
         .await
     };
@@ -1488,7 +1498,15 @@ async fn scan_tick(
                 if !pending_db_writes.is_empty() {
                     flush_db_writes(store, &mut pending_db_writes).await;
                 }
-                update_tick_vfs(app, state, &config, &mut names, &current_data).await;
+                update_tick_vfs(
+                    app,
+                    state,
+                    &config,
+                    &mut names,
+                    &current_data,
+                    corrections.as_ref(),
+                )
+                .await;
                 return TickEnd::Shutdown;
             }
         } {
@@ -1574,11 +1592,27 @@ async fn scan_tick(
                         processed_new, new_total
                     );
                 }
-                update_tick_vfs(app, state, &config, &mut names, &current_data).await;
+                update_tick_vfs(
+                    app,
+                    state,
+                    &config,
+                    &mut names,
+                    &current_data,
+                    corrections.as_ref(),
+                )
+                .await;
             }
         }
     } else {
-        update_tick_vfs(app, state, &config, &mut names, &current_data).await;
+        update_tick_vfs(
+            app,
+            state,
+            &config,
+            &mut names,
+            &current_data,
+            corrections.as_ref(),
+        )
+        .await;
     }
     if switch_waits(&app.run_gate, "scan") {
         return TickEnd::Skipped;
@@ -1865,8 +1899,9 @@ async fn flush_db_writes(
 /// (`Store::served_episode_names`), else in the torrents' own names, which every version before
 /// `EPISODE_FILE_NAMES` served: when the naming changes, the diff of the scan that applies the
 /// change ([`tick_episode_names`]) then holds every renamed folder and Jellyfin is told about them.
-/// Returns the naming the tree is built in, or `None` when the build failed and the tree was left
-/// as it was.
+/// The corrected files are named as a scan names them, so a corrections read that fails builds
+/// nothing. Returns the naming the tree is built in, or `None` when nothing was built and the tree
+/// was left as it was.
 async fn prepopulate_vfs(
     app: &AppState,
     persisted_data: &[ShownTorrent],
@@ -1876,6 +1911,13 @@ async fn prepopulate_vfs(
         .served_episode_names()
         .await
         .unwrap_or(crate::vfs::EpisodeNames::Original);
+    let corrections = match app.store.try_all_corrections().await {
+        Ok(corrections) => corrections,
+        Err(e) => {
+            warn!("the corrections could not be read ({e}); the tree is left empty until a scan can read them");
+            return None;
+        }
+    };
     update_vfs(
         &app.vfs,
         persisted_data,
@@ -1883,6 +1925,7 @@ async fn prepopulate_vfs(
         None,
         &app.store,
         names,
+        &corrections,
     )
     .await
     .map(|_| names)
@@ -1905,14 +1948,16 @@ pub(crate) async fn empty_vfs(app: &AppState) {
         app.jellyfin_client.get(),
         &app.store,
         names,
+        &HashMap::new(),
     )
     .await;
 }
 
 /// Build the VFS from `current_data`, each torrent with its placements (less the torrents a repair
-/// hides), and swap it in, recording the episode naming it serves, and, when it changed, tell
-/// `jellyfin` (the client the caller took from the holder, if any) which files did. Returns the
-/// changes, or `None` when the build failed and the previous tree was kept.
+/// hides) and with the files `corrections` name ([`corrected_files`]), and swap it in, recording
+/// the episode naming it serves, and, when it changed, tell `jellyfin` (the client the caller took
+/// from the holder, if any) which files did. Returns the changes, or `None` when the build failed
+/// and the previous tree was kept.
 async fn update_vfs(
     vfs: &Arc<RwLock<DebridVfs>>,
     current_data: &[ShownTorrent],
@@ -1920,6 +1965,7 @@ async fn update_vfs(
     jellyfin: Option<Arc<crate::jellyfin_client::JellyfinClient>>,
     store: &Store,
     names: crate::vfs::EpisodeNames,
+    corrections: &HashMap<String, Vec<crate::corrections::Correction>>,
 ) -> Option<Vec<crate::vfs::VfsChange>> {
     let hidden_ids = repair_manager.hidden_torrent_ids().await;
     let filtered: Vec<ShownTorrent> = current_data
@@ -1927,6 +1973,7 @@ async fn update_vfs(
         .filter(|shown| !hidden_ids.contains(&shown.info.id))
         .cloned()
         .collect();
+    let corrected = corrected_files(&filtered, corrections);
     // SP3: resolve the live-selection map so build() shows the managed release per slot.
     let selection: crate::vfs::SelectionMap = store.all_selection().await.into_iter().collect();
     // Build the VFS off the async runtime: `build` is CPU-bound (groups + sorts + regex-matches every
@@ -1935,7 +1982,7 @@ async fn update_vfs(
     // the build — only the cheap diff+swap below is.) A panic in the build task is logged and this
     // update is skipped, keeping the previous VFS rather than tearing down the scan.
     let new_vfs = match tokio::task::spawn_blocking(move || {
-        DebridVfs::build_placed(filtered, &selection, names)
+        DebridVfs::build_corrected(filtered, &selection, names, &corrected)
     })
     .await
     {
@@ -1966,6 +2013,28 @@ async fn update_vfs(
         }
     }
     Some(changes)
+}
+
+/// The files of `torrents` a person corrected, each as its torrent's hash in lower case and its
+/// path in the listing, which the tree names by their placement (rule 14 of the re-match design).
+/// Each release's corrections are paired with its whole listing (`corrections::by_listed_path`), so
+/// a correction made under another debrid service's paths finds its file, and two files of one name
+/// and size each keep their own.
+fn corrected_files(
+    torrents: &[ShownTorrent],
+    corrections: &HashMap<String, Vec<crate::corrections::Correction>>,
+) -> std::collections::HashSet<(String, String)> {
+    let mut corrected = std::collections::HashSet::new();
+    for shown in torrents {
+        let hash = shown.info.hash.to_ascii_lowercase();
+        let Some(of_release) = corrections.get(&hash) else {
+            continue;
+        };
+        for path in crate::corrections::by_listed_path(of_release, &shown.info).into_keys() {
+            corrected.insert((hash.clone(), path));
+        }
+    }
+    corrected
 }
 
 // ── account mirror, dedup and the watchlist lifecycle ───────────────────────
@@ -17603,6 +17672,7 @@ mod scan_tick_tests {
                 None,
                 &state.store,
                 state.config.get().episode_file_names,
+                &HashMap::new(),
             )
             .await
             .expect("the tree is built")
@@ -18259,6 +18329,7 @@ mod scan_tick_tests {
             None,
             &store,
             Canonical,
+            &HashMap::new(),
         )
         .await;
         assert!(built.is_some());
@@ -21841,6 +21912,74 @@ mod scan_tick_tests {
         }
     }
 
+    /// Rule 14 of the re-match design: the scan builds the tree with the files the tick's
+    /// corrections name, each found in its torrent's listing as rule 3 finds it, so a corrected
+    /// episode is served under the name DMM writes though episode files keep their own names. A
+    /// tick that cannot read the corrections leaves the tree as it was, and does not serve that
+    /// file under its own name.
+    #[tokio::test]
+    async fn a_scan_serves_a_corrected_episode_under_the_name_dmm_writes() {
+        use crate::torrents::Placement;
+        const FILE: &str = "Some.Show.S01.720p/Some.Show.S01E05.720p.mkv";
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        store
+            .put_torrent(
+                "hshow".into(),
+                crate::torrents::fixtures::added_directly(
+                    vec![crate::torrents::fixtures::show(11, "Some Show", "2019")],
+                    vec![crate::torrents::fixtures::episode_file(
+                        FILE,
+                        GB,
+                        11,
+                        &[(1, 6)],
+                    )],
+                ),
+            )
+            .await
+            .unwrap();
+        // Corrected under Real-Debrid's path, which holds no torrent folder.
+        store
+            .put_corrections(
+                "hshow".into(),
+                vec![crate::corrections::fixtures::correction(
+                    "Some.Show.S01E05.720p.mkv",
+                    GB,
+                    Placement::Episodes {
+                        tmdb_id: 11,
+                        episodes: vec![(1, 5)],
+                    },
+                    Placement::Episodes {
+                        tmdb_id: 11,
+                        episodes: vec![(1, 6)],
+                    },
+                )],
+            )
+            .await
+            .unwrap();
+        store.put_raw_row("corrections", "hbroken0", b"not a correction");
+        let tmdb = LoopbackTmdb::knowing(&[SOME_SHOW]).await;
+        let listing = listing_of(&[named("tshow", "hshow", "Some.Show.S01.720p", &[(FILE, GB)])]);
+        let app = scanning(&store, listing, &tmdb).await;
+        save_episode_names(&app, crate::vfs::EpisodeNames::Original);
+        let mut state = ScanState::new(HashMap::new());
+
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+
+        assert_eq!(folders(&app, "Shows").await, Vec::<String>::new());
+
+        store
+            .put_corrections("hbroken0".into(), Vec::new())
+            .await
+            .unwrap();
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+
+        assert_eq!(
+            served_season_01(&app).await,
+            ["Some Show (2019) - S01E06.mkv"]
+        );
+    }
+
     /// The hash of a release whose correction waits for a file's size.
     const WAITING: &str = "a1b2c3d4e5f6";
 
@@ -22104,6 +22243,36 @@ mod scan_tick_tests {
         done(scan_tick(&restarted, &mut state, &mut shutdown).await);
         assert_eq!(restarted.vfs.read().await.root, built);
         assert!(tmdb.searches().is_empty(), "{:?}", tmdb.searches());
+    }
+
+    /// A start that cannot read the corrections builds no tree, as a scan tick builds none then,
+    /// so it neither says it pre-populated the tree nor takes a naming as served.
+    #[tokio::test]
+    async fn a_start_that_cannot_read_the_corrections_leaves_the_tree_empty() {
+        let store = Store::in_memory();
+        let pack = named(
+            "tpack",
+            "hpack",
+            "Some.Show.S01.720p",
+            &[("Some.Show.S01.720p/Some.Show.S01E01.720p.mkv", GB)],
+        );
+        store.put_infos(vec![("tpack".into(), pack)]).await.unwrap();
+        store.put_raw_row("corrections", "hbroken0", b"not a correction");
+        let app = app(
+            store.clone(),
+            Arc::new(MockProvider::default()),
+            None,
+            false,
+        )
+        .await;
+
+        let (state, logs) =
+            crate::test_log::capture_async(tracing::Level::INFO, start_scan_state(&app)).await;
+
+        assert_eq!(state.served_names, None);
+        assert!(holds_no_file(&app.vfs.read().await.root));
+        assert!(logs.contains("the corrections could not be read"), "{logs}");
+        assert!(!logs.contains("Pre-populated VFS"), "{logs}");
     }
 
     /// A listing that is `first` until `after()` returns, then `then`, with each torrent's file

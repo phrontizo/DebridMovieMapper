@@ -762,11 +762,32 @@ impl DebridVfs {
 
     /// Build the tree from the provider listing's torrents with their placements and the managed
     /// `selection`, naming episode files as `names` says (rules 17 to 19 of the design
-    /// `docs/superpowers/specs/2026-12-08-torrent-holds-files-design.md`).
+    /// `docs/superpowers/specs/2026-12-08-torrent-holds-files-design.md`). No file is taken as
+    /// corrected ([`DebridVfs::build_corrected`]).
     pub fn build_placed(
         torrents: Vec<ShownTorrent>,
         selection: &SelectionMap,
         names: EpisodeNames,
+    ) -> Self {
+        Self::build_corrected(
+            torrents,
+            selection,
+            names,
+            &std::collections::HashSet::new(),
+        )
+    }
+
+    /// [`DebridVfs::build_placed`], with the files a person corrected, each as its torrent's hash
+    /// in lower case and its path in the listing (rule 14 of the re-match design). A corrected file
+    /// placed on episodes its name does not give is served in the season folder of its placement,
+    /// under the name DMM writes for those episodes, whatever `names` says, and the selection gate
+    /// reads every episode it is placed on. Any other corrected file is served as its placement
+    /// has it, as an uncorrected one is.
+    pub fn build_corrected(
+        torrents: Vec<ShownTorrent>,
+        selection: &SelectionMap,
+        names: EpisodeNames,
+        corrected: &std::collections::HashSet<(String, String)>,
     ) -> Self {
         let mut movies_nodes = BTreeMap::new();
         let mut shows_nodes = BTreeMap::new();
@@ -1027,6 +1048,7 @@ impl DebridVfs {
                             show_max_ts = torrent_ts;
                         }
                         note_link_count_mismatch(torrent);
+                        let lower_hash = torrent.hash.to_ascii_lowercase();
                         // The episodes the code-less files of a torrent shown by its fallback name,
                         // as the acquisition engine maps (and slots) them: built on the first
                         // code-less file the selection gate or a canonical name needs it for.
@@ -1037,14 +1059,31 @@ impl DebridVfs {
                             // gate and the season-folder placement below (the regex match is not
                             // free).
                             let codes = parse_se_all(filename);
+                            // A file a person corrected to episodes its name does not give goes by
+                            // its placement alone: the season folder, the selection gate and the
+                            // name DMM writes all read the episodes it is placed on, whatever
+                            // `names` says (rule 14 of the re-match design).
+                            let renumbered = match placement {
+                                Some(Placement::Episodes { episodes, .. })
+                                    if !corrected.is_empty() =>
+                                {
+                                    !same_episodes(&codes, episodes)
+                                        && corrected
+                                            .contains(&(lower_hash.clone(), file.path.clone()))
+                                }
+                                _ => false,
+                            };
                             // The episode a code-less file maps to, for the selection gate and a
                             // canonical name. A placed file goes by its placement (rule 18): a
                             // file whose name carries codes by the episodes it is placed on, which
-                            // rule 12 takes from those codes, a code-less file by the one episode
-                            // it was mapped to, and a file beside the show or placed on nothing by
-                            // neither, so it goes where a code-less file goes.
+                            // rule 12 takes from those codes, a renumbered file by every episode
+                            // it is placed on, a code-less file by the one episode it was mapped
+                            // to, and a file beside the show or placed on nothing by neither, so
+                            // it goes where a code-less file goes.
                             let (codes, mapped) = match placement {
-                                Some(Placement::Episodes { episodes, .. }) if !codes.is_empty() => {
+                                Some(Placement::Episodes { episodes, .. })
+                                    if !codes.is_empty() || renumbered =>
+                                {
                                     (episodes.clone(), None)
                                 }
                                 Some(Placement::Episodes { episodes, .. }) => {
@@ -1123,10 +1162,16 @@ impl DebridVfs {
                                 .map(|(s, _)| s)
                                 .unwrap_or_else(|| season_of_codeless_file(&file.path, filename));
 
-                            // The name the file is served under: its own, or, under canonical names,
-                            // one built from the episodes it is placed under (a code-less file's
-                            // mapped episode counts only in the season folder it lands in).
-                            let canonical = match names {
+                            // The name the file is served under: its own, or, under canonical names
+                            // and for a renumbered file, one built from the episodes it is placed
+                            // under (a code-less file's mapped episode counts only in the season
+                            // folder it lands in).
+                            let naming = if renumbered {
+                                EpisodeNames::Canonical
+                            } else {
+                                names
+                            };
+                            let canonical = match naming {
                                 EpisodeNames::Original => None,
                                 EpisodeNames::Canonical => {
                                     let mapped_here: Vec<(u32, u32)> =
@@ -1659,6 +1704,18 @@ fn tagged_quality(path: &str) -> (u16, i64) {
         }
     }
     (resolution.unwrap_or(0), tier.unwrap_or(0))
+}
+
+/// Whether the episode codes a file's name gives, `given`, are the episodes it is placed on,
+/// whatever their order.
+fn same_episodes(given: &[(u32, u32)], placed: &[(u32, u32)]) -> bool {
+    let sorted = |episodes: &[(u32, u32)]| {
+        let mut episodes = episodes.to_vec();
+        episodes.sort_unstable();
+        episodes.dedup();
+        episodes
+    };
+    sorted(given) == sorted(placed)
 }
 
 /// An episode code in a show's title (`Show S1E1`), as a player's first matching rule would read
@@ -4136,6 +4193,265 @@ mod tests {
                 let (_, locator) = media_file(&vfs.root, &format!("{season}/{name}"));
                 assert_eq!(locator.file_path, path, "{names:?}");
             }
+        }
+    }
+
+    /// Both episode namings, for a rule that holds whatever `EPISODE_FILE_NAMES` says.
+    const BOTH_NAMINGS: [EpisodeNames; 2] = [EpisodeNames::Original, EpisodeNames::Canonical];
+
+    const BREAKING_BAD: &str = "Shows/Breaking Bad [tmdbid-1396]";
+
+    /// The torrent `fix`, listed with the hash `H_FIX` in capitals as a debrid service may list
+    /// it, holding `files` under `titles`, each of a gigabyte.
+    fn placed_torrent(
+        titles: Vec<crate::torrents::HeldTitle>,
+        files: Vec<crate::torrents::FileRecord>,
+    ) -> ShownTorrent {
+        let listed: Vec<(&str, u64)> = files.iter().map(|f| (f.path.as_str(), f.bytes)).collect();
+        ShownTorrent {
+            info: torrent_of("fix", "H_FIX", &listed),
+            placed: Placed { titles, files },
+            fallback: named_from_the_torrent("Fix", MediaType::Show),
+        }
+    }
+
+    /// The files at `paths` of [`placed_torrent`]'s torrent, marked as corrected.
+    fn corrected(paths: &[&str]) -> std::collections::HashSet<(String, String)> {
+        paths
+            .iter()
+            .map(|path| ("h_fix".to_string(), path.to_string()))
+            .collect()
+    }
+
+    fn breaking_bad() -> crate::torrents::HeldTitle {
+        show(1396, "Breaking Bad", "2008")
+    }
+
+    /// Rule 14 of the re-match design: a file a person corrected to another episode than its name
+    /// gives is served under the name DMM writes for its placement, whatever the naming. A
+    /// corrected file whose name gives the episode it is placed on is served as any other file,
+    /// and so is the first file when it is not marked as corrected.
+    #[test]
+    fn a_corrected_episode_is_served_under_the_name_dmm_writes() {
+        const RENUMBERED: &str = "Show.S01E05.mkv";
+        const SAME: &str = "Show.S01E07.mkv";
+        let torrent = || {
+            placed_torrent(
+                vec![breaking_bad()],
+                vec![
+                    episode_file(RENUMBERED, GB, 1396, &[(1, 6)]),
+                    episode_file(SAME, GB, 1396, &[(1, 7)]),
+                ],
+            )
+        };
+        let season = format!("{BREAKING_BAD}/Season 01");
+        for (names, same_served_as) in [
+            (EpisodeNames::Original, SAME),
+            (EpisodeNames::Canonical, "Breaking Bad (2008) - S01E07.mkv"),
+        ] {
+            let vfs = DebridVfs::build_corrected(
+                vec![torrent()],
+                &SelectionMap::new(),
+                names,
+                &corrected(&[RENUMBERED, SAME]),
+            );
+            assert_eq!(names_in(&vfs, BREAKING_BAD), ["Season 01", "tvshow.nfo"]);
+            assert_eq!(
+                names_in(&vfs, &season),
+                ["Breaking Bad (2008) - S01E06.mkv", same_served_as],
+                "{names:?}"
+            );
+            let (_, locator) = media_file(
+                &vfs.root,
+                &format!("{season}/Breaking Bad (2008) - S01E06.mkv"),
+            );
+            assert_eq!(locator.file_path, RENUMBERED, "{names:?}");
+        }
+        let vfs = DebridVfs::build_corrected(
+            vec![torrent()],
+            &SelectionMap::new(),
+            EpisodeNames::Original,
+            &corrected(&[]),
+        );
+        assert_eq!(names_in(&vfs, &season), [RENUMBERED, SAME]);
+    }
+
+    /// Rule 14 of the re-match design: a corrected file whose name gives no episode goes in the
+    /// season folder of its placement, under the name DMM writes, and not in the season its path
+    /// would give.
+    #[test]
+    fn a_corrected_file_with_no_code_goes_in_its_placements_season() {
+        const FILE: &str = "Dune.2021.mkv";
+        for names in BOTH_NAMINGS {
+            let vfs = DebridVfs::build_corrected(
+                vec![placed_torrent(
+                    vec![breaking_bad()],
+                    vec![episode_file(FILE, GB, 1396, &[(2, 3)])],
+                )],
+                &SelectionMap::new(),
+                names,
+                &corrected(&[FILE]),
+            );
+            assert_eq!(
+                names_in(&vfs, BREAKING_BAD),
+                ["Season 02", "tvshow.nfo"],
+                "{names:?}"
+            );
+            assert_eq!(
+                names_in(&vfs, &format!("{BREAKING_BAD}/Season 02")),
+                ["Breaking Bad (2008) - S02E03.mkv"],
+                "{names:?}"
+            );
+        }
+    }
+
+    /// Rule 14 of the re-match design: a file corrected to two episodes is served under a name that
+    /// gives both, in their season.
+    #[test]
+    fn a_corrected_file_of_two_episodes_names_both() {
+        const FILE: &str = "Show.S03E01.mkv";
+        for names in BOTH_NAMINGS {
+            let vfs = DebridVfs::build_corrected(
+                vec![placed_torrent(
+                    vec![breaking_bad()],
+                    vec![episode_file(FILE, GB, 1396, &[(1, 1), (1, 2)])],
+                )],
+                &SelectionMap::new(),
+                names,
+                &corrected(&[FILE]),
+            );
+            assert_eq!(
+                names_in(&vfs, BREAKING_BAD),
+                ["Season 01", "tvshow.nfo"],
+                "{names:?}"
+            );
+            assert_eq!(
+                names_in(&vfs, &format!("{BREAKING_BAD}/Season 01")),
+                ["Breaking Bad (2008) - S01E01-E02.mkv"],
+                "{names:?}"
+            );
+        }
+    }
+
+    /// Rule 12 of the re-match design: a file whose name gives an episode and which a person
+    /// corrected to a film is served in the film's folder under its own name, as any film's file.
+    #[test]
+    fn a_corrected_episode_that_is_now_a_film_is_served_in_the_films_folder() {
+        const FILE: &str = "Show.S01E05.mkv";
+        for names in BOTH_NAMINGS {
+            let vfs = DebridVfs::build_corrected(
+                vec![placed_torrent(
+                    vec![film(37724, "Skyfall", "2012")],
+                    vec![film_file(FILE, GB, 37724)],
+                )],
+                &SelectionMap::new(),
+                names,
+                &corrected(&[FILE]),
+            );
+            assert_eq!(names_in(&vfs, "Shows"), Vec::<String>::new(), "{names:?}");
+            assert_eq!(
+                names_in(&vfs, "Movies/Skyfall [tmdbid-37724]"),
+                [FILE, "movie.nfo"],
+                "{names:?}"
+            );
+        }
+    }
+
+    /// Rule 7 of the re-match design: a file no one corrected is served as before. A code-less
+    /// file mapped to an episode of another season than its folder gives keeps its own name and
+    /// its folder's season under either naming, though a file beside it in the same torrent is
+    /// corrected and moves to its placement's season.
+    #[test]
+    fn an_uncorrected_file_is_served_as_today() {
+        const MAPPED: &str = "Pack/Season 1/The Long Night.mkv";
+        const MOVED: &str = "Pack/Season 1/Dune.mkv";
+        for names in BOTH_NAMINGS {
+            let vfs = DebridVfs::build_corrected(
+                vec![placed_torrent(
+                    vec![breaking_bad()],
+                    vec![
+                        episode_file(MAPPED, GB, 1396, &[(2, 3)]),
+                        episode_file(MOVED, GB, 1396, &[(2, 4)]),
+                    ],
+                )],
+                &SelectionMap::new(),
+                names,
+                &corrected(&[MOVED]),
+            );
+            assert_eq!(
+                names_in(&vfs, &format!("{BREAKING_BAD}/Season 01")),
+                ["The Long Night.mkv"],
+                "{names:?}"
+            );
+            assert_eq!(
+                names_in(&vfs, &format!("{BREAKING_BAD}/Season 02")),
+                ["Breaking Bad (2008) - S02E04.mkv"],
+                "{names:?}"
+            );
+        }
+    }
+
+    /// Rule 14 of the re-match design: the selection gate reads every episode a corrected file is
+    /// placed on. A code-less file corrected to episodes 3 and 4 of season 2 stays shown while the
+    /// slot of episode 4 names no other copy, though the slot of episode 3 does, and is hidden once
+    /// both slots name other copies.
+    #[test]
+    fn the_selection_gate_reads_a_corrected_files_placement() {
+        const FILE: &str = "Dune.2021.mkv";
+        let single = |hash: &str, path: &str, episode: (u32, u32)| ShownTorrent {
+            info: torrent_of(hash, hash, &[(path, GB)]),
+            placed: Placed {
+                titles: vec![breaking_bad()],
+                files: vec![episode_file(path, GB, 1396, &[episode])],
+            },
+            fallback: named_from_the_torrent("Single", MediaType::Show),
+        };
+        let torrents = || {
+            vec![
+                placed_torrent(
+                    vec![breaking_bad()],
+                    vec![episode_file(FILE, GB, 1396, &[(2, 3), (2, 4)])],
+                ),
+                single("h_e03", "Breaking.Bad.S02E03.mkv", (2, 3)),
+                single("h_e04", "Breaking.Bad.S02E04.mkv", (2, 4)),
+            ]
+        };
+        let slot = |hash: &str, path: &str| crate::store::SelectionEntry {
+            hash: hash.into(),
+            file_path: path.into(),
+        };
+        let season = format!("{BREAKING_BAD}/Season 02");
+        // The hash of every file the season folder serves, sorted.
+        let served = |slots: &SelectionMap, names: EpisodeNames| {
+            let vfs = DebridVfs::build_corrected(torrents(), slots, names, &corrected(&[FILE]));
+            let mut hashes: Vec<String> = dir(&vfs.root, &season)
+                .values()
+                .filter_map(|node| match node {
+                    VfsNode::MediaFile { locator, .. } => Some(locator.hash.clone()),
+                    _ => None,
+                })
+                .collect();
+            hashes.sort();
+            hashes
+        };
+        let mut slots = SelectionMap::new();
+        slots.insert(
+            crate::store::episode_slot(1396, 2, 3),
+            slot("h_e03", "Breaking.Bad.S02E03.mkv"),
+        );
+        for names in BOTH_NAMINGS {
+            assert_eq!(
+                served(&slots, names),
+                ["H_FIX", "h_e03", "h_e04"],
+                "{names:?}"
+            );
+        }
+        slots.insert(
+            crate::store::episode_slot(1396, 2, 4),
+            slot("h_e04", "Breaking.Bad.S02E04.mkv"),
+        );
+        for names in BOTH_NAMINGS {
+            assert_eq!(served(&slots, names), ["h_e03", "h_e04"], "{names:?}");
         }
     }
 

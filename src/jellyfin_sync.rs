@@ -680,6 +680,49 @@ pub(crate) mod tests {
         }
     }
 
+    /// Rule 14 of the re-match design: a file whose name gives S01E05 and which a person corrected
+    /// to S01E06 is served under a name that gives S01E06, under original names too, so a play of
+    /// it counts for S01E06.
+    #[test]
+    fn titles_by_path_reads_the_corrected_episode_from_the_served_name() {
+        use crate::torrents::fixtures::{episode_file, show};
+        use crate::torrents::Placed;
+        use crate::vfs::test_support::{dir, torrent_of, GB};
+        use crate::vfs::{DebridVfs, EpisodeNames, MediaMetadata, SelectionMap, ShownTorrent};
+
+        const FILE: &str = "Breaking.Bad.S01/Breaking.Bad.S01E05.mkv";
+        let torrent = ShownTorrent {
+            info: torrent_of("t", "h_corrected", &[(FILE, GB)]),
+            placed: Placed {
+                titles: vec![show(1396, "Breaking Bad", "2008")],
+                files: vec![episode_file(FILE, GB, 1396, &[(1, 6)])],
+            },
+            fallback: MediaMetadata {
+                title: "Breaking Bad".into(),
+                year: None,
+                media_type: MediaType::Show,
+                external_id: None,
+            },
+        };
+        let vfs = DebridVfs::build_corrected(
+            vec![torrent],
+            &SelectionMap::new(),
+            EpisodeNames::Original,
+            &[("h_corrected".to_string(), FILE.to_string())].into(),
+        );
+        let season = "Shows/Breaking Bad [tmdbid-1396]/Season 01";
+        let names: Vec<&String> = dir(&vfs.root, season).keys().collect();
+        let [name] = names[..] else {
+            panic!("one file is served in {season}, not {names:?}");
+        };
+        let played = format!("/mnt/media/{season}/{name}");
+        assert_eq!(
+            titles_by_path(JellyfinKind::Episode, &played, "/mnt/media"),
+            Some(vec![(MediaType::Show, 1396, (1, 6))]),
+            "{played}"
+        );
+    }
+
     #[test]
     fn an_item_outside_the_mount_maps_by_its_provider_id() {
         let film = item(
