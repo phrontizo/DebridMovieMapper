@@ -13,6 +13,10 @@ The mirror records nothing for a hash with an open staging intent (an upgrade ca
 The scan does not place such a removed torrent afresh either: it is shown only while the scan remembers its placements.
 Nor does the mirror record a torrent whose cached info lists no emittable video file (a lapsed TorBox entry, one listed with `files: null`, an archive-only torrent), which it records once the files are back and placed, or a torrent whose placing a TMDB outage cut short, which it records once the files are placed.
 The same holds for a torrent the tick did not place because it could not read the corrections, or because a correction waits for the size of a file of its name (`docs/modules/tasks.md`).
+A correction can change a record's origin (rule 17 of `docs/superpowers/specs/2026-12-13-re-match-design.md`, ruling 14 of its plan, `docs/modules/correcting.md`).
+A copy DMM fetched that a correction leaves without what it was fetched for becomes added directly, and the corrections row keeps that DMM had fetched it.
+A later correction or an undo that leaves the copy holding its stored `fetched_for` again makes it fetched again.
+This holds for a record the mirror adopted, as added directly, after DMM forgot the release, since the row outlives the record: the next correction of any of its files can turn it back into a fetched copy.
 A hash the engine has blacklisted for ANY title (hash-wide, `all_blacklisted_hashes`) is recorded as only shown (`shown_only`, rule 7): the tree shows it, and it counts for nothing, so no rule fetches less because of it and none removes it.
 Once its blacklisting has lapsed the mirror makes it count, and its titles go on a list as a new record's do.
 It then counts as added at that moment, and each copy with no quality takes its own file's, as a new record's does, so the dedup of the same scan tick does not rank it lowest or judge its titles inside the idle window.

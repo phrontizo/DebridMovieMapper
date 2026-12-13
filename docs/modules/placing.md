@@ -50,6 +50,7 @@ The other video files `vfs::emittable_video_files` lists are placed, so a torren
 
 The result lists the files in the order the debrid service lists them.
 Its titles are those a returned file is placed on or beside, each once: a title a correction names keeps what the correction stores, a title of `known` keeps the name, year, IMDB id and languages the record stores (rule 8), and a title no returned file names any more is left out.
+`titles_placed_on` works these titles out, and `correcting.rs` rewrites a corrected record's titles with it, so the two agree (`correcting.md`).
 
 ### Groups
 

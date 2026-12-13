@@ -3,6 +3,7 @@
 What a person said a file of a release is.
 The rule numbers are those of the design `docs/superpowers/specs/2026-12-13-re-match-design.md`.
 The store keeps a release's corrections in its `corrections` table, as a JSON list under the release's lowercased hash, apart from the torrent's record, so a correction outlives the record (rule 2, `store.md`).
+`correcting.rs` makes and removes corrections, and rewrites the record with the row in one transaction (`correcting.md`).
 
 ## A correction
 

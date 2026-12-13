@@ -490,6 +490,12 @@ fn decode_corrections(key: &str, raw: &[u8]) -> Result<Vec<Correction>, AppError
     })
 }
 
+/// The error of a correction's record or corrections row that does not encode; it names nothing
+/// of the row.
+fn correction_err(_: serde_json::Error) -> AppError {
+    AppError::Task("a correction does not encode".into())
+}
+
 fn json_err(e: serde_json::Error) -> AppError {
     AppError::Task(format!("list record (de)serialisation failed: {e}"))
 }
@@ -593,6 +599,16 @@ impl std::fmt::Debug for PlayMove {
             .field("server", &self.server.as_ref().map(|_| "<set>"))
             .finish()
     }
+}
+
+/// Everything a correction writes ([`Store::apply_correction`]): each copy's record, corrections
+/// row and slots, the list changes and the play moves, with `now` for the list changes.
+#[derive(Debug, Clone)]
+pub struct CorrectionWrite {
+    pub copies: Vec<crate::correcting::CopyChange>,
+    pub lists: Vec<ListChange>,
+    pub plays: Vec<PlayMove>,
+    pub now: u64,
 }
 
 /// [`Store::move_plays`]'s body inside `txn`, which a correction's own transaction also runs.
@@ -3779,6 +3795,94 @@ impl Store {
             .await
     }
 
+    /// Write a correction in one transaction (rule 8 of the re-match design): each copy's record
+    /// and corrections row as the correction leaves them, its slots cleared, the list changes
+    /// ([`Self::apply_list_changes`]) and the play moves ([`Self::move_plays`]). `Ok(false)`, with
+    /// nothing written, when a stored record or corrections row is no longer the one the plan was
+    /// drawn from (a record gone, or a row that does not decode, is not).
+    pub async fn apply_correction(&self, write: CorrectionWrite) -> Result<bool, AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<bool, AppError> {
+            let txn = db.begin_write().map_err(db_err)?;
+            if !Self::drawn_from_what_is_stored(&txn, &write.copies)? {
+                txn.abort().map_err(db_err)?;
+                return Ok(false);
+            }
+            {
+                let mut torrents = txn.open_table(TORRENTS_TABLE).map_err(db_err)?;
+                let mut corrections = txn.open_table(CORRECTIONS_TABLE).map_err(db_err)?;
+                let mut selection = txn.open_table(SELECTION_TABLE).map_err(db_err)?;
+                for copy in &write.copies {
+                    let key = copy.hash.to_ascii_lowercase();
+                    let record = serde_json::to_vec(&copy.after).map_err(correction_err)?;
+                    torrents
+                        .insert(key.as_str(), record.as_slice())
+                        .map_err(db_err)?;
+                    if copy.corrections.is_empty() {
+                        corrections.remove(key.as_str()).map_err(db_err)?;
+                    } else {
+                        let row = serde_json::to_vec(&copy.corrections).map_err(correction_err)?;
+                        corrections
+                            .insert(key.as_str(), row.as_slice())
+                            .map_err(db_err)?;
+                    }
+                    for (slot, planned) in &copy.slots {
+                        // Only while the slot still names the file of this release it named when
+                        // the plan was drawn.
+                        let names_it = selection
+                            .get(slot.as_str())
+                            .map_err(db_err)?
+                            .and_then(|v| serde_json::from_slice::<SelectionEntry>(v.value()).ok())
+                            .is_some_and(|entry| {
+                                entry.hash.eq_ignore_ascii_case(&key)
+                                    && entry.hash.eq_ignore_ascii_case(&planned.hash)
+                                    && entry.file_path == planned.file_path
+                            });
+                        if names_it {
+                            selection.remove(slot.as_str()).map_err(db_err)?;
+                        }
+                    }
+                }
+            }
+            apply_list_changes_in(&txn, write.lists, write.now)?;
+            move_plays_in(&txn, write.plays)?;
+            txn.commit().map_err(db_err)?;
+            Ok(true)
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
+    /// Whether each of `copies` was drawn from the record and the corrections row `txn` holds for
+    /// its release now: the record is its `before`, and the row, none when there is no row, is its
+    /// `corrections_before`. A record that is gone, or a record or a row that does not decode, is
+    /// not.
+    fn drawn_from_what_is_stored(
+        txn: &redb::WriteTransaction,
+        copies: &[crate::correcting::CopyChange],
+    ) -> Result<bool, AppError> {
+        let torrents = txn.open_table(TORRENTS_TABLE).map_err(db_err)?;
+        let corrections = txn.open_table(CORRECTIONS_TABLE).map_err(db_err)?;
+        for copy in copies {
+            let key = copy.hash.to_ascii_lowercase();
+            let record = torrents
+                .get(key.as_str())
+                .map_err(db_err)?
+                .and_then(|v| serde_json::from_slice::<TorrentRecord>(v.value()).ok());
+            if record.as_ref() != Some(&copy.before) {
+                return Ok(false);
+            }
+            let row = match corrections.get(key.as_str()).map_err(db_err)? {
+                Some(v) => serde_json::from_slice::<Vec<Correction>>(v.value()).ok(),
+                None => Some(Vec::new()),
+            };
+            if row.as_ref() != Some(&copy.corrections_before) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     // ── blacklist accessors ───────────────────────────────────────────────────
 
     pub async fn blacklist_add(
@@ -4557,6 +4661,17 @@ impl Store {
         let txn = self.db.begin_write().unwrap();
         txn.delete_table(CORRECTIONS_TABLE).unwrap();
         let other: TableDefinition<&str, u64> = TableDefinition::new("corrections");
+        txn.open_table(other).unwrap().insert("x", 1).unwrap();
+        txn.commit().unwrap();
+    }
+
+    /// Test helper: replace the `selection` table with one of another value type, so no reader
+    /// can open it and every read of the selection fails as a whole.
+    #[cfg(test)]
+    pub(crate) fn make_selection_table_unreadable(&self) {
+        let txn = self.db.begin_write().unwrap();
+        txn.delete_table(SELECTION_TABLE).unwrap();
+        let other: TableDefinition<&str, u64> = TableDefinition::new("selection");
         txn.open_table(other).unwrap().insert("x", 1).unwrap();
         txn.commit().unwrap();
     }
@@ -6045,6 +6160,32 @@ impl Store {
     #[cfg(test)]
     pub async fn remove_selection(&self, slot: String) -> Result<(), AppError> {
         self.remove_key(SELECTION_TABLE, slot).await
+    }
+
+    /// Every slot, as [`Self::all_selection`] reads them, but a read that fails as a whole (no
+    /// transaction, a table that cannot be opened or iterated, a row that cannot be read) is an
+    /// error, where `all_selection` reads it as no slots. A row that does not decode is skipped,
+    /// as there: no reader honours it.
+    pub async fn try_all_selection(&self) -> Result<Vec<(String, SelectionEntry)>, AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let txn = db.begin_read().map_err(db_err)?;
+            let table = txn.open_table(SELECTION_TABLE).map_err(db_err)?;
+            let mut out = Vec::new();
+            for row in table.iter().map_err(db_err)? {
+                let (k, v) = row.map_err(db_err)?;
+                match serde_json::from_slice::<SelectionEntry>(v.value()) {
+                    Ok(entry) => out.push((k.value().to_string(), entry)),
+                    Err(e) => error!(
+                        "selection row {} failed to deserialise (skipped): {e}",
+                        k.value()
+                    ),
+                }
+            }
+            Ok(out)
+        })
+        .await;
+        Self::flatten_join_app(result)
     }
 
     pub async fn all_selection(&self) -> Vec<(String, SelectionEntry)> {
@@ -13125,6 +13266,163 @@ mod tests {
 
         st.make_corrections_table_readable();
         assert_eq!(st.try_all_corrections().await.unwrap(), Default::default());
+    }
+
+    /// A correction of release "aaaa" from Skyfall to Spectre, drawn from `before` with no
+    /// corrections: its record, its row, and the film's slot to clear.
+    fn skyfall_to_spectre(before: &TorrentRecord) -> crate::correcting::CopyChange {
+        use crate::torrents::fixtures::{film, film_file};
+        let (row, _) = two_corrections();
+        crate::correcting::CopyChange {
+            hash: "aaaa".into(),
+            before: before.clone(),
+            after: TorrentRecord {
+                titles: vec![film(206647, "Spectre", "2015")],
+                files: crate::torrents::Files::Read(vec![film_file("/Skyfall.mkv", 9_000, 206647)]),
+                ..before.clone()
+            },
+            corrections: row,
+            corrections_before: vec![],
+            slots: vec![(
+                "m|37724".into(),
+                SelectionEntry {
+                    hash: "AAAA".into(),
+                    file_path: "/Skyfall.mkv".into(),
+                },
+            )],
+        }
+    }
+
+    /// Skyfall's record, its slot, another release's slot, and a write of the correction of
+    /// [`skyfall_to_spectre`] with a list change and a play move.
+    async fn a_correction_to_write() -> (Store, CorrectionWrite) {
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        let st = Store::in_memory();
+        let before = added_directly(
+            vec![film(37724, "Skyfall", "2012")],
+            vec![film_file("/Skyfall.mkv", 9_000, 37724)],
+        );
+        st.put_torrent("aaaa".into(), before.clone()).await.unwrap();
+        for (slot, hash) in [("m|37724", "AAAA"), ("m|1", "aaaa"), ("m|2", "bbbb")] {
+            let entry = SelectionEntry {
+                hash: hash.into(),
+                file_path: "/Skyfall.mkv".into(),
+            };
+            st.put_selection(slot.into(), entry).await.unwrap();
+        }
+        st.merge_watch("u1".into(), vec![film_play(37724)])
+            .await
+            .unwrap();
+        let write = CorrectionWrite {
+            copies: vec![skyfall_to_spectre(&before)],
+            lists: vec![ListChange::Add(entry_fixture(
+                "u1",
+                MediaType::Movie,
+                206647,
+            ))],
+            plays: vec![play_move(
+                "u1",
+                (MediaType::Movie, 37724, (0, 0)),
+                (MediaType::Movie, 206647, (0, 0)),
+                None,
+            )],
+            now: 5000,
+        };
+        (st, write)
+    }
+
+    /// Rule 8 of the re-match design: the record, the corrections row and the slots are written
+    /// together, with the list changes and the play moves. A slot the write names that no longer
+    /// names the release, or names another file of it than the one planned, and a slot it does
+    /// not name, stay.
+    #[tokio::test]
+    async fn a_correction_writes_the_record_the_row_and_the_slots_together() {
+        let (st, write) = a_correction_to_write().await;
+        let copy = write.copies[0].clone();
+        let mut write = write;
+        let planned = |path: &str| SelectionEntry {
+            hash: "aaaa".into(),
+            file_path: path.into(),
+        };
+        write.copies[0]
+            .slots
+            .push(("m|2".into(), planned("/Skyfall.mkv")));
+        write.copies[0]
+            .slots
+            .push(("m|1".into(), planned("/Another.mkv")));
+        assert!(st.apply_correction(write).await.unwrap());
+
+        assert_eq!(st.get_torrent("aaaa".into()).await, Some(copy.after));
+        assert_eq!(
+            st.corrections_of("aaaa".into()).await.unwrap(),
+            copy.corrections
+        );
+        assert_eq!(st.get_selection("m|37724".into()).await, None);
+        assert!(st.get_selection("m|1".into()).await.is_some());
+        assert!(st.get_selection("m|2".into()).await.is_some());
+        assert_eq!(st.all_list_entries().await.len(), 1);
+        let moved = st.get_watch("u1".into(), MediaType::Movie, 206647).await;
+        assert_eq!(moved.map(|w| w.items.len()), Some(1));
+    }
+
+    /// Rule 38 of the re-match design: when a stored record is no longer the one the plan was
+    /// drawn from, or is gone, or the release's corrections changed, nothing of the write is
+    /// stored, the list changes and the play moves included.
+    #[tokio::test]
+    async fn a_record_that_changed_refuses_the_whole_write() {
+        use crate::torrents::fixtures::film;
+        let (st, write) = a_correction_to_write().await;
+        let before = write.copies[0].before.clone();
+        let rewritten = TorrentRecord {
+            titles: vec![HeldTitle {
+                imdb_id: String::new(),
+                ..film(37724, "Skyfall", "2012")
+            }],
+            ..before.clone()
+        };
+        let (_, show_row) = two_corrections();
+        let changes: [(Option<TorrentRecord>, Vec<Correction>); 3] = [
+            (Some(rewritten), vec![]),
+            (None, vec![]),
+            (Some(before.clone()), show_row),
+        ];
+        for (stored, row) in changes {
+            match &stored {
+                Some(rec) => st.put_torrent("aaaa".into(), rec.clone()).await.unwrap(),
+                None => {
+                    st.forget_torrent("aaaa".into()).await.unwrap();
+                }
+            }
+            if stored.is_none() {
+                st.put_selection(
+                    "m|37724".into(),
+                    SelectionEntry {
+                        hash: "aaaa".into(),
+                        file_path: "/Skyfall.mkv".into(),
+                    },
+                )
+                .await
+                .unwrap();
+            }
+            st.put_corrections("aaaa".into(), row.clone())
+                .await
+                .unwrap();
+
+            assert!(!st.apply_correction(write.clone()).await.unwrap());
+
+            assert_eq!(st.get_torrent("aaaa".into()).await, stored);
+            assert_eq!(st.corrections_of("aaaa".into()).await.unwrap(), row);
+            assert!(st.get_selection("m|37724".into()).await.is_some());
+            assert!(st.all_list_entries().await.is_empty());
+            assert!(st
+                .get_watch("u1".into(), MediaType::Movie, 206647)
+                .await
+                .is_none());
+            assert!(st
+                .get_watch("u1".into(), MediaType::Movie, 37724)
+                .await
+                .is_some_and(|w| w.items.len() == 1));
+        }
     }
 
     /// Rule 20: the releases whose corrections moved a file away from film 37724, and no other.

@@ -25,6 +25,9 @@ A copy tagged only with other audio languages never takes a slot: `release::wron
 The upgrade engine applies the same test before staging.
 Under the default `AUDIO_LANGUAGE=original` it is inert for a title with no recorded language, while an explicit `AUDIO_LANGUAGE` applies it to every title, as in acquisition.
 Besides this pass, slots are written only by `observe` and the upgrade engine.
+A correction of what a copy is clears slots in the transaction that rewrites the record (`Store::apply_correction`, rule 15 of `docs/superpowers/specs/2026-12-13-re-match-design.md`, `correcting.md`).
+It clears an episode's slot that names a file of its release no longer placed on the episode, even when another file of the release now is, and a film's slot that names its release once no file of the release is placed on the film.
+This pass makes no film slot, so a film whose slot a correction cleared has none until an upgrade or a fetch writes one, and the tree serves the copy that holds most of the film meanwhile; an episode gets a slot again here only when two or more present copies supply it.
 `record_mirror_owned` never writes one, so before this pass a better pre-existing or re-added copy stayed hidden behind a worse engine copy's slot.
 Mirror copies get slots from this repoint, from upgrade swaps that replace them, and from `plan_missing_episode_slots`: a show episode with no slot that two or more present `Verified` copies supply (each with a file placed on it as the file's first episode, which the listing shows) gets a slot on the best of them, by the same ranking and the same wrong-language and ceiling filters, while a movie never gets one (the VFS shows one copy of a film without a slot).
 So the planners move a film's slot and make none for a film that has none.

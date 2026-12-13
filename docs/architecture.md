@@ -68,6 +68,7 @@ Each module has a page under `docs/modules/`, named after it.
 | `jellyfin_client.rs` | Optional Jellyfin client |
 | `torrents.rs` | `TorrentRecord`: a torrent's record, the placements of its files and the view of it as one title's copy, `TitleCopy`; `Origin` |
 | `corrections.rs` | `Correction`: what a person said a file of a release is, found again in either debrid service's listing; what a release's corrections moved away from a title (`away_from`) |
+| `correcting.rs` | Making and removing a correction: `plan` works out what it changes on a copy (its record, its corrections row, its slots), and `apply` writes that in one transaction (`Store::apply_correction`) |
 | `schema_v10.rs` | The rows of a version 9 database read as torrent records, list entries and an account move of version 10, for the schema step |
 | `store.rs` | `Store`: redb tables, schema v10 and migrations, the records of torrents and the copies they give (`all_copies`), typed accessors |
 | `error.rs` | `AppError` (`thiserror`) |

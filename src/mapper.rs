@@ -13,6 +13,7 @@ pub mod app_state;
 pub mod auth;
 pub mod config;
 pub mod connections;
+pub mod correcting;
 pub mod corrections;
 pub mod dav_fs;
 pub mod error;

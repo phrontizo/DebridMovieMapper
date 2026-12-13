@@ -588,7 +588,9 @@ fn place_identified(
 
 /// The titles `files` are placed on or beside: those of `stored` as a correction or the record
 /// stores them (rule 8), then those of `found` that `stored` lacks, each once, in their order.
-fn titles_placed_on(
+/// A correction rewrites a record's titles with it too (`correcting`), so the record it writes and
+/// the record this placing gives from the same corrections hold the same titles.
+pub(crate) fn titles_placed_on(
     files: &[FileRecord],
     stored: &[HeldTitle],
     found: Vec<HeldTitle>,
