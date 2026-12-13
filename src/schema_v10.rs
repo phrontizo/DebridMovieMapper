@@ -257,6 +257,7 @@ pub(crate) fn convert_owned(
     Some(TorrentRecord {
         origin,
         added_at: row.added_at,
+        first_written: None,
         status: row.status,
         fetched_for: (origin == Origin::Fetched || names_an_episode).then_some(FetchedFor {
             kind: req.kind,
@@ -291,6 +292,7 @@ pub(crate) fn carry_unowned(info: &TorrentInfo, metadata: &MediaMetadata) -> Tor
     TorrentRecord {
         origin: Origin::AddedDirectly,
         added_at: crate::now_unix_secs(),
+        first_written: None,
         status: OwnedStatus::Verified,
         fetched_for: None,
         shown_only: vfs::tmdb_id_of(metadata).is_some(),
@@ -715,6 +717,7 @@ mod tests {
             TorrentRecord {
                 origin: Origin::Fetched,
                 added_at: 1_765_000_000,
+                first_written: None,
                 status: OwnedStatus::Verified,
                 fetched_for: Some(FetchedFor {
                     kind: MediaKind::Movie,
@@ -1007,6 +1010,7 @@ mod tests {
             TorrentRecord {
                 origin: Origin::AddedDirectly,
                 added_at: rec.added_at,
+                first_written: None,
                 status: OwnedStatus::Verified,
                 fetched_for: None,
                 shown_only: true,

@@ -661,6 +661,7 @@ fn staged_episode_quality(
     let placed = TorrentRecord {
         origin: Origin::Fetched,
         added_at: 0,
+        first_written: None,
         status: OwnedStatus::Verified,
         fetched_for: None,
         shown_only: false,

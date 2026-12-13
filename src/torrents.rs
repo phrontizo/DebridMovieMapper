@@ -104,8 +104,16 @@ pub enum Files {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TorrentRecord {
     pub origin: Origin,
-    /// When the record was written (unix seconds).
+    /// When the record was written (unix seconds): when the torrent was last added, which the
+    /// checks of an add time from.
     pub added_at: u64,
+    /// When the record was first written, kept when a lapsed re-add, an account move or the
+    /// account mirror writes it again with a new `added_at` ([`Self::written_again`]). A new
+    /// fetch's record goes through the same call, so it carries the time `acquire` began, a little
+    /// before the record was written. `None` on a record no such writer wrote, and on one written
+    /// before the field existed; [`Self::in_library_since`] reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_written: Option<u64>,
     /// `Pending` until `observe` settles the torrent.
     pub status: OwnedStatus,
     /// What DMM fetched the torrent for, kept once it has settled. For a torrent added directly,
@@ -202,6 +210,23 @@ impl TorrentRecord {
     /// Whether the record counts for the library: it is not [`shown_only`](Self::shown_only).
     pub fn counts(&self) -> bool {
         !self.shown_only
+    }
+
+    /// Since when the release has been in the library: when its record was first written, else
+    /// `added_at`. A time of 0 counts as no time.
+    pub fn in_library_since(&self) -> u64 {
+        self.first_written
+            .filter(|&at| at != 0)
+            .unwrap_or(self.added_at)
+    }
+
+    /// Note that the record is written again at `now`, over the record it had: `added_at` becomes
+    /// `now`, and `first_written` keeps [`Self::in_library_since`], unless that is 0, which counts
+    /// as no time, so the record then reads as first written now.
+    pub(crate) fn written_again(&mut self, now: u64) {
+        let since = self.in_library_since();
+        self.first_written = (since != 0).then_some(since);
+        self.added_at = now;
     }
 
     /// Whether its files have been read and placed.
@@ -401,6 +426,7 @@ impl TorrentRecord {
         TorrentRecord {
             origin: rec.origin,
             added_at: rec.added_at,
+            first_written: None,
             status: rec.status,
             fetched_for: (rec.origin == Origin::Fetched || names_an_episode).then_some(
                 FetchedFor {
@@ -452,39 +478,8 @@ impl TorrentRecord {
         {
             return false;
         }
-        let mut taken = vec![false; info.files.len()];
-        let mut listed_at: Vec<Option<usize>> = vec![None; files.len()];
-        for (at, file) in listed_at.iter_mut().zip(files) {
-            if let Some(i) = info.files.iter().position(|l| l.path == file.path) {
-                if !taken[i] {
-                    taken[i] = true;
-                    *at = Some(i);
-                }
-            }
-        }
-        // Every pair of a file still unmatched and a listed file still free of one name and size,
-        // the closest paired first, so neither the record's order nor the listing's decides.
-        let mut pairs: Vec<((std::cmp::Reverse<usize>, usize), usize, usize)> = Vec::new();
-        for (k, file) in files.iter().enumerate() {
-            if listed_at[k].is_some() {
-                continue;
-            }
-            for (i, listed) in info.files.iter().enumerate() {
-                if taken[i] || listed.bytes != file.bytes {
-                    continue;
-                }
-                if let Some(key) = closeness(&listed.path, &file.path) {
-                    pairs.push((key, k, i));
-                }
-            }
-        }
-        pairs.sort();
-        for (_, k, i) in pairs {
-            if listed_at[k].is_none() && !taken[i] {
-                taken[i] = true;
-                listed_at[k] = Some(i);
-            }
-        }
+        let recorded: Vec<(&str, u64)> = files.iter().map(|f| (f.path.as_str(), f.bytes)).collect();
+        let listed_at = pair_with_listing(info, &recorded);
         let named: Vec<FileRecord> = files
             .iter()
             .zip(&listed_at)
@@ -546,6 +541,48 @@ fn placed_title(placement: &Placement) -> Option<(MediaKind, u64)> {
     }
 }
 
+/// The file of `info` that each of `files`, a recorded file's `(path, bytes)`, is, by its index in
+/// `info.files`, in the order of `files`: the one listed at its path, else one of its name and
+/// size, the closest pairs of a recorded and a listed file first ([`closeness`]), the exact paths
+/// first of all and each listed file to one recorded file at most. So neither the record's order
+/// nor the listing's decides which of two files of one name and size takes which.
+pub(crate) fn pair_with_listing(info: &TorrentInfo, files: &[(&str, u64)]) -> Vec<Option<usize>> {
+    let mut taken = vec![false; info.files.len()];
+    let mut listed_at: Vec<Option<usize>> = vec![None; files.len()];
+    for (at, (path, _)) in listed_at.iter_mut().zip(files) {
+        if let Some(i) = info.files.iter().position(|l| l.path == *path) {
+            if !taken[i] {
+                taken[i] = true;
+                *at = Some(i);
+            }
+        }
+    }
+    // Every pair of a file still unmatched and a listed file still free of one name and size,
+    // the closest paired first.
+    let mut pairs: Vec<((std::cmp::Reverse<usize>, usize), usize, usize)> = Vec::new();
+    for (k, (path, bytes)) in files.iter().enumerate() {
+        if listed_at[k].is_some() {
+            continue;
+        }
+        for (i, listed) in info.files.iter().enumerate() {
+            if taken[i] || listed.bytes != *bytes {
+                continue;
+            }
+            if let Some(key) = closeness(&listed.path, path) {
+                pairs.push((key, k, i));
+            }
+        }
+    }
+    pairs.sort();
+    for (_, k, i) in pairs {
+        if listed_at[k].is_none() && !taken[i] {
+            taken[i] = true;
+            listed_at[k] = Some(i);
+        }
+    }
+    listed_at
+}
+
 /// The file of `info` that is a record's file at `path`, of `bytes` ([`matching_file`]): the one
 /// listed at that path, else one of the same name and size, since another debrid service lists the
 /// same torrent's files under other folders (Real-Debrid without the torrent's own folder, TorBox
@@ -580,7 +617,7 @@ fn matching_file(info: &TorrentInfo, path: &str, bytes: u64) -> Option<usize> {
 /// size, as a key that sorts the closest first: the trailing path components the two share, the
 /// file's name first, the more the closer; then how many components their depths differ by, the
 /// fewer the closer. `None` when their file names differ.
-fn closeness(listed: &str, recorded: &str) -> Option<(std::cmp::Reverse<usize>, usize)> {
+pub(crate) fn closeness(listed: &str, recorded: &str) -> Option<(std::cmp::Reverse<usize>, usize)> {
     let shared = listed
         .rsplit('/')
         .zip(recorded.rsplit('/'))
@@ -674,6 +711,7 @@ pub(crate) mod fixtures {
         TorrentRecord {
             origin: Origin::AddedDirectly,
             added_at: 1_700_000_000,
+            first_written: None,
             status: OwnedStatus::Verified,
             fetched_for: None,
             shown_only: false,
@@ -728,6 +766,7 @@ mod tests {
         let skyfall = film(37724, "Skyfall", "2012");
         let read = TorrentRecord {
             status: OwnedStatus::Pending,
+            first_written: Some(1_600_000_000),
             fetched_for: Some(FetchedFor {
                 kind: MediaKind::Series,
                 tmdb_id: 1396,
@@ -778,6 +817,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rec.fetched_for, None);
+        assert_eq!(rec.first_written, None);
+        assert_eq!(rec.in_library_since(), 1_700_000_000);
         assert!(!rec.shown_only);
         assert!(rec.titles.is_empty());
         assert_eq!(
@@ -801,6 +842,37 @@ mod tests {
                 quality: None
             }
         );
+    }
+
+    /// Rule 25's guard: a record written again takes a new `added_at` and keeps since when the
+    /// release has been in the library, through any number of writings. A time of 0 counts as no
+    /// time, so such a record reads as first written at its new writing.
+    #[test]
+    fn a_record_written_again_keeps_since_when_it_is_in_the_library() {
+        let mut rec = TorrentRecord {
+            added_at: 100,
+            ..added_directly(vec![], vec![])
+        };
+        rec.written_again(500);
+        assert_eq!((rec.added_at, rec.in_library_since()), (500, 100));
+        rec.written_again(900);
+        assert_eq!((rec.added_at, rec.in_library_since()), (900, 100));
+
+        let mut legacy = TorrentRecord {
+            added_at: 0,
+            ..added_directly(vec![], vec![])
+        };
+        legacy.written_again(500);
+        assert_eq!((legacy.added_at, legacy.in_library_since()), (500, 500));
+        legacy.written_again(900);
+        assert_eq!((legacy.added_at, legacy.in_library_since()), (900, 500));
+
+        let zero = TorrentRecord {
+            first_written: Some(0),
+            added_at: 300,
+            ..added_directly(vec![], vec![])
+        };
+        assert_eq!(zero.in_library_since(), 300);
     }
 
     #[test]

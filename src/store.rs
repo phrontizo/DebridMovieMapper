@@ -1,3 +1,4 @@
+use crate::corrections::{Away, Correction};
 use crate::error::AppError;
 use crate::fetch_pacing::FetchMiss;
 use crate::rd_client::TorrentInfo;
@@ -159,6 +160,12 @@ const REMOVED_HASHES_TABLE: TableDefinition<&str, u64> = TableDefinition::new("r
 /// ([`Store::begin_account_move`]). Added without a schema bump: `ensure_schema` creates it on
 /// every open, and an older build never opens it.
 const STUCK_SINCE_TABLE: BytesTable = TableDefinition::new("stuck_since");
+/// What people said the files of a release are: lowercased hash ->
+/// serde_json(`Vec<corrections::Correction>`). Authoritative: a correction is removed only by a
+/// person, outlives the torrent's record, and a move to another debrid account keeps it. Added
+/// without a schema bump: `ensure_schema` creates it on every open, and an older build never
+/// opens it.
+const CORRECTIONS_TABLE: BytesTable = TableDefinition::new("corrections");
 
 /// The three list tables, read together by [`Store::list_snapshot`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -474,6 +481,15 @@ fn decoded_rows<T: serde::de::DeserializeOwned>(
     Ok(out)
 }
 
+/// The corrections of a `corrections` row whose key is `key`. The error names the release by the
+/// first eight characters of its hash, and nothing of the row.
+fn decode_corrections(key: &str, raw: &[u8]) -> Result<Vec<Correction>, AppError> {
+    serde_json::from_slice(raw).map_err(|_| {
+        let release: String = key.chars().take(8).collect();
+        AppError::Task(format!("the corrections of {release} do not decode"))
+    })
+}
+
 fn json_err(e: serde_json::Error) -> AppError {
     AppError::Task(format!("list record (de)serialisation failed: {e}"))
 }
@@ -725,7 +741,8 @@ fn apply_list_changes_in(
 // `EpisodePlan` below;
 // the record types of `watchlist.rs`, `users.rs`, `setup.rs`, `watch_state.rs`, `titles.rs` and
 // `account_move.rs`, where `AcquireRequest` sits inside a move's item; the `torrent_infos`
-// rows (`rd_client::TorrentInfo`); and the `stuck_since` rows (`unfinished::StuckSince`). A new
+// rows (`rd_client::TorrentInfo`); the `stuck_since` rows (`unfinished::StuckSince`); and the
+// `corrections` rows (`corrections::Correction` with its `Scope`). A new
 // enum variant, or a new field without `#[serde(default)]`,
 // in any of them needs a schema version step (`SCHEMA_VERSION` and `run_migrations`). An earlier
 // build cannot read a row holding a variant it does not know, so a rollback past it would leave rows
@@ -1637,6 +1654,7 @@ impl Store {
             write_txn.open_table(EPISODE_PLANS_TABLE)?; // create if absent
             write_txn.open_table(REMOVED_HASHES_TABLE)?; // create if absent
             write_txn.open_table(STUCK_SINCE_TABLE)?; // create if absent
+            write_txn.open_table(CORRECTIONS_TABLE)?; // create if absent
             let mut meta = write_txn.open_table(META_TABLE)?; // create if absent
 
             // Only (re)stamp when the version actually advanced (fresh DB reads version 0, or a
@@ -3485,6 +3503,7 @@ impl Store {
         let shown = TorrentRecord {
             origin: Origin::Fetched,
             added_at: crate::now_unix_secs(),
+            first_written: None,
             status: OwnedStatus::Pending,
             fetched_for: Some(fetched_for),
             shown_only: true,
@@ -3546,6 +3565,82 @@ impl Store {
             .iter()
             .find(|t| t.kind == fetched_for.kind && t.tmdb_id == fetched_for.tmdb_id)
             .map(HeldTitle::metadata)
+    }
+
+    // ── corrections (`corrections`) ───────────────────────────────────────────
+
+    /// The corrections of the release `hash`; none when it has none. A row that does not decode
+    /// fails the call, so nothing places a corrected file by its name because its correction could
+    /// not be read. The error names the release by the first eight characters of its hash.
+    pub async fn corrections_of(&self, hash: String) -> Result<Vec<Correction>, AppError> {
+        let key = hash.to_ascii_lowercase();
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<_, AppError> {
+            let txn = db.begin_read().map_err(db_err)?;
+            let table = txn.open_table(CORRECTIONS_TABLE).map_err(db_err)?;
+            match table.get(key.as_str()).map_err(db_err)? {
+                Some(raw) => decode_corrections(&key, raw.value()),
+                None => Ok(Vec::new()),
+            }
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
+    /// Every release's corrections, by its lowercased hash. A read that fails, or a row that does
+    /// not decode, fails the call (see [`Self::corrections_of`]).
+    pub async fn try_all_corrections(&self) -> Result<HashMap<String, Vec<Correction>>, AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<_, AppError> {
+            let txn = db.begin_read().map_err(db_err)?;
+            let table = txn.open_table(CORRECTIONS_TABLE).map_err(db_err)?;
+            let mut out = HashMap::new();
+            for row in table.iter().map_err(db_err)? {
+                let (k, v) = row.map_err(db_err)?;
+                out.insert(
+                    k.value().to_string(),
+                    decode_corrections(k.value(), v.value())?,
+                );
+            }
+            Ok(out)
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
+    /// Rule 20: every release whose corrections moved a file away from the title `kind`
+    /// `tmdb_id`, by its lowercased hash, with what they moved away
+    /// ([`crate::corrections::away_from`]). Read beside [`Self::blacklisted_hashes_for`]; it fails
+    /// as [`Self::try_all_corrections`] does.
+    pub async fn corrected_away_from(
+        &self,
+        kind: crate::scraper::MediaKind,
+        tmdb_id: u64,
+    ) -> Result<HashMap<String, Away>, AppError> {
+        Ok(self
+            .try_all_corrections()
+            .await?
+            .into_iter()
+            .filter_map(|(hash, corrections)| {
+                crate::corrections::away_from(&corrections, kind, tmdb_id).map(|away| (hash, away))
+            })
+            .collect())
+    }
+
+    /// Store `corrections` as the release `hash`'s, in place of those it had; an empty list
+    /// removes its row. The tests and the browser suite's fixture write rows with it.
+    #[cfg(test)]
+    pub(crate) async fn put_corrections(
+        &self,
+        hash: String,
+        corrections: Vec<Correction>,
+    ) -> Result<(), AppError> {
+        let key = hash.to_ascii_lowercase();
+        if corrections.is_empty() {
+            return self.remove_key(CORRECTIONS_TABLE, key).await;
+        }
+        self.put_json(CORRECTIONS_TABLE, key, &corrections, "corrections")
+            .await
     }
 
     // ── blacklist accessors ───────────────────────────────────────────────────
@@ -9857,6 +9952,7 @@ mod tests {
             Some(TorrentRecord {
                 origin: Origin::Fetched,
                 added_at: 100,
+                first_written: None,
                 status: OwnedStatus::Verified,
                 fetched_for: Some(FetchedFor {
                     kind: MediaKind::Movie,
@@ -12160,6 +12256,167 @@ mod tests {
         assert_eq!(version, 10);
     }
 
+    /// Skyfall's file corrected to Spectre, and a show's file corrected to nothing.
+    fn two_corrections() -> (Vec<Correction>, Vec<Correction>) {
+        use crate::corrections::fixtures::correction;
+        use crate::torrents::Placement;
+        (
+            vec![correction(
+                "/Skyfall.mkv",
+                9_000,
+                Placement::Film { tmdb_id: 37724 },
+                Placement::Film { tmdb_id: 206647 },
+            )],
+            vec![correction(
+                "Show/Pilot.mkv",
+                2_000,
+                Placement::Episodes {
+                    tmdb_id: 1396,
+                    episodes: vec![(1, 1)],
+                },
+                Placement::Nothing { beside: None },
+            )],
+        )
+    }
+
+    /// A release's corrections are read back as they were put, by its hash in either case, and a
+    /// second put replaces them.
+    #[tokio::test]
+    async fn a_release_s_corrections_are_read_back_by_its_hash() {
+        let st = Store::in_memory();
+        let (skyfall, pilot) = two_corrections();
+        assert_eq!(st.corrections_of("aaaa".into()).await.unwrap(), vec![]);
+        st.put_corrections("AAAA".into(), skyfall.clone())
+            .await
+            .unwrap();
+        assert_eq!(st.corrections_of("aaaa".into()).await.unwrap(), skyfall);
+        assert_eq!(st.corrections_of("AAAA".into()).await.unwrap(), skyfall);
+        st.put_corrections("aaaa".into(), pilot.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            st.try_all_corrections().await.unwrap(),
+            HashMap::from([("aaaa".to_string(), pilot)])
+        );
+    }
+
+    /// An empty list removes the release's row and leaves another release's.
+    #[tokio::test]
+    async fn an_empty_list_removes_a_release_s_corrections_and_leaves_the_others() {
+        let st = Store::in_memory();
+        let (skyfall, pilot) = two_corrections();
+        st.put_corrections("aaaa".into(), skyfall).await.unwrap();
+        st.put_corrections("bbbb".into(), pilot.clone())
+            .await
+            .unwrap();
+        st.put_corrections("aaaa".into(), vec![]).await.unwrap();
+        assert_eq!(st.corrections_of("aaaa".into()).await.unwrap(), vec![]);
+        assert_eq!(
+            st.try_all_corrections().await.unwrap(),
+            HashMap::from([("bbbb".to_string(), pilot)])
+        );
+        let txn = st.db.begin_read().unwrap();
+        let table = txn.open_table(CORRECTIONS_TABLE).unwrap();
+        assert!(table.get("aaaa").unwrap().is_none(), "the row is gone");
+    }
+
+    /// Decision 1: a row that does not decode fails every read that would take it in, so nothing
+    /// places a corrected file by its name because its correction could not be read. Another
+    /// release's row still reads.
+    #[tokio::test]
+    async fn a_corrections_row_that_does_not_decode_fails_the_reads() {
+        let st = Store::in_memory();
+        let (skyfall, _) = two_corrections();
+        st.put_corrections("aaaa".into(), skyfall.clone())
+            .await
+            .unwrap();
+        let txn = st.db.begin_write().unwrap();
+        put_raw_in(&txn, "corrections", "bbbbbbbbcccc", b"not a correction");
+        txn.commit().unwrap();
+        let err = st
+            .corrections_of("bbbbbbbbcccc".into())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("bbbbbbbb") && !err.contains("cccc"),
+            "names the release by eight characters: {err}"
+        );
+        assert!(st.try_all_corrections().await.is_err());
+        assert!(st
+            .corrected_away_from(crate::scraper::MediaKind::Movie, 37724)
+            .await
+            .is_err());
+        assert_eq!(st.corrections_of("aaaa".into()).await.unwrap(), skyfall);
+    }
+
+    /// Rule 20: the releases whose corrections moved a file away from film 37724, and no other.
+    #[tokio::test]
+    async fn corrected_away_from_gives_the_releases_that_moved_a_file_away_from_the_title() {
+        use crate::corrections::fixtures::correction;
+        use crate::corrections::Away;
+        use crate::scraper::MediaKind;
+        use crate::torrents::Placement;
+        let st = Store::in_memory();
+        let (skyfall, pilot) = two_corrections();
+        st.put_corrections("AAAA".into(), skyfall).await.unwrap();
+        st.put_corrections("bbbb".into(), pilot).await.unwrap();
+        st.put_corrections(
+            "cccc".into(),
+            vec![correction(
+                "/Spectre.mkv",
+                9_000,
+                Placement::Film { tmdb_id: 206647 },
+                Placement::Film { tmdb_id: 37724 },
+            )],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            st.corrected_away_from(MediaKind::Movie, 37724)
+                .await
+                .unwrap(),
+            HashMap::from([("aaaa".to_string(), Away::Whole)])
+        );
+        assert_eq!(
+            st.corrected_away_from(MediaKind::Series, 1396)
+                .await
+                .unwrap(),
+            HashMap::from([("bbbb".to_string(), Away::Episodes(vec![(1, 1)]))])
+        );
+        assert!(st
+            .corrected_away_from(MediaKind::Movie, 1)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    /// The table is created when a database is opened, a new one or one an earlier build of
+    /// version 10 wrote without it, and the schema's version stays 10.
+    #[tokio::test]
+    async fn a_database_opened_by_this_build_has_the_corrections_table() {
+        let fresh = TempDb::new("corrections_fresh");
+        drop(Store::open(&fresh.path).unwrap());
+        let (tables, version) = tables_and_version(&fresh.path);
+        assert!(tables.contains(&"corrections".to_string()), "{tables:?}");
+        assert_eq!(version, 10);
+
+        let earlier = TempDb::new("corrections_earlier_v10");
+        {
+            let db = Database::create(&earlier.path).unwrap();
+            let txn = db.begin_write().unwrap();
+            txn.open_table(META_TABLE)
+                .unwrap()
+                .insert(SCHEMA_VERSION_KEY, &10u64)
+                .unwrap();
+            txn.commit().unwrap();
+        }
+        drop(Store::open(&earlier.path).unwrap());
+        let (tables, version) = tables_and_version(&earlier.path);
+        assert!(tables.contains(&"corrections".to_string()), "{tables:?}");
+        assert_eq!(version, 10);
+    }
+
     #[tokio::test]
     async fn adding_an_entry_that_exists_keeps_the_first_one() {
         let st = Store::in_memory();
@@ -14313,6 +14570,36 @@ mod account_move_tests {
             .unwrap();
 
         assert!(store.all_stuck_since().is_empty());
+    }
+
+    /// The move keeps every correction: what a person said a release's files are holds in any
+    /// debrid account.
+    #[tokio::test]
+    async fn a_move_keeps_the_corrections() {
+        use crate::corrections::fixtures::correction;
+        use crate::torrents::Placement;
+        let store = Store::in_memory();
+        library(&store).await;
+        let corrections = vec![correction(
+            "Film.mkv",
+            9_000,
+            Placement::Film { tmdb_id: 1 },
+            Placement::Film { tmdb_id: 2 },
+        )];
+        store
+            .put_corrections("aaaa".into(), corrections.clone())
+            .await
+            .unwrap();
+
+        store
+            .begin_account_move(one_waiting(), &new_account())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            store.try_all_corrections().await.unwrap(),
+            HashMap::from([("aaaa".to_string(), corrections)])
+        );
     }
 
     /// A move whose transaction fails changes nothing: the old account's records, the users' and

@@ -163,6 +163,7 @@ async fn place_listed(
     let mut placed_record = TorrentRecord {
         origin: rec.origin,
         added_at: rec.added_at,
+        first_written: rec.first_written,
         status: rec.status,
         fetched_for: rec.fetched_for,
         shown_only: rec.shown_only,
@@ -2569,7 +2570,8 @@ pub(crate) async fn record_mirror_owned(
         }
         let (origin, written) = match only_shown {
             // Made to count as a new record is written: each copy with no quality takes its own
-            // file's, and the record counts as added now. So this tick's dedup does not rank it
+            // file's, and the record counts as added now, keeping when it was first written
+            // (`TorrentRecord::written_again`). So this tick's dedup does not rank it
             // lowest, and leaves its titles alone for the idle window (`fresh_dedup_groups`).
             Some(rec) => (rec.origin, {
                 let (info, prefs) = (info.clone(), prefs.clone());
@@ -2579,7 +2581,7 @@ pub(crate) async fn record_mirror_owned(
                             return false;
                         }
                         stored.shown_only = false;
-                        stored.added_at = now;
+                        stored.written_again(now);
                         fill_imdb_ids(&mut stored.titles, &imdb_ids);
                         give_new_copies_quality(&info, stored, &nothing_placed(), &prefs);
                         true
@@ -2595,6 +2597,7 @@ pub(crate) async fn record_mirror_owned(
                     // with its titles.
                     origin: Origin::AddedDirectly,
                     added_at: now,
+                    first_written: None,
                     status: OwnedStatus::Verified,
                     fetched_for: None,
                     shown_only,
@@ -7683,6 +7686,29 @@ mod tests {
             store.get_owned("hfetched".into()).await.unwrap().status,
             OwnedStatus::Pending
         );
+    }
+
+    /// A record that is only shown and starts to count is added now, for dedup's idle window, and
+    /// keeps since when the release has been in the library (rule 25).
+    #[tokio::test]
+    async fn a_record_that_starts_to_count_keeps_since_when_it_is_in_the_library() {
+        let store = mirror_test_store();
+        let (record, shown) = only_shown_skyfall(
+            "hshown",
+            crate::torrents::TorrentRecord {
+                added_at: 100,
+                ..skyfall_added_directly()
+            },
+        );
+        store.put_torrent("hshown".into(), record).await.unwrap();
+        let before = crate::now_unix_secs();
+
+        mirror_pass(&store, &shown, before).await;
+
+        let rec = store.get_torrent("hshown".into()).await.unwrap();
+        assert!(!rec.shown_only);
+        assert!(rec.added_at >= before, "added now: {}", rec.added_at);
+        assert_eq!(rec.in_library_since(), 100);
     }
 
     /// Minimal `Verified` movie `TitleCopy` with the given origin, for the reaper tests.
@@ -17390,6 +17416,7 @@ mod scan_tick_tests {
         let record = crate::torrents::TorrentRecord {
             origin: Origin::AddedDirectly,
             added_at: 1,
+            first_written: None,
             status: OwnedStatus::Verified,
             fetched_for: None,
             shown_only: false,

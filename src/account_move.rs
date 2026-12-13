@@ -748,11 +748,11 @@ async fn handle(app: &AppState, item: &MoveItem, reads: &RunReads, may_ask: bool
         // and added now, for `observe` to check as a torrent the move brought over (and to name
         // its files as this account lists them, ruling 25). Left to the account mirror, it would
         // be recorded as added directly, and every title of a set would go on a list.
-        let record = TorrentRecord {
+        let mut record = TorrentRecord {
             status: OwnedStatus::Pending,
-            added_at: crate::now_unix_secs(),
             ..record
         };
+        record.written_again(crate::now_unix_secs());
         match app.store.put_torrent_if_absent(hash.clone(), record).await {
             Ok(_) => debug!(
                 "move: tmdb {}: {hash} is in the new account already; recorded for its check",
@@ -2826,7 +2826,8 @@ mod tests {
 
     /// Rule 45: the record in the new account is the record the torrent had, `Pending` and added at
     /// the add: how it arrived, what DMM fetched it for, its titles, and each file with its
-    /// placement and quality, the files placed on nothing included. The new account lists the files
+    /// placement and quality, the files placed on nothing included. It keeps since when the release
+    /// has been in the library (rule 25 of the re-match design). The new account lists the files
     /// at the paths the old one did, as within one debrid service, so no path is renamed (ruling
     /// 25). No title is invented for a torrent added directly to have been fetched for, and no
     /// staging intent is left.
@@ -2905,11 +2906,13 @@ mod tests {
         for (hash, old) in [("pack", pack), ("set", set)] {
             let new = store.get_torrent(hash.into()).await.expect("recorded");
             assert!(new.added_at >= before, "{hash}: added at the add");
+            assert_eq!(new.in_library_since(), old.added_at, "{hash}");
             assert_eq!(
                 new,
                 TorrentRecord {
                     status: OwnedStatus::Pending,
                     added_at: new.added_at,
+                    first_written: Some(old.added_at),
                     ..old
                 },
                 "{hash}"
@@ -2925,7 +2928,8 @@ mod tests {
 
     /// Rule 45 on a move back to an account that still holds the releases: a torrent DMM fetched
     /// gets the record it had, `Pending` and added at the run, with what DMM fetched it for, its
-    /// titles and each file's placement and quality. One added directly gets no record from the
+    /// titles and each file's placement and quality, and since when the release has been in the
+    /// library (rule 25 of the re-match design). One added directly gets no record from the
     /// move and counts as brought over, for the account mirror to take up as before. Nothing is
     /// added.
     #[tokio::test]
@@ -2977,11 +2981,13 @@ mod tests {
         assert!(added.lock().unwrap().is_empty(), "nothing is added");
         let new = store.get_torrent("set".into()).await.expect("recorded");
         assert!(new.added_at >= before, "added at the run");
+        assert_eq!(new.in_library_since(), set.added_at);
         assert_eq!(
             new,
             TorrentRecord {
                 status: OwnedStatus::Pending,
                 added_at: new.added_at,
+                first_written: Some(set.added_at),
                 ..set
             }
         );

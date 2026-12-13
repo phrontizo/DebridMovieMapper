@@ -20,6 +20,14 @@ An item an earlier build stored for an account move names one: it noted a pack a
 Otherwise a move writes each torrent's record as it was, and invents no `fetched_for` (`account_move.md`).
 Whether DMM fetched a torrent is read from `origin`, never from `fetched_for`.
 
+`added_at` is when the torrent was last added, and the checks of an add time from it.
+`first_written` is when the record was first written, which rule 25 of the re-match design (`docs/superpowers/specs/2026-12-13-re-match-design.md`) reads as the start of the release's stay in the library.
+`written_again(now)` sets `added_at` to `now` and keeps `first_written`, and the three writers that write a record over one already there call it: `acquire`'s re-add of a lapsed copy and the record a move brings over (`record_added`), a move's record of a torrent DMM fetched that the new account holds already, and the account mirror when a record that was only shown starts to count.
+`record_added` calls it for a new fetch's record too, so that record carries in `first_written` the time `acquire` began, a little before it was written.
+`in_library_since` is `first_written`, else `added_at`.
+A time of 0 counts as no time, so a record whose `added_at` is 0, as a move of an earlier build stored it, reads as first written when it is written again.
+The field is not written while it is unset, and a record written before it existed reads with none.
+
 `re_added` is set while the record is a lapsed copy `acquire` added back, still `Pending`: it holds the status the lapsed record had (`acquire.md`).
 `observe` never sets such a torrent aside as a set, and settles one added directly that was `Verified` without checking it again; the settle drops the note.
 It is not written when it is unset, so a record without it is stored as before.
@@ -30,7 +38,7 @@ That variant holds the episodes and the quality the torrent is taken to supply o
 Each is a `FileRecord` with its path, its size, its own quality (rule 4) and a `Placement` (rule 3): a copy of a film, a copy of one or more episodes of a show, or a copy of nothing.
 A copy of nothing can name the title it is shown beside: a smaller file of a film (rule 11) or a show's file that maps to no episode (rule 12).
 
-A record that lacks `fetched_for`, `shown_only`, `titles` or `re_added` reads with none, `false`, no title and none.
+A record that lacks `first_written`, `fetched_for`, `shown_only`, `titles` or `re_added` reads with none, none, `false`, no title and none.
 A `HeldTitle` that lacks its IMDB id or languages reads with an empty id and none, a `FileRecord` without a quality reads with none, a copy of nothing that names no title reads as beside nothing, and an `Unread` without its episodes or quality reads with none.
 
 ## What a record answers
@@ -57,6 +65,7 @@ A smaller file of a film, shown beside the film's copy, does not count, and nor 
 Each file is matched by its path, else by its name and size, the exact paths first and each listed file to one recorded file at most.
 Among the pairs of a recorded file and a listed file of one name and size, the closest are paired first: the pair whose paths end in the most of the same folders, then the pair whose paths are nearest in depth, so a file at the torrent's root is not taken for one of the same name in a folder.
 So the episodes of two seasons with one file name and size each keep their own placement, whatever order the record and the listing give them in (`files_of_one_name_and_size_are_told_apart_by_their_folders`, `the_closest_paths_are_paired_first`).
+The pairing is `pair_with_listing`, which `corrections::by_listed_path` also uses to find each correction's file in a listing (`corrections.md`).
 `listed_file`, which the acquisition engine uses to find one recorded file in a listing, looks for that file alone: the file at its path, else, of the files of its name and size, the closest by the same measure (`closeness`).
 It keeps no account of the files other recorded files took, so two recorded files of one name, size and folders can find the same listed file.
 A matched file takes the listed path and keeps its placement and quality (`a_record_takes_the_paths_the_new_listing_gives_its_files`).

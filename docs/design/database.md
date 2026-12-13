@@ -24,6 +24,10 @@ A database from a Trakt build can hold both; a 1.x one holds neither.
 Authoritative tables hold what exists nowhere else:
 
 - `torrents` and `selection` hold how each torrent arrived, the titles it holds, what each of its files is a copy of and the copy each slot serves.
+- `corrections` holds what a person said a release's files are, by the release's hash.
+  A row outlives the torrent's record, and only a person removes one.
+  It was added without a schema bump: `ensure_schema` creates it on every open, and an older build never opens it.
+  A row that does not decode fails every read of it, so nothing places a corrected file by its name because its correction could not be read.
 - `users` holds the accounts.
 - `watchlist`, `list_left` and `leaving` hold who lists what, what left each list and when each unlisted title started leaving.
 - `watch_state` holds what each user has watched, which Jellyfin stops reporting once a title leaves the library.
@@ -42,7 +46,7 @@ It was added without a schema bump, like `staging`: `ensure_schema` creates it o
 `torrent_infos`, `blacklist`, `upgrade_checks` and `staging` are as `docs/architecture.md` describes.
 
 A genuinely corrupt / damaged `metadata.db` (a bad-header `Io(InvalidData)`, a truncated file, redb's `Corrupted`/`RepairAborted`) is **moved aside** to `<db_path>.corrupt` (or `<db_path>.corrupt.<n>` when that name already exists, so an earlier backup is never clobbered) and recreated rather than crashing the service.
-The old file is kept as `<db_path>.corrupt`, but the recreated DB starts without the users, lists, watch state, the torrents' records, selections and blacklist, and with setup unfinished (only the `torrent_infos` cache and the `upgrade_checks` cursor regenerate), so this is not lossless.
+The old file is kept as `<db_path>.corrupt`, but the recreated DB starts without the users, lists, watch state, the torrents' records, corrections, selections and blacklist, and with setup unfinished (only the `torrent_infos` cache and the `upgrade_checks` cursor regenerate), so this is not lossless.
 Its settings record is seeded from the environment again at that start, and the file moved aside can still hold the old record, with the tokens, keys and addresses listed above.
 A truncated file whose intact header records a longer layout makes redb panic inside `Database::create`; `try_open` catches the panic and treats it as corruption.
 Authoritative tables added in later phases are migrated, never silently dropped (e.g. v7→v8 rewrites owned records in place to flag `quality.unverified` on those a `selection` entry serves from a non-MKV/MP4 file — engine-acquired copies; pre-existing account-mirror copies have no selection entry and are not flagged retroactively).
@@ -103,7 +107,7 @@ A `selection` row that does not decode is left as it is and logged the same way.
 
 ## Stored types and the schema version
 
-The rule below covers the rows stored as JSON records: the torrent's record of `torrents.rs`, those of the record types in `store.rs`, `watchlist.rs`, `users.rs`, `watch_state.rs` and `titles.rs`, the setup draft (`setup.rs`, under a `ui_settings` key), the settings record (`settings.rs`, under another), the state of an account move (`account_move.rs`, under a third), the `torrent_infos` rows, each a `TorrentInfo` (`rd_client.rs`), and the `stuck_since` rows, each an `unfinished::StuckSince`.
+The rule below covers the rows stored as JSON records: the torrent's record of `torrents.rs`, those of the record types in `store.rs`, `watchlist.rs`, `users.rs`, `watch_state.rs` and `titles.rs`, the setup draft (`setup.rs`, under a `ui_settings` key), the settings record (`settings.rs`, under another), the state of an account move (`account_move.rs`, under a third), the `torrent_infos` rows, each a `TorrentInfo` (`rd_client.rs`), the `stuck_since` rows, each an `unfinished::StuckSince`, and the `corrections` rows, each a list of `corrections::Correction`.
 Every field of the settings record has a default and it holds no enum, so a new setting is a new field and needs no version step.
 `leaving`, `removed_hashes`, `upgrade_checks` and `meta` hold integers, and the other `ui_settings` values are plain strings, so it does not reach them.
 A new enum variant, or a new field without `#[serde(default)]`, in a stored type raises the schema version, as the comment above the stored types in `store.rs` says.

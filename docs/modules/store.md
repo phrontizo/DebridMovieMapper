@@ -85,6 +85,7 @@ Another value, under `account_move::MOVE_KEY`, is the state of a move to another
 It stores `state` under `MOVE_KEY` and `settings` as the settings record (its text from `settings::encode`), each encoded as `set_ui_setting` encodes a value (`ui_setting_row`), and empties every table that holds the old account's records alone: `torrents`, `selection`, `staging` (with this process's notes of its intents, dropped once the transaction commits), `removed_hashes`, `torrent_infos`, `fetch_misses` and `stuck_since` (the old account's listings counted its times, and the new account may list the same hashes, so a row left behind could carry an old run on after a restart; `a_move_forgets_the_stuck_times`).
 It keeps `users`, `sessions`, `watchlist`, `list_left`, `leaving`, `watch_state` and `titles`, which are the users' and no account's, and the other `ui_settings` rows.
 It keeps `episode_plans` too: a plan names the episodes of a listed show the monitor planned to fetch, which depends on the lists and TMDB, not on the account, and the monitor's next run writes it again.
+It keeps `corrections` too: what a person said a release's files are holds in any account (`a_move_keeps_the_corrections`).
 It keeps `blacklist` and `upgrade_checks` too: a release a check rejected for a title is the same release in any account, and the cursor only orders the upgrade pass, whose rows for titles no longer owned the scan loop's daily prune drops.
 `meta` is kept as well, since it names no copy.
 A transaction that fails changes nothing (`a_move_forgets_the_old_accounts_records_and_keeps_the_users`, `a_move_that_fails_to_commit_changes_nothing`).
@@ -145,6 +146,14 @@ The `stuck_since` table, created by `ensure_schema` with no schema bump, maps a 
 `fail_stuck_writes` is its `#[cfg(test)]` helper, which makes the next writes fail with nothing written.
 `all_stuck_since` reads the table as a map, logging and skipping a row that does not decode; it is a blocking read, because `AppState::build`, which restores the times at start-up, is not async.
 `begin_account_move` empties the table in the switch's transaction (below).
+The `corrections` table, created by `ensure_schema` with no schema bump, maps a release's lowercased hash to a JSON list of its `corrections::Correction`s, one per file a person said is something else (`corrections.md`).
+It is authoritative: only a person removes a correction, and the row outlives the torrent's record.
+`corrections_of(hash)` reads one release's list, and none when it has no row.
+`try_all_corrections` reads every row, by hash.
+`corrected_away_from(kind, tmdb_id)` gives, by hash, every release whose corrections moved a file away from that title, with what they moved (`corrections::away_from`, rule 20 of the re-match design).
+All three fail on a read error and on a row that does not decode, and the error names the release by the first eight characters of its hash, so nothing places a corrected file by its name because its correction could not be read (`a_corrections_row_that_does_not_decode_fails_the_reads`).
+`put_corrections(hash, corrections)` writes a release's list over the one it had, and an empty list removes the row.
+It is a `#[cfg(test)]` helper, for the tests and the browser suite's fixture.
 Three more tables hold watch state, title details and fetch misses, created by `ensure_schema` with no migration step.
 The `watch_state` table holds a `TitleWatch` per user and title, keyed by `<user id>|<m|s>|<tmdb id>` like the watchlist (`get_watch`, `all_watch`).
 `try_get_watch` reads one row as `get_watch` does, but fails on a read error or a row that does not decode, where `get_watch` reads as no state; the UI add and a direct add use it to decide whether an entry counts from now, and a Jellyfin link to decide whether an entry comes off.

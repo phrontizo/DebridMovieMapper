@@ -1498,10 +1498,10 @@ impl AcquisitionEngine {
             .then(|| record.re_added.unwrap_or(record.status));
         let mut record = TorrentRecord {
             status: OwnedStatus::Pending,
-            added_at: now_secs(),
             re_added,
             ..record
         };
+        record.written_again(now_secs());
         // Ruling 25: a record a move brings over or a lapsed copy's, whose files are read, names
         // them as the debrid service lists them, when the add returns that listing; `observe` does
         // it otherwise for a move's.
@@ -5772,6 +5772,41 @@ mod tests {
         assert_eq!(settled.status, OwnedStatus::Verified);
         assert_eq!(settled.re_added, None);
         assert!(provider.deleted.lock().unwrap().is_empty());
+    }
+
+    /// A lapsed copy written again by its re-add is added now, so the checks of the add time from
+    /// now, and keeps since when the release has been in the library (rule 25).
+    #[tokio::test]
+    async fn a_lapsed_re_add_keeps_since_when_the_release_is_in_the_library() {
+        use crate::torrents::fixtures::{fetched, film, film_file};
+        let movie = film(27205, "Movie", "2023");
+        let lapsed = TorrentRecord {
+            added_at: 100,
+            ..fetched(
+                &movie,
+                vec![movie.clone()],
+                vec![film_file("Movie.2023.1080p.x265.mkv", 10, 27205)],
+            )
+        };
+        let st = store_listing_the_film_with(lapsed).await;
+        let eng = engine(
+            provider_re_adding_h1(),
+            Arc::new(MockScraper {
+                candidates: vec![cand("h1", true)],
+                ..Default::default()
+            }),
+            Arc::new(OkValidator(true)),
+            Arc::new(RecordingProber::default()),
+            st.clone(),
+        );
+        let before = now_secs();
+        assert_eq!(
+            eng.acquire(req()).await,
+            AcquireOutcome::Pending("h1".into())
+        );
+        let rec = st.get_torrent("h1".into()).await.expect("recorded");
+        assert!(rec.added_at >= before, "added now: {}", rec.added_at);
+        assert_eq!(rec.in_library_since(), 100);
     }
 
     /// A lapsed copy added directly that was settled was taken in without a check, and its re-add
@@ -12414,6 +12449,7 @@ mod tests {
         TorrentRecord {
             origin: Origin::Fetched,
             added_at: now_secs(),
+            first_written: None,
             status: OwnedStatus::Pending,
             fetched_for: Some(crate::torrents::FetchedFor {
                 kind: MediaKind::Series,
