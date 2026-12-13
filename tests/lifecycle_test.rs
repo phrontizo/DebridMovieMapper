@@ -137,9 +137,10 @@ async fn lifecycle_steps(
         files: Vec::new(),
     };
     let tmdb_down = std::sync::atomic::AtomicBool::new(false);
-    let placed = match place_torrent(&info, None, &nothing, tmdb, &tmdb_down).await {
+    let placed = match place_torrent(&info, None, &nothing, &[], tmdb, &tmdb_down).await {
         Placing::Done(placed) => placed,
         Placing::TmdbUnavailable => panic!("[{label}] placing Sintel asked TMDB, which failed"),
+        Placing::SizesUnknown => unreachable!("no correction was given"),
     };
     let shown = ShownTorrent {
         fallback: fallback_metadata(&info),
@@ -354,13 +355,14 @@ async fn run_acquire(kind: ProviderKind, provider_token: String, label: &str) {
                 .get_torrent_info(&t.id)
                 .await
                 .expect("get_torrent_info for the acquired torrent");
-            let placed =
-                match place_torrent(&info, request.as_ref(), &known, &tmdb, &tmdb_down).await {
-                    Placing::Done(placed) => placed,
-                    Placing::TmdbUnavailable => {
-                        panic!("[{label}] placing Sintel's copy {hash} asked TMDB, which failed")
-                    }
-                };
+            let placing = place_torrent(&info, request.as_ref(), &known, &[], &tmdb, &tmdb_down);
+            let placed = match placing.await {
+                Placing::Done(placed) => placed,
+                Placing::TmdbUnavailable => {
+                    panic!("[{label}] placing Sintel's copy {hash} asked TMDB, which failed")
+                }
+                Placing::SizesUnknown => unreachable!("no correction was given"),
+            };
             let fallback = match fetched_title(&store, &hash).await {
                 Some(m) => m,
                 None => fallback_metadata(&info),
@@ -819,13 +821,14 @@ async fn run_watchlist(kind: ProviderKind, provider_token: String, label: &str) 
             files: Vec::new(),
         };
         let tmdb_down = std::sync::atomic::AtomicBool::new(false);
-        let placed =
-            match place_torrent(&infos[0], Some(&request), &unread, &tmdb, &tmdb_down).await {
-                Placing::Done(placed) => placed,
-                Placing::TmdbUnavailable => {
-                    panic!("[{label}] placing Sintel's copy {hash} asked TMDB, which failed")
-                }
-            };
+        let placing = place_torrent(&infos[0], Some(&request), &unread, &[], &tmdb, &tmdb_down);
+        let placed = match placing.await {
+            Placing::Done(placed) => placed,
+            Placing::TmdbUnavailable => {
+                panic!("[{label}] placing Sintel's copy {hash} asked TMDB, which failed")
+            }
+            Placing::SizesUnknown => unreachable!("no correction was given"),
+        };
         assert!(
             placed
                 .files

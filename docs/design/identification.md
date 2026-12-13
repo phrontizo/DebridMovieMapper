@@ -29,6 +29,10 @@ A due retry keeps its place in the VFS until its new result replaces it in place
 ## Identifying the files of one torrent
 
 `placing::place_torrent` places each video file of a torrent on a film, on episodes of a show or on nothing (`docs/modules/placing.md`); the scan tick calls it for every complete torrent whose files no record holds placed (`docs/modules/tasks.md`).
+A file a person has corrected (`docs/modules/corrections.md`) is placed as the correction says before its name is read, so nothing below applies to it, and TMDB is not asked about it (rule 6 of `docs/superpowers/specs/2026-12-13-re-match-design.md`).
+The other files of the torrent are grouped and searched as below, and a film a correction places counts as one the torrent holds.
+A scan tick that cannot read the corrections places no torrent.
+A release one of whose corrections finds no listed file, while TorBox lists a file of the corrected file's name with no size yet, is placed once the size is listed; until then its files are fetched again on the backoff a torrent listed with no files has.
 A file's key is the title `clean_name` reads from its `identification_name`, cut before an episode code `clean_name` leaves in (a run-on code such as `S01E02E03`), with the name's year; no number is cut out of a title.
 In a name with an episode code, only a year before the code counts, and a year inside a title counts as a year (`1917`).
 A name that gives neither a year nor an episode code is weak.

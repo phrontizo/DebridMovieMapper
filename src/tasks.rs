@@ -103,39 +103,59 @@ fn give_new_copies_quality(
 
 /// What a scan tick places torrents' files with: the store that holds their records, TMDB, the
 /// quality preferences a new copy's quality is read under, the tick's TMDB circuit breaker
-/// (`tmdb_down`, which [`crate::placing::place_torrent`] reads and sets) and the hashes DMM removed
-/// within the listing's lag ([`removed_since`]).
+/// (`tmdb_down`, which [`crate::placing::place_torrent`] reads and sets), the hashes DMM removed
+/// within the listing's lag ([`removed_since`]) and every release's corrections, by its lowercased
+/// hash, read once for the tick ([`Store::try_all_corrections`]).
 struct Placer<'a> {
     store: &'a Store,
     tmdb: &'a TmdbClient,
     prefs: &'a crate::config::QualityPrefs,
     tmdb_down: &'a std::sync::atomic::AtomicBool,
     removed_lately: &'a std::collections::HashSet<String>,
+    corrections: &'a HashMap<String, Vec<crate::corrections::Correction>>,
+}
+
+impl Placer<'_> {
+    /// The corrections of the release whose lowercased hash is `hash`.
+    fn corrections_of(&self, hash: &str) -> &[crate::corrections::Correction] {
+        self.corrections
+            .get(hash)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+}
+
+/// Why [`place_listed`] placed and wrote nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unplaced {
+    /// TMDB could not be asked, a search having failed now or earlier in the tick
+    /// ([`Placing::TmdbUnavailable`]).
+    TmdbUnavailable,
+    /// A correction of the release finds no listed file while a file is listed with no size yet
+    /// ([`Placing::SizesUnknown`]).
+    SizesUnknown,
 }
 
 /// Rule 9 for one listed torrent whose files are to be placed, with rules 13 and 16. Its files are
 /// placed with the request its record's `fetched_for` names (`TorrentRecord::request_for`, the
-/// request `observe` checks the fetch by) and with what is known of them as `known`: the record's
-/// placements, else what the scan remembers placing of a torrent with no record (`remembered`). A
-/// record then takes what placing gave, each new copy with the quality of its own file
+/// request `observe` checks the fetch by), with what is known of them as `known`: the record's
+/// placements, else what the scan remembers placing of a torrent with no record (`remembered`),
+/// and with the release's corrections, which decide for the files they name (rule 6 of the re-match
+/// design). A record then takes what placing gave, each new copy with the quality of its own file
 /// ([`give_new_copies_quality`]): one whose files were unread through [`Store::place_unread`], its
 /// status unchanged, and one whose files are read through [`Store::replace_files`], which writes
 /// only a change. A torrent with no record is left to the account mirror, and one that DMM removed
 /// within the listing's lag is not placed afresh (ruling 9): what the scan remembers of it comes
-/// back as it is. `None` when TMDB could not be asked, a search having failed now or earlier in the
-/// tick ([`Placing::TmdbUnavailable`]); nothing is written then.
+/// back as it is. An [`Unplaced`] error says why nothing was placed; nothing is written then.
 async fn place_listed(
     placer: &Placer<'_>,
     info: &crate::rd_client::TorrentInfo,
     record: Option<&TorrentRecord>,
     remembered: Option<&Placed>,
-) -> Option<Placed> {
-    if record.is_none()
-        && placer
-            .removed_lately
-            .contains(&info.hash.to_ascii_lowercase())
-    {
-        return Some(remembered.cloned().unwrap_or_else(nothing_placed));
+) -> Result<Placed, Unplaced> {
+    let hash = info.hash.to_ascii_lowercase();
+    if record.is_none() && placer.removed_lately.contains(&hash) {
+        return Ok(remembered.cloned().unwrap_or_else(nothing_placed));
     }
     let request = record.and_then(|rec| {
         let wanted = rec.fetched_for?;
@@ -145,19 +165,22 @@ async fn place_listed(
         Some(rec) => rec.placed().unwrap_or_else(nothing_placed),
         None => remembered.cloned().unwrap_or_else(nothing_placed),
     };
-    let Placing::Done(placed) = crate::placing::place_torrent(
+    let placed = match crate::placing::place_torrent(
         info,
         request.as_ref(),
         &known,
+        placer.corrections_of(&hash),
         placer.tmdb,
         placer.tmdb_down,
     )
     .await
-    else {
-        return None;
+    {
+        Placing::Done(placed) => placed,
+        Placing::TmdbUnavailable => return Err(Unplaced::TmdbUnavailable),
+        Placing::SizesUnknown => return Err(Unplaced::SizesUnknown),
     };
     let Some(rec) = record else {
-        return Some(placed);
+        return Ok(placed);
     };
     // The record as it holds the placing, so its copies are read as the store will read them.
     let mut placed_record = TorrentRecord {
@@ -173,7 +196,6 @@ async fn place_listed(
     };
     give_new_copies_quality(info, &mut placed_record, &known, placer.prefs);
     let placed = placed_record.placed().unwrap_or(placed);
-    let hash = info.hash.to_ascii_lowercase();
     let written = if rec.files_read() {
         placer
             .store
@@ -188,7 +210,7 @@ async fn place_listed(
     if let Err(e) = written {
         warn!("scan: recording the placed files of {} failed: {}", hash, e);
     }
-    Some(placed)
+    Ok(placed)
 }
 
 /// How a scan tick shows a listed `downloaded` torrent whose listing it holds, before anything
@@ -242,6 +264,13 @@ enum Read {
     /// TMDB could not be asked: shown with nothing placed, under its fallback, and placed again
     /// after [`TMDB_RETRY_AFTER`] (rule 15).
     TmdbUnavailable(ShownTorrent),
+    /// Not placed, as the tick could not read the corrections: shown with nothing placed, under
+    /// its fallback, and placed by the next tick that can read them.
+    CorrectionsUnread(ShownTorrent),
+    /// Not placed, as a correction of it waits for a file's size ([`Unplaced::SizesUnknown`]):
+    /// shown with nothing placed, under its fallback, with its listing kept, and read again on the
+    /// backoff of [`refresh_fileless_infos`].
+    SizesUnknown(ShownTorrent),
     /// Not shown (ruling 9).
     Hidden,
 }
@@ -637,9 +666,11 @@ async fn update_tick_vfs(
 const PRUNE_EVERY: Duration = Duration::from_secs(86_400);
 
 /// Fetch again the files of the listed `downloaded` torrents in `fileless` (index into
-/// `current_data`, torrent id), whose cached listing shows no emittable video file, once each is
-/// due ([`FIRST_INFO_REFRESH_AFTER`] after it is first noticed, then [`INFO_REFRESH_AFTER`] after
-/// every fetch that fails or still finds none; at most [`MAX_INFO_REFRESHES_PER_TICK`] per tick).
+/// `current_data`, torrent id), whose cached listing shows no emittable video file or one with no
+/// size yet that a correction of the release waits for ([`crate::placing::waits_for_sizes`]), once
+/// each is due ([`FIRST_INFO_REFRESH_AFTER`] after it is first noticed, then [`INFO_REFRESH_AFTER`]
+/// after every fetch that fails or still finds none; at most [`MAX_INFO_REFRESHES_PER_TICK`] per
+/// tick).
 /// A fresh file list that holds an emittable video file replaces the cached one, in this tick's
 /// data, the scan state and the listing cache, and the torrent's files are placed from it (rule 16,
 /// [`place_listed`]): a record keeps the placements it holds and a file new to it is placed, a
@@ -648,7 +679,9 @@ const PRUNE_EVERY: Duration = Duration::from_secs(86_400);
 /// [`crate::placing::place_torrent`] reads and sets) is shared with the placings that follow, so
 /// an outage costs one retry budget per tick. A refresh TMDB could not place changes nothing and
 /// is tried again after [`TMDB_RETRY_AFTER`]; until then the torrent shows nothing, as it did
-/// while it listed no file. A fetch that fails or still lists none changes nothing either: a
+/// while it listed no file. One whose correction still waits for a file's size
+/// ([`Unplaced::SizesUnknown`]) changes nothing either, is logged at warn and is fetched again
+/// after [`INFO_REFRESH_AFTER`]. A fetch that fails or still lists none changes nothing either: a
 /// cached list is never swapped for an empty one, and a record keeps its placements. A torrent
 /// with no record that DMM removed within the listing's lag stays due and is not fetched until the
 /// lag has passed, so its files are not placed afresh (ruling 9). Torrents no longer listed, or
@@ -689,16 +722,28 @@ async fn refresh_fileless_infos(
             Ok(fresh) if !crate::vfs::emittable_video_files(&fresh).is_empty() => {
                 let record = placer.store.get_torrent(fresh.hash.clone()).await;
                 let remembered = state.seen_torrents.get(&id).map(|(_, placed)| placed);
-                let Some(placed) = place_listed(placer, &fresh, record.as_ref(), remembered).await
-                else {
-                    warn!(
-                        "scan: torrent {} ({}) lists its files again, but TMDB is unreachable; placing them in {}s",
-                        id,
-                        fresh.filename,
-                        TMDB_RETRY_AFTER.as_secs()
-                    );
-                    next.insert(id, now + TMDB_RETRY_AFTER);
-                    continue;
+                let placed = match place_listed(placer, &fresh, record.as_ref(), remembered).await {
+                    Ok(placed) => placed,
+                    Err(Unplaced::TmdbUnavailable) => {
+                        warn!(
+                            "scan: torrent {} ({}) lists its files again, but TMDB is unreachable; placing them in {}s",
+                            id,
+                            fresh.filename,
+                            TMDB_RETRY_AFTER.as_secs()
+                        );
+                        next.insert(id, now + TMDB_RETRY_AFTER);
+                        continue;
+                    }
+                    // Its files are read again once the debrid service has given their sizes.
+                    Err(Unplaced::SizesUnknown) => {
+                        warn!(
+                            "scan: corrected release {} is still waiting for its sizes: a correction of it finds no file while the debrid service lists one it may name with no size; reading its files again in {}s",
+                            hash.get(..8).unwrap_or(&hash),
+                            INFO_REFRESH_AFTER.as_secs()
+                        );
+                        next.insert(id, now + INFO_REFRESH_AFTER);
+                        continue;
+                    }
                 };
                 info!(
                     "scan: torrent {} ({}) lists its files again; placing them",
@@ -1171,12 +1216,25 @@ async fn scan_tick(
     // The tick's TMDB circuit breaker: set by the first placing whose TMDB search failed, after
     // which no placing of the tick that would search asks TMDB again.
     let tmdb_down = std::sync::atomic::AtomicBool::new(false);
+    // What people said files are decides before any name is read (rule 6 of the re-match design),
+    // so a tick that cannot read the corrections places no torrent, and the next one that can
+    // places them.
+    let corrections = match store.try_all_corrections().await {
+        Ok(corrections) => Some(corrections),
+        Err(e) => {
+            warn!("scan: the corrections could not be read ({e}); placing no torrent this tick");
+            None
+        }
+    };
+    let can_place = corrections.is_some();
+    let no_corrections = HashMap::new();
     let placer = Placer {
         store,
         tmdb: tmdb_client,
         prefs: &config.acquisition.prefs,
         tmdb_down: &tmdb_down,
         removed_lately: &removed_lately,
+        corrections: corrections.as_ref().unwrap_or(&no_corrections),
     };
     let mut current_data: Vec<ShownTorrent> = Vec::new();
     // The torrents whose files are to be placed, each with its listing when the tick holds it.
@@ -1245,12 +1303,25 @@ async fn scan_tick(
                 error!("Failed to persist repair replacement to database: {}", e);
             }
             let record = records.get(&new_info.hash.to_ascii_lowercase());
-            let placed = match place_listed(&placer, &new_info, record, Some(&old_placed)).await {
-                Some(placed) => placed,
+            let placing = if can_place {
+                place_listed(&placer, &new_info, record, Some(&old_placed)).await
+            } else {
+                // Nothing is placed while the corrections cannot be read: it is shown as it was.
+                Ok(record
+                    .and_then(TorrentRecord::placed)
+                    .unwrap_or_else(|| old_placed.clone()))
+            };
+            let placed = match placing {
+                Ok(placed) => placed,
+                // The batch shows it with the listing read here, and it waits for the sizes there.
+                Err(Unplaced::SizesUnknown) => {
+                    to_place.push(((*torrent).clone(), Some(new_info)));
+                    continue;
+                }
                 // TMDB could not place a file new to the torrent: the known ones keep their
                 // placements. A record whose files are unread is placed again once TMDB may
                 // answer.
-                None => match record {
+                Err(Unplaced::TmdbUnavailable) => match record {
                     Some(rec) if !rec.files_read() => {
                         state.tmdb_retry.insert(
                             torrent.id.clone(),
@@ -1308,6 +1379,28 @@ async fn scan_tick(
                 );
                 current_data.push(*shown);
             }
+            // A correction of it waits for a file's size: shown with nothing placed, and its files
+            // read again on the refresh's backoff, not placed on every tick.
+            Listed::ToPlace
+                if can_place
+                    && crate::placing::waits_for_sizes(&info, placer.corrections_of(&hash)) =>
+            {
+                debug!(
+                    "scan: corrected release {} waits for its sizes",
+                    hash.get(..8).unwrap_or(&hash)
+                );
+                let shown = ShownTorrent {
+                    fallback: fallback_of(&info, records.get(&hash)),
+                    info,
+                    placed: nothing_placed(),
+                };
+                fileless.push((current_data.len(), torrent.id.clone()));
+                state.seen_torrents.insert(
+                    torrent.id.clone(),
+                    (shown.info.clone(), shown.placed.clone()),
+                );
+                current_data.push(shown);
+            }
             Listed::ToPlace => to_place.push(((*torrent).clone(), Some(info))),
             Listed::Hidden => {}
         }
@@ -1325,18 +1418,23 @@ async fn scan_tick(
             .store(shown - to_place.len(), Ordering::SeqCst);
     }
 
-    refresh_fileless_infos(
-        provider.as_ref(),
-        &placer,
-        state,
-        &mut current_data,
-        fileless,
-    )
-    .await;
+    if can_place {
+        refresh_fileless_infos(
+            provider.as_ref(),
+            &placer,
+            state,
+            &mut current_data,
+            fileless,
+        )
+        .await;
+    }
 
     if !to_place.is_empty() {
         let new_total = to_place.len();
-        info!("Placing the files of {} new torrents...", new_total);
+        // A tick that cannot read the corrections places nothing, so it logs no placing.
+        if can_place {
+            info!("Placing the files of {} new torrents...", new_total);
+        }
         let (records, removed_lately, placer) = (&records, &removed_lately, &placer);
         let mut stream = futures_util::stream::iter(to_place)
             .map(|(torrent, info)| async move {
@@ -1356,17 +1454,21 @@ async fn scan_tick(
                     Listed::Hidden => Read::Hidden,
                     Listed::ToPlace => {
                         let fallback = fallback_of(&info, record);
-                        match place_listed(placer, &info, record, None).await {
-                            Some(placed) => Read::Shown(ShownTorrent {
-                                info,
-                                placed,
-                                fallback,
-                            }),
-                            None => Read::TmdbUnavailable(ShownTorrent {
-                                info,
-                                placed: nothing_placed(),
-                                fallback,
-                            }),
+                        let placing = if can_place {
+                            Some(place_listed(placer, &info, record, None).await)
+                        } else {
+                            None
+                        };
+                        let unplaced = ShownTorrent {
+                            info,
+                            placed: nothing_placed(),
+                            fallback,
+                        };
+                        match placing {
+                            Some(Ok(placed)) => Read::Shown(ShownTorrent { placed, ..unplaced }),
+                            Some(Err(Unplaced::TmdbUnavailable)) => Read::TmdbUnavailable(unplaced),
+                            Some(Err(Unplaced::SizesUnknown)) => Read::SizesUnknown(unplaced),
+                            None => Read::CorrectionsUnread(unplaced),
                         }
                     }
                 };
@@ -1429,6 +1531,25 @@ async fn scan_tick(
                     );
                     Some((id, shown))
                 }
+                // Its listing is kept, so the next tick places it without asking for it again.
+                Ok((id, Read::CorrectionsUnread(shown))) => {
+                    pending_db_writes.push((id.clone(), shown.info.clone()));
+                    Some((id, shown))
+                }
+                // Its listing is kept, and the next tick puts it on the refresh's backoff.
+                Ok((id, Read::SizesUnknown(shown))) => {
+                    let hash = shown.info.hash.to_ascii_lowercase();
+                    info!(
+                        "scan: corrected release {} is waiting for its sizes: a correction of it finds no file while the debrid service lists one it may name with no size; placing its files once the size is listed",
+                        hash.get(..8).unwrap_or(&hash)
+                    );
+                    state.tmdb_retry.remove(&id);
+                    pending_db_writes.push((id.clone(), shown.info.clone()));
+                    state
+                        .seen_torrents
+                        .insert(id.clone(), (shown.info.clone(), shown.placed.clone()));
+                    Some((id, shown))
+                }
                 Ok((_, Read::Hidden)) => None,
                 Err(e) => {
                     error!("Failed to read the files of a torrent: {}", e);
@@ -1447,10 +1568,12 @@ async fn scan_tick(
                 if !pending_db_writes.is_empty() {
                     flush_db_writes(store, &mut pending_db_writes).await;
                 }
-                info!(
-                    "Progress: {}/{} new torrents placed",
-                    processed_new, new_total
-                );
+                if can_place {
+                    info!(
+                        "Progress: {}/{} new torrents placed",
+                        processed_new, new_total
+                    );
+                }
                 update_tick_vfs(app, state, &config, &mut names, &current_data).await;
             }
         }
@@ -6489,14 +6612,16 @@ mod tests {
         let nothing = nothing_placed();
 
         let first = info("t1", "First.Film.2010.1080p");
-        let placing = crate::placing::place_torrent(&first, None, &nothing, &tmdb, &down).await;
+        let placing =
+            crate::placing::place_torrent(&first, None, &nothing, &[], &tmdb, &down).await;
         assert_eq!(placing, Placing::TmdbUnavailable);
         assert!(down.load(Ordering::Relaxed), "the breaker trips");
         let asked = server.requests().len();
         assert!(asked > 0, "the first torrent did ask TMDB");
 
         let second = info("t2", "Second.Film.2012.1080p");
-        let placing = crate::placing::place_torrent(&second, None, &nothing, &tmdb, &down).await;
+        let placing =
+            crate::placing::place_torrent(&second, None, &nothing, &[], &tmdb, &down).await;
         assert_eq!(
             placing,
             Placing::TmdbUnavailable,
@@ -6505,7 +6630,8 @@ mod tests {
 
         let fetched = info("t4", "Fourth.Film.2016.1080p");
         let Placing::Done(placed) =
-            crate::placing::place_torrent(&fetched, Some(&fourth), &nothing, &tmdb, &down).await
+            crate::placing::place_torrent(&fetched, Some(&fourth), &nothing, &[], &tmdb, &down)
+                .await
         else {
             panic!("a fetched torrent's checked file needs no TMDB");
         };
@@ -6557,7 +6683,7 @@ mod tests {
         };
         let down = AtomicBool::new(true); // TMDB already found down this tick
         let placing =
-            crate::placing::place_torrent(&info, None, &nothing_placed(), &tmdb, &down).await;
+            crate::placing::place_torrent(&info, None, &nothing_placed(), &[], &tmdb, &down).await;
         assert_eq!(placing, Placing::TmdbUnavailable);
         assert!(server.requests().is_empty(), "TMDB was not asked");
         let shown = fallback_of(&info, None);
@@ -18915,6 +19041,7 @@ mod scan_tick_tests {
                 prefs: &prefs,
                 tmdb_down: &down,
                 removed_lately: &removed_lately,
+                corrections: &HashMap::new(),
             };
             refresh_fileless_infos(
                 &provider,
@@ -18972,6 +19099,7 @@ mod scan_tick_tests {
             prefs: &prefs,
             tmdb_down: &down,
             removed_lately: &removed_lately,
+            corrections: &HashMap::new(),
         };
 
         // Added directly, its files unread: placing them searches.
@@ -19033,7 +19161,10 @@ mod scan_tick_tests {
         let record = |hash: &'static str| store.get_torrent(hash.into());
 
         let rec = record("hneed").await.unwrap();
-        assert_eq!(place_listed(&placer, &need, Some(&rec), None).await, None);
+        assert_eq!(
+            place_listed(&placer, &need, Some(&rec), None).await,
+            Err(Unplaced::TmdbUnavailable)
+        );
         assert!(
             !record("hneed").await.unwrap().files_read(),
             "nothing is written for a torrent TMDB could not be asked about"
@@ -19068,7 +19199,9 @@ mod scan_tick_tests {
 
         let rec = record("hknown").await.unwrap();
         assert_eq!(
-            place_listed(&placer, &known_info, Some(&rec), None).await,
+            place_listed(&placer, &known_info, Some(&rec), None)
+                .await
+                .ok(),
             set.placed(),
             "every listed file is known"
         );
@@ -19130,6 +19263,7 @@ mod scan_tick_tests {
             prefs: &prefs,
             tmdb_down: &down,
             removed_lately: &removed_lately,
+            corrections: &HashMap::new(),
         };
         // A fetched torrent is asked again an hour on; one not fetched keeps its due time.
         let backed_off = |state: &ScanState, since: tokio::time::Instant| {
@@ -21519,6 +21653,349 @@ mod scan_tick_tests {
             crate::vfs::test_support::season_file_names(&*app.vfs.read().await, "Season 01").len(),
             3
         );
+    }
+
+    /// The file of a Skyfall release that a person said is Inception.
+    const MISNAMED: &str = "Skyfall.2012.1080p/Skyfall.2012.1080p.mkv";
+
+    /// A person's correction of the file at `path`, of `bytes`, which DMM showed as Skyfall, to
+    /// Inception, which it stores with its IMDB id and languages.
+    fn to_inception(path: &str, bytes: u64) -> crate::corrections::Correction {
+        crate::corrections::Correction {
+            title: Some(crate::torrents::HeldTitle::from_request(
+                &inception_request(),
+            )),
+            ..crate::corrections::fixtures::correction(
+                path,
+                bytes,
+                film_placement(37724),
+                film_placement(27205),
+            )
+        }
+    }
+
+    /// Torrent `id` (hash `hash`), the Skyfall release whose one file is `MISNAMED`, of `bytes`.
+    fn misnamed_release(id: &str, hash: &str, bytes: u64) -> TorrentInfo {
+        named(id, hash, "Skyfall.2012.1080p", &[(MISNAMED, bytes)])
+    }
+
+    /// The record of the corrected release `misnamed_release` once a lapsed re-add has turned its
+    /// files back to unread (`TorrentRecord::name_files_as_listed`): it holds Inception, as the
+    /// correction wrote it, and no file.
+    fn lapsed_corrected_record() -> TorrentRecord {
+        TorrentRecord {
+            titles: vec![crate::torrents::HeldTitle::from_request(
+                &inception_request(),
+            )],
+            files: Files::Unread {
+                episodes: Vec::new(),
+                quality: None,
+            },
+            ..crate::torrents::fixtures::added_directly(Vec::new(), Vec::new())
+        }
+    }
+
+    /// Rule 6 of the re-match design: a copy whose files went back to unread is placed by its
+    /// correction, and its file's name is not read.
+    #[tokio::test]
+    async fn a_lapsed_copy_whose_files_went_unread_is_placed_by_its_correction() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        store
+            .put_torrent("hlapsed".into(), lapsed_corrected_record())
+            .await
+            .unwrap();
+        store
+            .put_corrections("hlapsed".into(), vec![to_inception(MISNAMED, 9 * GB)])
+            .await
+            .unwrap();
+        let tmdb = LoopbackTmdb::knowing(&[SKYFALL, INCEPTION]).await;
+        let listing = listing_of(&[misnamed_release("tlapsed", "hlapsed", 9 * GB)]);
+        let app = scanning(&store, listing, &tmdb).await;
+        let mut state = ScanState::new(HashMap::new());
+
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+
+        assert!(tmdb.searches().is_empty(), "{:?}", tmdb.searches());
+        let rec = store.get_torrent("hlapsed".into()).await.expect("kept");
+        assert_eq!(
+            placements(&rec),
+            vec![(MISNAMED.to_string(), film_placement(27205))]
+        );
+        assert_eq!(
+            rec.titles,
+            vec![crate::torrents::HeldTitle::from_request(
+                &inception_request()
+            )]
+        );
+    }
+
+    /// Rule 6 of the re-match design: a torrent whose record is gone, as when DMM forgot it, and
+    /// which a scan that remembers nothing of it reads afresh, is recorded by the account mirror
+    /// as its correction says.
+    #[tokio::test]
+    async fn a_torrent_the_mirror_adopts_again_is_placed_by_its_correction() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        store
+            .put_corrections("hagain".into(), vec![to_inception(MISNAMED, 9 * GB)])
+            .await
+            .unwrap();
+        let tmdb = LoopbackTmdb::knowing(&[SKYFALL, INCEPTION]).await;
+        let listing = listing_of(&[misnamed_release("tagain", "hagain", 9 * GB)]);
+        let app = scanning(&store, listing, &tmdb).await;
+        let mut state = ScanState::new(HashMap::new());
+
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+
+        assert!(tmdb.searches().is_empty(), "{:?}", tmdb.searches());
+        let rec = store
+            .get_torrent("hagain".into())
+            .await
+            .expect("recorded by the mirror");
+        assert_eq!(rec.origin, Origin::AddedDirectly);
+        assert_eq!(
+            placements(&rec),
+            vec![(MISNAMED.to_string(), film_placement(27205))]
+        );
+        assert_eq!(
+            rec.titles,
+            vec![crate::torrents::HeldTitle::from_request(
+                &inception_request()
+            )]
+        );
+    }
+
+    /// Rule 6 of the re-match design and decision 1: a tick that cannot read the corrections
+    /// places no torrent, so none is placed by its name, nothing is written for it, and it logs
+    /// no placing. The listings it read are kept, so the next tick that can read the corrections
+    /// places them without asking the debrid service again, and with no wait for a TMDB retry.
+    #[tokio::test]
+    async fn a_tick_that_cannot_read_the_corrections_places_nothing() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        store
+            .put_torrent("hlapsed".into(), lapsed_corrected_record())
+            .await
+            .unwrap();
+        for hash in ["hlapsed", "hnew"] {
+            store
+                .put_corrections(hash.into(), vec![to_inception(MISNAMED, 9 * GB)])
+                .await
+                .unwrap();
+        }
+        store.put_raw_row("corrections", "hbroken0", b"not a correction");
+        let tmdb = LoopbackTmdb::knowing(&[SKYFALL, INCEPTION]).await;
+        let listing = listing_of(&[
+            misnamed_release("tlapsed", "hlapsed", 9 * GB),
+            misnamed_release("tnew", "hnew", 9 * GB),
+        ]);
+        let info_calls = listing.info_calls.clone();
+        let app = scanning(&store, listing, &tmdb).await;
+        let mut state = ScanState::new(HashMap::new());
+
+        let (end, logs) = crate::test_log::capture_async(
+            tracing::Level::INFO,
+            scan_tick(&app, &mut state, &mut shutdown),
+        )
+        .await;
+        done(end);
+
+        assert!(tmdb.searches().is_empty(), "{:?}", tmdb.searches());
+        assert!(!logs.contains("Placing the files of"), "{logs}");
+        assert!(!logs.contains("new torrents placed"), "{logs}");
+        assert_eq!(info_calls.lock().unwrap().len(), 2, "one read per torrent");
+        assert!(
+            !store
+                .get_torrent("hlapsed".into())
+                .await
+                .unwrap()
+                .files_read(),
+            "nothing is written for a record whose files are to be placed"
+        );
+        assert!(
+            store.get_torrent("hnew".into()).await.is_none(),
+            "the mirror records nothing for a torrent the tick did not place"
+        );
+        assert!(state.tmdb_retry.is_empty(), "{:?}", state.tmdb_retry.keys());
+
+        store
+            .put_corrections("hbroken0".into(), Vec::new())
+            .await
+            .unwrap();
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+
+        assert!(tmdb.searches().is_empty(), "{:?}", tmdb.searches());
+        assert_eq!(
+            info_calls.lock().unwrap().len(),
+            2,
+            "the second tick places the listings the first one read"
+        );
+        for hash in ["hlapsed", "hnew"] {
+            let rec = store.get_torrent(hash.into()).await.expect(hash);
+            assert_eq!(
+                placements(&rec),
+                vec![(MISNAMED.to_string(), film_placement(27205))],
+                "{hash}"
+            );
+        }
+    }
+
+    /// The hash of a release whose correction waits for a file's size.
+    const WAITING: &str = "a1b2c3d4e5f6";
+
+    /// The correction of the `WAITING` release, made under Real-Debrid's path, which holds no
+    /// torrent folder, so it finds `MISNAMED` by its name and size.
+    async fn with_waiting_correction(store: &Store) {
+        store
+            .put_corrections(
+                WAITING.into(),
+                vec![to_inception("Skyfall.2012.1080p.mkv", 9 * GB)],
+            )
+            .await
+            .unwrap();
+    }
+
+    /// Rule 3 of the re-match design: TorBox lists a file at 0 bytes until it knows its size, so a
+    /// correction made under Real-Debrid's path cannot find it yet. Nothing of the release is
+    /// placed or recorded while it waits. Its listing is kept and read again on the backoff of the
+    /// file-less refresh, not on every tick, and the correction decides once the size is listed.
+    #[tokio::test]
+    async fn a_release_whose_correction_waits_for_a_size_is_placed_once_the_size_is_listed() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        with_waiting_correction(&store).await;
+        let tmdb = LoopbackTmdb::knowing(&[SKYFALL, INCEPTION]).await;
+        let no_size_yet = listing_of(&[misnamed_release("tmoved", WAITING, 0)]);
+        let info_calls = no_size_yet.info_calls.clone();
+        let app = scanning(&store, no_size_yet, &tmdb).await;
+        let mut state = ScanState::new(HashMap::new());
+
+        for _ in 0..3 {
+            done(scan_tick(&app, &mut state, &mut shutdown).await);
+        }
+
+        assert!(tmdb.searches().is_empty(), "{:?}", tmdb.searches());
+        assert!(store.get_torrent(WAITING.into()).await.is_none());
+        assert_eq!(
+            *info_calls.lock().unwrap(),
+            vec!["tmoved".to_string()],
+            "read once, not on every tick"
+        );
+        assert!(state.info_refresh.contains_key("tmoved"));
+
+        // The refresh falls due once the debrid service lists the size.
+        let sized = MockProvider {
+            info_calls: info_calls.clone(),
+            ..listing_of(&[misnamed_release("tmoved", WAITING, 9 * GB)])
+        };
+        let app = scanning(&store, sized, &tmdb).await;
+        *state.info_refresh.get_mut("tmoved").unwrap() = tokio::time::Instant::now();
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+
+        assert!(tmdb.searches().is_empty(), "{:?}", tmdb.searches());
+        assert_eq!(info_calls.lock().unwrap().len(), 2);
+        let rec = store.get_torrent(WAITING.into()).await.expect("recorded");
+        assert_eq!(
+            placements(&rec),
+            vec![(MISNAMED.to_string(), film_placement(27205))]
+        );
+    }
+
+    /// Rule 3 of the re-match design: a release whose correction waits for a file's size costs the
+    /// debrid service no more reads than a release listed with no file. Each is read when first
+    /// listed and then on the same backoff, and a refresh that still finds the size missing logs
+    /// at warn, naming the release by the first eight characters of its hash.
+    #[tokio::test]
+    async fn a_release_waiting_for_its_sizes_costs_no_more_reads_than_one_listed_with_no_files() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        with_waiting_correction(&store).await;
+        let tmdb = LoopbackTmdb::knowing(&[SKYFALL, INCEPTION]).await;
+        let listing = listing_of(&[
+            misnamed_release("tmoved", WAITING, 0),
+            named(
+                "tbare",
+                "hbare",
+                "Bare.Release",
+                &[("Bare.Release/readme.nfo", 1_000)],
+            ),
+        ]);
+        let info_calls = listing.info_calls.clone();
+        let reads = |id: &str| {
+            info_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| *c == id)
+                .count()
+        };
+        let app = scanning(&store, listing, &tmdb).await;
+        let mut state = ScanState::new(HashMap::new());
+
+        for _ in 0..3 {
+            done(scan_tick(&app, &mut state, &mut shutdown).await);
+        }
+        assert_eq!((reads("tmoved"), reads("tbare")), (1, 1));
+        let mut waiting: Vec<&String> = state.info_refresh.keys().collect();
+        waiting.sort();
+        assert_eq!(waiting, ["tbare", "tmoved"]);
+
+        // Both refreshes fall due, and neither finds what it waits for.
+        for due in state.info_refresh.values_mut() {
+            *due = tokio::time::Instant::now();
+        }
+        let before = tokio::time::Instant::now();
+        let (end, logs) = crate::test_log::capture_async(
+            tracing::Level::WARN,
+            scan_tick(&app, &mut state, &mut shutdown),
+        )
+        .await;
+        done(end);
+
+        assert_eq!((reads("tmoved"), reads("tbare")), (2, 2));
+        for id in ["tmoved", "tbare"] {
+            assert!(
+                state.info_refresh[id] >= before + INFO_REFRESH_AFTER,
+                "{id} waits an hour"
+            );
+        }
+        assert!(
+            logs.contains("a1b2c3d4") && logs.contains("waiting for its sizes"),
+            "{logs}"
+        );
+        assert!(!logs.contains("a1b2c3d4e5"), "{logs}");
+
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        assert_eq!((reads("tmoved"), reads("tbare")), (2, 2));
+        assert!(store.get_torrent(WAITING.into()).await.is_none());
+        assert!(tmdb.searches().is_empty(), "{:?}", tmdb.searches());
+    }
+
+    /// A repair replacement of a release whose correction waits for a file's size is read once:
+    /// the listing the tick read for it is the one it waits with.
+    #[tokio::test]
+    async fn a_repair_replacement_waiting_for_its_sizes_is_read_once() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        with_waiting_correction(&store).await;
+        let tmdb = LoopbackTmdb::knowing(&[SKYFALL, INCEPTION]).await;
+        let listing = listing_of(&[misnamed_release("tnew", WAITING, 0)]);
+        let info_calls = listing.info_calls.clone();
+        let app = scanning(&store, listing, &tmdb).await;
+        let mut state = ScanState::new(HashMap::from([(
+            "told".to_string(),
+            (misnamed_release("told", WAITING, 0), nothing_placed()),
+        )]));
+        app.repair_manager
+            .restore_repair_replacements(HashMap::from([("tnew".to_string(), "told".to_string())]))
+            .await;
+
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+
+        assert_eq!(*info_calls.lock().unwrap(), vec!["tnew".to_string()]);
+        assert!(tmdb.searches().is_empty(), "{:?}", tmdb.searches());
+        assert!(store.get_torrent(WAITING.into()).await.is_none());
     }
 
     /// Rule 50 for the selection planners, which read only records whose files are read: a tick

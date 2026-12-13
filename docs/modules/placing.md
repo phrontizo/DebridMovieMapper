@@ -6,13 +6,38 @@ The rule numbers are those of the design `docs/superpowers/specs/2026-12-08-torr
 
 ## Placing a torrent's files
 
-`place_torrent` takes the torrent's listing and what its record holds (`known`, a whole `Placed`), and returns a whole `Placed` (rule 9).
-It gives `Placing::Done` with every file and its placement and every title a file is placed on or beside, or `Placing::TmdbUnavailable` when a TMDB search failed (rule 15).
+`place_torrent` takes the torrent's listing, what its record holds (`known`, a whole `Placed`) and the release's corrections, and returns a whole `Placed` (rule 9).
+It gives `Placing::Done` with every file and its placement and every title a file is placed on or beside, or `Placing::TmdbUnavailable` when a TMDB search failed (rule 15), or `Placing::SizesUnknown` while a correction waits for a file's size (below).
 A search that fails anywhere places nothing, so the caller records nothing and tries the torrent again later.
 The caller reads that from the result.
 It also takes a circuit breaker (`tmdb_down`) that the caller shares among its placings: a failed search sets it, and while it is set a placing gives `Placing::TmdbUnavailable` at the first group it would search, without asking TMDB.
 A placing that searches nothing is not stopped: one whose files are all known, the group of the file a fetch checked, and a weak file too small to be a film in a torrent of several groups.
 A torrent that is one group is searched inside a `tmdb_client::track_search_failures` scope of placing's own, so a scope the caller has open does not see that failure.
+
+### Corrections
+
+A correction is what a person said one file of a release is (`corrections.md`), and the rules here are those of the re-match design, `docs/superpowers/specs/2026-12-13-re-match-design.md`.
+Each correction finds its file in the listing through `corrections::by_listed_path`, which pairs the whole listing: the file at the correction's path, else one of its name and size at the closest path.
+A corrected file is placed as its correction says before anything else is read (rule 6).
+Its name, the fetch request and what `known` holds of it are not read, and TMDB is not asked about it.
+It keeps the quality `known` holds of it, since the quality is the file's whatever it is a copy of.
+The torrent holds the title the correction names as the correction stores it, with its IMDB id and languages (rule 4), ahead of the record's own titles and those a search found.
+A file corrected to nothing is placed on nothing and beside nothing unless the correction stores a title to sit beside (rule 11).
+
+The other files are placed as they would be with no correction (rule 7).
+The groups are made from all the video files, and a corrected file then leaves its group as a known file does, so a set whose one film is corrected still has its other film searched by that film's own name.
+When the file a fetch checked is corrected, the other files of its group stay under the fetch request with no search, as they would be with no correction (ruling 7 of the re-match work).
+None of them becomes the request's copy in the corrected file's place, so a sample or an extra is never taken for the film.
+Each is placed as the request places a file other than the one it checked: a film's sit beside the film (`the_other_files_of_a_fetched_group_stay_under_the_request`), and a show's go on their own episodes (`the_other_episodes_of_a_fetched_pack_keep_their_own_episodes`).
+A film a correction places counts among the films the torrent holds, so a new file of that film sits beside the corrected copy.
+
+TorBox lists a file at 0 bytes until it knows its size.
+In that window a correction made under another service's paths cannot find its file by name and size, and the file would be placed by its name.
+So while a correction of the release finds no listed file and a video file no correction names is listed at 0 bytes under the corrected file's name, at a path `torrents::closeness` accepts, `place_torrent` places nothing, reads no name and gives `Placing::SizesUnknown`.
+That is the test `pair_with_listing` applies, less the size.
+A 0-byte file of another name is placed by its name at once (`a_correction_that_finds_no_file_does_not_wait_for_an_unrelated_size`).
+A release with no correction is placed whatever sizes it lists.
+`waits_for_sizes` asks the same question without placing anything, so the scan tick can keep a waiting release on the refresh's backoff (`tasks.md`).
 
 ### What is kept
 
@@ -23,7 +48,7 @@ A listing with no file at all, as a lapsed TorBox entry gives, returns `known` u
 The other video files `vfs::emittable_video_files` lists are placed, so a torrent whose files are all known asks TMDB nothing.
 
 The result lists the files in the order the debrid service lists them.
-Its titles are those a returned file is placed on or beside: a title of `known` keeps the name, year, IMDB id and languages the record stores (rule 8), and a title no returned file names any more is left out.
+Its titles are those a returned file is placed on or beside, each once: a title a correction names keeps what the correction stores, a title of `known` keeps the name, year, IMDB id and languages the record stores (rule 8), and a title no returned file names any more is left out.
 
 ### Groups
 
@@ -90,7 +115,7 @@ The torrent's name is no fallback then, since it would place the group on whatev
 Within one torrent a name is searched once with one show guess: a name that reads the same as one searched already, for this group or another, takes that search's answer.
 Weak files that read their folder's name, as `Bond.Collection/01 - Dr. No (1962).mkv` does, therefore share one search.
 
-With `fetched`, the group that holds the file `fetch_target` gives for the request is the requested title, with no search (rule 13), whether or not it is the whole torrent.
+With `fetched`, the group that holds the file `fetch_target` gives for the request is the requested title, with no search (rule 13), whether or not it is the whole torrent, and whether or not a correction names that file.
 `fetched` is whatever request the caller passes.
 A torrent added directly can have one too, since an account move of an earlier build noted a stored request for it, so `fetched` says nothing about who fetched the torrent.
 
@@ -98,8 +123,9 @@ A torrent added directly can have one too, since an account move of an earlier b
 
 The new files of every group identified as the same film are placed together (rule 11).
 The largest is the film's copy and the others sit beside the film; of equally large files the last one listed is the copy, as in `schema_v10::film_placements`.
-In the group that holds the file a fetch checked, that file is the film's copy whatever its size, and the other files sit beside the film (rule 13).
-When the torrent already holds a copy of the film, every new file of it sits beside the film, however large (rule 16), so a torrent has one copy of each film.
+In the group that holds the file a fetch checked, that file is the film's copy whatever its size, and the other files sit beside the film (rule 13); they still do when a correction moves the checked file away.
+When the torrent already holds a copy of the film, a correction places one, or a correction moved the file a fetch for the film checked away, every new file of it sits beside the film, however large (rule 16), so a torrent has one copy of each film.
+That last case covers every group, so a file of another group that a search places on the fetched film sits beside it too, and the torrent then holds no copy of the film (`a_file_of_another_group_does_not_take_the_corrected_file_s_place`).
 
 The files of a show are placed by `schema_v10::show_placements`, the code that also places the files of a version 9 record (rule 12).
 A file with episode codes is a copy of those episodes, a file with none is a copy of the episode `vfs::codeless_episode_files` maps it to, and any other sits beside the show.

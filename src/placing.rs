@@ -10,6 +10,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::acquire::{count_feature_videos, requested_episode_file, FEATURE_MIN_BYTES};
+use crate::corrections::{by_listed_path, Correction};
 use crate::identification::{
     clean_name, identification_name, identify_name, identify_torrent, is_generic_title_given_year,
     is_show_guess, normalize_title, Identification,
@@ -29,10 +30,22 @@ pub enum Placing {
     Done(Placed),
     /// A TMDB search failed, so nothing is placed (rule 15).
     TmdbUnavailable,
+    /// A correction of the release finds no listed file while a listed video file of its file's
+    /// name has no size yet, as TorBox lists one until it knows it: the correction may name that
+    /// file, so nothing is placed and no name is read (rules 3 and 6 of the re-match design).
+    SizesUnknown,
 }
 
 /// Rules 9 to 16: the files of `info`, each placed on a film, on episodes of a show or on nothing,
 /// with the titles they are placed on.
+///
+/// `corrections` are what people said the release's files are, under the re-match design
+/// `docs/superpowers/specs/2026-12-13-re-match-design.md`. Each decides for the listed file it
+/// names ([`by_listed_path`]) before anything else does (its rule 6): the file takes the
+/// placement the correction stores, and its name, the fetch request and what `known` holds of it
+/// are not read, but the quality `known` holds of it stays. A file no correction names is placed
+/// as below (its rule 7). While a correction names no listed file and a video file of its file's
+/// name is listed with no size, the result is [`Placing::SizesUnknown`] ([`waits_for_sizes`]).
 ///
 /// `known` is what the torrent's record holds. A known file keeps its record whole while the list
 /// names its path, whether or not the debrid service can serve it now, and it is dropped once the
@@ -43,20 +56,26 @@ pub enum Placing {
 /// point to (`named_groups`), and each group that holds one of them is identified once (rule 10).
 /// A torrent that is one group is identified by [`identify_torrent`], exactly as today, and each
 /// of several groups by [`identify_group`], unless it is a weak file too small to be a film, which
-/// is placed on nothing. The group that holds the file a fetch for `fetched` checked
-/// ([`fetch_target`]) is that title with no search (rule 13).
+/// is placed on nothing. The groups are those of all the video files, and a corrected file then
+/// leaves its group as a known one does, so a group whose files are all corrected or known asks
+/// TMDB nothing. The group that holds the file a fetch for `fetched` checked ([`fetch_target`]) is
+/// that title with no search (rule 13), and stays so when a correction names that file: its other
+/// files are still placed under the request (ruling 7 of the re-match design).
 ///
 /// The new files of a film are placed together: the largest is the copy and the others sit beside
-/// the film (rule 11). The file a fetch checked is the copy of its film whatever its size, and
-/// when the torrent holds a copy of the film already, every new file of it sits beside the film.
+/// the film (rule 11). The file a fetch checked is the copy of its film whatever its size, unless
+/// a correction names it, and when the torrent holds a copy of the film already, a correction
+/// places one, or a correction moved the checked file away, every new file of it sits beside the
+/// film.
 /// The files of a show are placed as `schema_v10::place_by_v9_reading` places them (rule 12), and
 /// those of a group identified as nothing on nothing (rule 14). A search that fails makes the
 /// whole result [`Placing::TmdbUnavailable`] (rule 15).
 ///
 /// The result lists the files in the order the debrid service lists them, with every title one of
-/// them is placed on or beside: a known title as the record stores it (rule 8), a title a search
-/// found with no IMDB id or languages, and the title of `fetched` with the request's. A new file
-/// has no quality, and the caller gives it one.
+/// them is placed on or beside: a title a correction names as the correction stores it, a known
+/// title as the record stores it (rule 8), a title a search found with no IMDB id or languages, and
+/// the title of `fetched` with the request's. A new file has no quality, and the caller gives it
+/// one.
 ///
 /// `tmdb_down` is a circuit breaker the caller shares among its placings, as each failed search
 /// spends the whole TMDB retry budget: a search that fails sets it, and while it is set the placing
@@ -67,17 +86,22 @@ pub async fn place_torrent(
     info: &TorrentInfo,
     fetched: Option<&AcquireRequest>,
     known: &Placed,
+    corrections: &[Correction],
     tmdb: &TmdbClient,
     tmdb_down: &AtomicBool,
 ) -> Placing {
     if info.files.is_empty() {
         return Placing::Done(known.clone());
     }
+    let corrected = by_listed_path(corrections, info);
+    if sizes_unknown(info, corrections, &corrected) {
+        return Placing::SizesUnknown;
+    }
     let listed: HashSet<&str> = info.files.iter().map(|f| f.path.as_str()).collect();
     let kept: HashMap<&str, &FileRecord> = known
         .files
         .iter()
-        .filter(|f| listed.contains(f.path.as_str()))
+        .filter(|f| listed.contains(f.path.as_str()) && !corrected.contains_key(&f.path))
         .map(|f| (f.path.as_str(), f))
         .collect();
     let groups = named_groups(info);
@@ -90,7 +114,10 @@ pub async fn place_torrent(
         let unplaced: Vec<usize> = group
             .iter()
             .copied()
-            .filter(|&i| !kept.contains_key(info.files[i].path.as_str()))
+            .filter(|&i| {
+                let path = &info.files[i].path;
+                !kept.contains_key(path.as_str()) && !corrected.contains_key(path)
+            })
             .collect();
         if unplaced.is_empty() {
             continue;
@@ -117,33 +144,100 @@ pub async fn place_torrent(
         identified.push((title, unplaced));
     }
     // The file the fetch checked is the copy of its film (rule 13). Only new files are placed, so
-    // a checked file the record holds keeps its placement.
-    let checked = target.map(|(_, checked)| checked);
+    // a checked file the record holds keeps its placement, and one a correction names is what the
+    // correction says.
+    let (checked, corrected_away) = match target {
+        Some((req, checked)) if corrected.contains_key(&info.files[checked].path) => {
+            (None, (req.kind == MediaKind::Movie).then_some(req.tmdb_id))
+        }
+        target => (target.map(|(_, checked)| checked), None),
+    };
 
+    // A film a correction places is one the torrent holds, as a kept copy is. So is the film of a
+    // fetch whose checked file a correction moved away: the other files of its group sit beside
+    // it, as they would beside the checked file, and none is taken for the film in its place
+    // (ruling 7 of the re-match design).
     let held_films: HashSet<u64> = kept
         .values()
-        .filter_map(|f| match f.placement {
-            Placement::Film { tmdb_id } => Some(tmdb_id),
+        .map(|f| &f.placement)
+        .chain(corrected.values().map(|c| &c.to))
+        .filter_map(|placement| match placement {
+            Placement::Film { tmdb_id } => Some(*tmdb_id),
             _ => None,
         })
+        .chain(corrected_away)
         .collect();
     let (found, mut placements) = place_identified(info, identified, &held_films, checked);
     let files: Vec<FileRecord> = info
         .files
         .iter()
         .enumerate()
-        .filter_map(|(i, file)| match kept.get(file.path.as_str()) {
-            Some(kept) => Some((*kept).clone()),
-            None => placements.remove(&i).map(|placement| FileRecord {
-                path: file.path.clone(),
-                bytes: file.bytes,
-                placement,
-                quality: None,
-            }),
+        .filter_map(|(i, file)| {
+            if let Some(correction) = corrected.get(&file.path) {
+                // A quality belongs to the file, whatever title the file is placed on.
+                let quality = known
+                    .files
+                    .iter()
+                    .find(|f| f.path == file.path)
+                    .and_then(|f| f.quality.clone());
+                return Some(FileRecord {
+                    path: file.path.clone(),
+                    bytes: file.bytes,
+                    placement: correction.to.clone(),
+                    quality,
+                });
+            }
+            match kept.get(file.path.as_str()) {
+                Some(kept) => Some((*kept).clone()),
+                None => placements.remove(&i).map(|placement| FileRecord {
+                    path: file.path.clone(),
+                    bytes: file.bytes,
+                    placement,
+                    quality: None,
+                }),
+            }
         })
         .collect();
-    let titles = titles_placed_on(&files, &known.titles, found);
+    // The titles the corrections name as they store them (rule 4 of the re-match design), then
+    // those the record stores.
+    let stored: Vec<HeldTitle> = info
+        .files
+        .iter()
+        .filter_map(|f| corrected.get(&f.path)?.title.clone())
+        .chain(known.titles.iter().cloned())
+        .collect();
+    let titles = titles_placed_on(&files, &stored, found);
     Placing::Done(Placed { titles, files })
+}
+
+/// Whether [`place_torrent`] would give [`Placing::SizesUnknown`] for `info` under the release's
+/// `corrections`, so a caller can wait for the sizes without placing anything.
+pub(crate) fn waits_for_sizes(info: &TorrentInfo, corrections: &[Correction]) -> bool {
+    !info.files.is_empty() && sizes_unknown(info, corrections, &by_listed_path(corrections, info))
+}
+
+/// Whether a correction of the release that finds no file in `info` (`corrected` holds those that
+/// found one) may name a video file listed with no size, as TorBox lists one until it knows its
+/// size. A correction made under another debrid service's paths finds its file by name and size
+/// (`corrections::by_listed_path`), so it may name such a file of its file's name, at a path
+/// `torrents::closeness` accepts, once the size is known. A file of another name is placed by its
+/// name at once.
+fn sizes_unknown(
+    info: &TorrentInfo,
+    corrections: &[Correction],
+    corrected: &HashMap<String, &Correction>,
+) -> bool {
+    corrections
+        .iter()
+        .filter(|c| !corrected.values().any(|found| std::ptr::eq(*found, *c)))
+        .any(|c| {
+            info.files.iter().any(|f| {
+                f.bytes == 0
+                    && vfs::is_video_file(&f.path)
+                    && !corrected.contains_key(&f.path)
+                    && crate::torrents::closeness(&f.path, &c.path).is_some()
+            })
+        })
 }
 
 /// The indexes in `info.files` of the video files [`vfs::emittable_video_files`] lists, grouped by
@@ -427,8 +521,9 @@ fn held_title(metadata: &MediaMetadata, fetched: Option<&AcquireRequest>) -> Opt
 /// The placement of each new file of the `identified` groups, by its index in `info.files`, with
 /// the titles they are placed on in the order of the groups. The files of every group identified
 /// as one title are placed together, and those of a group identified as nothing on nothing. A
-/// film in `held_films` keeps the copy the torrent holds of it (rule 16), so its new files sit
-/// beside it; otherwise the `checked` file, the one a fetch checked, is its film's copy (rule 13).
+/// film in `held_films` keeps the copy the torrent holds of it (rule 16), or takes no new one, so
+/// its new files sit beside it; otherwise the `checked` file, the one a fetch checked, is its
+/// film's copy (rule 13).
 fn place_identified(
     info: &TorrentInfo,
     identified: Vec<(Option<HeldTitle>, Vec<usize>)>,
@@ -491,11 +586,11 @@ fn place_identified(
     (titles.into_iter().map(|(t, _)| t).collect(), placements)
 }
 
-/// The titles `files` are placed on or beside: those of `known` as the record stores them (rule
-/// 8), then those of `found` that `known` lacks, in their order.
+/// The titles `files` are placed on or beside: those of `stored` as a correction or the record
+/// stores them (rule 8), then those of `found` that `stored` lacks, each once, in their order.
 fn titles_placed_on(
     files: &[FileRecord],
-    known: &[HeldTitle],
+    stored: &[HeldTitle],
     found: Vec<HeldTitle>,
 ) -> Vec<HeldTitle> {
     let placed_on: Vec<TitleRef> = files
@@ -519,8 +614,8 @@ fn titles_placed_on(
             tmdb_id: t.tmdb_id,
         })
     };
-    let mut titles: Vec<HeldTitle> = known.iter().filter(|t| is_placed_on(t)).cloned().collect();
-    for title in found {
+    let mut titles: Vec<HeldTitle> = Vec::new();
+    for title in stored.iter().cloned().chain(found) {
         if is_placed_on(&title) && !titles.iter().any(|t| same(t, &title)) {
             titles.push(title);
         }
@@ -675,9 +770,19 @@ mod tests {
 
     /// The files of `info` placed with nothing placed before and nothing fetched.
     async fn placed(info: &TorrentInfo, tmdb: &TmdbClient) -> Placed {
-        match place_torrent(info, None, &nothing_placed(), tmdb, &AtomicBool::new(false)).await {
+        match place_torrent(
+            info,
+            None,
+            &nothing_placed(),
+            &[],
+            tmdb,
+            &AtomicBool::new(false),
+        )
+        .await
+        {
             Placing::Done(placed) => placed,
             Placing::TmdbUnavailable => panic!("{}: a TMDB search failed", info.filename),
+            Placing::SizesUnknown => panic!("{}: no correction was given", info.filename),
         }
     }
 
@@ -1200,6 +1305,7 @@ mod tests {
                 &set,
                 Some(&wanted),
                 &nothing_placed(),
+                &[],
                 &tmdb,
                 &AtomicBool::new(false)
             )
@@ -1230,7 +1336,15 @@ mod tests {
         let set = torrent("Toy.Story.Collection", &[(SECOND, 9 * GB), (THIRD, 7 * GB)]);
         assert_eq!(target_path(&set, &wanted).as_deref(), Some(THIRD));
         assert_eq!(
-            place_torrent(&set, Some(&wanted), &known, &tmdb, &AtomicBool::new(false)).await,
+            place_torrent(
+                &set,
+                Some(&wanted),
+                &known,
+                &[],
+                &tmdb,
+                &AtomicBool::new(false)
+            )
+            .await,
             Placing::Done(Placed {
                 titles: known.titles.clone(),
                 files: vec![
@@ -1257,7 +1371,15 @@ mod tests {
         let info = torrent("Toy.Story.3", &[(HD, 7 * GB), (UHD, 20 * GB)]);
         assert_eq!(target_path(&info, &wanted).as_deref(), Some(UHD));
         assert_eq!(
-            place_torrent(&info, Some(&wanted), &known, &tmdb, &AtomicBool::new(false)).await,
+            place_torrent(
+                &info,
+                Some(&wanted),
+                &known,
+                &[],
+                &tmdb,
+                &AtomicBool::new(false)
+            )
+            .await,
             Placing::Done(Placed {
                 titles: known.titles.clone(),
                 files: vec![
@@ -1936,6 +2058,7 @@ mod tests {
                 &misnamed,
                 Some(&wanted),
                 &nothing_placed(),
+                &[],
                 &tmdb,
                 &AtomicBool::new(false)
             )
@@ -1965,6 +2088,7 @@ mod tests {
                 &pack,
                 Some(&wanted),
                 &nothing_placed(),
+                &[],
                 &tmdb,
                 &AtomicBool::new(false)
             )
@@ -2003,6 +2127,7 @@ mod tests {
                 &set,
                 Some(&wanted),
                 &nothing_placed(),
+                &[],
                 &tmdb,
                 &AtomicBool::new(false)
             )
@@ -2043,6 +2168,7 @@ mod tests {
                 &set,
                 None,
                 &nothing_placed(),
+                &[],
                 &tmdb,
                 &AtomicBool::new(false)
             )
@@ -2065,6 +2191,7 @@ mod tests {
                 &one,
                 None,
                 &nothing_placed(),
+                &[],
                 &tmdb,
                 &AtomicBool::new(false)
             )
@@ -2090,7 +2217,7 @@ mod tests {
 
         let down = AtomicBool::new(true);
         assert_eq!(
-            place_torrent(&set, None, &nothing_placed(), &tmdb, &down).await,
+            place_torrent(&set, None, &nothing_placed(), &[], &tmdb, &down).await,
             Placing::TmdbUnavailable
         );
         assert_eq!(
@@ -2101,7 +2228,7 @@ mod tests {
 
         let down = AtomicBool::new(false);
         assert_eq!(
-            place_torrent(&set, None, &nothing_placed(), &tmdb, &down).await,
+            place_torrent(&set, None, &nothing_placed(), &[], &tmdb, &down).await,
             Placing::TmdbUnavailable
         );
         assert!(searches(&server).contains(&"Quantum of Solace".to_string()));
@@ -2132,7 +2259,7 @@ mod tests {
         };
 
         assert_eq!(
-            place_torrent(&info, None, &known, &tmdb, &AtomicBool::new(false)).await,
+            place_torrent(&info, None, &known, &[], &tmdb, &AtomicBool::new(false)).await,
             Placing::Done(known.clone())
         );
         assert_eq!(searches(&server), Vec::<String>::new());
@@ -2153,7 +2280,7 @@ mod tests {
         };
 
         assert_eq!(
-            place_torrent(&lapsed, None, &known, &tmdb, &AtomicBool::new(false)).await,
+            place_torrent(&lapsed, None, &known, &[], &tmdb, &AtomicBool::new(false)).await,
             Placing::Done(known.clone())
         );
         assert_eq!(searches(&server), Vec::<String>::new());
@@ -2180,14 +2307,30 @@ mod tests {
             file.selected = 0;
         }
         assert_eq!(
-            place_torrent(&unselected, None, &known, &tmdb, &AtomicBool::new(false)).await,
+            place_torrent(
+                &unselected,
+                None,
+                &known,
+                &[],
+                &tmdb,
+                &AtomicBool::new(false)
+            )
+            .await,
             Placing::Done(known.clone())
         );
 
         // One of the two can be served and the other cannot: both stay.
         unselected.files[0].selected = 1;
         assert_eq!(
-            place_torrent(&unselected, None, &known, &tmdb, &AtomicBool::new(false)).await,
+            place_torrent(
+                &unselected,
+                None,
+                &known,
+                &[],
+                &tmdb,
+                &AtomicBool::new(false)
+            )
+            .await,
             Placing::Done(known.clone())
         );
         assert_eq!(searches(&server), Vec::<String>::new());
@@ -2220,7 +2363,7 @@ mod tests {
             &[(PACK_E01, 1_200_000_000), (PACK_E03, 1_300_000_000)],
         );
         assert_eq!(
-            place_torrent(&info, None, &known, &tmdb, &AtomicBool::new(false)).await,
+            place_torrent(&info, None, &known, &[], &tmdb, &AtomicBool::new(false)).await,
             Placing::Done(Placed {
                 titles: vec![stored_show(11, "Some Show", "2019")],
                 files: vec![first, episode_file(PACK_E03, 1_300_000_000, 11, &[(1, 3)])],
@@ -2243,7 +2386,7 @@ mod tests {
         for (new, bytes) in [(SD, 3 * GB), (UHD, 20 * GB)] {
             let info = torrent("Skyfall.2012", &[(HD, 9 * GB), (new, bytes)]);
             assert_eq!(
-                place_torrent(&info, None, &known, &tmdb, &AtomicBool::new(false)).await,
+                place_torrent(&info, None, &known, &[], &tmdb, &AtomicBool::new(false)).await,
                 Placing::Done(Placed {
                     titles: known.titles.clone(),
                     files: vec![
@@ -2284,7 +2427,7 @@ mod tests {
         let mut files = known.files.clone();
         files.push(film_file(BOND_CASINO, 8 * GB, 36557));
         assert_eq!(
-            place_torrent(&info, None, &known, &tmdb, &AtomicBool::new(false)).await,
+            place_torrent(&info, None, &known, &[], &tmdb, &AtomicBool::new(false)).await,
             Placing::Done(Placed { titles, files })
         );
         let searched = searches(&server);
@@ -2318,10 +2461,458 @@ mod tests {
         let mut files = known.files.clone();
         files.push(film_file(EXTRA_FILM, 9 * GB, 37724));
         assert_eq!(
-            place_torrent(&info, None, &known, &tmdb, &AtomicBool::new(false)).await,
+            place_torrent(&info, None, &known, &[], &tmdb, &AtomicBool::new(false)).await,
             Placing::Done(Placed {
                 titles: vec![stored_show(11, "Some Show", "2019"), skyfall()],
                 files,
+            })
+        );
+        let searched = searches(&server);
+        assert!(
+            !searched.is_empty() && searched.iter().all(|q| q == "Skyfall"),
+            "{searched:?}"
+        );
+    }
+
+    /// The file of the Skyfall release that a person said is Inception.
+    const MISNAMED: &str = "Skyfall.2012.1080p/Skyfall.2012.1080p.mkv";
+
+    /// A person's correction of the file at `path`, of `bytes`, which DMM showed as Skyfall, to
+    /// `to`, with the title `to` names as the correction stores it.
+    fn corrected_to(
+        path: &str,
+        bytes: u64,
+        to: Placement,
+        title: Option<HeldTitle>,
+    ) -> crate::corrections::Correction {
+        crate::corrections::Correction {
+            title,
+            was_title: Some(stored_film(37724, "Skyfall", "2012")),
+            ..crate::corrections::fixtures::correction(
+                path,
+                bytes,
+                Placement::Film { tmdb_id: 37724 },
+                to,
+            )
+        }
+    }
+
+    /// A correction of `path`, of `bytes`, to Inception.
+    fn to_inception(path: &str, bytes: u64) -> crate::corrections::Correction {
+        corrected_to(
+            path,
+            bytes,
+            Placement::Film { tmdb_id: 27205 },
+            Some(stored_film(27205, "Inception", "2010")),
+        )
+    }
+
+    /// Rule 6 of the re-match design: a corrected file is placed as its correction says, before
+    /// its name is read, so TMDB is asked nothing, and the torrent holds the title as the
+    /// correction stores it, its IMDB id and languages included (rule 4).
+    #[tokio::test]
+    async fn a_corrected_file_is_placed_as_its_correction_says() {
+        let (server, tmdb) = tmdb(&[SKYFALL, INCEPTION], &[]).await;
+        let info = torrent("Skyfall.2012.1080p", &[(MISNAMED, 9 * GB)]);
+        assert_eq!(
+            place_torrent(
+                &info,
+                None,
+                &nothing_placed(),
+                &[to_inception(MISNAMED, 9 * GB)],
+                &tmdb,
+                &AtomicBool::new(false)
+            )
+            .await,
+            Placing::Done(Placed {
+                titles: vec![stored_film(27205, "Inception", "2010")],
+                files: vec![film_file(MISNAMED, 9 * GB, 27205)],
+            })
+        );
+        assert_eq!(searches(&server), Vec::<String>::new());
+    }
+
+    /// Rule 6 of the re-match design: the correction decides before the fetch request is applied.
+    #[tokio::test]
+    async fn a_correction_wins_over_the_fetch_request() {
+        let (server, tmdb) = tmdb(&[INCEPTION], &[]).await;
+        const CHECKED: &str = "Toy.Story.3/Toy.Story.3.mkv";
+        let info = torrent("Toy.Story.3", &[(CHECKED, 7 * GB)]);
+        let wanted = request(MediaKind::Movie, 10193, "Toy Story 3", "2010", None);
+        assert_eq!(target_path(&info, &wanted).as_deref(), Some(CHECKED));
+        assert_eq!(
+            place_torrent(
+                &info,
+                Some(&wanted),
+                &nothing_placed(),
+                &[to_inception(CHECKED, 7 * GB)],
+                &tmdb,
+                &AtomicBool::new(false)
+            )
+            .await,
+            Placing::Done(Placed {
+                titles: vec![stored_film(27205, "Inception", "2010")],
+                files: vec![film_file(CHECKED, 7 * GB, 27205)],
+            })
+        );
+        assert_eq!(searches(&server), Vec::<String>::new());
+    }
+
+    /// Rule 7 of the re-match design inside a fetch's group (ruling 7): when the file the fetch
+    /// checked is corrected, the group's other files are still placed under the fetch request, and
+    /// their names are not searched. None of them takes the corrected file's place as the film's
+    /// copy: they sit beside the film, as they would with no correction.
+    #[tokio::test]
+    async fn the_other_files_of_a_fetched_group_stay_under_the_request() {
+        // TMDB knows no Skyfall, so a search by the names would place the other file on nothing.
+        let (server, tmdb) = tmdb(&[INCEPTION], &[]).await;
+        const HD: &str = "Skyfall.2012.1080p/Skyfall.2012.720p.mkv";
+        let info = torrent("Skyfall.2012.1080p", &[(MISNAMED, 9 * GB), (HD, 4 * GB)]);
+        let wanted = request(MediaKind::Movie, 37724, "Skyfall", "2012", None);
+        assert_eq!(target_path(&info, &wanted).as_deref(), Some(MISNAMED));
+        assert_eq!(name_groups(&info), vec![vec![0, 1]]);
+        assert_eq!(
+            place_torrent(
+                &info,
+                Some(&wanted),
+                &nothing_placed(),
+                &[to_inception(MISNAMED, 9 * GB)],
+                &tmdb,
+                &AtomicBool::new(false)
+            )
+            .await,
+            Placing::Done(Placed {
+                titles: vec![
+                    stored_film(27205, "Inception", "2010"),
+                    HeldTitle::from_request(&wanted),
+                ],
+                files: vec![
+                    film_file(MISNAMED, 9 * GB, 27205),
+                    beside(HD, 4 * GB, MediaKind::Movie, 37724),
+                ],
+            })
+        );
+        assert_eq!(searches(&server), Vec::<String>::new());
+    }
+
+    /// Rule 7 of the re-match design inside a fetch's group (ruling 7), for a show: when the
+    /// episode the fetch checked is corrected, the pack's other files are placed under the request
+    /// on their own episodes, and no name is searched.
+    #[tokio::test]
+    async fn the_other_episodes_of_a_fetched_pack_keep_their_own_episodes() {
+        let (server, tmdb) = tmdb(&[], &[]).await;
+        const FIRST: &str = "Misnamed.S01/Misnamed.S01E01.mkv";
+        const SECOND: &str = "Misnamed.S01/Misnamed.S01E02.mkv";
+        let wanted = request(MediaKind::Series, 11, "Some Show", "2019", Some((1, 2)));
+        let pack = torrent(
+            "Misnamed.S01",
+            &[(FIRST, 1_200_000_000), (SECOND, 1_200_000_000)],
+        );
+        assert_eq!(target_path(&pack, &wanted).as_deref(), Some(SECOND));
+        let nothing = corrected_to(
+            SECOND,
+            1_200_000_000,
+            Placement::Nothing { beside: None },
+            None,
+        );
+        assert_eq!(
+            place_torrent(
+                &pack,
+                Some(&wanted),
+                &nothing_placed(),
+                &[nothing],
+                &tmdb,
+                &AtomicBool::new(false)
+            )
+            .await,
+            Placing::Done(Placed {
+                titles: vec![HeldTitle::from_request(&wanted)],
+                files: vec![
+                    episode_file(FIRST, 1_200_000_000, 11, &[(1, 1)]),
+                    unplaced(SECOND, 1_200_000_000),
+                ],
+            })
+        );
+        assert_eq!(searches(&server), Vec::<String>::new());
+    }
+
+    /// Ruling 7 of the re-match design, in another group: when the file a fetch checked is
+    /// corrected away, a file of another group that a search places on the fetched film sits
+    /// beside the film as it would with no correction, so the torrent holds no copy of the film.
+    #[tokio::test]
+    async fn a_file_of_another_group_does_not_take_the_corrected_file_s_place() {
+        let (_server, tmdb) = tmdb(&[SKYFALL, QUANTUM, INCEPTION], &[]).await;
+        const UHD: &str = "Bond.Collection/Skyfall.2012.2160p.mkv";
+        // Names no year, so it is a group of its own, searched by its own name.
+        const HD: &str = "Bond.Collection/Skyfall.1080p.mkv";
+        let info = torrent(
+            "Bond.Collection",
+            &[(UHD, 20 * GB), (HD, 9 * GB), (BOND_QUANTUM, 7 * GB)],
+        );
+        let wanted = request(MediaKind::Movie, 37724, "Skyfall", "2012", None);
+        assert_eq!(target_path(&info, &wanted).as_deref(), Some(UHD));
+        assert_eq!(name_groups(&info), vec![vec![0], vec![1], vec![2]]);
+        assert_eq!(
+            place_torrent(
+                &info,
+                Some(&wanted),
+                &nothing_placed(),
+                &[to_inception(UHD, 20 * GB)],
+                &tmdb,
+                &AtomicBool::new(false)
+            )
+            .await,
+            Placing::Done(Placed {
+                titles: vec![
+                    stored_film(27205, "Inception", "2010"),
+                    HeldTitle::from_request(&wanted),
+                    found(MediaKind::Movie, 10764, "Quantum of Solace", "2008"),
+                ],
+                files: vec![
+                    film_file(UHD, 20 * GB, 27205),
+                    beside(HD, 9 * GB, MediaKind::Movie, 37724),
+                    film_file(BOND_QUANTUM, 7 * GB, 10764),
+                ],
+            })
+        );
+    }
+
+    /// Rule 6 of the re-match design: the correction decides over what the record holds of the
+    /// file, which keeps its quality, and the title nothing is placed on any more goes.
+    #[tokio::test]
+    async fn a_correction_wins_over_a_known_placement() {
+        let (server, tmdb) = tmdb(&[SKYFALL, INCEPTION], &[]).await;
+        let info = torrent("Skyfall.2012.1080p", &[(MISNAMED, 9 * GB)]);
+        let known = Placed {
+            titles: vec![stored_film(37724, "Skyfall", "2012")],
+            files: vec![FileRecord {
+                quality: Some(quality()),
+                ..film_file(MISNAMED, 9 * GB, 37724)
+            }],
+        };
+        assert_eq!(
+            place_torrent(
+                &info,
+                None,
+                &known,
+                &[to_inception(MISNAMED, 9 * GB)],
+                &tmdb,
+                &AtomicBool::new(false)
+            )
+            .await,
+            Placing::Done(Placed {
+                titles: vec![stored_film(27205, "Inception", "2010")],
+                files: vec![FileRecord {
+                    quality: Some(quality()),
+                    ..film_file(MISNAMED, 9 * GB, 27205)
+                }],
+            })
+        );
+        assert_eq!(searches(&server), Vec::<String>::new());
+    }
+
+    /// Rule 7 of the re-match design: in a set of two films one of which is corrected, the other
+    /// is searched by its own name and placed as it would be with no correction.
+    #[tokio::test]
+    async fn the_other_files_of_the_release_are_placed_as_today() {
+        let (server, tmdb) = tmdb(&[SKYFALL, QUANTUM, INCEPTION], &[]).await;
+        let info = torrent(
+            "Bond.Collection",
+            &[(BOND_SKYFALL, 9 * GB), (BOND_QUANTUM, 7 * GB)],
+        );
+        assert_eq!(name_groups(&info), vec![vec![0], vec![1]]);
+        assert_eq!(
+            place_torrent(
+                &info,
+                None,
+                &nothing_placed(),
+                &[to_inception(BOND_SKYFALL, 9 * GB)],
+                &tmdb,
+                &AtomicBool::new(false)
+            )
+            .await,
+            Placing::Done(Placed {
+                titles: vec![
+                    stored_film(27205, "Inception", "2010"),
+                    found(MediaKind::Movie, 10764, "Quantum of Solace", "2008"),
+                ],
+                files: vec![
+                    film_file(BOND_SKYFALL, 9 * GB, 27205),
+                    film_file(BOND_QUANTUM, 7 * GB, 10764),
+                ],
+            })
+        );
+        let searched = searches(&server);
+        assert!(
+            !searched.is_empty() && searched.iter().all(|q| q == "Quantum of Solace"),
+            "{searched:?}"
+        );
+    }
+
+    /// Rule 11 of the re-match design: a file corrected to nothing is placed on nothing and beside
+    /// no title, and its name is not read.
+    #[tokio::test]
+    async fn a_file_corrected_to_nothing_is_placed_on_nothing() {
+        let (server, tmdb) = tmdb(&[SKYFALL], &[]).await;
+        let info = torrent("Skyfall.2012.1080p", &[(MISNAMED, 9 * GB)]);
+        let nothing = corrected_to(MISNAMED, 9 * GB, Placement::Nothing { beside: None }, None);
+        assert_eq!(
+            place_torrent(
+                &info,
+                None,
+                &nothing_placed(),
+                &[nothing],
+                &tmdb,
+                &AtomicBool::new(false)
+            )
+            .await,
+            Placing::Done(Placed {
+                titles: vec![],
+                files: vec![unplaced(MISNAMED, 9 * GB)],
+            })
+        );
+        assert_eq!(searches(&server), Vec::<String>::new());
+    }
+
+    /// Rule 6 of the re-match design with rule 16: a film a correction placed counts among the
+    /// films the torrent holds, so a new file of it sits beside the corrected copy.
+    #[tokio::test]
+    async fn a_new_file_of_a_film_a_correction_gave_its_copy_sits_beside_it() {
+        let (server, tmdb) = tmdb(&[SKYFALL, SPECTRE], &[]).await;
+        // Named for Spectre, and Skyfall by a person's word.
+        const HD: &str = "Skyfall.2012/Spectre.2015.1080p.mkv";
+        const UHD: &str = "Skyfall.2012/Skyfall.2012.2160p.mkv";
+        let info = torrent("Skyfall.2012", &[(HD, 9 * GB), (UHD, 20 * GB)]);
+        let to_skyfall = corrected_to(
+            HD,
+            9 * GB,
+            Placement::Film { tmdb_id: 37724 },
+            Some(stored_film(37724, "Skyfall", "2012")),
+        );
+        assert_eq!(
+            place_torrent(
+                &info,
+                None,
+                &nothing_placed(),
+                &[to_skyfall],
+                &tmdb,
+                &AtomicBool::new(false)
+            )
+            .await,
+            Placing::Done(Placed {
+                titles: vec![stored_film(37724, "Skyfall", "2012")],
+                files: vec![
+                    film_file(HD, 9 * GB, 37724),
+                    beside(UHD, 20 * GB, MediaKind::Movie, 37724),
+                ],
+            })
+        );
+        let searched = searches(&server);
+        assert!(!searched.iter().any(|q| q == "Spectre"), "{searched:?}");
+    }
+
+    /// Rule 16, with a correction: a listing with no file at all gives the record's files back
+    /// unchanged.
+    #[tokio::test]
+    async fn a_listing_with_no_file_gives_the_known_files_back() {
+        let (server, tmdb) = tmdb(&[SKYFALL, INCEPTION], &[]).await;
+        let lapsed = torrent("Skyfall.2012.1080p", &[]);
+        let known = Placed {
+            titles: vec![stored_film(37724, "Skyfall", "2012")],
+            files: vec![film_file(MISNAMED, 9 * GB, 37724)],
+        };
+        assert_eq!(
+            place_torrent(
+                &lapsed,
+                None,
+                &known,
+                &[to_inception(MISNAMED, 9 * GB)],
+                &tmdb,
+                &AtomicBool::new(false)
+            )
+            .await,
+            Placing::Done(known.clone())
+        );
+        assert_eq!(searches(&server), Vec::<String>::new());
+    }
+
+    /// Rule 3 of the re-match design: TorBox lists a file at 0 bytes until it knows its size, so a
+    /// correction made under other paths cannot find its file by name and size yet. Nothing of the
+    /// release is placed until it can, and its names are not read. Once the size is listed the
+    /// correction decides.
+    #[tokio::test]
+    async fn a_release_whose_correction_finds_no_file_while_a_size_is_unknown_is_not_placed() {
+        let (server, tmdb) = tmdb(&[SKYFALL, INCEPTION], &[]).await;
+        // Corrected under Real-Debrid's path, which holds no torrent folder.
+        let correction = to_inception("Skyfall.2012.1080p.mkv", 9 * GB);
+        let no_size_yet = torrent("Skyfall.2012.1080p", &[(MISNAMED, 0)]);
+        assert_eq!(
+            place_torrent(
+                &no_size_yet,
+                None,
+                &nothing_placed(),
+                std::slice::from_ref(&correction),
+                &tmdb,
+                &AtomicBool::new(false)
+            )
+            .await,
+            Placing::SizesUnknown
+        );
+        assert_eq!(searches(&server), Vec::<String>::new());
+
+        let sized = torrent("Skyfall.2012.1080p", &[(MISNAMED, 9 * GB)]);
+        assert_eq!(
+            place_torrent(
+                &sized,
+                None,
+                &nothing_placed(),
+                &[correction],
+                &tmdb,
+                &AtomicBool::new(false)
+            )
+            .await,
+            Placing::Done(Placed {
+                titles: vec![stored_film(27205, "Inception", "2010")],
+                files: vec![film_file(MISNAMED, 9 * GB, 27205)],
+            })
+        );
+
+        // A release with no correction is placed whatever sizes it lists.
+        assert!(matches!(
+            place_torrent(
+                &no_size_yet,
+                None,
+                &nothing_placed(),
+                &[],
+                &tmdb,
+                &AtomicBool::new(false)
+            )
+            .await,
+            Placing::Done(_)
+        ));
+    }
+
+    /// Rule 3 of the re-match design: only a file the correction could be pairing with makes the
+    /// release wait, one of the corrected file's name. A file with no size yet whose name is
+    /// another is placed by its name at once, beside a correction that finds no file.
+    #[tokio::test]
+    async fn a_correction_that_finds_no_file_does_not_wait_for_an_unrelated_size() {
+        let (server, tmdb) = tmdb(&[SKYFALL, INCEPTION], &[]).await;
+        let elsewhere = to_inception("Inception.2010.1080p.mkv", 9 * GB);
+        let no_size_yet = torrent("Skyfall.2012.1080p", &[(MISNAMED, 0)]);
+        assert_eq!(
+            place_torrent(
+                &no_size_yet,
+                None,
+                &nothing_placed(),
+                &[elsewhere],
+                &tmdb,
+                &AtomicBool::new(false)
+            )
+            .await,
+            Placing::Done(Placed {
+                titles: vec![skyfall()],
+                files: vec![film_file(MISNAMED, 0, 37724)],
             })
         );
         let searched = searches(&server);

@@ -355,6 +355,9 @@ pub struct MockProvider {
     pub account_id: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     /// Counts `account_id` calls.
     pub account_id_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Records the torrent id of every `get_torrent_info` call, in call order, so a test can count
+    /// the calls a torrent costs.
+    pub info_calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 #[cfg(test)]
@@ -374,6 +377,7 @@ impl DebridProvider for MockProvider {
         Ok(self.torrents.clone())
     }
     async fn get_torrent_info(&self, id: &str) -> Result<TorrentInfo, reqwest::Error> {
+        self.info_calls.lock().unwrap().push(id.to_string());
         if self.fail_info_ids.contains(id) {
             // Drive an immediate URL-parse failure to produce a reqwest::Error without any I/O
             // (mirrors the fail_get_torrents path), so stage_and_verify classifies it as Deferred.
