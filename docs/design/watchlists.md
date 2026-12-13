@@ -90,6 +90,12 @@ Only a title that is in the library through torrents DMM fetched for other title
 It can be played, and starting to watch it puts it on that user's list by rule 2, but it keeps no torrent.
 A title with no leaving time is never due, so nothing removes a torrent for it.
 
+An entry that is removed, or that comes off because its user finished the title, writes a `list_left` row for its user and title, and the row keeps the entry as it was, so an `Add` of it puts the entry back unchanged.
+A row written by an earlier build has no entry, and neither has the row of an entry whose stored value could not be read, which is logged at warn.
+An entry can also be dropped (`ListChange::Drop`): it comes off with no `list_left` row, so the title is not among those that left the user's list, and a row the user already had for the title stays.
+A title that goes off its last list this way starts its removal delay as any title does.
+It is for a correction of what a copy is, which drops an entry that exists only because of that copy (rule 23 of `docs/superpowers/specs/2026-12-13-re-match-design.md`).
+
 ### Where each rule is implemented
 
 | Rule | Code |
@@ -438,7 +444,7 @@ The `trakt_tokens` and `wanted` tables a Trakt setup filled are gone: the step t
 | `sessions` | `SessionRecord`s by token |
 | `ui_settings` | the setup draft, the designated user, the webhook secret and the `stall_timeout_raised` row |
 | `watchlist` | `ListEntry`s, keyed by user, media type and TMDB id |
-| `list_left` | a `LeftRecord` for each entry that left, keyed the same way |
+| `list_left` | a `LeftRecord` for each entry that left, with the entry as it was, keyed the same way; a dropped entry writes none |
 | `leaving` | the time a title's last entry left, while nobody lists it |
 | `watch_state` | a `TitleWatch` per user and title, keyed the same way |
 | `titles` | the cached `TitleRecord` of a title, from TMDB, with a stored IMDB id kept when TMDB has none, such as one an earlier build's setup imported |

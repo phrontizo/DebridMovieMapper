@@ -109,6 +109,7 @@ Three more tables hold the watchlists, created by `ensure_schema` with no migrat
 The `watchlist` table holds `ListEntry`s keyed by `<user id>|<m|s>|<tmdb id>` (`all_list_entries`).
 `try_all_list_entries` returns the same entries and skips a row that does not decode, as `all_list_entries` does, but fails when a transaction, table or row read fails instead of reading as no entry.
 The `list_left` table holds a `LeftRecord` for each entry that left, under the same key (`all_left`).
+The row keeps the entry as it was, except when the stored entry does not decode: that entry still leaves, its row has no entry, and the removal logs its key at warn.
 The `leaving` table maps a `title_key` to the time its last entry left, and a title has a row only while no user lists it (`all_leaving`); a title nobody lists that never had an entry, such as one in the library before setup, has none.
 `try_all_leaving` reads the same rows, but fails on a read error or a key that names no title, where `all_leaving` skips the row or reads as none; the upgrade pass reads it before it fetches, and fetches nothing when it fails.
 It and `list_snapshot` read the table through one helper (`leaving_rows`), so both fail on the same rows.
@@ -121,6 +122,7 @@ It answers `true` as soon as a row that reads lists the title, and fails when th
 An `Add` also deletes that user's `list_left` row for the title, a `Remove` of an existing entry writes one, and a `Remove` or `SetKeep` of an entry that does not exist changes nothing.
 A `RemoveFinished` takes an entry off only while the stored entry is the one the decision was made on: the same `added_at` and `counts_from`, and not kept forever.
 It then writes the `list_left` row with `LeftReason::Finished` and keeps the leaving rule as a `Remove` does; otherwise it changes nothing.
+A `Drop` of an existing entry takes it off as a `Remove` does but writes no `list_left` row, and keeps any row the user already has for the title; a `Drop` of an entry that does not exist changes nothing.
 `commit_link` writes a Jellyfin link in one write transaction: its `RemoveFinished` changes as `apply_list_changes` applies them, its watch updates as `merge_reading` applies them for the server the link names, and the linked user record.
 It writes only while the stored user record is the one the link was judged against, and otherwise returns `Ok(None)` having written nothing; a failure also writes nothing.
 It returns how many entries came off and how many of their titles are then leaving and held by a counting record, so are in the library (`LinkCommitted`).

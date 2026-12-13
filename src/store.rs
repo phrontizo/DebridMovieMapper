@@ -761,8 +761,8 @@ fn apply_list_changes_in(
                 .transpose()
         };
         for change in changes {
-            // A change that takes an entry off yields the entry and why it leaves; the others are
-            // applied here and go on to the next change.
+            // A change that takes an entry off yields its title and why it leaves, none for a drop,
+            // which leaves no record; the others are applied here and go on to the next change.
             let (user_id, media_type, tmdb_id, reason) = match change {
                 ListChange::Add(entry) => {
                     let key = list_key(&entry.user_id, &entry.media_type, entry.tmdb_id);
@@ -782,7 +782,7 @@ fn apply_list_changes_in(
                     media_type,
                     tmdb_id,
                     reason,
-                } => (user_id, media_type, tmdb_id, reason),
+                } => (user_id, media_type, tmdb_id, Some(reason)),
                 ListChange::RemoveFinished {
                     user_id,
                     media_type,
@@ -802,7 +802,7 @@ fn apply_list_changes_in(
                         user_id,
                         media_type,
                         tmdb_id,
-                        crate::watchlist::LeftReason::Finished,
+                        Some(crate::watchlist::LeftReason::Finished),
                     )
                 }
                 ListChange::SetKeep {
@@ -821,21 +821,37 @@ fn apply_list_changes_in(
                     }
                     continue;
                 }
+                ListChange::Drop {
+                    user_id,
+                    media_type,
+                    tmdb_id,
+                } => (user_id, media_type, tmdb_id, None),
             };
             let key = list_key(&user_id, &media_type, tmdb_id);
-            if entries.remove(key.as_str()).map_err(db_err)?.is_none() {
+            let Some(removed) = entries.remove(key.as_str()).map_err(db_err)? else {
                 continue;
-            }
-            let record = LeftRecord {
-                user_id,
-                media_type: media_type.clone(),
-                tmdb_id,
-                left_at: now,
-                reason,
             };
-            let bytes = serde_json::to_vec(&record).map_err(json_err)?;
-            left.insert(key.as_str(), bytes.as_slice())
-                .map_err(db_err)?;
+            if let Some(reason) = reason {
+                // A stored entry that does not decode still leaves; its row then keeps no entry.
+                let entry = serde_json::from_slice::<ListEntry>(removed.value())
+                    .inspect_err(|_| {
+                        warn!(
+                            "watchlist row {key} does not decode; its list_left row keeps no entry"
+                        )
+                    })
+                    .ok();
+                let record = LeftRecord {
+                    user_id,
+                    media_type: media_type.clone(),
+                    tmdb_id,
+                    left_at: now,
+                    reason,
+                    entry,
+                };
+                let bytes = serde_json::to_vec(&record).map_err(json_err)?;
+                left.insert(key.as_str(), bytes.as_slice())
+                    .map_err(db_err)?;
+            }
             taken_off.push((media_type.clone(), tmdb_id));
             touched.insert((media_type, tmdb_id));
         }
@@ -4158,7 +4174,9 @@ impl Store {
     /// takes the entry it names off only while that entry still has the `added_at` and
     /// `counts_from` it was decided on and is not kept forever; it then writes a `list_left` row
     /// with `LeftReason::Finished` and keeps the leaving rule as a `Remove` does, and otherwise
-    /// changes nothing.
+    /// changes nothing. A `list_left` row keeps the entry that left, or none when the stored entry
+    /// does not decode, which is logged at warn. A `Drop` takes an existing entry off as a `Remove`
+    /// does but writes no `list_left` row, and keeps any the user already has for the title.
     pub async fn apply_list_changes(
         &self,
         changes: Vec<ListChange>,
@@ -11139,6 +11157,258 @@ mod tests {
         assert!(st.all_left().await.is_empty());
     }
 
+    fn drop_change(user: &str, media_type: MediaType, tmdb_id: u64) -> ListChange {
+        ListChange::Drop {
+            user_id: user.into(),
+            media_type,
+            tmdb_id,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_entry_leaves_no_left_row() {
+        let st = Store::in_memory();
+        st.apply_list_changes(
+            vec![
+                ListChange::Add(entry_fixture("u1", MediaType::Movie, 7)),
+                ListChange::Add(entry_fixture("u2", MediaType::Movie, 7)),
+            ],
+            100,
+        )
+        .await
+        .unwrap();
+        st.apply_list_changes(vec![drop_change("u1", MediaType::Movie, 7)], 200)
+            .await
+            .unwrap();
+        assert_eq!(
+            st.all_list_entries().await,
+            vec![entry_fixture("u2", MediaType::Movie, 7)]
+        );
+        assert!(st.all_left().await.is_empty());
+        assert!(st.all_leaving().await.is_empty(), "u2 still lists it");
+
+        st.apply_list_changes(vec![drop_change("u2", MediaType::Movie, 7)], 300)
+            .await
+            .unwrap();
+        assert!(st.all_list_entries().await.is_empty());
+        assert!(st.all_left().await.is_empty());
+        assert_eq!(
+            st.all_leaving().await,
+            vec![(MediaType::Movie, 7, 300)],
+            "the last entry leaving starts the title's leaving time"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_drop_keeps_an_older_left_row_of_the_same_user_and_title() {
+        let st = Store::in_memory();
+        st.apply_list_changes(
+            vec![ListChange::Add(entry_fixture("u1", MediaType::Movie, 7))],
+            100,
+        )
+        .await
+        .unwrap();
+        let older = LeftRecord {
+            user_id: "u1".into(),
+            media_type: MediaType::Movie,
+            tmdb_id: 7,
+            left_at: 50,
+            reason: LeftReason::Finished,
+            entry: Some(entry_7(20, Some(20))),
+        };
+        st.put_raw_row(
+            "list_left",
+            &list_key("u1", &MediaType::Movie, 7),
+            &serde_json::to_vec(&older).unwrap(),
+        );
+        st.apply_list_changes(vec![drop_change("u1", MediaType::Movie, 7)], 200)
+            .await
+            .unwrap();
+        assert!(st.all_list_entries().await.is_empty());
+        assert_eq!(st.all_left().await, vec![older]);
+        assert_eq!(st.all_leaving().await, vec![(MediaType::Movie, 7, 200)]);
+    }
+
+    #[tokio::test]
+    async fn a_drop_of_an_absent_entry_changes_nothing() {
+        let st = Store::in_memory();
+        st.apply_list_changes(
+            vec![ListChange::Add(entry_fixture("u2", MediaType::Movie, 7))],
+            100,
+        )
+        .await
+        .unwrap();
+        leaving_at_100(&st, &[(MediaType::Movie, 8)]).await;
+        st.apply_list_changes(
+            vec![
+                drop_change("u1", MediaType::Movie, 7),
+                drop_change("u1", MediaType::Movie, 8),
+            ],
+            200,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            st.all_list_entries().await,
+            vec![entry_fixture("u2", MediaType::Movie, 7)]
+        );
+        assert!(st.all_left().await.is_empty());
+        assert_eq!(
+            st.all_leaving().await,
+            vec![(MediaType::Movie, 8, 100)],
+            "an older leaving time is kept"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_removal_keeps_the_entry_as_it_was() {
+        let st = Store::in_memory();
+        let removed = ListEntry {
+            added_at: 40,
+            origin: crate::watchlist::EntryOrigin::DirectAdd,
+            counts_from: Some(30),
+            ..entry_fixture("u1", MediaType::Movie, 7)
+        };
+        let finished = ListEntry {
+            added_at: 60,
+            origin: crate::watchlist::EntryOrigin::StartedWatching,
+            counts_from: Some(55),
+            ..entry_fixture("u1", MediaType::Show, 9)
+        };
+        let kept = ListEntry {
+            keep_forever: true,
+            ..entry_fixture("u2", MediaType::Movie, 7)
+        };
+        st.apply_list_changes(
+            vec![
+                ListChange::Add(removed.clone()),
+                ListChange::Add(finished.clone()),
+                ListChange::Add(kept.clone()),
+            ],
+            100,
+        )
+        .await
+        .unwrap();
+        st.apply_list_changes(
+            vec![
+                remove("u1", MediaType::Movie, 7, LeftReason::Removed),
+                remove("u2", MediaType::Movie, 7, LeftReason::Removed),
+                ListChange::RemoveFinished {
+                    user_id: "u1".into(),
+                    media_type: MediaType::Show,
+                    tmdb_id: 9,
+                    added_at: 60,
+                    counts_from: Some(55),
+                },
+            ],
+            200,
+        )
+        .await
+        .unwrap();
+        let left = |user: &str, media_type: MediaType, tmdb_id, reason, entry| LeftRecord {
+            user_id: user.into(),
+            media_type,
+            tmdb_id,
+            left_at: 200,
+            reason,
+            entry: Some(entry),
+        };
+        let mut all = st.all_left().await;
+        all.sort_by(|a, b| (&a.user_id, a.tmdb_id).cmp(&(&b.user_id, b.tmdb_id)));
+        assert_eq!(
+            all,
+            vec![
+                left("u1", MediaType::Movie, 7, LeftReason::Removed, removed),
+                left("u1", MediaType::Show, 9, LeftReason::Finished, finished),
+                left("u2", MediaType::Movie, 7, LeftReason::Removed, kept),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_removal_of_an_entry_that_does_not_decode_leaves_with_no_entry() {
+        let st = Store::in_memory();
+        st.put_undecodable_list_row(ListTable::Entries);
+        // Applied on this thread, so the capture sees the warning.
+        let logs = crate::test_log::capture(tracing::Level::WARN, || {
+            let txn = st.db.begin_write().unwrap();
+            apply_list_changes_in(
+                &txn,
+                vec![remove("u9", MediaType::Movie, 9, LeftReason::Removed)],
+                200,
+            )
+            .unwrap();
+            txn.commit().unwrap();
+        });
+        assert!(!st.try_title_is_listed(MediaType::Movie, 9).await.unwrap());
+        assert_eq!(
+            st.all_left().await,
+            vec![LeftRecord {
+                user_id: "u9".into(),
+                media_type: MediaType::Movie,
+                tmdb_id: 9,
+                left_at: 200,
+                reason: LeftReason::Removed,
+                entry: None,
+            }]
+        );
+        assert_eq!(st.all_leaving().await, vec![(MediaType::Movie, 9, 200)]);
+        assert!(
+            logs.contains("watchlist row u9|m|9 does not decode"),
+            "{logs}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_left_row_of_an_earlier_build_reads_with_no_entry() {
+        let st = Store::in_memory();
+        st.put_raw_row(
+            "list_left",
+            &list_key("u1", &MediaType::Movie, 7),
+            br#"{"user_id":"u1","media_type":"Movie","tmdb_id":7,"left_at":50,"reason":"Finished"}"#,
+        );
+        assert_eq!(
+            st.all_left().await,
+            vec![LeftRecord {
+                user_id: "u1".into(),
+                media_type: MediaType::Movie,
+                tmdb_id: 7,
+                left_at: 50,
+                reason: LeftReason::Finished,
+                entry: None,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn adding_a_kept_entry_back_puts_it_on_the_list_as_it_was() {
+        let st = Store::in_memory();
+        let entry = ListEntry {
+            added_at: 40,
+            origin: crate::watchlist::EntryOrigin::Setup,
+            keep_forever: true,
+            counts_from: Some(30),
+            ..entry_fixture("u1", MediaType::Show, 9)
+        };
+        st.apply_list_changes(vec![ListChange::Add(entry.clone())], 100)
+            .await
+            .unwrap();
+        st.apply_list_changes(
+            vec![remove("u1", MediaType::Show, 9, LeftReason::Removed)],
+            200,
+        )
+        .await
+        .unwrap();
+        let row = st.all_left().await.pop().expect("a left row");
+        let kept = row.entry.expect("the row keeps the entry");
+        st.apply_list_changes(vec![ListChange::Add(kept)], 300)
+            .await
+            .unwrap();
+        assert_eq!(st.all_list_entries().await, vec![entry]);
+        assert!(st.all_left().await.is_empty());
+        assert!(st.all_leaving().await.is_empty());
+    }
+
     #[tokio::test]
     async fn set_keep_changes_only_the_flag_of_an_existing_entry() {
         let st = Store::in_memory();
@@ -11871,6 +12141,7 @@ mod tests {
                 tmdb_id: 7,
                 left_at: 200,
                 reason: LeftReason::Finished,
+                entry: Some(entry_7(10, Some(5))),
             }]
         );
         assert!(st.all_leaving().await.is_empty(), "u2 still lists it");

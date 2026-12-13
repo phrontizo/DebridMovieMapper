@@ -59,10 +59,14 @@ pub struct LeftRecord {
     pub tmdb_id: u64,
     pub left_at: u64,
     pub reason: LeftReason,
+    /// The entry as it was when it left, so that it can be put back as it was. A row written by
+    /// an earlier build holds none.
+    #[serde(default)]
+    pub entry: Option<ListEntry>,
 }
 
 /// One change to the lists, applied with `Store::apply_list_changes`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub enum ListChange {
     Add(ListEntry),
     Remove {
@@ -86,6 +90,13 @@ pub enum ListChange {
         tmdb_id: u64,
         added_at: u64,
         counts_from: Option<u64>,
+    },
+    /// Take an entry off with no record of its leaving: it writes no `list_left` row and keeps
+    /// any the user already has for the title. Otherwise it acts as a `Remove`.
+    Drop {
+        user_id: String,
+        media_type: MediaType,
+        tmdb_id: u64,
     },
 }
 
@@ -662,6 +673,7 @@ mod tests {
                 tmdb_id: id,
                 left_at: at,
                 reason,
+                entry: None,
             });
         }
         fn inputs(&self) -> ListInputs<'_> {

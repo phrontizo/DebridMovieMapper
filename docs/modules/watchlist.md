@@ -4,12 +4,18 @@ The record types for per-user watchlists.
 `EntryOrigin` says how an entry got onto a list: `Ui`, `StartedWatching`, `Setup` or `DirectAdd`.
 An earlier build's setup made a `Trakt` entry from a stored Trakt list; the v9 to v10 step rewrites each such entry as `Setup`, and the variant is gone (rule 53).
 `ListEntry` is one title on one user's list: the user id, the media type and TMDB id, `added_at`, the origin, `keep_forever` and an optional `counts_from` time.
-`LeftRecord` notes that a user's entry left, with the time and a `LeftReason` of `Removed` or `Finished`.
-`ListChange` is one change to the lists: `Add`, `Remove`, `SetKeep` or `RemoveFinished`.
+`LeftRecord` notes that a user's entry left, with the time, a `LeftReason` of `Removed` or `Finished`, and the entry as it was (`entry`).
+An `Add` of that entry puts it back on the list as it was, origin, `added_at`, `keep_forever` and `counts_from` included.
+A row written by an earlier build has no `entry`, nor has one whose stored entry did not decode when it left.
+`ListChange` is one change to the lists: `Add`, `Remove`, `SetKeep`, `RemoveFinished` or `Drop`.
+It and `ListEntry` derive `Serialize`, so a planned batch of changes can be fingerprinted.
 `Remove` is a removal the user asks for.
 `RemoveFinished` takes an entry off because its user finished the title, and carries the `added_at` and `counts_from` of the entry the decision was made on.
 The list rules, the episode monitor and a Jellyfin link (`users::link_jellyfin_with_reading`) use it.
 The store applies it only while the stored entry still has those values and is not kept forever.
+`Drop` takes an entry off with no record of its leaving, so the title is not among those that left the user's list.
+It writes no `list_left` row, keeps any row the user already has for the title, and otherwise acts as a `Remove`.
+It is for a correction of what a copy is, which drops an entry that exists only because of that copy (rule 23 of `docs/superpowers/specs/2026-12-13-re-match-design.md`).
 `Store::apply_list_changes` applies a batch of them (see `store.md`).
 
 The list rules are pure functions over data.
