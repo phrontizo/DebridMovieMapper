@@ -3,7 +3,7 @@
 //! person's correction changes on a copy, planned from the copy's record, the release's
 //! corrections and its listing, and written in one store transaction.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -11,19 +11,30 @@ use tracing::{info, warn};
 
 use crate::app_state::AppState;
 use crate::corrections::{by_listed_path, Correction, Scope};
+use crate::error::AppError;
+use crate::jellyfin_sync::{record_server, titles_of_item, MappedItem};
+use crate::keeping::{own_titles, TitleKey};
 use crate::placing::titles_placed_on;
 use crate::rd_client::{TorrentFile, TorrentInfo};
 use crate::schema_v10::{film_placements, show_placements};
 use crate::scraper::MediaKind;
-use crate::store::{CorrectionWrite, OwnedStatus, PlayMove, SelectionEntry};
+use crate::store::{CorrectionWrite, ListSnapshot, OwnedStatus, PlayMove, SelectionEntry, Store};
 use crate::tasks::media_type_of;
 use crate::tmdb_client::{error_is_permanent, TmdbClient};
 use crate::torrents::{
     FetchedFor, FileRecord, Files, HeldTitle, Origin, Placement, TitleRef, TorrentRecord,
 };
 use crate::users::{Role, UserRecord};
-use crate::vfs::is_video_file;
-use crate::watchlist::ListChange;
+use crate::vfs::{is_video_file, MediaType};
+use crate::watch_state::{ItemWatch, TitleWatch, MOVIE_ITEM};
+use crate::watchlist::{
+    designated_among, movie_finished, new_entry, EntryOrigin, LeftReason, ListChange,
+    DIRECT_ADD_USER,
+};
+
+/// How long all of a correction's Jellyfin calls together may take (rule 27): the reading of each
+/// user's items and the clearing of the old items' marks.
+const JELLYFIN_WAIT: Duration = Duration::from_secs(10);
 
 /// What a person asks to correct.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,7 +88,8 @@ pub enum Refused {
     NothingToChange,
     /// What the plan was drawn from changed before it was written (rule 38).
     Changed,
-    /// The release's corrections, or the selection, cannot be read.
+    /// The release's corrections, the selection, the records, the lists, the watch state, the
+    /// users or the settings cannot be read.
     Unreadable,
     /// The store did not take the write.
     Unsaved,
@@ -107,9 +119,12 @@ pub struct CopyChange {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Plan {
     pub copies: Vec<CopyChange>,
+    /// The list changes that follow (rules 23 and 24), one per user and title, in that order.
     pub lists: Vec<ListChange>,
+    /// The plays that move (rule 25).
     pub plays: Vec<PlayMove>,
-    /// The titles DMM fetches again (rule 22).
+    /// The titles a list still holds and no copy holds once the correction is made, which DMM
+    /// fetches again (rule 22).
     pub refetch: Vec<TitleRef>,
     /// The titles the files were shown as.
     pub from: Vec<HeldTitle>,
@@ -117,6 +132,9 @@ pub struct Plan {
     pub to: Option<HeldTitle>,
     /// When the plan was made.
     pub at: u64,
+    /// The indexes in `lists` of the entries the plan makes, whose `added_at` is the plan's time.
+    #[serde(skip)]
+    entries_made: Vec<usize>,
 }
 
 impl Plan {
@@ -140,8 +158,9 @@ impl Plan {
     }
 
     /// The plan with each time it sets to when it was made put at 0: its own, that of each
-    /// correction it makes (one not in the row it was drawn from), and that of each play move.
-    /// Every other time, a record's or a stored correction's, stays.
+    /// correction it makes (one not in the row it was drawn from), that of each play move, and the
+    /// `added_at` of each entry it makes. Every other time, a record's, a stored correction's or
+    /// that of an entry put back as it was, stays.
     fn without_its_time(&self) -> Plan {
         let mut plan = self.clone();
         plan.at = 0;
@@ -156,6 +175,11 @@ impl Plan {
         for play in &mut plan.plays {
             play.at = 0;
         }
+        for &i in &self.entries_made {
+            if let Some(ListChange::Add(entry)) = plan.lists.get_mut(i) {
+                entry.added_at = 0;
+            }
+        }
         plan
     }
 }
@@ -165,7 +189,9 @@ impl Plan {
 /// correction (`Subject::Mine`) is not planned. The copy's record, the release's corrections
 /// (a row that does not decode is `Unreadable`), the release's cached listing (else the record's
 /// files) and the selection slots are read, and the target is read from TMDB within `tmdb_wait`
-/// (rule 5).
+/// (rule 5). Then every record, the lists, the watch state, the users and the settings record are
+/// read ([`read_library`], `Unreadable` when one cannot be), and [`follow`] plans what follows for
+/// the plays and the lists.
 pub async fn plan(
     app: &AppState,
     by: &UserRecord,
@@ -219,14 +245,18 @@ pub async fn plan(
         selection: &selection,
     };
     let planned = plan_copy(&drawn, change, by, now)?;
+    let library = read_library(&app.store).await?;
+    let copies = vec![planned.copy];
+    let follows = follow(&copies, &library, now);
     Ok(Plan {
-        copies: vec![planned.copy],
-        lists: Vec::new(),
-        plays: Vec::new(),
-        refetch: Vec::new(),
+        copies,
+        lists: follows.lists,
+        plays: follows.plays,
+        refetch: follows.refetch,
         from: planned.from,
         to: planned.to,
         at: now,
+        entries_made: follows.entries_made,
     })
 }
 
@@ -234,9 +264,22 @@ pub async fn plan(
 /// ([`crate::store::Store::apply_correction`]) when the plan's fingerprint is `drawn`, the one the
 /// confirming screen was drawn with. `Changed` when it is not, or when the store finds a record or
 /// a corrections row changed since the plan was made; `Unsaved` when the plan cannot be
-/// fingerprinted, or the store fails; nothing is written then. A correction made
-/// is logged at info with the user's name, the two titles and the first eight characters of the
-/// hash (rule 40), and the scan is woken so the tree and Jellyfin follow at once (rule 8).
+/// fingerprinted, or the store fails; nothing is written then, the lists and the plays included.
+///
+/// It holds `AppState::jellyfin_gate` for reading from its plan, which reads the server the
+/// settings record names, to its last Jellyfin call, so no move to another server comes between.
+/// The write waits for the user changes' lock ([`crate::users::user_changes_guard`]), which a
+/// reading of Jellyfin holds from its reading of the store to its write, so a reading under way
+/// cannot store the old item's play again after it moved (rule 26). Under the lock the plays and
+/// the list changes are drawn again, and a plan they no longer match is `Changed`
+/// ([`follows_still`]).
+///
+/// A correction made is logged at info with the user's name, the two titles and the first eight
+/// characters of the hash (rule 40). Then the old items' played marks are cleared on Jellyfin
+/// ([`clear_old_marks`], rule 27), within ten seconds for all of those calls together and holding
+/// no lock but the gate. When a list still holds a title no copy holds now, the reconcile and
+/// episode jobs are woken (rule 22), and last the scan is woken, so the tree and Jellyfin follow
+/// at once (rule 8).
 pub async fn apply(
     app: &AppState,
     by: &UserRecord,
@@ -246,7 +289,38 @@ pub async fn apply(
     now: u64,
     tmdb_wait: Duration,
 ) -> Result<Plan, Refused> {
-    let plan = plan(app, by, subject, target, now, tmdb_wait).await?;
+    let waits = Waits {
+        tmdb: tmdb_wait,
+        jellyfin: JELLYFIN_WAIT,
+        #[cfg(test)]
+        plan_drawn: None,
+    };
+    apply_within(app, by, subject, target, drawn, now, waits).await
+}
+
+/// How long a correction waits for TMDB, and for all of its Jellyfin calls together.
+#[derive(Debug, Clone)]
+struct Waits {
+    tmdb: Duration,
+    jellyfin: Duration,
+    /// Told once the plan is drawn and its fingerprint checked, before the write waits for the
+    /// user changes' lock, so a test can change the library between the two.
+    #[cfg(test)]
+    plan_drawn: Option<std::sync::Arc<tokio::sync::Notify>>,
+}
+
+/// [`apply`], waiting as `waits` says.
+async fn apply_within(
+    app: &AppState,
+    by: &UserRecord,
+    subject: &Subject,
+    target: Option<&Target>,
+    drawn: &str,
+    now: u64,
+    waits: Waits,
+) -> Result<Plan, Refused> {
+    let _server = app.jellyfin_gate.run().await;
+    let plan = plan(app, by, subject, target, now, waits.tmdb).await?;
     let releases = || {
         let short: Vec<&str> = plan.copies.iter().map(|c| short(&c.hash)).collect();
         short.join(", ")
@@ -268,7 +342,16 @@ pub async fn apply(
         plays: plan.plays.clone(),
         now,
     };
-    match app.store.apply_correction(write).await {
+    #[cfg(test)]
+    if let Some(drawn) = &waits.plan_drawn {
+        drawn.notify_one();
+    }
+    let written = {
+        let _users = crate::users::user_changes_guard().await;
+        follows_still(app, &plan, now).await?;
+        app.store.apply_correction(write).await
+    };
+    match written {
         Ok(true) => {}
         Ok(false) => return Err(Refused::Changed),
         Err(e) => {
@@ -298,8 +381,88 @@ pub async fn apply(
             ),
         }
     }
+    clear_old_marks(app, &plan.plays, waits.jellyfin).await;
+    if !plan.refetch.is_empty() {
+        app.reconcile_nudge.send_modify(|n| *n = n.wrapping_add(1));
+    }
     app.scan_nudge.send_modify(|n| *n = n.wrapping_add(1));
     Ok(plan)
+}
+
+/// Whether what follows `plan`'s copies for the plays and the lists, drawn again from the library
+/// as it is now, is still what `plan` holds; `Changed` when it is not. [`apply`] calls it under
+/// the user changes' lock, so a play stored or a list changed since the plan was drawn is never
+/// overwritten by a plan drawn before it. The plan itself is drawn outside the lock, since it
+/// waits for TMDB and a reading of Jellyfin would wait behind it.
+async fn follows_still(app: &AppState, plan: &Plan, now: u64) -> Result<(), Refused> {
+    let library = read_library(&app.store).await?;
+    let follows = follow(&plan.copies, &library, now);
+    let same = follows.plays == plan.plays
+        && follows.lists == plan.lists
+        && follows.entries_made == plan.entries_made
+        && follows.refetch == plan.refetch;
+    if same {
+        Ok(())
+    } else {
+        Err(Refused::Changed)
+    }
+}
+
+/// Rule 27: clear, on Jellyfin, the played mark and position each user had of an item whose play
+/// moved, once, while Jellyfin still has the old item. Only the moves to be written to the server
+/// count (a user linked to Jellyfin, with a server named in the settings record), and only with a
+/// Jellyfin client. Each such user's items are read once, and each item Jellyfin reports played or
+/// started whose every film or episode (`jellyfin_sync::titles_of_item`) is one whose play moved
+/// is cleared (`JellyfinClient::clear_played`). All of it gets `wait`; a call that fails, or a
+/// Jellyfin that does not answer in time, is logged at warn and leaves the mark on the server,
+/// where rule 26 keeps it from counting. No log carries the server's address or key.
+async fn clear_old_marks(app: &AppState, plays: &[PlayMove], wait: Duration) {
+    let mut moved_from: BTreeMap<&str, HashSet<&MappedItem>> = BTreeMap::new();
+    for m in plays.iter().filter(|m| m.server.is_some()) {
+        moved_from.entry(&m.user_id).or_default().insert(&m.from);
+    }
+    if moved_from.is_empty() {
+        return;
+    }
+    let Some(jellyfin) = app.jellyfin_client.get() else {
+        return;
+    };
+    let clear = async {
+        for (user_id, moved) in &moved_from {
+            let account = match app.store.try_get_user(user_id.to_string()).await {
+                Ok(user) => user.and_then(|u| u.jellyfin_user_id),
+                Err(e) => {
+                    warn!("correction: user {user_id} could not be read, so the played marks of the old title stay on Jellyfin: {e}");
+                    continue;
+                }
+            };
+            let Some(account) = account else {
+                continue;
+            };
+            let items = match jellyfin.user_items(&account).await {
+                Ok(items) => items,
+                Err(e) => {
+                    warn!("correction: Jellyfin's items for user {user_id} could not be read, so the played marks of the old title stay there: {e}");
+                    continue;
+                }
+            };
+            for item in items.iter().filter(|i| i.played || i.position_secs > 0) {
+                let mapped = titles_of_item(item, jellyfin.mount_path());
+                if mapped.is_empty() || !mapped.iter().all(|m| moved.contains(m)) {
+                    continue;
+                }
+                if let Err(e) = jellyfin.clear_played(&account, &item.id).await {
+                    warn!("correction: the played mark Jellyfin holds of the old title for user {user_id} was not cleared: {e}");
+                }
+            }
+        }
+    };
+    if tokio::time::timeout(wait, clear).await.is_err() {
+        warn!(
+            "correction: Jellyfin did not answer within {} s, so played marks of the old title may stay there",
+            wait.as_secs()
+        );
+    }
 }
 
 /// The first eight characters of a hash, which a log names a release by.
@@ -320,6 +483,548 @@ fn names(titles: &[HeldTitle]) -> String {
         return "nothing".to_string();
     }
     titles.iter().map(named).collect::<Vec<_>>().join(", ")
+}
+
+/// The rest of the library as a plan reads it, to work out what follows a correction.
+struct Library {
+    /// Every record, by hash.
+    records: Vec<(String, TorrentRecord)>,
+    lists: ListSnapshot,
+    /// Every user's watch state of every title.
+    watch: Vec<(String, MediaType, u64, TitleWatch)>,
+    users: Vec<UserRecord>,
+    /// The id of the user titles added directly go to (`watchlist::designated_among`).
+    designated: Option<String>,
+    /// The Jellyfin server the settings record names.
+    server: Option<String>,
+    /// Whether first-start setup is finished; until it is, no list changes.
+    setup_finished: bool,
+}
+
+fn unreadable(_: AppError) -> Refused {
+    Refused::Unreadable
+}
+
+/// The rest of the library from `store`, each part read whole or the plan refused: a part taken
+/// for empty would move plays and drop entries against nothing.
+async fn read_library(store: &Store) -> Result<Library, Refused> {
+    let users = store.try_all_users().await.map_err(unreadable)?;
+    let setting = store
+        .try_ui_setting(DIRECT_ADD_USER)
+        .await
+        .map_err(unreadable)?;
+    let designated = designated_among(&users, setting.as_deref()).map(|u| u.id.clone());
+    Ok(Library {
+        records: store.try_all_torrents().await.map_err(unreadable)?,
+        lists: store.list_snapshot().await.map_err(unreadable)?,
+        watch: store.try_all_watch().await.map_err(unreadable)?,
+        server: record_server(store).await.map_err(unreadable)?,
+        setup_finished: store
+            .try_setup_finished_at()
+            .await
+            .map_err(unreadable)?
+            .is_some(),
+        users,
+        designated,
+    })
+}
+
+/// What follows a correction for the plays and the lists.
+#[derive(Debug, Default)]
+struct Follows {
+    lists: Vec<ListChange>,
+    entries_made: Vec<usize>,
+    plays: Vec<PlayMove>,
+    refetch: Vec<TitleRef>,
+}
+
+/// What follows the correction of `copies` for the plays and the lists, given the rest of the
+/// library as `library` holds it, at `now`: the plays that move ([`plays_moved`], rule 25), the
+/// list changes ([`list_changes`], rules 23 and 24, none until first-start setup is finished) and
+/// the titles to fetch again ([`to_fetch_again`], rule 22). Each is judged on the records as the
+/// correction leaves them.
+fn follow(copies: &[CopyChange], library: &Library, now: u64) -> Follows {
+    let after = records_after(copies, &library.records);
+    let moved = plays_moved(copies, library, &after, now);
+    let (lists, entries_made) = if library.setup_finished {
+        let rows = rows_after(library, &moved, now);
+        list_changes(copies, library, &after, &moved, &rows, now)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let refetch = to_fetch_again(copies, library, &after, &lists);
+    Follows {
+        lists,
+        entries_made,
+        plays: moved.into_iter().map(|m| m.play).collect(),
+        refetch,
+    }
+}
+
+/// Every record as the correction of `copies` leaves it.
+fn records_after(
+    copies: &[CopyChange],
+    records: &[(String, TorrentRecord)],
+) -> Vec<(String, TorrentRecord)> {
+    let corrected = |hash: &str| copies.iter().any(|c| c.hash.eq_ignore_ascii_case(hash));
+    records
+        .iter()
+        .filter(|(hash, _)| !corrected(hash))
+        .cloned()
+        .chain(copies.iter().map(|c| (c.hash.clone(), c.after.clone())))
+        .collect()
+}
+
+/// A play that moves: the move, the item as stored before it, and the copy whose file it follows.
+struct Moved<'a> {
+    play: PlayMove,
+    item: ItemWatch,
+    copy: &'a CopyChange,
+}
+
+/// The film or episodes a placement is a copy of, each as a title and its `(season, episode)`.
+fn items_of(placement: &Placement) -> Vec<MappedItem> {
+    match placement {
+        Placement::Film { tmdb_id } => vec![(MediaType::Movie, *tmdb_id, MOVIE_ITEM)],
+        Placement::Episodes { tmdb_id, episodes } => episodes
+            .iter()
+            .map(|e| (MediaType::Show, *tmdb_id, *e))
+            .collect(),
+        Placement::Nothing { .. } => Vec::new(),
+    }
+}
+
+/// Where the items `from`, a file's before the correction, go among `to`, the file's after it. An
+/// item in both stays where it is. Each other item goes to the item of the same season and episode,
+/// as an episode of a show corrected as a whole does (rule 25), and the rest pair off in order, as
+/// a film corrected to an episode does. An item left with none to go to does not move.
+fn paired(from: &[MappedItem], to: &[MappedItem]) -> Vec<(MappedItem, MappedItem)> {
+    let mut open: Vec<MappedItem> = to.iter().filter(|t| !from.contains(t)).cloned().collect();
+    let mut pairs = Vec::new();
+    let mut unmatched = Vec::new();
+    for f in from.iter().filter(|f| !to.contains(f)) {
+        match open.iter().position(|t| t.2 == f.2) {
+            Some(i) => pairs.push((f.clone(), open.remove(i))),
+            None => unmatched.push(f.clone()),
+        }
+    }
+    pairs.extend(unmatched.into_iter().zip(open));
+    pairs
+}
+
+/// The items whose plays may follow the files of `copy` (rule 25), file by file in the record's
+/// order ([`paired`]), each item once.
+fn item_moves(copy: &CopyChange) -> Vec<(MappedItem, MappedItem)> {
+    let (Files::Read(before), Files::Read(after)) = (&copy.before.files, &copy.after.files) else {
+        return Vec::new();
+    };
+    let mut moves: Vec<(MappedItem, MappedItem)> = Vec::new();
+    for (was, is) in before.iter().zip(after) {
+        if was.path != is.path || was.placement == is.placement {
+            continue;
+        }
+        for (from, to) in paired(&items_of(&was.placement), &items_of(&is.placement)) {
+            if !moves.iter().any(|(f, _)| *f == from) {
+                moves.push((from, to));
+            }
+        }
+    }
+    moves
+}
+
+/// Whether `record` is a copy of the film or episode `item`: the film's copy, a film among its
+/// titles while its files are unread, or the episode as `TorrentRecord::episodes_of` gives it (a
+/// file placed on it, or, while the files are unread, an episode of the record's only title).
+fn holds_item(record: &TorrentRecord, (media_type, tmdb_id, episode): &MappedItem) -> bool {
+    match media_type {
+        MediaType::Movie => {
+            record.film_copy(*tmdb_id).is_some()
+                || (matches!(record.files, Files::Unread { .. })
+                    && record.holds(MediaKind::Movie, *tmdb_id))
+        }
+        MediaType::Show => record.episodes_of(*tmdb_id).contains(episode),
+    }
+}
+
+/// Whether `record` holds the title (ruling 15): a file placed on the film or on an episode of
+/// the show. While its files are unread, nothing is placed yet, so it holds a film it names among
+/// its titles, and a show whose episodes it lists when the show is its only title. A file shown
+/// beside the title does not count.
+fn holds_title(record: &TorrentRecord, (media_type, tmdb_id): &TitleKey) -> bool {
+    match media_type {
+        MediaType::Movie => holds_item(record, &(MediaType::Movie, *tmdb_id, MOVIE_ITEM)),
+        MediaType::Show => !record.episodes_of(*tmdb_id).is_empty(),
+    }
+}
+
+/// Whether a record in `records` that counts holds `title` as its own: it holds the title
+/// ([`holds_title`]), and it was added directly or DMM fetched it for the title
+/// (`keeping::own_titles`, ruling 16). Such a record keeps the title waiting for the designated
+/// user's list by itself.
+fn held_as_its_own(records: &[(String, TorrentRecord)], title: &TitleKey) -> bool {
+    records
+        .iter()
+        .any(|(_, r)| r.counts() && holds_title(r, title) && own_titles(r).contains(title))
+}
+
+/// The plays that move (rule 25). A user's play of a film or episode a moved file was a copy of
+/// moves with the file to what it is now when all three hold: no record that counts holds that
+/// film or episode once the correction is made, whatever its status (decision 12), so the file was
+/// its only copy; the play is dated, and not older than the release's stay in the library
+/// (`TorrentRecord::in_library_since`); and the user has no later play of the item it goes to.
+/// Of two plays of one user that would go to one item, the later goes, the first of them when
+/// they are of the same time, and the other stays. Each move is at `now`, and is to be written to
+/// the Jellyfin server the settings record names when its user is linked to Jellyfin (rule 27).
+fn plays_moved<'a>(
+    copies: &'a [CopyChange],
+    library: &Library,
+    after: &[(String, TorrentRecord)],
+    now: u64,
+) -> Vec<Moved<'a>> {
+    let watch: HashMap<(&str, &MediaType, u64), &TitleWatch> = library
+        .watch
+        .iter()
+        .map(|(user, media_type, id, w)| ((user.as_str(), media_type, *id), w))
+        .collect();
+    let stored = |user: &str, (media_type, id, (season, episode)): &MappedItem| {
+        watch
+            .get(&(user, media_type, *id))
+            .and_then(|w| w.item(*season, *episode))
+    };
+    let still_held =
+        |item: &MappedItem| after.iter().any(|(_, r)| r.counts() && holds_item(r, item));
+    let candidates: Vec<(&CopyChange, MappedItem, MappedItem)> = copies
+        .iter()
+        .flat_map(|copy| item_moves(copy).into_iter().map(move |(f, t)| (copy, f, t)))
+        .filter(|(_, from, _)| !still_held(from))
+        .collect();
+    let users: BTreeSet<&str> = library.watch.iter().map(|(u, ..)| u.as_str()).collect();
+    let mut moved = Vec::new();
+    for user in users {
+        let server = library
+            .users
+            .iter()
+            .find(|u| u.id == user && u.jellyfin_user_id.is_some())
+            .and(library.server.clone());
+        let mut landing: Vec<Moved<'a>> = Vec::new();
+        for (copy, from, to) in &candidates {
+            let Some(item) = stored(user, from) else {
+                continue;
+            };
+            let Some(played_at) = item.last_played_at else {
+                continue;
+            };
+            if played_at < copy.before.in_library_since() {
+                continue;
+            }
+            let later_there = stored(user, to)
+                .and_then(|b| b.last_played_at)
+                .is_some_and(|b| b > played_at);
+            if later_there {
+                continue;
+            }
+            let play = Moved {
+                play: PlayMove {
+                    user_id: user.to_string(),
+                    from: from.clone(),
+                    to: to.clone(),
+                    at: now,
+                    server: server.clone(),
+                },
+                item: item.clone(),
+                copy,
+            };
+            match landing.iter_mut().find(|m| m.play.to == *to) {
+                Some(there) if there.item.last_played_at >= Some(played_at) => {}
+                Some(there) => *there = play,
+                None => landing.push(play),
+            }
+        }
+        moved.extend(landing);
+    }
+    moved
+}
+
+/// Each user's watch state of each title `moved` takes a play from or brings one to, as the moves
+/// leave it at `now` (as `Store::move_plays` moves them), keyed by user, media type and title.
+fn rows_after(
+    library: &Library,
+    moved: &[Moved<'_>],
+    now: u64,
+) -> HashMap<(String, MediaType, u64), TitleWatch> {
+    let key =
+        |user: &str, (media_type, id, _): &MappedItem| (user.to_string(), media_type.clone(), *id);
+    let mut rows: HashMap<(String, MediaType, u64), TitleWatch> = HashMap::new();
+    for m in moved {
+        for item in [&m.play.from, &m.play.to] {
+            let (media_type, id) = title_of(item);
+            rows.entry(key(&m.play.user_id, item)).or_insert_with(|| {
+                library
+                    .watch
+                    .iter()
+                    .find(|(u, t, i, _)| *u == m.play.user_id && *t == media_type && *i == id)
+                    .map(|(.., w)| w.clone())
+                    .unwrap_or_default()
+            });
+        }
+    }
+    let mut taken = Vec::new();
+    for m in moved {
+        let (_, _, (season, episode)) = m.play.from;
+        if let Some(w) = rows.get_mut(&key(&m.play.user_id, &m.play.from)) {
+            if let Some(item) = w.take_out(season, episode, now) {
+                taken.push((m, item));
+            }
+        }
+    }
+    for (m, item) in taken {
+        let (_, _, (season, episode)) = m.play.to;
+        if let Some(w) = rows.get_mut(&key(&m.play.user_id, &m.play.to)) {
+            w.put_moved(
+                ItemWatch {
+                    season,
+                    episode,
+                    ..item
+                },
+                false,
+            );
+        }
+    }
+    rows
+}
+
+/// The title of an item.
+fn title_of((media_type, id, _): &MappedItem) -> TitleKey {
+    (media_type.clone(), *id)
+}
+
+/// The titles the files the correction of `copies` moves were shown as or beside before it.
+fn shown_before(copies: &[CopyChange]) -> BTreeSet<TitleKey> {
+    let mut titles = BTreeSet::new();
+    for copy in copies {
+        let (Files::Read(before), Files::Read(after)) = (&copy.before.files, &copy.after.files)
+        else {
+            continue;
+        };
+        for (was, is) in before.iter().zip(after) {
+            if was.path == is.path && was.placement != is.placement {
+                if let Some(t) = placed_title(&was.placement) {
+                    titles.insert((media_type_of(t.kind), t.tmdb_id));
+                }
+            }
+        }
+    }
+    titles
+}
+
+/// The list changes that follow the correction of `copies` and the plays `moved`, with each
+/// user's watch state as the moves leave it (`rows`), at `now`. Returns them in the order of their
+/// user and title, one per user and title, with the indexes of the entries made at `now`.
+///
+/// For each title A the moved files were shown as or beside (rule 23), an entry that exists only
+/// because of this copy is dropped with no record of its leaving (`ListChange::Drop`): one added
+/// directly once no record holds A as its own ([`held_as_its_own`], ruling 16), and one made
+/// because its user started A once every play that user had of A moved. An entry a person made
+/// stays. A user whose entry for A came off because they finished it, and whose play that
+/// finished it moved (a play watched to the end, dated no later than the entry left), gets A back
+/// as its entry was, and the record of its leaving goes, as with any add; an entry added directly
+/// comes back only while a record holds A as its own. A record from before entries were kept
+/// with it puts back an entry made in the UI, except for the designated user when the copy had
+/// been added directly (decision 11).
+///
+/// Then for each title B a user's plays moved to (rule 24, decision 13), a user who does not list
+/// B gets it on their list as started, unless B is a film the moved play finished, or B left their
+/// list no earlier than the latest play that moved there. B on no list then waits for the
+/// designated user's list, as `keeping::waiting_for_the_designated_user` finds it.
+fn list_changes(
+    copies: &[CopyChange],
+    library: &Library,
+    after: &[(String, TorrentRecord)],
+    moved: &[Moved<'_>],
+    rows: &HashMap<(String, MediaType, u64), TitleWatch>,
+    now: u64,
+) -> (Vec<ListChange>, Vec<usize>) {
+    let lists = &library.lists;
+    let of = |user: &str, title: &TitleKey| (user.to_string(), title.0.clone(), title.1);
+    let is_of =
+        |media_type: &MediaType, id: u64, title: &TitleKey| *media_type == title.0 && id == title.1;
+    let lists_it = |user: &str, title: &TitleKey| {
+        lists
+            .entries
+            .iter()
+            .any(|e| e.user_id == user && is_of(&e.media_type, e.tmdb_id, title))
+    };
+    let moved_from = |user: &str, title: &TitleKey| -> Vec<&Moved<'_>> {
+        moved
+            .iter()
+            .filter(|m| m.play.user_id == user && title_of(&m.play.from) == *title)
+            .collect()
+    };
+    // Each change with whether it makes an entry at `now`, by user and title.
+    let mut changes: BTreeMap<(String, MediaType, u64), (ListChange, bool)> = BTreeMap::new();
+
+    for title in shown_before(copies) {
+        let held_as_own = held_as_its_own(after, &title);
+        for e in lists
+            .entries
+            .iter()
+            .filter(|e| is_of(&e.media_type, e.tmdb_id, &title))
+        {
+            let only_this_copy = match e.origin {
+                EntryOrigin::DirectAdd => !held_as_own,
+                EntryOrigin::StartedWatching => {
+                    !moved_from(&e.user_id, &title).is_empty()
+                        && rows
+                            .get(&of(&e.user_id, &title))
+                            .is_some_and(|w| w.items.is_empty())
+                }
+                EntryOrigin::Ui | EntryOrigin::Setup => false,
+            };
+            if only_this_copy {
+                let drop = ListChange::Drop {
+                    user_id: e.user_id.clone(),
+                    media_type: title.0.clone(),
+                    tmdb_id: title.1,
+                };
+                changes.insert(of(&e.user_id, &title), (drop, false));
+            }
+        }
+        for left in lists.left.iter().filter(|l| {
+            l.reason == LeftReason::Finished
+                && is_of(&l.media_type, l.tmdb_id, &title)
+                && !lists_it(&l.user_id, &title)
+        }) {
+            let finishing = moved_from(&left.user_id, &title).into_iter().find(|m| {
+                m.item.played
+                    && m.item.position_secs == 0
+                    && m.item.last_played_at.is_some_and(|at| at <= left.left_at)
+            });
+            let Some(finishing) = finishing else {
+                continue;
+            };
+            let arrived_directly = arrival_before_corrections(
+                &finishing.copy.before,
+                &finishing.copy.corrections_before,
+            )
+            .0 == Origin::AddedDirectly;
+            let back = match &left.entry {
+                Some(entry) if entry.origin == EntryOrigin::DirectAdd && !held_as_own => continue,
+                Some(entry) => (ListChange::Add(entry.clone()), false),
+                None if arrived_directly
+                    && library.designated.as_deref() == Some(left.user_id.as_str()) =>
+                {
+                    continue
+                }
+                None => {
+                    let entry = new_entry(
+                        &left.user_id,
+                        title.0.clone(),
+                        title.1,
+                        EntryOrigin::Ui,
+                        now,
+                        false,
+                    );
+                    (ListChange::Add(entry), true)
+                }
+            };
+            changes.insert(of(&left.user_id, &title), back);
+        }
+    }
+
+    for m in moved {
+        let (user, title) = (m.play.user_id.as_str(), title_of(&m.play.to));
+        let key = of(user, &title);
+        if changes.contains_key(&key) || lists_it(user, &title) {
+            continue;
+        }
+        let finished = title.0 == MediaType::Movie && movie_finished(rows.get(&key), None);
+        let latest = moved
+            .iter()
+            .filter(|n| n.play.user_id == user && title_of(&n.play.to) == title)
+            .filter_map(|n| n.item.last_played_at)
+            .max();
+        let left_since = lists.left.iter().any(|l| {
+            l.user_id == user
+                && is_of(&l.media_type, l.tmdb_id, &title)
+                && latest.is_none_or(|at| l.left_at >= at)
+        });
+        if finished || left_since {
+            continue;
+        }
+        let entry = new_entry(
+            user,
+            title.0.clone(),
+            title.1,
+            EntryOrigin::StartedWatching,
+            now,
+            false,
+        );
+        changes.insert(key, (ListChange::Add(entry), true));
+    }
+
+    let mut made = Vec::new();
+    let changes = changes
+        .into_values()
+        .enumerate()
+        .map(|(i, (change, made_now))| {
+            if made_now {
+                made.push(i);
+            }
+            change
+        })
+        .collect();
+    (changes, made)
+}
+
+/// The titles to fetch again once the correction of `copies` and the list changes `lists` are made
+/// (rule 22): each title the moved files were shown as or beside that a list still holds and no
+/// record that counts holds ([`holds_title`], ruling 15). A listed show is also fetched again when
+/// an episode of it a corrected copy supplied is left with no record that counts holding it,
+/// though other records hold other episodes (ruling 17).
+fn to_fetch_again(
+    copies: &[CopyChange],
+    library: &Library,
+    after: &[(String, TorrentRecord)],
+    lists: &[ListChange],
+) -> Vec<TitleRef> {
+    let dropped = |user: &str, title: &TitleKey| {
+        lists.iter().any(|c| {
+            matches!(c, ListChange::Drop { user_id, media_type, tmdb_id }
+                if user_id == user && *media_type == title.0 && *tmdb_id == title.1)
+        })
+    };
+    let listed = |title: &TitleKey| {
+        let kept = library.lists.entries.iter().any(|e| {
+            e.media_type == title.0 && e.tmdb_id == title.1 && !dropped(&e.user_id, title)
+        });
+        let added = lists.iter().any(
+            |c| matches!(c, ListChange::Add(e) if e.media_type == title.0 && e.tmdb_id == title.1),
+        );
+        kept || added
+    };
+    let counting = || after.iter().filter(|(_, r)| r.counts()).map(|(_, r)| r);
+    let lost = |title: &TitleKey| {
+        if !counting().any(|r| holds_title(r, title)) {
+            return true;
+        }
+        let (media_type, id) = title;
+        *media_type == MediaType::Show
+            && copies
+                .iter()
+                .flat_map(|c| c.before.episodes_of(*id))
+                .any(|e| !counting().any(|r| holds_item(r, &(MediaType::Show, *id, e))))
+    };
+    shown_before(copies)
+        .into_iter()
+        .filter(|title| listed(title) && lost(title))
+        .map(|(media_type, tmdb_id)| TitleRef {
+            kind: match media_type {
+                MediaType::Movie => MediaKind::Movie,
+                MediaType::Show => MediaKind::Series,
+            },
+            tmdb_id,
+        })
+        .collect()
 }
 
 /// A target with what TMDB gave for it.
@@ -2587,5 +3292,1761 @@ mod tests {
         );
         assert_eq!(owned[&(MediaType::Movie, 37724)].hashes, [OTHER_HASH]);
         assert!(!crate::keeping::is_unsplit_set(&set().await));
+    }
+
+    // ── what follows for the plays, the lists and Jellyfin ──────────────────
+
+    use crate::jellyfin_sync::tests::client as jellyfin_client_for;
+    use crate::watch_state::WatchUpdate;
+    use crate::watchlist::{LeftRecord, ListEntry};
+
+    /// When the plays below were played: after the release's records were first written.
+    const PLAYED_AT: u64 = NOW - 3_600;
+    /// The Jellyfin server the settings record names, and the ids of two Jellyfin accounts and of
+    /// the items of Skyfall and Spectre.
+    const SERVER: &str = "aaaa0000aaaa0000aaaa0000aaaa0000";
+    const JF_ONE: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    const JF_TWO: &str = "b2b2c3d4e5f60718293a4b5c6d7e8f90";
+    const SKYFALL_ITEM: &str = "c3b2c3d4e5f60718293a4b5c6d7e8f90";
+    const SPECTRE_ITEM: &str = "d4b2c3d4e5f60718293a4b5c6d7e8f90";
+    const OTHER_SKYFALL_ITEM: &str = "e5b2c3d4e5f60718293a4b5c6d7e8f90";
+
+    type Item = (MediaType, u64, (u32, u32));
+
+    fn the_film(tmdb_id: u64) -> Item {
+        (MediaType::Movie, tmdb_id, (0, 0))
+    }
+
+    fn the_episode(tmdb_id: u64, season: u32, episode: u32) -> Item {
+        (MediaType::Show, tmdb_id, (season, episode))
+    }
+
+    /// The only copy of Skyfall, added directly: one file, the film.
+    fn only_skyfall() -> TorrentRecord {
+        added_directly(
+            vec![skyfall()],
+            vec![film_file(SKYFALL_FILE, 9 * GB, 37724)],
+        )
+    }
+
+    /// Breaking Bad's first two episodes, added directly, a file each.
+    fn breaking_bad_pair() -> TorrentRecord {
+        added_directly(
+            vec![breaking_bad()],
+            vec![
+                episode_file("Breaking.Bad.S01E01.mkv", 2 * GB, 1396, &[(1, 1)]),
+                episode_file("Breaking.Bad.S01E02.mkv", 2 * GB, 1396, &[(1, 2)]),
+            ],
+        )
+    }
+
+    fn to_spectre() -> Target {
+        Target::Film(206647)
+    }
+
+    fn to_episode(show: u64, season: u32, episode: u32) -> Target {
+        Target::Episodes {
+            show,
+            season,
+            first: episode,
+            last: episode,
+        }
+    }
+
+    /// `user`'s play of `item`: played to the end or not, at a position, last played at `at`.
+    fn play_of(item: Item, played: bool, position_secs: u64, at: Option<u64>) -> WatchUpdate {
+        let (media_type, tmdb_id, (season, episode)) = item;
+        WatchUpdate {
+            media_type,
+            tmdb_id,
+            item: ItemWatch {
+                season,
+                episode,
+                played,
+                position_secs,
+                last_played_at: at,
+            },
+        }
+    }
+
+    /// Store that `user` watched `item` to the end at `at`.
+    async fn watched(store: &Store, user: &str, item: Item, at: Option<u64>) {
+        store
+            .merge_watch(user.into(), vec![play_of(item, true, 0, at)])
+            .await
+            .unwrap();
+    }
+
+    /// Store that `user` is `position_secs` into `item`, last played at `at`.
+    async fn started(store: &Store, user: &str, item: Item, position_secs: u64, at: u64) {
+        store
+            .merge_watch(
+                user.into(),
+                vec![play_of(item, false, position_secs, Some(at))],
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn watch_of(store: &Store, user: &str, item: Item) -> Option<ItemWatch> {
+        let (media_type, tmdb_id, (season, episode)) = item;
+        store
+            .get_watch(user.into(), media_type, tmdb_id)
+            .await
+            .and_then(|w| w.item(season, episode).cloned())
+    }
+
+    async fn row_of(store: &Store, user: &str, item: Item) -> Option<TitleWatch> {
+        store.get_watch(user.into(), item.0, item.1).await
+    }
+
+    /// The play move of `user`'s `from` to `to` at `NOW`.
+    fn moved(user: &str, from: Item, to: Item, server: Option<&str>) -> PlayMove {
+        PlayMove {
+            user_id: user.into(),
+            from,
+            to,
+            at: NOW,
+            server: server.map(str::to_string),
+        }
+    }
+
+    fn entry(user: &str, title: (MediaType, u64), origin: EntryOrigin, at: u64) -> ListEntry {
+        ListEntry {
+            user_id: user.into(),
+            media_type: title.0,
+            tmdb_id: title.1,
+            added_at: at,
+            origin,
+            keep_forever: false,
+            counts_from: None,
+        }
+    }
+
+    /// Put `entries` on their users' lists.
+    async fn listed(store: &Store, entries: Vec<ListEntry>) {
+        let adds = entries.into_iter().map(ListChange::Add).collect();
+        store.apply_list_changes(adds, NOW - 7_200).await.unwrap();
+    }
+
+    fn dropped(user: &str, title: (MediaType, u64)) -> ListChange {
+        ListChange::Drop {
+            user_id: user.into(),
+            media_type: title.0,
+            tmdb_id: title.1,
+        }
+    }
+
+    fn started_watching(user: &str, title: (MediaType, u64)) -> ListChange {
+        ListChange::Add(entry(user, title, EntryOrigin::StartedWatching, NOW))
+    }
+
+    const SKYFALL_KEY: (MediaType, u64) = (MediaType::Movie, 37724);
+    const SPECTRE_KEY: (MediaType, u64) = (MediaType::Movie, 206647);
+
+    /// A user `id` with `role`, linked to the Jellyfin account `linked` when given.
+    async fn a_user(store: &Store, id: &str, role: Role, linked: Option<&str>) -> UserRecord {
+        let user = UserRecord {
+            jellyfin_user_id: linked.map(str::to_string),
+            ..person(id, id, role)
+        };
+        store.put_user(user.clone()).await.unwrap();
+        user
+    }
+
+    /// Name [`SERVER`] in the settings record as the Jellyfin server.
+    async fn with_server(store: &Store) {
+        let mut record = crate::settings::load(store)
+            .await
+            .unwrap()
+            .unwrap_or_default();
+        record.identity.jellyfin_server = Some(SERVER.into());
+        crate::settings::save(store, &record).await.unwrap();
+    }
+
+    /// Rule 25: a play of the only copy of film A moves to film B with its played mark, position
+    /// and time, and A keeps a cut-off at the correction's time (rule 26).
+    #[tokio::test]
+    async fn a_play_of_the_only_copy_moves() {
+        let store = store_with(only_skyfall()).await;
+        started(&store, "u1", the_film(37724), 1_200, PLAYED_AT).await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+
+        let plan = corrected(&app, &file_subject(SKYFALL_FILE), Some(&to_spectre())).await;
+
+        assert_eq!(
+            plan.plays,
+            [moved("u1", the_film(37724), the_film(206647), None)]
+        );
+        assert_eq!(
+            watch_of(&store, "u1", the_film(206647)).await,
+            Some(ItemWatch {
+                season: 0,
+                episode: 0,
+                played: false,
+                position_secs: 1_200,
+                last_played_at: Some(PLAYED_AT),
+            })
+        );
+        let old = row_of(&store, "u1", the_film(37724)).await.unwrap();
+        assert!(old.items.is_empty());
+        assert_eq!(old.moved_away_at(0, 0), Some(NOW));
+    }
+
+    /// Rule 25 and decision 12: a play stays when another copy, whatever its status, held the film.
+    #[tokio::test]
+    async fn a_play_stays_when_another_copy_held_the_film() {
+        let store = store_with(only_skyfall()).await;
+        store
+            .put_torrent(
+                OTHER_HASH.into(),
+                TorrentRecord {
+                    status: OwnedStatus::Pending,
+                    ..fetched(
+                        &skyfall(),
+                        vec![skyfall()],
+                        vec![film_file("Skyfall.720p.mkv", 4 * GB, 37724)],
+                    )
+                },
+            )
+            .await
+            .unwrap();
+        watched(&store, "u1", the_film(37724), Some(PLAYED_AT)).await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let plan = planned(&app, &file_subject(SKYFALL_FILE), Some(&to_spectre()))
+            .await
+            .unwrap();
+        assert!(plan.plays.is_empty(), "{:?}", plan.plays);
+    }
+
+    /// Rule 25: a play older than the release's stay in the library stays; the stay counts from
+    /// when the record was first written (`in_library_since`), not from its last writing.
+    #[tokio::test]
+    async fn a_play_older_than_the_releases_stay_stays() {
+        let store = store_with(TorrentRecord {
+            added_at: NOW - 100,
+            first_written: Some(NOW - 10_000),
+            ..only_skyfall()
+        })
+        .await;
+        watched(&store, "u1", the_film(37724), Some(NOW - 20_000)).await;
+        watched(&store, "u2", the_film(37724), Some(NOW - 5_000)).await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let plan = planned(&app, &file_subject(SKYFALL_FILE), Some(&to_spectre()))
+            .await
+            .unwrap();
+        assert_eq!(
+            plan.plays,
+            [moved("u2", the_film(37724), the_film(206647), None)]
+        );
+    }
+
+    /// Rule 25: a play with no date stays.
+    #[tokio::test]
+    async fn a_play_with_no_date_stays() {
+        let store = store_with(only_skyfall()).await;
+        watched(&store, "u1", the_film(37724), None).await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let plan = planned(&app, &file_subject(SKYFALL_FILE), Some(&to_spectre()))
+            .await
+            .unwrap();
+        assert!(plan.plays.is_empty(), "{:?}", plan.plays);
+    }
+
+    /// Rule 25: a play stays when the user has a later play of B's item, and moves over an earlier
+    /// one.
+    #[tokio::test]
+    async fn a_play_stays_when_the_user_has_a_later_play_of_b() {
+        let store = store_with(only_skyfall()).await;
+        for user in ["u1", "u2"] {
+            watched(&store, user, the_film(37724), Some(PLAYED_AT)).await;
+        }
+        started(&store, "u1", the_film(206647), 60, PLAYED_AT + 60).await;
+        started(&store, "u2", the_film(206647), 60, PLAYED_AT - 60).await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+
+        let plan = corrected(&app, &file_subject(SKYFALL_FILE), Some(&to_spectre())).await;
+
+        assert_eq!(
+            plan.plays,
+            [moved("u2", the_film(37724), the_film(206647), None)]
+        );
+        let later = watch_of(&store, "u1", the_film(206647)).await.unwrap();
+        assert_eq!(later.last_played_at, Some(PLAYED_AT + 60));
+        assert!(watch_of(&store, "u1", the_film(37724)).await.is_some());
+        let moved_over = watch_of(&store, "u2", the_film(206647)).await.unwrap();
+        assert_eq!(
+            (moved_over.played, moved_over.last_played_at),
+            (true, Some(PLAYED_AT))
+        );
+    }
+
+    /// Rule 25: each episode's play moves to the same season and episode of the show B.
+    #[tokio::test]
+    async fn a_show_corrected_as_a_whole_moves_each_episodes_play_to_the_same_episode() {
+        let store = store_with(breaking_bad_pair()).await;
+        watched(&store, "u1", the_episode(1396, 1, 1), Some(PLAYED_AT)).await;
+        started(&store, "u1", the_episode(1396, 1, 2), 300, PLAYED_AT + 60).await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let whole = Subject::Title {
+            hash: HASH.into(),
+            title: series(1396),
+        };
+        let plan = planned(&app, &whole, Some(&Target::Show(1399)))
+            .await
+            .unwrap();
+        assert_eq!(
+            plan.plays,
+            [
+                moved("u1", the_episode(1396, 1, 1), the_episode(1399, 1, 1), None),
+                moved("u1", the_episode(1396, 1, 2), the_episode(1399, 1, 2), None),
+            ]
+        );
+    }
+
+    /// Rule 25: a correction of one episode's file moves that episode's play only.
+    #[tokio::test]
+    async fn one_episodes_correction_moves_that_episodes_play_only() {
+        let store = store_with(breaking_bad_pair()).await;
+        watched(&store, "u1", the_episode(1396, 1, 1), Some(PLAYED_AT)).await;
+        watched(&store, "u1", the_episode(1396, 1, 2), Some(PLAYED_AT)).await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let plan = planned(
+            &app,
+            &file_subject("Breaking.Bad.S01E02.mkv"),
+            Some(&to_episode(1399, 1, 5)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            plan.plays,
+            [moved(
+                "u1",
+                the_episode(1396, 1, 2),
+                the_episode(1399, 1, 5),
+                None
+            )]
+        );
+    }
+
+    /// Rules 12 and 25: a film corrected to an episode takes its play to that episode.
+    #[tokio::test]
+    async fn a_film_corrected_to_an_episode_moves_the_play_to_that_episode() {
+        let store = store_with(only_skyfall()).await;
+        watched(&store, "u1", the_film(37724), Some(PLAYED_AT)).await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        corrected(
+            &app,
+            &file_subject(SKYFALL_FILE),
+            Some(&to_episode(1399, 1, 1)),
+        )
+        .await;
+        let arrived = watch_of(&store, "u1", the_episode(1399, 1, 1))
+            .await
+            .unwrap();
+        assert_eq!(
+            (arrived.played, arrived.last_played_at),
+            (true, Some(PLAYED_AT))
+        );
+        assert_eq!(watch_of(&store, "u1", the_film(37724)).await, None);
+    }
+
+    /// Rule 27: a user linked to Jellyfin has the moved play marked to be written to the server the
+    /// settings record names; an unlinked user's has no server. `Debug` does not name the server.
+    #[tokio::test]
+    async fn a_linked_users_moved_play_is_to_be_written() {
+        let store = store_with(only_skyfall()).await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        with_server(&store).await;
+        a_user(&store, "u1", Role::User, Some(JF_ONE)).await;
+        a_user(&store, "u2", Role::User, None).await;
+        for user in ["u1", "u2"] {
+            watched(&store, user, the_film(37724), Some(PLAYED_AT)).await;
+        }
+        let plan = planned(&app, &file_subject(SKYFALL_FILE), Some(&to_spectre()))
+            .await
+            .unwrap();
+        assert_eq!(
+            plan.plays,
+            [
+                moved("u1", the_film(37724), the_film(206647), Some(SERVER)),
+                moved("u2", the_film(37724), the_film(206647), None),
+            ]
+        );
+        assert!(!format!("{plan:?}").contains(SERVER));
+    }
+
+    /// Two files of a copy corrected as a whole whose plays would land on one episode of B: the
+    /// later play moves there, and the other stays where it is. A file named as episode 1 that DMM
+    /// had placed on episode 2 goes to B's episode 1 by its name, as the other file does.
+    #[tokio::test]
+    async fn two_plays_that_would_land_on_one_item_keep_the_later() {
+        let store = store_with(added_directly(
+            vec![breaking_bad()],
+            vec![
+                episode_file("Show.S01E01.mkv", 2 * GB, 1396, &[(1, 1)]),
+                episode_file("Show.S01E01.Proper.mkv", 2 * GB, 1396, &[(1, 2)]),
+            ],
+        ))
+        .await;
+        watched(&store, "u1", the_episode(1396, 1, 1), Some(PLAYED_AT)).await;
+        watched(&store, "u1", the_episode(1396, 1, 2), Some(PLAYED_AT + 60)).await;
+        watched(&store, "u2", the_episode(1396, 1, 1), Some(PLAYED_AT + 60)).await;
+        watched(&store, "u2", the_episode(1396, 1, 2), Some(PLAYED_AT)).await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let whole = Subject::Title {
+            hash: HASH.into(),
+            title: series(1396),
+        };
+        let plan = corrected(&app, &whole, Some(&Target::Show(1399))).await;
+        assert_eq!(
+            placements(&the_copy(&plan).after)
+                .into_iter()
+                .map(|(_, p)| p)
+                .collect::<Vec<_>>(),
+            [on_episodes(1399, &[(1, 1)]), on_episodes(1399, &[(1, 1)])]
+        );
+        assert_eq!(
+            plan.plays,
+            [
+                moved("u1", the_episode(1396, 1, 2), the_episode(1399, 1, 1), None),
+                moved("u2", the_episode(1396, 1, 1), the_episode(1399, 1, 1), None),
+            ]
+        );
+        assert!(watch_of(&store, "u1", the_episode(1396, 1, 1))
+            .await
+            .is_some());
+        assert!(watch_of(&store, "u2", the_episode(1396, 1, 2))
+            .await
+            .is_some());
+    }
+
+    /// Rule 23: a `DirectAdd` entry for A is dropped, with no record of its leaving, when no copy
+    /// added directly holds A any more, and A starts its removal delay; it stays when another does.
+    #[tokio::test]
+    async fn a_direct_add_entry_is_dropped_when_no_copy_added_directly_holds_the_title() {
+        let store = store_with(only_skyfall()).await;
+        listed(
+            &store,
+            vec![entry(
+                "u1",
+                SKYFALL_KEY,
+                EntryOrigin::DirectAdd,
+                NOW - 7_200,
+            )],
+        )
+        .await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let plan = corrected(&app, &file_subject(SKYFALL_FILE), Some(&to_spectre())).await;
+        assert_eq!(plan.lists, [dropped("u1", SKYFALL_KEY)]);
+        let lists = store.list_snapshot().await.unwrap();
+        assert!(
+            lists.entries.is_empty() && lists.left.is_empty(),
+            "{lists:?}"
+        );
+        assert_eq!(lists.leaving, [(MediaType::Movie, 37724, NOW)]);
+
+        let store = store_with(only_skyfall()).await;
+        store
+            .put_torrent(
+                OTHER_HASH.into(),
+                added_directly(
+                    vec![skyfall()],
+                    vec![film_file("Skyfall.720p.mkv", 4 * GB, 37724)],
+                ),
+            )
+            .await
+            .unwrap();
+        listed(
+            &store,
+            vec![entry(
+                "u1",
+                SKYFALL_KEY,
+                EntryOrigin::DirectAdd,
+                NOW - 7_200,
+            )],
+        )
+        .await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let plan = planned(&app, &file_subject(SKYFALL_FILE), Some(&to_spectre()))
+            .await
+            .unwrap();
+        assert!(plan.lists.is_empty(), "{:?}", plan.lists);
+    }
+
+    /// Rule 23: a `StartedWatching` entry is dropped when every play the user had of the title
+    /// moved, and stays when one play stayed.
+    #[tokio::test]
+    async fn a_started_watching_entry_is_dropped_when_every_play_moved() {
+        let store = store_with(only_skyfall()).await;
+        watched(&store, "u1", the_film(37724), Some(PLAYED_AT)).await;
+        listed(
+            &store,
+            vec![entry(
+                "u1",
+                SKYFALL_KEY,
+                EntryOrigin::StartedWatching,
+                PLAYED_AT,
+            )],
+        )
+        .await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let plan = planned(&app, &file_subject(SKYFALL_FILE), Some(&to_spectre()))
+            .await
+            .unwrap();
+        assert!(plan.lists.contains(&dropped("u1", SKYFALL_KEY)));
+
+        let store = store_with(breaking_bad_pair()).await;
+        const SHOW: (MediaType, u64) = (MediaType::Show, 1396);
+        watched(&store, "u1", the_episode(1396, 1, 1), Some(PLAYED_AT)).await;
+        watched(&store, "u1", the_episode(1396, 1, 2), Some(PLAYED_AT)).await;
+        watched(&store, "u2", the_episode(1396, 1, 2), Some(PLAYED_AT)).await;
+        listed(
+            &store,
+            ["u1", "u2"]
+                .into_iter()
+                .map(|u| entry(u, SHOW, EntryOrigin::StartedWatching, PLAYED_AT))
+                .collect(),
+        )
+        .await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let plan = planned(
+            &app,
+            &file_subject("Breaking.Bad.S01E02.mkv"),
+            Some(&to_episode(1399, 1, 5)),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !plan.lists.contains(&dropped("u1", SHOW)),
+            "{:?}",
+            plan.lists
+        );
+        assert!(
+            plan.lists.contains(&dropped("u2", SHOW)),
+            "{:?}",
+            plan.lists
+        );
+    }
+
+    /// Rules 22 and 23: an entry a person made stays, and A is to be fetched again while it is
+    /// listed and no copy holds it.
+    #[tokio::test]
+    async fn an_entry_a_person_made_stays_and_the_title_is_to_be_fetched() {
+        let store = store_with(only_skyfall()).await;
+        watched(&store, "u1", the_film(37724), Some(PLAYED_AT)).await;
+        listed(
+            &store,
+            vec![
+                entry("u1", SKYFALL_KEY, EntryOrigin::Ui, NOW - 7_200),
+                entry("u2", SKYFALL_KEY, EntryOrigin::Setup, NOW - 7_200),
+            ],
+        )
+        .await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let plan = planned(&app, &file_subject(SKYFALL_FILE), Some(&to_spectre()))
+            .await
+            .unwrap();
+        assert!(
+            !plan
+                .lists
+                .iter()
+                .any(|c| matches!(c, ListChange::Drop { tmdb_id: 37724, .. })),
+            "{:?}",
+            plan.lists
+        );
+        assert_eq!(plan.refetch, [movie(37724)]);
+
+        // Not while another copy holds it, nor when nobody lists it.
+        store
+            .put_torrent(
+                OTHER_HASH.into(),
+                fetched(
+                    &skyfall(),
+                    vec![skyfall()],
+                    vec![film_file("Skyfall.720p.mkv", 4 * GB, 37724)],
+                ),
+            )
+            .await
+            .unwrap();
+        let plan = planned(&app, &file_subject(SKYFALL_FILE), Some(&to_spectre()))
+            .await
+            .unwrap();
+        assert!(plan.refetch.is_empty());
+        let store = store_with(only_skyfall()).await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let plan = planned(&app, &file_subject(SKYFALL_FILE), Some(&to_spectre()))
+            .await
+            .unwrap();
+        assert!(plan.refetch.is_empty());
+    }
+
+    /// Store a `list_left` row of an earlier build, with no entry.
+    fn left_by_an_earlier_build(store: &Store, user: &str, title: (MediaType, u64), at: u64) {
+        let row = LeftRecord {
+            user_id: user.into(),
+            media_type: title.0,
+            tmdb_id: title.1,
+            left_at: at,
+            reason: LeftReason::Finished,
+            entry: None,
+        };
+        let key = format!("{user}|m|{}", title.1);
+        store.put_raw_row("list_left", &key, &serde_json::to_vec(&row).unwrap());
+    }
+
+    /// Rule 23 and decision 11: a title that came off a user's list because they finished it goes
+    /// back as its entry was when the play that finished it moved. A row of an earlier build, which
+    /// holds no entry, puts back an entry made in the UI, except for the designated user when the
+    /// corrected copy was added directly.
+    #[tokio::test]
+    async fn a_title_that_came_off_as_finished_goes_back_as_it_was() {
+        let store = store_with(only_skyfall()).await;
+        let was = ListEntry {
+            keep_forever: false,
+            counts_from: Some(NOW - 9_000),
+            ..entry("u1", SKYFALL_KEY, EntryOrigin::Setup, NOW - 10_000)
+        };
+        listed(&store, vec![was.clone()]).await;
+        watched(&store, "u1", the_film(37724), Some(PLAYED_AT)).await;
+        store
+            .apply_list_changes(
+                vec![ListChange::RemoveFinished {
+                    user_id: "u1".into(),
+                    media_type: MediaType::Movie,
+                    tmdb_id: 37724,
+                    added_at: was.added_at,
+                    counts_from: was.counts_from,
+                }],
+                PLAYED_AT + 60,
+            )
+            .await
+            .unwrap();
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let plan = corrected(&app, &file_subject(SKYFALL_FILE), Some(&to_spectre())).await;
+        assert!(
+            plan.lists.contains(&ListChange::Add(was.clone())),
+            "{:?}",
+            plan.lists
+        );
+        let lists = store.list_snapshot().await.unwrap();
+        assert!(lists.entries.contains(&was));
+        assert!(lists.left.is_empty(), "{:?}", lists.left);
+
+        // Rows of an earlier build: a member's and the designated admin's.
+        let store = store_with(only_skyfall()).await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let admin = a_user(&store, &admin().id, Role::Admin, None).await;
+        a_user(&store, "u1", Role::User, None).await;
+        for user in ["u1", admin.id.as_str()] {
+            watched(&store, user, the_film(37724), Some(PLAYED_AT)).await;
+            left_by_an_earlier_build(&store, user, SKYFALL_KEY, PLAYED_AT + 60);
+        }
+        let plan = planned(&app, &file_subject(SKYFALL_FILE), Some(&to_spectre()))
+            .await
+            .unwrap();
+        let skyfall_changes: Vec<&ListChange> = plan
+            .lists
+            .iter()
+            .filter(|c| matches!(c, ListChange::Add(e) if e.tmdb_id == 37724))
+            .collect();
+        assert_eq!(
+            skyfall_changes,
+            [&ListChange::Add(entry(
+                "u1",
+                SKYFALL_KEY,
+                EntryOrigin::Ui,
+                NOW
+            ))]
+        );
+    }
+
+    /// Rule 24 and decision 13: a user whose play moved to B gets B on their list as started, a
+    /// show as well as a film.
+    #[tokio::test]
+    async fn a_user_who_started_b_gets_it_on_their_list() {
+        let store = store_with(only_skyfall()).await;
+        started(&store, "u1", the_film(37724), 600, PLAYED_AT).await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let plan = planned(&app, &file_subject(SKYFALL_FILE), Some(&to_spectre()))
+            .await
+            .unwrap();
+        assert_eq!(plan.lists, [started_watching("u1", SPECTRE_KEY)]);
+
+        let store = store_with(only_skyfall()).await;
+        watched(&store, "u1", the_film(37724), Some(PLAYED_AT)).await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let plan = planned(
+            &app,
+            &file_subject(SKYFALL_FILE),
+            Some(&to_episode(1399, 1, 1)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            plan.lists,
+            [started_watching("u1", (MediaType::Show, 1399))]
+        );
+    }
+
+    /// Rule 24 and decision 13: a user whose moved play finished the film B gets no entry.
+    #[tokio::test]
+    async fn a_user_whose_moved_play_finished_the_film_gets_no_entry() {
+        let store = store_with(only_skyfall()).await;
+        watched(&store, "u1", the_film(37724), Some(PLAYED_AT)).await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let plan = planned(&app, &file_subject(SKYFALL_FILE), Some(&to_spectre()))
+            .await
+            .unwrap();
+        assert_eq!(plan.plays.len(), 1);
+        assert!(plan.lists.is_empty(), "{:?}", plan.lists);
+    }
+
+    /// Rule 24: a user who lists B already gets no second entry.
+    #[tokio::test]
+    async fn a_user_who_lists_b_already_gets_no_second_entry() {
+        let store = store_with(only_skyfall()).await;
+        started(&store, "u1", the_film(37724), 600, PLAYED_AT).await;
+        listed(
+            &store,
+            vec![entry("u1", SPECTRE_KEY, EntryOrigin::Ui, NOW - 7_200)],
+        )
+        .await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let plan = planned(&app, &file_subject(SKYFALL_FILE), Some(&to_spectre()))
+            .await
+            .unwrap();
+        assert_eq!(plan.plays.len(), 1);
+        assert!(plan.lists.is_empty(), "{:?}", plan.lists);
+    }
+
+    /// Rule 24: B on no list once the correction is written waits for the designated user's list,
+    /// as a title added directly does, and the list rules put it there.
+    #[tokio::test]
+    async fn b_on_no_list_waits_for_the_designated_user() {
+        let store = store_with(only_skyfall()).await;
+        let admin = a_user(&store, &admin().id, Role::Admin, None).await;
+        watched(&store, "u1", the_film(37724), Some(PLAYED_AT)).await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        corrected(&app, &file_subject(SKYFALL_FILE), Some(&to_spectre())).await;
+
+        let records = store.try_all_torrents().await.unwrap();
+        let (listed, leaving) =
+            crate::keeping::listed_and_leaving(&store.list_snapshot().await.unwrap());
+        assert!(
+            crate::keeping::waiting_for_the_designated_user(&records, &listed, &leaving)
+                .contains(&SPECTRE_KEY)
+        );
+        crate::watchlist::maintain_lists(&store, NOW + 60)
+            .await
+            .unwrap();
+        let entries = store.all_list_entries().await;
+        assert!(
+            entries.iter().any(|e| e.user_id == admin.id
+                && e.tmdb_id == 206647
+                && e.origin == EntryOrigin::DirectAdd),
+            "{entries:?}"
+        );
+    }
+
+    /// Rule 13: removing a correction moves the plays back under the same three conditions: one
+    /// whose user has played A later since stays.
+    #[tokio::test]
+    async fn an_undo_moves_the_plays_back_under_the_same_conditions() {
+        let store = store_with(only_skyfall()).await;
+        for user in ["u1", "u2"] {
+            watched(&store, user, the_film(37724), Some(PLAYED_AT)).await;
+        }
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        corrected(&app, &file_subject(SKYFALL_FILE), Some(&to_spectre())).await;
+        // u2 plays Skyfall again from another copy after the correction.
+        started(&store, "u2", the_film(37724), 30, NOW + 30).await;
+
+        let plan = corrected_at(&app, &undo(SKYFALL_FILE), None, NOW + 60).await;
+
+        assert_eq!(
+            plan.plays,
+            [PlayMove {
+                at: NOW + 60,
+                ..moved("u1", the_film(206647), the_film(37724), None)
+            }]
+        );
+        let back = watch_of(&store, "u1", the_film(37724)).await.unwrap();
+        assert_eq!((back.played, back.last_played_at), (true, Some(PLAYED_AT)));
+        assert!(watch_of(&store, "u2", the_film(206647)).await.is_some());
+    }
+
+    /// Rule 13: an undo does not make up the entries the correction dropped unless the rules give
+    /// them, and drops B's entries that only this copy caused.
+    #[tokio::test]
+    async fn an_undo_drops_the_entries_this_copy_caused_and_makes_up_none() {
+        let store = store_with(only_skyfall()).await;
+        let admin = a_user(&store, &admin().id, Role::Admin, None).await;
+        listed(
+            &store,
+            vec![entry(
+                &admin.id,
+                SKYFALL_KEY,
+                EntryOrigin::DirectAdd,
+                NOW - 7_200,
+            )],
+        )
+        .await;
+        started(&store, "u1", the_film(37724), 600, PLAYED_AT).await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let plan = corrected(&app, &file_subject(SKYFALL_FILE), Some(&to_spectre())).await;
+        assert_eq!(
+            plan.lists,
+            [
+                dropped(&admin.id, SKYFALL_KEY),
+                started_watching("u1", SPECTRE_KEY)
+            ]
+        );
+
+        let plan = corrected_at(&app, &undo(SKYFALL_FILE), None, NOW + 60).await;
+        assert_eq!(
+            plan.lists,
+            [
+                ListChange::Add(entry(
+                    "u1",
+                    SKYFALL_KEY,
+                    EntryOrigin::StartedWatching,
+                    NOW + 60
+                )),
+                dropped("u1", SPECTRE_KEY),
+            ]
+        );
+    }
+
+    /// Rule 38: the fingerprint follows the list changes and the play moves, and leaves out the
+    /// plan's time in them: the time of each move and of each entry the plan makes. The time of an
+    /// entry put back as it was counts, even when it is the plan's.
+    #[tokio::test]
+    async fn the_fingerprint_follows_the_lists_and_the_plays_and_leaves_out_their_time() {
+        let subject = file_subject(SKYFALL_FILE);
+        let fingerprint_at = |store: Store, now: u64| {
+            let subject = subject.clone();
+            async move {
+                let (app, _tmdb) = app_over(&store, &[]).await;
+                plan(&app, &admin(), &subject, Some(&to_spectre()), now, WAIT)
+                    .await
+                    .unwrap()
+                    .fingerprint()
+            }
+        };
+
+        let quiet = store_with(only_skyfall()).await;
+        let with_a_play = store_with(only_skyfall()).await;
+        started(&with_a_play, "u1", the_film(37724), 600, PLAYED_AT).await;
+        let with_an_entry = store_with(only_skyfall()).await;
+        listed(
+            &with_an_entry,
+            vec![entry(
+                "u1",
+                SKYFALL_KEY,
+                EntryOrigin::DirectAdd,
+                NOW - 7_200,
+            )],
+        )
+        .await;
+        let quiet = fingerprint_at(quiet, NOW).await;
+        let played = fingerprint_at(with_a_play.clone(), NOW).await;
+        assert_ne!(played, quiet, "a play move");
+        assert_ne!(fingerprint_at(with_an_entry, NOW).await, quiet, "a drop");
+        assert_eq!(
+            fingerprint_at(with_a_play, NOW + 90).await,
+            played,
+            "the same plan drawn later, with its move and its new entry"
+        );
+
+        let mut put_back = Vec::new();
+        for added_at in [NOW, NOW - 1] {
+            let store = store_with(only_skyfall()).await;
+            let was = entry("u1", SKYFALL_KEY, EntryOrigin::Ui, added_at);
+            listed(&store, vec![was.clone()]).await;
+            watched(&store, "u1", the_film(37724), Some(PLAYED_AT)).await;
+            store
+                .apply_list_changes(
+                    vec![ListChange::RemoveFinished {
+                        user_id: "u1".into(),
+                        media_type: MediaType::Movie,
+                        tmdb_id: 37724,
+                        added_at,
+                        counts_from: None,
+                    }],
+                    PLAYED_AT + 60,
+                )
+                .await
+                .unwrap();
+            put_back.push(fingerprint_at(store, NOW).await);
+        }
+        assert_ne!(put_back[0], put_back[1], "the time of an entry put back");
+    }
+
+    /// Rule 8 with rules 23 to 25: the copy, the lists and the plays are written together, and a
+    /// record that changed since the plan writes none of them.
+    #[tokio::test]
+    async fn apply_writes_the_lists_and_the_plays_with_the_copy_or_none_of_them() {
+        let store = store_with(only_skyfall()).await;
+        started(&store, "u1", the_film(37724), 600, PLAYED_AT).await;
+        listed(
+            &store,
+            vec![entry(
+                "u1",
+                SKYFALL_KEY,
+                EntryOrigin::StartedWatching,
+                PLAYED_AT,
+            )],
+        )
+        .await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let subject = file_subject(SKYFALL_FILE);
+        let drawn = planned(&app, &subject, Some(&to_spectre()))
+            .await
+            .unwrap()
+            .fingerprint();
+        let lists_before = store.list_snapshot().await.unwrap();
+        let watch_before = store.all_watch().await;
+        store
+            .put_torrent(
+                HASH.into(),
+                TorrentRecord {
+                    added_at: only_skyfall().added_at + 1,
+                    ..only_skyfall()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            apply(
+                &app,
+                &admin(),
+                &subject,
+                Some(&to_spectre()),
+                &drawn,
+                NOW,
+                WAIT
+            )
+            .await,
+            Err(Refused::Changed)
+        );
+        assert_eq!(store.list_snapshot().await.unwrap(), lists_before);
+        assert_eq!(store.all_watch().await, watch_before);
+
+        let plan = corrected(&app, &subject, Some(&to_spectre())).await;
+        assert_eq!(
+            plan.lists,
+            [
+                dropped("u1", SKYFALL_KEY),
+                started_watching("u1", SPECTRE_KEY)
+            ]
+        );
+        let entries = store.all_list_entries().await;
+        assert_eq!(
+            entries,
+            [entry("u1", SPECTRE_KEY, EntryOrigin::StartedWatching, NOW)]
+        );
+        assert!(watch_of(&store, "u1", the_film(206647)).await.is_some());
+        assert_eq!(watch_of(&store, "u1", the_film(37724)).await, None);
+    }
+
+    /// A Jellyfin item of film `tmdb`, `id`, as the item listing gives it.
+    fn jellyfin_film(
+        id: &str,
+        tmdb: u64,
+        played: bool,
+        ticks: u64,
+        at: Option<u64>,
+    ) -> serde_json::Value {
+        let mut item = serde_json::json!({
+            "Id": id, "Type": "Movie",
+            "ProviderIds": {"Tmdb": tmdb.to_string()},
+            "UserData": {"PlaybackPositionTicks": ticks, "Played": played}
+        });
+        if let Some(at) = at {
+            let date = chrono::DateTime::from_timestamp(at as i64, 0).unwrap();
+            item["UserData"]["LastPlayedDate"] = serde_json::json!(date.to_rfc3339());
+        }
+        item
+    }
+
+    /// A Jellyfin on which each account sees its items. Each write is answered 204, except that
+    /// a request to clear a played mark is never answered when `hold_clears` is set.
+    async fn jellyfin_serving(
+        accounts: Vec<(&'static str, Vec<serde_json::Value>)>,
+        hold_clears: bool,
+    ) -> Loopback {
+        serve_fn_or_hold(move |request| {
+            let line = request.lines().next().unwrap_or_default();
+            let mut parts = line.split_whitespace();
+            let (method, target) = (
+                parts.next().unwrap_or_default(),
+                parts.next().unwrap_or_default(),
+            );
+            let done = Reply {
+                status: 204,
+                headers: vec![],
+                body: String::new(),
+            };
+            match method {
+                "DELETE" if hold_clears => return None,
+                "DELETE" | "POST" => return Some(done),
+                _ => {}
+            }
+            let query = target.split_once('?').map_or("", |(_, q)| q);
+            let seen: Vec<serde_json::Value> = if query.contains("includeItemTypes=Series") {
+                vec![]
+            } else {
+                accounts
+                    .iter()
+                    .find(|(account, _)| query.contains(&format!("userId={account}")))
+                    .map(|(_, items)| items.clone())
+                    .unwrap_or_default()
+            };
+            let body = serde_json::json!({"Items": seen, "TotalRecordCount": seen.len()});
+            Some(Reply::json(200, body.to_string()))
+        })
+        .await
+    }
+
+    /// The requests `server` was sent to clear a played mark, each as its request line.
+    fn clears_sent(server: &Loopback) -> Vec<String> {
+        server
+            .heads()
+            .into_iter()
+            .filter_map(|h| h.lines().next().map(str::to_string))
+            .filter(|l| l.starts_with("DELETE "))
+            .collect()
+    }
+
+    /// Two linked users who watched Skyfall's only copy, with the server named in the settings
+    /// record, and an app over it whose Jellyfin is `jellyfin`. Jo's play moves; Sam has played
+    /// Spectre later, so Sam's stays.
+    async fn two_linked_viewers(jellyfin: &Loopback) -> (Store, AppState, Loopback) {
+        let store = store_with(only_skyfall()).await;
+        let (app, tmdb) = app_over(&store, &[]).await;
+        with_server(&store).await;
+        a_user(&store, "jo", Role::User, Some(JF_ONE)).await;
+        a_user(&store, "sam", Role::User, Some(JF_TWO)).await;
+        for user in ["jo", "sam"] {
+            watched(&store, user, the_film(37724), Some(PLAYED_AT)).await;
+        }
+        started(&store, "sam", the_film(206647), 60, PLAYED_AT + 60).await;
+        app.jellyfin_client
+            .set(Some(Arc::new(jellyfin_client_for(jellyfin))));
+        (store, app, tmdb)
+    }
+
+    /// The Jellyfin each of [`two_linked_viewers`] sees: Skyfall played, as an item of its own each.
+    fn skyfall_played_for_both() -> Vec<(&'static str, Vec<serde_json::Value>)> {
+        vec![
+            (
+                JF_ONE,
+                vec![jellyfin_film(SKYFALL_ITEM, 37724, true, 0, Some(PLAYED_AT))],
+            ),
+            (
+                JF_TWO,
+                vec![jellyfin_film(
+                    OTHER_SKYFALL_ITEM,
+                    37724,
+                    true,
+                    0,
+                    Some(PLAYED_AT),
+                )],
+            ),
+        ]
+    }
+
+    /// The admin's correction of Skyfall's file to Spectre at `NOW`, made with `jellyfin` seconds
+    /// for its Jellyfin calls.
+    async fn corrected_within(app: &AppState, jellyfin: u64) -> Result<Plan, Refused> {
+        let subject = file_subject(SKYFALL_FILE);
+        let drawn = planned(app, &subject, Some(&to_spectre()))
+            .await
+            .unwrap()
+            .fingerprint();
+        let waits = Waits {
+            tmdb: WAIT,
+            jellyfin: Duration::from_secs(jellyfin),
+            plan_drawn: None,
+        };
+        apply_within(
+            app,
+            &admin(),
+            &subject,
+            Some(&to_spectre()),
+            &drawn,
+            NOW,
+            waits,
+        )
+        .await
+    }
+
+    /// Rule 27: one request clears the user's Jellyfin item of A, sent once the store holds the
+    /// move, and none is sent for a play that stayed.
+    #[tokio::test]
+    async fn the_old_items_mark_is_cleared_once() {
+        let jellyfin = jellyfin_serving(skyfall_played_for_both(), true).await;
+        let (store, app, _tmdb) = two_linked_viewers(&jellyfin).await;
+        let correction = {
+            let app = app.clone();
+            tokio::spawn(async move { corrected_within(&app, 2).await })
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while clears_sent(&jellyfin).is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a request to clear a played mark");
+        assert!(
+            watch_of(&store, "jo", the_film(206647)).await.is_some(),
+            "the store holds the move before the request is sent"
+        );
+        correction.await.unwrap().unwrap();
+        assert_eq!(
+            clears_sent(&jellyfin),
+            [format!(
+                "DELETE /UserPlayedItems/{SKYFALL_ITEM}?userId={JF_ONE} HTTP/1.1"
+            )]
+        );
+    }
+
+    /// Rules 26 and 27, with ruling 1: a Jellyfin that never answers does not stop the correction,
+    /// which returns within its bound with the store written. A later reading that reports A's
+    /// item played with no date, or dated before the correction, stores nothing; one dated later
+    /// counts.
+    #[tokio::test]
+    async fn an_unreachable_jellyfin_does_not_stop_the_correction() {
+        let silent = serve_fn_or_hold(|_| None).await;
+        let (store, app, _tmdb) = two_linked_viewers(&silent).await;
+
+        let made = tokio::time::timeout(Duration::from_secs(5), corrected_within(&app, 1)).await;
+
+        assert!(made.expect("within its bound").is_ok());
+        assert!(watch_of(&store, "jo", the_film(206647)).await.is_some());
+        let jo = store.get_user("jo".into()).await.unwrap();
+        for (at, counts) in [
+            (None, false),
+            (Some(NOW - 10), false),
+            (Some(NOW + 50), true),
+        ] {
+            let jellyfin = jellyfin_serving(
+                vec![(
+                    JF_ONE,
+                    vec![jellyfin_film(SKYFALL_ITEM, 37724, true, 0, at)],
+                )],
+                false,
+            )
+            .await;
+            crate::jellyfin_sync::sync_user(
+                &store,
+                &jellyfin_client_for(&jellyfin),
+                &jo,
+                NOW + 100,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                watch_of(&store, "jo", the_film(37724)).await.is_some(),
+                counts,
+                "a report dated {at:?}"
+            );
+        }
+    }
+
+    /// Rule 27: the new item's report that it is unplayed does not clear the moved play, which is
+    /// still to be written.
+    #[tokio::test]
+    async fn the_new_items_unplayed_report_does_not_clear_the_moved_play() {
+        let jellyfin = jellyfin_serving(skyfall_played_for_both(), false).await;
+        let (store, app, _tmdb) = two_linked_viewers(&jellyfin).await;
+        corrected_within(&app, 2).await.unwrap();
+
+        let unplayed = jellyfin_serving(
+            vec![(
+                JF_ONE,
+                vec![jellyfin_film(SPECTRE_ITEM, 206647, false, 0, None)],
+            )],
+            false,
+        )
+        .await;
+        let jo = store.get_user("jo".into()).await.unwrap();
+        crate::jellyfin_sync::sync_user(&store, &jellyfin_client_for(&unplayed), &jo, NOW + 100)
+            .await
+            .unwrap();
+        let row = row_of(&store, "jo", the_film(206647)).await.unwrap();
+        assert!(row.item(0, 0).is_some_and(|i| i.played));
+        assert!(row.is_unwritten(0, 0));
+    }
+
+    /// Rule 27: the next full reading writes the moved play to the new item once Jellyfin has it.
+    #[tokio::test]
+    async fn the_next_full_reading_writes_the_moved_play_to_the_new_item() {
+        let jellyfin = jellyfin_serving(skyfall_played_for_both(), false).await;
+        let (store, app, _tmdb) = two_linked_viewers(&jellyfin).await;
+        corrected_within(&app, 2).await.unwrap();
+
+        let rescanned = jellyfin_serving(
+            vec![(
+                JF_ONE,
+                vec![jellyfin_film(SPECTRE_ITEM, 206647, false, 0, None)],
+            )],
+            false,
+        )
+        .await;
+        let gate = crate::account_move::RunGate::default();
+        let outcome = crate::jellyfin_sync::sync_all(
+            &store,
+            &jellyfin_client_for(&rescanned),
+            &gate.run().await,
+            NOW + 100,
+        )
+        .await;
+
+        assert_eq!(outcome.written, 1);
+        let writes: Vec<String> = rescanned
+            .heads()
+            .into_iter()
+            .filter_map(|h| h.lines().next().map(str::to_string))
+            .filter(|l| l.starts_with("POST "))
+            .collect();
+        assert_eq!(
+            writes,
+            [format!(
+                "POST /UserItems/{SPECTRE_ITEM}/UserData?userId={JF_ONE} HTTP/1.1"
+            )]
+        );
+        let row = row_of(&store, "jo", the_film(206647)).await.unwrap();
+        assert!(!row.is_unwritten(0, 0));
+    }
+
+    /// Rule 26: a reading under way, which has read Jellyfin and waits to store what it read,
+    /// cannot put the moved play back: the correction waits for the user changes' lock, so it
+    /// writes before or after the reading, never between its reading of the store and its write.
+    #[tokio::test]
+    async fn a_reading_in_flight_cannot_put_the_play_back() {
+        let jellyfin = jellyfin_serving(skyfall_played_for_both(), false).await;
+        let (store, app, tmdb) = two_linked_viewers(&jellyfin).await;
+        let jo = store.get_user("jo".into()).await.unwrap();
+
+        let guard = crate::users::user_changes_guard().await;
+        let reading = {
+            let (store, jo, jellyfin) = (store.clone(), jo.clone(), jellyfin_client_for(&jellyfin));
+            tokio::spawn(async move {
+                crate::jellyfin_sync::sync_user(&store, &jellyfin, &jo, NOW + 10).await
+            })
+        };
+        jellyfin.requests_reach(2).await;
+        let correction = {
+            let app = app.clone();
+            tokio::spawn(async move { corrected_within(&app, 2).await })
+        };
+        // The confirming screen's plan and the correction's own each read Spectre and its ids.
+        tmdb.requests_reach(4).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            watch_of(&store, "jo", the_film(206647)).await,
+            None,
+            "nothing is written while a reading holds the lock"
+        );
+        drop(guard);
+
+        reading.await.unwrap().unwrap();
+        correction.await.unwrap().unwrap();
+        assert_eq!(watch_of(&store, "jo", the_film(37724)).await, None);
+        assert!(watch_of(&store, "jo", the_film(206647)).await.is_some());
+    }
+
+    /// Rule 22 and decision 14: a correction that leaves a listed title without a copy wakes the
+    /// reconcile job, and leaves the title's fetch misses as they were; one that leaves it a copy
+    /// does not wake it.
+    #[tokio::test]
+    async fn a_correction_that_leaves_a_listed_title_without_a_copy_wakes_the_reconcile_job() {
+        for other_copy in [false, true] {
+            let store = store_with(only_skyfall()).await;
+            if other_copy {
+                store
+                    .put_torrent(
+                        OTHER_HASH.into(),
+                        fetched(
+                            &skyfall(),
+                            vec![skyfall()],
+                            vec![film_file("Skyfall.720p.mkv", 4 * GB, 37724)],
+                        ),
+                    )
+                    .await
+                    .unwrap();
+            }
+            listed(
+                &store,
+                vec![entry("u1", SKYFALL_KEY, EntryOrigin::Ui, NOW - 7_200)],
+            )
+            .await;
+            store
+                .record_fetch_miss("m|37724".into(), NOW - 600)
+                .await
+                .unwrap();
+            let misses = store.all_fetch_misses().await;
+            let (app, _tmdb) = app_over(&store, &[]).await;
+            let mut woken = app.reconcile_nudge.subscribe();
+            woken.mark_unchanged();
+
+            corrected(&app, &file_subject(SKYFALL_FILE), Some(&to_spectre())).await;
+
+            assert_eq!(woken.has_changed().unwrap(), !other_copy, "{other_copy}");
+            assert_eq!(store.all_fetch_misses().await, misses);
+        }
+    }
+
+    /// A plan reads the designated user and the setup mark whole, or is refused: a failed read
+    /// taken for none would give decision 11's exception to the wrong user, or plan no list change
+    /// while the plays move.
+    #[tokio::test]
+    async fn a_designated_user_or_setup_mark_that_cannot_be_read_is_refused() {
+        let store = store_with(only_skyfall()).await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        store.put_raw_ui_setting_row(DIRECT_ADD_USER, b"not a user id");
+        assert_eq!(
+            planned(&app, &file_subject(SKYFALL_FILE), Some(&to_spectre())).await,
+            Err(Refused::Unreadable)
+        );
+
+        let store = store_with(only_skyfall()).await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        store.fail_setup_mark_reads_after(0);
+        assert_eq!(
+            planned(&app, &file_subject(SKYFALL_FILE), Some(&to_spectre())).await,
+            Err(Refused::Unreadable)
+        );
+    }
+
+    /// Rule 23 and ruling 16: a `DirectAdd` entry stays while a copy DMM fetched for the title
+    /// holds it, since that copy keeps the title waiting for the designated user by itself. A
+    /// copy fetched for another title does not keep it.
+    #[tokio::test]
+    async fn a_direct_add_entry_stays_while_a_copy_fetched_for_the_title_holds_it() {
+        for (fetched_for, stays) in [(skyfall(), true), (spectre(), false)] {
+            let store = store_with(only_skyfall()).await;
+            store
+                .put_torrent(
+                    OTHER_HASH.into(),
+                    fetched(
+                        &fetched_for,
+                        vec![skyfall()],
+                        vec![film_file("Skyfall.720p.mkv", 4 * GB, 37724)],
+                    ),
+                )
+                .await
+                .unwrap();
+            listed(
+                &store,
+                vec![entry(
+                    "u1",
+                    SKYFALL_KEY,
+                    EntryOrigin::DirectAdd,
+                    NOW - 7_200,
+                )],
+            )
+            .await;
+            let (app, _tmdb) = app_over(&store, &[]).await;
+            let plan = planned(&app, &file_subject(SKYFALL_FILE), Some(&to_spectre()))
+                .await
+                .unwrap();
+            assert_eq!(
+                !plan.lists.contains(&dropped("u1", SKYFALL_KEY)),
+                stays,
+                "fetched for {}: {:?}",
+                fetched_for.title,
+                plan.lists
+            );
+        }
+    }
+
+    /// Ruling 15: a file shown beside A does not hold A. With the film's file corrected to B and
+    /// an extra left beside A, the plays move, the `DirectAdd` entry is dropped, and a person's
+    /// entry puts A among the titles to fetch again.
+    #[tokio::test]
+    async fn a_file_shown_beside_the_title_does_not_hold_it() {
+        let store = store_with(added_directly(
+            vec![skyfall()],
+            vec![
+                film_file(SKYFALL_FILE, 9 * GB, 37724),
+                beside("Skyfall.Featurette.mkv", GB, MediaKind::Movie, 37724),
+            ],
+        ))
+        .await;
+        watched(&store, "u1", the_film(37724), Some(PLAYED_AT)).await;
+        listed(
+            &store,
+            vec![
+                entry("u1", SKYFALL_KEY, EntryOrigin::DirectAdd, NOW - 7_200),
+                entry("u2", SKYFALL_KEY, EntryOrigin::Ui, NOW - 7_200),
+            ],
+        )
+        .await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let plan = planned(&app, &file_subject(SKYFALL_FILE), Some(&to_spectre()))
+            .await
+            .unwrap();
+        assert_eq!(
+            plan.plays,
+            [moved("u1", the_film(37724), the_film(206647), None)]
+        );
+        assert!(
+            plan.lists.contains(&dropped("u1", SKYFALL_KEY)),
+            "{:?}",
+            plan.lists
+        );
+        assert_eq!(plan.refetch, [movie(37724)]);
+    }
+
+    /// Take `entry` off its list because its user finished the title, at `at`.
+    async fn finished(store: &Store, entry: &ListEntry, at: u64) {
+        store
+            .apply_list_changes(
+                vec![ListChange::RemoveFinished {
+                    user_id: entry.user_id.clone(),
+                    media_type: entry.media_type.clone(),
+                    tmdb_id: entry.tmdb_id,
+                    added_at: entry.added_at,
+                    counts_from: entry.counts_from,
+                }],
+                at,
+            )
+            .await
+            .unwrap();
+    }
+
+    /// Rule 23 and ruling 16: a title that came off as finished whose stored entry is `DirectAdd`
+    /// goes back only while a copy holds the title as its own: not a film whose only copy the
+    /// correction takes, and a show whose copy added directly still holds another episode.
+    #[tokio::test]
+    async fn a_finished_direct_add_entry_goes_back_only_while_a_copy_holds_the_title_as_its_own() {
+        let store = store_with(only_skyfall()).await;
+        let was = entry("u1", SKYFALL_KEY, EntryOrigin::DirectAdd, NOW - 10_000);
+        listed(&store, vec![was.clone()]).await;
+        watched(&store, "u1", the_film(37724), Some(PLAYED_AT)).await;
+        finished(&store, &was, PLAYED_AT + 60).await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let plan = planned(&app, &file_subject(SKYFALL_FILE), Some(&to_spectre()))
+            .await
+            .unwrap();
+        assert!(
+            !plan.lists.contains(&ListChange::Add(was)),
+            "{:?}",
+            plan.lists
+        );
+        assert!(plan.refetch.is_empty(), "{:?}", plan.refetch);
+
+        let store = store_with(breaking_bad_pair()).await;
+        let was = entry(
+            "u1",
+            (MediaType::Show, 1396),
+            EntryOrigin::DirectAdd,
+            NOW - 10_000,
+        );
+        listed(&store, vec![was.clone()]).await;
+        watched(&store, "u1", the_episode(1396, 1, 2), Some(PLAYED_AT)).await;
+        finished(&store, &was, PLAYED_AT + 60).await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let plan = planned(
+            &app,
+            &file_subject("Breaking.Bad.S01E02.mkv"),
+            Some(&to_episode(1399, 1, 5)),
+        )
+        .await
+        .unwrap();
+        assert!(
+            plan.lists.contains(&ListChange::Add(was)),
+            "{:?}",
+            plan.lists
+        );
+    }
+
+    /// Rule 22 and ruling 17: a listed show is to be fetched again when the correction leaves an
+    /// episode the corrected copy supplied with no copy, though copies of other episodes remain,
+    /// and the reconcile job is woken.
+    #[tokio::test]
+    async fn a_listed_show_left_without_a_copy_of_an_episode_is_to_be_fetched_again() {
+        let store = store_with(breaking_bad_pair()).await;
+        store
+            .put_torrent(
+                OTHER_HASH.into(),
+                fetched(
+                    &breaking_bad(),
+                    vec![breaking_bad()],
+                    vec![episode_file(
+                        "Breaking.Bad.S01E03.mkv",
+                        2 * GB,
+                        1396,
+                        &[(1, 3)],
+                    )],
+                ),
+            )
+            .await
+            .unwrap();
+        listed(
+            &store,
+            vec![entry(
+                "u1",
+                (MediaType::Show, 1396),
+                EntryOrigin::Ui,
+                NOW - 7_200,
+            )],
+        )
+        .await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let mut woken = app.reconcile_nudge.subscribe();
+        woken.mark_unchanged();
+
+        let plan = corrected(
+            &app,
+            &file_subject("Breaking.Bad.S01E02.mkv"),
+            Some(&to_episode(1399, 1, 5)),
+        )
+        .await;
+
+        assert_eq!(plan.refetch, [series(1396)]);
+        assert!(woken.has_changed().unwrap());
+    }
+
+    /// Ruling 17: an episode the corrected copy supplied that another copy that counts still
+    /// supplies does not put the show among the titles to fetch again.
+    #[tokio::test]
+    async fn a_listed_show_whose_episode_another_copy_still_supplies_is_not_fetched_again() {
+        let store = store_with(breaking_bad_pair()).await;
+        store
+            .put_torrent(
+                OTHER_HASH.into(),
+                fetched(
+                    &breaking_bad(),
+                    vec![breaking_bad()],
+                    vec![episode_file(
+                        "Breaking.Bad.S01E02.720p.mkv",
+                        GB,
+                        1396,
+                        &[(1, 2)],
+                    )],
+                ),
+            )
+            .await
+            .unwrap();
+        listed(
+            &store,
+            vec![entry(
+                "u1",
+                (MediaType::Show, 1396),
+                EntryOrigin::Ui,
+                NOW - 7_200,
+            )],
+        )
+        .await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let mut woken = app.reconcile_nudge.subscribe();
+        woken.mark_unchanged();
+
+        let plan = corrected(
+            &app,
+            &file_subject("Breaking.Bad.S01E02.mkv"),
+            Some(&to_episode(1399, 1, 5)),
+        )
+        .await;
+
+        assert!(plan.refetch.is_empty(), "{:?}", plan.refetch);
+        assert!(!woken.has_changed().unwrap());
+    }
+
+    /// The plays and the lists are drawn again under the user changes' lock: a play of B stored
+    /// between the plan `apply` draws and its write is not overwritten by the move, and the press
+    /// is `Changed`, with nothing written.
+    #[tokio::test]
+    async fn a_play_stored_between_the_plan_and_the_write_is_not_overwritten() {
+        let store = store_with(only_skyfall()).await;
+        watched(&store, "u1", the_film(37724), Some(PLAYED_AT)).await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let subject = file_subject(SKYFALL_FILE);
+        let drawn = planned(&app, &subject, Some(&to_spectre()))
+            .await
+            .unwrap()
+            .fingerprint();
+        let plan_drawn = Arc::new(tokio::sync::Notify::new());
+
+        let guard = crate::users::user_changes_guard().await;
+        let correction = {
+            let (app, subject) = (app.clone(), subject.clone());
+            let waits = Waits {
+                tmdb: WAIT,
+                jellyfin: Duration::from_secs(1),
+                plan_drawn: Some(plan_drawn.clone()),
+            };
+            tokio::spawn(async move {
+                apply_within(
+                    &app,
+                    &admin(),
+                    &subject,
+                    Some(&to_spectre()),
+                    &drawn,
+                    NOW,
+                    waits,
+                )
+                .await
+            })
+        };
+        // The correction's own plan is drawn and matches the screen's; the write waits for the lock.
+        plan_drawn.notified().await;
+        started(&store, "u1", the_film(206647), 60, PLAYED_AT + 60).await;
+        drop(guard);
+
+        assert_eq!(correction.await.unwrap(), Err(Refused::Changed));
+        let b = watch_of(&store, "u1", the_film(206647)).await.unwrap();
+        assert_eq!((b.played, b.last_played_at), (false, Some(PLAYED_AT + 60)));
+        assert!(watch_of(&store, "u1", the_film(37724)).await.is_some());
+        assert_eq!(store.get_torrent(HASH.into()).await, Some(only_skyfall()));
+    }
+
+    /// Rule 38: a move to another Jellyfin server between the confirming screen and the press
+    /// changes the plan, since each play move names the server it is to be written to, so the
+    /// press is `Changed`.
+    #[tokio::test]
+    async fn a_move_to_another_server_since_the_confirming_screen_is_changed() {
+        let jellyfin = jellyfin_serving(skyfall_played_for_both(), false).await;
+        let (store, app, _tmdb) = two_linked_viewers(&jellyfin).await;
+        let subject = file_subject(SKYFALL_FILE);
+        let drawn = planned(&app, &subject, Some(&to_spectre()))
+            .await
+            .unwrap()
+            .fingerprint();
+        let mut record = crate::settings::load(&store).await.unwrap().unwrap();
+        record.identity.jellyfin_server = Some("ffff0000ffff0000ffff0000ffff0000".into());
+        crate::settings::save(&store, &record).await.unwrap();
+        let waits = Waits {
+            tmdb: WAIT,
+            jellyfin: Duration::from_secs(1),
+            plan_drawn: None,
+        };
+
+        let made = apply_within(
+            &app,
+            &admin(),
+            &subject,
+            Some(&to_spectre()),
+            &drawn,
+            NOW,
+            waits,
+        )
+        .await;
+
+        assert_eq!(made, Err(Refused::Changed));
+        assert_eq!(watch_of(&store, "jo", the_film(206647)).await, None);
+    }
+
+    /// Decision 11: a row of an earlier build for the designated user puts back an entry made in
+    /// the UI when the corrected copy was not added directly.
+    #[tokio::test]
+    async fn an_earlier_builds_row_of_the_designated_user_goes_back_when_the_copy_was_fetched() {
+        let store = store_with(fetched(
+            &skyfall(),
+            vec![skyfall()],
+            vec![film_file(SKYFALL_FILE, 9 * GB, 37724)],
+        ))
+        .await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let admin = a_user(&store, &admin().id, Role::Admin, None).await;
+        watched(&store, &admin.id, the_film(37724), Some(PLAYED_AT)).await;
+        left_by_an_earlier_build(&store, &admin.id, SKYFALL_KEY, PLAYED_AT + 60);
+        let plan = planned(&app, &file_subject(SKYFALL_FILE), Some(&to_spectre()))
+            .await
+            .unwrap();
+        assert!(
+            plan.lists.contains(&ListChange::Add(entry(
+                &admin.id,
+                SKYFALL_KEY,
+                EntryOrigin::Ui,
+                NOW
+            ))),
+            "{:?}",
+            plan.lists
+        );
+    }
+
+    /// Rule 27: an item Jellyfin holds for two episodes, one of whose plays stayed, is not
+    /// cleared; the item of the episode whose play moved is.
+    #[tokio::test]
+    async fn the_clear_leaves_an_item_that_also_stands_for_an_episode_whose_play_stayed() {
+        const DOUBLE_ITEM: &str = "f6b2c3d4e5f60718293a4b5c6d7e8f90";
+        const SECOND_ITEM: &str = "a7b2c3d4e5f60718293a4b5c6d7e8f90";
+        let episode = |id: &str, file: &str| {
+            serde_json::json!({
+                "Id": id, "Type": "Episode",
+                "Path": format!("/mnt/media/Shows/Breaking Bad [tmdbid-1396]/Season 01/{file}"),
+                "UserData": {"PlaybackPositionTicks": 0, "Played": true}
+            })
+        };
+        let jellyfin = jellyfin_serving(
+            vec![(
+                JF_ONE,
+                vec![
+                    episode(DOUBLE_ITEM, "Breaking Bad - S01E01-E02.mkv"),
+                    episode(SECOND_ITEM, "Breaking Bad - S01E02.mkv"),
+                ],
+            )],
+            false,
+        )
+        .await;
+        let store = store_with(breaking_bad_pair()).await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        with_server(&store).await;
+        a_user(&store, "jo", Role::User, Some(JF_ONE)).await;
+        watched(&store, "jo", the_episode(1396, 1, 1), Some(PLAYED_AT)).await;
+        watched(&store, "jo", the_episode(1396, 1, 2), Some(PLAYED_AT)).await;
+        app.jellyfin_client
+            .set(Some(Arc::new(jellyfin_client_for(&jellyfin))));
+        let subject = file_subject("Breaking.Bad.S01E02.mkv");
+        let target = to_episode(1399, 1, 5);
+        let drawn = planned(&app, &subject, Some(&target))
+            .await
+            .unwrap()
+            .fingerprint();
+        let waits = Waits {
+            tmdb: WAIT,
+            jellyfin: Duration::from_secs(2),
+            plan_drawn: None,
+        };
+
+        let plan = apply_within(&app, &admin(), &subject, Some(&target), &drawn, NOW, waits)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            plan.plays,
+            [moved(
+                "jo",
+                the_episode(1396, 1, 2),
+                the_episode(1399, 1, 5),
+                Some(SERVER)
+            )]
+        );
+        assert_eq!(
+            clears_sent(&jellyfin),
+            [format!(
+                "DELETE /UserPlayedItems/{SECOND_ITEM}?userId={JF_ONE} HTTP/1.1"
+            )]
+        );
+    }
+
+    /// Rule 27: with a Jellyfin that answers every request, exactly one request clears a played
+    /// mark, for the moved play's item and user; Sam's play stayed, so Sam's item is left alone.
+    #[tokio::test]
+    async fn the_old_items_mark_is_cleared_for_the_moved_play_only() {
+        let jellyfin = jellyfin_serving(skyfall_played_for_both(), false).await;
+        let (_store, app, _tmdb) = two_linked_viewers(&jellyfin).await;
+        corrected_within(&app, 2).await.unwrap();
+        assert_eq!(
+            clears_sent(&jellyfin),
+            [format!(
+                "DELETE /UserPlayedItems/{SKYFALL_ITEM}?userId={JF_ONE} HTTP/1.1"
+            )]
+        );
     }
 }

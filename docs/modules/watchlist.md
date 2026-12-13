@@ -16,6 +16,10 @@ The store applies it only while the stored entry still has those values and is n
 `Drop` takes an entry off with no record of its leaving, so the title is not among those that left the user's list.
 It writes no `list_left` row, keeps any row the user already has for the title, and otherwise acts as a `Remove`.
 It is for a correction of what a copy is, which drops an entry that exists only because of that copy (rule 23 of `docs/superpowers/specs/2026-12-13-re-match-design.md`).
+A correction plans its list changes in `correcting.rs`.
+It drops a `DirectAdd` entry once no record holds the title as its own (added directly or fetched for it, with a file placed on it), and a `StartedWatching` entry once every play its user had of the title moved.
+It puts an entry that came off as finished back as it was, with an `Add` of the row's entry, when the play that finished it moved; a `DirectAdd` entry only while a record holds the title as its own.
+For a title a user's plays moved to, it adds a `StartedWatching` entry made at the correction's time, since `started_watching` reads only plays later than `tracking_since` (see `correcting.md`).
 `Store::apply_list_changes` applies a batch of them (see `store.md`).
 
 The list rules are pure functions over data.

@@ -506,6 +506,14 @@ During the delay the title shows as "Leaving" with its date, and "Put back" on y
 Removal waits until nothing in the library has been read for `UPGRADE_IDLE_SECS`, so it never interrupts a stream.
 A title that is on another user's list is not leaving.
 
+When someone corrects what a file is, your watch history and your list follow the file.
+A play of the title the file was shown as moves to the title it is when that file was the library's only copy, the play is dated, it happened while this copy was in the library, and you have no later play there.
+A show corrected as a whole moves each episode's play to the same episode of the other show.
+If the moved play is what put the old title on your list, the entry goes, and if you finished the old title by that play, it comes back to your list as it was.
+The title the file is now goes on your list as one you started, unless it is a film you watched to the end or you took it off your list after that play.
+A title you added yourself stays on your list, and DMM fetches it again at once if the library no longer holds a copy of it, or, for a show, of an episode the corrected file was.
+With Jellyfin linked, DMM clears the old title's played mark and position there, and writes your play to the new title at the next read: played if you had watched it to the end, and otherwise the point you had reached.
+
 ### Keeping a title forever
 
 "Keep forever" stops an entry coming off by itself when you finish the title.

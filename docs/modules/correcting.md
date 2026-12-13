@@ -19,6 +19,7 @@ It refuses, with nothing changed:
 - `NoSuchCopy` for a release with no record, a path the record does not hold, a title none of its files is shown as or beside, and a file DMM does not treat as a video (`vfs::is_video_file` is false, as for a sample or an extra; ruling 11), since neither placing nor the engines place such a file;
 - `StillChecking` for a `Pending` copy that is not a lapsed copy added back (`re_added`), and `NotReadYet` for a copy whose files are unread (rule 18); an undo is refused the same way;
 - `Unreadable` for a release whose corrections row does not decode, so no correction is made or removed on it, and when the selection cannot be read (`Store::try_all_selection`), since a plan made without it would leave slots naming a moved file;
+  also when the records, the lists (`Store::list_snapshot`), the watch state (`Store::try_all_watch`), the users, the designated user (`Store::try_ui_setting`), the time setup finished (`Store::try_setup_finished_at`) or the settings record cannot be read, since a plan made without one of them would move plays and drop entries against nothing;
 - `TmdbUnavailable` when TMDB does not answer within `tmdb_wait`, or answers an error, for the title or for the season (rule 5);
 - `NoSuchEpisode` for a season TMDB refuses (a 404) or an episode in the range it does not list, a range whose first episode is after its last included (rule 10);
 - `NothingToChange` when the record and the row would say the same as before, whoever said it and whenever (the same correction again), and for an undo of a file with no correction.
@@ -59,19 +60,87 @@ Nothing creates a film slot again before an upgrade or a fetch writes one, and u
 An episode whose slot is cleared gets one again from the selection pass only when two or more present copies supply it (`selection.md`); until then the tree shows it by its fallback.
 The store clears a slot only while it still holds the entry the plan read, the same release and the same file.
 
-A `Plan` holds one `CopyChange` per copy (its hash, the record and the row it was drawn from, the record and the row afterwards, and the slots to clear), the list changes, the play moves and the titles to fetch again, which are empty until the lists and plays follow a correction, the titles the files were shown as (`from`), the title they are corrected to (`to`, none for nothing) and the time.
+A `Plan` holds one `CopyChange` per copy (its hash, the record and the row it was drawn from, the record and the row afterwards, and the slots to clear), the play moves, the list changes and the titles to fetch again (below), the titles the files were shown as (`from`), the title they are corrected to (`to`, none for nothing) and the time.
 `Plan::fingerprint` is a hash of the plan as JSON, as 16 hex digits, made with the hasher the Settings page uses (decision 17).
-It leaves out the times the plan sets to when it was made, by their fields: the plan's own `at`, the `at` of each correction it makes (one not in the row it was drawn from) and that of each play move.
+It leaves out the times the plan sets to when it was made, by their fields: the plan's own `at`, the `at` of each correction it makes (one not in the row it was drawn from), that of each play move, and the `added_at` of each entry the plan makes.
+The plan keeps the indexes of the entries it makes, so an entry put back as it was keeps its own `added_at` in the hash, even when that is the plan's second.
 Every other time counts, a record's `added_at` included, even when it is the same second.
 A plan made again later for the same change has the same fingerprint; one drawn from another record, another row or another answer from TMDB has another.
 A plan that does not encode has the empty string for a fingerprint, which matches no confirming screen.
 
+## What follows for the plays
+
+Call the title a file was shown as A and the title it is corrected to B; for an undo, the correction's title is A and the file goes back to B, and everything below runs the same way.
+The plan reads every record, the lists, every user's watch state, the users and the settings record, each whole or the plan is refused.
+It judges each record as the correction leaves it.
+
+Each file whose placement changes takes the items it was a copy of to the items it is a copy of now (`paired`).
+An item in both stays where it is.
+Each other item goes to the item of the same season and episode, so a show corrected as a whole moves episode 1x2 to B's 1x2.
+The rest pair off in order, so a film corrected to an episode moves the film's item to that episode.
+An item left with nowhere to go does not move, as for a file corrected to nothing or set beside a title.
+
+A user's play of such an item moves when all three conditions of rule 25 hold:
+
+- no record that counts holds that film or episode once the correction is made, whatever its status and whether or not it is in the account (decision 12), so the corrected file was its only copy;
+- the play has a date, and that date is no older than the release's stay in the library (`TorrentRecord::in_library_since`);
+- the user has no later play of the item it goes to.
+
+The play moves with its played mark, position and time, and the item it left keeps a cut-off at the plan's time (rule 26, `Store::move_plays`).
+When two of one user's plays would go to the same item, as when a whole show is corrected and two files land on one episode of B, the later play moves and the other stays where it was; of two plays of the same time, the first in the record's file order moves.
+A move is to be written to the server the settings record names when its user is linked to Jellyfin (`PlayMove::server`, rule 27), and to no server otherwise.
+
+## What follows for the lists
+
+None of this is planned until first-start setup is finished.
+
+Here a record holds A when one of its files is placed on A's film or on an episode of A (ruling 15); a file shown beside A does not count.
+While a record's files are unread nothing is placed yet, so it holds a film it names among its titles, and a show whose episodes it lists when the show is its only title (`TorrentRecord::episodes_of`).
+A record holds A as its own when it holds A and was added directly or fetched for A (`keeping::own_titles`, ruling 16).
+Such a record keeps A waiting for the designated user's list by itself.
+
+For each title A a moved file was shown as or beside (rule 23):
+
+- a `DirectAdd` entry is dropped (`ListChange::Drop`, no record of its leaving) once no record that counts holds A as its own;
+- a `StartedWatching` entry is dropped once every play its user had of A moved;
+- an entry a person made (`Ui`, `Setup`) stays;
+- a user whose entry for A came off as finished, and whose play that finished it moved (watched to the end, dated no later than the entry left), gets A back as its entry was, from the `list_left` row (decision 11).
+  A row whose entry is `DirectAdd` puts it back only while a record that counts holds A as its own, since otherwise the same plan would drop it.
+  A row from before entries were kept with it puts back an entry made in the UI, except for the designated user when the copy had been added directly before any correction.
+
+A title whose last entry a drop takes starts its removal delay, as any title that goes off its last list does.
+
+For each title B a user's plays moved to (rule 24, decision 13), a user who does not list B gets it as a `StartedWatching` entry made at the plan's time, a show always and a film unless the moved play finished it.
+A user whose `list_left` row for B is no older than the latest play that moved there gets none, as the list rules give none to a user who left a title after their last play of it.
+The entry is written by the correction, since `watchlist::plan_list_changes` adds none for a play older than the user's `tracking_since`.
+B on no list after that waits for the designated user's list, as a title added directly does (`keeping::waiting_for_the_designated_user`).
+
+The list changes are in the order of their user and title, one per user and title.
+`Plan::refetch` holds each title A that a list still holds once the changes are made and that no record that counts holds (rule 22).
+It also holds a listed show when an episode of it the corrected copy supplied is left with no record that counts holding it, though other records hold other episodes (ruling 17), so that episode is looked for at once and not at the next episode check.
+
 ## Making
 
-`apply(app, by, subject, target, drawn, now, tmdb_wait)` plans again at `now` and refuses with `Changed` when the plan's fingerprint is not `drawn`, the one the confirming screen was drawn with (rule 38).
+`apply(app, by, subject, target, drawn, now, tmdb_wait)` holds `AppState::jellyfin_gate` for reading from its plan to its last Jellyfin call, so the server the plan read from the settings record is the one it writes to.
+It plans again at `now` and refuses with `Changed` when the plan's fingerprint is not `drawn`, the one the confirming screen was drawn with (rule 38).
 When the plan made again does not encode, it refuses with `Unsaved` and logs the release's first eight characters at warn.
-It then writes the plan with `Store::apply_correction` in one transaction, which refuses with nothing written when a record or a corrections row is no longer the one the plan was drawn from (`Changed`); a write the store fails is `Unsaved`.
+It then writes the plan with `Store::apply_correction` in one transaction, the records, rows, slots, list changes and play moves together, which refuses with nothing written when a record or a corrections row is no longer the one the plan was drawn from (`Changed`); a write the store fails is `Unsaved`.
+The write waits for the user changes' lock (`users::user_changes_guard`).
+A reading of Jellyfin holds that lock from its reading of the store to its write (`jellyfin_sync`), so a reading under way cannot store the old item's play again after the correction moved it: the correction writes before the reading reads the store or after it has written.
+Under the lock it reads the library again and draws the plays, the list changes and the titles to fetch again anew for the same copies; when they differ from the plan's, it refuses with `Changed` and writes nothing.
+A play stored, or a list changed, between the plan and the write is so never overwritten by a plan drawn before it.
+The plan itself is not drawn under the lock, since it waits for TMDB, and a reading of Jellyfin would wait behind that.
 A correction made is logged at info with the user's name, the release's first eight characters, and the titles before and after, named with their years; an undo is logged as the removal of a correction (rule 40).
 No path is logged.
-It then wakes the scan (`AppState::scan_nudge`), so the tree and Jellyfin follow at once (rule 8).
+
+Then, holding no lock but the gate, it clears the old marks on Jellyfin (rule 27, decision 10).
+For each user whose moves are to be written to the server, it reads the user's items once (`JellyfinClient::user_items`) and sends `DELETE /UserPlayedItems/{itemId}?userId={userId}` (`JellyfinClient::clear_played`) for each item Jellyfin reports played or started whose every film or episode (`jellyfin_sync::titles_of_item`) is one whose play moved.
+An item that also stands for an episode whose play stayed, such as a file of two episodes of which only one episode's play moved, is left alone.
+All of these calls together get ten seconds.
+A call that fails, or a Jellyfin that does not answer in time, is logged at warn with no address or key and changes nothing else: the correction is already written, and the cut-off keeps the old mark from counting (rule 26).
+The moved play reaches the new item at the next full reading, which writes it once Jellyfin has the item (`jellyfin_move::write_outstanding`); until then the new item's unplayed report does not clear it.
+
+When `Plan::refetch` holds a title, it wakes the reconcile and episode jobs (`AppState::reconcile_nudge`), as a press of "Add" does (rule 22).
+It leaves the title's fetch misses as they were, so the title is fetched under the usual pacing (decision 14).
+Last it wakes the scan (`AppState::scan_nudge`), so the tree and Jellyfin follow at once (rule 8), after the old item's mark was cleared while Jellyfin still had the item.
 Once written, the copy counts as a copy of what it now is, for dedup, upgrades, the list rule and an account move (rule 19), as `tasks::try_group_owned_by_tmdb` and `keeping::is_unsplit_set` read the record.

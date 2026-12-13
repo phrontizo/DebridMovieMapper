@@ -56,7 +56,7 @@ pub fn only_came_along(records: &[(String, TorrentRecord)], key: &TitleKey) -> b
 /// and of a torrent DMM fetched the title it was fetched for. That is the title `fetched_for` names
 /// when the record holds it, else, while its files are unread, its one title. Whether DMM fetched
 /// it is read from `origin` alone.
-fn own_titles(rec: &TorrentRecord) -> Vec<TitleKey> {
+pub(crate) fn own_titles(rec: &TorrentRecord) -> Vec<TitleKey> {
     match rec.origin {
         Origin::AddedDirectly => rec.title_keys(),
         Origin::Fetched => {

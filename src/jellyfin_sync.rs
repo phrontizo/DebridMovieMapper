@@ -261,7 +261,7 @@ async fn store_reading(
 
 /// The id of the Jellyfin server the settings record names, `None` with no record or none named.
 /// A record that cannot be read is the error.
-async fn record_server(store: &Store) -> Result<Option<String>, AppError> {
+pub(crate) async fn record_server(store: &Store) -> Result<Option<String>, AppError> {
     Ok(crate::settings::load(store)
         .await?
         .and_then(|s| s.identity.jellyfin_server))

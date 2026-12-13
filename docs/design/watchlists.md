@@ -96,6 +96,18 @@ An entry can also be dropped (`ListChange::Drop`): it comes off with no `list_le
 A title that goes off its last list this way starts its removal delay as any title does.
 It is for a correction of what a copy is, which drops an entry that exists only because of that copy (rule 23 of `docs/superpowers/specs/2026-12-13-re-match-design.md`).
 
+A correction changes the lists in the same transaction as the copy, and only once first-start setup is finished (`correcting.rs`).
+Here a torrent holds a title when one of its files is placed on the film or on an episode; a file shown beside the title does not count.
+For the title a file was shown as, an entry added directly is dropped once no torrent holds the title as its own, added directly or fetched for that title.
+A torrent DMM fetched for the title, such as the replacement of a lapsed direct add, would keep the title waiting for the designated user by itself, so the entry stays while one holds it.
+An entry made because its user started the title is dropped once every play that user had of it moved.
+An entry a person made stays, and the reconcile job then fetches the title again at once when no copy holds it, or, for a show, when an episode the corrected torrent supplied is left without a copy.
+An entry that came off because its user finished the title, by a play the correction moved, comes back as it was, an entry added directly only while a torrent holds the title as its own.
+A row from an earlier build, which has no entry, puts back an entry made in the UI, except for the designated user when the corrected torrent had been added directly: rule 6 made that entry, and makes it again if the title is still held.
+For the title the file is now, a user whose play moved there and who does not list it gets it as an entry made because they started it, unless it is a film the moved play finished, or the title left their list no earlier than that play.
+The correction writes that entry itself, since rule 2 counts no play older than the user's `tracking_since`.
+A title it leaves on no list waits for the designated user as any title in a torrent added directly does.
+
 ### Where each rule is implemented
 
 | Rule | Code |
@@ -315,6 +327,13 @@ A move whose item is no longer stored is skipped.
 - For a user linked to Jellyfin the moved item arrives still to be written to the server, so the new item's unplayed report does not clear it, and a full read writes it there once Jellyfin has the new item.
 - `JellyfinClient::clear_played` is the one request that undoes a watched mark on Jellyfin, and only a correction sends it, once, to clear the old item's played mark and position.
   When it fails, the cut-off still keeps the old mark from counting.
+
+A play moves only when the corrected file was the only copy of the film or episode, counting every record whatever its status, when the play has a date no older than the release's stay in the library, and when the user has no later play of the item it goes to.
+Of two of one user's plays that would go to one item, the later moves.
+The correction writes the moves under the user changes' lock, which a reading of Jellyfin holds from its reading of the store to its write, so a reading under way cannot store the old play again.
+Under the lock it draws the moves and the list changes again, and refuses when they differ from the plan, so a play stored since the plan is never overwritten.
+It clears the old marks after the write, within ten seconds for all of its Jellyfin calls, and before it wakes the scan, while Jellyfin still has the old item (`docs/modules/correcting.md`).
+While a cut-off stands, an undated report of the old item is skipped, so an unmark made in Jellyfin before the next dated report is not heard.
 
 ## Users and sign-in
 
