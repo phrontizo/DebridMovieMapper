@@ -88,8 +88,9 @@ where
 /// Like [`lenient_int`] for a figure that may be absent (a seeder count, a speed): a JSON number,
 /// or a number sent as a string, keeps its value, a fraction rounded up, so a speed above 0 never
 /// reads as 0; anything else (null, a non-numeric string, a negative number) is `None`, never
-/// failing the surrounding decode. A missing key is `None` through `#[serde(default)]`.
-fn lenient_count<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+/// failing the surrounding decode. A missing key is `None` through `#[serde(default)]`. Real-Debrid's
+/// listing reads its seeders and speed through it too.
+pub(crate) fn lenient_count<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {

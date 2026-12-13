@@ -58,14 +58,21 @@ A copy DMM had accepted, which later goes back to unfinished, is never replaced,
 
 ### A copy that stops arriving
 
-1. A listing shows an unfinished torrent moving when more of it has arrived than at the listing before, or when it reports seeders and a speed that are both above 0.
-   Any other listing of an unfinished torrent shows it stuck: no seeders, a speed of 0 (the owner, 12 December 2026), or neither figure given and nothing more arrived.
+1. A listing shows an unfinished torrent moving when more of it has arrived than at the listing before, or when it reports a speed above 0, whatever it says or does not say of seeders (the owner, 12 December 2026: a torrent "that is still downloading (even if slowly)" is never stuck).
+   Any other listing of an unfinished torrent shows it stuck: a speed of 0, or no speed given, and nothing more arrived; seeders alone do not make it moving.
+   A torrent whose listed status begins with "paused", in any letter case, is never stuck, since the user holds it on purpose; it still counts as unfinished, its run ends when it is paused and starts afresh when it is no longer paused.
+   Only TorBox gives such a status; a torrent the service itself holds (queued, compressing or uploading on Real-Debrid) is judged by its progress and speed.
 2. Each scan reads the seeders and the speed from the listing it fetches.
    A torrent has been stuck since the first listing of its present unbroken run of listings that show it stuck.
    A listing that shows it moving ends the run, and a torrent the listing shows complete, or no longer shows, is forgotten.
-3. When the run started is stored, with how much of the torrent had arrived, so that a restart does not start the time again; a torrent of which more has arrived while DMM was not running starts it again.
+   A listing that shows less of it arrived than the run's start ends the run and starts a new one: a torrent cannot lose what has arrived, so a lower figure is another add.
+3. When the run started is stored, with how much of the torrent had arrived and the torrent's id at the debrid service, so that a restart does not start the time again; a torrent of which more has arrived while DMM was not running starts it again.
+   A listing that shows the hash under another id ends the run and starts a new one, since the same hash removed and added again is another torrent.
+   A time stored before the id was stored takes the id of the first listing that shows its hash, and keeps its time.
 4. `STALL_TIMEOUT_SECS` is how long a torrent may be stuck, and its default becomes 86 400, 24 hours (the owner, 12 December 2026: it is the same setting, and a seeder may be switched off overnight).
-   The first start of this build raises a stored value of 1800, the old default, to 86 400, once; any other stored value stays.
+   Its floor is 3600: the owner's first bound was that a copy "needs to be stuck for an hour to count".
+   The first start of this build raises every stored value below 86 400 to 86 400, once, and logs the old value and the new one at warn: the setting now times copies that were ready to watch and copies added directly, so a value chosen when it timed only DMM's own fetches no longer means what it did.
+   A stored value of 86 400 or more stays, and so does any value set on the Settings page after the raise.
 5. When a torrent DMM holds a record of has been stuck for that long, `observe` treats it as it treats a torrent the debrid service reports dead: it deletes it, blacklists it and fetches another release, with the same three exceptions.
    This holds for a `Pending` copy and a `Verified` one, for a torrent DMM fetched and one added directly (the owner, 12 December 2026), and for a set DMM could not split.
    It takes the place of the check of a `Pending` copy's progress.
@@ -75,7 +82,7 @@ A copy DMM had accepted, which later goes back to unfinished, is never replaced,
 
 7. A copy is available when its record is `Verified`, its torrent is among the stored details, and the last listing did not show the torrent as not complete.
 8. A copy is on its way when its torrent is not complete, or when its record is `Pending`.
-   A copy whose torrent has left the account is neither.
+   A copy whose torrent has left the account is neither, and counts for nothing: a title whose only copies have left reads as a title with no copy, and its page does not list them as held.
    A title with a copy on its way and none available is "Fetching", as today, until rule 5 replaces the copy.
 
 ### Episodes
@@ -83,6 +90,8 @@ A copy DMM had accepted, which later goes back to unfinished, is never replaced,
 9. At each run the episode monitor records, for each listed show it reaches, the episodes it planned to fetch at that run: the aired episodes the listers want that no copy supplies.
    The record replaces the show's earlier one, an empty plan removes it, and a show that is on no list any more loses its record.
    A run that ends early leaves the shows it did not reach as they were, and a run that could not read all of a show's aired episodes from TMDB leaves that show's record as it was.
+   For this record alone, a season TMDB answers 404 for holds no aired episode and does not count as unread (after the review of the whole branch: otherwise a show naming such a season would keep its old record for good).
+   Everything else still counts it as unread, so it never makes a user count as having finished the show.
 10. For a listed show with an available copy, an episode has a state when no available copy supplies it and either the show's record names it or a copy of it is on its way.
     Its state is the first of these that fits:
     "Cannot be fetched" when the record names it and a slot of the show carries the mark of a title with no IMDB id, which holds back the whole show;
@@ -109,8 +118,9 @@ A copy DMM had accepted, which later goes back to unfinished, is never replaced,
 18. A show is counted under each state one of its episodes is in, so the counts of the states can add up to more than the titles they cover.
 19. A filter is a link, and the page's address names the chosen one, as on the Library page, so it works without script and can be kept as a bookmark.
     A change made to the list under a filter comes back to the same filter.
-20. Under a filter the page draws the matching cards as one list with no group heading, in the order they have on the whole page, and leaves out "Left your list in the last 7 days". When that section would hold a title on the whole list, the filtered page ends with a line that counts them and links to the whole list, "1 title left your list in the last 7 days. Show the whole list." or "2 titles left …", also under a filter that holds no title, after its own sentence, so a title removed under a filter can still be put back (added after the review of Task 8, by the controller's decision).
-21. A chosen filter with no title says so in a sentence and links to the whole list.
+20. Under a filter the page draws the matching cards as one list with no group heading, in the order they have on the whole page, and leaves out "Left your list in the last 7 days". When that section would hold a title on the whole list, the filtered page ends with a line that counts them and links to the whole list, "1 title left your list in the last 7 days. Show the whole list." or "2 titles left …", so a title removed under a filter can still be put back (added after the review of Task 8, by the controller's decision).
+   Under a filter that holds no title, the count joins the filter's own sentence in one paragraph with one link: "Nothing on your list is waiting to be fetched. 1 title left your list in the last 7 days. Show the whole list."
+21. A chosen filter with no title says so in a sentence and links to the whole list: "Nothing on your list is being fetched.", "Nothing on your list is waiting to be fetched.", "DMM has found everything on your list that it searched for." and "Nothing on your list has incomplete details."
 22. When the person's progress cannot be read, the filters still work: the page already draws one list then.
 
 ## Approaches
@@ -150,12 +160,12 @@ What is done about a stuck copy:
 
 ## Calls made while writing this
 
-- A torrent that gives neither seeders nor speed is stuck when nothing more of it arrives (rule 1).
-  Real-Debrid gives the two figures only while a torrent downloads, and today's check, which reads progress alone, must go on covering it.
+- A torrent that gives no speed is stuck when nothing more of it arrives (rule 1).
+  Real-Debrid gives seeders only in some states (downloading, magnet conversion) and speed only in others (downloading, compressing, uploading), and today's check, which reads progress alone, must go on covering a listing without them.
 - A stuck copy is deleted whatever the lists say, as a dead one is, and another release is fetched only where a dead copy's would be (rule 5).
   The owner agreed to the replacement "once its title is on a list"; a stuck copy of a title on no list can be watched by nobody, and one rule for both is simpler than two.
-- The stored 1800 is raised once (rule 4), so that the owner's deployment, and any other set up before this build, gets the 24 hours without a visit to the Settings page.
-  A deployment whose admin chose 1800 on purpose is raised too, and can set it back.
+- Every stored value below 86 400 is raised once (rule 4), so that the owner's deployment, and any other set up before this build, gets the 24 hours without a visit to the Settings page.
+  A deployment whose admin chose a shorter time on purpose is raised too, is told so in the log, and can set it back.
 - No page shows that a copy is stuck: by the time the 24 hours are over, DMM has replaced it.
 - The two records are kept in the database, each in a table of its own, so that a restart empties neither.
 - One ribbon per card on every page (rule 13), also under a filter whose state is not the ribbon's: the line names each state.

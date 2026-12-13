@@ -8,8 +8,12 @@ The shared `Arc<dyn DebridProvider>` is a `connections::SwitchProvider`, which h
 With no client it fails every call at once with a 503 that says no provider is set, which no caller reads as a torrent gone, and a resolve with an `AppError::Config`, which no read takes for a reason to repair (`docs/modules/connections.md`).
 `account_id` gives the id the provider gives the account a token belongs to: Real-Debrid's `GET /user` and TorBox's `GET /user/me`, each sent once.
 The settings record keeps it to tell a token for another account from one for the same, and it is never logged or shown (`docs/modules/settings.md`).
-Each torrent of a listing carries the seeders and the speed the provider reports (`Torrent::seeders`, `Torrent::speed`), which the scan reads to tell a stuck unfinished torrent from one still arriving (`docs/modules/unfinished.md`).
-Real-Debrid gives both only while a torrent downloads, so for its other torrents both are `None`; TorBox gives them for every torrent.
+Each torrent of a listing carries the seeders and the speed the provider reports (`Torrent::seeders`, `Torrent::speed`), and the scan reads the speed to tell a stuck unfinished torrent from one still arriving (`docs/modules/unfinished.md`).
+Real-Debrid gives seeders only in some states (downloading, magnet conversion) and speed only in others (downloading, compressing, uploading), so in its other states either is `None`; TorBox gives both for every torrent.
+A listing that gives no speed is judged by the progress rule alone: the torrent is stuck when nothing more of it arrives.
+Both clients read the two figures with `torbox_client::lenient_count`, so a negative, fractional, textual or null value gives `None` or a rounded count instead of failing the listing.
+A torrent whose status begins with "paused", in any letter case, is never stuck, since the user holds it on purpose: TorBox's client keeps `download_state` as the status, so its paused torrents are covered, and Real-Debrid has no such status.
+A torrent the service itself holds, such as Real-Debrid's `queued`, `compressing` or `uploading`, is judged by its progress and speed.
 
 ## TorBox specifics
 

@@ -2887,16 +2887,7 @@ pub(crate) fn group_owned(
         if group.imdb_id.is_none() && !rec.request.imdb_id.trim().is_empty() {
             group.imdb_id = Some(rec.request.imdb_id.clone());
         }
-        // SP3: prefer the recorded `provides` (a pack supplies many episodes); fall back to the
-        // request's single (season, episode) for pre-SP3 records that have no `provides` yet.
-        let episodes: Vec<(u32, u32)> = if rec.provides.is_empty() {
-            match (rec.request.season, rec.request.episode) {
-                (Some(s), Some(e)) => vec![(s, e)],
-                _ => Vec::new(),
-            }
-        } else {
-            rec.provides.clone()
-        };
+        let episodes = supplied_episodes(rec);
         group.owned_episodes.extend(episodes.iter().copied());
         group.coverage.push(RecordCoverage {
             hash: lc.clone(),
@@ -2910,6 +2901,21 @@ pub(crate) fn group_owned(
         g.owned_episodes.dedup();
     }
     owned_by
+}
+
+/// The episodes the copy `rec` supplies, as the episode monitor counts them: the recorded
+/// `provides` (a pack supplies many episodes), or, when it holds none, the request's single
+/// (season, episode), as for a record from before `provides` was stored or a copy whose files are
+/// placed on no episode yet. Empty for a copy that names neither.
+pub(crate) fn supplied_episodes(rec: &TitleCopy) -> Vec<(u32, u32)> {
+    if rec.provides.is_empty() {
+        match (rec.request.season, rec.request.episode) {
+            (Some(s), Some(e)) => vec![(s, e)],
+            _ => Vec::new(),
+        }
+    } else {
+        rec.provides.clone()
+    }
 }
 
 /// What one dedup pass removes: the lowercased hashes of whole torrents, each once (rule 22).
@@ -4305,20 +4311,31 @@ pub(crate) fn aired_pairs(
 
 /// The aired-episode set for a show, plus whether it could be determined in FULL. `complete` is
 /// `false` if season enumeration failed (→ `pairs` empty) or ANY season's air-date lookup failed
-/// (→ `pairs` is missing that season). An incomplete set is only good for fetching the episodes
-/// it DID confirm aired; it must not be read as the show's whole run (the upgrade engine's season
-/// consolidation checks `complete`).
+/// (→ `pairs` is missing that season), a season TMDB answers 404 for included. An incomplete set
+/// is only good for fetching the episodes it DID confirm aired; it must not be read as the show's
+/// whole run (whether a user has finished the show, and the upgrade engine's season consolidation,
+/// check `complete`).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct AiredEpisodes {
     pub pairs: Vec<(u32, u32)>,
     pub complete: bool,
+    /// The seasons the show names that TMDB answered 404 for: not there, or not yet, or stale
+    /// details. Each leaves `complete` false.
+    pub absent_seasons: Vec<u32>,
+    /// Every season was read but [`Self::absent_seasons`], which hold no aired episode for the
+    /// episode monitor's plan alone: a show that names a season TMDB never serves still has its
+    /// plan written. Nothing that removes a list entry or a copy reads it. `true` whenever
+    /// `complete` is.
+    pub complete_for_the_plan: bool,
 }
 
 /// All aired `(season, episode)` pairs for a show as of `today`: enumerate the show's
 /// (non-Specials) seasons, fetch each season's episode air dates, and collect `aired_pairs`
 /// across them. Best-effort I/O — a failure to enumerate seasons, or to fetch ONE season's air
 /// dates, is logged and skipped rather than failing the whole show, but the returned `complete`
-/// flag records whether any lookup failed so callers can refuse to act on a partial set.
+/// flag records whether any lookup failed so callers can refuse to act on a partial set. A season
+/// TMDB answers 404 for is a failed lookup there too, and is also noted in `absent_seasons`, so the
+/// plan alone can count it as holding no aired episode (`complete_for_the_plan`).
 /// Tested offline against a loopback TMDB (`monitor_episodes_tests`).
 pub(crate) async fn aired_episodes(
     tmdb: &TmdbClient,
@@ -4336,12 +4353,23 @@ pub(crate) async fn aired_episodes(
         }
     };
     let mut out = Vec::new();
-    let mut complete = true;
+    let mut absent_seasons = Vec::new();
+    let mut failed = false;
     for season in seasons {
         match tmdb.season_air_dates(tmdb_id, season).await {
             Ok(eps) => out.extend(aired_pairs(&eps, today)),
+            // A season the show names that TMDB does not have. It may be stale details or a 404
+            // that clears later, so it does not tell that a user has finished the show; but for the
+            // plan it holds no aired episode, or the show's plan would never be written again.
+            Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
+                debug!(
+                    "monitor_episodes: TMDB has no season {} of {}; the plan counts it as holding no aired episode",
+                    season, tmdb_id
+                );
+                absent_seasons.push(season);
+            }
             Err(e) => {
-                complete = false;
+                failed = true;
                 warn!(
                     "monitor_episodes: season_air_dates({}, {}) failed: {}; skipping season this tick",
                     tmdb_id, season, e
@@ -4353,7 +4381,9 @@ pub(crate) async fn aired_episodes(
     out.dedup();
     AiredEpisodes {
         pairs: out,
-        complete,
+        complete: !failed && absent_seasons.is_empty(),
+        complete_for_the_plan: !failed,
+        absent_seasons,
     }
 }
 
@@ -4821,16 +4851,17 @@ pub async fn monitor_episodes(
             listing_suspect,
         );
         debug!(
-            "monitor_episodes: tmdb {} — aired={} (complete={}), owned_eps={} → {} episode acquire(s)",
+            "monitor_episodes: tmdb {} — aired={} (complete={}, seasons TMDB has not={:?}), owned_eps={} → {} episode acquire(s)",
             tmdb_id,
             aired.pairs.len(),
             aired.complete,
+            aired.absent_seasons,
             owned_group.map(|g| g.owned_episodes.len()).unwrap_or(0),
             actions.len()
         );
         // The pages name a show's missing episodes from its plan, and an incomplete aired set
-        // would name too few.
-        if aired.complete {
+        // would name too few. A season TMDB answers 404 for holds none here, and here alone.
+        if aired.complete_for_the_plan {
             record_episode_plan(store, tmdb_id, &actions, now).await;
         }
         if actions.is_empty() {
@@ -11488,6 +11519,8 @@ mod reconcile_wanted_tests {
         AiredEpisodes {
             pairs: pairs.to_vec(),
             complete: true,
+            absent_seasons: Vec::new(),
+            complete_for_the_plan: true,
         }
     }
 
@@ -11558,6 +11591,8 @@ mod reconcile_wanted_tests {
         let partial = AiredEpisodes {
             pairs: vec![(1, 1), (1, 2)],
             complete: false,
+            absent_seasons: Vec::new(),
+            complete_for_the_plan: false,
         };
         assert_eq!(
             plan_episode_actions(
@@ -13938,7 +13973,10 @@ mod monitor_episodes_tests {
     }
 
     /// The aired set skips Specials, keeps only aired episodes, and is flagged incomplete when a
-    /// season's lookup fails (that season's pairs are missing) or the show's does (empty).
+    /// season's lookup fails (that season's pairs are missing) or the show's does (empty). A
+    /// season TMDB answers 404 for leaves the set incomplete too, since nobody may be taken off a
+    /// list on it, but for the plan it holds no aired episode: otherwise a show that names a
+    /// season TMDB never serves would never have its plan written again.
     #[tokio::test]
     async fn aired_episodes_flags_a_failed_lookup_as_incomplete() {
         use crate::test_loopback::routes::{spawn, Reply};
@@ -13953,7 +13991,17 @@ mod monitor_episodes_tests {
                     r#"{"episodes":[{"episode_number":1,"air_date":"2020-01-01"},{"episode_number":2,"air_date":"2099-01-01"}]}"#,
                 ),
             ),
-            // Season 2 is unrouted: a 404, answered at once.
+            // Season 2's lookup is refused with the key, a failure that may pass, answered at once.
+            ("/tv/7/season/2?api_key=k", Reply::status(401)),
+            // Show 10's season 2 is unrouted: a 404, answered at once.
+            (
+                "/tv/10?api_key=k",
+                Reply::json(r#"{"seasons":[{"season_number":1},{"season_number":2}]}"#),
+            ),
+            (
+                "/tv/10/season/1?api_key=k",
+                Reply::json(r#"{"episodes":[{"episode_number":1,"air_date":"2020-01-01"}]}"#),
+            ),
             (
                 "/tv/9?api_key=k",
                 Reply::json(r#"{"seasons":[{"season_number":1}]}"#),
@@ -13978,6 +14026,23 @@ mod monitor_episodes_tests {
         let whole = aired_episodes(&tmdb, 9, today()).await;
         assert_eq!(whole.pairs, vec![(1, 1)]);
         assert!(whole.complete);
+
+        let absent_season = aired_episodes(&tmdb, 10, today()).await;
+        assert_eq!(absent_season.pairs, vec![(1, 1)]);
+        assert!(
+            !absent_season.complete,
+            "a season TMDB answers 404 for is not read, for whoever finishes the show"
+        );
+        assert_eq!(absent_season.absent_seasons, vec![2]);
+        assert!(
+            absent_season.complete_for_the_plan,
+            "for the plan, a season TMDB does not have holds nothing"
+        );
+        assert_eq!(server.hits("/tv/10/season/2"), 1);
+        // Every other set is complete for the plan exactly when it is complete.
+        assert!(!partial.complete_for_the_plan && partial.absent_seasons.is_empty());
+        assert!(!unknown.complete_for_the_plan && unknown.absent_seasons.is_empty());
+        assert!(whole.complete_for_the_plan && whole.absent_seasons.is_empty());
     }
 
     /// The stored IMDB id wins (TMDB's external ids aren't even asked), TMDB's fills in without one,
@@ -14309,7 +14374,7 @@ mod monitor_episodes_tests {
         let rig = MonitorRig::new(
             &store,
             Arc::new(MockProvider::default()),
-            show_routes(7, &[1, 2]),
+            with_season_failing(show_routes(7, &[1, 2]), 7, 2),
             vec![],
         )
         .await;
@@ -14320,6 +14385,35 @@ mod monitor_episodes_tests {
         assert_eq!(
             store.all_episode_plans().await,
             HashMap::from([(7, episode_plan(&[(2, 5)], 1))])
+        );
+    }
+
+    /// The show names a season 2 that TMDB answers 404 for: the season is not there, so it holds
+    /// no aired episode, the aired set is complete, and the plan is written.
+    #[tokio::test]
+    async fn a_season_tmdb_does_not_have_leaves_the_plan_to_be_written() {
+        use crate::provider::MockProvider;
+        let store = Store::in_memory();
+        super::test_support::list(&store, "alice", MediaType::Show, 7, EntryOrigin::Ui, 1).await;
+        show_7_status(&store, None).await;
+        store
+            .put_episode_plan(7, episode_plan(&[(2, 5)], 1))
+            .await
+            .unwrap();
+        let rig = MonitorRig::new(
+            &store,
+            Arc::new(MockProvider::default()),
+            show_routes(7, &[1, 2]),
+            vec![],
+        )
+        .await;
+
+        rig.run(&store, NOW, 60).await;
+
+        assert_eq!(rig.server.hits("/tv/7/season/2"), 1, "the run reached it");
+        assert_eq!(
+            store.all_episode_plans().await,
+            HashMap::from([(7, episode_plan(&[(1, 1), (1, 2)], NOW))])
         );
     }
 
@@ -15064,7 +15158,7 @@ mod monitor_episodes_tests {
     }
 
     /// TMDB routes for show `tmdb_id`: it has `seasons`, and season 1 holds episodes 1 and 2,
-    /// both aired in 2020. Any other season is unrouted, so its lookup fails.
+    /// both aired in 2020. Any other season is unrouted, a 404, so it holds no aired episode.
     fn show_routes(tmdb_id: u64, seasons: &[u32]) -> Vec<(String, Reply)> {
         let seasons: Vec<String> = seasons
             .iter()
@@ -15085,6 +15179,20 @@ mod monitor_episodes_tests {
                 ),
             ),
         ]
+    }
+
+    /// [`show_routes`] with the lookup of `season` refused with the key, a failure that may pass,
+    /// answered at once, so the aired set is incomplete.
+    fn with_season_failing(
+        mut routes: Vec<(String, Reply)>,
+        tmdb_id: u64,
+        season: u32,
+    ) -> Vec<(String, Reply)> {
+        routes.push((
+            format!("/tv/{tmdb_id}/season/{season}?api_key=k"),
+            Reply::status(401),
+        ));
+        routes
     }
 
     /// u1 and u2 list show 7 and have both watched its two aired episodes; u2's entry is kept
@@ -15177,6 +15285,96 @@ mod monitor_episodes_tests {
         assert_eq!(
             listing_users(&store).await,
             vec!["u1".to_string(), "u2".to_string()]
+        );
+        assert!(store.all_left().await.is_empty());
+    }
+
+    /// The same with season 2's lookup refused with the key, a failure that may pass.
+    #[tokio::test]
+    async fn the_monitor_leaves_the_list_alone_when_a_season_lookup_fails() {
+        use crate::provider::MockProvider;
+        let store = Store::in_memory();
+        both_finished_show_7(&store).await;
+        show_7_status(&store, Some(ShowStatus::Ended)).await;
+        let rig = MonitorRig::new(
+            &store,
+            Arc::new(MockProvider::default()),
+            with_season_failing(show_routes(7, &[1, 2]), 7, 2),
+            vec![],
+        )
+        .await;
+
+        rig.run(&store, NOW, 60).await;
+
+        assert_eq!(rig.server.hits("/tv/7/season/2"), 1);
+        assert_eq!(
+            listing_users(&store).await,
+            vec!["u1".to_string(), "u2".to_string()]
+        );
+        assert!(store.all_left().await.is_empty());
+    }
+
+    /// An ended show names a season 2 that TMDB answers 404 for. A user who has watched every
+    /// episode of season 1, the one season TMDB serves, has not finished the show: the 404 may be
+    /// stale data or one that clears later, and taking them off would remove the show's copies
+    /// after the removal delay. So nobody comes off the list, and the show starts no leaving time.
+    #[tokio::test]
+    async fn a_season_tmdb_answers_404_for_takes_nobody_off_the_list() {
+        use crate::provider::MockProvider;
+        let store = Store::in_memory();
+        super::test_support::list(&store, "u1", MediaType::Show, 7, EntryOrigin::Setup, 10).await;
+        super::test_support::watched(&store, "u1", 7, &[(1, 1), (1, 2)], 100).await;
+        show_7_status(&store, Some(ShowStatus::Ended)).await;
+        let rig = MonitorRig::new(
+            &store,
+            Arc::new(MockProvider::default()),
+            show_routes(7, &[1, 2]),
+            vec![],
+        )
+        .await;
+
+        rig.run(&store, NOW, 60).await;
+
+        assert_eq!(rig.server.hits("/tv/7/season/2"), 1);
+        assert_eq!(listing_users(&store).await, vec!["u1".to_string()]);
+        assert!(store.all_left().await.is_empty());
+        assert!(store.all_leaving().await.is_empty());
+    }
+
+    /// In the same case the plan is still written: the season TMDB answers 404 for holds no aired
+    /// episode for the plan, which names the episode of season 1 that u3 has not watched, and u1
+    /// stays on the list.
+    #[tokio::test]
+    async fn a_season_tmdb_answers_404_for_still_lets_the_plan_be_written() {
+        use crate::provider::MockProvider;
+        let store = Store::in_memory();
+        super::test_support::list(&store, "u1", MediaType::Show, 7, EntryOrigin::Setup, 10).await;
+        super::test_support::watched(&store, "u1", 7, &[(1, 1), (1, 2)], 100).await;
+        super::test_support::list(&store, "u3", MediaType::Show, 7, EntryOrigin::Setup, 10).await;
+        super::test_support::watched(&store, "u3", 7, &[(1, 1)], 100).await;
+        show_7_status(&store, Some(ShowStatus::Ended)).await;
+        store
+            .put_episode_plan(7, episode_plan(&[(2, 5)], 1))
+            .await
+            .unwrap();
+        let rig = MonitorRig::new(
+            &store,
+            Arc::new(MockProvider::default()),
+            show_routes(7, &[1, 2]),
+            vec![],
+        )
+        .await;
+
+        rig.run(&store, NOW, 60).await;
+
+        assert_eq!(rig.server.hits("/tv/7/season/2"), 1);
+        assert_eq!(
+            store.all_episode_plans().await,
+            HashMap::from([(7, episode_plan(&[(1, 2)], NOW))])
+        );
+        assert_eq!(
+            listing_users(&store).await,
+            vec!["u1".to_string(), "u3".to_string()]
         );
         assert!(store.all_left().await.is_empty());
     }
@@ -18253,7 +18451,8 @@ mod scan_tick_tests {
                 "hstuck".to_string(),
                 crate::unfinished::StuckSince {
                     since,
-                    progress: 40.0
+                    progress: 40.0,
+                    torrent_id: "tstuck".into(),
                 }
             )])
         );
@@ -18289,6 +18488,7 @@ mod scan_tick_tests {
             StuckSince {
                 since: 1000,
                 progress: 40.0,
+                torrent_id: "tstuck".into(),
             },
         )]);
 
@@ -18405,7 +18605,11 @@ mod scan_tick_tests {
         use crate::unfinished::{StuckChange, StuckSince};
         let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
         let store = Store::in_memory();
-        let at = |since, progress| StuckSince { since, progress };
+        let at = |since, progress, id: &str| StuckSince {
+            since,
+            progress,
+            torrent_id: id.into(),
+        };
         let fallen_silent = |progress| Torrent {
             id: "ta".into(),
             hash: "ha".into(),
@@ -18432,8 +18636,8 @@ mod scan_tick_tests {
         let app = app(store.clone(), provider, None, false).await;
         let unfinished = app.engine.unfinished();
         let stored = HashMap::from([
-            ("ha".to_string(), at(1000, 40.0)),
-            ("hb".to_string(), at(1000, 10.0)),
+            ("ha".to_string(), at(1000, 40.0, "ta")),
+            ("hb".to_string(), at(1000, 10.0, "tb")),
         ]);
         unfinished.restore(stored.clone());
         store
@@ -18459,7 +18663,7 @@ mod scan_tick_tests {
         assert!(since > 1000, "{since}");
         assert_eq!(
             store.all_stuck_since(),
-            HashMap::from([("ha".to_string(), at(since, 40.0))])
+            HashMap::from([("ha".to_string(), at(since, 40.0, "ta"))])
         );
     }
 

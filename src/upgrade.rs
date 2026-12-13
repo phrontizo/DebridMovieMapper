@@ -14270,6 +14270,8 @@ mod tests {
                 crate::tasks::AiredEpisodes {
                     pairs: vec![(1, 1), (1, 2)],
                     complete: true,
+                    absent_seasons: Vec::new(),
+                    complete_for_the_plan: true,
                 }
             },
         )
@@ -19815,6 +19817,8 @@ mod tests {
             std::future::ready(crate::tasks::AiredEpisodes {
                 pairs: aired.clone(),
                 complete: true,
+                absent_seasons: Vec::new(),
+                complete_for_the_plan: true,
             })
         }
     }
@@ -19836,6 +19840,8 @@ mod tests {
                 std::future::ready(crate::tasks::AiredEpisodes {
                     pairs: vec![],
                     complete,
+                    absent_seasons: Vec::new(),
+                    complete_for_the_plan: complete,
                 })
             }
         };

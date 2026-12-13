@@ -29,13 +29,10 @@ use tracing::{info, warn};
 /// The `ui_settings` key the record is kept under.
 pub const SETTINGS_KEY: &str = "settings";
 
-/// The `ui_settings` key whose row records that the stored stall timeout has had its one raise
-/// from the old default ([`load_or_seed`]), so that a value chosen afterwards stays. Its value says
-/// what happened: `seeded`, `raised` or `kept`.
+/// The `ui_settings` key whose row records that the stored stall timeout has had its one raise to
+/// 24 hours ([`load_or_seed`]), so that a value chosen afterwards stays. Its value says what
+/// happened: `seeded`, `raised` or `kept`.
 const STALL_TIMEOUT_RAISED_KEY: &str = "stall_timeout_raised";
-
-/// The stall timeout's default before it became 24 hours.
-const OLD_STALL_TIMEOUT_DEFAULT: u64 = 1800;
 
 /// The environment variables whose values the record holds, in the order of the record's groups.
 /// The environment is read for them only when the database has no record.
@@ -754,13 +751,16 @@ pub async fn load_or_seed(
     Ok(seeded)
 }
 
-/// `stored` after the one raise of the stall timeout (rule 4 of the fetch-states design): a record
-/// stored before the default became 24 hours holds the old default, 1800, as its value, which is
-/// raised to the new default and saved; any other value stays. The [`STALL_TIMEOUT_RAISED_KEY`]
-/// row is written after the record, so a start that stops between the two finds the new default
-/// stored and has nothing left to raise. Once the row is there, `stored` is returned as it is, so
-/// an admin who sets 1800 again keeps it. A row that cannot be read stops the start as a record
-/// that cannot be read does, and a write that fails stops it with [`unraised`].
+/// `stored` after the one raise of the stall timeout (rule 4 of the fetch-states design). A record
+/// stored before the timeout came to time every copy, a settled one and one added at the debrid
+/// service among them, holds a value chosen when it timed only DMM's own fetches: the old default,
+/// 1800, or another an admin set. A value below the new default is raised to it and saved, and the
+/// raise is logged once at warn with the old value and the new; a value of 24 hours or more
+/// stays. The [`STALL_TIMEOUT_RAISED_KEY`] row is written after the record, so a start that stops
+/// between the two finds the new default stored and has nothing left to raise. Once the row is
+/// there, `stored` is returned as it is, so a value an admin sets afterwards is kept, whatever it
+/// is. A row that cannot be read stops the start as a record that cannot be read does, and a write
+/// that fails stops it with [`unraised`].
 async fn raise_stall_timeout_once(
     store: &Store,
     mut stored: Settings,
@@ -772,7 +772,8 @@ async fn raise_stall_timeout_once(
     if done.is_some() {
         return Ok(stored);
     }
-    let raise = stored.advanced.stall_timeout_secs == OLD_STALL_TIMEOUT_DEFAULT;
+    let old = stored.advanced.stall_timeout_secs;
+    let raise = old < STALL_TIMEOUT_SECS.default;
     if raise {
         stored.advanced.stall_timeout_secs = STALL_TIMEOUT_SECS.default;
         save(store, &stored)
@@ -785,9 +786,10 @@ async fn raise_stall_timeout_once(
         .await
         .map_err(|e| unraised(&cause(&e)))?;
     if raise {
-        info!(
-            "The stall timeout was {OLD_STALL_TIMEOUT_DEFAULT} seconds, its old default; raised it \
-             to the new default of {} seconds (24 hours)",
+        warn!(
+            "The stall timeout was {old} seconds; raised it to {} seconds (24 hours), since it now \
+             also replaces copies that were ready to watch and copies added at the debrid service. \
+             Set it on the Settings page to choose another.",
             STALL_TIMEOUT_SECS.default
         );
     }
@@ -2136,10 +2138,16 @@ mod tests {
                 .jellyfin_sync_interval_secs,
             60
         );
-        assert_eq!(
-            seed("STALL_TIMEOUT_SECS", "0").advanced.stall_timeout_secs,
-            60
-        );
+        // The stall timeout's floor is an hour, so the old default of 1800 is raised to it too.
+        for under in ["0", "1800"] {
+            assert_eq!(
+                seed("STALL_TIMEOUT_SECS", under)
+                    .advanced
+                    .stall_timeout_secs,
+                3600,
+                "{under}"
+            );
+        }
         assert_eq!(
             seed("MAX_ACQUIRE_ATTEMPTS", "0")
                 .advanced
@@ -2449,7 +2457,7 @@ mod tests {
             ("SUBTITLE_LANGUAGE", "en"),
             ("PREFER_HEVC", "false"),
             ("PREFER_HDR", "true"),
-            ("STALL_TIMEOUT_SECS", "900"),
+            ("STALL_TIMEOUT_SECS", "7200"),
             ("MAX_ACQUIRE_ATTEMPTS", "3"),
             ("ACQUIRE_DEAD_TIMEOUT_SECS", "300"),
             (
@@ -2484,7 +2492,7 @@ mod tests {
                 prefer_hevc: false,
                 prefer_hdr: true,
             },
-            stall_timeout_secs: 900,
+            stall_timeout_secs: 7200,
             max_acquire_attempts: 3,
             scraper_addon_url: Some("https://addon.example/realdebrid=addon-token".into()),
             scraper_proxy_url: Some("http://user:pw@proxy.example:3128".into()),
@@ -2551,7 +2559,7 @@ mod tests {
         let mut want3 = defaults_from_env((TorBox, "tb-token"), "tmdb-key");
         want3.scan_interval_secs = 10;
         want3.acquisition.prefs.prefer_hdr = true;
-        want3.acquisition.stall_timeout_secs = 60;
+        want3.acquisition.stall_timeout_secs = 3600;
         want3.acquisition.max_acquire_attempts = 1;
         want3.acquisition.scraper_min_interval_ms = 100;
         want3.watchlist = WatchlistConfig {
@@ -2736,7 +2744,7 @@ mod tests {
         ("WATCHLIST_SYNC_INTERVAL_SECS", "600", "1200"),
         ("EPISODE_CHECK_INTERVAL_SECS", "7200", "600"),
         ("JELLYFIN_SYNC_INTERVAL_SECS", "120", "600"),
-        ("STALL_TIMEOUT_SECS", "900", "600"),
+        ("STALL_TIMEOUT_SECS", "7200", "3600"),
         ("MAX_ACQUIRE_ATTEMPTS", "3", "4"),
         ("ACQUIRE_DEAD_TIMEOUT_SECS", "300", "900"),
         ("CDN_FIRST_READ_MB", "12", "4"),
@@ -2971,61 +2979,92 @@ mod tests {
         assert!(store.raw_ui_setting_row(RAISED_ROW).is_some());
     }
 
+    /// Rule 4: the stall timeout now times every copy, a settled one and one added at the debrid
+    /// service among them, so a value stored under its old meaning, below 24 hours, is raised to
+    /// 24 hours once, the old default and a value an admin chose alike. The raise says so once,
+    /// at warn, with the old value and the new.
     #[tokio::test]
-    async fn a_stored_1800_is_raised_once() {
-        let (store, stored) = stored_before_the_raise(1800).await;
-        let s = load_or_seed(&store, &env(WITH_A_TOKEN)).await.unwrap();
-        let mut raised = stored;
-        raised.advanced.stall_timeout_secs = 86_400;
-        assert_eq!(s, raised, "only the stall timeout changes");
-        assert_eq!(load(&store).await.unwrap(), Some(raised.clone()));
-        assert!(store.raw_ui_setting_row(RAISED_ROW).is_some());
-        // The next start finds the raise done.
-        let before = store.raw_ui_setting_row(SETTINGS_KEY);
-        assert_eq!(
-            load_or_seed(&store, &env(WITH_A_TOKEN)).await.unwrap(),
-            raised
-        );
-        assert_eq!(store.raw_ui_setting_row(SETTINGS_KEY), before);
-    }
-
-    #[tokio::test]
-    async fn a_1800_chosen_after_the_raise_stays() {
-        let (store, _) = stored_before_the_raise(1800).await;
-        load_or_seed(&store, &env(WITH_A_TOKEN)).await.unwrap();
-        assert!(store.raw_ui_setting_row(RAISED_ROW).is_some());
-        // The admin sets the old default again on the Settings page.
-        let mut chosen = load(&store).await.unwrap().unwrap();
-        chosen.advanced.stall_timeout_secs = 1800;
-        save(&store, &chosen).await.unwrap();
-        assert_eq!(
-            load_or_seed(&store, &env(WITH_A_TOKEN)).await.unwrap(),
-            chosen
-        );
-        assert_eq!(load(&store).await.unwrap(), Some(chosen));
-    }
-
-    #[tokio::test]
-    async fn any_other_stored_value_stays() {
-        for stall in [900, 7200] {
+    async fn a_stored_value_below_24_hours_is_raised_once() {
+        for stall in [60, 600, 1800, 3600, 43_200, 86_399] {
             let (store, stored) = stored_before_the_raise(stall).await;
-            let before = store.raw_ui_setting_row(SETTINGS_KEY);
+            let (s, logs) = crate::test_log::capture_async(
+                tracing::Level::WARN,
+                load_or_seed(&store, &env(WITH_A_TOKEN)),
+            )
+            .await;
+            let mut raised = stored;
+            raised.advanced.stall_timeout_secs = 86_400;
             assert_eq!(
-                load_or_seed(&store, &env(WITH_A_TOKEN)).await.unwrap(),
-                stored,
-                "{stall}"
+                s.unwrap(),
+                raised,
+                "{stall}: only the stall timeout changes"
             );
-            assert_eq!(store.raw_ui_setting_row(SETTINGS_KEY), before, "{stall}");
+            assert_eq!(load(&store).await.unwrap(), Some(raised.clone()), "{stall}");
             assert!(store.raw_ui_setting_row(RAISED_ROW).is_some(), "{stall}");
+            assert_eq!(logs.matches("WARN").count(), 1, "{stall}: {logs}");
+            assert!(
+                logs.contains(&format!("The stall timeout was {stall} seconds"))
+                    && logs.contains("raised it to 86400 seconds"),
+                "{stall}: {logs}"
+            );
+            // The next start finds the raise done, and says nothing.
+            let before = store.raw_ui_setting_row(SETTINGS_KEY);
+            let (again, logs) = crate::test_log::capture_async(
+                tracing::Level::WARN,
+                load_or_seed(&store, &env(WITH_A_TOKEN)),
+            )
+            .await;
+            assert_eq!(again.unwrap(), raised, "{stall}");
+            assert_eq!(store.raw_ui_setting_row(SETTINGS_KEY), before, "{stall}");
+            assert!(!logs.contains("stall timeout"), "{stall}: {logs}");
         }
     }
 
     #[tokio::test]
+    async fn a_value_chosen_after_the_raise_stays() {
+        for value in [3600, 43_200] {
+            let (store, _) = stored_before_the_raise(1800).await;
+            load_or_seed(&store, &env(WITH_A_TOKEN)).await.unwrap();
+            assert!(store.raw_ui_setting_row(RAISED_ROW).is_some());
+            // The admin sets a time below 24 hours on the Settings page.
+            let mut chosen = load(&store).await.unwrap().unwrap();
+            chosen.advanced.stall_timeout_secs = value;
+            save(&store, &chosen).await.unwrap();
+            assert_eq!(
+                load_or_seed(&store, &env(WITH_A_TOKEN)).await.unwrap(),
+                chosen,
+                "{value}"
+            );
+            assert_eq!(load(&store).await.unwrap(), Some(chosen), "{value}");
+        }
+    }
+
+    /// Rule 4: a stored value of 24 hours or more is kept, and nothing is said of it.
+    #[tokio::test]
+    async fn a_stored_value_of_24_hours_or_more_stays() {
+        for stall in [86_400, 172_800] {
+            let (store, stored) = stored_before_the_raise(stall).await;
+            let before = store.raw_ui_setting_row(SETTINGS_KEY);
+            let (s, logs) = crate::test_log::capture_async(
+                tracing::Level::WARN,
+                load_or_seed(&store, &env(WITH_A_TOKEN)),
+            )
+            .await;
+            assert_eq!(s.unwrap(), stored, "{stall}");
+            assert_eq!(store.raw_ui_setting_row(SETTINGS_KEY), before, "{stall}");
+            assert!(store.raw_ui_setting_row(RAISED_ROW).is_some(), "{stall}");
+            assert!(!logs.contains("stall timeout"), "{stall}: {logs}");
+        }
+    }
+
+    /// A value the environment seeds into a new database was chosen under the timeout's present
+    /// meaning, so it is not raised, at this start or a later one.
+    #[tokio::test]
     async fn a_value_the_environment_seeds_stays() {
         let store = Store::in_memory();
-        let set_to_1800 = env(&[("STALL_TIMEOUT_SECS", "1800")]);
-        let first = load_or_seed(&store, &set_to_1800).await.unwrap();
-        assert_eq!(first.advanced.stall_timeout_secs, 1800);
+        let set_to_two_hours = env(&[("STALL_TIMEOUT_SECS", "7200")]);
+        let first = load_or_seed(&store, &set_to_two_hours).await.unwrap();
+        assert_eq!(first.advanced.stall_timeout_secs, 7200);
         assert!(store.raw_ui_setting_row(RAISED_ROW).is_some());
         // The next start, whatever the environment then holds.
         assert_eq!(load_or_seed(&store, &env(&[])).await.unwrap(), first);
@@ -3902,7 +3941,7 @@ mod tests {
                 300,
                 60,
             ),
-            ("stall_timeout_secs", |a| a.stall_timeout_secs, 86_400, 60),
+            ("stall_timeout_secs", |a| a.stall_timeout_secs, 86_400, 3600),
             (
                 "acquire_dead_timeout_secs",
                 |a| a.acquire_dead_timeout_secs,
@@ -3964,7 +4003,7 @@ mod tests {
         let sent = [
             ("scan_interval_secs", typed),
             ("cdn_first_read_mb", "17"),
-            ("stall_timeout_secs", "120"),
+            ("stall_timeout_secs", "7200"),
         ];
         let errors = advanced_from_form(&env(&sent)).unwrap_err();
         let fields: Vec<&str> = errors.iter().map(|e| e.field).collect();
@@ -4099,7 +4138,7 @@ mod tests {
                 ("watchlist_sync_interval_secs", "60"),
                 ("episode_check_interval_secs", "300"),
                 ("jellyfin_sync_interval_secs", "60"),
-                ("stall_timeout_secs", "60"),
+                ("stall_timeout_secs", "3600"),
                 ("acquire_dead_timeout_secs", "120"),
                 ("max_acquire_attempts", "1"),
                 ("cdn_first_read_mb", "2"),

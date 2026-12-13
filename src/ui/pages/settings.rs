@@ -82,6 +82,13 @@ pub(crate) const SUBTITLE_SENTENCE: &str = "A change can bring a deletion forwar
 pub(crate) const REMOVAL_DELAY_SENTENCE: &str = "A title on no list leaves the library this long \
      after its last entry came off. Shortening it brings forward the removal of every title \
      already leaving.";
+/// Rule 10, beside the stall timeout, which deletes copies added at the debrid service as
+/// removing duplicates does.
+pub(crate) const STALL_TIMEOUT_SENTENCE: &str = "A change can bring a deletion forward. The stall \
+     timeout is how long a copy may go with nothing of it arriving at the debrid service. A copy that is still \
+     arriving, however slowly, is left alone. When the time passes, the copy is deleted and \
+     another release is fetched in its place. A copy added at the debrid service can be deleted \
+     too. Shortening it brings forward the deletion of every copy of which nothing is arriving.";
 /// Rule 11, beside the episode file names.
 pub(crate) const EPISODE_NAMES_SENTENCE: &str = "Changing it renames every episode file, and a \
      media server then reads the library again. The files are renamed once nothing in the library \
@@ -445,9 +452,7 @@ const ADVANCED: [Field; 8] = [
         label: "Stall timeout, in seconds",
         kind: Kind::Number,
         hint: &[
-            "How long a copy may go with nothing of it arriving at the debrid service. A copy \
-             that is still arriving, however slowly, is left alone. When the time passes, the \
-             copy is deleted and another release is fetched in its place.",
+            STALL_TIMEOUT_SENTENCE,
             "No other release is fetched for a title that is leaving the library, or before \
              first-start setup is finished. A copy stays when its title's details are \
              incomplete, and a copy that was ready to watch stays until first-start setup is \
@@ -1522,7 +1527,7 @@ mod tests {
         stored.advanced.watchlist_sync_interval_secs = 601;
         stored.advanced.episode_check_interval_secs = 3601;
         stored.advanced.jellyfin_sync_interval_secs = 61;
-        stored.advanced.stall_timeout_secs = 1801;
+        stored.advanced.stall_timeout_secs = 3601;
         stored.advanced.acquire_dead_timeout_secs = 601;
         stored.advanced.max_acquire_attempts = 4;
         stored.advanced.cdn_first_read_mb = 12;
@@ -1824,7 +1829,7 @@ mod tests {
             ("watchlist_sync_interval_secs", "601"),
             ("episode_check_interval_secs", "3601"),
             ("jellyfin_sync_interval_secs", "61"),
-            ("stall_timeout_secs", "1801"),
+            ("stall_timeout_secs", "3601"),
             ("acquire_dead_timeout_secs", "601"),
             ("max_acquire_attempts", "4"),
             ("cdn_first_read_mb", "12"),
@@ -2073,7 +2078,7 @@ mod tests {
                 "/ui/settings/advanced",
                 "scan_interval_secs=120&watchlist_sync_interval_secs=600\
                  &episode_check_interval_secs=7200&jellyfin_sync_interval_secs=120\
-                 &stall_timeout_secs=900&acquire_dead_timeout_secs=300&max_acquire_attempts=3\
+                 &stall_timeout_secs=7200&acquire_dead_timeout_secs=300&max_acquire_attempts=3\
                  &cdn_first_read_mb=12",
             )
             .await;
@@ -2086,7 +2091,7 @@ mod tests {
                 watchlist_sync_interval_secs: 600,
                 episode_check_interval_secs: 7200,
                 jellyfin_sync_interval_secs: 120,
-                stall_timeout_secs: 900,
+                stall_timeout_secs: 7200,
                 acquire_dead_timeout_secs: 300,
                 max_acquire_attempts: 3,
                 cdn_first_read_mb: 12,
@@ -2205,7 +2210,7 @@ mod tests {
                 "/ui/settings/advanced",
                 "scan_interval_secs=9&watchlist_sync_interval_secs=1234\
                  &episode_check_interval_secs=7200&jellyfin_sync_interval_secs=120\
-                 &stall_timeout_secs=900&acquire_dead_timeout_secs=300&max_acquire_attempts=3\
+                 &stall_timeout_secs=1800&acquire_dead_timeout_secs=300&max_acquire_attempts=3\
                  &cdn_first_read_mb=17",
             )
             .await;
@@ -2215,6 +2220,11 @@ mod tests {
             (
                 "scan_interval_secs",
                 "Type a whole number of seconds, 10 or more.",
+            ),
+            // A copy must be stuck for an hour at least before it is replaced.
+            (
+                "stall_timeout_secs",
+                "Type a whole number of seconds, 3600 or more.",
             ),
             (
                 "cdn_first_read_mb",
@@ -2380,6 +2390,7 @@ mod tests {
             ("audio_language", AUDIO_SENTENCE),
             ("subtitle_language", SUBTITLE_SENTENCE),
             ("removal_delay_secs", REMOVAL_DELAY_SENTENCE),
+            ("stall_timeout_secs", STALL_TIMEOUT_SENTENCE),
             ("episode_file_names", EPISODE_NAMES_SENTENCE),
             ("upgrade_interval_secs", UPGRADE_ENGINE_SENTENCE),
             ("dedup_remove_duplicates", DEDUP_SENTENCE),
@@ -2419,15 +2430,20 @@ mod tests {
             block(&body, "acquire_dead_timeout_secs")
         );
         // The stall timeout times a copy of which nothing arrives, leaves a slow one alone, and
-        // names both cases in which no release is fetched and both in which the copy stays.
+        // names both cases in which no release is fetched and both in which the copy stays. Like
+        // the other fields that can delete, it says that a change can bring a deletion forward
+        // and that a copy added at the debrid service can be deleted too (rule 10).
         assert!(
             block(&body, "stall_timeout_secs").contains(
-                "How long a copy may go with nothing of it arriving at the debrid service. A copy \
-                 that is still arriving, however slowly, is left alone. When the time passes, the \
-                 copy is deleted and another release is fetched in its place. No other release \
-                 is fetched for a title that is leaving the library, or before first-start setup \
-                 is finished. A copy stays when its title's details are incomplete, and a copy \
-                 that was ready to watch stays until first-start setup is finished."
+                "A change can bring a deletion forward. The stall timeout is how long a copy may \
+                 go with nothing of it arriving at the debrid service. A copy that is still arriving, however \
+                 slowly, is left alone. When the time passes, the copy is deleted and another \
+                 release is fetched in its place. A copy added at the debrid service can be \
+                 deleted too. Shortening it brings forward the deletion of every copy of which \
+                 nothing is arriving. No other release is fetched for a title that is leaving the library, or \
+                 before first-start setup is finished. A copy stays when its title's details are \
+                 incomplete, and a copy that was ready to watch stays until first-start setup is \
+                 finished."
             ),
             "{}",
             block(&body, "stall_timeout_secs")

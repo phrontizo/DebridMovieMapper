@@ -31,7 +31,7 @@ pub(crate) enum CardStatus {
     /// A listed title the library holds no copy of, which no run has found it cannot fetch and
     /// no search has missed: DMM looks for it at its next run.
     Waiting,
-    /// A listed title whose copy is coming in, or whose copy is not available.
+    /// A listed title with a copy on its way and none available.
     Fetching,
     /// A listed title with no available copy whose search found nothing. `again` is the time DMM
     /// searches again for a film, when that falls on a later day than the page's, and `None` for
@@ -96,6 +96,8 @@ pub(crate) fn is_on_its_way(status: OwnedStatus, unfinished: bool) -> bool {
 pub(crate) struct TitleFacts {
     pub listed: bool,
     pub kept: bool,
+    /// One of its copies is available or on its way: a copy whose torrent has left the account
+    /// ([`CopyStanding::Gone`]) counts for nothing (rule 8).
     pub in_library: bool,
     /// One of its copies is available ([`CopyStanding::Available`]).
     pub available: bool,
@@ -288,11 +290,15 @@ pub(crate) fn listed_state_words(status: &CardStatus) -> Option<String> {
         CardStatus::NotFoundYet { again: Some(on) } => {
             format!("{words}. DMM looks again on {}.", short_date(*on))
         }
-        CardStatus::NotFoundYet { again: None } => format!("{words}. DMM keeps looking."),
+        CardStatus::NotFoundYet { again: None } => format!("{words}. {KEEPS_LOOKING}"),
         CardStatus::CannotBeFetched => format!("{words}: its details are incomplete"),
         _ => words.to_string(),
     })
 }
+
+/// What closes the line of a title or an episode a search missed when the line names no day DMM
+/// looks again ([`listed_state_words`], [`missing_words`]).
+const KEEPS_LOOKING: &str = "DMM keeps looking.";
 
 /// What keeps a person from watching a listed title, or one episode of a listed show, declared in
 /// the order of rule 13 of the watchlist-fetch-states design: a show's ribbon is the first of them
@@ -328,9 +334,20 @@ impl FetchState {
         }
     }
 
+    /// The name of this state, in the one place that holds it: the ribbon of a card in it says it
+    /// (`html::ribbon`), and so does My watchlist's filter for it.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            FetchState::CannotBeFetched => "Cannot be fetched",
+            FetchState::NotFoundYet => "Not found yet",
+            FetchState::Fetching => "Fetching",
+            FetchState::Waiting => "Waiting",
+        }
+    }
+
     /// The words of this state, in the one place that holds them: a title's line says them
     /// ([`listed_state_words`]), and so does a show's line after the episodes in this state
-    /// (rule 14). What follows them, the reason a title cannot be fetched or "DMM keeps looking.",
+    /// (rule 14). What follows them, the reason a title cannot be fetched or [`KEEPS_LOOKING`],
     /// is the caller's.
     fn words(self) -> &'static str {
         match self {
@@ -360,7 +377,8 @@ pub(crate) struct ShowFacts<'a> {
 
 /// The state of each episode of a listed show that no available copy supplies, sorted by episode
 /// (rules 10 to 12 of the watchlist-fetch-states design). An episode has one when the plan names
-/// it or a copy of it is on its way: "Cannot be fetched" when the plan names it and the show is
+/// it or a copy of it is on its way, a special excepted, since the episode monitor never wants
+/// one: "Cannot be fetched" when the plan names it and the show is
 /// marked, "Not found yet" when the plan names it and its slot holds a miss, "Fetching" when a copy
 /// of it is on its way, and "Waiting" when the plan names it. Empty for a show with no available
 /// copy, which has the title's state, and for one with an available copy whose episodes DMM could
@@ -381,9 +399,12 @@ pub(crate) fn episode_states(show: &ShowFacts) -> Vec<((u32, u32), FetchState)> 
         .flatten()
         .copied()
         .collect();
+    // A special a copy on its way brings is not an episode DMM wants, as the episode monitor never
+    // wants one.
     let coming: HashSet<(u32, u32)> = supplied(CopyStanding::OnItsWay)
         .flatten()
         .copied()
+        .filter(is_regular_episode)
         .collect();
     let planned: HashSet<(u32, u32)> = show.plan.unwrap_or_default().iter().copied().collect();
     let episodes: BTreeSet<(u32, u32)> = planned
@@ -458,7 +479,7 @@ pub(crate) fn missing_words(missing: &[Missing]) -> String {
     if has(FetchState::CannotBeFetched) {
         format!("{line}. The show's details are incomplete.")
     } else if has(FetchState::NotFoundYet) {
-        format!("{line}. DMM keeps looking.")
+        format!("{line}. {KEEPS_LOOKING}")
     } else {
         line
     }
@@ -1121,6 +1142,8 @@ pub(crate) struct Library {
     viewer_listed_at: HashMap<(MediaType, u64), u64>,
     /// When the page is drawn, which decides whether a show's next episode is still to come.
     now: u64,
+    /// The lowercased hashes of the torrents among the stored details.
+    present: HashSet<String>,
 }
 
 /// Read the library as `viewer` sees it at `now`, with the removal delay of `config`, the
@@ -1299,7 +1322,9 @@ async fn read_library(
         let facts = TitleFacts {
             listed: !who.is_empty(),
             kept: who.iter().any(|(_, keep)| *keep),
-            in_library: !copies.is_empty(),
+            in_library: copies
+                .iter()
+                .any(|(_, _, standing)| *standing != CopyStanding::Gone),
             available: copies
                 .iter()
                 .any(|(_, _, standing)| *standing == CopyStanding::Available),
@@ -1315,11 +1340,21 @@ async fn read_library(
             cannot_fetch,
         };
         // A listed show's episodes in a state, from its stored plan, the misses on its episodes'
-        // slots and the episodes each copy supplies, as the library's tree places its files.
+        // slots and the episodes each copy supplies, as the library's tree places its files. A
+        // copy on its way whose files are placed on no episode yet supplies the episode it was
+        // fetched for, as the title's page and the episode monitor count it; an available copy
+        // placed on no episode supplies none, since its episodes are unknown (rule 11).
         let missing = if key.0 == MediaType::Show && facts.listed {
             let shown: Vec<(Vec<(u32, u32)>, CopyStanding)> = copies
                 .iter()
-                .map(|(_, copy, standing)| (copy.provides.clone(), *standing))
+                .map(|(_, copy, standing)| {
+                    let episodes = if *standing == CopyStanding::OnItsWay {
+                        crate::tasks::supplied_episodes(copy)
+                    } else {
+                        copy.provides.clone()
+                    };
+                    (episodes, *standing)
+                })
                 .collect();
             let none = HashSet::new();
             missing_of(episode_states(&ShowFacts {
@@ -1404,10 +1439,17 @@ async fn read_library(
         watch,
         viewer_listed_at,
         now,
+        present,
     })
 }
 
 impl Library {
+    /// Whether the torrent `hash` was among the stored details the cards were built from, read
+    /// once for the page: a settled copy whose torrent is not is gone ([`copy_standing`]).
+    pub(crate) fn in_details(&self, hash: &str) -> bool {
+        self.present.contains(&hash.to_ascii_lowercase())
+    }
+
     /// The entries, left records and leaving times the cards were built from, read in one go.
     pub fn lists(&self) -> &ListSnapshot {
         &self.lists
@@ -2236,6 +2278,12 @@ mod tests {
             states(&[(2, 5)], false, &missed, &coming),
             [((2, 5), NotFoundYet)]
         );
+        // A special on a copy on its way is not an episode DMM wants, as the episode monitor never
+        // wants one: no state, beside a regular episode the same copy brings.
+        let pack = [held.clone(), (vec![(0, 3), (2, 1)], OnItsWay)];
+        assert_eq!(states(&[], false, &no_miss, &pack), [((2, 1), Fetching)]);
+        let only_a_special = [held.clone(), (vec![(0, 3)], OnItsWay)];
+        assert!(states(&[], false, &no_miss, &only_a_special).is_empty());
         // An available copy holds what the plan still names: no state.
         let arrived = [held.clone(), (vec![(2, 5)], Available)];
         assert!(states(&[(2, 5)], false, &missed, &arrived).is_empty());
@@ -3943,6 +3991,7 @@ mod tests {
             crate::unfinished::StuckSince {
                 since: 50,
                 progress: 40.0,
+                torrent_id: String::new(),
             },
         )]));
 
@@ -3956,6 +4005,40 @@ mod tests {
             .note_listing(&[listed_torrent(&hash(1), "downloaded", 100.0)], 100);
         let cards = library_for(&l, &sam).await.cards();
         assert_eq!(by_id(&cards, 1).status, CardStatus::Listed);
+    }
+
+    /// Rule 8: a copy whose torrent has left the account, settled and no longer among the stored
+    /// details, is neither available nor on its way, and counts for nothing in its title's state.
+    /// A listed film whose only copy is gone waits to be fetched, as one with no copy does, and a
+    /// film on no list whose only copy is gone is not in the library. A second copy on its way
+    /// makes the listed film one being fetched again.
+    #[tokio::test]
+    async fn a_title_whose_only_copy_is_gone_reads_as_one_with_no_copy() {
+        let l = lib().await;
+        let sam = person(&l.store, "Sam").await;
+        for id in [1, 2] {
+            l.store
+                .put_owned(
+                    hash(id),
+                    record(MediaType::Movie, id, OwnedStatus::Verified),
+                )
+                .await
+                .unwrap();
+        }
+        list(&l.store, &sam, MediaType::Movie, 1, false).await;
+
+        let cards = library_for(&l, &sam).await.cards();
+        let listed = by_id(&cards, 1);
+        assert_eq!(listed.status, CardStatus::Waiting);
+        assert_eq!(listed.reason, "On your list, waiting to be fetched");
+        assert_eq!(by_id(&cards, 2).status, CardStatus::NotInLibrary);
+
+        l.store
+            .put_owned(hash(101), record(MediaType::Movie, 1, OwnedStatus::Pending))
+            .await
+            .unwrap();
+        let cards = library_for(&l, &sam).await.cards();
+        assert_eq!(by_id(&cards, 1).status, CardStatus::Fetching);
     }
 
     /// Hold a settled copy of the show `id`, which the debrid service lists, whose files the
@@ -4141,6 +4224,38 @@ mod tests {
             card.reason,
             "On Jo's list, S02E05 being fetched, S02E04 waiting to be fetched"
         );
+    }
+
+    /// A copy on its way whose files are placed on no episode yet supplies the episode it was
+    /// fetched for, as the title's page and the episode monitor count it (`tasks::group_owned`), so
+    /// a kept show that misses that episode reads "Fetching" and not "Kept". An available copy
+    /// placed on no episode supplies none (rule 11), which the card already reads that way.
+    #[tokio::test]
+    async fn a_copy_on_its_way_placed_on_no_episode_supplies_the_episode_it_was_fetched_for() {
+        let l = lib().await;
+        let s = &l.store;
+        let sam = person(s, "Sam").await;
+        let season_one: Vec<(u32, u32)> = (1..=6).map(|e| (1, e)).collect();
+        hold_episodes(s, 1, &season_one).await;
+        list(s, &sam, MediaType::Show, 1, true).await;
+        let mut coming = record(MediaType::Show, 1, OwnedStatus::Pending);
+        coming.request.season = Some(2);
+        coming.request.episode = Some(5);
+        s.put_owned(hash(101), coming).await.unwrap();
+
+        let card = library_for(&l, &sam)
+            .await
+            .card((MediaType::Show, 1))
+            .unwrap();
+        assert_eq!(card.status, CardStatus::Fetching);
+        assert_eq!(
+            card.missing,
+            [Missing {
+                state: FetchState::Fetching,
+                episodes: vec![(2, 5)],
+            }]
+        );
+        assert_eq!(card.reason, "On your list, S02E05 being fetched");
     }
 
     #[tokio::test]

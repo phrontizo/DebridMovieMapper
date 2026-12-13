@@ -724,8 +724,9 @@ fn apply_list_changes_in(
 // `OwnedStatus` and `release::QualitySummary` inside it; `StagingIntent`, `SelectionEntry` and
 // `EpisodePlan` below;
 // the record types of `watchlist.rs`, `users.rs`, `setup.rs`, `watch_state.rs`, `titles.rs` and
-// `account_move.rs`, where `AcquireRequest` sits inside a move's item; and the `torrent_infos`
-// rows (`rd_client::TorrentInfo`). A new enum variant, or a new field without `#[serde(default)]`,
+// `account_move.rs`, where `AcquireRequest` sits inside a move's item; the `torrent_infos`
+// rows (`rd_client::TorrentInfo`); and the `stuck_since` rows (`unfinished::StuckSince`). A new
+// enum variant, or a new field without `#[serde(default)]`,
 // in any of them needs a schema version step (`SCHEMA_VERSION` and `run_migrations`). An earlier
 // build cannot read a row holding a variant it does not know, so a rollback past it would leave rows
 // that build skips or fails on; the build that adds a required field cannot read the rows written
@@ -10176,6 +10177,7 @@ mod tests {
         let stuck = StuckSince {
             since: 1000,
             progress: 40.0,
+            torrent_id: "ta".into(),
         };
         drop(Store::open(&tmp.path).unwrap());
         let (tables, version) = tables_and_version(&tmp.path);
@@ -10192,6 +10194,26 @@ mod tests {
         assert_eq!(
             store.all_stuck_since(),
             HashMap::from([("a".to_string(), stuck)])
+        );
+    }
+
+    /// A row the build before the torrent's id was stored wrote reads with no id, keeping its time
+    /// and progress, for the first listing of its hash to give it one.
+    #[tokio::test]
+    async fn a_stuck_since_row_written_without_the_torrent_id_reads_with_none() {
+        use crate::unfinished::StuckSince;
+        let store = Store::in_memory();
+        store.put_raw_row("stuck_since", "a", br#"{"since":1000,"progress":40.0}"#);
+        assert_eq!(
+            store.all_stuck_since(),
+            HashMap::from([(
+                "a".to_string(),
+                StuckSince {
+                    since: 1000,
+                    progress: 40.0,
+                    torrent_id: String::new(),
+                }
+            )])
         );
     }
 
@@ -13764,7 +13786,11 @@ mod removed_and_snapshot_tests {
     #[tokio::test]
     async fn stuck_since_rows_follow_the_changes() {
         use crate::unfinished::{StuckChange, StuckSince};
-        let at = |since, progress| StuckSince { since, progress };
+        let at = |since, progress| StuckSince {
+            since,
+            progress,
+            torrent_id: "t".into(),
+        };
         let store = Store::in_memory();
         assert!(store.all_stuck_since().is_empty());
         store
@@ -14275,6 +14301,7 @@ mod account_move_tests {
                 StuckSince {
                     since: 1000,
                     progress: 40.0,
+                    torrent_id: "taaaa".into(),
                 },
             )])
             .await

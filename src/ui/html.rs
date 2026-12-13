@@ -2,7 +2,7 @@
 //! footer, which links to the About page.
 
 use crate::ui::http::{card_id, media_code, safe_back};
-use crate::ui::model::{is_poster_file, short_date, Card, CardStatus};
+use crate::ui::model::{is_poster_file, short_date, Card, CardStatus, FetchState};
 use crate::users::{Role, UserRecord};
 use crate::vfs::MediaType;
 use maud::{html, Markup, DOCTYPE};
@@ -120,10 +120,10 @@ fn ribbon(status: &CardStatus) -> Option<(String, &'static str)> {
         CardStatus::Listed => return None,
         CardStatus::Kept => ("Kept".to_string(), "keep"),
         CardStatus::Leaving { on } => (format!("Leaving {}", short_date(*on)), "leave"),
-        CardStatus::Waiting => ("Waiting".to_string(), "other"),
-        CardStatus::Fetching => ("Fetching".to_string(), "fetch"),
-        CardStatus::NotFoundYet { .. } => ("Not found yet".to_string(), "miss"),
-        CardStatus::CannotBeFetched => ("Cannot be fetched".to_string(), "miss"),
+        CardStatus::Waiting => (FetchState::Waiting.label().to_string(), "other"),
+        CardStatus::Fetching => (FetchState::Fetching.label().to_string(), "fetch"),
+        CardStatus::NotFoundYet { .. } => (FetchState::NotFoundYet.label().to_string(), "miss"),
+        CardStatus::CannotBeFetched => (FetchState::CannotBeFetched.label().to_string(), "miss"),
         CardStatus::InASet(_) | CardStatus::InAnUnsplitSet => ("In a set".to_string(), "other"),
         CardStatus::Unmatched => ("Unmatched".to_string(), "other"),
         CardStatus::NotInLibrary => ("Not in the library".to_string(), "other"),

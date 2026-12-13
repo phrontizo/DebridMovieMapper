@@ -304,7 +304,10 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
                     (filter_row(Filter::EVERY.into_iter().map(|f| {
                         (f.href(), f.label().to_string(), f == filter)
                     })))
-                    (view_switch())
+                    // A filter that holds no title draws no list to switch.
+                    @if !cards.is_empty() {
+                        (view_switch())
+                    }
                 }
                 @if cards.is_empty() {
                     p.dim { (filter.empty()) }
@@ -781,6 +784,25 @@ mod tests {
         let (_, shows) = f.get("/ui/library?show=shows").await;
         assert!(shows.contains("Bravo"), "{shows}");
         assert!(!shows.contains(r#"<p class="dim">"#), "{shows}");
+    }
+
+    /// A filter that holds no title draws no list, so "Grid" and "Rows", which would switch
+    /// nothing, are not drawn, as on My watchlist; a filter that holds a title draws them.
+    #[tokio::test]
+    async fn a_filter_that_holds_no_title_draws_no_view_switch() {
+        let f = fixture(None).await;
+        let jo = person(&f.store, "Jo").await;
+        hold(&f.store, MediaType::Show, 2).await;
+        title(&f.store, MediaType::Show, 2, "Bravo", None).await;
+        list(&f.store, &jo, MediaType::Show, 2, false).await;
+        let (_, leaving) = f.get("/ui/library?show=leaving").await;
+        assert!(
+            leaving.contains(empty_sentence("show=leaving")),
+            "{leaving}"
+        );
+        assert!(!leaving.contains(r#"class="view-switch""#), "{leaving}");
+        let (_, shows) = f.get("/ui/library?show=shows").await;
+        assert!(shows.contains(r#"class="view-switch""#), "{shows}");
     }
 
     #[tokio::test]

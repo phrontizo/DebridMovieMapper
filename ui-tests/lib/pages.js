@@ -29,6 +29,10 @@ export const TITLES = [
   'up_to_date',
   'partway',
   'search_only',
+  'unfinished',
+  'missing_episodes',
+  'missing_cannot_fetch',
+  'missing_fetching',
 ];
 
 const page = (name, path, member = true) => ({ name, path, member });

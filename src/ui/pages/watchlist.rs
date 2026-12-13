@@ -608,13 +608,11 @@ impl Show {
         }
     }
 
+    /// The filter's name: a state's is the name its cards' ribbon says.
     fn label(self) -> &'static str {
         match self {
             Show::All => "All",
-            Show::State(FetchState::Fetching) => "Fetching",
-            Show::State(FetchState::Waiting) => "Waiting",
-            Show::State(FetchState::NotFoundYet) => "Not found yet",
-            Show::State(FetchState::CannotBeFetched) => "Cannot be fetched",
+            Show::State(state) => state.label(),
         }
     }
 
@@ -628,9 +626,10 @@ impl Show {
     }
 
     /// What the page says when the filter holds no title (rule 21): for a state, that nothing on
-    /// the list is in it, then a link to the whole list; for the whole list, that nothing is on
-    /// it, with "Search" a link to the search page.
-    fn empty(self) -> Markup {
+    /// the list is in it, then, when `left` titles left the list in the last 7 days, how many
+    /// (rule 20), and one link to the whole list; for the whole list, that nothing is on it, with
+    /// "Search" a link to the search page.
+    fn empty(self, left: usize) -> Markup {
         let state = match self {
             Show::All => {
                 return html! {
@@ -643,9 +642,17 @@ impl Show {
             Show::State(FetchState::NotFoundYet) => {
                 "DMM has found everything on your list that it searched for."
             }
-            Show::State(FetchState::CannotBeFetched) => "DMM can fetch everything on your list.",
+            Show::State(FetchState::CannotBeFetched) => {
+                "Nothing on your list has incomplete details."
+            }
         };
-        html! { (state) " " a href=(WATCHLIST) { "Show the whole list." } }
+        html! {
+            (state) " "
+            @if left > 0 {
+                (left_lately(left)) " "
+            }
+            a href=(WATCHLIST) { "Show the whole list." }
+        }
     }
 
     /// Whether the filter holds `card`: every card for the whole list, and for a state a card one
@@ -656,6 +663,12 @@ impl Show {
             Show::State(state) => card.states().contains(&state),
         }
     }
+}
+
+/// How many titles left the list in the last 7 days, as a filtered page counts them (rule 20):
+/// "1 title left your list in the last 7 days."
+fn left_lately(n: usize) -> String {
+    format!("{} left your list in the last 7 days.", count_text(n))
 }
 
 /// A title that left the user's list, as the page says it.
@@ -753,7 +766,7 @@ pub(crate) async fn handle(ctx: Ctx, query: Option<&str>) -> Response<Body> {
                         (notice)
                     }
                     @if count == 0 && show == Show::All {
-                        p.dim { (show.empty()) }
+                        p.dim { (show.empty(0)) }
                     } @else {
                         div.toolbar {
                             @if filters.len() > 1 {
@@ -771,8 +784,10 @@ pub(crate) async fn handle(ctx: Ctx, query: Option<&str>) -> Response<Body> {
                         @if !progress_read {
                             p.problem { (PROGRESS_UNREAD) }
                         }
+                        // A filter that holds no title counts what left in its own sentence's
+                        // paragraph, so the page links to the whole list once.
                         @if shown == 0 {
-                            p.dim { (show.empty()) }
+                            p.dim { (show.empty(left_elsewhere)) }
                         }
                         @for (stage, cards) in &groups {
                             section.group {
@@ -783,9 +798,9 @@ pub(crate) async fn handle(ctx: Ctx, query: Option<&str>) -> Response<Body> {
                         @if !ungrouped.is_empty() {
                             (title_list(&ungrouped, &back, in_card))
                         }
-                        @if left_elsewhere > 0 {
+                        @if left_elsewhere > 0 && shown > 0 {
                             p.dim {
-                                (count_text(left_elsewhere)) " left your list in the last 7 days. "
+                                (left_lately(left_elsewhere)) " "
                                 a href=(WATCHLIST) { "Show the whole list." }
                             }
                         }
@@ -3466,7 +3481,10 @@ mod tests {
                 "not-found",
                 "DMM has found everything on your list that it searched for.",
             ),
-            ("cannot-fetch", "DMM can fetch everything on your list."),
+            (
+                "cannot-fetch",
+                "Nothing on your list has incomplete details.",
+            ),
         ] {
             let body = plain.page_at(&format!("/ui/watchlist?show={value}")).await;
             assert!(
@@ -3535,10 +3553,12 @@ mod tests {
             ),
             "{body}"
         );
+        // Delta has just left the list, so the empty filter counts it in the same paragraph.
         assert!(
-            body.contains(r#"<p class="dim">Nothing on your list is waiting to be fetched. <a href="/ui/watchlist">Show the whole list.</a></p>"#),
+            body.contains(r#"<p class="dim">Nothing on your list is waiting to be fetched. 1 title left your list in the last 7 days. <a href="/ui/watchlist">Show the whole list.</a></p>"#),
             "{body}"
         );
+        assert_eq!(body.matches("Show the whole list.").count(), 1, "{body}");
         assert_wording(&body);
     }
 
@@ -3615,7 +3635,7 @@ mod tests {
         assert_eq!(body.matches("left your list").count(), 1, "{body}");
 
         // Charlie, the one film being fetched, leaves too: "Fetching", chosen, holds no title, says
-        // so, then counts what left.
+        // so, then counts what left, in one paragraph with one link to the whole list.
         let charlie = ListChange::Remove {
             user_id: f.sam.id.clone(),
             media_type: MediaType::Movie,
@@ -3627,13 +3647,16 @@ mod tests {
             .await
             .unwrap();
         let body = f.page_at("/ui/watchlist?show=fetching").await;
-        let empty = body
-            .find("Nothing on your list is being fetched.")
-            .unwrap_or_else(|| panic!("{body}"));
-        let line = body
-            .find(&left_since("3 titles"))
-            .unwrap_or_else(|| panic!("{body}"));
-        assert!(empty < line, "{body}");
+        assert!(
+            body.contains(concat!(
+                r#"<p class="dim">Nothing on your list is being fetched. "#,
+                r#"3 titles left your list in the last 7 days. "#,
+                r#"<a href="/ui/watchlist">Show the whole list.</a></p>"#
+            )),
+            "{body}"
+        );
+        assert_eq!(body.matches("Show the whole list.").count(), 1, "{body}");
+        assert_eq!(body.matches("left your list").count(), 1, "{body}");
         assert_wording(&body);
     }
 

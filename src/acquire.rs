@@ -466,12 +466,15 @@ fn checked_request(rec: &TorrentRecord) -> Option<(AcquireRequest, bool)> {
 /// Whether `observe`, when it removes the torrent of `settling`, fetches again at once the title
 /// it was checked against: the record holds that title, and DMM fetched the torrent or it is still
 /// being checked (a move brings over a torrent added directly, which `observe` checks too). A
-/// settled torrent added directly was fetched for no title, and a record that no longer holds the
-/// title it was fetched for has nothing to search for it by, so for them the woken jobs alone fetch
-/// what is listed (rule 38).
+/// settled torrent added directly was fetched for no title, and neither was a lapsed one `acquire`
+/// added back while it was settled (`re_added_unchecked`), which counts as the settled copy it was.
+/// A record that no longer holds the title it was fetched for has nothing to search for it by. For
+/// them the woken jobs alone fetch what is listed (rule 38).
 fn fetched_again_at_once(settling: &Settling<'_>) -> bool {
     let rec = settling.rec;
-    settling.holds_title && (rec.status == OwnedStatus::Pending || rec.origin == Origin::Fetched)
+    settling.holds_title
+        && !re_added_unchecked(rec)
+        && (rec.status == OwnedStatus::Pending || rec.origin == Origin::Fetched)
 }
 
 /// The content-loss guard of the reap of a dead or stuck torrent: whether the torrent of
@@ -2142,6 +2145,14 @@ impl AcquisitionEngine {
                 continue;
             }
             if rec.status == OwnedStatus::Verified {
+                continue;
+            }
+            // A lapsed copy added directly that `acquire` added back while it was settled, which
+            // the debrid service already holds whole, has nothing left to show: it is settled at
+            // once, so a lookup of its file list that fails cannot delete it. The checks below
+            // apply to it only while it still comes in.
+            if re_added_unchecked(rec) && t.status == "downloaded" {
+                self.settle_unchecked(hash, t, &settling).await;
                 continue;
             }
             // The scan placed the files of this torrent still being checked, and none on the title
@@ -4604,6 +4615,7 @@ mod tests {
                 crate::unfinished::StuckSince {
                     since: now_secs() - secs,
                     progress: 40.0,
+                    torrent_id: "t-hstuck".into(),
                 },
             )]))
         }
@@ -4791,7 +4803,9 @@ mod tests {
     }
 
     /// Rule 5: so is a lapsed copy added directly that DMM added back while it was settled, which
-    /// is otherwise settled without a check once all of it has arrived.
+    /// is otherwise settled without a check once all of it has arrived. It is replaced as the
+    /// settled copy added directly it was: nothing is searched for at once, and the woken jobs
+    /// fetch the titles it held that are on a list.
     #[tokio::test]
     async fn a_re_added_copy_stuck_for_the_timeout_is_replaced() {
         let re_added = TorrentRecord {
@@ -4804,7 +4818,9 @@ mod tests {
         st.put_torrent("hstuck".into(), re_added).await.unwrap();
         let seen = observe_stuck(&st, true, stuck_for(DAY)).await;
         assert!(replaced_as_stalled(&st, &seen).await, "{:?}", seen.deleted);
-        assert_eq!(seen.added, vec!["h1".to_string()]);
+        assert_eq!(seen.scraper.call_count(), 0, "nothing searched for at once");
+        assert!(seen.added.is_empty(), "{:?}", seen.added);
+        assert!(seen.nudged, "the reconcile job is woken");
     }
 
     /// A copy stuck for 1801 seconds, past the old default of 1800, stays under a timeout of a
@@ -5824,6 +5840,57 @@ mod tests {
             Some(OwnedStatus::Pending)
         );
         assert!(provider.deleted.lock().unwrap().is_empty());
+    }
+
+    /// A re-added copy added directly that the listing already shows complete is settled at once,
+    /// before the checks of a copy still coming in: a lookup of its file list that keeps failing,
+    /// or that lists no video file, deletes nothing of it, even past the dead timeout.
+    #[tokio::test]
+    async fn a_re_added_copy_listed_complete_is_settled_whatever_its_file_list_says() {
+        let unreadable = MockProvider {
+            fail_info_ids: HashSet::from(["tid_h1".to_string()]),
+            ..Default::default()
+        };
+        let no_video = MockProvider {
+            torrent_info: Some(TI {
+                id: "tid_h1".into(),
+                hash: "h1".into(),
+                status: "downloaded".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for (case, provider) in [("unreadable", unreadable), ("no video", no_video)] {
+            let re_added = TorrentRecord {
+                status: OwnedStatus::Pending,
+                re_added: Some(OwnedStatus::Verified),
+                ..film_added_directly()
+            };
+            assert!(re_added_unchecked(&re_added));
+            let st = store();
+            st.put_torrent("h1".into(), re_added).await.unwrap();
+            let deleted = provider.deleted.clone();
+            let eng = AcquisitionEngine::new(
+                Arc::new(provider),
+                Arc::new(MockScraper {
+                    candidates: vec![cand("h2", true)],
+                    ..Default::default()
+                }),
+                Arc::new(OkValidator(true)),
+                Arc::new(CannedProber(Err(ProbeError::Corrupt))),
+                st.clone(),
+                config_with(prefs(), 5, DAY, 0),
+            );
+
+            eng.observe(&[torrent("tid_h1", "h1", "downloaded", 100.0)])
+                .await;
+
+            let rec = st.get_torrent("h1".into()).await.expect(case);
+            assert_eq!(rec.status, OwnedStatus::Verified, "{case}");
+            assert_eq!(rec.re_added, None, "{case}");
+            assert!(deleted.lock().unwrap().is_empty(), "{case}");
+            assert!(st.all_blacklisted_hashes().await.is_empty(), "{case}");
+        }
     }
 
     /// The record of a lapsed copy can't be written after the re-add. The torrent the add answered
@@ -8901,6 +8968,7 @@ mod tests {
             crate::unfinished::StuckSince {
                 since: 1000,
                 progress: 10.0,
+                torrent_id: "t1".into(),
             },
         )]));
         eng.info_fail_since
@@ -9112,6 +9180,7 @@ mod tests {
             crate::unfinished::StuckSince {
                 since: now_secs() - DAY,
                 progress: 42.9,
+                torrent_id: "tid_h1".into(),
             },
         )]));
         eng.observe(&[torrent("tid_h1", "h1", "downloading", 42.9)])
@@ -10180,6 +10249,7 @@ mod tests {
             crate::unfinished::StuckSince {
                 since: now_secs() - DAY,
                 progress: 10.0,
+                torrent_id: "tid_h1".into(),
             },
         )]));
         let listing = [torrent("tid_h1", "h1", "downloading", 10.0)];
@@ -10730,6 +10800,7 @@ mod tests {
             crate::unfinished::StuckSince {
                 since: now_secs() - DAY,
                 progress: 10.0,
+                torrent_id: "tid_h1".into(),
             },
         )]));
         eng.observe(&[torrent("tid_h1", "h1", "downloading", 10.0)])

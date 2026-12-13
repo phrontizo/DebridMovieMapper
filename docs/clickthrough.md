@@ -15,7 +15,7 @@ Each table is a page and each row a control.
 "Result" says whether the press did what its words promise, by the check the walk makes for it, whether it was refused for a reason the page gives, or whether it failed.
 A link that leaves the pages is listed with where it leads, and not followed.
 
-47 pages, 723 controls on them, 420 presses.
+51 pages, 775 controls on them, 436 presses.
 
 ## signin
 
@@ -223,7 +223,7 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 
 ## watchlist-waiting
 
-In the `household` scenario, signed in as the admin: 16 controls, 7 controls pressed here.
+In the `household` scenario, signed in as the admin: 15 controls, 6 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
@@ -233,7 +233,6 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Link "Waiting 0" | GET /ui/watchlist?show=waiting | 200 | /ui/watchlist?show=waiting | "My watchlist" | Done: shows the page it names |
 | Link "Not found yet 1" | GET /ui/watchlist?show=not-found | 200 | /ui/watchlist?show=not-found | "My watchlist" | Done: shows the page it names |
 | Link "Cannot be fetched 1" | GET /ui/watchlist?show=cannot-fetch | 200 | /ui/watchlist?show=cannot-fetch | "My watchlist" | Done: shows the page it names |
-| Link "Show the whole list." | GET /ui/watchlist | 200 | /ui/watchlist | "My watchlist" | Done: shows the page it names |
 | Link "Show the whole list." | GET /ui/watchlist | 200 | /ui/watchlist | "My watchlist" | Done: shows the page it names |
 
 ## search
@@ -526,6 +525,55 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 |---|---|---|---|---|---|
 | Button "Add to my list" | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/title/m/301?did=added&title=m.301 | "Harbour Master (2018)"; notice: "Harbour Master is on your list." | Done: says the title is on the list |
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/m/301?did=added&title=m.301&user=James | "Harbour Master (2018)"; notice: "Harbour Master is on James's list." | Done: says the title is on the list |
+
+## title-unfinished
+
+In the `household` scenario, signed in as the admin: 13 controls, 4 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
+
+| Control | Sent | Answer | Ended on | The page there | Result |
+|---|---|---|---|---|---|
+| Button "Add to my list" | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/title/m/119?did=added&title=m.119 | "Zero Meridian (2014)"; notice: "Zero Meridian is on your list." | Done: says the title is on the list |
+| Button "Keep forever" (On James's list since {date}, added here. Not started.) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/m/119?did=kept&title=m.119&user=James | "Zero Meridian (2014)"; notice: "Zero Meridian is kept forever on James's list." | Done: says the title is kept forever |
+| Button "Remove" (On James's list since {date}, added here. Not started.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/m/119?did=removed&title=m.119&user=James | "Zero Meridian (2014)"; notice: "Zero Meridian is off James's list." | Done: says the title is off the list |
+| Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/m/119?did=added&title=m.119&user=Jo | "Zero Meridian (2014)"; notice: "Zero Meridian is on Jo's list." | Done: says the title is on the list |
+
+## title-missing-episodes
+
+In the `household` scenario, signed in as the admin: 14 controls, 5 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
+
+| Control | Sent | Answer | Ended on | The page there | Result |
+|---|---|---|---|---|---|
+| Button "Add to my list" | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/title/s/207?did=added&title=s.207 | "Zodiac Coast (2024)"; notice: "Zodiac Coast is on your list." | Done: says the title is on the list |
+| Button "Keep forever" (On James's list since {date}, added here. Not started.) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/s/207?did=kept&title=s.207&user=James | "Zodiac Coast (2024)"; notice: "Zodiac Coast is kept forever on James's list." | Done: says the title is kept forever |
+| Button "Remove" (On James's list since {date}, added here. Not started.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/s/207?did=removed&title=s.207&user=James | "Zodiac Coast (2024)"; notice: "Zodiac Coast is off James's list." | Done: says the title is off the list |
+| Button "Keep forever" (On Jo's list since {date}, added here. Not started.) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/s/207?did=kept&title=s.207&user=Jo | "Zodiac Coast (2024)"; notice: "Zodiac Coast is kept forever on Jo's list." | Done: says the title is kept forever |
+| Button "Remove" (On Jo's list since {date}, added here. Not started.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/s/207?did=removed&title=s.207&user=Jo | "Zodiac Coast (2024)"; notice: "Zodiac Coast is off Jo's list." | Done: says the title is off the list |
+
+## title-missing-cannot-fetch
+
+In the `household` scenario, signed in as the admin: 13 controls, 4 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
+
+| Control | Sent | Answer | Ended on | The page there | Result |
+|---|---|---|---|---|---|
+| Button "Add to my list" | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/title/s/208?did=added&title=s.208 | "Zone Seven (2024)"; notice: "Zone Seven is on your list." | Done: says the title is on the list |
+| Button "Keep forever" (On Jo's list since {date}, added here. Not started.) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/s/208?did=kept&title=s.208&user=Jo | "Zone Seven (2024)"; notice: "Zone Seven is kept forever on Jo's list." | Done: says the title is kept forever |
+| Button "Remove" (On Jo's list since {date}, added here. Not started.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/s/208?did=removed&title=s.208&user=Jo | "Zone Seven (2024)"; notice: "Zone Seven is off Jo's list." | Done: says the title is off the list |
+| Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/s/208?did=added&title=s.208&user=James | "Zone Seven (2024)"; notice: "Zone Seven is on James's list." | Done: says the title is on the list |
+
+## title-missing-fetching
+
+In the `household` scenario, signed in as the admin: 13 controls, 4 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
+
+| Control | Sent | Answer | Ended on | The page there | Result |
+|---|---|---|---|---|---|
+| Button "Add to my list" | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/title/s/209?did=added&title=s.209 | "Zuma Point (2024)"; notice: "Zuma Point is on your list." | Done: says the title is on the list |
+| Button "Stop keeping" (On James's list since {date}, added here. Not started.) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/s/209?did=unkept&title=s.209&user=James | "Zuma Point (2024)"; notice: "Zuma Point is no longer kept forever on James's list." | Done: says the title is no longer kept forever |
+| Button "Remove" (On James's list since {date}, added here. Not started.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/s/209?did=removed&title=s.209&user=James | "Zuma Point (2024)"; notice: "Zuma Point is off James's list." | Done: says the title is off the list |
+| Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/s/209?did=added&title=s.209&user=Jo | "Zuma Point (2024)"; notice: "Zuma Point is on Jo's list." | Done: says the title is on the list |
 
 ## users
 

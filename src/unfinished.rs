@@ -13,12 +13,17 @@ use std::collections::HashMap;
 /// The status of a torrent the debrid service holds whole.
 const COMPLETE: &str = "downloaded";
 
-/// The stored start of a torrent's present run of stuck listings: when the run started, and how
-/// much of the torrent, in percent, had arrived by the last listing of it.
+/// The stored start of a torrent's present run of stuck listings: when the run started, how much
+/// of the torrent, in percent, had arrived by the last listing of it, and its id at the debrid
+/// service.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StuckSince {
     pub since: u64,
     pub progress: f64,
+    /// The id the debrid service listed the torrent under; empty in a row written before the id
+    /// was stored, which takes the id of the next listing that shows its hash.
+    #[serde(default)]
+    pub torrent_id: String,
 }
 
 /// A change to the stored times that a noted listing made: a run that started or whose progress
@@ -39,12 +44,14 @@ impl StuckChange {
 }
 
 /// What is kept of one torrent the last listing showed unfinished.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Seen {
     /// How much of it had arrived, in percent, by the last listing.
     progress: f64,
-    /// The start of its present run of stuck listings; `None` while it moves.
+    /// The start of its present run of stuck listings; `None` while it moves or is paused.
     since: Option<u64>,
+    /// The id the debrid service listed it under; empty for a restored time stored without one.
+    torrent_id: String,
 }
 
 /// The unfinished torrents of the last listing noted, by lowercased hash, with since when each has
@@ -69,7 +76,7 @@ impl Unfinished {
 
     /// Take in the times the `stuck_since` table holds, at start-up. Each counts as a torrent the
     /// last listing showed stuck, so the next listing goes on with its run when nothing more of it
-    /// has arrived, and ends the run when something has (rule 3).
+    /// has arrived and it is listed under the same id, and ends the run otherwise (rule 3).
     pub(crate) fn restore(&self, stored: HashMap<String, StuckSince>) {
         let mut seen = self.seen();
         for (hash, s) in stored {
@@ -78,6 +85,7 @@ impl Unfinished {
                 Seen {
                     progress: s.progress,
                     since: Some(s.since),
+                    torrent_id: s.torrent_id,
                 },
             );
         }
@@ -87,32 +95,41 @@ impl Unfinished {
     /// stored times, the ended runs first (rules 1 and 2).
     ///
     /// An unfinished torrent moves when more of it has arrived than at the listing before, or when
-    /// the listing gives seeders and a speed that are both above 0. Otherwise it is stuck, from the
-    /// first listing of its present run of stuck listings: a torrent seen for the first time has no
-    /// listing before it, so with no seeders, a speed of 0 or neither figure it is stuck from this
-    /// one. A torrent the listing shows complete, or does not show, is forgotten. Two torrents with
-    /// the same hash count as one: complete when either is, with the larger progress, and moving by
-    /// their figures when either is.
+    /// the listing gives a speed above 0, whatever it says of the seeders ([`figures_moving`]). One
+    /// the user paused at the debrid service ([`paused`]) is never stuck. Otherwise it is stuck,
+    /// from the first listing of its present run of stuck listings: a torrent seen for the first
+    /// time has no listing before it, so with a speed of 0 or none it is stuck from this one. Less
+    /// of it than before, or the hash listed under another id, is another add of the hash, so its
+    /// run starts again. A torrent the listing shows complete, or does not show, is forgotten. Two
+    /// torrents with the same hash count as one: complete when either is, with the larger
+    /// progress, not stuck when either is moving or paused, and the same torrent as before when
+    /// either has the id it had.
     pub(crate) fn note_listing(&self, torrents: &[Torrent], now: u64) -> Vec<StuckChange> {
         let mut listed: Vec<(String, Listed)> = Vec::new();
         let mut index: HashMap<String, usize> = HashMap::new();
         for t in torrents.iter().filter(|t| !t.hash.is_empty()) {
             let hash = t.hash.to_ascii_lowercase();
-            let this = Listed {
-                progress: t.progress,
-                figures_moving: t.seeders.is_some_and(|n| n > 0) && t.speed.is_some_and(|n| n > 0),
-                complete: t.status == COMPLETE,
-            };
+            let not_stuck = figures_moving(t) || paused(&t.status);
+            let complete = t.status == COMPLETE;
             match index.get(&hash) {
                 Some(&i) => {
                     let l = &mut listed[i].1;
-                    l.progress = l.progress.max(this.progress);
-                    l.figures_moving |= this.figures_moving;
-                    l.complete |= this.complete;
+                    l.progress = l.progress.max(t.progress);
+                    l.not_stuck |= not_stuck;
+                    l.complete |= complete;
+                    l.ids.push(t.id.clone());
                 }
                 None => {
                     index.insert(hash.clone(), listed.len());
-                    listed.push((hash, this));
+                    listed.push((
+                        hash,
+                        Listed {
+                            progress: t.progress,
+                            not_stuck,
+                            complete,
+                            ids: vec![t.id.clone()],
+                        },
+                    ));
                 }
             }
         }
@@ -131,10 +148,19 @@ impl Unfinished {
             }
         }
         for (hash, l) in listed.into_iter().filter(|(_, l)| !l.complete) {
-            let before = seen.get(&hash).copied();
-            let arrived = before.is_some_and(|b| l.progress > b.progress);
-            if arrived || l.figures_moving {
-                if before.is_some_and(|b| b.since.is_some()) {
+            let old = seen.get(&hash).cloned();
+            let had_run = old.as_ref().is_some_and(|b| b.since.is_some());
+            // What the last listing showed of this torrent: the hash under an id this listing
+            // shows too, or a time restored with no id, which takes the id listed now. The hash
+            // under another id is another add, which nothing before it says anything of.
+            let before = old.filter(|b| b.torrent_id.is_empty() || l.ids.contains(&b.torrent_id));
+            let torrent_id = before
+                .as_ref()
+                .filter(|b| !b.torrent_id.is_empty())
+                .map_or_else(|| l.ids[0].clone(), |b| b.torrent_id.clone());
+            let arrived = before.as_ref().is_some_and(|b| l.progress > b.progress);
+            if arrived || l.not_stuck {
+                if had_run {
                     changes.push(StuckChange::Remove(hash.clone()));
                 }
                 seen.insert(
@@ -142,28 +168,34 @@ impl Unfinished {
                     Seen {
                         progress: l.progress,
                         since: None,
+                        torrent_id,
                     },
                 );
                 continue;
             }
-            // Stuck: the run goes on, or starts at this listing. Less of it than before (a
-            // service that started it again) keeps the run and stores the lower figure, which the
-            // next listing, or a restart, compares with.
-            let run = before.and_then(|b| b.since.map(|since| (since, b.progress)));
-            let since = run.map_or(now, |(since, _)| since);
+            // Stuck: the run goes on, or starts at this listing. A torrent cannot lose what has
+            // arrived, so less of it than before is another add of the hash, whose run starts
+            // here, restored time or not.
+            let run = before
+                .filter(|b| l.progress >= b.progress)
+                .and_then(|b| b.since.map(|since| (since, b.torrent_id)));
+            let since = run.as_ref().map_or(now, |(since, _)| *since);
             seen.insert(
                 hash.clone(),
                 Seen {
                     progress: l.progress,
                     since: Some(since),
+                    torrent_id: torrent_id.clone(),
                 },
             );
-            if run.is_none_or(|(_, stored)| stored != l.progress) {
+            // A run that goes on is stored already, unless it was stored with no id.
+            if run.is_none_or(|(_, stored_id)| stored_id != torrent_id) {
                 changes.push(StuckChange::Put(
                     hash,
                     StuckSince {
                         since,
                         progress: l.progress,
+                        torrent_id,
                     },
                 ));
             }
@@ -225,10 +257,30 @@ impl Unfinished {
 /// One hash of a listing, as [`Unfinished::note_listing`] reads it.
 struct Listed {
     progress: f64,
-    /// Whether the listing gives seeders and a speed that are both above 0.
-    figures_moving: bool,
+    /// Whether a torrent of the hash is moving by its figures, or paused.
+    not_stuck: bool,
     complete: bool,
+    /// The ids the listing shows the hash under, in the listing's order.
+    ids: Vec<String>,
 }
+
+/// Whether the listing's figures show `t` arriving: a speed above 0, whatever the seeders say or
+/// do not say (rule 1). Seeders with a speed of 0, or with no speed, do not.
+fn figures_moving(t: &Torrent) -> bool {
+    t.speed.is_some_and(|n| n > 0)
+}
+
+/// Whether `status` is that of a torrent the user paused at the debrid service, held there on
+/// purpose and so never stuck: one that begins with "paused", in any letter case. Of the two
+/// services only TorBox lists such a status (its `download_state`).
+fn paused(status: &str) -> bool {
+    status
+        .get(..PAUSED.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(PAUSED))
+}
+
+/// How the status of a paused torrent begins.
+const PAUSED: &str = "paused";
 
 #[cfg(test)]
 mod tests {
@@ -243,7 +295,7 @@ mod tests {
         speed: Option<u64>,
     ) -> Torrent {
         Torrent {
-            id: format!("id-{hash}"),
+            id: format!("id-{}", hash.to_ascii_lowercase()),
             hash: hash.into(),
             status: status.into(),
             progress,
@@ -257,8 +309,17 @@ mod tests {
         t(hash, "incomplete", progress, Some(0), Some(0))
     }
 
+    /// The stored time of `hash`, listed under the id [`t`] gives it.
+    fn at(hash: &str, since: u64, progress: f64) -> StuckSince {
+        StuckSince {
+            since,
+            progress,
+            torrent_id: format!("id-{hash}"),
+        }
+    }
+
     fn put(hash: &str, since: u64, progress: f64) -> StuckChange {
-        Put(hash.into(), StuckSince { since, progress })
+        Put(hash.into(), at(hash, since, progress))
     }
 
     #[test]
@@ -273,13 +334,79 @@ mod tests {
         assert_eq!(u.stuck_since("a"), Some(1000));
     }
 
+    /// Rule 1: a speed of 0, or none, is stuck whatever the seeders say.
     #[test]
-    fn no_seeders_or_no_speed_is_stuck() {
-        for (seeders, speed) in [(Some(0), Some(500)), (Some(3), Some(0))] {
+    fn no_speed_is_stuck_whatever_the_seeders() {
+        for (seeders, speed) in [
+            (Some(3), Some(0)),
+            (Some(3), None),
+            (Some(0), Some(0)),
+            (None, Some(0)),
+        ] {
             let u = Unfinished::new();
             u.note_listing(&[t("a", "incomplete", 40.0, seeders, speed)], 1000);
             assert_eq!(u.stuck_since("a"), Some(1000), "{seeders:?} {speed:?}");
         }
+    }
+
+    /// Rule 1: a speed above 0 is moving whatever the seeders say or do not say, and ends a run.
+    #[test]
+    fn a_speed_above_0_with_no_seeders_is_moving() {
+        for seeders in [Some(0), None] {
+            let u = Unfinished::new();
+            let slow = t("a", "downloading", 40.0, seeders, Some(500));
+            assert_eq!(
+                u.note_listing(std::slice::from_ref(&slow), 1000),
+                vec![],
+                "{seeders:?}"
+            );
+            assert_eq!(u.stuck_since("a"), None, "{seeders:?}");
+            assert!(u.is_unfinished("a"), "{seeders:?}");
+
+            u.note_listing(&[stuck("a", 40.0)], 2000);
+            assert_eq!(
+                u.note_listing(&[slow], 3000),
+                vec![Remove("a".into())],
+                "{seeders:?}"
+            );
+            assert_eq!(u.stuck_since("a"), None, "{seeders:?}");
+        }
+    }
+
+    /// A torrent the user paused at the debrid service is never stuck, and counts as unfinished.
+    /// Pausing it ends its run, and one that is no longer paused starts a run afresh.
+    #[test]
+    fn a_paused_torrent_is_never_stuck() {
+        for status in ["paused", "Paused", "PAUSED (user)", "pausedDL"] {
+            let u = Unfinished::new();
+            let held = t("a", status, 40.0, Some(0), Some(0));
+            assert_eq!(
+                u.note_listing(std::slice::from_ref(&held), 1000),
+                vec![],
+                "{status}"
+            );
+            assert_eq!(u.stuck_since("a"), None, "{status}");
+            assert!(u.is_unfinished("a"), "{status}");
+        }
+
+        let u = restored_at_1000();
+        let held = t("a", "paused", 40.0, Some(0), Some(0));
+        assert_eq!(
+            u.note_listing(std::slice::from_ref(&held), 2000),
+            vec![Remove("a".into())]
+        );
+        assert_eq!(u.note_listing(&[held], 90_000), vec![]);
+        assert_eq!(u.stuck_since("a"), None);
+        assert_eq!(
+            u.note_listing(&[stuck("a", 40.0)], 100_000),
+            vec![put("a", 100_000, 40.0)]
+        );
+        assert_eq!(u.stuck_since("a"), Some(100_000));
+
+        // A status that only holds the word elsewhere is judged by its figures.
+        let u = Unfinished::new();
+        u.note_listing(&[t("a", "unpaused", 40.0, Some(0), Some(0))], 1000);
+        assert_eq!(u.stuck_since("a"), Some(1000));
     }
 
     #[test]
@@ -332,13 +459,7 @@ mod tests {
 
     fn restored_at_1000() -> Unfinished {
         let u = Unfinished::new();
-        u.restore(HashMap::from([(
-            "a".to_string(),
-            StuckSince {
-                since: 1000,
-                progress: 40.0,
-            },
-        )]));
+        u.restore(HashMap::from([("a".to_string(), at("a", 1000, 40.0))]));
         u
     }
 
@@ -380,35 +501,106 @@ mod tests {
         assert!(u.is_unfinished("a"));
     }
 
-    /// Less of a stuck torrent than before (a service that started it again) keeps its run and
-    /// stores the lower figure; a rise above that figure, here or after a restart, ends the run.
+    /// A torrent cannot lose what has arrived, so less of a stuck torrent than before is another
+    /// add of the hash: its run starts again at that listing, here or after a restart, and stores
+    /// the lower figure, which a rise then ends the run against.
     #[test]
-    fn a_stuck_torrent_whose_progress_falls_keeps_its_run() {
+    fn a_stuck_torrent_whose_progress_falls_starts_a_new_run() {
         let u = Unfinished::new();
         u.note_listing(&[stuck("a", 40.0)], 1000);
         assert_eq!(
             u.note_listing(&[stuck("a", 35.0)], 2000),
-            vec![put("a", 1000, 35.0)]
+            vec![put("a", 2000, 35.0)]
         );
-        assert_eq!(u.stuck_since("a"), Some(1000));
+        assert_eq!(u.stuck_since("a"), Some(2000));
         assert_eq!(u.note_listing(&[stuck("a", 35.0)], 3000), vec![]);
-        assert_eq!(u.stuck_since("a"), Some(1000));
+        assert_eq!(u.stuck_since("a"), Some(2000));
 
-        let restarted = Unfinished::new();
-        restarted.restore(HashMap::from([(
-            "a".to_string(),
-            StuckSince {
-                since: 1000,
-                progress: 35.0,
-            },
-        )]));
+        let restarted = restored_at_1000();
+        assert_eq!(
+            restarted.note_listing(&[stuck("a", 10.0)], 90_000),
+            vec![put("a", 90_000, 10.0)]
+        );
+        assert_eq!(restarted.stuck_since("a"), Some(90_000));
+
         for u in [u, restarted] {
             assert_eq!(
-                u.note_listing(&[stuck("a", 38.0)], 4000),
+                u.note_listing(&[stuck("a", 38.0)], 100_000),
                 vec![Remove("a".into())]
             );
             assert_eq!(u.stuck_since("a"), None);
         }
+    }
+
+    /// The hash listed under another id is another add of it: the run starts again at that
+    /// listing, here or after a restart, while a listing that also shows the id of the run goes on
+    /// with it.
+    #[test]
+    fn a_hash_listed_under_another_id_starts_a_new_run() {
+        let other = |progress| Torrent {
+            id: "id-other".into(),
+            ..stuck("a", progress)
+        };
+        let new_run = |since| {
+            Put(
+                "a".into(),
+                StuckSince {
+                    since,
+                    progress: 40.0,
+                    torrent_id: "id-other".into(),
+                },
+            )
+        };
+        let u = Unfinished::new();
+        u.note_listing(&[stuck("a", 40.0)], 1000);
+        assert_eq!(
+            u.note_listing(&[stuck("a", 40.0), other(40.0)], 2000),
+            vec![],
+            "the run's own torrent is still listed"
+        );
+        assert_eq!(u.stuck_since("a"), Some(1000));
+        assert_eq!(u.note_listing(&[other(40.0)], 3000), vec![new_run(3000)]);
+        assert_eq!(u.stuck_since("a"), Some(3000));
+
+        let restarted = restored_at_1000();
+        assert_eq!(
+            restarted.note_listing(&[other(40.0)], 90_000),
+            vec![new_run(90_000)]
+        );
+        assert_eq!(restarted.stuck_since("a"), Some(90_000));
+
+        // Another add that moves ends the run, though less of it has arrived.
+        let moving = Torrent {
+            speed: Some(900),
+            ..other(5.0)
+        };
+        let u = restored_at_1000();
+        assert_eq!(u.note_listing(&[moving], 90_000), vec![Remove("a".into())]);
+        assert_eq!(u.stuck_since("a"), None);
+    }
+
+    /// A time stored before the id was takes the id of the first listing that shows its hash and
+    /// keeps its time; a later listing under another id then starts a new run.
+    #[test]
+    fn a_time_stored_with_no_id_takes_the_listed_id_and_keeps_its_time() {
+        let old_row: StuckSince =
+            serde_json::from_str(r#"{"since":1000,"progress":40.0}"#).unwrap();
+        assert_eq!(old_row.torrent_id, "");
+        let u = Unfinished::new();
+        u.restore(HashMap::from([("a".to_string(), old_row)]));
+        assert_eq!(
+            u.note_listing(&[stuck("a", 40.0)], 90_000),
+            vec![put("a", 1000, 40.0)]
+        );
+        assert_eq!(u.stuck_since("a"), Some(1000));
+        assert_eq!(u.note_listing(&[stuck("a", 40.0)], 91_000), vec![]);
+
+        let other = Torrent {
+            id: "id-other".into(),
+            ..stuck("a", 40.0)
+        };
+        u.note_listing(&[other], 92_000);
+        assert_eq!(u.stuck_since("a"), Some(92_000));
     }
 
     /// Changes a write could not store are kept, each hash's last change in the order the changes
@@ -474,13 +666,7 @@ mod tests {
         );
 
         let r = Unfinished::new();
-        r.restore(HashMap::from([(
-            "DEF".to_string(),
-            StuckSince {
-                since: 1000,
-                progress: 40.0,
-            },
-        )]));
+        r.restore(HashMap::from([("DEF".to_string(), at("def", 1000, 40.0))]));
         assert_eq!(r.stuck_since("def"), Some(1000));
     }
 

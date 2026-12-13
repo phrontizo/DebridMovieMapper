@@ -15,13 +15,13 @@ use crate::store::ListSnapshot;
 use crate::tasks::{build_acquire_request, group_owned, RecordCoverage};
 use crate::titles::{ensure_title_for_page, TitleRecord};
 use crate::tmdb_client::{is_youtube_key, ShowStatus};
-use crate::torrents::{Origin, TorrentRecord};
+use crate::torrents::{Origin, TitleCopy, TorrentRecord};
 use crate::ui::html::{layout, list_form, ribbon_mark, title_path, Nav, ADDING};
 use crate::ui::http::{media_code, page, safe_back, Form};
 use crate::ui::model::{
-    a_set_of, is_on_its_way, is_poster_file, load_library, next_episode_text, possessives,
-    progress_text, reason_text, season_coming, short_date, Card, CardStatus, SeasonComing, Stage,
-    UNKNOWN_TITLE,
+    a_set_of, copy_standing, is_on_its_way, is_poster_file, load_library, next_episode_text,
+    possessives, progress_text, reason_text, season_coming, short_date, Card, CardStatus,
+    CopyStanding, SeasonComing, Stage, UNKNOWN_TITLE,
 };
 use crate::ui::pages::watchlist::{fate_of, listed_since, Whose};
 use crate::ui::Ctx;
@@ -31,7 +31,7 @@ use crate::watchlist::LeftReason;
 use dav_server::body::Body;
 use hyper::{Request, Response, StatusCode};
 use maud::{html, Markup};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
@@ -167,9 +167,49 @@ impl AvailabilityChecks {
     }
 }
 
-/// Whether the library holds a copy of `title`: a counting torrent holds it.
+/// Whether the library holds a copy of `title`, as its card counts one: a counting torrent holds
+/// it, and the copy is available or on its way ([`held_copies`]). A title whose only copies have
+/// left the account is checked as one with no copy.
 async fn in_library(app: &AppState, title: &(MediaType, u64)) -> bool {
-    !keeping::holders(&app.store.all_torrents().await, title).is_empty()
+    let present: HashSet<String> = app
+        .store
+        .load_all_infos()
+        .await
+        .values()
+        .map(|info| info.hash.to_ascii_lowercase())
+        .collect();
+    let unfinished = app.engine.unfinished();
+    !held_copies(
+        &app.store.all_torrents().await,
+        title,
+        |hash| unfinished.is_unfinished(hash),
+        |hash| present.contains(hash),
+    )
+    .is_empty()
+}
+
+/// The copies of `title` the counting torrents of `records` hold that are available or on their
+/// way, by lowercased hash, as the title's card counts them ([`copy_standing`]): `unfinished` says
+/// by a copy's hash whether the last listing showed its torrent not complete, and `in_details`
+/// whether its torrent is among the stored details. A copy whose torrent has left the account
+/// ([`CopyStanding::Gone`]) is not among them.
+fn held_copies(
+    records: &[(String, TorrentRecord)],
+    title: &TitleKey,
+    unfinished: impl Fn(&str) -> bool,
+    in_details: impl Fn(&str) -> bool,
+) -> Vec<(String, TitleCopy)> {
+    let kind = MediaKind::from(&title.0);
+    records
+        .iter()
+        .filter_map(|(hash, rec)| {
+            let hash = hash.to_ascii_lowercase();
+            rec.copy_of(kind, title.1).map(|copy| (hash, copy))
+        })
+        .filter(|(hash, copy)| {
+            copy_standing(copy.status, in_details(hash), unfinished(hash)) != CopyStanding::Gone
+        })
+        .collect()
 }
 
 /// What could be fetched for a title, or `None` when the library holds it: such a title is never
@@ -189,6 +229,20 @@ pub(crate) async fn availability(
     if in_library(app, &title).await {
         return None;
     }
+    check_unheld(app, config, checks, title, tmdb_wait).await
+}
+
+/// What could be fetched for `title`, which the caller has found the library holds no copy of, as
+/// [`availability`] answers it: the title's page, which has read what the library holds already,
+/// asks it without reading the library first. A check that waited for another reads it again,
+/// since the title may have come into the library meanwhile, and answers `None` then.
+async fn check_unheld(
+    app: &AppState,
+    config: &Config,
+    checks: &AvailabilityChecks,
+    title: (MediaType, u64),
+    tmdb_wait: Duration,
+) -> Option<Availability> {
     if let Some(answer) = checks.kept(&title) {
         return Some(answer);
     }
@@ -591,20 +645,20 @@ fn arrival(
 /// when it holds none. Each copy is a counting torrent of `records` that holds the title
 /// (`TorrentRecord::copy_of`), and a show copy holds the episodes its record supplies, as the
 /// episode monitor counts them (`tasks::group_owned`). `unfinished` says by a copy's hash whether
-/// the last listing showed its torrent not complete, `progress` gives a copy's download progress
-/// by its hash, and `name_of` names a title as its card does.
+/// the last listing showed its torrent not complete, and `in_details` whether its torrent is among
+/// the stored details: a copy whose torrent has left the account ([`CopyStanding::Gone`]) is not
+/// one the library holds, as its card counts it. `progress` gives a copy's download progress by
+/// its hash, and `name_of` names a title as its card does.
 fn holds_lines(
     records: &[(String, TorrentRecord)],
     title: &TitleKey,
     unfinished: impl Fn(&str) -> bool,
+    in_details: impl Fn(&str) -> bool,
     progress: impl Fn(&str) -> Option<f64>,
     name_of: impl Fn(&TitleKey) -> Option<String>,
 ) -> Option<Vec<String>> {
     let kind = MediaKind::from(&title.0);
-    let owned: Vec<_> = records
-        .iter()
-        .filter_map(|(hash, rec)| rec.copy_of(kind, title.1).map(|copy| (hash.clone(), copy)))
-        .collect();
+    let owned = held_copies(records, title, &unfinished, in_details);
     let groups = group_owned(&owned);
     let group = groups.get(title)?;
     let by_hash: HashMap<String, &TorrentRecord> = records
@@ -692,11 +746,13 @@ async fn show(
     if record.is_none() && card.is_none() {
         return not_found(Some(&ctx.user));
     }
-    // What the fetch engine's last scan saw: the page asks the debrid service nothing.
+    // What the fetch engine's last scan saw, and the stored details the library was read with:
+    // the page asks the debrid service nothing.
     let holds = holds_lines(
         &store.all_torrents().await,
         &title,
         |hash| ctx.app.engine.unfinished().is_unfinished(hash),
+        |hash| library.in_details(hash),
         |hash| ctx.app.engine.download_progress(hash),
         |key| library.name_of(key).map(str::to_string),
     );
@@ -709,12 +765,11 @@ async fn show(
         .is_some_and(|c| c.status == CardStatus::CannotBeFetched);
     let answer = match (&holds, check) {
         (None, true) if !marked => {
-            availability(
+            check_unheld(
                 &ctx.app,
                 &ctx.config,
                 &ctx.checks,
-                title.0.clone(),
-                title.1,
+                title.clone(),
                 ctx.tmdb_wait,
             )
             .await
@@ -1732,6 +1787,14 @@ mod tests {
         for (h, rec) in copies {
             store.put_owned(h, rec).await.unwrap();
         }
+        // The settled show copies are in the account, so they are held (rule 8).
+        for h in [hash(21), hash(22)] {
+            let listed = crate::ui::model::test_support::info(&h, "pack");
+            store
+                .put_infos(vec![(listed.id.clone(), listed)])
+                .await
+                .unwrap();
+        }
         let named_file =
             crate::ui::model::test_support::info(&hash(12), "Alpha.2010.2160p.REMUX.mkv");
         let meta = crate::vfs::MediaMetadata {
@@ -1774,6 +1837,97 @@ mod tests {
             ]
         );
         reads_as_a_page_should(&body);
+    }
+
+    /// Rule 8: a settled copy whose torrent has left the account, no longer among the stored
+    /// details, is not one the library holds, so the page does not list it. With a copy on its way
+    /// beside it, only that copy is listed; with none, the page has nothing the library holds and
+    /// draws the title as one with no copy, waiting to be fetched.
+    #[tokio::test]
+    async fn a_copy_whose_torrent_left_the_account_is_not_said_to_be_held() {
+        let r = rig(Arc::new(MockScraper::default())).await;
+        let store = &r.store;
+        known(store, MediaType::Movie, 1, "Alpha", Some("tt0000001")).await;
+        crate::ui::model::test_support::list(store, &r.sam, MediaType::Movie, 1, false).await;
+        let gone = copy(
+            (MediaType::Movie, 1),
+            OwnedStatus::Verified,
+            Origin::Fetched,
+            Some((2160, 8_000)),
+            vec![],
+        );
+        store.put_owned(hash(11), gone).await.unwrap();
+
+        let (status, body) = r.page("/ui/title/m/1").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.contains("What the library holds"), "{body}");
+        assert!(
+            body.contains(r#"<p class="status">On your list, waiting to be fetched</p>"#),
+            "{body}"
+        );
+
+        let coming = copy(
+            (MediaType::Movie, 1),
+            OwnedStatus::Pending,
+            Origin::Fetched,
+            Some((1080, 3_000)),
+            vec![],
+        );
+        store.put_owned(hash(12), coming).await.unwrap();
+        let (_, body) = r.page("/ui/title/m/1").await;
+        assert_eq!(
+            items(&body, "holds"),
+            vec!["Film · 1080p WEB · being fetched"]
+        );
+        assert!(
+            body.contains(r#"<p class="status">On your list, being fetched</p>"#),
+            "{body}"
+        );
+        reads_as_a_page_should(&body);
+    }
+
+    /// A title whose only copy has left the account counts as one with no copy for what could be
+    /// fetched too, as its card counts it: the page links to its check and loads it, `?check=1`
+    /// checks it, and the fragment route answers it.
+    #[tokio::test]
+    async fn a_title_whose_only_copy_left_the_account_is_checked_for_what_could_be_fetched() {
+        let scraper = Arc::new(MockScraper {
+            candidates: vec![remux_2160()],
+            ..Default::default()
+        });
+        let r = rig(scraper.clone()).await;
+        let store = &r.store;
+        known(store, MediaType::Movie, 1, "Alpha", Some("tt0000001")).await;
+        crate::ui::model::test_support::list(store, &r.sam, MediaType::Movie, 1, false).await;
+        store
+            .put_owned(hash(11), record(MediaType::Movie, 1, OwnedStatus::Verified))
+            .await
+            .unwrap();
+
+        let (status, body) = r.page("/ui/title/m/1").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            body.contains(r#"<p class="status">On your list, waiting to be fetched</p>"#),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#"data-availability="/ui/title/m/1/availability""#),
+            "{body}"
+        );
+        assert!(body.contains(r#"href="/ui/title/m/1?check=1""#), "{body}");
+        assert_eq!(scraper.call_count(), 0, "the page itself checks nothing");
+
+        let (status, body) = r.page("/ui/title/m/1?check=1").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            body.contains(r#"<p class="availability">Available now, up to 4K Remux</p>"#),
+            "{body}"
+        );
+        assert_eq!(scraper.call_count(), 1);
+        reads_as_a_page_should(&body);
+
+        let resp = r.get_as(&r.token, "/ui/title/m/1/availability").await;
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 
     /// A copy's line ends "being fetched" while its record is `Pending`, with how far its download

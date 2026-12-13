@@ -218,7 +218,7 @@ Once a torrent's deletes have succeeded, one write records its hash in `removed_
 The account mirror refuses a removed hash in a listing fetched before the removal or up to 10 minutes after it (`listing_at <= removed_at + MIRROR_REMOVAL_LAG_SECS`), since the provider's listing can lag a delete.
 A copy the user adds back is therefore adopted at most that much later, goes on the designated user's list and is not removed again.
 
-While a title is leaving nothing new is fetched for it: the upgrade pass leaves it out, and when `observe` reaps a dead or rejected copy of it no replacement is searched for (`docs/modules/upgrade.md`, `docs/modules/acquire.md`).
+While a title is leaving nothing new is fetched for it: the upgrade pass leaves it out, and when `observe` reaps a dead, stuck or rejected copy of it no replacement is searched for (`docs/modules/upgrade.md`, `docs/modules/acquire.md`).
 The upgrade pass also fetches nothing while the leaving times cannot be read.
 The reap reads only its own title's leaving time, and when that cannot be read it still replaces the copy of a title some user lists; it fetches nothing for a title nobody lists, or when the lists cannot be read either.
 While a leaving time cannot be read the reconcile job fetches nothing, since its list rules fail first, but the episode monitor, which plans without consulting the leaving times, still fetches a listed show's missing episodes.
@@ -419,7 +419,7 @@ The `trakt_tokens` and `wanted` tables a Trakt setup filled are gone: the step t
 |---|---|
 | `users` | `UserRecord`s by user id |
 | `sessions` | `SessionRecord`s by token |
-| `ui_settings` | the setup draft, the designated user and the webhook secret |
+| `ui_settings` | the setup draft, the designated user, the webhook secret and the `stall_timeout_raised` row |
 | `watchlist` | `ListEntry`s, keyed by user, media type and TMDB id |
 | `list_left` | a `LeftRecord` for each entry that left, keyed the same way |
 | `leaving` | the time a title's last entry left, while nobody lists it |

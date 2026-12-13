@@ -45,14 +45,17 @@ The scripts that keep several worktrees from starving the browser suite are in `
 ## Decisions the spec left to the builder
 
 1. The address's parameter is `show`, as on the Library page: `/ui/watchlist?show=fetching`, `waiting`, `not-found`, `cannot-fetch`. Any other value, or none, shows the whole list.
-2. The sentences of an empty filter: "Nothing on your list is being fetched.", "Nothing on your list is waiting to be fetched.", "DMM has found everything on your list that it searched for." and "DMM can fetch everything on your list.", each followed by the link "Show the whole list."
+2. The sentences of an empty filter: "Nothing on your list is being fetched.", "Nothing on your list is waiting to be fetched.", "DMM has found everything on your list that it searched for." and "Nothing on your list has incomplete details.", each followed by the link "Show the whole list."
+   The last was "DMM can fetch everything on your list." until the review of the whole branch, which found it claimed more than DMM knows.
 3. The tables are `episode_plans`, keyed by the show's TMDB id in decimal with a JSON `EpisodePlan` as its value, and `stuck_since`, keyed by the torrent's hash in lower case with a JSON `StuckSince`. The schema's version does not change.
 4. A torrent is complete when its status is `"downloaded"`, the test the scan already uses.
 5. `Unfinished` belongs to the fetch engine, which makes it in `AcquisitionEngine::new` and gives it out by `unfinished()`, so no caller of `new` changes. The scan notes each listing in it before `observe` runs, and writes the changes it returns to the table. `forget_account` empties it, and the account change empties the table.
 6. Times are unix seconds handed in by the caller, so a test needs no waiting, and a test of `observe` sets a torrent's time with `restore`.
-7. The one raise of rule 4 is remembered by a row `stall_timeout_raised` in the `ui_settings` table. `settings::load_or_seed` writes it when it seeds a new record, so a value the environment seeded stays; for a record that was there without it, it raises a stored 1800 to 86 400, saves, and writes the row.
+7. The one raise of rule 4 is remembered by a row `stall_timeout_raised` in the `ui_settings` table. `settings::load_or_seed` writes it when it seeds a new record, so a value the environment seeded stays; for a record that was there without it, it raises a stored value below 86 400 to 86 400, saves, logs the old value and the new one at warn, and writes the row (`raised`, or `kept` for a value of 86 400 or more).
+   Until the review of the whole branch it raised a stored 1800 alone.
 8. The Settings page's hint for the stall timeout becomes these two strings, which the page joins into one paragraph: "How long a copy may go with nothing of it arriving at the debrid service. A copy that is still arriving, however slowly, is left alone. When the time passes, the copy is deleted and another release is fetched in its place." and "No other release is fetched for a title that is leaving the library, or before first-start setup is finished. A copy stays when its title's details are incomplete, and a copy that was ready to watch stays until first-start setup is finished."
    The controller made the hint name the two cases in which the copy stays during Task 5, after the first version left them out.
+   After the review of the whole branch, the first string became the one the other fields that can delete use (rule 10 of the Settings design): "A change can bring a deletion forward. The stall timeout is how long a copy may go with nothing of it arriving at the debrid service. A copy that is still arriving, however slowly, is left alone. When the time passes, the copy is deleted and another release is fetched in its place. A copy added at the debrid service can be deleted too. Shortening it brings forward the deletion of every copy of which nothing is arriving."
 9. The line of rule 14 takes the place of a title's state words, so every rule that joins those words to whose list the title is on applies to it unchanged.
 10. A filter says its count after its name, "Fetching 2", as plain text inside the link.
 
@@ -134,7 +137,7 @@ The scripts that keep several worktrees from starving the browser suite are in `
 - Modify: `src/config.rs` (`STALL_TIMEOUT_SECS`), `src/settings.rs` (`load_or_seed`, and the tests that state the default), `src/ui/pages/settings.rs` (the field's hint), `docs/configuration.md`, `README.md` (the settings table), `docs/modules/config.md`, `docs/modules/settings.md`, `docs/clickthrough.md` (generated, if the hint is in it)
 
 **Interfaces:**
-- Produces: `config::STALL_TIMEOUT_SECS.default == 86_400` (the minimum stays 60); the `ui_settings` row `stall_timeout_raised` (decision 7).
+- Produces: `config::STALL_TIMEOUT_SECS.default == 86_400` (the minimum stays 60, and became 3600 after the review of the whole branch); the `ui_settings` row `stall_timeout_raised` (decision 7).
 
 - [ ] **Step 1: Tests in `settings.rs`.**
   - `a_new_database_seeds_24_hours`: no environment value gives `stall_timeout_secs == 86_400`, and the row `stall_timeout_raised` is written.

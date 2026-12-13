@@ -185,14 +185,17 @@ The first start writes the record whatever it lacks, so after a start that lacke
   It fetches the aired episodes of listed shows and takes a finished show off the lists of the users who finished it.
 - `JELLYFIN_SYNC_INTERVAL_SECS` (default `300`, minimum `60`) — how often the Jellyfin sync runs.
   While events from Jellyfin's Webhook plugin arrive, the job still wakes this often but does its full read once an hour (`scheduler.md`).
-- `STALL_TIMEOUT_SECS` (default: 86400, which is 24 hours, minimum: 60) — how long, in seconds, a copy may go with nothing of it arriving at the debrid service, whether DMM fetched it or it was added directly.
+- `STALL_TIMEOUT_SECS` (default: 86400, which is 24 hours, minimum: 3600) — how long, in seconds, a copy may go with nothing of it arriving at the debrid service, whether DMM fetched it or it was added directly.
+  The floor is an hour, so a copy is stuck for an hour at least before it counts; a lower value in the environment is raised to it, and the Settings page refuses one.
   When the time passes, DMM deletes the copy and fetches another release in its place.
+  Shortening it brings forward the deletion of every copy of which nothing is arriving.
   It fetches no other release for a title that is leaving the library, or before first-start setup is finished.
   A copy stays when its title's details are incomplete, for want of the IMDB id a search needs, and a checked copy (`Verified`, ready to watch) stays until first-start setup is finished, as a dead one does (`docs/modules/acquire.md`).
-  A copy that is still arriving, however slowly, is left alone.
-  The default was 1800 before the build of 12 December 2026.
-  A record that holds 1800 is raised to 86400 at the first start of that build, once, and any other stored value stays (`settings::load_or_seed`, `docs/modules/settings.md`).
-  An admin who sets 1800 afterwards keeps it.
+  A copy that is still arriving, however slowly, is left alone: one whose listing shows more arrived than the listing before, or a speed above 0, whatever it says of seeders.
+  A torrent whose status begins with "paused", which only TorBox gives, is never stuck (`docs/modules/unfinished.md`).
+  The default was 1800 before the build of 12 December 2026, when the timeout timed only a copy DMM was still fetching.
+  A record that holds a value below 86400 is raised to 86400 at the first start of that build, once, with a warning in the log that names the old value, and a stored value of 86400 or more stays (`settings::load_or_seed`, `docs/modules/settings.md`).
+  An admin who sets a lower value afterwards keeps it.
 - `ACQUIRE_DEAD_TIMEOUT_SECS` (default: 600, minimum: 120) — seconds an optimistically-added `Pending` torrent may remain unresolved before `observe` reaps it as dead, blacklists the hash, and re-scrapes.
 - `MAX_ACQUIRE_ATTEMPTS` (default: 5, minimum: 1) — how many failed adds one acquisition pass allows, moving to the next candidate when the add itself fails (an add the provider reports busy, e.g. TorBox at its active-download limit, stops the acquisition instead; see `docs/modules/acquire.md`).
   For a film it also moves on when the added release holds several films while a single-film release is untried, or names no file after the film; such a release is deleted again and spends no attempt.

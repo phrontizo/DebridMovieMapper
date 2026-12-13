@@ -21,6 +21,7 @@ A watch with no activity time is never "started".
 An entry with origin `StartedWatching` counts the plays from its `counts_from` on, so a film the user started and then finishes comes off.
 Any other entry counts only the plays at or after both its `added_at` and its `counts_from`, so a film added after it was played stays when a later reading stores that play.
 `show_finished` needs an `Ended` show, a complete aired set with at least one regular episode, and every aired regular episode watched.
+The episode monitor gives it `AiredEpisodes::complete`, which a season TMDB answers 404 for leaves false, so such a season never makes a user count as finished, though the monitor's plan counts it as holding no aired episode (`docs/modules/tasks.md`).
 Specials are ignored.
 `show_probably_finished` is the estimate used when an entry is created.
 It is true when the show has ended, TMDB lists a non-zero `episode_count`, and at least that many regular episodes are watched with no `counts_from`.

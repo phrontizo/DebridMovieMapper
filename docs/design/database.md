@@ -27,7 +27,7 @@ Authoritative tables hold what exists nowhere else:
 - `users` holds the accounts.
 - `watchlist`, `list_left` and `leaving` hold who lists what, what left each list and when each unlisted title started leaving.
 - `watch_state` holds what each user has watched, which Jellyfin stops reporting once a title leaves the library.
-- `ui_settings` holds the settings record, the setup draft, the designated user and the webhook secret, and the `meta` table holds the time setup finished.
+- `ui_settings` holds the settings record, the setup draft, the designated user, the webhook secret and the `stall_timeout_raised` row, which records the stall timeout's one raise (`docs/modules/settings.md`), and the `meta` table holds the time setup finished.
   The settings record holds every setting but the six that stay in the environment, so losing it loses them (`docs/modules/settings.md`).
   It is stored as text, not encrypted (rule 29 of the settings design), so `metadata.db` and every copy or backup of it carry the provider token, the TMDB key, the Jellyfin key, the release search address, which can hold the provider token, and the proxy address, which can hold a user name and a password.
   The copy the v9 to v10 step saves carries them too.
@@ -103,7 +103,7 @@ A `selection` row that does not decode is left as it is and logged the same way.
 
 ## Stored types and the schema version
 
-The rule below covers the rows stored as JSON records: the torrent's record of `torrents.rs`, those of the record types in `store.rs`, `watchlist.rs`, `users.rs`, `watch_state.rs` and `titles.rs`, the setup draft (`setup.rs`, under a `ui_settings` key), the settings record (`settings.rs`, under another), the state of an account move (`account_move.rs`, under a third), and the `torrent_infos` rows, each a `TorrentInfo` (`rd_client.rs`).
+The rule below covers the rows stored as JSON records: the torrent's record of `torrents.rs`, those of the record types in `store.rs`, `watchlist.rs`, `users.rs`, `watch_state.rs` and `titles.rs`, the setup draft (`setup.rs`, under a `ui_settings` key), the settings record (`settings.rs`, under another), the state of an account move (`account_move.rs`, under a third), the `torrent_infos` rows, each a `TorrentInfo` (`rd_client.rs`), and the `stuck_since` rows, each an `unfinished::StuckSince`.
 Every field of the settings record has a default and it holds no enum, so a new setting is a new field and needs no version step.
 `leaving`, `removed_hashes`, `upgrade_checks` and `meta` hold integers, and the other `ui_settings` values are plain strings, so it does not reach them.
 A new enum variant, or a new field without `#[serde(default)]`, in a stored type raises the schema version, as the comment above the stored types in `store.rs` says.

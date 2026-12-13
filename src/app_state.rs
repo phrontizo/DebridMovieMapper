@@ -940,6 +940,7 @@ mod tests {
         let stuck = StuckSince {
             since: 1000,
             progress: 40.0,
+            torrent_id: "tabc".into(),
         };
         store
             .apply_stuck_changes(vec![StuckChange::Put("abc".into(), stuck)])

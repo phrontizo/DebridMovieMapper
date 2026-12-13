@@ -75,12 +75,15 @@ pub struct Torrent {
     pub links: Vec<String>,
     pub ended: Option<String>,
     /// How many seeders the debrid service reports for an unfinished torrent; `None` when the
-    /// listing gives no figure (Real-Debrid gives it only while a torrent downloads).
-    #[serde(default)]
+    /// listing gives no usable figure (Real-Debrid gives it only in some states, such as
+    /// `downloading` and `magnet_conversion`). Read leniently, so an odd value never fails the
+    /// decode of the whole listing.
+    #[serde(default, deserialize_with = "crate::torbox_client::lenient_count")]
     pub seeders: Option<u64>,
     /// The speed, in bytes a second, at which the debrid service reports an unfinished torrent
-    /// arriving; `None` when the listing gives no figure.
-    #[serde(default)]
+    /// arriving; `None` when the listing gives no usable figure (Real-Debrid gives it only in some
+    /// states, such as `downloading`, `compressing` and `uploading`). Read as leniently.
+    #[serde(default, deserialize_with = "crate::torbox_client::lenient_count")]
     pub speed: Option<u64>,
 }
 
@@ -2186,6 +2189,31 @@ mod tests {
         let torrent: Torrent = serde_json::from_str(json).unwrap();
         assert_eq!(torrent.seeders, None);
         assert_eq!(torrent.speed, None);
+    }
+
+    /// A seeder count or a speed that is not a whole number above or at 0 never fails the decode
+    /// of the listing it is in: a negative value or null reads as no figure, a fraction is rounded
+    /// up so a speed above 0 stays above 0, and a number sent as a string keeps its value.
+    #[test]
+    fn odd_seeders_and_speeds_never_fail_the_listing() {
+        for (value, figure) in [
+            ("-1", None),
+            ("null", None),
+            ("0.25", Some(1)),
+            ("2.0", Some(2)),
+            (r#""1200""#, Some(1200)),
+            (r#""fast""#, None),
+        ] {
+            let json = format!(
+                r#"[{{"id":"a","status":"downloading","seeders":{value},"speed":{value}}},
+                    {{"id":"b","status":"downloaded"}}]"#
+            );
+            let listing: Vec<Torrent> =
+                serde_json::from_str(&json).unwrap_or_else(|e| panic!("{value}: {e}"));
+            assert_eq!(listing.len(), 2, "{value}");
+            assert_eq!(listing[0].seeders, figure, "{value}");
+            assert_eq!(listing[0].speed, figure, "{value}");
+        }
     }
 
     #[test]

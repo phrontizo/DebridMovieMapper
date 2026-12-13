@@ -230,15 +230,20 @@ Before it plans, it takes the show off the list of each lister who has finished 
 That needs a complete aired set and a show that has ended, by the status `titles::ensure_title` returns.
 The monitor asks for the status only when some lister would have finished the show were it ended.
 An incomplete aired set, an unknown status or a show that has not ended takes no entry off.
+A season the show names that TMDB answers 404 for leaves the set incomplete here, so a user who has watched every season TMDB serves is not taken off the list on it: the 404 may come from stale details or clear later, and the entry's removal would lead to the show's copies being removed (`the_monitor_leaves_the_list_alone_when_the_aired_set_is_incomplete`, `a_season_tmdb_answers_404_for_takes_nobody_off_the_list`).
 An entry made because the user started watching has no `counts_from`, so it comes off like any other once the show has ended and every aired regular episode is watched.
 Each entry leaves through a `ListChange::RemoveFinished` naming the `added_at` and `counts_from` of the entry the monitor read at the start of its run, so the store leaves an entry the user changed during the run, by marking it "keep forever" or by removing and adding it again.
 `Store::apply_list_changes` writes the left record with `LeftReason::Finished` and starts the show's leaving time when no lister is left.
 The episodes it then fetches are worked out from the listers left, and a show with no lister left is not fetched.
 The monitor only changes lists: removing library content is `reconcile_wanted`'s, once the removal delay has passed.
 An aired set left incomplete by a failed TMDB lookup only fetches the episodes it holds.
+`aired_episodes` leaves the set incomplete (`AiredEpisodes::complete` false) when any lookup fails, a season TMDB answers 404 for included, and notes such a season in `absent_seasons`.
+For the plan alone, a 404 season holds no aired episode: `complete_for_the_plan` is true when every other lookup was read, so a show whose details name a season TMDB never serves still has its plan written (`a_season_tmdb_does_not_have_leaves_the_plan_to_be_written`, `a_season_tmdb_answers_404_for_still_lets_the_plan_be_written`).
+Nothing else reads `complete_for_the_plan`: whether a user has finished the show, and the upgrade engine's season consolidation, read `complete`.
+A lookup that fails in another way, a rejected key, a 429, a 5xx or no answer, leaves both false.
 The monitor stores its plan for each show in the `episode_plans` table (rule 9 of the fetch states design, `docs/superpowers/specs/2026-12-12-watchlist-fetch-states-design.md`).
 Once it has read the lists, it removes the plan of every show on no list (`Store::keep_episode_plans`).
-For each show it reaches with a complete aired set, it stores the episodes `plan_episode_actions` planned, stamped with the run's `now`, including those the budget or the pacer leave for a later run; a show it planned nothing for loses its plan.
+For each show it reaches with an aired set complete for the plan, it stores the episodes `plan_episode_actions` planned, stamped with the run's `now`, including those the budget or the pacer leave for a later run; a show it planned nothing for loses its plan.
 That includes the shows after an add found the provider busy: the run adds nothing more, but it still reaches and plans them (`a_busy_provider_still_records_the_plans_of_the_shows_after_it`).
 A show with an incomplete aired set keeps the plan it had, and so does a show that waits for an account move, and every show a run does not reach because a switch to another account stopped it (`a_run_that_ends_early_leaves_the_other_shows_plans`).
 A show whose last lister finished it during the run keeps its plan until the next run removes it with the other shows on no list.

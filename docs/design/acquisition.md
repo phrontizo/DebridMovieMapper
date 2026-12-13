@@ -23,8 +23,9 @@ The title a fetched torrent's record was fetched for (`TorrentRecord::fetched_fo
 `observe` (every scan tick, no scraping) is the resolver: once files appear, the deferred gates run; on pass it marks `Verified`, records `provides` (which `(season, episode)` pairs the hash supplies) and a `quality` summary, and writes `selection` entries; on fail it blacklists the hash and re-scrapes for the next-best candidate.
 Genuinely-dead torrents (provider error status, or no resolution after `ACQUIRE_DEAD_TIMEOUT_SECS`) are reaped and re-scraped.
 
-**Stuck copies** (rules 1 to 6 of `docs/superpowers/specs/2026-12-12-watchlist-fetch-states-design.md`): a torrent that is not complete is stuck while the listings show nothing more of it arriving and do not give seeders and a speed both above 0.
-TorBox gives both figures for every torrent and Real-Debrid only while one downloads, so a torrent without them is judged by its progress alone.
+**Stuck copies** (rules 1 to 6 of `docs/superpowers/specs/2026-12-12-watchlist-fetch-states-design.md`): a torrent that is not complete is stuck while the listings show nothing more of it arriving and do not give a speed above 0, whatever they give of seeders, unless its status begins with "paused".
+TorBox gives a speed for every torrent and Real-Debrid only in some states, so a torrent without one is judged by its progress alone.
+A listing that shows less arrived than before, or the hash under another id, starts the run afresh.
 It has been stuck since the first listing of its present unbroken run of stuck listings; a listing that shows it moving ends the run, and one that shows it complete, or does not show it, forgets it.
 The scan notes each listing it trusts (`unfinished.rs`) and stores the start of each run, with how much had arrived, in the `stuck_since` table.
 So the time survives a restart, unless more of the torrent arrived while DMM was not running, which starts it again.

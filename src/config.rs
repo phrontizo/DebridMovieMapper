@@ -23,12 +23,15 @@ pub(crate) const SCAN_INTERVAL_SECS: Limits<u64> = Limits {
     min: 10,
     max: None,
 };
-/// `STALL_TIMEOUT_SECS`. 0 would declare every Pending torrent stalled at once. The default is 24
-/// hours, since a seeder may be switched off overnight. It used to be 1800, and
-/// `settings::load_or_seed` raises a stored 1800 to this default once.
+/// `STALL_TIMEOUT_SECS`: how long a torrent with a record, whether DMM fetched it or it was added at
+/// the debrid service, may go with nothing of it arriving before `observe` replaces it. The
+/// default is 24 hours, since a seeder may be switched off overnight, and the floor an hour, so a
+/// copy is stuck for an hour at least before it counts. It used to time only a `Pending` torrent,
+/// with a default of 1800, and `settings::load_or_seed` raises a stored value below 24 hours to
+/// this default once.
 pub(crate) const STALL_TIMEOUT_SECS: Limits<u64> = Limits {
     default: 86_400,
-    min: 60,
+    min: 3600,
     max: None,
 };
 /// `MAX_ACQUIRE_ATTEMPTS`. 0 would make the engine never retry.
@@ -755,9 +758,10 @@ impl AcquisitionConfig {
                 prefer_hevc: Self::parse_bool(prefer_hevc, "PREFER_HEVC", true),
                 prefer_hdr: Self::parse_bool(prefer_hdr, "PREFER_HDR", false),
             },
-            // Clamp to a sane floor: STALL_TIMEOUT_SECS=0 would declare every Pending torrent
-            // stalled instantly, and MAX_ACQUIRE_ATTEMPTS=0 would make the engine never retry —
-            // both footguns, consistent with the other interval knobs which all clamp.
+            // Clamp to a sane floor: a STALL_TIMEOUT_SECS under an hour would replace a copy,
+            // settled or added at the debrid service, after a short pause in its arrival, and
+            // MAX_ACQUIRE_ATTEMPTS=0 would make the engine never retry — both footguns,
+            // consistent with the other interval knobs which all clamp.
             stall_timeout_secs: parse_num(
                 stall_timeout_secs,
                 "STALL_TIMEOUT_SECS",
@@ -1611,7 +1615,7 @@ mod tests {
             Some("eng".into()),
             Some("false".into()),
             Some("true".into()),
-            Some("600".into()),
+            Some("7200".into()),
             Some("3".into()),
         );
         assert_eq!(a.prefs.max_resolution, MaxResolution::P2160);
@@ -1619,7 +1623,7 @@ mod tests {
         assert_eq!(a.prefs.subtitle, SubReq::Lang("eng".into()));
         assert!(!a.prefs.prefer_hevc);
         assert!(a.prefs.prefer_hdr);
-        assert_eq!(a.stall_timeout_secs, 600);
+        assert_eq!(a.stall_timeout_secs, 7200);
         assert_eq!(a.max_acquire_attempts, 3);
     }
 
@@ -1642,18 +1646,22 @@ mod tests {
     #[test]
     fn acquisition_clamps_zero_footguns() {
         // STALL_TIMEOUT_SECS=0 (instant-stall) and MAX_ACQUIRE_ATTEMPTS=0 (never retry) are
-        // nonsensical — clamp them to sane floors instead of accepting the footgun.
-        let a = AcquisitionConfig::from_parts(
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some("0".into()),
-            Some("0".into()),
-        );
-        assert_eq!(a.stall_timeout_secs, 60);
-        assert_eq!(a.max_acquire_attempts, 1);
+        // nonsensical — clamp them to sane floors instead of accepting the footgun. A copy must be
+        // stuck for an hour at least before it is replaced, so 1800, the old default, is raised
+        // to the floor too.
+        for stall in ["0", "1800"] {
+            let a = AcquisitionConfig::from_parts(
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(stall.into()),
+                Some("0".into()),
+            );
+            assert_eq!(a.stall_timeout_secs, 3600, "{stall}");
+            assert_eq!(a.max_acquire_attempts, 1);
+        }
     }
 
     #[test]

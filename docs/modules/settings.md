@@ -42,15 +42,16 @@ The cause is the store's own (such as "ui_settings row settings does not decode"
 When the seed cannot be written, `load_or_seed` stops the start with "The settings could not be written to the database (cause). Nothing was stored, so the next start reads them from the environment again; check that the database file can be written and that its disk has space." (`a_seed_that_cannot_be_written_is_reported_as_such`).
 An environment the seed refuses is the seed's `AppError::Config`, which `main` prints as a `Configuration error`.
 
-The stall timeout's default became 86 400 seconds, 24 hours, with the build of 12 December 2026, and a record stored before then holds the old default, 1800, as its value.
-`load_or_seed` raises that value once (rule 4 of `docs/superpowers/specs/2026-12-12-watchlist-fetch-states-design.md`), and the `ui_settings` row `STALL_TIMEOUT_RAISED_KEY` (`"stall_timeout_raised"`) records that it has.
-A stored record with no such row has a `stall_timeout_secs` of 1800 raised to 86 400 and saved; any other value stays, and the row is written after the record (`a_stored_1800_is_raised_once`, `any_other_stored_value_stays`).
-With the row there, the record is returned as it is stored, so an admin who sets 1800 again keeps it (`a_1800_chosen_after_the_raise_stays`).
-A seed writes the row before the record, so a value the environment seeded, 1800 included, is never raised (`a_value_the_environment_seeds_stays`), and a start that stops between the two writes seeds again.
+The stall timeout's default became 86 400 seconds, 24 hours, with the build of 12 December 2026, and the timeout came to time every copy with a record, one that was ready to watch and one added directly among them, where it had timed only DMM's own fetches.
+A record stored before then holds a value chosen under the old meaning: the old default, 1800, or one an admin set.
+`load_or_seed` raises a value below 86 400 once (rule 4 of `docs/superpowers/specs/2026-12-12-watchlist-fetch-states-design.md`), and the `ui_settings` row `STALL_TIMEOUT_RAISED_KEY` (`"stall_timeout_raised"`) records that it has.
+A stored record with no such row has a `stall_timeout_secs` below 86 400 raised to 86 400 and saved; a value of 86 400 or more stays, and the row is written after the record (`a_stored_value_below_24_hours_is_raised_once`, `a_stored_value_of_24_hours_or_more_stays`).
+With the row there, the record is returned as it is stored, so a value an admin sets afterwards is kept, whatever it is (`a_value_chosen_after_the_raise_stays`).
+A seed writes the row before the record, so a value the environment seeded is never raised (`a_value_the_environment_seeds_stays`), and a start that stops between the two writes seeds again.
 A start that stops after the raise's save and before the row finds 86 400 stored next time, and writes only the row (`a_row_that_cannot_be_written_after_the_raise_stops_the_start_and_is_written_next`).
 The row's value says what happened: `seeded`, `raised` or `kept`.
-A raise logs at info that the stall timeout was 1800 seconds and is now 86 400.
-When the row cannot be read, the start stops with the error of a record that cannot be read and writes nothing, so a later start that can read it raises a stored 1800 then (`a_row_that_cannot_be_read_stops_the_start_and_changes_nothing`).
+A raise logs once at warn the old value and the new one, why it was raised, and that the Settings page can set another.
+When the row cannot be read, the start stops with the error of a record that cannot be read and writes nothing, so a later start that can read it raises the stored value then (`a_row_that_cannot_be_read_stops_the_start_and_changes_nothing`).
 When the raise cannot be written, the start stops with "The stall timeout could not be raised to its new default of 24 hours, because the database could not be written (cause). The next start tries again; check that the database file can be written and that its disk has space." (`a_raise_that_cannot_be_written_stops_the_start_and_is_tried_again`).
 
 `env_set(lookup)` lists the moved variables set to something other than blank, in the order of `MOVED`.
