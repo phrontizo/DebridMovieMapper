@@ -1,7 +1,7 @@
 // Every page of the scenarios, one after another in one tab: the sign-in page signed out, every
 // page of the household as its admin, the page an unknown address answers, the two confirmation
 // pages, the users page of the household with Jellyfin, the Settings page after a finished move,
-// the three pages a member sees differently,
+// the three pages a member sees differently, the member's change of a title on her own list,
 // every setup screen of a fresh setup scenario, and setup's library step while the first read of
 // the library runs. The specs that measure the whole UI, the screenshots and the walk that presses
 // every control use it.
@@ -61,6 +61,12 @@ export const STOPS = [
   // item's copy's page.
   stop('library-member', 'household', 'member', go('/ui/library')),
   stop('title-listed-member', 'household', 'member', go((s) => s.titles.listed.path)),
+  // A title on the member's own list that she has started, which she may say is something else:
+  // her show's page with its two links, the episodes of it she started, and the screen that
+  // confirms her film is Harbour Master.
+  stop('title-correctable-member', 'household', 'member', go((s) => s.own_changes.show.path)),
+  stop('title-started-member', 'household', 'member', go((s) => `${s.own_changes.show.path}/started`)),
+  stop('title-change-confirm-member', 'household', 'member', go((s) => `${s.own_changes.film.path}/change?to=m.301`)),
   // Each setup screen is walked to from the first, or from the screen before it.
   ...SETUP_SCREENS.map(([name]) =>
     stop(name, 'setup', null, (page, s, after) => walkSetup(page, s, async () => {}, name, after)),

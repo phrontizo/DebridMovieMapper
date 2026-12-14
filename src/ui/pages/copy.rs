@@ -10,6 +10,7 @@
 //! of a correction. Each confirming form carries the fingerprint of the plan it was drawn from
 //! (`correcting::Plan::fingerprint`), and a change answers 303 to the copy's page with a notice.
 
+use super::steps::{Confirm, Steps, Words};
 use super::{form_error, home_link, message, not_found};
 use crate::correcting::{self, Plan, Refused, Subject, Target};
 use crate::corrections::{by_listed_path, Correction};
@@ -24,10 +25,6 @@ use crate::ui::http::{
     page, read_form, redirect, title_of_value, title_value, Form, MAX_FORM_BYTES,
 };
 use crate::ui::model::{in_a_sentence, possessives, short_date, UNKNOWN_TITLE};
-use crate::ui::title_search::{
-    find_by_imdb, imdb_number, query_of, read_searches, searches_of, store_stubs, year_of, Hit,
-    HINT, NO_MATCH, NO_MATCH_WITH_YEAR, NO_NUMBER_MATCH, SEARCHING, UNAVAILABLE,
-};
 use crate::ui::Ctx;
 use crate::users::{Role, UserRecord};
 use crate::vfs::{is_video_file, parse_se_all, MediaType};
@@ -42,9 +39,9 @@ const COPY: &str = "/ui/copy/";
 
 /// What the button of a search for the right title says while it waits is [`SEARCHING`]; the
 /// season and episode form's says this while the confirming screen reads the show from TMDB.
-const CHECKING: &str = "Checking…";
+pub(super) const CHECKING: &str = "Checking…";
 /// What the confirming buttons say while the change, or the removal, is made.
-const CHANGING: &str = "Changing…";
+pub(super) const CHANGING: &str = "Changing…";
 const REMOVING: &str = "Removing…";
 
 /// The way back from every screen of a change, which changes nothing.
@@ -180,10 +177,10 @@ where
 /// The names of the titles a screen speaks of: each title as the records and corrections it
 /// draws from hold it, with its year.
 #[derive(Default)]
-struct Names(Vec<HeldTitle>);
+pub(super) struct Names(Vec<HeldTitle>);
 
 impl Names {
-    fn add<'a>(&mut self, titles: impl IntoIterator<Item = &'a HeldTitle>) {
+    pub(super) fn add<'a>(&mut self, titles: impl IntoIterator<Item = &'a HeldTitle>) {
         for title in titles {
             if !self
                 .0
@@ -197,7 +194,11 @@ impl Names {
 
     /// The title `title` as a page names it: "Skyfall (2012)", or the name `name_of` gives, or
     /// [`UNKNOWN_TITLE`], never its TMDB number.
-    fn of(&self, title: TitleRef, name_of: &dyn Fn(&(MediaType, u64)) -> Option<String>) -> String {
+    pub(super) fn of(
+        &self,
+        title: TitleRef,
+        name_of: &dyn Fn(&(MediaType, u64)) -> Option<String>,
+    ) -> String {
         self.0
             .iter()
             .find(|t| t.kind == title.kind && t.tmdb_id == title.tmdb_id)
@@ -208,7 +209,7 @@ impl Names {
 }
 
 /// A stored title record's name with its year, when known; none for a record with no name.
-fn record_name(record: &TitleRecord) -> Option<String> {
+pub(super) fn record_name(record: &TitleRecord) -> Option<String> {
     let name = record.title.trim();
     match &record.year {
         _ if name.is_empty() => None,
@@ -249,7 +250,7 @@ fn placed_title(placement: &Placement) -> Option<TitleRef> {
 }
 
 /// An episode as the pages write one: S01E02.
-fn code((season, episode): (u32, u32)) -> String {
+pub(super) fn code((season, episode): (u32, u32)) -> String {
     format!("S{season:02}E{episode:02}")
 }
 
@@ -272,7 +273,7 @@ fn codes(episodes: &[(u32, u32)]) -> String {
 
 /// What one file is, as a noun phrase: "the film Skyfall (2012)", "S01E02 of Breaking Bad
 /// (2008)", "a file beside Skyfall (2012)" or "not a film or an episode".
-fn what(placement: &Placement, name: &dyn Fn(TitleRef) -> String) -> String {
+pub(super) fn what(placement: &Placement, name: &dyn Fn(TitleRef) -> String) -> String {
     match placement {
         Placement::Film { tmdb_id } => format!("the film {}", name(film(*tmdb_id))),
         Placement::Episodes { tmdb_id, episodes } => {
@@ -420,6 +421,18 @@ pub(crate) fn sentences(
     users: &HashMap<String, UserRecord>,
     name_of: &dyn Fn(&(MediaType, u64)) -> Option<String>,
 ) -> Vec<String> {
+    sentences_for(plan, users, name_of, None)
+}
+
+/// [`sentences`], told to the user whose id is `viewer`: their list is "your list", as the other
+/// pages name it ("your list and Jo's", "your list and on James's and Jo's"), and their play "your
+/// play".
+pub(crate) fn sentences_for(
+    plan: &Plan,
+    users: &HashMap<String, UserRecord>,
+    name_of: &dyn Fn(&(MediaType, u64)) -> Option<String>,
+    viewer: Option<&str>,
+) -> Vec<String> {
     let mut names = Names::default();
     names.add(plan.to.iter().chain(&plan.from));
     for copy in &plan.copies {
@@ -494,12 +507,29 @@ pub(crate) fn sentences(
         lists
             .entry((on, key_name(media_type, id)))
             .or_default()
-            .push(user(user_id));
+            .push(user_id.clone());
     }
-    for ((on, title), whose) in lists {
-        let lists = if whose.len() == 1 { "list" } else { "lists" };
+    for ((on, title), ids) in lists {
         let goes = if on { "goes on" } else { "comes off" };
-        said.push(format!("{title} {goes} {} {lists}.", possessives(&whose)));
+        let yours = viewer.is_some_and(|v| ids.iter().any(|id| id == v));
+        let mut whose: Vec<String> = ids
+            .iter()
+            .filter(|id| !yours || Some(id.as_str()) != viewer)
+            .map(|id| user(id))
+            .collect();
+        // Told to a user, the others' names are in order, as the other pages give them; the
+        // admin's screens keep the plan's order.
+        if viewer.is_some() {
+            whose.sort();
+        }
+        let lists = match (yours, whose.len()) {
+            (true, 0) => "your list".to_string(),
+            (true, 1) => format!("your list and {}", possessives(&whose)),
+            (true, _) => format!("your list and on {}", possessives(&whose)),
+            (false, 1) => format!("{} list", possessives(&whose)),
+            (false, _) => format!("{} lists", possessives(&whose)),
+        };
+        said.push(format!("{title} {goes} {lists}."));
     }
 
     // What DMM fetches again (rule 22).
@@ -521,12 +551,13 @@ pub(crate) fn sentences(
     }
 
     // The plays that move, by user and by the two titles.
-    let mut plays: BTreeMap<(String, String, String), (usize, bool)> = BTreeMap::new();
+    let mut plays: BTreeMap<(String, bool, String, String), (usize, bool)> = BTreeMap::new();
     for moved in &plan.plays {
         let same = moved.from.0 == moved.to.0 && moved.from.1 == moved.to.1;
         let entry = plays
             .entry((
                 user(&moved.user_id),
+                viewer == Some(moved.user_id.as_str()),
                 key_name(&moved.from.0, moved.from.1),
                 key_name(&moved.to.0, moved.to.1),
             ))
@@ -536,7 +567,12 @@ pub(crate) fn sentences(
     if plays.is_empty() {
         said.push("No plays move.".to_string());
     }
-    for ((who, from, to), (count, same)) in plays {
+    for ((name, yours, from, to), (count, same)) in plays {
+        let who = if yours {
+            "Your".to_string()
+        } else {
+            format!("{name}'s")
+        };
         let to = if same {
             if count == 1 {
                 "another episode of it".to_string()
@@ -547,8 +583,8 @@ pub(crate) fn sentences(
             to
         };
         said.push(match count {
-            1 => format!("{who}'s play of {from} moves to {to}."),
-            n => format!("{who}'s plays of {n} episodes of {from} move to {to}."),
+            1 => format!("{who} play of {from} moves to {to}."),
+            n => format!("{who} plays of {n} episodes of {from} move to {to}."),
         });
     }
     said
@@ -638,7 +674,7 @@ fn short(hash: &str) -> &str {
 
 /// The sentence a refusal is drawn with. `Unreadable` is said of a copy whose corrections cannot
 /// be read and of a store read that fails alike (ruling 9).
-fn refusal(refused: Refused) -> &'static str {
+pub(super) fn refusal(refused: Refused) -> &'static str {
     match refused {
         Refused::NoSuchCopy => "DMM cannot change that part of this copy, so nothing was changed.",
         Refused::StillChecking => {
@@ -665,7 +701,7 @@ fn refusal(refused: Refused) -> &'static str {
 
 /// The sentence a refusal is drawn with where no change was sent: a page or a screen loaded.
 /// Nothing was tried, so none says that nothing was changed.
-fn refusal_unsent(refused: Refused) -> &'static str {
+pub(super) fn refusal_unsent(refused: Refused) -> &'static str {
     match refused {
         Refused::NoSuchCopy => "DMM cannot change that part of this copy.",
         Refused::NoSuchEpisode => "TMDB lists no such season or episode of that show.",
@@ -680,7 +716,7 @@ fn refusal_unsent(refused: Refused) -> &'static str {
 }
 
 /// The status a screen drawn with a refusal answers with.
-fn refusal_status(refused: Refused) -> StatusCode {
+pub(super) fn refusal_status(refused: Refused) -> StatusCode {
     match refused {
         Refused::NoSuchCopy => StatusCode::NOT_FOUND,
         Refused::NotAllowed => StatusCode::FORBIDDEN,
@@ -975,14 +1011,14 @@ enum Asked {
 
 /// What a change says the subject is, as an address carries it: `m.<id>`, `s.<id>` or `none`.
 #[derive(Clone, Copy)]
-enum To {
+pub(super) enum To {
     Film(u64),
     Show(u64),
     Nothing,
 }
 
 impl To {
-    fn parse(value: &str) -> Option<To> {
+    pub(super) fn parse(value: &str) -> Option<To> {
         if value == "none" {
             return Some(To::Nothing);
         }
@@ -992,7 +1028,7 @@ impl To {
         })
     }
 
-    fn value(self) -> String {
+    pub(super) fn value(self) -> String {
         match self {
             To::Film(id) => title_value(&MediaType::Movie, id),
             To::Show(id) => title_value(&MediaType::Show, id),
@@ -1050,7 +1086,7 @@ fn subject_fields(asked: Asked) -> (&'static str, String) {
 /// The season, first and last episode a form gives for a show chosen for one file: numbers, the
 /// episodes from 1, the last no earlier than the first, and an empty last the same as the first.
 /// `None` when the form gives no season, `Some(Err)` when what it gives is not that.
-fn episodes_of(form: &Form) -> Option<Result<(u32, u32, u32), ()>> {
+pub(super) fn episodes_of(form: &Form) -> Option<Result<(u32, u32, u32), ()>> {
     let season = form.get("season")?;
     let number = |s: &str| s.trim().parse::<u32>().ok();
     let parsed = (|| {
@@ -1116,60 +1152,32 @@ fn subject_lines(copy: &Held, asked: Asked, names: &Names) -> Result<(String, Ma
     }
 }
 
-/// What the screens of one change are drawn for: the request, the copy, the heading and the lines
-/// that say what is changed.
+/// What a copy's screens say: Task 10's sentences, the way back to the copy, and the sentences of
+/// the confirming screen told as an admin reads them.
+static COPY_WORDS: Words = Words {
+    unsent: refusal_unsent,
+    sent: refusal,
+    status: refusal_status,
+    back: BACK,
+    which: "this file",
+    class: "copy-page",
+    told_to_viewer: false,
+    asker: "A copy's confirming screen",
+    searcher: "A copy's search",
+};
+
+/// What the screens of one change are drawn for: the copy, and the screens' own drawing, the
+/// heading and the lines that say what is changed.
 struct Drawing<'a> {
-    ctx: &'a Ctx,
+    steps: Steps<'a>,
     copy: &'a Held,
-    heading: String,
-    subject: Markup,
-    /// Whether the screen answers a change sent, whose refusals say nothing was changed.
-    sent: bool,
 }
 
-impl Drawing<'_> {
-    /// The sentence of `refused` on this screen.
-    fn say(&self, refused: Refused) -> &'static str {
-        if self.sent {
-            refusal(refused)
-        } else {
-            refusal_unsent(refused)
-        }
-    }
+impl<'a> std::ops::Deref for Drawing<'a> {
+    type Target = Steps<'a>;
 
-    /// A screen of the change, with `body` under its heading and its subject.
-    fn screen(&self, status: StatusCode, body: Markup) -> Response<Body> {
-        page(
-            status,
-            layout(
-                &self.heading,
-                Some(&self.ctx.user),
-                Nav::None,
-                html! {
-                    article.copy-page {
-                        h1 { (self.heading) }
-                        (self.subject)
-                        (body)
-                    }
-                },
-            ),
-        )
-    }
-
-    /// The screen with a refusal in the problem colour and the way back, and no button.
-    fn refused(&self, refused: Refused, sentence: &str) -> Response<Body> {
-        self.screen(
-            refusal_status(refused),
-            html! {
-                p.problem role="alert" { (sentence) }
-                p.alone { a href=(copy_path(&self.copy.hash)) { (BACK) } }
-            },
-        )
-    }
-
-    /// The address the change's forms are sent to: `…/change` or `…/undo`.
-    fn address(&self, step: &str) -> String {
-        format!("{}/{step}", copy_path(&self.copy.hash))
+    fn deref(&self) -> &Steps<'a> {
+        &self.steps
     }
 }
 
@@ -1184,23 +1192,28 @@ async fn drawing<'a>(
     sent: bool,
 ) -> Result<Drawing<'a>, Box<Response<Body>>> {
     let names = names_of(&ctx.app.store, copy).await;
-    let plain = Drawing {
+    let plain = Steps {
         ctx,
-        copy,
+        words: &COPY_WORDS,
+        base: copy_path(&copy.hash),
         heading: heading.unwrap_or("Change what this file is").to_string(),
         subject: html! {},
+        carried: vec![subject_fields(asked)],
         sent,
     };
     if let Err(refused) = changeable(&ctx.app.store, copy).await {
-        return Err(Box::new(plain.refused(refused, plain.say(refused))));
+        return Err(Box::new(plain.refuse(refused)));
     }
     match subject_lines(copy, asked, &names) {
         Ok((own, subject)) => Ok(Drawing {
-            heading: heading.map_or(own, str::to_string),
-            subject,
-            ..plain
+            steps: Steps {
+                heading: heading.map_or(own, str::to_string),
+                subject,
+                ..plain
+            },
+            copy,
         }),
-        Err(refused) => Err(Box::new(plain.refused(refused, plain.say(refused)))),
+        Err(refused) => Err(Box::new(plain.refuse(refused))),
     }
 }
 
@@ -1261,14 +1274,6 @@ fn target_of(asked: Asked, to: To, form: &Form) -> Result<Target, bool> {
 /// The search for the right title, with TMDB's films and shows for `q` when it is given, each a
 /// link that carries the choice. The form is the Search page's, with its one filled button.
 async fn search_screen(d: &Drawing<'_>, asked: Asked, form: &Form) -> Response<Body> {
-    let here = d.address("change");
-    let query = query_of(form.get("q"));
-    let (field, value) = subject_fields(asked);
-    let found = if query.is_empty() {
-        None
-    } else {
-        Some(search(d.ctx, &query).await)
-    };
     // The title a choice would change nothing to: the film the file is shown as, or the title
     // asked about itself. A show the file is an episode of is still a choice, of another episode.
     let now = match asked {
@@ -1278,142 +1283,26 @@ async fn search_screen(d: &Drawing<'_>, asked: Asked, form: &Form) -> Response<B
             _ => None,
         },
     };
-    let results = match &found {
-        None => html! {},
-        Some(Err(())) => html! { p.problem { (UNAVAILABLE) } },
-        Some(Ok((hits, _))) if hits.is_empty() => {
-            html! { p.dim { (search_nothing(d.ctx, &query)) } }
-        }
-        Some(Ok((hits, further))) => html! {
-            ul.picks {
-                @for hit in hits {
-                    @let (to, title) = match hit.key.0 {
-                        MediaType::Movie => (To::Film(hit.key.1), film(hit.key.1)),
-                        MediaType::Show => (To::Show(hit.key.1), series(hit.key.1)),
-                    };
-                    @let words = html! {
-                        (hit.result.title.trim())
-                        @if let Some(year) = year_of(hit.result.release_date.as_deref()) {
-                            " (" (year) ")"
-                        }
-                        @if hit.key.0 == MediaType::Movie { " · Film" } @else { " · Show" }
-                    };
-                    li {
-                        @if now == Some(title) {
-                            (words) " · DMM shows it as this now"
-                        } @else {
-                            a href=(format!("{here}?{field}={value}&to={}", to.value())) data-busy=(CHECKING) {
-                                (words)
-                            }
-                        }
-                    }
-                }
-            }
-            @if *further {
-                p.dim { "Only TMDB's first results are shown. A year after the title narrows the search." }
-            }
-        },
-    };
-    d.screen(
-        StatusCode::OK,
-        html! {
-            form method="get" action=(here) role="search" class="search" data-busy=(SEARCHING) {
-                input type="hidden" name=(field) value=(value);
-                label for="q" { "Search for the film or show it really is" }
-                input #q type="search" name="q" value=(query) maxlength="100" aria-describedby="q-hint" autofocus;
-                button.primary type="submit" { "Search" }
-                p class="hint" id="q-hint" { (HINT) }
-            }
-            (results)
-            p.alone { a href=(copy_path(&d.copy.hash)) { (BACK) } }
-        },
-    )
-}
-
-/// What a search for `query` that found nothing says.
-fn search_nothing(ctx: &Ctx, query: &str) -> &'static str {
-    if imdb_number(query).is_some() {
-        NO_NUMBER_MATCH
-    } else if searches_of(query, ctx.now).len() > 1 {
-        NO_MATCH_WITH_YEAR
-    } else {
-        NO_MATCH
-    }
-}
-
-/// TMDB's films and shows for `query`, as the Search page finds them on its first page, and
-/// whether TMDB has more; `Err` when TMDB gave no answer within the page's bound. The titles found
-/// get a stored record when they have none, so the next screens can name them.
-async fn search(ctx: &Ctx, query: &str) -> Result<(Vec<Hit>, bool), ()> {
-    let tmdb = &ctx.app.tmdb_client;
-    let (hits, further) = if let Some(number) = imdb_number(query) {
-        let hits = find_by_imdb(tmdb, number, ctx.tmdb_wait, "A copy's search").await?;
-        (hits, false)
-    } else {
-        let searches = searches_of(query, ctx.now);
-        let Some(found) = read_searches(tmdb, &searches, 1, ctx.tmdb_wait).await else {
-            return Err(());
-        };
-        (found.hits, found.further)
-    };
-    store_stubs(&ctx.app.store, &hits).await;
-    Ok((hits, further))
+    d.search(form, now).await
 }
 
 /// The season and episode of the show `to` chosen for one file (rule 35), filled in from the
 /// file's name, with what was not a season and episode said in the problem colour when `given`.
 async fn episode_screen(d: &Drawing<'_>, asked: Asked, to: To, given: bool) -> Response<Body> {
-    let To::Show(show) = to else {
-        return not_found(Some(&d.ctx.user));
-    };
-    let here = d.address("change");
-    let (field, value) = subject_fields(asked);
-    let show_name = d
-        .ctx
-        .app
-        .store
-        .get_title(MediaType::Show, show)
-        .await
-        .and_then(|r| record_name(&r))
-        .unwrap_or_else(|| "the show".to_string());
     let codes = asked_file(d.copy, asked)
         .map(|f| parse_se_all(file_name(&f.path)))
         .unwrap_or_default();
-    let (season, episode, last) = match codes.as_slice() {
-        [] => (String::new(), String::new(), String::new()),
+    let filled = match codes.as_slice() {
+        [] => [String::new(), String::new(), String::new()],
         [first, rest @ ..] => {
             let last = rest
                 .last()
                 .filter(|l| l.0 == first.0 && l.1 > first.1)
                 .map_or_else(String::new, |l| l.1.to_string());
-            (first.0.to_string(), first.1.to_string(), last)
+            [first.0.to_string(), first.1.to_string(), last]
         }
     };
-    d.screen(
-        if given {
-            StatusCode::UNPROCESSABLE_ENTITY
-        } else {
-            StatusCode::OK
-        },
-        html! {
-            p { "Which episode of " (show_name) " is this file?" }
-            @if given {
-                p.problem role="alert" { "Give the season and the episode as numbers, the last episode no earlier than the first." }
-            }
-            form.fields method="get" action=(here) data-busy=(CHECKING) {
-                input type="hidden" name=(field) value=(value);
-                input type="hidden" name="to" value=(to.value());
-                label for="season" { "Season" }
-                input #season type="text" inputmode="numeric" name="season" value=(season);
-                label for="episode" { "Episode" }
-                input #episode type="text" inputmode="numeric" name="episode" value=(episode);
-                label for="last" { "Last episode, when the file holds more than one" }
-                input #last type="text" inputmode="numeric" name="last" value=(last);
-                button.primary type="submit" { "Next" }
-            }
-            p.alone { a href=(copy_path(&d.copy.hash)) { (BACK) } }
-        },
-    )
+    d.episode(to, filled, given).await
 }
 
 /// The confirming screen (rule 37): what the change does, in sentences, and a form that carries
@@ -1436,94 +1325,7 @@ async fn confirm_screen(
         d.ctx.tmdb_wait,
     )
     .await;
-    let (field, value) = subject_fields(asked);
-    let mut fields = vec![(field, value), ("to", to.value())];
-    if let Target::Episodes {
-        season,
-        first,
-        last,
-        ..
-    } = target
-    {
-        fields.push(("season", season.to_string()));
-        fields.push(("episode", first.to_string()));
-        fields.push(("last", last.to_string()));
-    }
-    let confirm = Confirm {
-        step: "change",
-        fields,
-        button: "Change it",
-        busy: CHANGING,
-        nothing: [
-            refusal_unsent(Refused::NothingToChange),
-            refusal(Refused::NothingToChange),
-        ],
-    };
-    confirming(d, planned, problem, confirm).await
-}
-
-/// What a confirming form sends and says: the address it is sent to (`change` or `undo`), its
-/// fields, its button's words at rest and while it waits, and what the screen says when the plan
-/// would change nothing: loaded, and after a change sent.
-struct Confirm {
-    step: &'static str,
-    fields: Vec<(&'static str, String)>,
-    button: &'static str,
-    busy: &'static str,
-    nothing: [&'static str; 2],
-}
-
-/// A confirming screen of `planned`, a change or the removal of a correction.
-async fn confirming(
-    d: &Drawing<'_>,
-    planned: Result<Plan, Refused>,
-    problem: Option<Refused>,
-    confirm: Confirm,
-) -> Response<Body> {
-    let plan = match planned {
-        Ok(plan) => plan,
-        Err(Refused::NothingToChange) => {
-            let [unsent, sent] = confirm.nothing;
-            return d.refused(Refused::NothingToChange, if d.sent { sent } else { unsent });
-        }
-        Err(refused) => return d.refused(refused, d.say(refused)),
-    };
-    let drawn = plan.fingerprint();
-    if drawn.is_empty() {
-        return d.refused(Refused::Unsaved, d.say(Refused::Unsaved));
-    }
-    let users: HashMap<String, UserRecord> = match d.ctx.app.store.try_all_users().await {
-        Ok(users) => users.into_iter().map(|u| (u.id.clone(), u)).collect(),
-        Err(e) => {
-            warn!("A copy's confirming screen could not read the users: {e}");
-            return d.refused(Refused::Unreadable, d.say(Refused::Unreadable));
-        }
-    };
-    let said = sentences(&plan, &users, &|_| None);
-    let status = problem.map_or(StatusCode::OK, refusal_status);
-    d.screen(
-        status,
-        html! {
-            @if let Some(problem) = problem {
-                p.problem role="alert" { (refusal(problem)) }
-            }
-            ul.effects {
-                @for sentence in &said {
-                    li { (sentence) }
-                }
-            }
-            div.actions {
-                form.inline method="post" action=(d.address(confirm.step)) data-busy=(confirm.busy) {
-                    @for (name, value) in &confirm.fields {
-                        input type="hidden" name=(name) value=(value);
-                    }
-                    input type="hidden" name="drawn" value=(drawn);
-                    button.primary type="submit" { (confirm.button) }
-                }
-                a href=(copy_path(&d.copy.hash)) { (BACK) }
-            }
-        },
-    )
+    d.confirm_change(planned, problem, to, target).await
 }
 
 /// `POST …/change`: make the change the confirming screen was drawn for (rules 38 and 39). It
@@ -1672,7 +1474,7 @@ async fn undo_confirm(
             "This file has no correction to remove, so nothing was changed.",
         ],
     };
-    confirming(&d, planned, problem, confirm).await
+    d.confirming(planned, problem, confirm).await
 }
 
 /// `POST …/undo`: remove the correction the confirming screen was drawn for, as a change is made.

@@ -235,7 +235,8 @@ test('finding 13: no page has more than one filled button, in light and in dark'
   // The screens whose main action is filled: sign-in, Search, a title the admin does not list,
   // every setup screen that takes setup forward, the two confirmations, the one that deletes in the
   // problem colour, and the search for a copy's right title, the season and episode of a show
-  // chosen for a copy's file, and a copy's two confirming screens.
+  // chosen for a copy's file, a copy's two confirming screens, and the screen that confirms a
+  // member's change of a title on her own list.
   for (const [where, names] of [
     ['signin light', ['Sign in']],
     ['search dark', ['Search']],
@@ -249,6 +250,8 @@ test('finding 13: no page has more than one filled button, in light and in dark'
     ['copy-change-confirm dark', ['Change it']],
     ['copy-undo-confirm light', ['Remove the correction']],
     ['copy-undo-confirm dark', ['Remove the correction']],
+    ['title-change-confirm-member light', ['Change it']],
+    ['title-change-confirm-member dark', ['Change it']],
   ]) {
     expect(filled[where], where).toEqual(names);
   }

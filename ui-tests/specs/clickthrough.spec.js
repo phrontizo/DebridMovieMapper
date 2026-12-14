@@ -302,6 +302,14 @@ const LEADS_TO = [
     when: (c) => c.kind === 'submit' && c.action.startsWith('/ui/setup/') && /^Next: /.test(c.words),
     holds: (a, c) => (a.step ?? '').toLowerCase().endsWith(c.words.slice('Next: '.length).toLowerCase()) || `on ${a.step ?? 'no step'}`,
   },
+  {
+    // A member's confirmed change of a title on her own list leads back to the title's page, which
+    // says in the good colour what DMM showed and what it is now.
+    says: 'says what the title now is',
+    when: post(/^\/ui\/title\/[ms]\/\d+\/change$/),
+    holds: (a, c, w) =>
+      (a.noticeGood && fresh(a, w) && /^Changed: what DMM showed as .+ is now .+\.$/.test(a.notice)) || `no notice says it: ${a.notice ?? 'none'}`,
+  },
 ];
 
 /** Whether `address` is on loopback, or is no address a request goes to. */

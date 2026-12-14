@@ -536,6 +536,11 @@ While DMM is still checking a copy, or has not read its files yet, the page says
 If the copy changed while the screen was open, or TMDB does not answer, nothing is changed and the page says why.
 A copy whose every video file was said to be nothing shows in the library as "Set aside", and its card leads admins to its page.
 
+Anyone can correct a title on their own list once they have started it.
+On the title's page, under "What the library holds", "This is not Skyfall?" leads to the same search and confirming screen, and a show's page also has "One episode is something else?", which lists the episodes they started, so that one episode can be corrected alone.
+These screens never show the name of a file or a release.
+When DMM cannot tell which file in the library they watched, it says so and leaves the change to an admin.
+
 ### Linking Jellyfin
 
 With `JELLYFIN_URL`, `JELLYFIN_API_KEY` and `JELLYFIN_RCLONE_MOUNT_PATH` set, an admin can link a user to a Jellyfin account on the users page.

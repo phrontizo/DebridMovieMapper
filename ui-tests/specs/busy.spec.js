@@ -911,6 +911,10 @@ const WAITS = [
   ['GET', /^\/ui\/copy\/[0-9a-f]{16}\/change$/, (f) => f.labels.includes('Next'), 'Checking…'],
   ['POST', /^\/ui\/copy\/[0-9a-f]{16}\/change$/, null, 'Changing…'],
   ['POST', /^\/ui\/copy\/[0-9a-f]{16}\/undo$/, null, 'Removing…'],
+  // A member's change of a title on her own list, the same three steps as a copy's change.
+  ['GET', /^\/ui\/title\/[ms]\/\d+\/change$/, (f) => f.labels.includes('Search'), 'Searching…'],
+  ['GET', /^\/ui\/title\/[ms]\/\d+\/change$/, (f) => f.labels.includes('Next'), 'Checking…'],
+  ['POST', /^\/ui\/title\/[ms]\/\d+\/change$/, null, 'Changing…'],
   // Setup's watch-reading forms can rightly take minutes, and carry the mark (`data-busy-long`)
   // that keeps app.js from putting them back after its minute (the small fault under finding 6
   // of the follow-up).
@@ -955,8 +959,10 @@ function formKinds() {
 }
 
 /**
- * The twenty kinds of form that wait which the survey draws, by address: every one of [`WAITS`],
- * setup's two that wait only with Jellyfin included, since the setup scenario has Jellyfin.
+ * The twenty-one kinds of form that wait which the survey draws, by address: every one of [`WAITS`],
+ * setup's two that wait only with Jellyfin included, since the setup scenario has Jellyfin, but a
+ * member's search and season and episode forms, since the survey shows only her confirming screen,
+ * that of her film, the household's film 120.
  */
 const WAITING_SEEN = [
   'GET /ui/search: Searching…',
@@ -976,6 +982,7 @@ const WAITING_SEEN = [
   'GET /ui/copy/{id}/change: Checking…',
   'POST /ui/copy/{id}/change: Changing…',
   'POST /ui/copy/{id}/undo: Removing…',
+  'POST /ui/title/m/120/change: Changing…',
   'POST /ui/setup/library: Saving…, long',
   'POST /ui/setup/finished: Saving…, long',
   'POST /ui/setup/confirm: Finishing setup…, long',

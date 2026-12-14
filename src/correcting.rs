@@ -39,7 +39,7 @@ const JELLYFIN_WAIT: Duration = Duration::from_secs(10);
 
 /// What a person asks to correct.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Subject {
+pub(crate) enum Subject {
     /// One file of a copy: the release's hash and the file's path as the record holds it.
     File { hash: String, path: String },
     /// Every file of a copy shown as the title or beside it (rule 9).
@@ -333,7 +333,7 @@ pub(crate) async fn may_correct(
 /// answered: the film, the one `episode`, or for a whole show every item. `NotAllowed` when the
 /// user may correct none of it: no item, a film asked for with an episode, or an episode that is
 /// not among the items.
-fn asked_of(
+pub(crate) fn asked_of(
     items: Vec<(u32, u32)>,
     title: TitleRef,
     episode: Option<(u32, u32)>,

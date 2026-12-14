@@ -1288,6 +1288,159 @@ async fn hold_unsplit_set(store: &Store, film: (u64, &str, &str), other: &str) {
         .unwrap();
 }
 
+/// A film and a show that `member` lists and has started, each in a copy added at the debrid
+/// service whose files DMM has read, which the served tree serves, so that the member's pages offer
+/// the change of a title on their own list (rules 29 and 36 of the re-match design): the member
+/// stopped the film half an hour in, watched the show's S01E01 to the end and stopped S01E02. The
+/// served tree holds only these two copies, as the household's other pages read none. They are
+/// named to come after Zuma Point, so the cards above stay where they were. The titles, each with
+/// its page's address and its name, for the specs.
+async fn hold_own_changes(app: &AppState, member: &UserRecord, now: u64) -> Value {
+    use crate::torrents::fixtures::{
+        added_directly, episode_file, film as held_film, film_file, show as held_show,
+    };
+    use crate::torrents::{FileRecord, Files, TorrentRecord};
+    let store = &app.store;
+    let ago = |days: u64| now.saturating_sub(days * DAY);
+    let film = (MediaType::Movie, 120);
+    let show = (MediaType::Show, 210);
+    store
+        .put_title(
+            film.0.clone(),
+            film.1,
+            record(
+                "Zuni Mesa",
+                "2016",
+                Some("/zuni-mesa.png"),
+                Some(imdb_of(120)),
+                now,
+            ),
+        )
+        .await
+        .unwrap();
+    store
+        .put_title(
+            show.0.clone(),
+            show.1,
+            TitleRecord {
+                status: Some(ShowStatus::Ended),
+                episode_count: Some(3),
+                aired_episode_count: Some(3),
+                ..record(
+                    "Zurich Blue",
+                    "2021",
+                    Some("/zurich-blue.png"),
+                    Some(imdb_of(210)),
+                    now,
+                )
+            },
+        )
+        .await
+        .unwrap();
+    let hd_file = |file: FileRecord| FileRecord {
+        quality: Some(hd()),
+        ..file
+    };
+    let film_copy = added_directly(
+        vec![held_film(120, "Zuni Mesa", "2016")],
+        vec![hd_file(film_file(
+            "/Zuni.Mesa.2016.1080p.BluRay.x264.mkv",
+            8_000_000_000,
+            120,
+        ))],
+    );
+    let show_copy = added_directly(
+        vec![held_show(210, "Zurich Blue", "2021")],
+        (1..=3)
+            .map(|e| {
+                hd_file(episode_file(
+                    &format!("/Zurich.Blue.S01.1080p.BluRay.x264/Zurich.Blue.S01E0{e}.1080p.BluRay.x264.mkv"),
+                    1_500_000_000,
+                    210,
+                    &[(1, e)],
+                ))
+            })
+            .collect(),
+    );
+    let mut shown = Vec::new();
+    for (title, rec, name) in [
+        (&film, film_copy, "Zuni Mesa"),
+        (&show, show_copy, "Zurich Blue"),
+    ] {
+        let hash = hash_of(title);
+        let rec = TorrentRecord {
+            added_at: ago(20),
+            ..rec
+        };
+        let Files::Read(files) = rec.files.clone() else {
+            unreachable!("the copy's files are read");
+        };
+        let info = crate::rd_client::TorrentInfo {
+            id: format!("id-{hash}"),
+            hash: hash.clone(),
+            filename: format!("{}.1080p.BluRay.x264", name.replace(' ', ".")),
+            bytes: files.iter().map(|f| f.bytes).sum(),
+            status: "downloaded".into(),
+            progress: 100.0,
+            files: (1..)
+                .zip(&files)
+                .map(|(id, f)| video(id, f.path.clone(), f.bytes))
+                .collect(),
+            ..Default::default()
+        };
+        store.put_torrent(hash.clone(), rec.clone()).await.unwrap();
+        store
+            .put_infos(vec![(info.id.clone(), info.clone())])
+            .await
+            .unwrap();
+        shown.push(crate::vfs::ShownTorrent {
+            info,
+            placed: crate::torrents::Placed {
+                titles: rec.titles.clone(),
+                files,
+            },
+            fallback: MediaMetadata {
+                title: name.into(),
+                year: None,
+                media_type: title.0.clone(),
+                external_id: None,
+            },
+        });
+    }
+    let selection = store.all_selection().await.into_iter().collect();
+    *app.vfs.write().await =
+        crate::vfs::DebridVfs::build_placed(shown, &selection, crate::vfs::EpisodeNames::Original);
+    list(store, member, &film, EntryOrigin::Ui, false, ago(3)).await;
+    list(store, member, &show, EntryOrigin::Ui, false, ago(3)).await;
+    let play =
+        |title: &(MediaType, u64), (season, episode): (u32, u32), played: bool| WatchUpdate {
+            media_type: title.0.clone(),
+            tmdb_id: title.1,
+            item: ItemWatch {
+                season,
+                episode,
+                played,
+                position_secs: if played { 0 } else { 30 * 60 },
+                last_played_at: Some(ago(1)),
+            },
+        };
+    store
+        .merge_watch(
+            member.id.clone(),
+            vec![
+                play(&film, (0, 0), false),
+                play(&show, (1, 1), true),
+                play(&show, (1, 2), false),
+            ],
+        )
+        .await
+        .unwrap();
+    json!({
+        "film": title_json(&film, "Zuni Mesa"),
+        "show": title_json(&show, "Zurich Blue"),
+    })
+}
+
 /// Every episode of `seasons`, each `(season, episodes in it)`.
 fn episodes(seasons: &[(u32, u32)]) -> Vec<(u32, u32)> {
     seasons
@@ -2107,6 +2260,12 @@ async fn household_of(jellyfin: bool) -> Scenario {
         title_json(&movie(301), "Harbour Master"),
     );
 
+    // A film and a show Jo lists and has started, which she may say are something else.
+    let own_changes = hold_own_changes(&app, &jo, now).await;
+    // Listed titles, so `listers.spec.js` can match each initial their cards draw.
+    titles.insert("own_film".into(), own_changes["film"].clone());
+    titles.insert("own_show".into(), own_changes["show"].clone());
+
     // Who lists each title, by name, so that a spec knows whom a card must name without reading
     // the page it checks.
     let entries = store.list_snapshot().await.unwrap().entries;
@@ -2148,6 +2307,8 @@ async fn household_of(jellyfin: bool) -> Scenario {
         },
         "broken_poster": "/ui/posters/w342/missing.jpg",
         "another_account_token": ANOTHER_ACCOUNT_TOKEN,
+        // The member's film and show whose pages offer the change of a title on her own list.
+        "own_changes": own_changes,
     });
     if jellyfin {
         // The account named for each user, by the user's name, who is linked to what, the longest
@@ -2480,7 +2641,7 @@ async fn the_pages_work_in_real_browsers() {
 mod tests {
     use super::*;
     use crate::provider::ProviderKind;
-    use crate::ui::test_support::{body_text, get, signed};
+    use crate::ui::test_support::{body_text, get, post, signed};
 
     async fn page_of(s: &Scenario, who: &str, path: &str) -> String {
         let token = s.json["users"][who]["session"].as_str().unwrap();
@@ -2638,7 +2799,7 @@ mod tests {
         assert_eq!(
             filters(&jo),
             [
-                "All 8",
+                "All 10",
                 "Fetching 1",
                 "Waiting 2",
                 "Not found yet 1",
@@ -2894,6 +3055,84 @@ mod tests {
             }
         }
         assert!(copies > 10, "{copies}");
+    }
+
+    /// The member's stops of the change of a title on her own list draw what the specs press: her
+    /// show's page leads to its change and to the episodes she started, that screen to each of
+    /// them, and her film's change to Harbour Master confirms with one button, which changes the
+    /// film and leads back to its page with the notice of what was done. The admin, who lists
+    /// neither, is offered neither link, and none of it names a copy.
+    #[tokio::test]
+    async fn the_households_own_changes_draw_what_the_member_stops_need() {
+        let s = household().await;
+        let film = s.json["own_changes"]["film"]["path"].as_str().unwrap();
+        let show = s.json["own_changes"]["show"]["path"].as_str().unwrap();
+        // Both are listed titles, whose listers `listers.spec.js` matches on their cards.
+        for key in ["own_film", "own_show"] {
+            assert_eq!(s.json["titles"][key]["listers"], json!(["Jo"]), "{key}");
+        }
+        let page = page_of(&s, "member", show).await;
+        for link in [
+            format!(r#"<a href="{show}/change">This is not Zurich Blue?</a>"#),
+            format!(r#"<a href="{show}/started">One episode is something else?</a>"#),
+        ] {
+            assert!(page.contains(&link), "{link}: {page}");
+        }
+        let page = page_of(&s, "member", film).await;
+        assert!(
+            page.contains(&format!(
+                r#"<a href="{film}/change">This is not Zuni Mesa?</a>"#
+            )),
+            "{page}"
+        );
+        for path in [film, show] {
+            let page = page_of(&s, "admin", path).await;
+            assert!(!page.contains("This is not"), "{page}");
+        }
+        let started = page_of(&s, "member", &format!("{show}/started")).await;
+        for item in ["S01E01", "S01E02"] {
+            let link = format!(r#"<a href="{show}/change?item={item}">{item}</a>"#);
+            assert!(started.contains(&link), "{link}: {started}");
+            let search = page_of(
+                &s,
+                "member",
+                &format!("{show}/change?item={item}&q=harbour"),
+            )
+            .await;
+            assert!(search.contains("Harbour Master (2018) · Film"), "{search}");
+        }
+        let path = format!("{film}/change?to=m.301");
+        let confirm = page_of(&s, "member", &path).await;
+        assert!(confirm.contains(">Change it</button>"), "{confirm}");
+        for page in [&started, &confirm] {
+            assert!(!page.contains("/ui/copy/"), "{page}");
+            assert!(!page.contains(".mkv"), "{page}");
+        }
+        let drawn = regex::Regex::new(r#"name="drawn" value="([0-9a-f]{16})""#)
+            .unwrap()
+            .captures(&confirm)
+            .map(|c| c[1].to_string())
+            .unwrap_or_else(|| panic!("no fingerprint: {confirm}"));
+        let token = s.json["users"]["member"]["session"].as_str().unwrap();
+        let resp =
+            s.ui.handle(signed(
+                post(
+                    &format!("{film}/change"),
+                    &format!("to=m.301&drawn={drawn}"),
+                ),
+                token,
+            ))
+            .await;
+        assert_eq!(resp.status(), hyper::StatusCode::SEE_OTHER);
+        let to = resp.headers()["location"].to_str().unwrap().to_string();
+        assert_eq!(to, format!("{film}?did=changed&to=m.301"));
+        let page = page_of(&s, "member", &to).await;
+        assert!(
+            page.contains(
+                "Changed: what DMM showed as Zuni Mesa (2016) is now the film Harbour Master (2018)."
+            ),
+            "{page}"
+        );
     }
 
     /// The household holds every state a card and a title's page can be in, so the browser suite

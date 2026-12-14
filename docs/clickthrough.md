@@ -15,7 +15,7 @@ Each table is a page and each row a control.
 "Result" says whether the press did what its words promise, by the check the walk makes for it, whether it was refused for a reason the page gives, or whether it failed.
 A link that leaves the pages is listed with where it leads, and not followed.
 
-58 pages, 975 controls on them, 576 presses.
+61 pages, 1024 controls on them, 607 presses.
 
 ## signin
 
@@ -27,7 +27,7 @@ In the `household` scenario, with nobody signed in: 1 control, 1 control pressed
 
 ## library
 
-In the `household` scenario, signed in as the admin: 113 controls, 113 controls pressed here.
+In the `household` scenario, signed in as the admin: 119 controls, 119 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is pressed here for every page of this scenario and person, which draw the same 9 controls.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
@@ -144,6 +144,12 @@ Its frame, the navigation with "Sign out" and the footer, is pressed here for ev
 | Link "Zuma Point Fetching" (Zuma Point (2024), hidden from a screen reader) | GET /ui/title/s/209 | 200 | /ui/title/s/209 | "Zuma Point (2024)" | Done: shows the page it names |
 | Link "Zuma Point (2024)" (Zuma Point (2024)) | GET /ui/title/s/209 | 200 | /ui/title/s/209 | "Zuma Point (2024)" | Done: shows the page it names |
 | Button "Add to my list" (Zuma Point (2024)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=s.209#card-s-209 | "Library"; notice: "Zuma Point is on your list." | Done: says the title is on the list |
+| Link "Zuni Mesa" (Zuni Mesa (2016), hidden from a screen reader) | GET /ui/title/m/120 | 200 | /ui/title/m/120 | "Zuni Mesa (2016)" | Done: shows the page it names |
+| Link "Zuni Mesa (2016)" (Zuni Mesa (2016)) | GET /ui/title/m/120 | 200 | /ui/title/m/120 | "Zuni Mesa (2016)" | Done: shows the page it names |
+| Button "Add to my list" (Zuni Mesa (2016)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.120#card-m-120 | "Library"; notice: "Zuni Mesa is on your list." | Done: says the title is on the list |
+| Link "Zurich Blue" (Zurich Blue (2021), hidden from a screen reader) | GET /ui/title/s/210 | 200 | /ui/title/s/210 | "Zurich Blue (2021)" | Done: shows the page it names |
+| Link "Zurich Blue (2021)" (Zurich Blue (2021)) | GET /ui/title/s/210 | 200 | /ui/title/s/210 | "Zurich Blue (2021)" | Done: shows the page it names |
+| Button "Add to my list" (Zurich Blue (2021)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=s.210#card-s-210 | "Library"; notice: "Zurich Blue is on your list." | Done: says the title is on the list |
 | Link "About" (footer) | GET /ui/about | 200 | /ui/about | "About" | Done: shows the page it names |
 
 ## library-leaving
@@ -805,7 +811,7 @@ Its frame, the navigation with "Sign out" and the footer, is pressed here for ev
 
 ## watchlist-member
 
-In the `household` scenario, signed in as the member: 45 controls, 45 controls pressed here.
+In the `household` scenario, signed in as the member: 53 controls, 53 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is pressed here for every page of this scenario and person, which draw the same 6 controls.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
@@ -815,13 +821,21 @@ Its frame, the navigation with "Sign out" and the footer, is pressed here for ev
 | Link "Search" (navigation) | GET /ui/search | 200 | /ui/search | "Search" | Done: shows the page it names |
 | Button "Menu" (navigation) | nothing |  | /ui/watchlist | "My watchlist" | Done: opens what else the bar holds |
 | Button "Sign out" (navigation) | POST /ui/signout | 303, 200 | /ui/signin | "Sign in" | Done: signs out |
-| Link "All 8" | GET /ui/watchlist | 200 | /ui/watchlist | "My watchlist" | Done: shows the page it names |
+| Link "All 10" | GET /ui/watchlist | 200 | /ui/watchlist | "My watchlist" | Done: shows the page it names |
 | Link "Fetching 1" | GET /ui/watchlist?show=fetching | 200 | /ui/watchlist?show=fetching | "My watchlist" | Done: shows the page it names |
 | Link "Waiting 2" | GET /ui/watchlist?show=waiting | 200 | /ui/watchlist?show=waiting | "My watchlist" | Done: shows the page it names |
 | Link "Not found yet 1" | GET /ui/watchlist?show=not-found | 200 | /ui/watchlist?show=not-found | "My watchlist" | Done: shows the page it names |
 | Link "Cannot be fetched 2" | GET /ui/watchlist?show=cannot-fetch | 200 | /ui/watchlist?show=cannot-fetch | "My watchlist" | Done: shows the page it names |
 | Button "Grid" | nothing |  | /ui/watchlist | "My watchlist" | Done: shows the titles in its view |
 | Button "Rows" | nothing |  | /ui/watchlist | "My watchlist" | Done: shows the titles in its view |
+| Link "Zuni Mesa" (Zuni Mesa (2016), hidden from a screen reader) | GET /ui/title/m/120 | 200 | /ui/title/m/120 | "Zuni Mesa (2016)" | Done: shows the page it names |
+| Link "Zuni Mesa (2016)" (Zuni Mesa (2016)) | GET /ui/title/m/120 | 200 | /ui/title/m/120 | "Zuni Mesa (2016)" | Done: shows the page it names |
+| Button "Keep forever" (Zuni Mesa (2016)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=m.120#card-m-120 | "My watchlist"; notice: "Zuni Mesa is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (Zuni Mesa (2016)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=m.120#card-m-120 | "My watchlist"; notice: "Zuni Mesa is off your list." | Done: says the title is off the list |
+| Link "Zurich Blue" (Zurich Blue (2021), hidden from a screen reader) | GET /ui/title/s/210 | 200 | /ui/title/s/210 | "Zurich Blue (2021)" | Done: shows the page it names |
+| Link "Zurich Blue (2021)" (Zurich Blue (2021)) | GET /ui/title/s/210 | 200 | /ui/title/s/210 | "Zurich Blue (2021)" | Done: shows the page it names |
+| Button "Keep forever" (Zurich Blue (2021)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=s.210#card-s-210 | "My watchlist"; notice: "Zurich Blue is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (Zurich Blue (2021)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=s.210#card-s-210 | "My watchlist"; notice: "Zurich Blue is off your list." | Done: says the title is off the list |
 | Link "Paper Kites Waiting" (Paper Kites (2021), hidden from a screen reader) | GET /ui/title/m/103 | 200 | /ui/title/m/103 | "Paper Kites (2021)" | Done: shows the page it names |
 | Link "Paper Kites (2021)" (Paper Kites (2021)) | GET /ui/title/m/103 | 200 | /ui/title/m/103 | "Paper Kites (2021)" | Done: shows the page it names |
 | Button "Keep forever" (Paper Kites (2021)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=m.103#card-m-103 | "My watchlist"; notice: "Paper Kites is kept forever." | Done: says the title is kept forever |
@@ -858,7 +872,7 @@ Its frame, the navigation with "Sign out" and the footer, is pressed here for ev
 
 ## library-member
 
-In the `household` scenario, signed in as the member: 105 controls, 99 controls pressed here.
+In the `household` scenario, signed in as the member: 113 controls, 107 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is the same 6 controls as on `watchlist-member`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
@@ -962,6 +976,14 @@ Its frame, the navigation with "Sign out" and the footer, is the same 6 controls
 | Link "Zuma Point Fetching" (Zuma Point (2024), hidden from a screen reader) | GET /ui/title/s/209 | 200 | /ui/title/s/209 | "Zuma Point (2024)" | Done: shows the page it names |
 | Link "Zuma Point (2024)" (Zuma Point (2024)) | GET /ui/title/s/209 | 200 | /ui/title/s/209 | "Zuma Point (2024)" | Done: shows the page it names |
 | Button "Add to my list" (Zuma Point (2024)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=s.209#card-s-209 | "Library"; notice: "Zuma Point is on your list." | Done: says the title is on the list |
+| Link "Zuni Mesa" (Zuni Mesa (2016), hidden from a screen reader) | GET /ui/title/m/120 | 200 | /ui/title/m/120 | "Zuni Mesa (2016)" | Done: shows the page it names |
+| Link "Zuni Mesa (2016)" (Zuni Mesa (2016)) | GET /ui/title/m/120 | 200 | /ui/title/m/120 | "Zuni Mesa (2016)" | Done: shows the page it names |
+| Button "Keep forever" (Zuni Mesa (2016)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=m.120#card-m-120 | "Library"; notice: "Zuni Mesa is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (Zuni Mesa (2016)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=m.120#card-m-120 | "Library"; notice: "Zuni Mesa is off your list." | Done: says the title is off the list |
+| Link "Zurich Blue" (Zurich Blue (2021), hidden from a screen reader) | GET /ui/title/s/210 | 200 | /ui/title/s/210 | "Zurich Blue (2021)" | Done: shows the page it names |
+| Link "Zurich Blue (2021)" (Zurich Blue (2021)) | GET /ui/title/s/210 | 200 | /ui/title/s/210 | "Zurich Blue (2021)" | Done: shows the page it names |
+| Button "Keep forever" (Zurich Blue (2021)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=s.210#card-s-210 | "Library"; notice: "Zurich Blue is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (Zurich Blue (2021)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=s.210#card-s-210 | "Library"; notice: "Zurich Blue is off your list." | Done: says the title is off the list |
 
 ## title-listed-member
 
@@ -972,6 +994,39 @@ Its frame, the navigation with "Sign out" and the footer, is the same 6 controls
 |---|---|---|---|---|---|
 | Button "Keep forever" (On your list since {date}, added when DMM was set up.) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/m/101?did=kept&title=m.101 | "The Quiet Harbour (2019)"; notice: "The Quiet Harbour is kept forever." | Done: says the title is kept forever |
 | Button "Remove" (On your list since {date}, added when DMM was set up.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/m/101?did=removed&title=m.101 | "The Quiet Harbour (2019)"; notice: "The Quiet Harbour is off your list." | Done: says the title is off the list |
+
+## title-correctable-member
+
+In the `household` scenario, signed in as the member: 10 controls, 4 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 6 controls as on `watchlist-member`, where they were pressed.
+
+| Control | Sent | Answer | Ended on | The page there | Result |
+|---|---|---|---|---|---|
+| Button "Keep forever" (On your list since {date}, added here.) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/s/210?did=kept&title=s.210 | "Zurich Blue (2021)"; notice: "Zurich Blue is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (On your list since {date}, added here.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/s/210?did=removed&title=s.210 | "Zurich Blue (2021)"; notice: "Zurich Blue is off your list." | Done: says the title is off the list |
+| Link "This is not Zurich Blue?" (What the library holds) | GET /ui/title/s/210/change | 200 | /ui/title/s/210/change | "Change Zurich Blue (2021)" | Done: shows the page it names |
+| Link "One episode is something else?" (What the library holds) | GET /ui/title/s/210/started | 200 | /ui/title/s/210/started | "Which episode of Zurich Blue (2021) is something else?" | Done: shows the page it names |
+
+## title-started-member
+
+In the `household` scenario, signed in as the member: 9 controls, 3 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 6 controls as on `watchlist-member`, where they were pressed.
+
+| Control | Sent | Answer | Ended on | The page there | Result |
+|---|---|---|---|---|---|
+| Link "S01E01" (S01E01) | GET /ui/title/s/210/change?item=S01E01 | 200 | /ui/title/s/210/change?item=S01E01 | "Change S01E01 of Zurich Blue (2021)" | Done: shows the page it names |
+| Link "S01E02" (S01E02) | GET /ui/title/s/210/change?item=S01E02 | 200 | /ui/title/s/210/change?item=S01E02 | "Change S01E02 of Zurich Blue (2021)" | Done: shows the page it names |
+| Link "Back to the title" | GET /ui/title/s/210 | 200 | /ui/title/s/210 | "Zurich Blue (2021)" | Done: shows the page it names |
+
+## title-change-confirm-member
+
+In the `household` scenario, signed in as the member: 8 controls, 2 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 6 controls as on `watchlist-member`, where they were pressed.
+
+| Control | Sent | Answer | Ended on | The page there | Result |
+|---|---|---|---|---|---|
+| Button "Change it" | POST /ui/title/m/120/change (to, drawn) | 303, 200 | /ui/title/m/120?did=changed&to=m.301 | "Zuni Mesa (2016)"; notice: "Changed: what DMM showed as Zuni Mesa (2016) is now the film Harbour Master (2018)." | Done: says what the title now is |
+| Link "Back to the title" | GET /ui/title/m/120 | 200 | /ui/title/m/120 | "Zuni Mesa (2016)" | Done: shows the page it names |
 
 ## setup-admin
 

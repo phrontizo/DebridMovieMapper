@@ -5,9 +5,11 @@
 //! any signed-in user can open any title's page, so the checks are limited: an answer is kept for a
 //! while, one check runs at a time, and a title the library holds is never checked.
 
-use super::{message, not_found};
+use super::copy;
+use super::{form_error, message, not_found};
 use crate::app_state::AppState;
 use crate::config::Config;
+use crate::correcting::{self, Refused, Subject};
 use crate::keeping::{self, TitleKey};
 use crate::release::{quality_rank, QualitySummary};
 use crate::scraper::MediaKind;
@@ -15,21 +17,22 @@ use crate::store::ListSnapshot;
 use crate::tasks::{build_acquire_request, group_owned, RecordCoverage};
 use crate::titles::{ensure_title_for_page, TitleRecord};
 use crate::tmdb_client::{is_youtube_key, ShowStatus};
-use crate::torrents::{Origin, TitleCopy, TorrentRecord};
-use crate::ui::html::{layout, list_form, ribbon_mark, title_path, Nav, ADDING};
-use crate::ui::http::{media_code, page, safe_back, Form};
+use crate::torrents::{HeldTitle, Origin, Placement, TitleCopy, TitleRef, TorrentRecord};
+use crate::ui::html::{layout, list_form, ribbon_mark, title_path, Nav, Notice, ADDING};
+use crate::ui::http::{media_code, page, read_form, redirect, safe_back, Form, MAX_FORM_BYTES};
 use crate::ui::model::{
     a_set_of, copy_standing, is_on_its_way, is_poster_file, load_library, next_episode_text,
     possessives, progress_text, reason_text, season_coming, short_date, Card, CardStatus,
     CopyStanding, SeasonComing, Stage, UNKNOWN_TITLE,
 };
+use crate::ui::pages::steps::{Steps, Words};
 use crate::ui::pages::watchlist::{fate_of, listed_since, Whose};
 use crate::ui::Ctx;
 use crate::users::{Role, UserRecord};
 use crate::vfs::MediaType;
 use crate::watchlist::LeftReason;
 use dav_server::body::Body;
-use hyper::{Request, Response, StatusCode};
+use hyper::{Method, Request, Response, StatusCode};
 use maud::{html, Markup};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
@@ -344,6 +347,12 @@ enum Target {
     Page,
     /// `/ui/title/{m|s}/{id}/availability`.
     Availability,
+    /// `/ui/title/{m|s}/{id}/change`: the steps of a correction of a title on the viewer's own list
+    /// that they started, GET, and the change itself, POST (rules 29 and 36 of the re-match design).
+    Change,
+    /// `/ui/title/s/{id}/started`: the episodes of the show the viewer started, each a link to its
+    /// change.
+    Started,
 }
 
 /// The title and the target a path names, read as `Form::title` reads a title: `m` or `s`, and
@@ -363,20 +372,28 @@ fn target(path: &str) -> Option<((MediaType, u64), Target)> {
     let target = match (parts.next(), parts.next()) {
         (None, _) => Target::Page,
         (Some("availability"), None) => Target::Availability,
+        (Some("change"), None) => Target::Change,
+        (Some("started"), None) => Target::Started,
         _ => return None,
     };
     Some(((media_type, id), target))
 }
 
 /// Answer `GET /ui/title/{m|s}/{id}`, which checks what is available when the query carries
-/// `check=1` (the way to check without the script), and `GET /ui/title/{m|s}/{id}/availability`.
-pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
+/// `check=1` (the way to check without the script), `GET /ui/title/{m|s}/{id}/availability`, and
+/// a member's change of the title: `GET` and `POST …/change` and `GET /ui/title/s/{id}/started`.
+pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body>
+where
+    B: hyper::body::Body,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     let Some((title, target)) = target(req.uri().path()) else {
         return not_found(Some(&ctx.user));
     };
-    match target {
-        Target::Availability => fragment(&ctx, title).await,
-        Target::Page => {
+    let method = req.method().clone();
+    match (method, target) {
+        (Method::GET, Target::Availability) => fragment(&ctx, title).await,
+        (Method::GET, Target::Page) => {
             let check = req
                 .uri()
                 .query()
@@ -384,7 +401,472 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
                 .is_some_and(|form| form.get("check") == Some("1"));
             show(&ctx, title, check, req.uri().query()).await
         }
+        (Method::GET, Target::Started) => started_screen(&ctx, title).await,
+        (method @ (Method::GET | Method::POST), Target::Change) => {
+            let form = if method == Method::POST {
+                read_form(req.into_body(), MAX_FORM_BYTES).await
+            } else {
+                Form::parse(req.uri().query().unwrap_or_default().as_bytes())
+            };
+            let form = match form {
+                Ok(form) => form,
+                Err(e) => {
+                    return form_error(
+                        e,
+                        Some(&ctx.user),
+                        &title_path(&title),
+                        "Back to the title.",
+                    )
+                }
+            };
+            let Ok(item) = item_of(&form) else {
+                return not_found(Some(&ctx.user));
+            };
+            let mine = Mine::of(&ctx, title, item).await;
+            if method == Method::POST {
+                make_my_change(&mine, &form).await
+            } else {
+                my_change_screen(&mine, &form).await
+            }
+        }
+        _ => not_found(Some(&ctx.user)),
     }
+}
+
+// ── a member's change of a title on their own list ───────────────────────────
+
+/// The way back from each screen of a member's change, which changes nothing.
+const BACK_TO_TITLE: &str = "Back to the title";
+
+/// What a user reads when their own change is refused after they sent it: the copy's page's
+/// sentences where they name no copy, and otherwise sentences that name no copy, no file and no
+/// release. A title served from no copy DMM can correct (ruling 18), from more than one file
+/// (ruling 19), or by a tree older than the last correction is one sentence, which says that an
+/// admin can correct it.
+fn members_refusal(refused: Refused) -> &'static str {
+    match refused {
+        Refused::NoSuchCopy => "DMM cannot tell which file in the library you watched, so nothing was changed. An admin can correct it.",
+        Refused::StillChecking => "DMM is still checking the library's copy of it. It can be changed once the check is done.",
+        Refused::NotReadYet => "DMM has not read the library's copy of it yet. It can be changed once it has.",
+        Refused::NotAllowed => "This is not on your list, or you have not started it, so nothing was changed.",
+        Refused::Changed => "The library changed while this page was open, so nothing was changed. Look at it again.",
+        Refused::Unreadable => "Something DMM needs to read could not be read, so nothing was changed.",
+        Refused::NoSuchEpisode
+        | Refused::TmdbUnavailable
+        | Refused::NothingToChange
+        | Refused::Unsaved => copy::refusal(refused),
+    }
+}
+
+/// [`members_refusal`] on a screen loaded, which changed nothing and so does not say it: the copy's
+/// page's sentences of a screen loaded where they name no copy.
+fn members_refusal_unsent(refused: Refused) -> &'static str {
+    match refused {
+        Refused::NoSuchCopy => {
+            "DMM cannot tell which file in the library you watched. An admin can correct it."
+        }
+        Refused::NotAllowed => "This is not on your list, or you have not started it.",
+        Refused::Unreadable => {
+            "Something DMM needs to read could not be read, so it cannot be changed now. Try again in a minute."
+        }
+        Refused::StillChecking | Refused::NotReadYet | Refused::Changed => {
+            members_refusal(refused)
+        }
+        Refused::NoSuchEpisode
+        | Refused::TmdbUnavailable
+        | Refused::NothingToChange
+        | Refused::Unsaved => copy::refusal_unsent(refused),
+    }
+}
+
+/// What the screens of a user's own change say: the sentences above, the way back to the title, and
+/// the confirming sentences told to the user.
+static MEMBERS_WORDS: Words = Words {
+    unsent: members_refusal_unsent,
+    sent: members_refusal,
+    status: members_status,
+    back: BACK_TO_TITLE,
+    which: "it",
+    class: "change-page",
+    told_to_viewer: true,
+    asker: "A change of a title on a list",
+    searcher: "The search of a change of a title on a list",
+};
+
+/// The status of a refused screen of a member's change: the copy's page's, but 409 where DMM
+/// cannot tell which file the library serves, since the title's page exists.
+fn members_status(refused: Refused) -> StatusCode {
+    match refused {
+        Refused::NoSuchCopy => StatusCode::CONFLICT,
+        other => copy::refusal_status(other),
+    }
+}
+
+/// An episode as an address carries it, `S01E02`: `Ok(None)` when the form names none, `Err`
+/// when what it names is not one.
+fn item_of(form: &Form) -> Result<Option<(u32, u32)>, ()> {
+    let Some(item) = form.get("item") else {
+        return Ok(None);
+    };
+    let (season, episode) = item
+        .strip_prefix('S')
+        .and_then(|rest| rest.split_once('E'))
+        .ok_or(())?;
+    let number = |s: &str| {
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse::<u32>().ok())
+            .flatten()
+            .ok_or(())
+    };
+    Ok(Some((number(season)?, number(episode)?)))
+}
+
+/// A user's own change of a title on their list (rules 29 and 30): the whole title, or one episode
+/// of a show they started. Its screens name the title and the episode only; the copy the library
+/// serves it from is found by `correcting::plan`, so nothing the user is sent names a copy, a file,
+/// a release or a hash.
+struct Mine<'a> {
+    ctx: &'a Ctx,
+    title: (MediaType, u64),
+    item: Option<(u32, u32)>,
+    /// The title's name with its year.
+    name: String,
+}
+
+impl<'a> Mine<'a> {
+    async fn of(ctx: &'a Ctx, title: (MediaType, u64), item: Option<(u32, u32)>) -> Mine<'a> {
+        let name = ctx
+            .app
+            .store
+            .get_title(title.0.clone(), title.1)
+            .await
+            .and_then(|r| copy::record_name(&r))
+            .unwrap_or_else(|| UNKNOWN_TITLE.to_string());
+        Mine {
+            ctx,
+            title,
+            item,
+            name,
+        }
+    }
+
+    fn title_ref(&self) -> TitleRef {
+        TitleRef {
+            kind: MediaKind::from(&self.title.0),
+            tmdb_id: self.title.1,
+        }
+    }
+
+    fn subject(&self) -> Subject {
+        Subject::Mine {
+            title: self.title_ref(),
+            episode: self.item,
+        }
+    }
+
+    /// The address of the title's page, where every screen leads back to.
+    fn back(&self) -> String {
+        title_path(&self.title)
+    }
+
+    /// The field that names the episode, when the change is of one.
+    fn item_field(&self) -> Option<(&'static str, String)> {
+        self.item.map(|item| ("item", copy::code(item)))
+    }
+
+    fn heading(&self) -> String {
+        match self.item {
+            Some(item) => format!("Change {} of {}", copy::code(item), self.name),
+            None => format!("Change {}", self.name),
+        }
+    }
+
+    /// The screens of the change, headed with what it changes; `sent` when they answer a change
+    /// sent.
+    fn steps(&self, sent: bool) -> Steps<'a> {
+        Steps {
+            ctx: self.ctx,
+            words: &MEMBERS_WORDS,
+            base: self.back(),
+            heading: self.heading(),
+            subject: html! {},
+            carried: self.item_field().into_iter().collect(),
+            sent,
+        }
+    }
+
+    /// Whether the user may change what the screens are drawn for, as `correcting::may_correct`
+    /// answers: the title is on their list and they have a play of it, and the episode, when one is
+    /// named, is a show's episode they have a play of. `again` when it is read after a change sent
+    /// was refused, which a failed read logs.
+    async fn allowed(&self, again: bool) -> Result<(), Refused> {
+        let items = correcting::may_correct(&self.ctx.app.store, &self.ctx.user, self.title_ref())
+            .await
+            .map_err(|e| {
+                if again {
+                    warn!("A change of a title on a list could not read the list or the plays again after a refusal: {e}");
+                } else {
+                    warn!(
+                        "A change of a title on a list could not read the list or the plays: {e}"
+                    );
+                }
+                Refused::Unreadable
+            })?;
+        correcting::asked_of(items, self.title_ref(), self.item).map(|_| ())
+    }
+
+    /// The target a change to `to` names, with the season and episodes `form` gives for a show
+    /// chosen for one episode; `Err` when it gives none or what it gives is not a season and
+    /// episodes. A user's own change never sets a title aside as nothing.
+    fn target(&self, to: copy::To, form: &Form) -> Option<Result<correcting::Target, bool>> {
+        Some(Ok(match (to, self.item) {
+            (copy::To::Film(id), _) => correcting::Target::Film(id),
+            (copy::To::Show(id), None) => correcting::Target::Show(id),
+            (copy::To::Show(id), Some(_)) => match copy::episodes_of(form) {
+                Some(Ok((season, first, last))) => correcting::Target::Episodes {
+                    show: id,
+                    season,
+                    first,
+                    last,
+                },
+                given => return Some(Err(given.is_some())),
+            },
+            (copy::To::Nothing, _) => return None,
+        }))
+    }
+}
+
+/// `GET …/change`: by the fields given, the search for what the title or the episode really is,
+/// the season and episode of a show chosen for one episode, or the confirming screen.
+async fn my_change_screen(mine: &Mine<'_>, form: &Form) -> Response<Body> {
+    let steps = mine.steps(false);
+    if let Err(refused) = mine.allowed(false).await {
+        return steps.refuse(refused);
+    }
+    let Some(to) = form.get("to") else {
+        // A change of the whole title to that title itself would change nothing.
+        let now = mine.item.is_none().then(|| mine.title_ref());
+        return steps.search(form, now).await;
+    };
+    let Some(to) = copy::To::parse(to) else {
+        return not_found(Some(&mine.ctx.user));
+    };
+    match mine.target(to, form) {
+        None => not_found(Some(&mine.ctx.user)),
+        Some(Ok(target)) => my_confirm_screen(mine, &steps, to, target, None).await,
+        Some(Err(given)) => my_episode_screen(mine, &steps, to, given).await,
+    }
+}
+
+/// The season and episode of the show `to` chosen for one episode, filled in from that episode,
+/// with what was not a season and episode said in the problem colour when `given`.
+async fn my_episode_screen(
+    mine: &Mine<'_>,
+    steps: &Steps<'_>,
+    to: copy::To,
+    given: bool,
+) -> Response<Body> {
+    let (season, episode) = mine.item.map_or((String::new(), String::new()), |(s, e)| {
+        (s.to_string(), e.to_string())
+    });
+    steps
+        .episode(to, [season, episode, String::new()], given)
+        .await
+}
+
+/// The confirming screen: what the change does, in the sentences the copy's page says, told to the
+/// user ("your list", "your play"), and a form that carries the episode, the target and the plan's
+/// fingerprint, with one filled button. `problem` is a refusal of the change just sent, drawn above
+/// the screen as it is now.
+async fn my_confirm_screen(
+    mine: &Mine<'_>,
+    steps: &Steps<'_>,
+    to: copy::To,
+    target: correcting::Target,
+    problem: Option<Refused>,
+) -> Response<Body> {
+    let ctx = mine.ctx;
+    let planned = correcting::plan(
+        &ctx.app,
+        &ctx.user,
+        &mine.subject(),
+        Some(&target),
+        ctx.now,
+        ctx.tmdb_wait,
+    )
+    .await;
+    steps.confirm_change(planned, problem, to, target).await
+}
+
+/// `POST …/change`: make the change the confirming screen was drawn for. `correcting::apply`
+/// checks again, under the lock, that the title is still on the user's list and the play still
+/// stored. It answers 303 to the title's page with the notice of what was done; a refusal draws
+/// the screen as it is now under its sentence.
+async fn make_my_change(mine: &Mine<'_>, form: &Form) -> Response<Body> {
+    let ctx = mine.ctx;
+    let steps = mine.steps(true);
+    let Some(to) = form.get("to").and_then(copy::To::parse) else {
+        return not_found(Some(&ctx.user));
+    };
+    let target = match mine.target(to, form) {
+        None => return not_found(Some(&ctx.user)),
+        Some(Ok(target)) => target,
+        // A show for one episode sent with no season and episodes, or with ones that are not
+        // numbers: the screen that asks for them, with 422, to a user who may change it.
+        Some(Err(_)) => {
+            return match mine.allowed(false).await {
+                Ok(()) => my_episode_screen(mine, &steps, to, true).await,
+                Err(refused) => steps.refuse(refused),
+            }
+        }
+    };
+    let made = correcting::apply(
+        &ctx.app,
+        &ctx.user,
+        &mine.subject(),
+        Some(&target),
+        form.get("drawn").unwrap_or_default(),
+        ctx.now,
+        ctx.tmdb_wait,
+    )
+    .await;
+    match made {
+        Ok(_) => {
+            let mut back = format!("{}?did=changed&to={}", mine.back(), to.value());
+            if let Some((field, value)) = mine.item_field() {
+                back.push_str(&format!("&{field}={value}"));
+            }
+            redirect(&back)
+        }
+        Err(refused) => {
+            // The screen as it is now, read afresh: the user may no longer change it.
+            if let Err(now) = mine.allowed(true).await {
+                return steps.refuse(now);
+            }
+            // TMDB was asked once already within the bound; the screen is drawn without its
+            // sentences rather than ask again.
+            if refused == Refused::TmdbUnavailable {
+                return steps.refuse(refused);
+            }
+            my_confirm_screen(mine, &steps, to, target, Some(refused)).await
+        }
+    }
+}
+
+/// `GET /ui/title/s/{id}/started`: the episodes of the show the user may change one of, by season
+/// and number, each a link to the change of that episode. A film has no such screen.
+async fn started_screen(ctx: &Ctx, title: (MediaType, u64)) -> Response<Body> {
+    if title.0 != MediaType::Show {
+        return not_found(Some(&ctx.user));
+    }
+    let mine = Mine::of(ctx, title, None).await;
+    let steps = Steps {
+        heading: format!("Which episode of {} is something else?", mine.name),
+        ..mine.steps(false)
+    };
+    let items = match correcting::may_correct(&ctx.app.store, &ctx.user, mine.title_ref()).await {
+        Ok(items) => items,
+        Err(e) => {
+            warn!("The episodes started of a show could not be read: {e}");
+            return steps.refuse(Refused::Unreadable);
+        }
+    };
+    if items.is_empty() {
+        return steps.refuse(Refused::NotAllowed);
+    }
+    let mut seasons: Vec<(u32, Vec<(u32, u32)>)> = Vec::new();
+    for item in items {
+        match seasons.last_mut() {
+            Some((season, episodes)) if *season == item.0 => episodes.push(item),
+            _ => seasons.push((item.0, vec![item])),
+        }
+    }
+    let address = steps.address("change");
+    steps.screen(
+        StatusCode::OK,
+        html! {
+            @for (season, episodes) in &seasons {
+                h2 {
+                    @if *season == 0 { "Specials" } @else { "Season " (season) }
+                }
+                ul.picks {
+                    @for item in episodes {
+                        li {
+                            a href=(format!("{address}?item={}", copy::code(*item))) {
+                                (copy::code(*item))
+                            }
+                        }
+                    }
+                }
+            }
+            p.alone { a href=(mine.back()) { (BACK_TO_TITLE) } }
+        },
+    )
+}
+
+/// What the title's page says after the viewer's own change of it, drawn only while the store
+/// holds a correction the viewer made from this title, or from the episode the address names, to
+/// the title it names.
+async fn my_change_notice(
+    ctx: &Ctx,
+    title: &(MediaType, u64),
+    query: Option<&str>,
+) -> Option<Notice> {
+    let form = Form::parse(query?.as_bytes()).ok()?;
+    if form.get("did")? != "changed" {
+        return None;
+    }
+    let to = form.get("to").and_then(copy::To::parse)?;
+    let item = item_of(&form).ok()?;
+    let (to_kind, to_id) = match to {
+        copy::To::Film(id) => (MediaKind::Movie, id),
+        copy::To::Show(id) => (MediaKind::Series, id),
+        copy::To::Nothing => return None,
+    };
+    let from = TitleRef {
+        kind: MediaKind::from(&title.0),
+        tmdb_id: title.1,
+    };
+    let is = |t: &Option<HeldTitle>, kind: MediaKind, id: u64| {
+        t.as_ref()
+            .is_some_and(|t| t.kind == kind && t.tmdb_id == id)
+    };
+    let all = ctx.app.store.try_all_corrections().await.ok()?;
+    let made = all
+        .by_hash
+        .values()
+        .flatten()
+        .filter(|c| c.by == ctx.user.id && is(&c.title, to_kind, to_id))
+        .filter(|c| is(&c.was_title, from.kind, from.tmdb_id))
+        .filter(|c| match item {
+            None => true,
+            Some(item) => matches!(
+                &c.was,
+                Placement::Episodes { tmdb_id, episodes } if *tmdb_id == title.1 && episodes.contains(&item)
+            ),
+        })
+        .max_by_key(|c| c.at)?;
+    let mut names = copy::Names::default();
+    names.add(made.title.iter().chain(&made.was_title));
+    let name = |t: TitleRef| names.of(t, &|_| None);
+    let was = match item {
+        None => name(from),
+        Some(item) => format!("{} of {}", copy::code(item), name(from)),
+    };
+    // Of a whole title, the files beside it were changed too, so the notice names what the title
+    // now is, not what one file is.
+    let to_name = name(TitleRef {
+        kind: to_kind,
+        tmdb_id: to_id,
+    });
+    let now = match (item, to_kind) {
+        (None, MediaKind::Movie) => format!("the film {to_name}"),
+        (None, _) => format!("the show {to_name}"),
+        (Some(_), _) => copy::what(&made.to, &name),
+    };
+    Some(Notice::worked(format!(
+        "Changed: what DMM showed as {was} is now {now}."
+    )))
 }
 
 /// What is available, as one element holding one sentence of plain text: the fragment route's
@@ -745,9 +1227,12 @@ async fn show(
             );
         }
     };
-    let notice = super::watchlist::list_notice(ctx, query, &library)
-        .await
-        .map(|n| n.notice);
+    let notice = match my_change_notice(ctx, &title, query).await {
+        Some(notice) => Some(notice),
+        None => super::watchlist::list_notice(ctx, query, &library)
+            .await
+            .map(|n| n.notice),
+    };
     let card = library.card(title.clone());
     if record.is_none() && card.is_none() {
         return not_found(Some(&ctx.user));
@@ -822,6 +1307,23 @@ async fn show(
     });
     // An admin reaches each copy's page from its line (rule 34 of the re-match design).
     let admin = ctx.user.role == Role::Admin;
+    // Anyone else who lists the title and has started it may say it is something else (rule 36),
+    // as `correcting::may_correct` answers; an admin has the copies' pages for that.
+    let correctable = if admin || holds.is_none() {
+        false
+    } else {
+        let asked = TitleRef {
+            kind: MediaKind::from(&title.0),
+            tmdb_id: title.1,
+        };
+        match correcting::may_correct(store, &ctx.user, asked).await {
+            Ok(items) => !items.is_empty(),
+            Err(e) => {
+                warn!("A title's page could not read what its viewer may change: {e}");
+                false
+            }
+        }
+    };
     // An admin can put the title on the list of any other user who does not list it.
     let mut add_for: Vec<&UserRecord> = Vec::new();
     if admin {
@@ -1007,6 +1509,14 @@ async fn show(
                                     } @else {
                                         (line)
                                     }
+                                }
+                            }
+                        }
+                        @if correctable {
+                            div.actions {
+                                a href=(format!("{path}/change")) { "This is not " (name) "?" }
+                                @if title.0 == MediaType::Show {
+                                    a href=(format!("{path}/started")) { "One episode is something else?" }
                                 }
                             }
                         }
@@ -1905,6 +2415,1285 @@ mod tests {
             ]
         );
         assert!(!body.contains("/ui/copy/"), "{body}");
+    }
+
+    /// A member's correction of a title on their own list that they have started (rules 29, 30
+    /// and 36 of the re-match design): the links under "What the library holds", the screen of the
+    /// episodes they started, and the steps of the change, which name no file, no release, no hash
+    /// and no copy's address.
+    mod members_change {
+        use super::*;
+        use crate::test_loopback::{serve_fn_or_hold, Loopback, Reply};
+        use crate::torrents::fixtures::{
+            added_directly, beside, episode_file, film, film_file, show,
+        };
+        use crate::torrents::{Files, Placement, TorrentRecord};
+        use crate::ui::html::wording::readable;
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        const SKYFALL: &str = "abcdef0123456789abcdef0123456789abcdef01";
+        const BREAKING_BAD: &str = "0123456789abcdef0123456789abcdef01234567";
+        const GB: u64 = 1_000_000_000;
+        const FILM_FILE: &str = "Skyfall.2012.1080p.BluRay/Skyfall.2012.1080p.BluRay.mkv";
+        const SMALL_FILE: &str = "Skyfall.2012.1080p.BluRay/Skyfall.2012.720p.mkv";
+        /// When the plays were made: after the copies came to the library.
+        const PLAYED_AT: u64 = 1_700_000_100;
+
+        const NOT_YOURS: &str =
+            "This is not on your list, or you have not started it, so nothing was changed.";
+        const NO_SUCH_COPY: &str = "DMM cannot tell which file in the library you watched, so nothing was changed. An admin can correct it.";
+        const CHANGED: &str =
+            "The library changed while this page was open, so nothing was changed. Look at it again.";
+        /// The sentences of a screen loaded, which changed nothing and so does not say it.
+        const NOT_YOURS_LOADED: &str = "This is not on your list, or you have not started it.";
+        const NO_SUCH_COPY_LOADED: &str =
+            "DMM cannot tell which file in the library you watched. An admin can correct it.";
+
+        /// TMDB's answer to a request for `path`: Skyfall and Spectre, Breaking Bad with the seven
+        /// episodes of its first season, a search that finds Spectre and Breaking Bad whatever was
+        /// typed, and a 404 for anything else.
+        fn tmdb_answer(path: &str) -> Reply {
+            let film = |title: &str, date: &str| {
+                format!(
+                    r#"{{"title":"{title}","release_date":"{date}","original_language":"en","spoken_languages":[{{"iso_639_1":"en"}}]}}"#
+                )
+            };
+            let body = match path {
+                "/movie/37724" => Some(film("Skyfall", "2012-10-25")),
+                "/movie/37724/external_ids" => Some(r#"{"imdb_id":"tt1074638"}"#.to_string()),
+                "/movie/206647" => Some(film("Spectre", "2015-10-26")),
+                "/movie/206647/external_ids" => Some(r#"{"imdb_id":"tt2379713"}"#.to_string()),
+                "/tv/1396" => Some(
+                    r#"{"name":"Breaking Bad","first_air_date":"2008-01-20","original_language":"en","spoken_languages":[{"iso_639_1":"en"}]}"#.to_string(),
+                ),
+                "/tv/1396/external_ids" => Some(r#"{"imdb_id":"tt0903747"}"#.to_string()),
+                "/tv/1396/season/1" => {
+                    let episodes: Vec<String> = (1..=7)
+                        .map(|e| format!(r#"{{"episode_number":{e},"air_date":"2008-01-20"}}"#))
+                        .collect();
+                    Some(format!(r#"{{"episodes":[{}]}}"#, episodes.join(",")))
+                }
+                "/search/movie" => Some(
+                    r#"{"results":[{"id":206647,"title":"Spectre","release_date":"2015-10-26"}],"total_pages":1,"total_results":1}"#.to_string(),
+                ),
+                "/search/tv" => Some(
+                    r#"{"results":[{"id":1396,"name":"Breaking Bad","first_air_date":"2008-01-20"}],"total_pages":1,"total_results":1}"#.to_string(),
+                ),
+                _ => None,
+            };
+            match body {
+                Some(body) => Reply::json(200, body),
+                None => Reply::json(404, r#"{"status_code":34}"#),
+            }
+        }
+
+        /// The path of a request, without its query.
+        fn path_of(request: &str) -> String {
+            let target = request
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or_default();
+            target.split('?').next().unwrap_or_default().to_string()
+        }
+
+        /// Skyfall's copy, added at the debrid service: the film, and a smaller stream beside it.
+        fn skyfall_copy() -> TorrentRecord {
+            added_directly(
+                vec![film(37724, "Skyfall", "2012")],
+                vec![
+                    film_file(FILM_FILE, 8 * GB, 37724),
+                    beside(SMALL_FILE, 2 * GB, MediaKind::Movie, 37724),
+                ],
+            )
+        }
+
+        /// Breaking Bad's copy, added at the debrid service: the first three episodes of season 1.
+        fn breaking_bad_copy() -> TorrentRecord {
+            added_directly(
+                vec![show(1396, "Breaking Bad", "2008")],
+                (1..=3)
+                    .map(|e| {
+                        episode_file(
+                            &format!("Breaking.Bad.S01.1080p/Breaking.Bad.S01E0{e}.1080p.mkv"),
+                            GB,
+                            1396,
+                            &[(1, e)],
+                        )
+                    })
+                    .collect(),
+            )
+        }
+
+        /// The copies as the debrid service lists them.
+        fn listing(hash: &str, record: &TorrentRecord) -> crate::rd_client::TorrentInfo {
+            let Files::Read(files) = &record.files else {
+                panic!("{hash}'s files are unread");
+            };
+            let listed: Vec<(&str, u64)> =
+                files.iter().map(|f| (f.path.as_str(), f.bytes)).collect();
+            crate::vfs::test_support::torrent_of(&format!("id-{hash}"), hash, &listed)
+        }
+
+        /// Build the served tree as a scan does, from the records of `hashes` and their listings.
+        async fn serve(app: &AppState, hashes: &[&str]) {
+            let mut shown = Vec::new();
+            for hash in hashes {
+                let record = app.store.get_torrent((*hash).into()).await.unwrap();
+                let Files::Read(files) = &record.files else {
+                    panic!("{hash}'s files are unread");
+                };
+                shown.push(crate::vfs::ShownTorrent {
+                    info: listing(hash, &record),
+                    placed: crate::torrents::Placed {
+                        titles: record.titles.clone(),
+                        files: files.clone(),
+                    },
+                    fallback: crate::vfs::MediaMetadata {
+                        title: hash.to_string(),
+                        year: None,
+                        media_type: MediaType::Movie,
+                        external_id: None,
+                    },
+                });
+            }
+            let selection = app.store.all_selection().await.into_iter().collect();
+            *app.vfs.write().await = crate::vfs::DebridVfs::build_placed(
+                shown,
+                &selection,
+                crate::vfs::EpisodeNames::Original,
+            );
+        }
+
+        struct Rig {
+            ui: UiService,
+            app: AppState,
+            store: Store,
+            users: HashMap<&'static str, (UserRecord, String)>,
+            /// While set, TMDB answers nothing.
+            tmdb_down: Arc<AtomicBool>,
+            /// How many requests TMDB was sent.
+            tmdb_asked: Arc<AtomicUsize>,
+            _tmdb: Loopback,
+        }
+
+        /// Ada, an admin, and Sam, a member, list Skyfall and have stopped it ten minutes in; Kim
+        /// lists it and has not started it; Lee has stopped it and does not list it. Sam and Kim
+        /// list Breaking Bad, of which Sam has started S01E01 and S01E02. The library holds one
+        /// copy of each, which the served tree serves.
+        async fn rig() -> Rig {
+            let f = before_setup(None).await;
+            crate::tasks::test_support::finish_setup(&f.store).await;
+            let (down, asked) = (
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicUsize::new(0)),
+            );
+            let (held, counted) = (down.clone(), asked.clone());
+            let tmdb = serve_fn_or_hold(move |request| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                (!held.load(Ordering::SeqCst)).then(|| tmdb_answer(&path_of(request)))
+            })
+            .await;
+            let mut app = f.app.clone();
+            app.tmdb_client =
+                Arc::new(TmdbClient::with_base_url("k".into(), tmdb.base.clone()).unwrap());
+            let store = f.store;
+            for (hash, record) in [
+                (SKYFALL, skyfall_copy()),
+                (BREAKING_BAD, breaking_bad_copy()),
+            ] {
+                let info = listing(hash, &record);
+                store.put_torrent(hash.into(), record).await.unwrap();
+                store
+                    .put_infos(vec![(info.id.clone(), info)])
+                    .await
+                    .unwrap();
+            }
+            for (media_type, id, name, year) in [
+                (MediaType::Movie, 37724, "Skyfall", "2012"),
+                (MediaType::Show, 1396, "Breaking Bad", "2008"),
+            ] {
+                let rec = TitleRecord {
+                    title: name.into(),
+                    year: Some(year.into()),
+                    overview: format!("What happens in {name}."),
+                    imdb_id: Some(format!("tt{id}")),
+                    fetched_at: crate::now_unix_secs(),
+                    ..Default::default()
+                };
+                store.put_title(media_type, id, rec).await.unwrap();
+            }
+            serve(&app, &[SKYFALL, BREAKING_BAD]).await;
+            let mut users = HashMap::new();
+            for (name, role) in [
+                ("Ada", Role::Admin),
+                ("Sam", Role::User),
+                ("Kim", Role::User),
+                ("Lee", Role::User),
+            ] {
+                let user = person(&store, name, role).await;
+                let token = session(&store, &user).await;
+                users.insert(name, (user, token));
+            }
+            let user = |name: &str| users[name].0.clone();
+            let (skyfall, breaking_bad) = ((MediaType::Movie, 37724), (MediaType::Show, 1396));
+            for who in ["Ada", "Sam", "Kim"] {
+                listed(&store, &user(who), skyfall.clone(), EntryOrigin::Ui, 10).await;
+            }
+            for who in ["Sam", "Kim"] {
+                listed(
+                    &store,
+                    &user(who),
+                    breaking_bad.clone(),
+                    EntryOrigin::Ui,
+                    10,
+                )
+                .await;
+            }
+            for who in ["Ada", "Sam", "Lee"] {
+                stopped(&store, &user(who), &skyfall, (0, 0)).await;
+            }
+            for episode in [(1, 1), (1, 2)] {
+                stopped(&store, &user("Sam"), &breaking_bad, episode).await;
+            }
+            Rig {
+                ui: UiService::new(app.clone()).with_tmdb_wait(Duration::from_secs(5)),
+                app,
+                store,
+                users,
+                tmdb_down: down,
+                tmdb_asked: asked,
+                _tmdb: tmdb,
+            }
+        }
+
+        /// `user` stopped `item` of `title` ten minutes in, at [`PLAYED_AT`].
+        async fn stopped(
+            store: &Store,
+            user: &UserRecord,
+            title: &(MediaType, u64),
+            (season, episode): (u32, u32),
+        ) {
+            let update = WatchUpdate {
+                media_type: title.0.clone(),
+                tmdb_id: title.1,
+                item: ItemWatch {
+                    season,
+                    episode,
+                    played: false,
+                    position_secs: 600,
+                    last_played_at: Some(PLAYED_AT),
+                },
+            };
+            store
+                .merge_watch(user.id.clone(), vec![update])
+                .await
+                .unwrap();
+        }
+
+        impl Rig {
+            fn user(&self, name: &str) -> &UserRecord {
+                &self.users[name].0
+            }
+
+            async fn page_as(&self, who: &str, path: &str) -> (StatusCode, String) {
+                let resp = self.ui.handle(signed(get(path), &self.users[who].1)).await;
+                (resp.status(), body_text(resp).await)
+            }
+
+            async fn post_as(&self, who: &str, path: &str, form: &str) -> Response<Body> {
+                self.ui
+                    .handle(signed(post(path, form), &self.users[who].1))
+                    .await
+            }
+
+            /// The copies and the corrections are as the rig wrote them.
+            async fn nothing_was_changed(&self) {
+                assert_eq!(
+                    self.store.get_torrent(SKYFALL.into()).await.unwrap(),
+                    skyfall_copy()
+                );
+                assert_eq!(
+                    self.store.get_torrent(BREAKING_BAD.into()).await.unwrap(),
+                    breaking_bad_copy()
+                );
+                let all = self.store.try_all_corrections().await.unwrap();
+                assert!(all.by_hash.is_empty(), "{all:?}");
+            }
+        }
+
+        /// The page's own content, without the bar, whose form signs out.
+        fn main_of(body: &str) -> &str {
+            let start = body.find("<main>").expect("a main");
+            let end = body.find("</main>").expect("the end of main");
+            &body[start..end]
+        }
+
+        /// The box of the title's page whose class is `class`.
+        fn section<'a>(body: &'a str, class: &str) -> &'a str {
+            let marker = format!(r#"<section class="box {class}">"#);
+            let start = body
+                .find(&marker)
+                .unwrap_or_else(|| panic!("no {class} in {body}"));
+            let rest = &body[start..];
+            &rest[..rest.find("</section>").unwrap()]
+        }
+
+        /// The name and value of each hidden field of the page's own content.
+        fn hidden_fields(body: &str) -> Vec<(String, String)> {
+            main_of(body)
+                .split(r#"<input type="hidden" name=""#)
+                .skip(1)
+                .map(|rest| {
+                    let name = rest.split('"').next().unwrap().to_string();
+                    let value = rest
+                        .split(r#"value=""#)
+                        .nth(1)
+                        .and_then(|v| v.split('"').next())
+                        .unwrap_or_default()
+                        .to_string();
+                    (name, value)
+                })
+                .collect()
+        }
+
+        /// The fingerprint a confirming screen carries.
+        fn drawn_of(body: &str) -> String {
+            hidden_fields(body)
+                .into_iter()
+                .find(|(name, _)| name == "drawn")
+                .map(|(_, value)| value)
+                .unwrap_or_default()
+        }
+
+        /// A member's page: in the library's words, and with no file's name, no release's name, no
+        /// hash and no copy's address, in its text, its links or its hidden fields.
+        fn names_no_copy(body: &str) {
+            for hash in [SKYFALL, BREAKING_BAD] {
+                assert!(!body.contains(&hash[..16]), "{hash}: {body}");
+                assert!(!body.contains(&hash[..8]), "{hash}: {body}");
+            }
+            for name in [".mkv", "Skyfall.2012", "Breaking.Bad", "1080p", "/ui/copy/"] {
+                assert!(!body.contains(name), "{name}: {body}");
+            }
+            reads_as_a_page_should(body);
+        }
+
+        /// A screen of a member's change: [`names_no_copy`], and its hidden fields name the
+        /// episode, the target and the fingerprint only, never a copy or a file.
+        fn a_change_screen(body: &str) {
+            names_no_copy(body);
+            for (name, _) in hidden_fields(body) {
+                assert!(
+                    ["item", "to", "season", "episode", "last", "drawn"].contains(&name.as_str()),
+                    "{name}: {body}"
+                );
+            }
+        }
+
+        /// Rules 29 and 36: a member who lists a film and has started it is asked under "What the
+        /// library holds" whether it is not that film. One who lists it and has not started it,
+        /// one who started it and does not list it, and an admin, who has the copy's page, are not.
+        #[tokio::test]
+        async fn a_member_who_lists_a_film_and_started_it_is_asked_whether_it_is_not_that_film() {
+            let r = rig().await;
+            let (status, body) = r.page_as("Sam", "/ui/title/m/37724").await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(
+                section(&body, "holds")
+                    .contains(r#"<a href="/ui/title/m/37724/change">This is not Skyfall?</a>"#),
+                "{body}"
+            );
+            assert!(!body.contains("One episode is something else?"), "{body}");
+            names_no_copy(&body);
+            for who in ["Kim", "Lee", "Ada"] {
+                let (status, body) = r.page_as(who, "/ui/title/m/37724").await;
+                assert_eq!(status, StatusCode::OK, "{who}");
+                assert!(!body.contains("This is not"), "{who}: {body}");
+                assert!(!body.contains("/ui/title/m/37724/change"), "{who}: {body}");
+            }
+        }
+
+        /// Rule 36: for a show the member started, a second link leads to the episodes they started,
+        /// by season and number, each a link to its change. Nobody else is given that screen, and
+        /// a film has none.
+        #[tokio::test]
+        async fn a_member_who_started_a_show_is_led_to_the_episodes_they_started() {
+            let r = rig().await;
+            let (_, body) = r.page_as("Sam", "/ui/title/s/1396").await;
+            let holds = section(&body, "holds");
+            for link in [
+                r#"<a href="/ui/title/s/1396/change">This is not Breaking Bad?</a>"#,
+                r#"<a href="/ui/title/s/1396/started">One episode is something else?</a>"#,
+            ] {
+                assert!(holds.contains(link), "{link}: {body}");
+            }
+            let (_, body) = r.page_as("Kim", "/ui/title/s/1396").await;
+            assert!(!body.contains("/started"), "{body}");
+
+            let (status, body) = r.page_as("Sam", "/ui/title/s/1396/started").await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(
+                body.contains("<h1>Which episode of Breaking Bad (2008) is something else?</h1>"),
+                "{body}"
+            );
+            assert!(body.contains("<h2>Season 1</h2>"), "{body}");
+            for (item, words) in [("S01E01", "S01E01"), ("S01E02", "S01E02")] {
+                assert!(
+                    body.contains(&format!(
+                        r#"<a href="/ui/title/s/1396/change?item={item}">{words}</a>"#
+                    )),
+                    "{item}: {body}"
+                );
+            }
+            assert!(!body.contains("S01E03"), "{body}");
+            assert!(
+                body.contains(r#"<a href="/ui/title/s/1396">Back to the title</a>"#),
+                "{body}"
+            );
+            assert_eq!(filled_buttons(&body), Vec::<String>::new(), "{body}");
+            names_no_copy(&body);
+
+            let (status, body) = r.page_as("Kim", "/ui/title/s/1396/started").await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            assert!(body.contains(NOT_YOURS_LOADED), "{body}");
+            let (status, _) = r.page_as("Sam", "/ui/title/m/37724/started").await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+
+        /// Rules 35 to 37 for a member: the search, for an episode the season and episode, and the
+        /// confirming screen, whose sentences tell the member what changes for them and for others'
+        /// lists and plays. None of them names a file, a release, a hash or a copy's address.
+        #[tokio::test]
+        async fn the_steps_of_a_members_change_name_no_copy() {
+            let r = rig().await;
+            for path in [
+                "/ui/title/m/37724/change",
+                "/ui/title/m/37724/change?q=spectre",
+                "/ui/title/s/1396/change?q=spectre",
+                "/ui/title/s/1396/change?item=S01E02",
+                "/ui/title/s/1396/change?item=S01E02&q=spectre",
+                "/ui/title/s/1396/change?item=S01E02&to=s.1396",
+                "/ui/title/m/37724/change?to=m.206647",
+                "/ui/title/s/1396/change?item=S01E02&to=s.1396&season=1&episode=5&last=",
+                "/ui/title/s/1396/change?to=m.206647",
+            ] {
+                let (status, body) = r.page_as("Sam", path).await;
+                assert_eq!(status, StatusCode::OK, "{path}: {body}");
+                a_change_screen(&body);
+            }
+
+            // The search: the Search page's form, sent to the change's own address, with one filled
+            // button and the way back to the title.
+            let (_, body) = r.page_as("Sam", "/ui/title/m/37724/change").await;
+            assert!(body.contains("<h1>Change Skyfall (2012)</h1>"), "{body}");
+            assert!(
+                body.contains(r#"action="/ui/title/m/37724/change""#),
+                "{body}"
+            );
+            assert!(body.contains(r#"data-busy="Searching…""#), "{body}");
+            assert!(
+                body.contains(r#"<label for="q">Search for the film or show it really is</label>"#),
+                "{body}"
+            );
+            assert_eq!(filled_buttons(&body), vec!["Search".to_string()], "{body}");
+            assert!(
+                body.contains(r#"<a href="/ui/title/m/37724">Back to the title</a>"#),
+                "{body}"
+            );
+            assert!(hidden_fields(&body).is_empty(), "{body}");
+
+            // Its results carry the choice, and the item for one episode.
+            let (_, body) = r.page_as("Sam", "/ui/title/m/37724/change?q=spectre").await;
+            for href in [
+                "/ui/title/m/37724/change?to=m.206647",
+                "/ui/title/m/37724/change?to=s.1396",
+            ] {
+                assert!(
+                    body.contains(&format!(r#"href="{href}""#)),
+                    "{href}: {body}"
+                );
+            }
+            let (_, body) = r.page_as("Sam", "/ui/title/s/1396/change?q=spectre").await;
+            assert!(
+                readable(&body).contains("Breaking Bad (2008) · Show · DMM shows it as this now"),
+                "{body}"
+            );
+            let (_, body) = r
+                .page_as("Sam", "/ui/title/s/1396/change?item=S01E02&q=spectre")
+                .await;
+            assert!(
+                body.contains("<h1>Change S01E02 of Breaking Bad (2008)</h1>"),
+                "{body}"
+            );
+            assert!(
+                body.contains(r#"<input type="hidden" name="item" value="S01E02">"#),
+                "{body}"
+            );
+            for href in [
+                "/ui/title/s/1396/change?item=S01E02&amp;to=m.206647",
+                "/ui/title/s/1396/change?item=S01E02&amp;to=s.1396",
+            ] {
+                assert!(
+                    body.contains(&format!(r#"href="{href}""#)),
+                    "{href}: {body}"
+                );
+            }
+
+            // The season and episode of a show chosen for one episode, filled in from the episode.
+            let (_, body) = r
+                .page_as("Sam", "/ui/title/s/1396/change?item=S01E02&to=s.1396")
+                .await;
+            assert!(body.contains(r#"name="season" value="1""#), "{body}");
+            assert!(body.contains(r#"name="episode" value="2""#), "{body}");
+            assert!(body.contains(r#"data-busy="Checking…""#), "{body}");
+            assert_eq!(filled_buttons(&body), vec!["Next".to_string()], "{body}");
+
+            // The confirming screens.
+            let (_, body) = r
+                .page_as("Sam", "/ui/title/m/37724/change?to=m.206647")
+                .await;
+            let text = readable(&body);
+            for sentence in [
+                "The 2 files shown as or beside Skyfall (2012) become the film Spectre (2015) and files beside it.",
+                "Spectre (2015) goes on your list and on Ada's and Lee's.",
+                "DMM fetches Skyfall (2012) again, since a list still holds it.",
+                "Your play of Skyfall (2012) moves to Spectre (2015).",
+                "Ada's play of Skyfall (2012) moves to Spectre (2015).",
+                "Lee's play of Skyfall (2012) moves to Spectre (2015).",
+            ] {
+                assert!(text.contains(sentence), "{sentence}: {text}");
+            }
+            assert!(!text.contains("Sam's"), "{text}");
+            assert_eq!(
+                filled_buttons(&body),
+                vec!["Change it".to_string()],
+                "{body}"
+            );
+            assert!(body.contains(r#"data-busy="Changing…""#), "{body}");
+            assert!(body.contains(r#"method="post""#), "{body}");
+            assert_eq!(drawn_of(&body).len(), 16, "{body}");
+            let (_, body) = r
+                .page_as(
+                    "Sam",
+                    "/ui/title/s/1396/change?item=S01E02&to=s.1396&season=1&episode=5&last=",
+                )
+                .await;
+            let text = readable(&body);
+            for sentence in [
+                "The file shown as S01E02 of Breaking Bad (2008) becomes S01E05 of Breaking Bad (2008).",
+                "Your play of Breaking Bad (2008) moves to another episode of it.",
+            ] {
+                assert!(text.contains(sentence), "{sentence}: {text}");
+            }
+            let fields = hidden_fields(&body);
+            for field in [
+                ("item", "S01E02"),
+                ("to", "s.1396"),
+                ("season", "1"),
+                ("episode", "5"),
+                ("last", "5"),
+            ] {
+                assert!(
+                    fields.contains(&(field.0.to_string(), field.1.to_string())),
+                    "{field:?}: {body}"
+                );
+            }
+            let (_, body) = r
+                .page_as("Sam", "/ui/title/s/1396/change?to=m.206647")
+                .await;
+            assert!(
+                readable(&body).contains("become the film Spectre (2015)"),
+                "{body}"
+            );
+            // Drawing them changed nothing.
+            r.nothing_was_changed().await;
+        }
+
+        /// Rule 39: the confirmed change answers 303 to the title's page, which says what was done
+        /// while the store agrees that this member made it.
+        #[tokio::test]
+        async fn a_confirmed_change_answers_303_to_the_titles_page_with_its_notice() {
+            let r = rig().await;
+            let (_, body) = r
+                .page_as("Sam", "/ui/title/m/37724/change?to=m.206647")
+                .await;
+            let resp = r
+                .post_as(
+                    "Sam",
+                    "/ui/title/m/37724/change",
+                    &format!("to=m.206647&drawn={}", drawn_of(&body)),
+                )
+                .await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+            let back = location(&resp).to_string();
+            assert_eq!(back, "/ui/title/m/37724?did=changed&to=m.206647");
+            let record = r.store.get_torrent(SKYFALL.into()).await.unwrap();
+            let Files::Read(files) = &record.files else {
+                unreachable!()
+            };
+            assert_eq!(files[0].placement, Placement::Film { tmdb_id: 206647 });
+            let (status, body) = r.page_as("Sam", &back).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(
+                body.contains(
+                    r#"<p class="notice good" role="status">Changed: what DMM showed as Skyfall (2012) is now the film Spectre (2015).</p>"#
+                ),
+                "{body}"
+            );
+            names_no_copy(&body);
+            // A notice the store does not agree with is not drawn: one of a change the viewer did
+            // not make, and one to another title.
+            let (_, body) = r.page_as("Kim", &back).await;
+            assert!(!body.contains("Changed:"), "{body}");
+            let (_, body) = r
+                .page_as("Sam", "/ui/title/m/37724?did=changed&to=m.1")
+                .await;
+            assert!(!body.contains("Changed:"), "{body}");
+
+            // One episode.
+            let path = "/ui/title/s/1396/change?item=S01E02&to=s.1396&season=1&episode=5&last=";
+            let (_, body) = r.page_as("Sam", path).await;
+            let resp = r
+                .post_as(
+                    "Sam",
+                    "/ui/title/s/1396/change",
+                    &format!(
+                        "item=S01E02&to=s.1396&season=1&episode=5&last=5&drawn={}",
+                        drawn_of(&body)
+                    ),
+                )
+                .await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+            let back = location(&resp).to_string();
+            assert_eq!(back, "/ui/title/s/1396?did=changed&to=s.1396&item=S01E02");
+            let (_, body) = r.page_as("Sam", &back).await;
+            assert!(
+                body.contains(
+                    r#"<p class="notice good" role="status">Changed: what DMM showed as S01E02 of Breaking Bad (2008) is now S01E05 of Breaking Bad (2008).</p>"#
+                ),
+                "{body}"
+            );
+            names_no_copy(&body);
+        }
+
+        /// Rule 29: a change posted by hand for a title the member does not list, has not
+        /// started, or for an episode they have not started, answers 403 and changes nothing, and
+        /// so does one asked of a film for an episode. Their screens are refused the same way.
+        #[tokio::test]
+        async fn a_change_posted_by_hand_for_what_the_member_may_not_change_is_refused() {
+            let r = rig().await;
+            for (who, path, form) in [
+                ("Kim", "/ui/title/m/37724/change", "to=m.206647"),
+                ("Lee", "/ui/title/m/37724/change", "to=m.206647"),
+                ("Sam", "/ui/title/s/1396/change", "item=S01E03&to=m.206647"),
+                ("Sam", "/ui/title/m/37724/change", "item=S01E01&to=m.206647"),
+            ] {
+                let resp = r
+                    .post_as(who, path, &format!("{form}&drawn=0123456789abcdef"))
+                    .await;
+                assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{who} {form}");
+                let body = body_text(resp).await;
+                assert!(
+                    body.contains(&format!(
+                        r#"<p class="problem" role="alert">{NOT_YOURS}</p>"#
+                    )),
+                    "{who} {form}: {body}"
+                );
+                assert!(!main_of(&body).contains("<button"), "{who} {form}: {body}");
+                assert!(!main_of(&body).contains("<form"), "{who} {form}: {body}");
+                names_no_copy(&body);
+                let (status, _) = r.page_as(who, &format!("{path}?{form}")).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{who} {form}");
+            }
+            // Nor may a member name a copy.
+            let resp = r
+                .post_as(
+                    "Sam",
+                    &format!("/ui/copy/{}/change", &SKYFALL[..16]),
+                    "file=0&to=m.206647&drawn=0123456789abcdef",
+                )
+                .await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+            r.nothing_was_changed().await;
+        }
+
+        /// `Refused::NotAllowed` again at the press: a member whose title left their list, or whose
+        /// play was cleared, after the confirming screen was drawn is refused with 403, and nothing
+        /// is changed.
+        #[tokio::test]
+        async fn a_member_who_may_no_longer_change_it_when_they_press_is_refused() {
+            let r = rig().await;
+            let sam = r.user("Sam").clone();
+            let (_, body) = r
+                .page_as("Sam", "/ui/title/m/37724/change?to=m.206647")
+                .await;
+            let drawn = drawn_of(&body);
+            r.store
+                .apply_list_changes(
+                    vec![ListChange::Remove {
+                        user_id: sam.id.clone(),
+                        media_type: MediaType::Movie,
+                        tmdb_id: 37724,
+                        reason: LeftReason::Removed,
+                    }],
+                    20,
+                )
+                .await
+                .unwrap();
+            let resp = r
+                .post_as(
+                    "Sam",
+                    "/ui/title/m/37724/change",
+                    &format!("to=m.206647&drawn={drawn}"),
+                )
+                .await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+            let body = body_text(resp).await;
+            assert!(body.contains(NOT_YOURS), "{body}");
+            assert!(!main_of(&body).contains("<button"), "{body}");
+
+            let path = "/ui/title/s/1396/change?item=S01E02&to=s.1396&season=1&episode=5&last=";
+            let (_, body) = r.page_as("Sam", path).await;
+            let drawn = drawn_of(&body);
+            // Sam's play of S01E02 is cleared; that of S01E01 stays.
+            let first_only = crate::watch_state::TitleWatch {
+                items: vec![ItemWatch {
+                    season: 1,
+                    episode: 1,
+                    played: false,
+                    position_secs: 600,
+                    last_played_at: Some(PLAYED_AT),
+                }],
+                ..Default::default()
+            };
+            r.store.put_raw_watch_row(
+                &sam.id,
+                MediaType::Show,
+                1396,
+                &serde_json::to_vec(&first_only).unwrap(),
+            );
+            let resp = r
+                .post_as(
+                    "Sam",
+                    "/ui/title/s/1396/change",
+                    &format!("item=S01E02&to=s.1396&season=1&episode=5&last=5&drawn={drawn}"),
+                )
+                .await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+            assert!(body_text(resp).await.contains(NOT_YOURS));
+            r.nothing_was_changed().await;
+        }
+
+        /// Rule 38: a change sent with a fingerprint that no confirming screen drew is refused with
+        /// 409, and the screen as it is now under the sentence, with a fresh fingerprint.
+        #[tokio::test]
+        async fn a_change_sent_with_a_fingerprint_no_screen_drew_is_refused_with_409() {
+            let r = rig().await;
+            let resp = r
+                .post_as(
+                    "Sam",
+                    "/ui/title/m/37724/change",
+                    "to=m.206647&drawn=0123456789abcdef",
+                )
+                .await;
+            assert_eq!(resp.status(), StatusCode::CONFLICT);
+            let body = body_text(resp).await;
+            assert!(
+                body.contains(&format!(r#"<p class="problem" role="alert">{CHANGED}</p>"#)),
+                "{body}"
+            );
+            assert!(
+                readable(&body).contains("become the film Spectre (2015)"),
+                "{body}"
+            );
+            let drawn = drawn_of(&body);
+            assert_eq!(drawn.len(), 16, "{body}");
+            assert_ne!(drawn, "0123456789abcdef");
+            a_change_screen(&body);
+            r.nothing_was_changed().await;
+        }
+
+        /// Rule 38: the fingerprint a screen drew for one episode, or for one target, sent with
+        /// another is refused with 409 and changes nothing, since the plan of what was sent is not
+        /// the plan the screen said.
+        #[tokio::test]
+        async fn a_fingerprint_drawn_for_one_episode_or_target_is_refused_for_another() {
+            let r = rig().await;
+            let (_, body) = r
+                .page_as(
+                    "Sam",
+                    "/ui/title/s/1396/change?item=S01E01&to=s.1396&season=1&episode=5&last=",
+                )
+                .await;
+            let for_the_first = drawn_of(&body);
+            assert_eq!(for_the_first.len(), 16, "{body}");
+            let (_, body) = r
+                .page_as(
+                    "Sam",
+                    "/ui/title/s/1396/change?item=S01E02&to=s.1396&season=1&episode=5&last=",
+                )
+                .await;
+            let for_the_fifth = drawn_of(&body);
+            assert_eq!(for_the_fifth.len(), 16, "{body}");
+            for (what, form) in [
+                (
+                    "another episode",
+                    format!(
+                        "item=S01E02&to=s.1396&season=1&episode=5&last=5&drawn={for_the_first}"
+                    ),
+                ),
+                (
+                    "another target",
+                    format!(
+                        "item=S01E02&to=s.1396&season=1&episode=6&last=6&drawn={for_the_fifth}"
+                    ),
+                ),
+            ] {
+                let resp = r.post_as("Sam", "/ui/title/s/1396/change", &form).await;
+                assert_eq!(resp.status(), StatusCode::CONFLICT, "{what}");
+                let body = body_text(resp).await;
+                assert!(
+                    body.contains(&format!(r#"<p class="problem" role="alert">{CHANGED}</p>"#)),
+                    "{what}: {body}"
+                );
+                a_change_screen(&body);
+                r.nothing_was_changed().await;
+            }
+        }
+
+        /// Rule 38: a confirming screen drawn before the library's record of the copy changed is
+        /// refused with 409 when it is sent, and nothing more is written.
+        #[tokio::test]
+        async fn a_change_drawn_before_the_copys_record_changed_is_refused_with_409() {
+            let r = rig().await;
+            let (_, body) = r
+                .page_as("Sam", "/ui/title/m/37724/change?to=m.206647")
+                .await;
+            let drawn = drawn_of(&body);
+            assert_eq!(drawn.len(), 16, "{body}");
+            // The smaller stream is no longer shown beside the film.
+            let mut now = skyfall_copy();
+            let Files::Read(files) = &mut now.files else {
+                unreachable!()
+            };
+            files[1].placement = Placement::Nothing { beside: None };
+            r.store
+                .put_torrent(SKYFALL.into(), now.clone())
+                .await
+                .unwrap();
+            let resp = r
+                .post_as(
+                    "Sam",
+                    "/ui/title/m/37724/change",
+                    &format!("to=m.206647&drawn={drawn}"),
+                )
+                .await;
+            assert_eq!(resp.status(), StatusCode::CONFLICT);
+            let body = body_text(resp).await;
+            assert!(
+                body.contains(&format!(r#"<p class="problem" role="alert">{CHANGED}</p>"#)),
+                "{body}"
+            );
+            a_change_screen(&body);
+            assert_ne!(drawn_of(&body), drawn, "{body}");
+            assert_eq!(r.store.get_torrent(SKYFALL.into()).await.unwrap(), now);
+            assert!(r
+                .store
+                .try_all_corrections()
+                .await
+                .unwrap()
+                .by_hash
+                .is_empty());
+        }
+
+        /// The episodes started cannot be listed while the plays cannot be read: 503, with the
+        /// sentence of a screen loaded, logged at warn.
+        #[tokio::test]
+        async fn the_episodes_started_answer_503_while_the_plays_cannot_be_read() {
+            let r = rig().await;
+            let sam = r.user("Sam").clone();
+            r.store
+                .put_raw_watch_row(&sam.id, MediaType::Show, 1396, b"from a later build");
+            let ((status, body), logs) = crate::test_log::capture_async(
+                tracing::Level::WARN,
+                r.page_as("Sam", "/ui/title/s/1396/started"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert!(
+                body.contains(
+                    r#"<p class="problem" role="alert">Something DMM needs to read could not be read, so it cannot be changed now. Try again in a minute.</p>"#
+                ),
+                "{body}"
+            );
+            assert!(!main_of(&body).contains("<form"), "{body}");
+            assert!(
+                logs.contains("The episodes started of a show could not be read"),
+                "{logs}"
+            );
+            names_no_copy(&body);
+        }
+
+        /// A kind in the address that is not the title's names another title, which the member
+        /// does not list: 403 on the screen and on a change sent, and nothing changes.
+        #[tokio::test]
+        async fn a_kind_in_the_address_that_is_not_the_titles_is_refused() {
+            let r = rig().await;
+            for path in [
+                "/ui/title/s/37724/change",
+                "/ui/title/s/37724/change?to=m.206647",
+                "/ui/title/m/1396/change?to=m.206647",
+            ] {
+                let (status, body) = r.page_as("Sam", path).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
+                assert!(body.contains(NOT_YOURS_LOADED), "{path}: {body}");
+            }
+            for path in ["/ui/title/s/37724/change", "/ui/title/m/1396/change"] {
+                let resp = r
+                    .post_as("Sam", path, "to=m.206647&drawn=0123456789abcdef")
+                    .await;
+                assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{path}");
+                let body = body_text(resp).await;
+                assert!(body.contains(NOT_YOURS), "{path}: {body}");
+                assert!(!main_of(&body).contains("<form"), "{path}: {body}");
+            }
+            r.nothing_was_changed().await;
+        }
+
+        /// The confirming sentences told to the member: "your list" alone, "your list and Lee's"
+        /// with one other list, and "Your plays" of several episodes.
+        #[tokio::test]
+        async fn the_confirming_sentences_tell_the_member_of_their_own_list_and_plays() {
+            use crate::correcting::{plan, Subject, Target};
+            use crate::watchlist::ListChange;
+            let r = rig().await;
+            let users: HashMap<String, UserRecord> = ["Ada", "Sam", "Kim", "Lee"]
+                .into_iter()
+                .map(|name| (r.user(name).id.clone(), r.user(name).clone()))
+                .collect();
+            let (sam, lee) = (r.user("Sam").clone(), r.user("Lee").clone());
+            let mine = |kind, tmdb_id| Subject::Mine {
+                title: TitleRef { kind, tmdb_id },
+                episode: None,
+            };
+            let film = plan(
+                &r.app,
+                &sam,
+                &mine(MediaKind::Movie, 37724),
+                Some(&Target::Film(206647)),
+                crate::now_unix_secs(),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+            let added_for = |ids: &[&str]| {
+                let mut plan = film.clone();
+                plan.lists.retain(
+                    |c| matches!(c, ListChange::Add(e) if ids.contains(&e.user_id.as_str())),
+                );
+                copy::sentences_for(&plan, &users, &|_| None, Some(&sam.id))
+            };
+            let said = added_for(&[&sam.id]);
+            assert!(
+                said.contains(&"Spectre (2015) goes on your list.".to_string()),
+                "{said:#?}"
+            );
+            let said = added_for(&[&sam.id, &lee.id]);
+            assert!(
+                said.contains(&"Spectre (2015) goes on your list and Lee's.".to_string()),
+                "{said:#?}"
+            );
+
+            // S01E02 to S01E05 moves one play; a file of two episodes moved to two others moves
+            // two, as this second move makes it.
+            let mut episodes = plan(
+                &r.app,
+                &sam,
+                &Subject::Mine {
+                    title: TitleRef {
+                        kind: MediaKind::Series,
+                        tmdb_id: 1396,
+                    },
+                    episode: Some((1, 2)),
+                },
+                Some(&Target::Episodes {
+                    show: 1396,
+                    season: 1,
+                    first: 5,
+                    last: 5,
+                }),
+                crate::now_unix_secs(),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+            assert_eq!(episodes.plays.len(), 1, "{:?}", episodes.plays);
+            let mut second = episodes.plays[0].clone();
+            second.from.2 = (1, 1);
+            second.to.2 = (1, 6);
+            episodes.plays.push(second);
+            let said = copy::sentences_for(&episodes, &users, &|_| None, Some(&sam.id));
+            assert!(
+                said.contains(
+                    &"Your plays of 2 episodes of Breaking Bad (2008) move to other episodes of it."
+                        .to_string()
+                ),
+                "{said:#?}"
+            );
+            r.nothing_was_changed().await;
+        }
+
+        /// Rulings 18 and 19: when the library serves the film from no copy DMM can name, or the
+        /// tree is older than a correction, the member is told that DMM cannot tell which file
+        /// they watched and that an admin can correct it, with nothing that would send the change
+        /// again.
+        #[tokio::test]
+        async fn a_film_the_library_serves_from_no_copy_it_can_name_says_an_admin_can_correct_it() {
+            let r = rig().await;
+            *r.app.vfs.write().await = crate::vfs::DebridVfs::new();
+            let (_, body) = r
+                .page_as("Sam", "/ui/title/m/37724/change?to=m.206647")
+                .await;
+            assert!(
+                body.contains(&format!(
+                    r#"<p class="problem" role="alert">{NO_SUCH_COPY_LOADED}</p>"#
+                )),
+                "{body}"
+            );
+            assert!(!main_of(&body).contains("<form"), "{body}");
+            assert!(
+                body.contains(r#"<a href="/ui/title/m/37724">Back to the title</a>"#),
+                "{body}"
+            );
+            names_no_copy(&body);
+            let resp = r
+                .post_as(
+                    "Sam",
+                    "/ui/title/m/37724/change",
+                    "to=m.206647&drawn=0123456789abcdef",
+                )
+                .await;
+            let body = body_text(resp).await;
+            assert!(body.contains(NO_SUCH_COPY), "{body}");
+            assert!(!main_of(&body).contains("<form"), "{body}");
+            r.nothing_was_changed().await;
+        }
+
+        /// A screen loaded changes nothing, so its refusal says why the change cannot be made and
+        /// not that nothing was changed; the refusal of a change sent says that (Task 10's rule for
+        /// a copy's screens).
+        #[tokio::test]
+        async fn a_screen_loaded_says_why_it_cannot_be_changed_without_saying_nothing_was_changed()
+        {
+            let r = rig().await;
+            for (who, path) in [
+                ("Kim", "/ui/title/m/37724/change"),
+                ("Kim", "/ui/title/m/37724/change?to=m.206647"),
+                ("Kim", "/ui/title/s/1396/started"),
+                ("Lee", "/ui/title/m/37724/change"),
+                ("Sam", "/ui/title/s/1396/change?item=S01E03"),
+            ] {
+                let (status, body) = r.page_as(who, path).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{who} {path}");
+                assert!(
+                    body.contains(&format!(
+                        r#"<p class="problem" role="alert">{NOT_YOURS_LOADED}</p>"#
+                    )),
+                    "{who} {path}: {body}"
+                );
+                assert!(
+                    !body.contains("nothing was changed"),
+                    "{who} {path}: {body}"
+                );
+            }
+            *r.app.vfs.write().await = crate::vfs::DebridVfs::new();
+            let (status, body) = r
+                .page_as("Sam", "/ui/title/m/37724/change?to=m.206647")
+                .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert!(body.contains(NO_SUCH_COPY_LOADED), "{body}");
+            assert!(!body.contains("nothing was changed"), "{body}");
+        }
+
+        /// Ruling 21: an episode set to the episode it is shown as is nothing to change. The screen
+        /// loaded says so with no button, and a change sent anyway says nothing was changed.
+        #[tokio::test]
+        async fn an_episode_set_to_what_it_is_shown_as_is_nothing_to_change() {
+            let r = rig().await;
+            let path = "/ui/title/s/1396/change?item=S01E02&to=s.1396&season=1&episode=2&last=";
+            let (status, body) = r.page_as("Sam", path).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert!(
+                body.contains(
+                    r#"<p class="problem" role="alert">DMM shows it as that already, so there is nothing to change.</p>"#
+                ),
+                "{body}"
+            );
+            assert!(!main_of(&body).contains("<form"), "{body}");
+            a_change_screen(&body);
+            let resp = r
+                .post_as(
+                    "Sam",
+                    "/ui/title/s/1396/change",
+                    "item=S01E02&to=s.1396&season=1&episode=2&last=2&drawn=0123456789abcdef",
+                )
+                .await;
+            assert_eq!(resp.status(), StatusCode::CONFLICT);
+            let body = body_text(resp).await;
+            assert!(
+                body.contains(
+                    r#"<p class="problem" role="alert">DMM shows it as that already, so nothing was changed.</p>"#
+                ),
+                "{body}"
+            );
+            assert!(!main_of(&body).contains("<form"), "{body}");
+            r.nothing_was_changed().await;
+        }
+
+        /// A change sent with a season or episode that is not numbers, or with none, answers 422
+        /// with the screen that asks for them, and changes nothing; one sent by a member who may
+        /// not change the title is refused first, with 403.
+        #[tokio::test]
+        async fn a_change_sent_with_a_season_or_episode_that_is_not_numbers_answers_422() {
+            let r = rig().await;
+            for form in [
+                "item=S01E02&to=s.1396&season=one&episode=5&last=",
+                "item=S01E02&to=s.1396&season=1&episode=5&last=3",
+                "item=S01E02&to=s.1396",
+            ] {
+                let resp = r
+                    .post_as(
+                        "Sam",
+                        "/ui/title/s/1396/change",
+                        &format!("{form}&drawn=0123456789abcdef"),
+                    )
+                    .await;
+                assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY, "{form}");
+                let body = body_text(resp).await;
+                assert!(
+                    body.contains("Give the season and the episode as numbers, the last episode no earlier than the first."),
+                    "{form}: {body}"
+                );
+                a_change_screen(&body);
+            }
+            let resp = r
+                .post_as(
+                    "Kim",
+                    "/ui/title/s/1396/change",
+                    "item=S01E02&to=s.1396&season=one&episode=5&drawn=0123456789abcdef",
+                )
+                .await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+            assert!(body_text(resp).await.contains(NOT_YOURS));
+            r.nothing_was_changed().await;
+        }
+
+        /// A refused change whose list and plays then cannot be read again answers 503, logged at
+        /// warn by the read after the refusal, and changes nothing.
+        #[tokio::test]
+        async fn a_refused_change_whose_plays_cannot_be_read_again_answers_503() {
+            let r = rig().await;
+            let sam = r.user("Sam").clone();
+            r.store
+                .put_raw_watch_row(&sam.id, MediaType::Movie, 37724, b"from a later build");
+            let (resp, logs) = crate::test_log::capture_async(
+                tracing::Level::WARN,
+                r.post_as(
+                    "Sam",
+                    "/ui/title/m/37724/change",
+                    "to=m.206647&drawn=0123456789abcdef",
+                ),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let body = body_text(resp).await;
+            assert!(!main_of(&body).contains("<form"), "{body}");
+            assert!(
+                logs.contains("could not read the list or the plays again after a refusal"),
+                "{logs}"
+            );
+            names_no_copy(&body);
+            r.nothing_was_changed().await;
+        }
+
+        /// A change refused because TMDB gave no answer is drawn without asking TMDB again, so the
+        /// press waits no longer than one bound.
+        #[tokio::test]
+        async fn a_change_tmdb_does_not_answer_asks_it_once() {
+            let r = rig().await;
+            r.tmdb_down.store(true, Ordering::SeqCst);
+            r.tmdb_asked.store(0, Ordering::SeqCst);
+            let ui = UiService::new(r.app.clone()).with_tmdb_wait(Duration::from_millis(300));
+            let resp = ui
+                .handle(signed(
+                    post(
+                        "/ui/title/m/37724/change",
+                        "to=m.206647&drawn=0123456789abcdef",
+                    ),
+                    &r.users["Sam"].1,
+                ))
+                .await;
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let body = body_text(resp).await;
+            assert!(
+                body.contains(
+                    r#"<p class="problem" role="alert">TMDB gave no answer, so nothing was changed. Try again in a minute.</p>"#
+                ),
+                "{body}"
+            );
+            assert!(!main_of(&body).contains("<button"), "{body}");
+            assert_eq!(r.tmdb_asked.load(Ordering::SeqCst), 1);
+            r.nothing_was_changed().await;
+        }
+
+        /// Every refusal a member can read names no copy's name, file or release, and keeps to the
+        /// library's words.
+        #[test]
+        fn every_refusal_a_member_reads_is_in_the_librarys_words() {
+            use crate::correcting::Refused;
+            for refused in [
+                Refused::NoSuchCopy,
+                Refused::StillChecking,
+                Refused::NotReadYet,
+                Refused::NotAllowed,
+                Refused::NoSuchEpisode,
+                Refused::TmdbUnavailable,
+                Refused::NothingToChange,
+                Refused::Changed,
+                Refused::Unreadable,
+                Refused::Unsaved,
+            ] {
+                for said in [members_refusal(refused), members_refusal_unsent(refused)] {
+                    assert!(said.ends_with('.'), "{refused:?}: {said}");
+                    for word in ["this copy", "release", "hash", ".mkv", "/ui/copy/"] {
+                        assert!(!said.contains(word), "{refused:?}: {said}");
+                    }
+                    crate::ui::html::wording::assert_wording(said);
+                }
+                // A screen loaded changed nothing and does not say so; only a change sent is
+                // refused as `Changed`.
+                let loaded = members_refusal_unsent(refused);
+                if refused != Refused::Changed {
+                    assert!(
+                        !loaded.contains("nothing was changed"),
+                        "{refused:?}: {loaded}"
+                    );
+                }
+            }
+            assert_eq!(members_refusal(Refused::NotAllowed), NOT_YOURS);
+            assert_eq!(members_refusal(Refused::NoSuchCopy), NO_SUCH_COPY);
+            assert_eq!(members_refusal(Refused::Changed), CHANGED);
+            assert_eq!(
+                members_refusal_unsent(Refused::NotAllowed),
+                NOT_YOURS_LOADED
+            );
+            assert_eq!(
+                members_refusal_unsent(Refused::NoSuchCopy),
+                NO_SUCH_COPY_LOADED
+            );
+        }
     }
 
     /// Rule 8: a settled copy whose torrent has left the account, no longer among the stored

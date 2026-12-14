@@ -8,6 +8,7 @@ pub(crate) mod search;
 pub(crate) mod settings;
 pub(crate) mod setup;
 pub(crate) mod signin;
+mod steps;
 pub(crate) mod title;
 pub(crate) mod users;
 pub(crate) mod watchlist;
@@ -85,7 +86,7 @@ where
     if search::is_search_path(&path) && req.method() == Method::GET {
         return search::handle(ctx, req).await;
     }
-    if title::is_title_path(&path) && req.method() == Method::GET {
+    if title::is_title_path(&path) {
         return title::handle(ctx, req).await;
     }
     if copy::is_copy_path(&path) {

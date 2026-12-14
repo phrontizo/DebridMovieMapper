@@ -171,6 +171,25 @@ test("a copy's change and the removal of a correction post and redirect", async 
   await expect(page.getByRole('status')).toHaveText(/^Correction removed: .+ again\.$/);
 });
 
+test("a member's change of a title on her own list posts and redirects", async ({ page, context }) => {
+  const h = await start('household');
+  await signIn(context, h, 'member');
+  const film = h.own_changes.film.path;
+  // From the film's page, the search for what it really is, its result, and the confirming screen.
+  await page.goto(at(h, film));
+  await page.getByRole('link', { name: `This is not ${h.own_changes.film.name}?` }).click();
+  await page.getByLabel('Search for the film or show it really is').fill(h.searches.several);
+  const searched = await answer(page, 'GET', `${film}/change`, () => page.getByRole('button', { name: 'Search' }).click());
+  expect(searched.status).toBe(200);
+  await page.getByRole('link', { name: 'Harbour Master (2018) · Film' }).click();
+  await expect(page.getByRole('button', { name: 'Change it' })).toBeVisible();
+  const changed = await answer(page, 'POST', `${film}/change`, () => page.getByRole('button', { name: 'Change it' }).click());
+  expect(changed).toEqual({ status: 303, location: `${film}?did=changed&to=m.301` });
+  await expect(page.getByRole('status')).toHaveText(
+    `Changed: what DMM showed as ${h.own_changes.film.name} (2016) is now the film Harbour Master (2018).`,
+  );
+});
+
 test('every setup form that waits on another service posts and redirects', async ({ page }) => {
   const setup = await start('setup');
   const posts = [];
