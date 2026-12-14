@@ -22,10 +22,11 @@ use crate::store::{CorrectionWrite, ListSnapshot, OwnedStatus, PlayMove, Selecti
 use crate::tasks::media_type_of;
 use crate::tmdb_client::{error_is_permanent, TmdbClient};
 use crate::torrents::{
-    FetchedFor, FileRecord, Files, HeldTitle, Origin, Placement, TitleRef, TorrentRecord,
+    pair_with_listing, FetchedFor, FileRecord, Files, HeldTitle, Origin, Placement, TitleRef,
+    TorrentRecord,
 };
 use crate::users::{Role, UserRecord};
-use crate::vfs::{is_video_file, MediaType};
+use crate::vfs::{is_video_file, MediaType, VfsNode};
 use crate::watch_state::{ItemWatch, TitleWatch, MOVIE_ITEM};
 use crate::watchlist::{
     designated_among, movie_finished, new_entry, EntryOrigin, LeftReason, ListChange,
@@ -43,7 +44,8 @@ pub enum Subject {
     File { hash: String, path: String },
     /// Every file of a copy shown as the title or beside it (rule 9).
     Title { hash: String, title: TitleRef },
-    /// A title a member started, or one episode of it (rules 29 and 30).
+    /// A title on the user's own list that they started, or one episode of it (rules 29 and 30);
+    /// `episode` is `None` for a film or a whole show.
     Mine {
         title: TitleRef,
         episode: Option<(u32, u32)>,
@@ -185,13 +187,16 @@ impl Plan {
 }
 
 /// The plan of what `by`'s correction of `subject` to `target` (`None` for an undo) changes, made
-/// at `now`. Nothing is written. Only an admin corrects a copy's files (rule 28); a member's
-/// correction (`Subject::Mine`) is not planned. The copy's record, the release's corrections
-/// (a row that does not decode is `Unreadable`), the release's cached listing (else the record's
-/// files) and the selection slots are read, and the target is read from TMDB within `tmdb_wait`
-/// (rule 5). Then every record, the lists, the watch state, the users and the settings record are
-/// read ([`read_library`], `Unreadable` when one cannot be), and [`follow`] plans what follows for
-/// the plays and the lists.
+/// at `now`. Nothing is written. Only an admin names a copy's files, a title of a copy or a
+/// correction to remove (rule 28). Any user, an admin too, may correct a title on their own list
+/// that they started (`Subject::Mine`, rules 29 and 30): [`mine`] refuses it first, then names the
+/// copies and files the library serves them as an admin would, and those are planned as an
+/// admin's are. For each copy, its record, the release's corrections (a row that does not decode
+/// is `Unreadable`), the release's cached listing (else the record's files) and the selection
+/// slots are read, and the target is read from TMDB once within `tmdb_wait` (rule 5). A refusal
+/// of any one copy refuses the whole plan. Then every record, the lists, the watch state, the
+/// users and the settings record are read ([`read_library`], `Unreadable` when one cannot be), and
+/// [`follow`] plans what follows for the plays and the lists.
 pub async fn plan(
     app: &AppState,
     by: &UserRecord,
@@ -200,64 +205,384 @@ pub async fn plan(
     now: u64,
     tmdb_wait: Duration,
 ) -> Result<Plan, Refused> {
-    let hash = match subject {
-        Subject::Mine { .. } => return Err(Refused::NotAllowed),
+    // What is corrected, copy by copy, as an admin would name it: a user's own correction is
+    // turned into the copies and files the library serves them (rule 30), and nothing else.
+    let subjects = match subject {
+        Subject::Mine { title, episode } => mine(app, by, *title, *episode).await?,
         _ if by.role != Role::Admin => return Err(Refused::NotAllowed),
-        Subject::File { hash, .. } | Subject::Title { hash, .. } | Subject::Undo { hash, .. } => {
-            hash.to_ascii_lowercase()
+        Subject::File { .. } | Subject::Title { .. } | Subject::Undo { .. } => {
+            vec![subject.clone()]
         }
     };
-    let record = app
-        .store
-        .get_torrent(hash.clone())
-        .await
-        .ok_or(Refused::NoSuchCopy)?;
-    may_be_corrected(&record, subject)?;
-    let corrections = app
-        .store
-        .corrections_of(hash.clone())
-        .await
-        .map_err(|_| Refused::Unreadable)?;
-    let change = match (subject, target) {
-        (Subject::Undo { path, .. }, _) => Change::Undo { path },
+    let mut copies_drawn = Vec::with_capacity(subjects.len());
+    for subject in &subjects {
+        let hash = match subject {
+            Subject::File { hash, .. }
+            | Subject::Title { hash, .. }
+            | Subject::Undo { hash, .. } => hash.to_ascii_lowercase(),
+            Subject::Mine { .. } => return Err(Refused::NotAllowed),
+        };
+        let record = app
+            .store
+            .get_torrent(hash.clone())
+            .await
+            .ok_or(Refused::NoSuchCopy)?;
+        may_be_corrected(&record, subject)?;
+        let corrections = app
+            .store
+            .corrections_of(hash.clone())
+            .await
+            .map_err(|_| Refused::Unreadable)?;
+        copies_drawn.push((subject, hash, record, corrections));
+    }
+    let to = match (subject, target) {
+        (Subject::Undo { .. }, _) => None,
         (_, None) => return Err(Refused::NothingToChange),
-        (Subject::File { path, .. }, Some(target)) => Change::File {
-            path,
-            to: resolve(&app.tmdb_client, target, tmdb_wait).await?,
-        },
-        (Subject::Title { title, .. }, Some(target)) => Change::Title {
-            title: *title,
-            to: resolve(&app.tmdb_client, target, tmdb_wait).await?,
-        },
-        (Subject::Mine { .. }, Some(_)) => return Err(Refused::NotAllowed),
+        (_, Some(target)) => Some(resolve(&app.tmdb_client, target, tmdb_wait).await?),
     };
-    let listing = listing_for(&app.store, &hash, files_to_correct(&record)?).await;
     let selection = app
         .store
         .try_all_selection()
         .await
         .map_err(|_| Refused::Unreadable)?;
-    let drawn = Drawn {
-        hash: &hash,
-        record: &record,
-        corrections: &corrections,
-        listing: &listing,
-        selection: &selection,
-    };
-    let planned = plan_copy(&drawn, change, by, now)?;
+    let mut planned = Vec::with_capacity(copies_drawn.len());
+    for (subject, hash, record, corrections) in &copies_drawn {
+        let change = match (subject, &to) {
+            (Subject::Undo { path, .. }, _) => Change::Undo { path },
+            (Subject::File { path, .. }, Some(to)) => Change::File {
+                path,
+                to: to.clone(),
+            },
+            (Subject::Title { title, .. }, Some(to)) => Change::Title {
+                title: *title,
+                to: to.clone(),
+            },
+            _ => return Err(Refused::NothingToChange),
+        };
+        let listing = listing_for(&app.store, hash, files_to_correct(record)?).await;
+        let drawn = Drawn {
+            hash,
+            record,
+            corrections,
+            listing: &listing,
+            selection: &selection,
+        };
+        planned.push(plan_copy(&drawn, change, by, now)?);
+    }
     let library = read_library(&app.store).await?;
-    let copies = vec![planned.copy];
+    // The titles the files were shown as, each once though several copies held it.
+    let mut from: Vec<HeldTitle> = Vec::new();
+    for title in planned.iter().flat_map(|p| &p.from) {
+        if !from
+            .iter()
+            .any(|t| t.kind == title.kind && t.tmdb_id == title.tmdb_id)
+        {
+            from.push(title.clone());
+        }
+    }
+    let to = planned.first().and_then(|p| p.to.clone());
+    let copies: Vec<CopyChange> = planned.into_iter().map(|p| p.copy).collect();
     let follows = follow(&copies, &library, now);
     Ok(Plan {
         copies,
         lists: follows.lists,
         plays: follows.plays,
         refetch: follows.refetch,
-        from: planned.from,
-        to: planned.to,
+        from,
+        to,
         at: now,
         entries_made: follows.entries_made,
     })
+}
+
+/// The items of `title` that `user` may correct (rule 29): none when the title is not on their
+/// list or they have no stored play of it, else each film or episode they have a play of, as
+/// `(season, episode)`, in order: for a film `MOVIE_ITEM` alone, and nothing when they have no
+/// play of it. The pages draw their links and their screen of started episodes from it. The list
+/// is read first, so a title that is not on it answers nothing whatever the watch state holds. A
+/// list or a watch state that cannot be read is an error, never an empty answer.
+pub(crate) async fn may_correct(
+    store: &Store,
+    user: &UserRecord,
+    title: TitleRef,
+) -> Result<Vec<(u32, u32)>, AppError> {
+    let media_type = media_type_of(title.kind);
+    let lists = store.list_snapshot().await?;
+    let listed = lists
+        .entries
+        .iter()
+        .any(|e| e.user_id == user.id && e.media_type == media_type && e.tmdb_id == title.tmdb_id);
+    if !listed {
+        return Ok(Vec::new());
+    }
+    let watch = store
+        .try_get_watch(user.id.clone(), media_type, title.tmdb_id)
+        .await?;
+    let mut items: Vec<(u32, u32)> = watch
+        .map(|w| w.items.iter().map(|i| (i.season, i.episode)).collect())
+        .unwrap_or_default();
+    if title.kind == MediaKind::Movie {
+        items.retain(|item| *item == MOVIE_ITEM);
+    }
+    items.sort_unstable();
+    items.dedup();
+    Ok(items)
+}
+
+/// The items of `title` a user's own correction asks for, given `items`, those [`may_correct`]
+/// answered: the film, the one `episode`, or for a whole show every item. `NotAllowed` when the
+/// user may correct none of it: no item, a film asked for with an episode, or an episode that is
+/// not among the items.
+fn asked_of(
+    items: Vec<(u32, u32)>,
+    title: TitleRef,
+    episode: Option<(u32, u32)>,
+) -> Result<Vec<(u32, u32)>, Refused> {
+    match (title.kind, episode) {
+        (_, _) if items.is_empty() => Err(Refused::NotAllowed),
+        (MediaKind::Movie, None) => Ok(vec![MOVIE_ITEM]),
+        (MediaKind::Movie, Some(_)) => Err(Refused::NotAllowed),
+        (MediaKind::Series, Some(item)) if items.contains(&item) => Ok(vec![item]),
+        (MediaKind::Series, Some(_)) => Err(Refused::NotAllowed),
+        (MediaKind::Series, None) => Ok(items),
+    }
+}
+
+/// Whether `by` may still make their own correction of `subject` ([`may_correct`], [`asked_of`]):
+/// `NotAllowed` when the title has left their list or the play is gone, `Unreadable` when the
+/// list or the watch state cannot be read. Any other subject passes.
+async fn still_allowed(store: &Store, by: &UserRecord, subject: &Subject) -> Result<(), Refused> {
+    let Subject::Mine { title, episode } = subject else {
+        return Ok(());
+    };
+    let items = may_correct(store, by, *title).await.map_err(unreadable)?;
+    asked_of(items, *title, *episode).map(|_| ())
+}
+
+/// What `by`'s own correction of `title` names, as the admin's subjects of the same copies and
+/// files (rules 29 and 30): `NotAllowed` unless the title is on their list and they have a play
+/// of the item asked ([`may_correct`]): for a film the film, for one episode that episode, and
+/// for a whole show each episode they have a play of. For a film, every file of the copy the
+/// library serves it from that is shown as the film or beside it; for one episode, the file the
+/// library serves it from; for a whole show, every file shown as the show or beside it of each
+/// copy that serves one of the episodes ([`Served`]), each of them where the library serves an
+/// episode from two. A copy of what they have no play of is never named. The film or the one
+/// episode the library serves from no file, or from more than one file of one copy or of two, is
+/// `NoSuchCopy` (rulings 18 and 19); a copy the tree shows whose files are unread counts as
+/// serving what its record holds. Of a whole show, an episode it serves from no copy is left out,
+/// and the show is `NoSuchCopy` only when it serves none of them. `Unreadable` when the records
+/// cannot be read.
+async fn mine(
+    app: &AppState,
+    by: &UserRecord,
+    title: TitleRef,
+    episode: Option<(u32, u32)>,
+) -> Result<Vec<Subject>, Refused> {
+    let items = may_correct(&app.store, by, title)
+        .await
+        .map_err(unreadable)?;
+    let asked = asked_of(items, title, episode)?;
+    let records: HashMap<String, TorrentRecord> = app
+        .store
+        .try_all_torrents()
+        .await
+        .map_err(unreadable)?
+        .into_iter()
+        .map(|(hash, record)| (hash.to_ascii_lowercase(), record))
+        .collect();
+    let shown = shown_files(&app.vfs.read().await.root, title);
+    let served = Served::from_tree(&shown, &records, title);
+    let one_item = title.kind == MediaKind::Movie || episode.is_some();
+    let mut subjects: Vec<Subject> = Vec::new();
+    for item in asked {
+        let copies = served.of(item);
+        if one_item && copies.len() != 1 {
+            return Err(Refused::NoSuchCopy);
+        }
+        for copy in copies {
+            let subject = match episode {
+                Some(_) => Subject::File {
+                    hash: copy.hash.to_string(),
+                    path: match copy.path {
+                        Some(path) => path.to_string(),
+                        None => {
+                            return Err(files_to_correct(copy.record)
+                                .err()
+                                .unwrap_or(Refused::NotReadYet))
+                        }
+                    },
+                },
+                None => Subject::Title {
+                    hash: copy.hash.to_string(),
+                    title,
+                },
+            };
+            if !subjects.contains(&subject) {
+                subjects.push(subject);
+            }
+        }
+    }
+    if subjects.is_empty() {
+        return Err(Refused::NoSuchCopy);
+    }
+    Ok(subjects)
+}
+
+/// A copy the library serves an item from, as [`Served::from_tree`] finds it.
+struct ServedCopy<'a> {
+    hash: &'a str,
+    record: &'a TorrentRecord,
+    /// The path of the file it serves the item from; none while its files are unread.
+    path: Option<&'a str>,
+}
+
+/// The copies the served tree serves each item of a title from (rule 30, rulings 18 and 19).
+struct Served<'a> {
+    /// Each item's files of read records that the tree shows placed on it, in the tree's order,
+    /// one entry a file.
+    by_item: HashMap<(u32, u32), Vec<ServedCopy<'a>>>,
+    /// The copies the tree shows whose records' files are unread, one entry a copy.
+    unread: Vec<ServedCopy<'a>>,
+    title: TitleRef,
+}
+
+impl<'a> Served<'a> {
+    /// What the files `shown` of `title` are served from, in one pass: for each shown file whose
+    /// record holds the title, the record's file paired with it as a listing's are
+    /// (`torrents::pair_with_listing`, ruling 4), counted for each item it is placed on. A release
+    /// not in the account, or whose corrections row does not decode, serves nothing, as in the tree.
+    fn from_tree(
+        shown: &'a [ShownFile],
+        records: &'a HashMap<String, TorrentRecord>,
+        title: TitleRef,
+    ) -> Self {
+        let mut served = Served {
+            by_item: HashMap::new(),
+            unread: Vec::new(),
+            title,
+        };
+        for (hash, path, bytes) in shown {
+            let Some(record) = records
+                .get(hash)
+                .filter(|r| r.holds(title.kind, title.tmdb_id))
+            else {
+                continue;
+            };
+            let files = match &record.files {
+                Files::Read(files) => files,
+                Files::Unread { .. } => {
+                    if !served.unread.iter().any(|c| c.hash == hash) {
+                        served.unread.push(ServedCopy {
+                            hash,
+                            record,
+                            path: None,
+                        });
+                    }
+                    continue;
+                }
+            };
+            let listed = TorrentInfo {
+                files: vec![TorrentFile {
+                    id: 0,
+                    path: path.clone(),
+                    bytes: *bytes,
+                    selected: 1,
+                }],
+                ..Default::default()
+            };
+            let recorded: Vec<(&str, u64)> =
+                files.iter().map(|f| (f.path.as_str(), f.bytes)).collect();
+            let Some(file) = files
+                .iter()
+                .zip(pair_with_listing(&listed, &recorded))
+                .find_map(|(f, listed_at)| (listed_at == Some(0)).then_some(f))
+            else {
+                continue;
+            };
+            for (media_type, tmdb_id, item) in items_of(&file.placement) {
+                if media_type != media_type_of(title.kind) || tmdb_id != title.tmdb_id {
+                    continue;
+                }
+                let copies = served.by_item.entry(item).or_default();
+                if !copies
+                    .iter()
+                    .any(|c| c.hash == hash && c.path == Some(file.path.as_str()))
+                {
+                    copies.push(ServedCopy {
+                        hash,
+                        record,
+                        path: Some(&file.path),
+                    });
+                }
+            }
+        }
+        served
+    }
+
+    /// What `item` is served from: each file of a read copy the tree shows placed on it, then each
+    /// shown copy whose files are unread that holds it ([`holds_item`]), which the plan refuses as
+    /// unread. A copy can come more than once, once for each of its files. Empty when the tree
+    /// serves the item from no copy.
+    fn of(&self, item: (u32, u32)) -> Vec<&ServedCopy<'a>> {
+        let wanted = (media_type_of(self.title.kind), self.title.tmdb_id, item);
+        let unread = self.unread.iter().filter(|c| holds_item(c.record, &wanted));
+        self.by_item
+            .get(&item)
+            .into_iter()
+            .flatten()
+            .chain(unread)
+            .collect()
+    }
+}
+
+/// A media file the served tree holds: its torrent's hash in lower case, its path in the listing
+/// and its size.
+type ShownFile = (String, String, u64);
+
+/// Every media file the served tree holds in `title`'s own folder ([`is_title_folder`]), in the
+/// tree's order: the tree as the last scan built it, which serves each film from one copy and each
+/// episode from the copies its selection gate and its naming leave (`vfs.rs`). Only that folder is
+/// read (ruling 19), so a tree older than the last correction offers no file since moved onto the
+/// title from another folder.
+fn shown_files(root: &VfsNode, title: TitleRef) -> Vec<ShownFile> {
+    fn walk(node: &VfsNode, out: &mut Vec<ShownFile>) {
+        match node {
+            VfsNode::Directory { children } => children.values().for_each(|c| walk(c, out)),
+            VfsNode::MediaFile { file_size, locator } => out.push((
+                locator.hash.to_ascii_lowercase(),
+                locator.file_path.clone(),
+                *file_size,
+            )),
+            VfsNode::VirtualFile { .. } => {}
+        }
+    }
+    let section = match title.kind {
+        MediaKind::Movie => "Movies",
+        MediaKind::Series => "Shows",
+    };
+    let mut out = Vec::new();
+    if let VfsNode::Directory { children } = root {
+        if let Some(VfsNode::Directory { children }) = children.get(section) {
+            for (name, folder) in children {
+                if is_title_folder(name, title.tmdb_id) {
+                    walk(folder, &mut out);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether `name`, a folder of the served tree, is the one it gives the title `tmdb_id`: its name
+/// ends in `[tmdbid-<id>]`, with a ` (n)` suffix where another folder took that name first
+/// (`vfs.rs`).
+fn is_title_folder(name: &str, tmdb_id: u64) -> bool {
+    let unsuffixed = name
+        .strip_suffix(')')
+        .and_then(|n| n.rsplit_once(" ("))
+        .filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(name, |(base, _)| base);
+    unsuffixed.ends_with(&format!("[tmdbid-{tmdb_id}]"))
 }
 
 /// Make the correction `by` asked for: plan it again at `now`, and write it in one transaction
@@ -270,9 +595,10 @@ pub async fn plan(
 /// settings record names, to its last Jellyfin call, so no move to another server comes between.
 /// The write waits for the user changes' lock ([`crate::users::user_changes_guard`]), which a
 /// reading of Jellyfin holds from its reading of the store to its write, so a reading under way
-/// cannot store the old item's play again after it moved (rule 26). Under the lock the plays and
-/// the list changes are drawn again, and a plan they no longer match is `Changed`
-/// ([`follows_still`]).
+/// cannot store the old item's play again after it moved (rule 26). Under the lock a user's own
+/// correction is `NotAllowed` once its title has left their list or the play is gone
+/// ([`still_allowed`]), since the list page takes the same lock; then the plays and the list
+/// changes are drawn again, and a plan they no longer match is `Changed` ([`follows_still`]).
 ///
 /// A correction made is logged at info with the user's name, the two titles and the first eight
 /// characters of the hash (rule 40). Then the old items' played marks are cleared on Jellyfin
@@ -348,6 +674,7 @@ async fn apply_within(
     }
     let written = {
         let _users = crate::users::user_changes_guard().await;
+        still_allowed(&app.store, by, subject).await?;
         follows_still(app, &plan, now).await?;
         app.store.apply_correction(write).await
     };
@@ -2634,33 +2961,1006 @@ mod tests {
         );
     }
 
-    /// Rule 28: only an admin corrects a copy's files, and a member's own correction is not built
-    /// yet.
+    /// Rules 28 and 29: an admin corrects any file or title of a copy. A member does not, even of
+    /// a title on their list that they started, and removes no correction; and an admin's own
+    /// correction of a title they neither list nor started is refused as a member's is.
     #[tokio::test]
-    async fn a_member_and_a_title_of_ones_own_are_not_allowed() {
+    async fn an_admin_may_still_use_file_and_title() {
         let store = store_with(skyfall_copy()).await;
         let (app, _tmdb) = app_over(&store, &[]).await;
         let target = Target::Film(206647);
-        assert_eq!(
-            plan(
-                &app,
-                &member(),
-                &file_subject(SKYFALL_FILE),
-                Some(&target),
-                NOW,
-                WAIT
-            )
-            .await,
-            Err(Refused::NotAllowed)
-        );
+        let title = Subject::Title {
+            hash: HASH.into(),
+            title: movie(37724),
+        };
+        assert!(planned(&app, &file_subject(SKYFALL_FILE), Some(&target))
+            .await
+            .is_ok());
+        assert!(planned(&app, &title, Some(&target)).await.is_ok());
         let mine = Subject::Mine {
             title: movie(37724),
             episode: None,
         };
         assert_eq!(
             planned(&app, &mine, Some(&target)).await,
+            Err(Refused::NotAllowed),
+            "the admin neither lists nor started Skyfall"
+        );
+
+        corrected(&app, &file_subject(SKYFALL_FILE), Some(&target)).await;
+        let member = member();
+        listed(
+            &store,
+            vec![entry(&member.id, SPECTRE_KEY, EntryOrigin::Ui, 1)],
+        )
+        .await;
+        started(&store, &member.id, the_film(206647), 600, PLAYED_AT).await;
+        serving(&app, &[HASH]).await;
+        let as_member = |subject: Subject, target: Option<Target>| {
+            let (app, member) = (&app, &member);
+            async move { plan(app, member, &subject, target.as_ref(), NOW, WAIT).await }
+        };
+        let back = Some(Target::Film(37724));
+        for subject in [
+            file_subject(SKYFALL_FILE),
+            Subject::Title {
+                hash: HASH.into(),
+                title: movie(206647),
+            },
+        ] {
+            assert_eq!(
+                as_member(subject.clone(), back).await,
+                Err(Refused::NotAllowed),
+                "{subject:?}"
+            );
+        }
+        assert_eq!(
+            as_member(undo(SKYFALL_FILE), None).await,
             Err(Refused::NotAllowed)
         );
+        let mine = Subject::Mine {
+            title: movie(206647),
+            episode: None,
+        };
+        assert!(as_member(mine, back).await.is_ok(), "their own is allowed");
+    }
+
+    /// The member's correction of their own title (rule 29).
+    fn mine(title: TitleRef, episode: Option<(u32, u32)>) -> Subject {
+        Subject::Mine { title, episode }
+    }
+
+    /// The member's plan of `subject` to `target` at `NOW`.
+    async fn members_plan(
+        app: &AppState,
+        subject: &Subject,
+        target: Option<&Target>,
+    ) -> Result<Plan, Refused> {
+        plan(app, &member(), subject, target, NOW, WAIT).await
+    }
+
+    /// Build the served tree as a scan does, from the records of `hashes`, the torrents the debrid
+    /// service lists, each listed as its record holds its files, with the stored selection and
+    /// episode files named as `names` says.
+    async fn serve(app: &AppState, hashes: &[&str], names: crate::vfs::EpisodeNames) {
+        let mut shown = Vec::new();
+        for hash in hashes {
+            let record = app.store.get_torrent((*hash).into()).await.unwrap();
+            let Files::Read(files) = &record.files else {
+                panic!("{hash}'s files are unread");
+            };
+            let listed: Vec<(&str, u64)> =
+                files.iter().map(|f| (f.path.as_str(), f.bytes)).collect();
+            shown.push(crate::vfs::ShownTorrent {
+                info: crate::vfs::test_support::torrent_of(hash, hash, &listed),
+                placed: crate::torrents::Placed {
+                    titles: record.titles.clone(),
+                    files: files.clone(),
+                },
+                fallback: crate::vfs::MediaMetadata {
+                    title: hash.to_string(),
+                    year: None,
+                    media_type: MediaType::Movie,
+                    external_id: None,
+                },
+            });
+        }
+        let selection = app.store.all_selection().await.into_iter().collect();
+        *app.vfs.write().await = crate::vfs::DebridVfs::build_placed(shown, &selection, names);
+    }
+
+    /// [`serve`] with each file under its own name.
+    async fn serving(app: &AppState, hashes: &[&str]) {
+        serve(app, hashes, crate::vfs::EpisodeNames::Original).await;
+    }
+
+    /// Rule 29: a member may correct a film on their list that they started. A film on their list
+    /// they have not started, and one they started that is not on their list, are not offered and
+    /// are refused.
+    #[tokio::test]
+    async fn a_user_may_correct_a_listed_film_they_have_started() {
+        let store = store_with(skyfall_copy()).await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        serving(&app, &[HASH]).await;
+        let member = member();
+        let skyfall_mine = mine(movie(37724), None);
+
+        listed(
+            &store,
+            vec![entry(&member.id, SKYFALL_KEY, EntryOrigin::Ui, 1)],
+        )
+        .await;
+        assert_eq!(
+            may_correct(&store, &member, movie(37724)).await.unwrap(),
+            Vec::<(u32, u32)>::new(),
+            "listed, not started"
+        );
+        assert_eq!(
+            members_plan(&app, &skyfall_mine, Some(&to_spectre())).await,
+            Err(Refused::NotAllowed)
+        );
+
+        started(&store, &member.id, the_film(37724), 600, PLAYED_AT).await;
+        assert_eq!(
+            may_correct(&store, &member, movie(37724)).await.unwrap(),
+            [MOVIE_ITEM]
+        );
+        let plan = members_plan(&app, &skyfall_mine, Some(&to_spectre()))
+            .await
+            .unwrap();
+        assert_eq!(the_copy(&plan).hash, HASH);
+        assert_eq!(
+            placements(&the_copy(&plan).after),
+            [
+                at(SKYFALL_FILE, the_film_is(206647)),
+                at(SKYFALL_720P, beside_title(movie(206647)))
+            ]
+        );
+        assert!(the_copy(&plan)
+            .corrections
+            .iter()
+            .all(|c| c.by == member.id && c.by_name == member.name));
+        assert_eq!(
+            members_plan(&app, &mine(movie(37724), Some((1, 1))), Some(&to_spectre())).await,
+            Err(Refused::NotAllowed),
+            "a film has no episode"
+        );
+
+        let elsewhere = added_directly(
+            vec![inception()],
+            vec![film_file("Inception.2010.mkv", 8 * GB, 27205)],
+        );
+        store
+            .put_torrent(OTHER_HASH.into(), elsewhere)
+            .await
+            .unwrap();
+        started(&store, &member.id, the_film(27205), 600, PLAYED_AT).await;
+        assert!(may_correct(&store, &member, movie(27205))
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            members_plan(&app, &mine(movie(27205), None), Some(&to_spectre())).await,
+            Err(Refused::NotAllowed),
+            "started, not listed"
+        );
+
+        // A film's play is of the film alone: a row that holds another item is no play of it.
+        listed(
+            &store,
+            vec![entry(
+                &member.id,
+                (MediaType::Movie, 27205),
+                EntryOrigin::Ui,
+                1,
+            )],
+        )
+        .await;
+        let not_the_film = TitleWatch {
+            items: vec![ItemWatch {
+                season: 1,
+                episode: 1,
+                played: false,
+                position_secs: 600,
+                last_played_at: Some(PLAYED_AT),
+            }],
+            ..TitleWatch::default()
+        };
+        store.put_raw_watch_row(
+            &member.id,
+            MediaType::Movie,
+            27205,
+            &serde_json::to_vec(&not_the_film).unwrap(),
+        );
+        assert!(may_correct(&store, &member, movie(27205))
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            members_plan(&app, &mine(movie(27205), None), Some(&to_spectre())).await,
+            Err(Refused::NotAllowed),
+            "no play of the film"
+        );
+    }
+
+    /// Rule 29: a member may correct one episode they started, and only the file the library
+    /// serves it from moves; an episode they have not started is refused.
+    #[tokio::test]
+    async fn a_user_may_correct_one_episode_they_have_started() {
+        let store = store_with(breaking_bad_pair()).await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        serving(&app, &[HASH]).await;
+        let member = member();
+        listed(
+            &store,
+            vec![entry(
+                &member.id,
+                (MediaType::Show, 1396),
+                EntryOrigin::Ui,
+                1,
+            )],
+        )
+        .await;
+        started(&store, &member.id, the_episode(1396, 1, 2), 60, PLAYED_AT).await;
+        assert_eq!(
+            may_correct(&store, &member, series(1396)).await.unwrap(),
+            [(1, 2)]
+        );
+
+        let plan = members_plan(
+            &app,
+            &mine(series(1396), Some((1, 2))),
+            Some(&to_episode(1396, 2, 5)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(the_copy(&plan).hash, HASH);
+        assert_eq!(
+            placements(&the_copy(&plan).after),
+            [
+                at("Breaking.Bad.S01E01.mkv", on_episodes(1396, &[(1, 1)])),
+                at("Breaking.Bad.S01E02.mkv", on_episodes(1396, &[(2, 5)])),
+            ]
+        );
+        assert_eq!(the_copy(&plan).corrections.len(), 1);
+        assert_eq!(the_copy(&plan).corrections[0].scope, Scope::File);
+
+        assert_eq!(
+            members_plan(
+                &app,
+                &mine(series(1396), Some((1, 1))),
+                Some(&to_episode(1396, 2, 5)),
+            )
+            .await,
+            Err(Refused::NotAllowed),
+            "not started"
+        );
+    }
+
+    /// Rule 30, ruling 18: the copy corrected is the one the served tree serves the film or the
+    /// episode from. A film's slot on a release the debrid service does not list decides nothing,
+    /// as in the tree; of two copies of an episode under one name the tree serves the larger
+    /// torrent's, though the other's file is the larger; and an item the tree serves from no copy
+    /// is `NoSuchCopy`.
+    #[tokio::test]
+    async fn the_copy_is_the_one_the_library_serves() {
+        const THIRD: &str = "3333333344444444555555556666666677777777";
+        const FOURTH: &str = "4444444455555555666666667777777788888888";
+        let store = store_with(only_skyfall()).await;
+        let smaller = added_directly(
+            vec![skyfall()],
+            vec![film_file("Skyfall.720p.mkv", 4 * GB, 37724)],
+        );
+        store.put_torrent(OTHER_HASH.into(), smaller).await.unwrap();
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let member = member();
+        listed(
+            &store,
+            vec![entry(&member.id, SKYFALL_KEY, EntryOrigin::Ui, 1)],
+        )
+        .await;
+        started(&store, &member.id, the_film(37724), 600, PLAYED_AT).await;
+        let film_plan =
+            || async { members_plan(&app, &mine(movie(37724), None), Some(&to_spectre())).await };
+        let served = || async { the_copy(&film_plan().await.unwrap()).hash.clone() };
+
+        assert_eq!(
+            film_plan().await,
+            Err(Refused::NoSuchCopy),
+            "the tree serves the film from no copy"
+        );
+        serving(&app, &[HASH, OTHER_HASH]).await;
+        assert_eq!(served().await, HASH, "no slot: the tree's");
+        store
+            .put_selection(
+                crate::store::movie_slot(37724),
+                SelectionEntry {
+                    hash: OTHER_HASH.to_ascii_uppercase(),
+                    file_path: "Skyfall.720p.mkv".into(),
+                },
+            )
+            .await
+            .unwrap();
+        serving(&app, &[HASH, OTHER_HASH]).await;
+        assert_eq!(served().await, OTHER_HASH, "the slot's");
+        // The slot's release is no longer in the account: the tree serves the other copy.
+        serving(&app, &[HASH]).await;
+        assert_eq!(served().await, HASH, "the slot's copy is not served");
+
+        // An episode with no slot: two copies of S01E01 under one name. The tree serves the larger
+        // torrent's (the pack's), whose file is the smaller.
+        let pack = added_directly(
+            vec![breaking_bad()],
+            vec![
+                episode_file("BB.S01/Breaking.Bad.S01E01.mkv", 2 * GB, 1396, &[(1, 1)]),
+                episode_file("BB.S01/Breaking.Bad.S01E02.mkv", 6 * GB, 1396, &[(1, 2)]),
+            ],
+        );
+        store.put_torrent(THIRD.into(), pack).await.unwrap();
+        let single = added_directly(
+            vec![breaking_bad()],
+            vec![episode_file(
+                "Breaking.Bad.S01E01.mkv",
+                3 * GB,
+                1396,
+                &[(1, 1)],
+            )],
+        );
+        store.put_torrent(FOURTH.into(), single).await.unwrap();
+        listed(
+            &store,
+            vec![entry(
+                &member.id,
+                (MediaType::Show, 1396),
+                EntryOrigin::Ui,
+                1,
+            )],
+        )
+        .await;
+        started(&store, &member.id, the_episode(1396, 1, 1), 60, PLAYED_AT).await;
+        let episode_plan = || async {
+            members_plan(
+                &app,
+                &mine(series(1396), Some((1, 1))),
+                Some(&Target::Nothing),
+            )
+            .await
+        };
+        assert_eq!(
+            episode_plan().await,
+            Err(Refused::NoSuchCopy),
+            "the tree serves the episode from no copy"
+        );
+        serving(&app, &[THIRD, FOURTH]).await;
+        let plan = episode_plan().await.unwrap();
+        let copy = the_copy(&plan);
+        let moved: Vec<&str> = copy.corrections.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(
+            (copy.hash.as_str(), moved),
+            (THIRD, vec!["BB.S01/Breaking.Bad.S01E01.mkv"])
+        );
+    }
+
+    /// The names of the folders the served tree holds under `section`, in the tree's order.
+    async fn folders_in(app: &AppState, section: &str) -> Vec<String> {
+        let vfs = app.vfs.read().await;
+        let VfsNode::Directory { children } = &vfs.root else {
+            panic!("the root is a folder");
+        };
+        match children.get(section) {
+            Some(VfsNode::Directory { children }) => children.keys().cloned().collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Ruling 19: the tree is read only in the title's own folder, so a tree built before a
+    /// correction moved another copy's file onto the title does not offer that copy, though its
+    /// record now places the file on the title and its folder comes first.
+    #[tokio::test]
+    async fn a_tree_older_than_a_correction_offers_no_file_moved_onto_the_title() {
+        let store = store_with(only_skyfall()).await;
+        let inception_copy = added_directly(
+            vec![inception()],
+            vec![film_file("Inception.2010.mkv", 8 * GB, 27205)],
+        );
+        store
+            .put_torrent(OTHER_HASH.into(), inception_copy)
+            .await
+            .unwrap();
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let member = member();
+        listed(
+            &store,
+            vec![entry(&member.id, SKYFALL_KEY, EntryOrigin::Ui, 1)],
+        )
+        .await;
+        started(&store, &member.id, the_film(37724), 600, PLAYED_AT).await;
+        serving(&app, &[HASH, OTHER_HASH]).await;
+        assert_eq!(
+            folders_in(&app, "Movies").await,
+            ["Inception [tmdbid-27205]", "Skyfall [tmdbid-37724]"]
+        );
+
+        // The other copy's file is corrected from Inception to Skyfall; no scan has run since.
+        let corrected = added_directly(
+            vec![skyfall()],
+            vec![film_file("Inception.2010.mkv", 8 * GB, 37724)],
+        );
+        store
+            .put_torrent(OTHER_HASH.into(), corrected)
+            .await
+            .unwrap();
+
+        let plan = members_plan(&app, &mine(movie(37724), None), Some(&to_spectre()))
+            .await
+            .unwrap();
+        assert_eq!(the_copy(&plan).hash, HASH);
+    }
+
+    /// Ruling 19: the title's own folder is the one named for its TMDB id, with or without the
+    /// ` (n)` suffix the tree gives a name another folder took first.
+    #[test]
+    fn a_titles_folder_is_named_for_its_id() {
+        for (name, is) in [
+            ("Skyfall [tmdbid-37724]", true),
+            ("Skyfall [tmdbid-37724] (1)", true),
+            ("Skyfall [tmdbid-37724] (12)", true),
+            ("Skyfall [tmdbid-137724]", false),
+            ("Skyfall [tmdbid-3772]", false),
+            ("Skyfall [tmdbid-37724] ()", false),
+            ("Skyfall [tmdbid-37724] (x)", false),
+            ("Skyfall", false),
+            ("Skyfall (1)", false),
+        ] {
+            assert_eq!(is_title_folder(name, 37724), is, "{name}");
+        }
+    }
+
+    /// Put a folder `name` under `Movies` in the served tree, serving `path` of `hash`'s listing.
+    async fn put_film_folder(app: &AppState, name: &str, hash: &str, path: &str, bytes: u64) {
+        let mut vfs = app.vfs.write().await;
+        let VfsNode::Directory { children } = &mut vfs.root else {
+            panic!("the root is a folder");
+        };
+        let Some(VfsNode::Directory { children: movies }) = children.get_mut("Movies") else {
+            panic!("the tree has a Movies folder");
+        };
+        let file = VfsNode::MediaFile {
+            file_size: bytes,
+            locator: crate::provider::FileLocator {
+                hash: hash.into(),
+                torrent_id: hash.into(),
+                file_id: 0,
+                file_path: path.into(),
+                link: None,
+            },
+        };
+        let folder = VfsNode::Directory {
+            children: [(path.to_string(), file)].into_iter().collect(),
+        };
+        movies.insert(name.into(), folder);
+    }
+
+    /// Ruling 19: a film the tree serves from two copies is `NoSuchCopy` for a user's own
+    /// correction, since DMM cannot tell which they watched. The builder serves a film from one
+    /// torrent in its folder, so the second copy's folder is written by hand: the title's own
+    /// folder under a ` (1)` suffix, as the tree names it when another group took its name.
+    #[tokio::test]
+    async fn a_film_the_tree_serves_from_two_copies_is_no_such_copy() {
+        let store = store_with(only_skyfall()).await;
+        let smaller = added_directly(
+            vec![skyfall()],
+            vec![film_file("Skyfall.720p.mkv", 4 * GB, 37724)],
+        );
+        store.put_torrent(OTHER_HASH.into(), smaller).await.unwrap();
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let member = member();
+        listed(
+            &store,
+            vec![entry(&member.id, SKYFALL_KEY, EntryOrigin::Ui, 1)],
+        )
+        .await;
+        started(&store, &member.id, the_film(37724), 600, PLAYED_AT).await;
+        let film_plan =
+            || async { members_plan(&app, &mine(movie(37724), None), Some(&to_spectre())).await };
+
+        serving(&app, &[HASH]).await;
+        put_film_folder(
+            &app,
+            "Skyfall [tmdbid-37724] (1)",
+            OTHER_HASH,
+            "Skyfall.720p.mkv",
+            4 * GB,
+        )
+        .await;
+        assert_eq!(film_plan().await, Err(Refused::NoSuchCopy));
+
+        // The suffixed folder alone serves it: it is the title's folder.
+        serving(&app, &[]).await;
+        put_film_folder(
+            &app,
+            "Skyfall [tmdbid-37724] (1)",
+            OTHER_HASH,
+            "Skyfall.720p.mkv",
+            4 * GB,
+        )
+        .await;
+        assert_eq!(the_copy(&film_plan().await.unwrap()).hash, OTHER_HASH);
+    }
+
+    /// Ruling 19: an episode the tree serves from two copies under two original names is
+    /// `NoSuchCopy` corrected alone, and a whole show's correction takes both copies.
+    #[tokio::test]
+    async fn an_episode_served_from_two_copies_is_refused_alone_and_taken_twice_in_the_show() {
+        let store = store_with(breaking_bad_pair()).await;
+        let repack = added_directly(
+            vec![breaking_bad()],
+            vec![episode_file(
+                "Breaking.Bad.S01E01.REPACK.mkv",
+                3 * GB,
+                1396,
+                &[(1, 1)],
+            )],
+        );
+        store.put_torrent(OTHER_HASH.into(), repack).await.unwrap();
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let member = member();
+        listed(
+            &store,
+            vec![entry(
+                &member.id,
+                (MediaType::Show, 1396),
+                EntryOrigin::Ui,
+                1,
+            )],
+        )
+        .await;
+        started(&store, &member.id, the_episode(1396, 1, 1), 60, PLAYED_AT).await;
+        serving(&app, &[HASH, OTHER_HASH]).await;
+
+        assert_eq!(
+            members_plan(
+                &app,
+                &mine(series(1396), Some((1, 1))),
+                Some(&Target::Nothing)
+            )
+            .await,
+            Err(Refused::NoSuchCopy)
+        );
+        let plan = members_plan(&app, &mine(series(1396), None), Some(&Target::Show(1399)))
+            .await
+            .unwrap();
+        let mut copies: Vec<&str> = plan.copies.iter().map(|c| c.hash.as_str()).collect();
+        copies.sort_unstable();
+        assert_eq!(copies, [OTHER_HASH, HASH]);
+    }
+
+    /// A whole show's correction takes the copies that serve its started episodes and leaves out
+    /// a started episode the tree serves from no copy: here one whose release is not in the account.
+    #[tokio::test]
+    async fn a_whole_show_leaves_out_a_started_episode_the_tree_does_not_serve() {
+        let store = store_with(breaking_bad_pair()).await;
+        let season_two = added_directly(
+            vec![breaking_bad()],
+            vec![episode_file(
+                "Breaking.Bad.S02E01.mkv",
+                2 * GB,
+                1396,
+                &[(2, 1)],
+            )],
+        );
+        store
+            .put_torrent(OTHER_HASH.into(), season_two)
+            .await
+            .unwrap();
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let member = member();
+        listed(
+            &store,
+            vec![entry(
+                &member.id,
+                (MediaType::Show, 1396),
+                EntryOrigin::Ui,
+                1,
+            )],
+        )
+        .await;
+        started(&store, &member.id, the_episode(1396, 1, 1), 60, PLAYED_AT).await;
+        started(&store, &member.id, the_episode(1396, 2, 1), 60, PLAYED_AT).await;
+        serving(&app, &[HASH]).await;
+
+        let plan = members_plan(&app, &mine(series(1396), None), Some(&Target::Show(1399)))
+            .await
+            .unwrap();
+        let copies: Vec<&str> = plan.copies.iter().map(|c| c.hash.as_str()).collect();
+        assert_eq!(copies, [HASH]);
+        assert_eq!(
+            members_plan(
+                &app,
+                &mine(series(1396), Some((2, 1))),
+                Some(&Target::Nothing)
+            )
+            .await,
+            Err(Refused::NoSuchCopy)
+        );
+    }
+
+    /// A copy the tree serves the item from whose record's files are unread, as when the record
+    /// was written after the tree was built, is taken, so the plan refuses it as unread.
+    #[tokio::test]
+    async fn a_served_copy_whose_files_are_unread_is_refused_as_unread() {
+        let store = store_with(only_skyfall()).await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let member = member();
+        listed(
+            &store,
+            vec![entry(&member.id, SKYFALL_KEY, EntryOrigin::Ui, 1)],
+        )
+        .await;
+        started(&store, &member.id, the_film(37724), 600, PLAYED_AT).await;
+        serving(&app, &[HASH]).await;
+        store
+            .put_torrent(
+                HASH.into(),
+                TorrentRecord {
+                    files: Files::Unread {
+                        episodes: vec![],
+                        quality: None,
+                    },
+                    ..only_skyfall()
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            members_plan(&app, &mine(movie(37724), None), Some(&to_spectre())).await,
+            Err(Refused::NotReadYet)
+        );
+    }
+
+    /// Breaking Bad's show listed by the member, who started S01E01.
+    async fn started_breaking_bad(store: &Store, member: &UserRecord) {
+        listed(
+            store,
+            vec![entry(
+                &member.id,
+                (MediaType::Show, 1396),
+                EntryOrigin::Ui,
+                1,
+            )],
+        )
+        .await;
+        started(store, &member.id, the_episode(1396, 1, 1), 60, PLAYED_AT).await;
+    }
+
+    /// Ruling 19: an episode the tree serves from two files of one copy is `NoSuchCopy` corrected
+    /// alone, since DMM cannot tell which file the member watched; the whole show takes the copy.
+    #[tokio::test]
+    async fn an_episode_served_from_two_files_of_one_copy_is_refused_alone() {
+        let pack = added_directly(
+            vec![breaking_bad()],
+            vec![
+                episode_file("Breaking.Bad.S01E01.mkv", 2 * GB, 1396, &[(1, 1)]),
+                episode_file("Breaking.Bad.S01E01.REPACK.mkv", 2 * GB, 1396, &[(1, 1)]),
+                episode_file("Breaking.Bad.S01E02.mkv", 2 * GB, 1396, &[(1, 2)]),
+            ],
+        );
+        let store = store_with(pack).await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let member = member();
+        started_breaking_bad(&store, &member).await;
+        serving(&app, &[HASH]).await;
+
+        assert_eq!(
+            members_plan(
+                &app,
+                &mine(series(1396), Some((1, 1))),
+                Some(&Target::Nothing)
+            )
+            .await,
+            Err(Refused::NoSuchCopy)
+        );
+        let plan = members_plan(&app, &mine(series(1396), None), Some(&Target::Show(1399)))
+            .await
+            .unwrap();
+        let copies: Vec<&str> = plan.copies.iter().map(|c| c.hash.as_str()).collect();
+        assert_eq!(copies, [HASH]);
+    }
+
+    /// Ruling 19 and rule 30: a copy the tree shows an episode from whose record's files are
+    /// unread serves it beside a read copy, so the episode corrected alone is `NoSuchCopy`, and the
+    /// whole show takes the unread copy and is refused as unread.
+    #[tokio::test]
+    async fn a_shown_copy_whose_files_are_unread_serves_beside_a_read_one() {
+        let store = store_with(breaking_bad_pair()).await;
+        let repack = added_directly(
+            vec![breaking_bad()],
+            vec![episode_file(
+                "Breaking.Bad.S01E01.REPACK.mkv",
+                3 * GB,
+                1396,
+                &[(1, 1)],
+            )],
+        );
+        store
+            .put_torrent(OTHER_HASH.into(), repack.clone())
+            .await
+            .unwrap();
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let member = member();
+        started_breaking_bad(&store, &member).await;
+        serving(&app, &[HASH, OTHER_HASH]).await;
+        store
+            .put_torrent(
+                OTHER_HASH.into(),
+                TorrentRecord {
+                    files: Files::Unread {
+                        episodes: vec![(1, 1)],
+                        quality: None,
+                    },
+                    ..repack
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            members_plan(
+                &app,
+                &mine(series(1396), Some((1, 1))),
+                Some(&Target::Nothing)
+            )
+            .await,
+            Err(Refused::NoSuchCopy)
+        );
+        assert_eq!(
+            members_plan(&app, &mine(series(1396), None), Some(&Target::Show(1399))).await,
+            Err(Refused::NotReadYet)
+        );
+    }
+
+    /// Rule 30: a show corrected as a whole takes each copy that serves an episode the member
+    /// started, with every file of it shown as the show, and leaves a copy of a season they have
+    /// seen nothing of alone.
+    #[tokio::test]
+    async fn a_whole_shows_correction_takes_each_copy_that_serves_a_started_episode() {
+        const SPECIALS: &str = "5555555566666666777777778888888899999999";
+        let season_one = added_directly(
+            vec![breaking_bad()],
+            vec![
+                episode_file("Breaking.Bad.S01E01.mkv", 2 * GB, 1396, &[(1, 1)]),
+                episode_file("Breaking.Bad.S01E02.mkv", 2 * GB, 1396, &[(1, 2)]),
+                beside(
+                    "Breaking.Bad.Unaired.Pilot.mkv",
+                    GB,
+                    MediaKind::Series,
+                    1396,
+                ),
+            ],
+        );
+        let store = store_with(season_one).await;
+        let season_two = added_directly(
+            vec![breaking_bad()],
+            vec![episode_file(
+                "Breaking.Bad.S02E01.mkv",
+                2 * GB,
+                1396,
+                &[(2, 1)],
+            )],
+        );
+        store
+            .put_torrent(OTHER_HASH.into(), season_two)
+            .await
+            .unwrap();
+        let specials = added_directly(
+            vec![breaking_bad()],
+            vec![episode_file("Breaking.Bad.S00E01.mkv", GB, 1396, &[(0, 1)])],
+        );
+        let before_specials = specials.clone();
+        store.put_torrent(SPECIALS.into(), specials).await.unwrap();
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let member = member();
+        listed(
+            &store,
+            vec![entry(
+                &member.id,
+                (MediaType::Show, 1396),
+                EntryOrigin::Ui,
+                1,
+            )],
+        )
+        .await;
+        started(&store, &member.id, the_episode(1396, 1, 1), 60, PLAYED_AT).await;
+        watched(&store, &member.id, the_episode(1396, 2, 1), Some(PLAYED_AT)).await;
+        serving(&app, &[HASH, OTHER_HASH, SPECIALS]).await;
+
+        let plan = members_plan(&app, &mine(series(1396), None), Some(&Target::Show(1399)))
+            .await
+            .unwrap();
+
+        let mut copies: Vec<&str> = plan.copies.iter().map(|c| c.hash.as_str()).collect();
+        copies.sort_unstable();
+        assert_eq!(copies, [OTHER_HASH, HASH]);
+        for copy in &plan.copies {
+            for (path, placement) in placements(&copy.after) {
+                assert_eq!(placed_title(&placement), Some(series(1399)), "{path}");
+            }
+            assert!(copy.corrections.iter().all(|c| c.scope == Scope::Title));
+        }
+        assert_eq!(plan.from, [breaking_bad()]);
+        assert_eq!(plan.to, Some(from_tmdb(MediaKind::Series, 1399)));
+
+        let drawn = plan.fingerprint();
+        apply(
+            &app,
+            &member,
+            &mine(series(1396), None),
+            Some(&Target::Show(1399)),
+            &drawn,
+            NOW,
+            WAIT,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            store.get_torrent(SPECIALS.into()).await,
+            Some(before_specials)
+        );
+        assert!(store
+            .corrections_of(SPECIALS.into())
+            .await
+            .unwrap()
+            .is_empty());
+        for hash in [HASH, OTHER_HASH] {
+            let stored = store.get_torrent(hash.into()).await.unwrap();
+            let planned = plan.copies.iter().find(|c| c.hash == hash).unwrap();
+            assert_eq!(stored, planned.after);
+        }
+    }
+
+    /// Rule 30: a member's correction has the effect an admin's has on the same files, the one who
+    /// made it apart: the same copies, placements, rows, slots, plays and lists.
+    #[tokio::test]
+    async fn a_members_correction_has_the_effect_of_an_admins() {
+        let store = store_with(skyfall_copy()).await;
+        store
+            .put_selection(
+                crate::store::movie_slot(37724),
+                SelectionEntry {
+                    hash: HASH.into(),
+                    file_path: SKYFALL_FILE.into(),
+                },
+            )
+            .await
+            .unwrap();
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let member = member();
+        listed(
+            &store,
+            vec![entry(&member.id, SKYFALL_KEY, EntryOrigin::Ui, 1)],
+        )
+        .await;
+        started(&store, &member.id, the_film(37724), 600, PLAYED_AT).await;
+        serving(&app, &[HASH]).await;
+
+        let admins = planned(
+            &app,
+            &Subject::Title {
+                hash: HASH.into(),
+                title: movie(37724),
+            },
+            Some(&to_spectre()),
+        )
+        .await
+        .unwrap();
+        let members = members_plan(&app, &mine(movie(37724), None), Some(&to_spectre()))
+            .await
+            .unwrap();
+
+        let as_made_by = |plan: &Plan, user: &UserRecord| {
+            let mut plan = plan.clone();
+            for copy in &mut plan.copies {
+                for c in &mut copy.corrections {
+                    (c.by, c.by_name) = (user.id.clone(), user.name.clone());
+                }
+            }
+            plan
+        };
+        assert!(!members.plays.is_empty() && !members.copies[0].slots.is_empty());
+        assert_eq!(members, as_made_by(&admins, &member));
+    }
+
+    /// Rule 29 at the write: a title that left the member's list while their correction waited for
+    /// the user changes' lock is `NotAllowed`, and nothing is written, though another user's entry
+    /// keeps everything else the correction plans as it was.
+    #[tokio::test]
+    async fn a_title_that_left_the_list_before_the_write_is_not_corrected() {
+        let store = store_with(only_skyfall()).await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let member = member();
+        listed(
+            &store,
+            vec![
+                entry(&member.id, SKYFALL_KEY, EntryOrigin::Ui, 1),
+                entry("u2", SKYFALL_KEY, EntryOrigin::Ui, 1),
+            ],
+        )
+        .await;
+        started(&store, &member.id, the_film(37724), 600, PLAYED_AT).await;
+        serving(&app, &[HASH]).await;
+        let subject = mine(movie(37724), None);
+        let drawn = members_plan(&app, &subject, Some(&to_spectre()))
+            .await
+            .unwrap()
+            .fingerprint();
+        let plan_drawn = Arc::new(tokio::sync::Notify::new());
+
+        let guard = crate::users::user_changes_guard().await;
+        let correction = {
+            let (app, member, subject) = (app.clone(), member.clone(), subject.clone());
+            let waits = Waits {
+                tmdb: WAIT,
+                jellyfin: Duration::from_secs(1),
+                plan_drawn: Some(plan_drawn.clone()),
+            };
+            tokio::spawn(async move {
+                apply_within(
+                    &app,
+                    &member,
+                    &subject,
+                    Some(&to_spectre()),
+                    &drawn,
+                    NOW,
+                    waits,
+                )
+                .await
+            })
+        };
+        // The correction's own plan is drawn; the write waits for the lock the list page takes.
+        plan_drawn.notified().await;
+        let removed = ListChange::Remove {
+            user_id: member.id.clone(),
+            media_type: MediaType::Movie,
+            tmdb_id: 37724,
+            reason: LeftReason::Removed,
+        };
+        store.apply_list_changes(vec![removed], NOW).await.unwrap();
+        drop(guard);
+
+        assert_eq!(correction.await.unwrap(), Err(Refused::NotAllowed));
+        assert_eq!(store.get_torrent(HASH.into()).await, Some(only_skyfall()));
+        assert!(store.corrections_of(HASH.into()).await.unwrap().is_empty());
+        assert!(watch_of(&store, &member.id, the_film(37724))
+            .await
+            .is_some());
+    }
+
+    /// `may_correct` reads the lists and the plays whole: one that cannot be read is an error, not
+    /// an answer that the title may not be corrected. The list is read first, so a title not on it
+    /// is not offered whatever its watch state holds.
+    #[tokio::test]
+    async fn may_correct_fails_when_the_lists_or_the_plays_cannot_be_read() {
+        let store = store_with(skyfall_copy()).await;
+        let member = member();
+        listed(
+            &store,
+            vec![entry(&member.id, SKYFALL_KEY, EntryOrigin::Ui, 1)],
+        )
+        .await;
+        store.put_raw_watch_row(&member.id, MediaType::Movie, 37724, b"not a play");
+        assert!(may_correct(&store, &member, movie(37724)).await.is_err());
+        // A title not on the list is not offered, whatever its watch state holds.
+        store.put_raw_watch_row(&member.id, MediaType::Movie, 27205, b"not a play");
+        assert_eq!(
+            may_correct(&store, &member, movie(27205)).await.unwrap(),
+            Vec::<(u32, u32)>::new()
+        );
+
+        let store = store_with(skyfall_copy()).await;
+        started(&store, &member.id, the_film(37724), 600, PLAYED_AT).await;
+        store.put_undecodable_list_row(crate::store::ListTable::Entries);
+        assert!(may_correct(&store, &member, movie(37724)).await.is_err());
     }
 
     /// A release whose corrections row does not decode is never corrected, nor a correction of it

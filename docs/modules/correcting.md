@@ -6,14 +6,52 @@ A correction is kept in the store's `corrections` table (`corrections.md`).
 
 ## Asking
 
-A `Subject` says what is corrected: one file of a copy (`File`, by the release's hash and the file's path as the record holds it), every file of a copy shown as a title or beside it (`Title`), a title a member started (`Mine`), or the removal of a file's correction (`Undo`).
+A `Subject` says what is corrected: one file of a copy (`File`, by the release's hash and the file's path as the record holds it), every file of a copy shown as a title or beside it (`Title`), a title on the user's own list that they started, or one episode of it (`Mine`), or the removal of a file's correction (`Undo`).
 A `Target` says what it is: a film, a show, episodes `first` to `last` of one season of a show, or nothing.
-Only an admin corrects a copy (rule 28); a member, and `Mine`, are refused with `Refused::NotAllowed`.
+Only an admin names a copy's file, a title of a copy or a correction to remove (rule 28); a member who asks for `File`, `Title` or `Undo` is refused with `Refused::NotAllowed`.
+Any user, an admin too, may ask for `Mine`: a title on their own list that they have a stored play of, as the film, one episode they started, or the whole show (rule 29).
+
+## A user's own correction
+
+`may_correct(store, user, title)` says what `user` may correct of `title`.
+It answers nothing when the title is not on their list or they have no stored play of it, and otherwise each film or episode they have a play of as `(season, episode)`, in order.
+For a film it answers `MOVIE_ITEM` alone, and nothing when the film's watch state holds no play of `MOVIE_ITEM`.
+The pages draw their links and their screen of started episodes from it.
+It reads the lists whole (`Store::list_snapshot`) and then, only for a title on the user's list, the user's watch state of the title (`Store::try_get_watch`), so a title that is not on the list answers nothing whatever its watch state holds.
+A read that fails is an error for the page to show, never an empty answer.
+
+A `Mine` is checked before anything else is read, and refused with `NotAllowed` when `may_correct` answers nothing, when a film is asked for with an episode, or when the episode asked for is not one they have a play of; `Unreadable` when `may_correct` fails.
+It is then turned into the subjects an admin would give for the same copies and files (rule 30), and nothing else:
+
+- for a film, `Title` of the film on the copy the library serves it from;
+- for one episode, `File` of the file the library serves the episode from;
+- for a whole show, `Title` of the show on each copy that serves an episode they have a play of, each copy once, so a copy of a season they have seen nothing of is not touched.
+
+The film or the one episode that the library serves from no copy is refused with `NoSuchCopy` (ruling 18).
+So is the film or the one episode it serves from more than one file, of one copy or of two, such as two versions of an episode under different original names, since DMM cannot tell which one the member watched (ruling 19); an admin corrects it from the copy's page.
+Of a whole show, each copy that serves an episode they have a play of is taken, every one of them where the library serves an episode from more than one.
+An episode the library serves from no copy is left out, and the show is `NoSuchCopy` only when the library serves none of the episodes they have a play of.
+`Unreadable` when the records cannot be read.
+Those subjects are planned as an admin's are, with every refusal below, so a member's correction has an admin's effect on the copies it names.
+A refusal of any one copy refuses the whole plan, so one copy of a whole show that is still being checked or whose files are unread refuses the whole show's correction.
+A copy whose corrections row does not decode refuses it too, which can happen only while the tree is older than the row, since the tree serves nothing from such a release (ruling 9).
+A member therefore reaches no copy of a title that is not on their list, no copy that serves nothing they have a play of, and no copy at all through `File`, `Title` or `Undo`.
+
+The copy the library serves an item from is the one the served tree serves it from (rule 30, ruling 18), read from the tree the last scan built (`AppState::vfs`) and not chosen again beside it.
+Only the title's own folder is read (ruling 19): the folder under `Movies/` for a film, or `Shows/` for a show, whose name ends in `[tmdbid-<id>]`, with the ` (n)` suffix the tree adds when another folder took the name first.
+A tree older than the last correction therefore offers no file that was since moved onto the title from another folder.
+The folder is read once for all the items asked, and each media file in it names its torrent's hash and its path in the listing.
+Its record's file is found by pairing the record's files with that listed file (`torrents::pair_with_listing`, ruling 4), and the copy serves each item of the title that file is placed on.
+So a slot on a release the debrid service does not list decides nothing, and a release whose corrections row does not decode serves nothing (ruling 9).
+A shown copy whose record's files are unread serves each item its record holds, beside any read copy that serves it.
+When a read copy serves the same film or episode, a correction of that one item is `NoSuchCopy`, and a whole show's correction takes the unread copy, which the plan refuses as not read yet.
 
 ## Planning
 
 `plan(app, by, subject, target, now, tmdb_wait)` gives a `Plan` and writes nothing.
-It reads the copy's record, the release's corrections (`Store::corrections_of`), the release's cached listing when that lists every file of the record as the record holds it (else the record's own files stand for it), and the selection slots.
+A `Mine` is first checked and turned into an admin's subjects (above); every other subject is planned as it is.
+For each copy it reads the record, the release's corrections (`Store::corrections_of`), the release's cached listing when that lists every file of the record as the record holds it (else the record's own files stand for it), and the selection slots, and TMDB is asked once for all of them.
+A refusal of any one copy refuses the whole plan.
 It refuses, with nothing changed:
 
 - `NoSuchCopy` for a release with no record, a path the record does not hold, a title none of its files is shown as or beside, and a file DMM does not treat as a video (`vfs::is_video_file` is false, as for a sample or an extra; ruling 11), since neither placing nor the engines place such a file;
@@ -127,7 +165,8 @@ When the plan made again does not encode, it refuses with `Unsaved` and logs the
 It then writes the plan with `Store::apply_correction` in one transaction, the records, rows, slots, list changes and play moves together, which refuses with nothing written when a record or a corrections row is no longer the one the plan was drawn from (`Changed`); a write the store fails is `Unsaved`.
 The write waits for the user changes' lock (`users::user_changes_guard`).
 A reading of Jellyfin holds that lock from its reading of the store to its write (`jellyfin_sync`), so a reading under way cannot store the old item's play again after the correction moved it: the correction writes before the reading reads the store or after it has written.
-Under the lock it reads the library again and draws the plays, the list changes and the titles to fetch again anew for the same copies; when they differ from the plan's, it refuses with `Changed` and writes nothing.
+Under the lock a user's own correction is refused with `NotAllowed` when its title has left their list or the play it was allowed by is gone, since the list page takes the same lock to remove a title.
+Under the lock it then reads the library again and draws the plays, the list changes and the titles to fetch again anew for the same copies; when they differ from the plan's, it refuses with `Changed` and writes nothing.
 A play stored, or a list changed, between the plan and the write is so never overwritten by a plan drawn before it.
 The plan itself is not drawn under the lock, since it waits for TMDB, and a reading of Jellyfin would wait behind that.
 A correction made is logged at info with the user's name, the release's first eight characters, and the titles before and after, named with their years; an undo is logged as the removal of a correction (rule 40).

@@ -31,7 +31,7 @@ A due retry keeps its place in the VFS until its new result replaces it in place
 `placing::place_torrent` places each video file of a torrent on a film, on episodes of a show or on nothing (`docs/modules/placing.md`); the scan tick calls it for every complete torrent whose files no record holds placed (`docs/modules/tasks.md`).
 A file a person has corrected (`docs/modules/corrections.md`) is placed as the correction says before its name is read, so nothing below applies to it, and TMDB is not asked about it (rule 6 of `docs/superpowers/specs/2026-12-13-re-match-design.md`).
 The other files of the torrent are grouped and searched as below, and a film a correction places counts as one the torrent holds.
-An admin makes or removes a correction through `correcting::apply`, which writes the row with the record as the correction leaves it, in one transaction, so the record holds the corrected placements and titles before the scan places the torrent again (`docs/modules/correcting.md`).
+An admin makes or removes a correction, and any user makes one of a title on their list that they started, through `correcting::apply`, which writes the row with the record as the correction leaves it, in one transaction, so the record holds the corrected placements and titles before the scan places the torrent again (`docs/modules/correcting.md`).
 A scan tick that cannot read the corrections table places no torrent and leaves the tree as it was.
 A release whose own row does not decode has none of its files placed or served, and is placed by the first tick that reads the row again.
 A release with corrections that is not placed yet is not shown by the tree's fallback, which would name its files by their own names.
