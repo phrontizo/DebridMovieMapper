@@ -150,6 +150,27 @@ test('the confirmation of a move posts and redirects', async ({ page, context })
   expect(moved.location).toMatch(/^\/ui\/settings\b/);
 });
 
+test("a copy's change and the removal of a correction post and redirect", async ({ page, context }) => {
+  const h = await start('household');
+  await signIn(context, h, 'admin');
+  const copy = h.copies.corrected;
+  // The search for the right title, its result, and the screen that confirms the change.
+  await page.goto(at(h, `${copy}/change?file=0`));
+  await page.getByLabel('Search for the film or show it really is').fill(h.searches.several);
+  const searched = await answer(page, 'GET', `${copy}/change`, () => page.getByRole('button', { name: 'Search' }).click());
+  expect(searched.status).toBe(200);
+  await page.getByRole('link', { name: 'Harbour Master (2018) · Film' }).click();
+  await expect(page.getByRole('button', { name: 'Change it' })).toBeVisible();
+  const changed = await answer(page, 'POST', `${copy}/change`, () => page.getByRole('button', { name: 'Change it' }).click());
+  expect(changed).toEqual({ status: 303, location: `${copy}?did=changed&file=0` });
+  await expect(page.getByRole('status')).toHaveText(/^Changed: .+ is now the film Harbour Master \(2018\)\.$/);
+
+  await page.goto(at(h, `${copy}/undo?file=1`));
+  const undone = await answer(page, 'POST', `${copy}/undo`, () => page.getByRole('button', { name: 'Remove the correction' }).click());
+  expect(undone).toEqual({ status: 303, location: `${copy}?did=undone&file=1` });
+  await expect(page.getByRole('status')).toHaveText(/^Correction removed: .+ again\.$/);
+});
+
 test('every setup form that waits on another service posts and redirects', async ({ page }) => {
   const setup = await start('setup');
   const posts = [];

@@ -14,6 +14,7 @@ pub(crate) mod html;
 pub(crate) mod http;
 pub(crate) mod model;
 pub(crate) mod pages;
+pub(crate) mod title_search;
 
 use crate::app_state::AppState;
 use crate::auth::SignInThrottle;

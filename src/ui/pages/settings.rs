@@ -227,12 +227,15 @@ struct Field {
     hint: &'static [&'static str],
 }
 
-/// What each episode naming does, named as the record stores them.
+/// What each episode naming does, named as the record stores them. The original naming gives an
+/// episode file a person corrected to an episode its name does not give the canonical name
+/// (rule 14 of the re-match design).
 fn episode_names_say() -> String {
+    let canonical = episode_names_text(EpisodeNames::Canonical);
     format!(
-        "{} names each episode file from the episode it holds, such as Show (2010) - S01E02.mkv, \
-         and {} keeps the file's own name.",
-        episode_names_text(EpisodeNames::Canonical),
+        "{canonical} names each episode file from the episode it holds, such as Show (2010) - \
+         S01E02.mkv, and {} keeps the file's own name, except an episode file someone corrected \
+         to an episode its name does not give, which gets the {canonical} name.",
         episode_names_text(EpisodeNames::Original)
     )
 }
@@ -2419,6 +2422,17 @@ mod tests {
         );
         // With removing duplicates off, a second copy of the same release still goes.
         assert!(DEDUP_SENTENCE.contains("same release"), "{DEDUP_SENTENCE}");
+        // The original naming keeps a file's own name except for an episode file a person
+        // corrected to an episode its name does not give, which is served under the name DMM
+        // writes.
+        assert!(
+            block(&body, "episode_file_names").contains(
+                "and original keeps the file's own name, except an episode file someone \
+                 corrected to an episode its name does not give, which gets the canonical name."
+            ),
+            "{}",
+            block(&body, "episode_file_names")
+        );
         // The dead fetch timeout says what happens when it passes, and when no release is fetched
         // in its place.
         assert!(

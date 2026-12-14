@@ -303,8 +303,8 @@ static POSTERS: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, Bytes
 
 // ── the TMDB stub ────────────────────────────────────────────────────────────
 
-/// What the TMDB stub could say of a title: the titles a search finds, and the titles the library
-/// does not hold whose details a page or a list add asks for.
+/// What the TMDB stub could say of a title: the titles a search finds, and the titles with no
+/// title record, the library's Low Tide among them, whose details a page or a list add asks for.
 struct Known {
     media_type: MediaType,
     id: u64,
@@ -318,7 +318,7 @@ struct Known {
     details: bool,
 }
 
-const KNOWN: [Known; 8] = [
+const KNOWN: [Known; 9] = [
     Known {
         media_type: MediaType::Movie,
         id: 101,
@@ -393,6 +393,17 @@ const KNOWN: [Known; 8] = [
         found: Some(2),
         details: true,
     },
+    // The film the library holds with no title record, whose details DMM has not read yet: TMDB
+    // knows it, as it knows any title DMM identified, so a list add or its page reads them.
+    Known {
+        media_type: MediaType::Movie,
+        id: 111,
+        name: "Low Tide",
+        year: "2017",
+        poster: None,
+        found: None,
+        details: true,
+    },
 ];
 
 /// The search that finds several titles, the one that finds none, and the one TMDB refuses.
@@ -462,7 +473,8 @@ fn result_of(known: &Known) -> Value {
 /// first finds, with its totals, but has every page past its first refused the same way, and any
 /// other finds nothing. TMDB's find gives
 /// the title of [`KNOWN`] whose IMDB number it is asked for, and nothing for any other number. The
-/// details of a title the library does not hold come from [`KNOWN`]; anything else answers 404,
+/// details of a title with no title record come from [`KNOWN`], and so do the episodes of such
+/// a show's season 1 and of its specials, season 0; anything else answers 404,
 /// which a page reads as TMDB having no newer record. The key check (`/authentication`) passes a
 /// key that starts with `k`, as the fixtures' do.
 async fn tmdb_stub() -> Stub {
@@ -570,6 +582,19 @@ async fn tmdb_stub() -> Stub {
             (Some(k), None) => json_reply(StatusCode::OK, &details_of(k)),
             (Some(k), Some("external_ids")) => {
                 json_reply(StatusCode::OK, &json!({"imdb_id": imdb_of(k.id)}))
+            }
+            // A show's seasons, as a correction to one of its episodes reads them: season 1 has
+            // the six episodes its details count, and season 0, its specials, has two.
+            (Some(k), Some("season")) if k.media_type == MediaType::Show => {
+                let episodes = match parts.next().and_then(|n| n.parse::<u32>().ok()) {
+                    Some(0) => 2,
+                    Some(1) => 6,
+                    _ => return json_reply(StatusCode::NOT_FOUND, &json!({"status_code": 34})),
+                };
+                let listed: Vec<Value> = (1..=episodes)
+                    .map(|e| json!({"episode_number": e, "air_date": format!("{}-04-{:02}", k.year, e)}))
+                    .collect();
+                json_reply(StatusCode::OK, &json!({"episodes": listed}))
             }
             _ => json_reply(StatusCode::NOT_FOUND, &json!({"status_code": 34})),
         }
@@ -966,7 +991,13 @@ fn hash_of(title: &(MediaType, u64)) -> String {
     } else {
         0
     };
-    format!("{:040x}", show + title.1)
+    household_hash(show + title.1)
+}
+
+/// A hash of the household's whose first 16 characters, the id of its copy's page, are `n` in hex,
+/// so no two of its copies share a page's address.
+fn household_hash(n: u64) -> String {
+    format!("{n:016x}{:024x}", 0)
 }
 
 /// A video file of a copy, selected, of `bytes`.
@@ -1008,7 +1039,7 @@ async fn hold(store: &Store, title: (MediaType, u64), name: &str, copy: Copy, no
 
 /// The hash of a second copy of the show `id`, beside the one [`hash_of`] names.
 fn second_hash_of(id: u64) -> String {
-    format!("{:040x}", (2u64 << 32) + id)
+    household_hash((2u64 << 32) + id)
 }
 
 /// [`hold`], under `hash`, for a title the library holds more than one copy of.
@@ -1127,6 +1158,87 @@ async fn hold_set(store: &Store, films: &[(u64, &str, &str)]) {
         .put_infos(vec![(format!("id-{hash}"), info)])
         .await
         .unwrap();
+}
+
+/// The hash of the copy [`hold_corrected`] writes. Its first 16 characters, which name its page,
+/// are no other copy's: those of [`household_hash`] are a small number in hex, led by zeros.
+const CORRECTED_HASH: &str = "c0dec0dec0dec0dec0dec0dec0dec0dec0dec0de";
+
+/// The hash of the item DMM could not identify.
+const UNMATCHED_HASH: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+/// Put in the library a copy of the film `id`, known as `name` of `year`, added at the debrid
+/// service, that holds the film's file and a commentary DMM read as a file beside the film, which
+/// `by` said at `at` is not a film or an episode. The record, the listing and the correction are
+/// written as a correction leaves them (rule 42 of the re-match design).
+async fn hold_corrected(
+    store: &Store,
+    (id, name, year): (u64, &str, &str),
+    by: &UserRecord,
+    at: u64,
+) {
+    use crate::corrections::{Correction, Scope};
+    use crate::torrents::fixtures::{added_directly, film, film_file, unplaced};
+    use crate::torrents::{FileRecord, Placement, TitleRef};
+    let hash = CORRECTED_HASH.to_string();
+    let release = format!("{}.1080p.BluRay.x264", name.replace(' ', "."));
+    let main = format!("/{release}.mkv");
+    // A name DMM treats as a video file: an extras folder would set it aside before any placing.
+    let extra = format!("/{}.Director.Commentary.mkv", name.replace(' ', "."));
+    let (main_bytes, extra_bytes) = (8_000_000_000, 400_000_000);
+    let held = film(id, name, year);
+    let rec = crate::torrents::TorrentRecord {
+        added_at: at.saturating_sub(20 * DAY),
+        ..added_directly(
+            vec![held.clone()],
+            vec![
+                FileRecord {
+                    quality: Some(hd()),
+                    ..film_file(&main, main_bytes, id)
+                },
+                unplaced(&extra, extra_bytes),
+            ],
+        )
+    };
+    store.put_torrent(hash.clone(), rec).await.unwrap();
+    let files = vec![
+        video(1, main, main_bytes),
+        video(2, extra.clone(), extra_bytes),
+    ];
+    let info = crate::rd_client::TorrentInfo {
+        id: format!("id-{hash}"),
+        hash: hash.clone(),
+        filename: release,
+        bytes: files.iter().map(|f| f.bytes).sum(),
+        status: "downloaded".into(),
+        progress: 100.0,
+        files,
+        ..Default::default()
+    };
+    store
+        .put_infos(vec![(format!("id-{hash}"), info)])
+        .await
+        .unwrap();
+    let correction = Correction {
+        path: extra,
+        bytes: extra_bytes,
+        to: Placement::Nothing { beside: None },
+        title: None,
+        was: Placement::Nothing {
+            beside: Some(TitleRef {
+                kind: MediaKind::Movie,
+                tmdb_id: id,
+            }),
+        },
+        was_title: Some(held),
+        scope: Scope::File,
+        by: by.id.clone(),
+        by_name: by.name.clone(),
+        at,
+        origin: Origin::AddedDirectly,
+        fetched_for: None,
+    };
+    store.put_corrections(hash, vec![correction]).await.unwrap();
 }
 
 /// Put in the library a set the debrid service lists that DMM could not split (ruling 23 of the
@@ -1316,17 +1428,12 @@ async fn household_of(jellyfin: bool) -> Scenario {
     };
     let mut titles = serde_json::Map::new();
 
-    // A film the library holds that all three list.
+    // A film the library holds that all three list. Its copy also holds a commentary, which Alex
+    // said two days ago is not a film or an episode, so the copy's page has a corrected file and
+    // the removal of a correction to confirm.
     let listed = movie(101);
     film(101, "The Quiet Harbour", "2019", Some("/quiet-harbour.png")).await;
-    hold(
-        &store,
-        listed.clone(),
-        "The Quiet Harbour",
-        Copy::held(),
-        now,
-    )
-    .await;
+    hold_corrected(&store, (101, "The Quiet Harbour", "2019"), &alex, ago(2)).await;
     list(&store, &alex, &listed, EntryOrigin::Ui, false, ago(10)).await;
     list(&store, &jo, &listed, EntryOrigin::Setup, false, ago(12)).await;
     list(
@@ -1462,7 +1569,7 @@ async fn household_of(jellyfin: bool) -> Scenario {
             "id-unmatched".into(),
             crate::rd_client::TorrentInfo {
                 id: "id-unmatched".into(),
-                hash: "e".repeat(40),
+                hash: UNMATCHED_HASH.into(),
                 filename: "Holiday.Video.2019.mkv".into(),
                 bytes: home_video.bytes,
                 status: "downloaded".into(),
@@ -1979,8 +2086,8 @@ async fn household_of(jellyfin: bool) -> Scenario {
 
     // A film added at the debrid service whose details have not been read, as when TMDB could
     // not be asked: it has no title record, its copy is identified as "Low Tide", and it went on
-    // Alex's list as titles added there do. TMDB's stub does not know it either, so its page is
-    // drawn from its card.
+    // Alex's list as titles added there do. TMDB's stub knows it, so the first page or list add
+    // that asks reads its details and writes its record.
     let no_record = movie(111);
     hold(&store, no_record.clone(), "Low Tide", Copy::held(), now).await;
     list(
@@ -2027,6 +2134,12 @@ async fn household_of(jellyfin: bool) -> Scenario {
         },
         "titles": titles,
         "unmatched": "Holiday Video 2019",
+        // The pages of the item DMM could not identify and of the copy with a corrected file,
+        // which only the admin is given.
+        "copies": {
+            "unmatched": crate::ui::pages::copy::copy_path(UNMATCHED_HASH),
+            "corrected": crate::ui::pages::copy::copy_path(CORRECTED_HASH),
+        },
         "searches": {
             "several": SEARCH_SEVERAL,
             "none": SEARCH_NONE,
@@ -2478,6 +2591,30 @@ mod tests {
         assert!(body.contains("Low Tide is off your list."), "{body}");
     }
 
+    /// A member's library offers "Add to my list" on Low Tide, and the add reads its details from
+    /// TMDB, as it would for any title DMM identified, and comes back with its notice.
+    #[tokio::test]
+    async fn a_member_adds_the_title_with_no_record_from_the_library() {
+        let s = household().await;
+        let library = page_of(&s, "member", "/ui/library").await;
+        let card = crate::ui::test_support::card_of(&library, "Low Tide");
+        assert!(card.contains("Add to my list"), "{card}");
+        let token = s.json["users"]["member"]["session"].as_str().unwrap();
+        let resp =
+            s.ui.handle(signed(
+                crate::ui::test_support::post(
+                    "/ui/list/add",
+                    "media_type=m&tmdb_id=111&back=%2Fui%2Flibrary",
+                ),
+                token,
+            ))
+            .await;
+        assert_eq!(resp.status(), hyper::StatusCode::SEE_OTHER);
+        let to = resp.headers()["location"].to_str().unwrap().to_string();
+        let body = page_of(&s, "member", &to).await;
+        assert!(body.contains("Low Tide is on your list."), "{body}");
+    }
+
     /// The household gives each filter of My watchlist titles to show, as the browser suite's
     /// specs press them: Jo's list has a title in every state, and a show, Zodiac Coast, with
     /// episodes in three, which is counted under each; Alex's has no title that waits, so its row
@@ -2680,6 +2817,83 @@ mod tests {
             .seen()
             .iter()
             .any(|t| t.starts_with("/Items?")));
+    }
+
+    /// Rule 42 of the re-match design: the household's two copies' pages, which only the admin's
+    /// library leads to, draw the screens the survey stops at, a correction to an episode among the
+    /// specials included.
+    #[tokio::test]
+    async fn the_households_copy_pages_draw_what_the_stops_need() {
+        let s = household().await;
+        let unmatched = s.json["copies"]["unmatched"].as_str().unwrap();
+        let corrected = s.json["copies"]["corrected"].as_str().unwrap();
+        // The admin reaches the unmatched item's page from its card.
+        let library = page_of(&s, "admin", "/ui/library").await;
+        assert!(
+            library.contains(&format!(r#"<a href="{unmatched}">Holiday Video</a>"#)),
+            "{library}"
+        );
+        let member = page_of(&s, "member", "/ui/library").await;
+        assert!(!member.contains("/ui/copy/"), "{member}");
+
+        let page = page_of(&s, "admin", unmatched).await;
+        assert!(
+            page.contains("Shown as: not a film or an episode"),
+            "{page}"
+        );
+        assert!(page.contains(">Change</a>"), "{page}");
+
+        let page = page_of(&s, "admin", corrected).await;
+        assert!(page.contains("Corrected by Alex on "), "{page}");
+        assert!(
+            page.contains(&format!(
+                r#"<a href="{corrected}/undo?file=1">Remove this correction</a>"#
+            )),
+            "{page}"
+        );
+        // The search finds films and shows, and a film and a show each lead to their next screen.
+        let search = page_of(&s, "admin", &format!("{corrected}/change?file=0&q=harbour")).await;
+        assert!(search.contains("Harbour Master (2018) · Film"), "{search}");
+        assert!(
+            search.contains("A Harbour in Winter (2020) · Show"),
+            "{search}"
+        );
+        let confirm = page_of(&s, "admin", &format!("{corrected}/change?file=0&to=m.301")).await;
+        assert!(confirm.contains(">Change it</button>"), "{confirm}");
+        // The show asks for the season and episode, which the film file's name does not give,
+        // and the walk's season 1, episode 2 leads to the confirming screen.
+        let asks = page_of(&s, "admin", &format!("{corrected}/change?file=0&to=s.302")).await;
+        assert!(asks.contains(r#"data-busy="Checking…""#), "{asks}");
+        assert!(asks.contains(r#"name="season" value="""#), "{asks}");
+        let walked = page_of(
+            &s,
+            "admin",
+            &format!("{corrected}/change?file=0&to=s.302&season=1&episode=2&last="),
+        )
+        .await;
+        assert!(walked.contains(">Change it</button>"), "{walked}");
+        let episode = page_of(
+            &s,
+            "admin",
+            &format!("{corrected}/change?file=0&to=s.302&season=0&episode=2"),
+        )
+        .await;
+        assert!(episode.contains(">Change it</button>"), "{episode}");
+        let undo = page_of(&s, "admin", &format!("{corrected}/undo?file=1")).await;
+        assert!(undo.contains(">Remove the correction</button>"), "{undo}");
+
+        // Every line under "What the library holds" on an admin's title page leads to a page:
+        // no two of the household's copies share an id.
+        let link = regex::Regex::new(r#"href="(/ui/copy/[0-9a-f]{16})""#).unwrap();
+        let mut copies = 0;
+        for key in s.json["titles"].as_object().unwrap().keys() {
+            let page = page_of(&s, "admin", &path_of(&s, key)).await;
+            for found in link.captures_iter(&page) {
+                page_of(&s, "admin", &found[1]).await;
+                copies += 1;
+            }
+        }
+        assert!(copies > 10, "{copies}");
     }
 
     /// The household holds every state a card and a title's page can be in, so the browser suite
@@ -2909,10 +3123,11 @@ mod tests {
         for (title, part) in [
             ("ended", "Show (ended)".to_string()),
             ("season_coming", "Show (season 2 coming on".to_string()),
-            // Coming in, its copy's line leaves out "fetched for a list" (fix round 1, P-M7).
+            // Coming in, its copy's line leaves out "fetched for a list" (fix round 1, P-M7). An
+            // admin's copy lines each lead to the copy's page, so each ends its link.
             (
                 "fetching",
-                "<li>1 episode, season 1 · 1080p BluRay · being fetched (42%)</li>".to_string(),
+                ">1 episode, season 1 · 1080p BluRay · being fetched (42%)</a></li>".to_string(),
             ),
             (
                 "waiting",
@@ -2934,8 +3149,8 @@ mod tests {
             ),
             (
                 "in_a_set",
-                "<li>Film · 1080p BluRay · part of a set of 3 films · came with The Lighthouse \
-                 Keeper</li>"
+                ">Film · 1080p BluRay · part of a set of 3 films · came with The Lighthouse \
+                 Keeper</a></li>"
                     .to_string(),
             ),
             // A film in a set DMM could not split says it stays, and why, and its copy's line
@@ -2952,7 +3167,7 @@ mod tests {
             ),
             (
                 "unsplit_set",
-                "<li>Film · 1080p BluRay · added directly</li>".to_string(),
+                ">Film · 1080p BluRay · added directly</a></li>".to_string(),
             ),
             // Missed twice, the last a day ago: searched again in six days (finding 37 of the
             // follow-up).
@@ -2974,6 +3189,12 @@ mod tests {
                 "listed",
                 r#"<p class="status">On your list and on James's and Jo's</p>"#.to_string(),
             ),
+            // Its copy's line is the one it had before the copy held a corrected file beside the
+            // film: the file set aside counts for nothing in it.
+            (
+                "listed",
+                ">Film · 1080p BluRay · added directly</a></li>".to_string(),
+            ),
             (
                 "under_way",
                 r#"<p class="status">On your list and Jo's, kept forever by Jo</p>"#.to_string(),
@@ -2987,16 +3208,16 @@ mod tests {
             ),
             (
                 "unfinished",
-                "<li>Film · 1080p BluRay · being fetched (63%)</li>".to_string(),
+                ">Film · 1080p BluRay · being fetched (63%)</a></li>".to_string(),
             ),
             // A show missing episodes draws the season it holds and the episode coming in.
             (
                 "missing_episodes",
-                "<li>6 episodes, season 1 · 1080p BluRay · added directly</li>".to_string(),
+                ">6 episodes, season 1 · 1080p BluRay · added directly</a></li>".to_string(),
             ),
             (
                 "missing_episodes",
-                "<li>1 episode, season 2 · 1080p BluRay · being fetched</li>".to_string(),
+                ">1 episode, season 2 · 1080p BluRay · being fetched</a></li>".to_string(),
             ),
         ] {
             let body = page_of(&s, "admin", &path_of(&s, title)).await;

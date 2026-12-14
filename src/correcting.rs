@@ -57,7 +57,7 @@ pub enum Subject {
 
 /// What the subject is said to be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Target {
+pub(crate) enum Target {
     Film(u64),
     Show(u64),
     /// Episodes `first` to `last` of one season of a show (rule 10).
@@ -73,7 +73,7 @@ pub enum Target {
 
 /// Why a correction was not planned or not made. Nothing is written for any of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Refused {
+pub(crate) enum Refused {
     /// No record of the copy, no such file in it, or a file DMM does not treat as a video.
     NoSuchCopy,
     /// DMM is still checking the copy for the first time (rule 18).
@@ -119,7 +119,7 @@ pub struct CopyChange {
 
 /// Everything a correction changes, which [`apply`] writes in one transaction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Plan {
+pub(crate) struct Plan {
     pub copies: Vec<CopyChange>,
     /// The list changes that follow (rules 23 and 24), one per user and title, in that order.
     pub lists: Vec<ListChange>,
@@ -146,7 +146,7 @@ impl Plan {
     /// one drawn from another record, another corrections row or another answer from TMDB has
     /// another. A plan that cannot be fingerprinted gives the empty string, which no confirming
     /// screen's fingerprint is, and [`apply`] refuses it.
-    pub fn fingerprint(&self) -> String {
+    pub(crate) fn fingerprint(&self) -> String {
         self.try_fingerprint().unwrap_or_default()
     }
 
@@ -197,7 +197,7 @@ impl Plan {
 /// of any one copy refuses the whole plan. Then every record, the lists, the watch state, the
 /// users and the settings record are read ([`read_library`], `Unreadable` when one cannot be), and
 /// [`follow`] plans what follows for the plays and the lists.
-pub async fn plan(
+pub(crate) async fn plan(
     app: &AppState,
     by: &UserRecord,
     subject: &Subject,
@@ -606,7 +606,7 @@ fn is_title_folder(name: &str, tmdb_id: u64) -> bool {
 /// no lock but the gate. When a list still holds a title no copy holds now, the reconcile and
 /// episode jobs are woken (rule 22), and last the scan is woken, so the tree and Jellyfin follow
 /// at once (rule 8).
-pub async fn apply(
+pub(crate) async fn apply(
     app: &AppState,
     by: &UserRecord,
     subject: &Subject,
@@ -1487,8 +1487,8 @@ fn may_be_corrected(record: &TorrentRecord, subject: &Subject) -> Result<(), Ref
 }
 
 /// The files of the copy `record`, unless DMM is still checking it for the first time or has not
-/// read its files yet (rule 18).
-fn files_to_correct(record: &TorrentRecord) -> Result<&[FileRecord], Refused> {
+/// read its files yet (rule 18). A copy's page offers no change while it refuses.
+pub(crate) fn files_to_correct(record: &TorrentRecord) -> Result<&[FileRecord], Refused> {
     if record.status == OwnedStatus::Pending && record.re_added.is_none() {
         return Err(Refused::StillChecking);
     }
@@ -1560,7 +1560,7 @@ async fn listing_for(store: &crate::store::Store, hash: &str, files: &[FileRecor
 
 /// A record's files as a listing of them, each selected, so they pair with corrections as a
 /// listing's files do (ruling 4).
-fn listing_of_files(files: &[FileRecord]) -> TorrentInfo {
+pub(crate) fn listing_of_files(files: &[FileRecord]) -> TorrentInfo {
     TorrentInfo {
         files: (1u32..)
             .zip(files)
@@ -1692,6 +1692,11 @@ fn plan_copy(
             (from, said.was_title.clone(), said.scope)
         }
     };
+    // A change that shows every file as it is shown now changes nothing, though its row would say
+    // it (ruling 21); an undo always takes a row away.
+    if undone.is_empty() && moves.iter().all(|(j, p)| files[*j].placement == *p) {
+        return Err(Refused::NothingToChange);
+    }
 
     let corrected = |j: usize, placement: &Placement, earlier: Option<&Correction>| {
         let file = &files[j];
@@ -4031,6 +4036,39 @@ mod tests {
             planned(&app, &subject, Some(&Target::Film(206647))).await,
             Err(Refused::NothingToChange)
         );
+    }
+
+    /// Ruling 21: a change that shows every file as it is shown now is nothing to change, though
+    /// its row would say it: a file set to the film it is shown as, and a whole title set to
+    /// itself. The admin's page and a member's give the same answer.
+    #[tokio::test]
+    async fn a_change_to_what_the_files_are_shown_as_is_nothing_to_change() {
+        let store = store_with(skyfall_copy()).await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        assert_eq!(
+            planned(
+                &app,
+                &file_subject(SKYFALL_FILE),
+                Some(&Target::Film(37724))
+            )
+            .await,
+            Err(Refused::NothingToChange)
+        );
+        let whole = Subject::Title {
+            hash: HASH.into(),
+            title: TitleRef {
+                kind: MediaKind::Movie,
+                tmdb_id: 37724,
+            },
+        };
+        assert_eq!(
+            planned(&app, &whole, Some(&Target::Film(37724))).await,
+            Err(Refused::NothingToChange)
+        );
+        // A change that moves a file is still planned.
+        assert!(planned(&app, &whole, Some(&Target::Film(206647)))
+            .await
+            .is_ok());
     }
 
     /// Rule 38: the fingerprint leaves the times out, so a plan made again later for the same

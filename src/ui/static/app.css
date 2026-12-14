@@ -372,6 +372,8 @@ footer a,
 table.list td > a,
 .actions > a,
 p.alone > a,
+.picks li > a,
+.holds li > a,
 .availability > a,
 .trailer > a,
 .about-page section > a {
@@ -393,6 +395,8 @@ p.alone > a,
   table.list td > a,
   .actions > a,
   p.alone > a,
+  .picks li > a,
+  .holds li > a,
   .availability > a,
   .trailer > a,
   .about-page section > a {
@@ -408,6 +412,8 @@ footer a,
 table.list td > a,
 .actions > a,
 p.alone > a,
+.picks li > a,
+.holds li > a,
 .availability > a,
 .trailer > a,
 .about-page section > a {
@@ -1510,6 +1516,37 @@ code {
   gap: var(--space-2);
   padding: var(--space-1) 0;
   font-size: var(--size-small);
+}
+
+/* A copy's page: each title and each file a block of lines, its name, size and what DMM shows it
+   as, then the links that change it. A release's name has no spaces to break at. */
+.copy-page h1,
+.copy-page .name {
+  overflow-wrap: anywhere;
+}
+
+.copy-page .box li {
+  display: block;
+  padding: var(--space-2) 0;
+}
+
+.copy-page .box li p {
+  margin: 0;
+}
+
+.copy-page .box .actions {
+  margin: var(--space-1) 0 0;
+}
+
+.copy-page .size {
+  color: var(--text-dim);
+}
+
+/* The titles a search for the right one found, one link a line. */
+ul.picks {
+  margin: var(--space-3) 0;
+  padding: 0;
+  list-style: none;
 }
 
 .box li button,

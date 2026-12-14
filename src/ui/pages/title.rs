@@ -652,7 +652,8 @@ fn arrival(
 /// the last listing showed its torrent not complete, and `in_details` whether its torrent is among
 /// the stored details: a copy whose torrent has left the account ([`CopyStanding::Gone`]) is not
 /// one the library holds, as its card counts it. `progress` gives a copy's download progress by
-/// its hash, and `name_of` names a title as its card does.
+/// its hash, and `name_of` names a title as its card does. Each line comes with its copy's hash,
+/// which only an admin's page turns into the address of the copy's page.
 fn holds_lines(
     records: &[(String, TorrentRecord)],
     title: &TitleKey,
@@ -660,7 +661,7 @@ fn holds_lines(
     in_details: impl Fn(&str) -> bool,
     progress: impl Fn(&str) -> Option<f64>,
     name_of: impl Fn(&TitleKey) -> Option<String>,
-) -> Option<Vec<String>> {
+) -> Option<Vec<(String, String)>> {
     let kind = MediaKind::from(&title.0);
     let owned = held_copies(records, title, &unfinished, in_details);
     let groups = group_owned(&owned);
@@ -684,14 +685,15 @@ fn holds_lines(
         copies
             .into_iter()
             .map(|(c, rec)| {
-                copy_line(
+                let line = copy_line(
                     title,
                     &c.episodes,
                     rec,
                     unfinished(&c.hash),
                     progress(&c.hash),
                     &name_of,
-                )
+                );
+                (c.hash.clone(), line)
             })
             .collect(),
     )
@@ -818,9 +820,11 @@ async fn show(
         (None, true) => "It is on no list.".to_string(),
         (card, _) => fate_of(card.as_ref()).0,
     });
+    // An admin reaches each copy's page from its line (rule 34 of the re-match design).
+    let admin = ctx.user.role == Role::Admin;
     // An admin can put the title on the list of any other user who does not list it.
     let mut add_for: Vec<&UserRecord> = Vec::new();
-    if ctx.user.role == Role::Admin {
+    if admin {
         add_for =
             users
                 .values()
@@ -996,8 +1000,14 @@ async fn show(
                     section.box.holds {
                         h2 { "What the library holds" }
                         ul {
-                            @for line in lines {
-                                li { (line) }
+                            @for (hash, line) in lines {
+                                li {
+                                    @if admin {
+                                        a href=(super::copy::copy_path(hash)) { (line) }
+                                    } @else {
+                                        (line)
+                                    }
+                                }
                             }
                         }
                     }
@@ -1841,6 +1851,60 @@ mod tests {
             ]
         );
         reads_as_a_page_should(&body);
+    }
+
+    /// Rule 32 of the re-match design: an admin reaches each copy's page from its line of "What the
+    /// library holds", by an address that names no title; a member's lines link nowhere.
+    #[tokio::test]
+    async fn an_admins_lines_lead_to_each_copys_page_and_a_members_do_not() {
+        let r = rig(Arc::new(MockScraper::default())).await;
+        let store = &r.store;
+        known(store, MediaType::Movie, 1, "Alpha", Some("tt0000001")).await;
+        let movie = (MediaType::Movie, 1);
+        for (n, quality) in [(31, (2160, 8_000)), (32, (1080, 3_000))] {
+            let rec = copy(
+                movie.clone(),
+                OwnedStatus::Verified,
+                Origin::Fetched,
+                Some(quality),
+                vec![],
+            );
+            store.put_owned(hash(n), rec).await.unwrap();
+            let listed = crate::ui::model::test_support::info(&hash(n), "film");
+            store
+                .put_infos(vec![(listed.id.clone(), listed)])
+                .await
+                .unwrap();
+        }
+        let ada = person(store, "Ada", Role::Admin).await;
+        let ada_token = session(store, &ada).await;
+
+        let body = body_text(r.get_as(&ada_token, "/ui/title/m/1").await).await;
+        assert_eq!(
+            items(&body, "holds"),
+            vec![
+                format!(
+                    r#"<a href="/ui/copy/{}">Film · 4K Remux · fetched for a list</a>"#,
+                    &hash(31)[..16]
+                ),
+                format!(
+                    r#"<a href="/ui/copy/{}">Film · 1080p WEB · fetched for a list</a>"#,
+                    &hash(32)[..16]
+                ),
+            ]
+        );
+        assert!(!body.contains(&hash(31)), "{body}");
+        reads_as_a_page_should(&body);
+
+        let (_, body) = r.page("/ui/title/m/1").await;
+        assert_eq!(
+            items(&body, "holds"),
+            vec![
+                "Film · 4K Remux · fetched for a list",
+                "Film · 1080p WEB · fetched for a list",
+            ]
+        );
+        assert!(!body.contains("/ui/copy/"), "{body}");
     }
 
     /// Rule 8: a settled copy whose torrent has left the account, no longer among the stored

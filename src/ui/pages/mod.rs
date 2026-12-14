@@ -1,6 +1,7 @@
 //! The UI pages. Each answers with a whole response.
 
 pub(crate) mod about;
+pub(crate) mod copy;
 pub(crate) mod finished;
 pub(crate) mod library;
 pub(crate) mod search;
@@ -86,6 +87,9 @@ where
     }
     if title::is_title_path(&path) && req.method() == Method::GET {
         return title::handle(ctx, req).await;
+    }
+    if copy::is_copy_path(&path) {
+        return copy::handle(ctx, req).await;
     }
     match (req.method(), path.as_str()) {
         (&Method::GET, "/ui" | "/ui/") => redirect(HOME),

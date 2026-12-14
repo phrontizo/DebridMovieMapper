@@ -15,7 +15,7 @@ Each table is a page and each row a control.
 "Result" says whether the press did what its words promise, by the check the walk makes for it, whether it was refused for a reason the page gives, or whether it failed.
 A link that leaves the pages is listed with where it leads, and not followed.
 
-51 pages, 775 controls on them, 436 presses.
+58 pages, 975 controls on them, 576 presses.
 
 ## signin
 
@@ -27,7 +27,7 @@ In the `household` scenario, with nobody signed in: 1 control, 1 control pressed
 
 ## library
 
-In the `household` scenario, signed in as the admin: 111 controls, 111 controls pressed here.
+In the `household` scenario, signed in as the admin: 113 controls, 113 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is pressed here for every page of this scenario and person, which draw the same 9 controls.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
@@ -63,12 +63,14 @@ Its frame, the navigation with "Sign out" and the footer, is pressed here for ev
 | Link "Harbour Lights (2014)" (Harbour Lights (2014)) | GET /ui/title/s/201 | 200 | /ui/title/s/201 | "Harbour Lights (2014)" | Done: shows the page it names |
 | Button "Keep forever" (Harbour Lights (2014)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=s.201#card-s-201 | "Library"; notice: "Harbour Lights is kept forever." | Done: says the title is kept forever |
 | Button "Remove" (Harbour Lights (2014)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=s.201#card-s-201 | "Library"; notice: "Harbour Lights is off your list." | Done: says the title is off the list |
+| Link "Holiday Video Unmatched" (Holiday Video, hidden from a screen reader) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "Holiday.Video.2019.mkv" | Done: shows the page it names |
+| Link "Holiday Video" (Holiday Video) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "Holiday.Video.2019.mkv" | Done: shows the page it names |
 | Link "Lost Signal Not found yet" (Lost Signal (2003), hidden from a screen reader) | GET /ui/title/m/104 | 200 | /ui/title/m/104 | "Lost Signal (2003)" | Done: shows the page it names |
 | Link "Lost Signal (2003)" (Lost Signal (2003)) | GET /ui/title/m/104 | 200 | /ui/title/m/104 | "Lost Signal (2003)" | Done: shows the page it names |
 | Button "Keep forever" (Lost Signal (2003)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=m.104#card-m-104 | "Library"; notice: "Lost Signal is kept forever." | Done: says the title is kept forever |
 | Button "Remove" (Lost Signal (2003)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=m.104#card-m-104 | "Library"; notice: "Lost Signal is off your list." | Done: says the title is off the list |
-| Link "Low Tide" (Low Tide, hidden from a screen reader) | GET /ui/title/m/111 | 200 | /ui/title/m/111 | "Low Tide" | Done: shows the page it names |
-| Link "Low Tide" (Low Tide) | GET /ui/title/m/111 | 200 | /ui/title/m/111 | "Low Tide" | Done: shows the page it names |
+| Link "Low Tide" (Low Tide, hidden from a screen reader) | GET /ui/title/m/111 | 200 | /ui/title/m/111 | "Low Tide (2017)" | Done: shows the page it names |
+| Link "Low Tide" (Low Tide) | GET /ui/title/m/111 | 200 | /ui/title/m/111 | "Low Tide (2017)" | Done: shows the page it names |
 | Button "Keep forever" (Low Tide) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=m.111#card-m-111 | "Library"; notice: "Low Tide is kept forever." | Done: says the title is kept forever |
 | Button "Remove" (Low Tide) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=m.111#card-m-111 | "Library"; notice: "Low Tide is off your list." | Done: says the title is off the list |
 | Link "Night Ferry" (Night Ferry (2015), hidden from a screen reader) | GET /ui/title/m/110 | 200 | /ui/title/m/110 | "Night Ferry (2015)" | Done: shows the page it names |
@@ -191,8 +193,8 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Link "Deep Field (2025)" (Deep Field (2025)) | GET /ui/title/s/204 | 200 | /ui/title/s/204 | "Deep Field (2025)" | Done: shows the page it names |
 | Button "Keep forever" (Deep Field (2025)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=s.204#card-s-204 | "My watchlist"; notice: "Deep Field is kept forever." | Done: says the title is kept forever |
 | Button "Remove" (Deep Field (2025)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=s.204#card-s-204 | "My watchlist"; notice: "Deep Field is off your list." | Done: says the title is off the list |
-| Link "Low Tide" (Low Tide, hidden from a screen reader) | GET /ui/title/m/111 | 200 | /ui/title/m/111 | "Low Tide" | Done: shows the page it names |
-| Link "Low Tide" (Low Tide) | GET /ui/title/m/111 | 200 | /ui/title/m/111 | "Low Tide" | Done: shows the page it names |
+| Link "Low Tide" (Low Tide, hidden from a screen reader) | GET /ui/title/m/111 | 200 | /ui/title/m/111 | "Low Tide (2017)" | Done: shows the page it names |
+| Link "Low Tide" (Low Tide) | GET /ui/title/m/111 | 200 | /ui/title/m/111 | "Low Tide (2017)" | Done: shows the page it names |
 | Button "Keep forever" (Low Tide) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=m.111#card-m-111 | "My watchlist"; notice: "Low Tide is kept forever." | Done: says the title is kept forever |
 | Button "Remove" (Low Tide) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=m.111#card-m-111 | "My watchlist"; notice: "Low Tide is off your list." | Done: says the title is off the list |
 | Link "Far Meadow Cannot be fetched" (Far Meadow (2019), hidden from a screen reader) | GET /ui/title/s/206 | 200 | /ui/title/s/206 | "Far Meadow (2019)" | Done: shows the page it names |
@@ -322,7 +324,7 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 
 ## title-listed
 
-In the `household` scenario, signed in as the admin: 15 controls, 6 controls pressed here.
+In the `household` scenario, signed in as the admin: 16 controls, 7 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
@@ -333,16 +335,18 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Remove" (On James's list since {date}, added when they started…) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/m/101?did=removed&title=m.101&user=James | "The Quiet Harbour (2019)"; notice: "The Quiet Harbour is off James's list." | Done: says the title is off the list |
 | Button "Keep forever" (On Jo's list since {date}, added when DMM was set up. Not…) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/m/101?did=kept&title=m.101&user=Jo | "The Quiet Harbour (2019)"; notice: "The Quiet Harbour is kept forever on Jo's list." | Done: says the title is kept forever |
 | Button "Remove" (On Jo's list since {date}, added when DMM was set up. Not…) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/m/101?did=removed&title=m.101&user=Jo | "The Quiet Harbour (2019)"; notice: "The Quiet Harbour is off Jo's list." | Done: says the title is off the list |
+| Link "Film · 1080p BluRay · added directly" (Film · 1080p BluRay · added directly) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "The.Quiet.Harbour.1080p.BluRay.x264" | Done: shows the page it names |
 
 ## title-leaving
 
-In the `household` scenario, signed in as the admin: 11 controls, 2 controls pressed here.
+In the `household` scenario, signed in as the admin: 12 controls, 3 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
 | Button "Add to my list" | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/title/m/102?did=back&title=m.102 | "Northern Lights (2016)"; notice: "Northern Lights is back on your list." | Done: says the title is on the list |
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/m/102?did=added&title=m.102&user=James | "Northern Lights (2016)"; notice: "Northern Lights is on James's list." | Done: says the title is on the list |
+| Link "Film · 1080p BluRay · added directly" (Film · 1080p BluRay · added directly) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "Northern.Lights.1080p.BluRay.x264"; refusal: "DMM has not read this copy's files yet." | Done: shows the page it names |
 
 ## title-waiting
 
@@ -382,7 +386,7 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 
 ## title-kept
 
-In the `household` scenario, signed in as the admin: 12 controls, 3 controls pressed here.
+In the `household` scenario, signed in as the admin: 13 controls, 4 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
@@ -390,30 +394,33 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Stop keeping" (On your list since {date}, added here.) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/m/105?did=unkept&title=m.105 | "Evergreen (2012)"; notice: "Evergreen is no longer kept forever." | Done: says the title is no longer kept forever |
 | Button "Remove" (On your list since {date}, added here.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/m/105?did=removed&title=m.105 | "Evergreen (2012)"; notice: "Evergreen is off your list." | Done: says the title is off the list |
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/m/105?did=added&title=m.105&user=James | "Evergreen (2012)"; notice: "Evergreen is on James's list." | Done: says the title is on the list |
+| Link "Film · 1080p BluRay · added directly" (Film · 1080p BluRay · added directly) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "Evergreen.1080p.BluRay.x264"; refusal: "DMM has not read this copy's files yet." | Done: shows the page it names |
 
 ## title-in-a-set
 
-In the `household` scenario, signed in as the admin: 11 controls, 2 controls pressed here.
+In the `household` scenario, signed in as the admin: 12 controls, 3 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
 | Button "Add to my list" | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/title/m/116?did=added&title=m.116 | "Return to the Lighthouse (2003)"; notice: "Return to the Lighthouse is on your list." | Done: says the title is on the list |
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/m/116?did=added&title=m.116&user=James | "Return to the Lighthouse (2003)"; notice: "Return to the Lighthouse is on James's list." | Done: says the title is on the list |
+| Link "Film · 1080p BluRay · part of a set of 3 films · came with The Lighthouse Keeper" (Film · 1080p BluRay · part of a set of 3 films · came with…) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "Lighthouse.Trilogy.1080p.BluRay.x264" | Done: shows the page it names |
 
 ## title-unsplit-set
 
-In the `household` scenario, signed in as the admin: 11 controls, 2 controls pressed here.
+In the `household` scenario, signed in as the admin: 12 controls, 3 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
 | Button "Add to my list" | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/title/m/118?did=added&title=m.118 | "Tidal Shift (2010)"; notice: "Tidal Shift is on your list." | Done: says the title is on the list |
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/m/118?did=added&title=m.118&user=James | "Tidal Shift (2010)"; notice: "Tidal Shift is on James's list." | Done: says the title is on the list |
+| Link "Film · 1080p BluRay · added directly" (Film · 1080p BluRay · added directly) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "Tidal.Shift.1080p.BluRay.x264" | Done: shows the page it names |
 
 ## title-long-name
 
-In the `household` scenario, signed in as the admin: 13 controls, 4 controls pressed here.
+In the `household` scenario, signed in as the admin: 14 controls, 5 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
@@ -422,10 +429,11 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Keep forever" (On James's list since {date}, added here. Not started.) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/m/107?did=kept&title=m.107&user=James | "The Extraordinarily Long and Winding Chronicle of the Family Who Recorded Every Single Evening of Their Lives (2017)"; notice: "The Extraordinarily Long and Winding Chronicle of the Family Who Recorded Every Single Evening of Their Lives is kept forever on James's list." | Done: says the title is kept forever |
 | Button "Remove" (On James's list since {date}, added here. Not started.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/m/107?did=removed&title=m.107&user=James | "The Extraordinarily Long and Winding Chronicle of the Family Who Recorded Every Single Evening of Their Lives (2017)"; notice: "The Extraordinarily Long and Winding Chronicle of the Family Who Recorded Every Single Evening of Their Lives is off James's list." | Done: says the title is off the list |
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/m/107?did=added&title=m.107&user=Jo | "The Extraordinarily Long and Winding Chronicle of the Family Who Recorded Every Single Evening of Their Lives (2017)"; notice: "The Extraordinarily Long and Winding Chronicle of the Family Who Recorded Every Single Evening of Their Lives is on Jo's list." | Done: says the title is on the list |
+| Link "Film · 1080p BluRay · added directly" (Film · 1080p BluRay · added directly) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "The.Extraordinarily.Long.and.Winding.Chronicle.of.the.Family.Who.Recorded.Every.Single.Evening.of.Their.Lives.1080p.BluRay.x264"; refusal: "DMM has not read this copy's files yet." | Done: shows the page it names |
 
 ## title-no-poster
 
-In the `household` scenario, signed in as the admin: 13 controls, 4 controls pressed here.
+In the `household` scenario, signed in as the admin: 14 controls, 5 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
@@ -434,10 +442,11 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Keep forever" (On Jo's list since {date}, added here. Not started.) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/m/108?did=kept&title=m.108&user=Jo | "Small Hours (2020)"; notice: "Small Hours is kept forever on Jo's list." | Done: says the title is kept forever |
 | Button "Remove" (On Jo's list since {date}, added here. Not started.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/m/108?did=removed&title=m.108&user=Jo | "Small Hours (2020)"; notice: "Small Hours is off Jo's list." | Done: says the title is off the list |
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/m/108?did=added&title=m.108&user=James | "Small Hours (2020)"; notice: "Small Hours is on James's list." | Done: says the title is on the list |
+| Link "Film · 1080p BluRay · added directly" (Film · 1080p BluRay · added directly) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "Small.Hours.1080p.BluRay.x264"; refusal: "DMM has not read this copy's files yet." | Done: shows the page it names |
 
 ## title-broken-poster
 
-In the `household` scenario, signed in as the admin: 12 controls, 3 controls pressed here.
+In the `household` scenario, signed in as the admin: 13 controls, 4 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
@@ -445,10 +454,11 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Keep forever" (On your list since {date}, added here.) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/m/109?did=kept&title=m.109 | "Static (2018)"; notice: "Static is kept forever." | Done: says the title is kept forever |
 | Button "Remove" (On your list since {date}, added here.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/m/109?did=removed&title=m.109 | "Static (2018)"; notice: "Static is off your list." | Done: says the title is off the list |
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/m/109?did=added&title=m.109&user=James | "Static (2018)"; notice: "Static is on James's list." | Done: says the title is on the list |
+| Link "Film · 1080p BluRay · added directly" (Film · 1080p BluRay · added directly) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "Static.1080p.BluRay.x264"; refusal: "DMM has not read this copy's files yet." | Done: shows the page it names |
 
 ## title-ended
 
-In the `household` scenario, signed in as the admin: 12 controls, 3 controls pressed here.
+In the `household` scenario, signed in as the admin: 13 controls, 4 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
@@ -456,10 +466,11 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Keep forever" (On your list since {date}, added when DMM was set up.) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/s/201?did=kept&title=s.201 | "Harbour Lights (2014)"; notice: "Harbour Lights is kept forever." | Done: says the title is kept forever |
 | Button "Remove" (On your list since {date}, added when DMM was set up.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/s/201?did=removed&title=s.201 | "Harbour Lights (2014)"; notice: "Harbour Lights is off your list." | Done: says the title is off the list |
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/s/201?did=added&title=s.201&user=James | "Harbour Lights (2014)"; notice: "Harbour Lights is on James's list." | Done: says the title is on the list |
+| Link "10 episodes, seasons 1 to 2 · 1080p BluRay · added directly" (10 episodes, seasons 1 to 2 · 1080p BluRay · added directly) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "Harbour.Lights.1080p.BluRay.x264"; refusal: "DMM has not read this copy's files yet." | Done: shows the page it names |
 
 ## title-under-way
 
-In the `household` scenario, signed in as the admin: 14 controls, 5 controls pressed here.
+In the `household` scenario, signed in as the admin: 15 controls, 6 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
@@ -469,10 +480,11 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Stop keeping" (On Jo's list since {date}, added here. Not started.) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/s/202?did=unkept&title=s.202&user=Jo | "Slow Rivers (2022)"; notice: "Slow Rivers is no longer kept forever on Jo's list." | Done: says the title is no longer kept forever |
 | Button "Remove" (On Jo's list since {date}, added here. Not started.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/s/202?did=removed&title=s.202&user=Jo | "Slow Rivers (2022)"; notice: "Slow Rivers is off Jo's list." | Done: says the title is off the list |
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/s/202?did=added&title=s.202&user=James | "Slow Rivers (2022)"; notice: "Slow Rivers is on James's list." | Done: says the title is on the list |
+| Link "12 episodes, seasons 1 to 2 · 1080p BluRay · added directly" (12 episodes, seasons 1 to 2 · 1080p BluRay · added directly) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "Slow.Rivers.1080p.BluRay.x264"; refusal: "DMM has not read this copy's files yet." | Done: shows the page it names |
 
 ## title-season-coming
 
-In the `household` scenario, signed in as the admin: 14 controls, 5 controls pressed here.
+In the `household` scenario, signed in as the admin: 15 controls, 6 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
@@ -482,10 +494,11 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Remove" (On James's list since {date}, added here. Not started.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/s/203?did=removed&title=s.203&user=James | "Winter Line (2023)"; notice: "Winter Line is off James's list." | Done: says the title is off the list |
 | Button "Keep forever" (On Jo's list since {date}, added here. Not started.) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/s/203?did=kept&title=s.203&user=Jo | "Winter Line (2023)"; notice: "Winter Line is kept forever on Jo's list." | Done: says the title is kept forever |
 | Button "Remove" (On Jo's list since {date}, added here. Not started.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/s/203?did=removed&title=s.203&user=Jo | "Winter Line (2023)"; notice: "Winter Line is off Jo's list." | Done: says the title is off the list |
+| Link "8 episodes, season 1 · 1080p BluRay · added directly" (8 episodes, season 1 · 1080p BluRay · added directly) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "Winter.Line.1080p.BluRay.x264"; refusal: "DMM has not read this copy's files yet." | Done: shows the page it names |
 
 ## title-fetching
 
-In the `household` scenario, signed in as the admin: 12 controls, 3 controls pressed here.
+In the `household` scenario, signed in as the admin: 13 controls, 4 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
@@ -493,10 +506,11 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Keep forever" (On your list since {date}, added here.) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/s/204?did=kept&title=s.204 | "Deep Field (2025)"; notice: "Deep Field is kept forever." | Done: says the title is kept forever |
 | Button "Remove" (On your list since {date}, added here.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/s/204?did=removed&title=s.204 | "Deep Field (2025)"; notice: "Deep Field is off your list." | Done: says the title is off the list |
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/s/204?did=added&title=s.204&user=James | "Deep Field (2025)"; notice: "Deep Field is on James's list." | Done: says the title is on the list |
+| Link "1 episode, season 1 · 1080p BluRay · being fetched (42%)" (1 episode, season 1 · 1080p BluRay · being fetched (42%)) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "A copy"; refusal: "DMM is still checking this copy. It can be changed once the check is done." | Done: shows the page it names |
 
 ## title-up-to-date
 
-In the `household` scenario, signed in as the admin: 12 controls, 3 controls pressed here.
+In the `household` scenario, signed in as the admin: 13 controls, 4 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
@@ -504,10 +518,11 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Keep forever" (On your list since {date}, added here.) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/s/205?did=kept&title=s.205 | "Tidewater (2024)"; notice: "Tidewater is kept forever." | Done: says the title is kept forever |
 | Button "Remove" (On your list since {date}, added here.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/s/205?did=removed&title=s.205 | "Tidewater (2024)"; notice: "Tidewater is off your list." | Done: says the title is off the list |
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/s/205?did=added&title=s.205&user=James | "Tidewater (2024)"; notice: "Tidewater is on James's list." | Done: says the title is on the list |
+| Link "9 episodes, seasons 1 to 2 · 1080p BluRay · added directly" (9 episodes, seasons 1 to 2 · 1080p BluRay · added directly) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "Tidewater.1080p.BluRay.x264"; refusal: "DMM has not read this copy's files yet." | Done: shows the page it names |
 
 ## title-partway
 
-In the `household` scenario, signed in as the admin: 12 controls, 3 controls pressed here.
+In the `household` scenario, signed in as the admin: 13 controls, 4 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
@@ -515,6 +530,7 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Keep forever" (On your list since {date}, added here.) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/m/110?did=kept&title=m.110 | "Night Ferry (2015)"; notice: "Night Ferry is kept forever." | Done: says the title is kept forever |
 | Button "Remove" (On your list since {date}, added here.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/m/110?did=removed&title=m.110 | "Night Ferry (2015)"; notice: "Night Ferry is off your list." | Done: says the title is off the list |
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/m/110?did=added&title=m.110&user=James | "Night Ferry (2015)"; notice: "Night Ferry is on James's list." | Done: says the title is on the list |
+| Link "Film · 1080p BluRay · added directly" (Film · 1080p BluRay · added directly) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "Night.Ferry.1080p.BluRay.x264"; refusal: "DMM has not read this copy's files yet." | Done: shows the page it names |
 
 ## title-search-only
 
@@ -528,7 +544,7 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 
 ## title-unfinished
 
-In the `household` scenario, signed in as the admin: 13 controls, 4 controls pressed here.
+In the `household` scenario, signed in as the admin: 14 controls, 5 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
@@ -537,10 +553,11 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Keep forever" (On James's list since {date}, added here. Not started.) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/m/119?did=kept&title=m.119&user=James | "Zero Meridian (2014)"; notice: "Zero Meridian is kept forever on James's list." | Done: says the title is kept forever |
 | Button "Remove" (On James's list since {date}, added here. Not started.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/m/119?did=removed&title=m.119&user=James | "Zero Meridian (2014)"; notice: "Zero Meridian is off James's list." | Done: says the title is off the list |
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/m/119?did=added&title=m.119&user=Jo | "Zero Meridian (2014)"; notice: "Zero Meridian is on Jo's list." | Done: says the title is on the list |
+| Link "Film · 1080p BluRay · being fetched (63%)" (Film · 1080p BluRay · being fetched (63%)) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "Zero.Meridian.1080p.BluRay.x264"; refusal: "DMM has not read this copy's files yet." | Done: shows the page it names |
 
 ## title-missing-episodes
 
-In the `household` scenario, signed in as the admin: 14 controls, 5 controls pressed here.
+In the `household` scenario, signed in as the admin: 16 controls, 7 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
@@ -550,10 +567,12 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Remove" (On James's list since {date}, added here. Not started.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/s/207?did=removed&title=s.207&user=James | "Zodiac Coast (2024)"; notice: "Zodiac Coast is off James's list." | Done: says the title is off the list |
 | Button "Keep forever" (On Jo's list since {date}, added here. Not started.) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/s/207?did=kept&title=s.207&user=Jo | "Zodiac Coast (2024)"; notice: "Zodiac Coast is kept forever on Jo's list." | Done: says the title is kept forever |
 | Button "Remove" (On Jo's list since {date}, added here. Not started.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/s/207?did=removed&title=s.207&user=Jo | "Zodiac Coast (2024)"; notice: "Zodiac Coast is off Jo's list." | Done: says the title is off the list |
+| Link "6 episodes, season 1 · 1080p BluRay · added directly" (6 episodes, season 1 · 1080p BluRay · added directly) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "Zodiac.Coast.1080p.BluRay.x264"; refusal: "DMM has not read this copy's files yet." | Done: shows the page it names |
+| Link "1 episode, season 2 · 1080p BluRay · being fetched" (1 episode, season 2 · 1080p BluRay · being fetched) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "A copy"; refusal: "DMM is still checking this copy. It can be changed once the check is done." | Done: shows the page it names |
 
 ## title-missing-cannot-fetch
 
-In the `household` scenario, signed in as the admin: 13 controls, 4 controls pressed here.
+In the `household` scenario, signed in as the admin: 14 controls, 5 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
@@ -562,10 +581,11 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Keep forever" (On Jo's list since {date}, added here. Not started.) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/s/208?did=kept&title=s.208&user=Jo | "Zone Seven (2024)"; notice: "Zone Seven is kept forever on Jo's list." | Done: says the title is kept forever |
 | Button "Remove" (On Jo's list since {date}, added here. Not started.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/s/208?did=removed&title=s.208&user=Jo | "Zone Seven (2024)"; notice: "Zone Seven is off Jo's list." | Done: says the title is off the list |
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/s/208?did=added&title=s.208&user=James | "Zone Seven (2024)"; notice: "Zone Seven is on James's list." | Done: says the title is on the list |
+| Link "6 episodes, season 1 · 1080p BluRay · added directly" (6 episodes, season 1 · 1080p BluRay · added directly) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "Zone.Seven.1080p.BluRay.x264"; refusal: "DMM has not read this copy's files yet." | Done: shows the page it names |
 
 ## title-missing-fetching
 
-In the `household` scenario, signed in as the admin: 13 controls, 4 controls pressed here.
+In the `household` scenario, signed in as the admin: 15 controls, 6 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
@@ -574,6 +594,75 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Stop keeping" (On James's list since {date}, added here. Not started.) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/s/209?did=unkept&title=s.209&user=James | "Zuma Point (2024)"; notice: "Zuma Point is no longer kept forever on James's list." | Done: says the title is no longer kept forever |
 | Button "Remove" (On James's list since {date}, added here. Not started.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/s/209?did=removed&title=s.209&user=James | "Zuma Point (2024)"; notice: "Zuma Point is off James's list." | Done: says the title is off the list |
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/s/209?did=added&title=s.209&user=Jo | "Zuma Point (2024)"; notice: "Zuma Point is on Jo's list." | Done: says the title is on the list |
+| Link "6 episodes, season 1 · 1080p BluRay · added directly" (6 episodes, season 1 · 1080p BluRay · added directly) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "Zuma.Point.1080p.BluRay.x264"; refusal: "DMM has not read this copy's files yet." | Done: shows the page it names |
+| Link "1 episode, season 2 · 1080p BluRay · being fetched" (1 episode, season 2 · 1080p BluRay · being fetched) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "A copy"; refusal: "DMM is still checking this copy. It can be changed once the check is done." | Done: shows the page it names |
+
+## copy-unmatched
+
+In the `household` scenario, signed in as the admin: 10 controls, 1 control pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
+
+| Control | Sent | Answer | Ended on | The page there | Result |
+|---|---|---|---|---|---|
+| Link "Change" (/Holiday.Video.2019.mkv 900 MB Shown as: not a film or an…) | GET /ui/copy/{id}/change?file=0 | 200 | /ui/copy/{id}/change?file=0 | "Change what this file is" | Done: shows the page it names |
+
+## copy-corrected
+
+In the `household` scenario, signed in as the admin: 15 controls, 6 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
+
+| Control | Sent | Answer | Ended on | The page there | Result |
+|---|---|---|---|---|---|
+| Link "Change" (The Quiet Harbour (2019), a film) | GET /ui/copy/{id}/change?title=m.101 | 200 | /ui/copy/{id}/change?title=m.101 | "Change The Quiet Harbour (2019)" | Done: shows the page it names |
+| Link "Not a film or an episode" (The Quiet Harbour (2019), a film) | GET /ui/copy/{id}/change?title=m.101&to=none | 200 | /ui/copy/{id}/change?title=m.101&to=none | "Change The Quiet Harbour (2019)" | Done: shows the page it names |
+| Link "Change" (/The.Quiet.Harbour.1080p.BluRay.x264.mkv 8 GB Shown as: the…) | GET /ui/copy/{id}/change?file=0 | 200 | /ui/copy/{id}/change?file=0 | "Change what this file is" | Done: shows the page it names |
+| Link "Not a film or an episode" (/The.Quiet.Harbour.1080p.BluRay.x264.mkv 8 GB Shown as: the…) | GET /ui/copy/{id}/change?file=0&to=none | 200 | /ui/copy/{id}/change?file=0&to=none | "Change what this file is" | Done: shows the page it names |
+| Link "Change" (/The.Quiet.Harbour.Director.Commentary.mkv 400 MB Shown as…) | GET /ui/copy/{id}/change?file=1 | 200 | /ui/copy/{id}/change?file=1 | "Change what this file is" | Done: shows the page it names |
+| Link "Remove this correction" (/The.Quiet.Harbour.Director.Commentary.mkv 400 MB Shown as…) | GET /ui/copy/{id}/undo?file=1 | 200 | /ui/copy/{id}/undo?file=1 | "Remove a correction" | Done: shows the page it names |
+
+## copy-change-search
+
+In the `household` scenario, signed in as the admin: 15 controls, 6 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
+
+| Control | Sent | Answer | Ended on | The page there | Result |
+|---|---|---|---|---|---|
+| Button "Search" (Search for the film or show it really is) | GET /ui/copy/{id}/change (file, q) | 200 | /ui/copy/{id}/change?file=0&q=harbour | "Change what this file is" | Done: shows the titles found to choose from |
+| Link "Harbour Lights (2014) · Show" (Harbour Lights (2014) · Show) | GET /ui/copy/{id}/change?file=0&to=s.201 | 200 | /ui/copy/{id}/change?file=0&to=s.201 | "Change what this file is" | Done: shows the page it names |
+| Link "Harbour Master (2018) · Film" (Harbour Master (2018) · Film) | GET /ui/copy/{id}/change?file=0&to=m.301 | 200 | /ui/copy/{id}/change?file=0&to=m.301 | "Change what this file is" | Done: shows the page it names |
+| Link "A Harbour in Winter (2020) · Show" (A Harbour in Winter (2020) · Show) | GET /ui/copy/{id}/change?file=0&to=s.302 | 200 | /ui/copy/{id}/change?file=0&to=s.302 | "Change what this file is" | Done: shows the page it names |
+| Link "Harbour of Glass (1998) · Film" (Harbour of Glass (1998) · Film) | GET /ui/copy/{id}/change?file=0&to=m.303 | 200 | /ui/copy/{id}/change?file=0&to=m.303 | "Change what this file is" | Done: shows the page it names |
+| Link "Back to the copy" | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "The.Quiet.Harbour.1080p.BluRay.x264" | Done: shows the page it names |
+
+## copy-change-episode
+
+In the `household` scenario, signed in as the admin: 11 controls, 2 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
+
+| Control | Sent | Answer | Ended on | The page there | Result |
+|---|---|---|---|---|---|
+| Button "Next" | GET /ui/copy/{id}/change (file, to, season, episode, last); typed: season, episode | 200 | /ui/copy/{id}/change?file=0&to=s.302&season=…&episode=…&last= | "Change what this file is" | Done: says what the change does |
+| Link "Back to the copy" | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "The.Quiet.Harbour.1080p.BluRay.x264" | Done: shows the page it names |
+
+## copy-change-confirm
+
+In the `household` scenario, signed in as the admin: 11 controls, 2 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
+
+| Control | Sent | Answer | Ended on | The page there | Result |
+|---|---|---|---|---|---|
+| Button "Change it" | POST /ui/copy/{id}/change (file, to, drawn) | 303, 200 | /ui/copy/{id}?did=changed&file=0 | "The.Quiet.Harbour.1080p.BluRay.x264"; notice: "Changed: The.Quiet.Harbour.1080p.BluRay.x264.mkv is now the film Harbour Master (2018)." | Done: says what the file or the title now is |
+| Link "Back to the copy" | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "The.Quiet.Harbour.1080p.BluRay.x264" | Done: shows the page it names |
+
+## copy-undo-confirm
+
+In the `household` scenario, signed in as the admin: 11 controls, 2 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
+
+| Control | Sent | Answer | Ended on | The page there | Result |
+|---|---|---|---|---|---|
+| Button "Remove the correction" | POST /ui/copy/{id}/undo (file, drawn) | 303, 200 | /ui/copy/{id}?did=undone&file=1 | "The.Quiet.Harbour.1080p.BluRay.x264"; notice: "Correction removed: The.Quiet.Harbour.Director.Commentary.mkv is a file beside The Quiet Harbour (2019) again." | Done: says what the file is again |
+| Link "Back to the copy" | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "The.Quiet.Harbour.1080p.BluRay.x264" | Done: shows the page it names |
 
 ## users
 
@@ -766,6 +855,113 @@ Its frame, the navigation with "Sign out" and the footer, is pressed here for ev
 | Button "Stop keeping" (Slow Rivers (2022)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=unkept&title=s.202#card-s-202 | "My watchlist"; notice: "Slow Rivers is no longer kept forever." | Done: says the title is no longer kept forever |
 | Button "Remove" (Slow Rivers (2022)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=s.202#card-s-202 | "My watchlist"; notice: "Slow Rivers is off your list." | Done: says the title is off the list |
 | Link "About" (footer) | GET /ui/about | 200 | /ui/about | "About" | Done: shows the page it names |
+
+## library-member
+
+In the `household` scenario, signed in as the member: 105 controls, 99 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 6 controls as on `watchlist-member`, where they were pressed.
+
+| Control | Sent | Answer | Ended on | The page there | Result |
+|---|---|---|---|---|---|
+| Link "All" | GET /ui/library?show=all | 200 | /ui/library?show=all | "Library" | Done: shows the page it names |
+| Link "Films" | GET /ui/library?show=movies | 200 | /ui/library?show=movies | "Library" | Done: shows the page it names |
+| Link "Shows" | GET /ui/library?show=shows | 200 | /ui/library?show=shows | "Library" | Done: shows the page it names |
+| Link "On my list" | GET /ui/library?show=mine | 200 | /ui/library?show=mine | "Library" | Done: shows the page it names |
+| Link "Leaving" | GET /ui/library?show=leaving | 200 | /ui/library?show=leaving | "Library" | Done: shows the page it names |
+| Button "Grid" | nothing |  | /ui/library | "Library" | Done: shows the titles in its view |
+| Button "Rows" | nothing |  | /ui/library | "Library" | Done: shows the titles in its view |
+| Link "Deep Field Fetching" (Deep Field (2025), hidden from a screen reader) | GET /ui/title/s/204 | 200 | /ui/title/s/204 | "Deep Field (2025)" | Done: shows the page it names |
+| Link "Deep Field (2025)" (Deep Field (2025)) | GET /ui/title/s/204 | 200 | /ui/title/s/204 | "Deep Field (2025)" | Done: shows the page it names |
+| Button "Add to my list" (Deep Field (2025)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=s.204#card-s-204 | "Library"; notice: "Deep Field is on your list." | Done: says the title is on the list |
+| Link "Evergreen Kept" (Evergreen (2012), hidden from a screen reader) | GET /ui/title/m/105 | 200 | /ui/title/m/105 | "Evergreen (2012)" | Done: shows the page it names |
+| Link "Evergreen (2012)" (Evergreen (2012)) | GET /ui/title/m/105 | 200 | /ui/title/m/105 | "Evergreen (2012)" | Done: shows the page it names |
+| Button "Add to my list" (Evergreen (2012)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.105#card-m-105 | "Library"; notice: "Evergreen is on your list." | Done: says the title is on the list |
+| Link "Far Meadow Cannot be fetched" (Far Meadow (2019), hidden from a screen reader) | GET /ui/title/s/206 | 200 | /ui/title/s/206 | "Far Meadow (2019)" | Done: shows the page it names |
+| Link "Far Meadow (2019)" (Far Meadow (2019)) | GET /ui/title/s/206 | 200 | /ui/title/s/206 | "Far Meadow (2019)" | Done: shows the page it names |
+| Button "Keep forever" (Far Meadow (2019)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=s.206#card-s-206 | "Library"; notice: "Far Meadow is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (Far Meadow (2019)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=s.206#card-s-206 | "Library"; notice: "Far Meadow is off your list." | Done: says the title is off the list |
+| Link "Harbour Lights" (Harbour Lights (2014), hidden from a screen reader) | GET /ui/title/s/201 | 200 | /ui/title/s/201 | "Harbour Lights (2014)" | Done: shows the page it names |
+| Link "Harbour Lights (2014)" (Harbour Lights (2014)) | GET /ui/title/s/201 | 200 | /ui/title/s/201 | "Harbour Lights (2014)" | Done: shows the page it names |
+| Button "Add to my list" (Harbour Lights (2014)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=s.201#card-s-201 | "Library"; notice: "Harbour Lights is on your list." | Done: says the title is on the list |
+| Link "Lost Signal Not found yet" (Lost Signal (2003), hidden from a screen reader) | GET /ui/title/m/104 | 200 | /ui/title/m/104 | "Lost Signal (2003)" | Done: shows the page it names |
+| Link "Lost Signal (2003)" (Lost Signal (2003)) | GET /ui/title/m/104 | 200 | /ui/title/m/104 | "Lost Signal (2003)" | Done: shows the page it names |
+| Button "Add to my list" (Lost Signal (2003)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.104#card-m-104 | "Library"; notice: "Lost Signal is on your list." | Done: says the title is on the list |
+| Link "Low Tide" (Low Tide, hidden from a screen reader) | GET /ui/title/m/111 | 200 | /ui/title/m/111 | "Low Tide (2017)" | Done: shows the page it names |
+| Link "Low Tide" (Low Tide) | GET /ui/title/m/111 | 200 | /ui/title/m/111 | "Low Tide (2017)" | Done: shows the page it names |
+| Button "Add to my list" (Low Tide) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.111#card-m-111 | "Library"; notice: "Low Tide is on your list." | Done: says the title is on the list |
+| Link "Night Ferry" (Night Ferry (2015), hidden from a screen reader) | GET /ui/title/m/110 | 200 | /ui/title/m/110 | "Night Ferry (2015)" | Done: shows the page it names |
+| Link "Night Ferry (2015)" (Night Ferry (2015)) | GET /ui/title/m/110 | 200 | /ui/title/m/110 | "Night Ferry (2015)" | Done: shows the page it names |
+| Button "Add to my list" (Night Ferry (2015)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.110#card-m-110 | "Library"; notice: "Night Ferry is on your list." | Done: says the title is on the list |
+| Link "Northern Lights Leaving {date}" (Northern Lights (2016), hidden from a screen reader) | GET /ui/title/m/102 | 200 | /ui/title/m/102 | "Northern Lights (2016)" | Done: shows the page it names |
+| Link "Northern Lights (2016)" (Northern Lights (2016)) | GET /ui/title/m/102 | 200 | /ui/title/m/102 | "Northern Lights (2016)" | Done: shows the page it names |
+| Button "Add to my list" (Northern Lights (2016)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.102#card-m-102 | "Library"; notice: "Northern Lights is on your list." | Done: says the title is on the list |
+| Link "Paper Kites Waiting" (Paper Kites (2021), hidden from a screen reader) | GET /ui/title/m/103 | 200 | /ui/title/m/103 | "Paper Kites (2021)" | Done: shows the page it names |
+| Link "Paper Kites (2021)" (Paper Kites (2021)) | GET /ui/title/m/103 | 200 | /ui/title/m/103 | "Paper Kites (2021)" | Done: shows the page it names |
+| Button "Keep forever" (Paper Kites (2021)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=m.103#card-m-103 | "Library"; notice: "Paper Kites is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (Paper Kites (2021)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=m.103#card-m-103 | "Library"; notice: "Paper Kites is off your list." | Done: says the title is off the list |
+| Link "Return to the Lighthouse In a set" (Return to the Lighthouse (2003), hidden from a screen reader) | GET /ui/title/m/116 | 200 | /ui/title/m/116 | "Return to the Lighthouse (2003)" | Done: shows the page it names |
+| Link "Return to the Lighthouse (2003)" (Return to the Lighthouse (2003)) | GET /ui/title/m/116 | 200 | /ui/title/m/116 | "Return to the Lighthouse (2003)" | Done: shows the page it names |
+| Button "Add to my list" (Return to the Lighthouse (2003)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.116#card-m-116 | "Library"; notice: "Return to the Lighthouse is on your list." | Done: says the title is on the list |
+| Link "Slow Rivers Kept" (Slow Rivers (2022), hidden from a screen reader) | GET /ui/title/s/202 | 200 | /ui/title/s/202 | "Slow Rivers (2022)" | Done: shows the page it names |
+| Link "Slow Rivers (2022)" (Slow Rivers (2022)) | GET /ui/title/s/202 | 200 | /ui/title/s/202 | "Slow Rivers (2022)" | Done: shows the page it names |
+| Button "Stop keeping" (Slow Rivers (2022)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=unkept&title=s.202#card-s-202 | "Library"; notice: "Slow Rivers is no longer kept forever." | Done: says the title is no longer kept forever |
+| Button "Remove" (Slow Rivers (2022)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=s.202#card-s-202 | "Library"; notice: "Slow Rivers is off your list." | Done: says the title is off the list |
+| Link "Small Hours" (Small Hours (2020), hidden from a screen reader) | GET /ui/title/m/108 | 200 | /ui/title/m/108 | "Small Hours (2020)" | Done: shows the page it names |
+| Link "Small Hours (2020)" (Small Hours (2020)) | GET /ui/title/m/108 | 200 | /ui/title/m/108 | "Small Hours (2020)" | Done: shows the page it names |
+| Button "Keep forever" (Small Hours (2020)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=m.108#card-m-108 | "Library"; notice: "Small Hours is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (Small Hours (2020)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=m.108#card-m-108 | "Library"; notice: "Small Hours is off your list." | Done: says the title is off the list |
+| Link "Sparrow Hill" (Sparrow Hill (2011), hidden from a screen reader) | GET /ui/title/m/112 | 200 | /ui/title/m/112 | "Sparrow Hill (2011)" | Done: shows the page it names |
+| Link "Sparrow Hill (2011)" (Sparrow Hill (2011)) | GET /ui/title/m/112 | 200 | /ui/title/m/112 | "Sparrow Hill (2011)" | Done: shows the page it names |
+| Button "Add to my list" (Sparrow Hill (2011)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.112#card-m-112 | "Library"; notice: "Sparrow Hill is on your list." | Done: says the title is on the list |
+| Link "Static" (Static (2018), hidden from a screen reader) | GET /ui/title/m/109 | 200 | /ui/title/m/109 | "Static (2018)" | Done: shows the page it names |
+| Link "Static (2018)" (Static (2018)) | GET /ui/title/m/109 | 200 | /ui/title/m/109 | "Static (2018)" | Done: shows the page it names |
+| Button "Add to my list" (Static (2018)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.109#card-m-109 | "Library"; notice: "Static is on your list." | Done: says the title is on the list |
+| Link "The Extraordinarily Long and Winding Chronicle of the Family Who Recorded Every…" (The Extraordinarily Long and Winding Chronicle of the Family…, hidden from a screen reader) | GET /ui/title/m/107 | 200 | /ui/title/m/107 | "The Extraordinarily Long and Winding Chronicle of the Family Who Recorded Every Single Evening of Their Lives (2017)" | Done: shows the page it names |
+| Link "The Extraordinarily Long and Winding Chronicle of the Family Who Recorded Every…" (The Extraordinarily Long and Winding Chronicle of the Family…) | GET /ui/title/m/107 | 200 | /ui/title/m/107 | "The Extraordinarily Long and Winding Chronicle of the Family Who Recorded Every Single Evening of Their Lives (2017)" | Done: shows the page it names |
+| Button "Add to my list" (The Extraordinarily Long and Winding Chronicle of the Family…) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.107#card-m-107 | "Library"; notice: "The Extraordinarily Long and Winding Chronicle of the Family Who Recorded Every Single Evening of Their Lives is on your list." | Done: says the title is on the list |
+| Link "The Last Lighthouse In a set" (The Last Lighthouse (2005), hidden from a screen reader) | GET /ui/title/m/117 | 200 | /ui/title/m/117 | "The Last Lighthouse (2005)" | Done: shows the page it names |
+| Link "The Last Lighthouse (2005)" (The Last Lighthouse (2005)) | GET /ui/title/m/117 | 200 | /ui/title/m/117 | "The Last Lighthouse (2005)" | Done: shows the page it names |
+| Button "Add to my list" (The Last Lighthouse (2005)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.117#card-m-117 | "Library"; notice: "The Last Lighthouse is on your list." | Done: says the title is on the list |
+| Link "The Lighthouse Keeper" (The Lighthouse Keeper (2001), hidden from a screen reader) | GET /ui/title/m/106 | 200 | /ui/title/m/106 | "The Lighthouse Keeper (2001)" | Done: shows the page it names |
+| Link "The Lighthouse Keeper (2001)" (The Lighthouse Keeper (2001)) | GET /ui/title/m/106 | 200 | /ui/title/m/106 | "The Lighthouse Keeper (2001)" | Done: shows the page it names |
+| Button "Add to my list" (The Lighthouse Keeper (2001)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.106#card-m-106 | "Library"; notice: "The Lighthouse Keeper is on your list." | Done: says the title is on the list |
+| Link "The Quiet Harbour" (The Quiet Harbour (2019), hidden from a screen reader) | GET /ui/title/m/101 | 200 | /ui/title/m/101 | "The Quiet Harbour (2019)" | Done: shows the page it names |
+| Link "The Quiet Harbour (2019)" (The Quiet Harbour (2019)) | GET /ui/title/m/101 | 200 | /ui/title/m/101 | "The Quiet Harbour (2019)" | Done: shows the page it names |
+| Button "Keep forever" (The Quiet Harbour (2019)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=m.101#card-m-101 | "Library"; notice: "The Quiet Harbour is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (The Quiet Harbour (2019)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=m.101#card-m-101 | "Library"; notice: "The Quiet Harbour is off your list." | Done: says the title is off the list |
+| Link "Tidal Shift In a set" (Tidal Shift (2010), hidden from a screen reader) | GET /ui/title/m/118 | 200 | /ui/title/m/118 | "Tidal Shift (2010)" | Done: shows the page it names |
+| Link "Tidal Shift (2010)" (Tidal Shift (2010)) | GET /ui/title/m/118 | 200 | /ui/title/m/118 | "Tidal Shift (2010)" | Done: shows the page it names |
+| Button "Add to my list" (Tidal Shift (2010)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.118#card-m-118 | "Library"; notice: "Tidal Shift is on your list." | Done: says the title is on the list |
+| Link "Tidewater" (Tidewater (2024), hidden from a screen reader) | GET /ui/title/s/205 | 200 | /ui/title/s/205 | "Tidewater (2024)" | Done: shows the page it names |
+| Link "Tidewater (2024)" (Tidewater (2024)) | GET /ui/title/s/205 | 200 | /ui/title/s/205 | "Tidewater (2024)" | Done: shows the page it names |
+| Button "Add to my list" (Tidewater (2024)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=s.205#card-s-205 | "Library"; notice: "Tidewater is on your list." | Done: says the title is on the list |
+| Link "Under the Pier" (Under the Pier (2019), hidden from a screen reader) | GET /ui/title/m/113 | 200 | /ui/title/m/113 | "Under the Pier (2019)" | Done: shows the page it names |
+| Link "Under the Pier (2019)" (Under the Pier (2019)) | GET /ui/title/m/113 | 200 | /ui/title/m/113 | "Under the Pier (2019)" | Done: shows the page it names |
+| Button "Add to my list" (Under the Pier (2019)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.113#card-m-113 | "Library"; notice: "Under the Pier is on your list." | Done: says the title is on the list |
+| Link "Vesper" (Vesper (2006), hidden from a screen reader) | GET /ui/title/m/114 | 200 | /ui/title/m/114 | "Vesper (2006)" | Done: shows the page it names |
+| Link "Vesper (2006)" (Vesper (2006)) | GET /ui/title/m/114 | 200 | /ui/title/m/114 | "Vesper (2006)" | Done: shows the page it names |
+| Button "Add to my list" (Vesper (2006)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.114#card-m-114 | "Library"; notice: "Vesper is on your list." | Done: says the title is on the list |
+| Link "Winter Line" (Winter Line (2023), hidden from a screen reader) | GET /ui/title/s/203 | 200 | /ui/title/s/203 | "Winter Line (2023)" | Done: shows the page it names |
+| Link "Winter Line (2023)" (Winter Line (2023)) | GET /ui/title/s/203 | 200 | /ui/title/s/203 | "Winter Line (2023)" | Done: shows the page it names |
+| Button "Keep forever" (Winter Line (2023)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=s.203#card-s-203 | "Library"; notice: "Winter Line is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (Winter Line (2023)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=s.203#card-s-203 | "Library"; notice: "Winter Line is off your list." | Done: says the title is off the list |
+| Link "Yarrow" (Yarrow (2022), hidden from a screen reader) | GET /ui/title/m/115 | 200 | /ui/title/m/115 | "Yarrow (2022)" | Done: shows the page it names |
+| Link "Yarrow (2022)" (Yarrow (2022)) | GET /ui/title/m/115 | 200 | /ui/title/m/115 | "Yarrow (2022)" | Done: shows the page it names |
+| Button "Add to my list" (Yarrow (2022)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.115#card-m-115 | "Library"; notice: "Yarrow is on your list." | Done: says the title is on the list |
+| Link "Zero Meridian Fetching" (Zero Meridian (2014), hidden from a screen reader) | GET /ui/title/m/119 | 200 | /ui/title/m/119 | "Zero Meridian (2014)" | Done: shows the page it names |
+| Link "Zero Meridian (2014)" (Zero Meridian (2014)) | GET /ui/title/m/119 | 200 | /ui/title/m/119 | "Zero Meridian (2014)" | Done: shows the page it names |
+| Button "Add to my list" (Zero Meridian (2014)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.119#card-m-119 | "Library"; notice: "Zero Meridian is on your list." | Done: says the title is on the list |
+| Link "Zodiac Coast Not found yet" (Zodiac Coast (2024), hidden from a screen reader) | GET /ui/title/s/207 | 200 | /ui/title/s/207 | "Zodiac Coast (2024)" | Done: shows the page it names |
+| Link "Zodiac Coast (2024)" (Zodiac Coast (2024)) | GET /ui/title/s/207 | 200 | /ui/title/s/207 | "Zodiac Coast (2024)" | Done: shows the page it names |
+| Button "Keep forever" (Zodiac Coast (2024)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=s.207#card-s-207 | "Library"; notice: "Zodiac Coast is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (Zodiac Coast (2024)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=s.207#card-s-207 | "Library"; notice: "Zodiac Coast is off your list." | Done: says the title is off the list |
+| Link "Zone Seven Cannot be fetched" (Zone Seven (2024), hidden from a screen reader) | GET /ui/title/s/208 | 200 | /ui/title/s/208 | "Zone Seven (2024)" | Done: shows the page it names |
+| Link "Zone Seven (2024)" (Zone Seven (2024)) | GET /ui/title/s/208 | 200 | /ui/title/s/208 | "Zone Seven (2024)" | Done: shows the page it names |
+| Button "Keep forever" (Zone Seven (2024)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=s.208#card-s-208 | "Library"; notice: "Zone Seven is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (Zone Seven (2024)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=s.208#card-s-208 | "Library"; notice: "Zone Seven is off your list." | Done: says the title is off the list |
+| Link "Zuma Point Fetching" (Zuma Point (2024), hidden from a screen reader) | GET /ui/title/s/209 | 200 | /ui/title/s/209 | "Zuma Point (2024)" | Done: shows the page it names |
+| Link "Zuma Point (2024)" (Zuma Point (2024)) | GET /ui/title/s/209 | 200 | /ui/title/s/209 | "Zuma Point (2024)" | Done: shows the page it names |
+| Button "Add to my list" (Zuma Point (2024)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=s.209#card-s-209 | "Library"; notice: "Zuma Point is on your list." | Done: says the title is on the list |
 
 ## title-listed-member
 

@@ -16,310 +16,27 @@
 //! is never written over.
 
 use super::{message, thousands};
-use crate::store::Store;
-use crate::titles::TitleRecord;
-use crate::tmdb_client::{is_well_formed_imdb_id, SearchPage, TmdbClient, TmdbSearchResult};
 use crate::ui::html::{layout, place_notice, title_list, view_switch, Nav, Notice};
 use crate::ui::http::{card_id, page, Form};
 use crate::ui::model::{load_library, poster_file, reason_text, Card, CardStatus, Library};
+use crate::ui::title_search::{
+    find_by_imdb, imdb_number, pages_of, query_of, read_searches, searches_of, store_stubs,
+    year_of, Found, Hit, HINT, MAX_PAGES, NO_MATCH, NO_MATCH_WITH_YEAR, NO_NUMBER_MATCH, SEARCHING,
+    UNAVAILABLE,
+};
 use crate::ui::Ctx;
-use crate::vfs::MediaType;
 use dav_server::body::Body;
-use futures_util::future::join_all;
-use futures_util::stream::{FuturesUnordered, StreamExt};
-use futures_util::FutureExt;
 use hyper::{Request, Response, StatusCode};
 use maud::{html, Markup};
-use std::collections::{HashMap, HashSet};
-use std::time::Duration;
-use tracing::{debug, warn};
-
-/// The most characters of a query that are used.
-const MAX_QUERY_CHARS: usize = 100;
-
-/// The most of TMDB's pages a search reads for one view. Five pages of the four searches a query
-/// with a year makes are 20 requests, which the client paces 100 ms apart.
-const MAX_PAGES: u32 = 5;
-
-/// The first year a query can end in, and how many years past the request's own a year can be.
-const FIRST_YEAR: i32 = 1900;
-const YEARS_AHEAD: i32 = 5;
-
-/// What the page says when a search failed: TMDB answered with an error, or not at all within the
-/// page's bound (`Ctx::tmdb_wait`).
-const UNAVAILABLE: &str = "Search got no answer from TMDB. Try again in a minute.";
+use tracing::warn;
 
 /// What the page says above the count when a later page of the view was not answered, and the
 /// view shows the pages every search answered whole (finding 47 of the follow-up).
 const MORE_UNAVAILABLE: &str =
     "Search got no answer from TMDB for more results. Try again in a minute.";
 
-/// What the page says when every search of a query with no year answered with nothing: a word
-/// spelt another way, or the title's own name, is what finds what TMDB has (finding 46 of the
-/// follow-up).
-const NO_MATCH: &str =
-    "Nothing matches that. Check the spelling, or try the title in its original language.";
-
-/// What the page says when every search of a query that ends in a year answered with nothing: the
-/// year search already narrowed the words to that year, so the year may be what is wrong.
-const NO_MATCH_WITH_YEAR: &str =
-    "Nothing matches that. Try it without the year, or in its original language.";
-
-/// What the page says when TMDB knows no title for an IMDB number.
-const NO_NUMBER_MATCH: &str = "Nothing matches that number. Try the title's name.";
-
-/// The hint under the box, with a title a household knows.
-const HINT: &str = "A year after the title narrows the search: Dune 2021.";
-
-/// What "More results" says while the page it leads to is read: the Search button's own waiting
-/// words, since it is the same act (finding 45 of the follow-up).
-const SEARCHING: &str = "Searching…";
-
-/// The kinds each search asks for, in the order their results are taken in turn.
-const KINDS: [MediaType; 2] = [MediaType::Movie, MediaType::Show];
-
 pub(crate) fn is_search_path(path: &str) -> bool {
     path == "/ui/search"
-}
-
-/// The query a request carries: trimmed, and cut to [`MAX_QUERY_CHARS`] characters.
-fn query_of(raw: Option<&str>) -> String {
-    let query: String = raw
-        .unwrap_or_default()
-        .trim()
-        .chars()
-        .take(MAX_QUERY_CHARS)
-        .collect();
-    query.trim_end().to_string()
-}
-
-/// How many of TMDB's pages each search reads: the address's `pages`, from 1 to [`MAX_PAGES`],
-/// and 1 when it is absent, out of range or no number.
-fn pages_of(raw: Option<&str>) -> u32 {
-    raw.and_then(|p| p.parse().ok())
-        .filter(|p| (1..=MAX_PAGES).contains(p))
-        .unwrap_or(1)
-}
-
-/// The IMDB title number a query is, or the first one an address holds, as TMDB's find takes it
-/// (`tt` and digits). A query with a space in it is words, and a number of another shape is none.
-fn imdb_number(query: &str) -> Option<&str> {
-    if query.contains(char::is_whitespace) {
-        return None;
-    }
-    if is_well_formed_imdb_id(query) {
-        return Some(query);
-    }
-    if !query.contains('/') {
-        return None;
-    }
-    query
-        .split(['/', '?', '#', '&', '='])
-        .find(|part| is_well_formed_imdb_id(part))
-}
-
-/// The words before a year a query ends in, and the year: four digits, alone or in round
-/// brackets, after at least one other word, from [`FIRST_YEAR`] to [`YEARS_AHEAD`] years past
-/// the year of `now`. "Family 2024" and "Aval (2026)" end in one; "Blade Runner 2049" does not,
-/// until 2044.
-fn year_search(query: &str, now: u64) -> Option<(String, String)> {
-    let (words, last) = query.rsplit_once(char::is_whitespace)?;
-    let words = words.trim_end();
-    if !words.chars().any(char::is_alphanumeric) {
-        return None;
-    }
-    let year = last
-        .strip_prefix('(')
-        .and_then(|y| y.strip_suffix(')'))
-        .unwrap_or(last);
-    if year.len() != 4 || !year.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let number: i32 = year.parse().ok()?;
-    let this_year: i32 = crate::titles::utc_date(now).get(..4)?.parse().ok()?;
-    (FIRST_YEAR..=this_year + YEARS_AHEAD)
-        .contains(&number)
-        .then(|| (words.to_string(), year.to_string()))
-}
-
-/// The year in a TMDB date such as `2011-05-01`.
-fn year_of(date: Option<&str>) -> Option<String> {
-    let year = date?.get(..4)?;
-    year.bytes()
-        .all(|b| b.is_ascii_digit())
-        .then(|| year.to_string())
-}
-
-/// A result and the kind it was searched as.
-struct Hit {
-    key: (MediaType, u64),
-    result: TmdbSearchResult,
-}
-
-/// A search the page makes: for `words`, in `year` when one is given.
-struct Search {
-    words: String,
-    year: Option<String>,
-}
-
-/// The searches a query makes: for the words before a year it ends in, in that year, first, then
-/// for the words as typed.
-fn searches_of(query: &str, now: u64) -> Vec<Search> {
-    let mut searches = Vec::new();
-    if let Some((words, year)) = year_search(query, now) {
-        searches.push(Search {
-            words,
-            year: Some(year),
-        });
-    }
-    searches.push(Search {
-        words: query.to_string(),
-        year: None,
-    });
-    searches
-}
-
-/// The titles of one search, films and shows taken in turn by their place: the first film, the
-/// first show, the second film, and so on, and the rest of the longer list after the shorter one
-/// runs out.
-fn in_turn(films: Vec<TmdbSearchResult>, shows: Vec<TmdbSearchResult>) -> Vec<Hit> {
-    let hit = |media_type: MediaType| {
-        move |result: TmdbSearchResult| Hit {
-            key: (media_type.clone(), result.id),
-            result,
-        }
-    };
-    let mut films = films.into_iter().map(hit(MediaType::Movie));
-    let mut shows = shows.into_iter().map(hit(MediaType::Show));
-    let mut hits = Vec::new();
-    loop {
-        let (film, show) = (films.next(), shows.next());
-        if film.is_none() && show.is_none() {
-            return hits;
-        }
-        hits.extend(film);
-        hits.extend(show);
-    }
-}
-
-/// What the searches of one view found.
-struct Found {
-    /// The titles to show, in order: each search's in turn, the year search's first, each title
-    /// once, at its first place, and none without a name.
-    hits: Vec<Hit>,
-    /// The sum of TMDB's totals of the searches made, films and shows: a title two searches
-    /// return counts twice.
-    total: u64,
-    /// Whether TMDB has a page past those read of any search.
-    further: bool,
-    /// The card "More results" lands on: the last the view draws from the first search that has
-    /// a page past those drawn, or from a search before it. With one page more, that search's new
-    /// titles follow it, since a search's part of the list only grows at its end while every page
-    /// but the last holds 20. `None` when no search has a further page, or the view draws no card
-    /// up to the end of that search's part.
-    landing: Option<(MediaType, u64)>,
-    /// How many of TMDB's pages of each search the view draws: the pages the address asked for,
-    /// or fewer when a later page was not answered by the bound, and the view shows the most
-    /// pages every search answered whole (finding 47 of the follow-up).
-    drawn: u32,
-}
-
-/// Read `pages` of TMDB's pages of each search, films and shows, through the client's own
-/// pacing: first the first page of each, at once, which gives TMDB's totals, then at once every
-/// further page each has. It asks for no page past those, so a first page is two requests, or
-/// four with a year search. Every request of the view shares one deadline, `wait` from the start
-/// (finding 47 of the follow-up), and a request it drops keeps the place it reserved in the
-/// client's pacing. `None` when a first page was not answered by then. When a later page was not,
-/// or failed, the view is drawn as the view of the most pages every search answered whole, which
-/// a search answers for any number of pages once it has answered every page it has.
-async fn read_searches(
-    tmdb: &TmdbClient,
-    searches: &[Search],
-    pages: u32,
-    wait: Duration,
-) -> Option<Found> {
-    let deadline = tokio::time::Instant::now() + wait;
-    // In the order of [`KINDS`]: `streams[2 * s]` is search `s` for films, and the one after it
-    // the same search for shows.
-    let streams: Vec<(&Search, MediaType)> = searches
-        .iter()
-        .flat_map(|search| KINDS.map(|kind| (search, kind)))
-        .collect();
-    let ask = |at: usize, page: u32| {
-        let (search, kind) = &streams[at];
-        tmdb.search_page(kind.clone(), &search.words, search.year.as_deref(), page)
-    };
-    let firsts = join_all((0..streams.len()).map(|at| ask(at, 1)));
-    let firsts: Vec<SearchPage> = tokio::time::timeout_at(deadline, firsts)
-        .await
-        .ok()?
-        .into_iter()
-        .collect::<Option<_>>()?;
-    // The pages each search has past its first, up to those asked for.
-    let has = |at: usize| pages.min(firsts[at].total_pages);
-    let mut asked: FuturesUnordered<_> = (0..streams.len())
-        .flat_map(|at| (2..=has(at)).map(move |page| (at, page)))
-        .map(|(at, page)| ask(at, page).map(move |answer| (at, page, answer)))
-        .collect();
-    let mut came: HashMap<(usize, u32), SearchPage> = HashMap::new();
-    while let Ok(Some((at, page, answer))) = tokio::time::timeout_at(deadline, asked.next()).await {
-        if let Some(answer) = answer {
-            came.insert((at, page), answer);
-        }
-    }
-    drop(asked);
-    // For each search, the pages up to the first that did not come.
-    let drawn = (0..streams.len())
-        .filter_map(|at| (2..=has(at)).find(|page| !came.contains_key(&(at, *page))))
-        .map(|missing| missing - 1)
-        .min()
-        .unwrap_or(pages);
-    if drawn < pages {
-        debug!("The search page shows {drawn} of the {pages} pages asked for: TMDB did not answer the next");
-    }
-    // The first search, the year search before the text search, with a page past those drawn.
-    let further = (0..searches.len()).find(|s| {
-        [2 * s, 2 * s + 1]
-            .iter()
-            .any(|at| firsts[*at].total_pages > drawn)
-    });
-    let mut results: Vec<Vec<TmdbSearchResult>> = Vec::with_capacity(streams.len());
-    let mut total = 0;
-    for (at, first) in firsts.into_iter().enumerate() {
-        total += first.total_results;
-        let mut found = first.results;
-        for page in 2..=drawn.min(first.total_pages) {
-            found.extend(
-                came.remove(&(at, page))
-                    .map(|p| p.results)
-                    .unwrap_or_default(),
-            );
-        }
-        results.push(found);
-    }
-    let mut seen = HashSet::new();
-    let mut hits = Vec::new();
-    let mut landing = None;
-    let mut results = results.into_iter();
-    let mut search = 0;
-    while let (Some(films), Some(shows)) = (results.next(), results.next()) {
-        hits.extend(
-            in_turn(films, shows)
-                .into_iter()
-                .filter(|hit| !hit.result.title.trim().is_empty() && seen.insert(hit.key.clone())),
-        );
-        if further == Some(search) && drawn < MAX_PAGES {
-            landing = hits.last().map(|hit| hit.key.clone());
-        }
-        search += 1;
-    }
-    Some(Found {
-        hits,
-        total,
-        further: further.is_some(),
-        landing,
-        drawn,
-    })
 }
 
 /// The address of the search for `query` that reads `pages` of TMDB's pages, which a card's way
@@ -387,38 +104,6 @@ fn more_markup(query: &str, pages: u32, found: &Found, with_year: bool, retried:
     }
 }
 
-/// Write a record for each hit that has none, and say whether any was written. A record that
-/// exists is left as it is, checked in the write's own transaction (`Store::put_titles_if_absent`),
-/// so a stub never replaces a record a refresh wrote meanwhile. A failed write is logged, and the
-/// page still shows the result.
-async fn store_stubs(store: &Store, hits: &[Hit]) -> bool {
-    let stubs = hits
-        .iter()
-        .map(|hit| {
-            let r = &hit.result;
-            let stub = TitleRecord {
-                title: r.title.trim().to_string(),
-                year: year_of(r.release_date.as_deref()),
-                status: None,
-                overview: r.overview.clone().unwrap_or_default(),
-                poster_path: r.poster_path.clone(),
-                imdb_id: None,
-                episode_count: None,
-                fetched_at: 0,
-                ..Default::default()
-            };
-            (hit.key.clone(), stub)
-        })
-        .collect();
-    match store.put_titles_if_absent(stubs).await {
-        Ok(written) => written > 0,
-        Err(e) => {
-            warn!("The search results' title records could not be stored: {e}");
-            false
-        }
-    }
-}
-
 /// The card for a hit: the library's when it knows the title, with the viewer's progress when they
 /// list it, and otherwise one that says the library does not hold it.
 fn card_for(hit: &Hit, library: &Library) -> Card {
@@ -444,6 +129,7 @@ fn card_for(hit: &Hit, library: &Library) -> Card {
         coming: None,
         group_order: None,
         missing: Vec::new(),
+        copy: None,
     }
 }
 
@@ -530,30 +216,9 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
         // A number names one title, so its card stands alone and no text search is made. The
         // find, and the read of the show an episode's or a season's number names, share the
         // page's bound (finding 47 of the follow-up).
-        let found = tokio::time::timeout(ctx.tmdb_wait, tmdb.find_title_by_imdb(number)).await;
-        match found {
-            Ok(Ok(found)) => {
-                let hits: Vec<Hit> = found
-                    .filter(|(_, result)| !result.title.trim().is_empty())
-                    .map(|(kind, result)| Hit {
-                        key: (kind, result.id),
-                        result,
-                    })
-                    .into_iter()
-                    .collect();
-                (hits, html! {}, NO_NUMBER_MATCH)
-            }
-            Ok(Err(e)) => {
-                warn!("The search page's find got no answer from TMDB: {e}");
-                return without_results(notice, html! { p.problem { (UNAVAILABLE) } });
-            }
-            Err(_) => {
-                warn!(
-                    "The search page's find got no answer from TMDB within {:?}",
-                    ctx.tmdb_wait
-                );
-                return without_results(notice, html! { p.problem { (UNAVAILABLE) } });
-            }
+        match find_by_imdb(tmdb, number, ctx.tmdb_wait, "The search page's find").await {
+            Ok(hits) => (hits, html! {}, NO_NUMBER_MATCH),
+            Err(()) => return without_results(notice, html! { p.problem { (UNAVAILABLE) } }),
         }
     } else {
         let searches = searches_of(&query, ctx.now);
@@ -1308,7 +973,7 @@ mod tests {
     fn a_year_is_four_digits_after_a_word_from_1900_to_five_years_on() {
         // 7 December 2026.
         let now = 1_796_601_600;
-        let year = |q: &str| super::year_search(q, now);
+        let year = |q: &str| crate::ui::title_search::year_search(q, now);
         assert_eq!(year("Family 2024"), Some(("Family".into(), "2024".into())));
         assert_eq!(year("Aval (2026)"), Some(("Aval".into(), "2026".into())));
         assert_eq!(

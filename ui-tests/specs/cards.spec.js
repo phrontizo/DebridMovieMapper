@@ -7,8 +7,8 @@
 // (round 1 of task 10, C-M1), so a name's link, as high and as wide as its words, may be lower than
 // the target only where a link to the same address in the same card, its poster, is at least 44 by
 // 44 pixels. The spec keeps what it measured and checks that it measured a row that holds an
-// unmatched item's name beside a link, and names of one line and of more under the same kind of
-// line.
+// unmatched item's name beside a link, on a member's library (`library-member`), and names of one
+// line and of more under the same kind of line.
 //
 // Finding 42, with the pages' script and without it: "Keep forever" on a card in the middle of the
 // library, whose text starts below the first screen, comes back to the page with the card's text a
@@ -44,6 +44,8 @@ test('finding 41 of the follow-up: in one row of a grid the names start at one h
   // The space under a name, by what comes under it, for names of one line and of more.
   const under = {};
   const measured = { rows: 0, names: 0, years: 0, rowsWithAPlainName: 0, excused: 0 };
+  // The pages with a row that holds a plain name beside a title's link.
+  const plainOn = [];
   await surveyEveryPage(page, context, s, async (name) => {
     for (const width of WIDTHS) {
       await page.setViewportSize({ width, height: size.height });
@@ -51,7 +53,10 @@ test('finding 41 of the follow-up: in one row of a grid the names start at one h
       for (const row of m.rows) {
         measured.rows += 1;
         measured.names += row.length;
-        if (row.some((c) => c.link) && row.some((c) => !c.link)) measured.rowsWithAPlainName += 1;
+        if (row.some((c) => c.link) && row.some((c) => !c.link)) {
+          measured.rowsWithAPlainName += 1;
+          if (!plainOn.includes(name)) plainOn.push(name);
+        }
         const tops = row.map((c) => c.wordsTop);
         if (Math.max(...tops) - Math.min(...tops) > 1) {
           uneven.push({ page: name, width, names: row.map((c) => `${c.name} at ${c.wordsTop}`) });
@@ -84,11 +89,13 @@ test('finding 41 of the follow-up: in one row of a grid the names start at one h
       return [next, { oneLine: range(oneLine), more: range(more), names: all.length, by: Math.round((Math.max(...all) - Math.min(...all)) * 10) / 10 }];
     }),
   );
-  await keep(testInfo, 'followup-41', { measured, under: spread, uneven, low, wide, outside });
+  await keep(testInfo, 'followup-41', { measured, plainOn, under: spread, uneven, low, wide, outside });
   expect(measured.rows).toBeGreaterThan(0);
   expect(measured.years).toBeGreaterThan(0);
-  // The library holds an unmatched item, whose name is no link, in a row with a title's.
+  // A member's library holds an unmatched item, whose name is no link, in a row with a title's; an
+  // admin's leads to the item's copy's page.
   expect(measured.rowsWithAPlainName).toBeGreaterThan(0);
+  expect(plainOn).toContain('library-member');
   // Names of one line and of more were measured above the same kind of line.
   expect(Object.values(spread).some((k) => k.oneLine && k.more)).toBe(true);
   expect(uneven).toEqual([]);

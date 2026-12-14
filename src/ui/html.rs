@@ -126,6 +126,7 @@ fn ribbon(status: &CardStatus) -> Option<(String, &'static str)> {
         CardStatus::CannotBeFetched => (FetchState::CannotBeFetched.label().to_string(), "miss"),
         CardStatus::InASet(_) | CardStatus::InAnUnsplitSet => ("In a set".to_string(), "other"),
         CardStatus::Unmatched => ("Unmatched".to_string(), "other"),
+        CardStatus::SetAside => ("Set aside".to_string(), "other"),
         CardStatus::NotInLibrary => ("Not in the library".to_string(), "other"),
     })
 }
@@ -285,6 +286,13 @@ fn card_markup(card: &Card, page: &str, notice: Option<&Notice>) -> Markup {
     // that change, the notice, which the stylesheet sets near the window's bottom, so that as much
     // of the card as fits stands above it (round 2 of task 10).
     let id = card.title_ref.as_ref().map(card_id);
+    // A title's card leads to the title's page; an unmatched or set aside item's, on an admin's
+    // page, to its copy's page.
+    let link = card
+        .title_ref
+        .as_ref()
+        .map(title_path)
+        .or_else(|| card.copy.clone());
     let (on_card, on_notice) = match notice {
         Some(notice) => (None, Some(notice.markup(id.as_deref()))),
         None => (id, None),
@@ -294,16 +302,16 @@ fn card_markup(card: &Card, page: &str, notice: Option<&Notice>) -> Markup {
             div class=(poster_class) {
                 // The poster leads to the title's page as the name does. The name is the link a
                 // keyboard and a screen reader get, so this one is kept out of their way.
-                @if let Some(title) = &card.title_ref {
-                    a href=(title_path(title)) tabindex="-1" aria-hidden="true" { (picture) }
+                @if let Some(link) = &link {
+                    a href=(link) tabindex="-1" aria-hidden="true" { (picture) }
                 } @else {
                     (picture)
                 }
             }
             div.info {
                 h3.name {
-                    @if let Some(title) = &card.title_ref {
-                        a href=(title_path(title)) { (card.title) (year) }
+                    @if let Some(link) = &link {
+                        a href=(link) { (card.title) (year) }
                     } @else {
                         (card.title) (year)
                     }
@@ -660,6 +668,7 @@ mod tests {
             coming: None,
             group_order: None,
             missing: Vec::new(),
+            copy: None,
         }
     }
 
@@ -1654,6 +1663,7 @@ mod tests {
             (in_a_set, "--text-dim"),
             (CardStatus::InAnUnsplitSet, "--text-dim"),
             (CardStatus::Unmatched, "--text-dim"),
+            (CardStatus::SetAside, "--text-dim"),
             (CardStatus::NotInLibrary, "--text-dim"),
         ] {
             let (_, class) =
@@ -1676,8 +1686,31 @@ mod tests {
             );
             coloured += 1;
         }
-        assert_eq!(coloured, 11);
+        assert_eq!(coloured, 12);
         assert_eq!(super::ribbon(&CardStatus::Listed), None);
+    }
+
+    /// Rule 34 of the re-match design: an item with no title leads, by its name and its poster, to
+    /// its copy's page when its card carries that address, and to nothing when it does not.
+    #[test]
+    fn an_item_with_no_title_leads_to_its_copys_page_when_the_card_says_where() {
+        let mut c = card("Home Video", None);
+        c.title_ref = None;
+        c.status = CardStatus::Unmatched;
+        let plain = title_list(std::slice::from_ref(&c), "/ui/library", None).into_string();
+        assert!(!plain.contains("<a href"), "{plain}");
+        c.copy = Some("/ui/copy/abcdef0123456789".into());
+        let linked = title_list(&[c], "/ui/library", None).into_string();
+        assert!(
+            linked.contains(r#"<h3 class="name"><a href="/ui/copy/abcdef0123456789">Home Video"#),
+            "{linked}"
+        );
+        assert!(
+            linked.contains(
+                r#"<a href="/ui/copy/abcdef0123456789" tabindex="-1" aria-hidden="true">"#
+            ),
+            "{linked}"
+        );
     }
 
     /// Findings 34 and 37 of the follow-up: the words of each status's ribbon, the same on a card
@@ -1708,6 +1741,7 @@ mod tests {
             ),
             (CardStatus::InAnUnsplitSet, "In a set".to_string()),
             (CardStatus::Unmatched, "Unmatched".to_string()),
+            (CardStatus::SetAside, "Set aside".to_string()),
             (CardStatus::NotInLibrary, "Not in the library".to_string()),
         ] {
             assert_eq!(
@@ -1962,7 +1996,8 @@ mod tests {
     const PRESSED: &str = "button, input[type=\"text\"], input[type=\"password\"], \
         input[type=\"search\"], select, .bar nav a, .bar summary, .pill, label.cell, \
         .setting-fields label.check, footer a, table.list td > a, .actions > a, \
-        p.alone > a, .availability > a, .trailer > a, .about-page section > a";
+        p.alone > a, .picks li > a, .holds li > a, .availability > a, .trailer > a, \
+        .about-page section > a";
 
     /// The screens that take the larger targets: a narrow one, or one pressed with a finger.
     const THUMB: &str = "@media (pointer: coarse), (max-width: 40rem)";

@@ -522,6 +522,20 @@ A kept title is restored if a copy lapses, including episodes you have already w
 "Stop keeping" on a title you have finished lets it come off: a film the next time the list rules run (at most `WATCHLIST_SYNC_INTERVAL_SECS` later), and a show at the next episode check.
 While you keep a title you have watched, it is under "Watched" on My watchlist, and its card says "Kept forever", or, while the library has no copy of it ready, "It stays because it is kept forever."
 
+### Correcting what a copy is
+
+An admin can say what a copy's files really are when DMM read them wrong.
+Every copy has a page of its own, which only admins see: on a title's page, each line under "What the library holds" leads to it, and so does the card of an item DMM could not identify.
+The page lists every file the debrid service holds for the copy, with its size and what DMM shows it as: a film, episodes of a show, a file beside a title, or nothing.
+Each video file has "Change", which searches TMDB for the film or show it really is, and "Not a film or an episode"; each title the copy holds has both as well, for all its files at once.
+A show chosen for one file asks for the season and the episode, filled in from the file's name, and a range when the file holds more than one episode.
+Before anything changes, a screen says what the change does: what the files become, which titles come off or go on whose list, whether DMM fetches the old title again, and whose plays move.
+"Change it" makes the change, and the copy's page then says what the file now is.
+A corrected file says who corrected it, when, and what DMM showed it as before, with "Remove this correction", which confirms the same way and puts the file back to DMM's own reading.
+While DMM is still checking a copy, or has not read its files yet, the page says so and offers no change.
+If the copy changed while the screen was open, or TMDB does not answer, nothing is changed and the page says why.
+A copy whose every video file was said to be nothing shows in the library as "Set aside", and its card leads admins to its page.
+
 ### Linking Jellyfin
 
 With `JELLYFIN_URL`, `JELLYFIN_API_KEY` and `JELLYFIN_RCLONE_MOUNT_PATH` set, an admin can link a user to a Jellyfin account on the users page.

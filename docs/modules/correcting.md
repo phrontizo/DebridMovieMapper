@@ -60,7 +60,8 @@ It refuses, with nothing changed:
   also when the records, the lists (`Store::list_snapshot`), the watch state (`Store::try_all_watch`), the users, the designated user (`Store::try_ui_setting`), the time setup finished (`Store::try_setup_finished_at`) or the settings record cannot be read, since a plan made without one of them would move plays and drop entries against nothing;
 - `TmdbUnavailable` when TMDB does not answer within `tmdb_wait`, or answers an error, for the title or for the season (rule 5);
 - `NoSuchEpisode` for a season TMDB refuses (a 404) or an episode in the range it does not list, a range whose first episode is after its last included (rule 10);
-- `NothingToChange` when the record and the row would say the same as before, whoever said it and whenever (the same correction again), and for an undo of a file with no correction.
+- `NothingToChange` when the record and the row would say the same as before, whoever said it and whenever (the same correction again), and for an undo of a file with no correction;
+  also for a change that shows every file as it is shown now, such as a file set to the film it is shown as or a whole title set to itself, though its row would say it (ruling 21), so an admin's page and a member's give the same answer.
 
 The target's title is read from TMDB with its name, year, original and spoken languages, and IMDB id, which is empty when TMDB knows none (rule 4, decision 18).
 A file corrected to a film is placed as the film, and to episodes on those episodes, season 0 included.

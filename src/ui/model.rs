@@ -10,7 +10,7 @@ use crate::store::{episode_of_slot, title_of_miss_slot, ListSnapshot, OwnedStatu
 use crate::tasks::media_type_of;
 use crate::titles::TitleRecord;
 use crate::tmdb_client::{NextEpisode, ShowStatus};
-use crate::torrents::TitleCopy;
+use crate::torrents::{Placement, TitleCopy, TorrentRecord};
 use crate::users::UserRecord;
 use crate::vfs::MediaType;
 use crate::wanted::is_regular_episode;
@@ -51,6 +51,9 @@ pub(crate) enum CardStatus {
     /// (ruling 23 of the plan, [`keeping::stays_in_an_unsplit_set`]).
     InAnUnsplitSet,
     Unmatched,
+    /// A copy that holds no title because a person said each of its video files is not a film or
+    /// an episode (rule 34 of the re-match design).
+    SetAside,
     NotInLibrary,
 }
 
@@ -170,7 +173,7 @@ pub(crate) fn possessives(names: &[String]) -> String {
 }
 
 /// `words` as a sentence lists them: "A", "A and B" or "A, B and C".
-fn in_a_sentence(words: &[String]) -> String {
+pub(crate) fn in_a_sentence(words: &[String]) -> String {
     match words.split_last() {
         None => String::new(),
         Some((only, [])) => only.clone(),
@@ -217,6 +220,9 @@ pub(crate) fn reason_text(
         CardStatus::InASet(set) => in_a_set_line(set, None),
         CardStatus::InAnUnsplitSet => UNSPLIT_SET_LINE.to_string(),
         CardStatus::Unmatched => "Unmatched: DMM could not identify this".to_string(),
+        CardStatus::SetAside => {
+            "Set aside: someone said this is not a film or an episode".to_string()
+        }
         CardStatus::NotInLibrary => "Not in the library".to_string(),
         // A plain listed title says whose list it is on; the states of a listed title are said
         // above.
@@ -1075,6 +1081,9 @@ pub(crate) struct Card {
     /// watchlist-fetch-states design ([`episode_states`]); the card's status is the first one's,
     /// and its line names them. Empty for a film and for a show with no episode in a state.
     pub missing: Vec<Missing>,
+    /// The address of the copy's page ([`super::pages::copy::copy_path`]) of an unmatched or set
+    /// aside item, on an admin's page only; `None` on every title's card and on a member's page.
+    pub copy: Option<String>,
 }
 
 /// A poster file name TMDB's image host and this service's poster route both accept: letters,
@@ -1117,14 +1126,47 @@ struct TitleEntry {
     missing: Vec<Missing>,
 }
 
+/// A copy whose record holds no title, as its card names it.
+struct Unmatched {
+    name: String,
+    /// The release's hash, which only an admin's card turns into the address of its page.
+    hash: String,
+    /// Whether a person said each of its video files is not a film or an episode.
+    set_aside: bool,
+}
+
+/// Whether every video file of `record`, and at least one, is on nothing because one of
+/// `corrections` says so. The corrections are paired with every file of the record at once
+/// (ruling 4).
+fn is_set_aside(record: &TorrentRecord, corrections: &[crate::corrections::Correction]) -> bool {
+    let crate::torrents::Files::Read(files) = &record.files else {
+        return false;
+    };
+    let paired = crate::corrections::by_listed_path(
+        corrections,
+        &crate::correcting::listing_of_files(files),
+    );
+    let mut videos = files
+        .iter()
+        .filter(|f| crate::vfs::is_video_file(&f.path))
+        .peekable();
+    videos.peek().is_some()
+        && videos.all(|f| {
+            f.placement == (Placement::Nothing { beside: None })
+                && paired
+                    .get(&f.path)
+                    .is_some_and(|c| c.to == (Placement::Nothing { beside: None }))
+        })
+}
+
 /// Every title in the library and every listed title, plus the items the library could not
 /// identify, read together for one page, as its viewer sees them.
 pub(crate) struct Library {
     titles: Vec<TitleEntry>,
     /// Where each title is in `titles`.
     index: HashMap<(MediaType, u64), usize>,
-    /// The names of the unmatched items.
-    unmatched: Vec<String>,
+    /// The items the library could not identify, and those a person set aside.
+    unmatched: Vec<Unmatched>,
     /// User id to name.
     names: HashMap<String, String>,
     removal_delay_secs: u64,
@@ -1402,11 +1444,31 @@ async fn read_library(
             .entry(info.hash.to_ascii_lowercase())
             .or_insert(info);
     }
-    let mut unmatched: Vec<String> = torrents
+    let unidentified: Vec<(&String, &TorrentRecord, &crate::rd_client::TorrentInfo)> = torrents
         .iter()
         .filter(|(_, rec)| rec.titles.is_empty())
-        .filter_map(|(hash, _)| listing_of.get(&hash.to_ascii_lowercase()))
-        .map(|info| {
+        .filter_map(|(hash, rec)| {
+            listing_of
+                .get(&hash.to_ascii_lowercase())
+                .map(|info| (hash, rec, *info))
+        })
+        .collect();
+    // Which of them a person set aside is read from the corrections only when there are any;
+    // a read that fails leaves each one unmatched.
+    let corrections = if unidentified.is_empty() {
+        None
+    } else {
+        match store.try_all_corrections().await {
+            Ok(all) => Some(all),
+            Err(e) => {
+                warn!("The library could not read the corrections: {e}");
+                None
+            }
+        }
+    };
+    let mut unmatched: Vec<Unmatched> = unidentified
+        .into_iter()
+        .map(|(hash, rec, info)| {
             let meta = crate::identification::fallback_metadata(info);
             let name = meta.title.trim();
             let name = if name.is_empty() {
@@ -1414,14 +1476,23 @@ async fn read_library(
             } else {
                 name
             };
-            if name.is_empty() {
-                "Unnamed item".to_string()
-            } else {
-                name.to_string()
+            let hash = hash.to_ascii_lowercase();
+            let set_aside = corrections
+                .as_ref()
+                .and_then(|all| all.by_hash.get(&hash))
+                .is_some_and(|c| is_set_aside(rec, c));
+            Unmatched {
+                name: if name.is_empty() {
+                    "Unnamed item".to_string()
+                } else {
+                    name.to_string()
+                },
+                hash,
+                set_aside,
             }
         })
         .collect();
-    unmatched.sort();
+    unmatched.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.hash.cmp(&b.hash)));
 
     Ok(Library {
         index: titles
@@ -1572,30 +1643,40 @@ impl Library {
             coming,
             group_order,
             missing: t.missing.clone(),
+            copy: None,
         }
     }
 
     /// Every title and unmatched item, sorted by title.
     pub fn cards(&self) -> Vec<Card> {
         let mut cards: Vec<Card> = self.titles.iter().map(|t| self.card_of(t)).collect();
-        cards.extend(self.unmatched.iter().map(|name| Card {
-            title_ref: None,
-            title: name.clone(),
-            year: None,
-            poster: None,
-            status: CardStatus::Unmatched,
-            lister_names: Vec::new(),
-            keeper_names: Vec::new(),
-            set_with: None,
-            reason: reason_text(&CardStatus::Unmatched, &[], false),
-            detail: None,
-            on_my_list: false,
-            kept_by_me: false,
-            notes: Vec::new(),
-            progress: None,
-            coming: None,
-            group_order: None,
-            missing: Vec::new(),
+        let admin = self.viewer.role == crate::users::Role::Admin;
+        cards.extend(self.unmatched.iter().map(|item| {
+            let status = if item.set_aside {
+                CardStatus::SetAside
+            } else {
+                CardStatus::Unmatched
+            };
+            Card {
+                title_ref: None,
+                title: item.name.clone(),
+                year: None,
+                poster: None,
+                reason: reason_text(&status, &[], false),
+                status,
+                lister_names: Vec::new(),
+                keeper_names: Vec::new(),
+                set_with: None,
+                detail: None,
+                on_my_list: false,
+                kept_by_me: false,
+                notes: Vec::new(),
+                progress: None,
+                coming: None,
+                group_order: None,
+                missing: Vec::new(),
+                copy: admin.then(|| super::pages::copy::copy_path(&item.hash)),
+            }
         }));
         cards.sort_by_cached_key(name_key);
         cards
@@ -1781,6 +1862,7 @@ mod tests {
             in_a_set(None, 3, false),
             CardStatus::InAnUnsplitSet,
             CardStatus::Unmatched,
+            CardStatus::SetAside,
             CardStatus::NotInLibrary,
         ]
     }
@@ -2519,6 +2601,7 @@ mod tests {
             coming: None,
             group_order: None,
             missing: Vec::new(),
+            copy: None,
         };
         let shared = card(CardStatus::Kept, &["Sam", "James", "Jo"]).on_own_list();
         assert_eq!(shared.lister_names, ["James", "Jo"]);
@@ -2800,6 +2883,7 @@ mod tests {
             coming: None,
             group_order: Some(order),
             missing: Vec::new(),
+            copy: None,
         };
         let played = |at: Option<u64>| GroupOrder {
             last_played: at,
@@ -3882,6 +3966,104 @@ mod tests {
             .collect();
         assert_eq!(unmatched, ["Home Video"]);
         assert!(cards.iter().all(|c| c.title != "Nine"), "{cards:?}");
+    }
+
+    /// Rule 34 of the re-match design: an admin's unmatched card carries the address of its copy's
+    /// page, and a member's carries none. A copy whose every video file a person set to nothing is
+    /// "Set aside", not unmatched, with the same address for an admin.
+    #[tokio::test]
+    async fn an_admins_unmatched_and_set_aside_cards_lead_to_their_copys_page() {
+        use crate::corrections::fixtures::correction;
+        use crate::torrents::fixtures::{added_directly, unplaced};
+        use crate::torrents::Placement;
+        let l = lib().await;
+        let sam = person(&l.store, "Sam").await;
+        let ada = crate::users::add_user(
+            &l.store,
+            crate::users::NewUser {
+                name: "Ada".into(),
+                role: crate::users::Role::Admin,
+                password: Some("password1".into()),
+                jellyfin: None,
+            },
+            2,
+        )
+        .await
+        .unwrap();
+        for (n, name, bytes) in [
+            (93, "Home Video.mkv", 900_000_000),
+            (94, "Clip.mkv", 700_000_000),
+        ] {
+            let rec = added_directly(Vec::new(), vec![unplaced(name, bytes)]);
+            l.store.put_torrent(hash(n), rec).await.unwrap();
+            let listed = info(&hash(n), name);
+            l.store
+                .put_infos(vec![(listed.id.clone(), listed)])
+                .await
+                .unwrap();
+        }
+        l.store
+            .put_corrections(
+                hash(94),
+                vec![correction(
+                    "Clip.mkv",
+                    700_000_000,
+                    Placement::Film { tmdb_id: 5 },
+                    Placement::Nothing { beside: None },
+                )],
+            )
+            .await
+            .unwrap();
+
+        let cards = library_for(&l, &ada).await.cards();
+        let home = cards.iter().find(|c| c.title == "Home Video").unwrap();
+        assert_eq!(home.status, CardStatus::Unmatched);
+        assert_eq!(
+            home.copy.as_deref(),
+            Some(format!("/ui/copy/{}", &hash(93)[..16]).as_str())
+        );
+        let clip = cards.iter().find(|c| c.title == "Clip").unwrap();
+        assert_eq!(clip.status, CardStatus::SetAside);
+        assert_eq!(
+            clip.reason,
+            "Set aside: someone said this is not a film or an episode"
+        );
+        assert_eq!(
+            clip.copy.as_deref(),
+            Some(format!("/ui/copy/{}", &hash(94)[..16]).as_str())
+        );
+
+        let cards = library_for(&l, &sam).await.cards();
+        let home = cards.iter().find(|c| c.title == "Home Video").unwrap();
+        assert_eq!(home.status, CardStatus::Unmatched);
+        assert_eq!(home.copy, None);
+        let clip = cards.iter().find(|c| c.title == "Clip").unwrap();
+        assert_eq!(clip.status, CardStatus::SetAside);
+        assert_eq!(clip.copy, None);
+    }
+
+    /// Ruling 4: the corrections are paired with every file of the record at once, so of two
+    /// video files of one name and size in two folders, the one correction that names neither
+    /// folder sets aside one file, and the copy is not set aside.
+    #[test]
+    fn one_correction_of_two_files_of_one_name_and_size_sets_aside_one() {
+        use crate::corrections::fixtures::correction;
+        use crate::torrents::fixtures::{added_directly, unplaced};
+        use crate::torrents::Placement;
+        let record = added_directly(
+            Vec::new(),
+            vec![
+                unplaced("Holiday/One/Clip.mkv", 700_000_000),
+                unplaced("Holiday/Two/Clip.mkv", 700_000_000),
+            ],
+        );
+        let said = vec![correction(
+            "Clip.mkv",
+            700_000_000,
+            Placement::Film { tmdb_id: 5 },
+            Placement::Nothing { beside: None },
+        )];
+        assert!(!is_set_aside(&record, &said));
     }
 
     #[tokio::test]

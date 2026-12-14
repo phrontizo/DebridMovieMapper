@@ -58,8 +58,10 @@ const NARROW = 390;
  * What the walk types into a text box the page draws empty, by the form's address. Every other
  * field is sent as the page draws it.
  * - Sign-in: the household's admin's name and password, so that the press signs in.
- * - Search: the household's search that finds several titles, since an empty search draws the
- *   search page again and finds nothing.
+ * - Search, and the search for a copy's right title: the household's search that finds several
+ *   titles, since an empty search draws the search page again and finds nothing.
+ * - The season and episode of a show chosen for a copy's file, whose name gives neither: season 1,
+ *   episode 2, an episode the household's TMDB lists.
  * - "Add user", on the users page and on setup's users step: a name no user of the scenario has,
  *   and a password, which a user with no Jellyfin account needs.
  * - "Set password": a password long enough to be taken.
@@ -68,6 +70,9 @@ const NARROW = 390;
 function typed(c, s) {
   if (c.action === '/ui/signin') return { name: s.users.admin.name, password: s.users.admin.password };
   if (c.action === '/ui/search') return { q: s.searches.several };
+  if (c.method === 'GET' && /^\/ui\/copy\/[0-9a-f]{16}\/change$/.test(c.action)) {
+    return c.words === 'Next' ? { season: '1', episode: '2' } : { q: s.searches.several };
+  }
   if (c.action === '/ui/users/add') return { name: 'Robin', password: 'password3' };
   if (/^\/ui\/users\/[0-9a-f]{16}\/password$/.test(c.action)) return { password: 'password9' };
   if (c.action === '/ui/setup/admin') return { name: SETUP_ADMIN.name, password: SETUP_ADMIN.password };
@@ -193,6 +198,30 @@ const LEADS_TO = [
     says: 'shows what was found',
     when: (c) => c.kind === 'submit' && c.method === 'GET' && c.action === '/ui/search',
     holds: (a) => a.cards > 0 || !!a.dim || 'no title and no sentence',
+  },
+  {
+    // The season and episode of a show chosen for a copy's file lead to the screen that confirms
+    // the change, with its button. One TMDB does not answer shows its refusal.
+    says: 'says what the change does',
+    when: (c) => c.kind === 'submit' && c.method === 'GET' && c.words === 'Next' && /^\/ui\/copy\/[0-9a-f]{16}\/change$/.test(c.action),
+    holds: (a) => a.forms.some((f) => f.buttons.includes('Change it')) || !!a.refusal || 'no button to confirm and no sentence',
+  },
+  {
+    // The search for a copy's right title. One TMDB does not answer shows its refusal.
+    says: 'shows the titles found to choose from',
+    when: (c) => c.kind === 'submit' && c.method === 'GET' && /^\/ui\/copy\/[0-9a-f]{16}\/change$/.test(c.action),
+    holds: (a) => a.picks > 0 || !!a.dim || 'no title and no sentence',
+  },
+  {
+    // A confirmed change leads back to the copy's page, which says in the good colour what it did.
+    says: 'says what the file or the title now is',
+    when: post(/^\/ui\/copy\/[0-9a-f]{16}\/change$/),
+    holds: (a, c, w) => (a.noticeGood && fresh(a, w) && /^Changed: .+ is now .+\.$/.test(a.notice)) || `no notice says it: ${a.notice ?? 'none'}`,
+  },
+  {
+    says: 'says what the file is again',
+    when: post(/^\/ui\/copy\/[0-9a-f]{16}\/undo$/),
+    holds: (a, c, w) => (a.noticeGood && fresh(a, w) && /^Correction removed: .+ again\.$/.test(a.notice)) || `no notice says it: ${a.notice ?? 'none'}`,
   },
   { says: 'signs in', when: post('/ui/signin'), holds: (a) => a.signedIn || 'nobody is signed in' },
   { says: 'signs out', when: post('/ui/signout'), holds: (a) => (!a.signedIn && a.path.startsWith('/ui/signin')) || 'someone is still signed in' },

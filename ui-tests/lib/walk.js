@@ -120,7 +120,8 @@ export function fillForm(button, plan) {
  * whether someone is signed in, and what the walk's checks read:
  * each form's address, hidden fields and buttons' words, the first cell of each table row, the
  * titles setup's library step leaves on no list, the view of each title list and the view switch's
- * pressed button, the lines of the availability box, how many cards there are and their ids, the
+ * pressed button, the lines of the availability box, how many cards there are and their ids, how
+ * many titles a search for a copy's right title found, the
  * card the address's fragment lands on and the card after it, a dim line, and whether the bar's
  * "Menu" is open and how many of the controls it holds cannot be seen.
  */
@@ -155,6 +156,8 @@ export function pageSays() {
     pressedView: [...document.querySelectorAll('.view-switch button[aria-pressed="true"]')].map((b) => b.dataset.view),
     availability: [...document.querySelectorAll('.availability')].map(text),
     cards: document.querySelectorAll('.titles .card').length,
+    // The titles a search for a copy's right title found.
+    picks: document.querySelectorAll('ul.picks li').length,
     // Each card's id, which the card carries, or the notice in it when it has one.
     cardIds: [...document.querySelectorAll('.titles .card')].map((card) => card.id || card.querySelector('.notice[id]')?.id || null),
     // The card the address's fragment names, where its top stands and whether that is in the

@@ -816,6 +816,26 @@ test('finding 45 of the follow-up: "More results" stopped on its way still waits
   expect(sent).toBe(true);
 });
 
+test('a title found by a copy\'s search says it is checking while the screen it leads to is read', async ({ page, context }, testInfo) => {
+  const s = await start('household');
+  await signIn(context, s, 'admin');
+  await page.goto(at(s, `${s.copies.corrected}/change?file=0&q=${s.searches.several}`));
+  const link = page.locator('ul.picks a[data-busy]').first();
+  await link.scrollIntoViewIfNeeded();
+  const rest = { words: (await link.textContent()).trim(), busy: await link.getAttribute('aria-busy') };
+  await cancelNextClick(page);
+  await link.click();
+  const pressed = await link.evaluate((a) => ({
+    words: a.textContent.trim(),
+    busy: a.getAttribute('aria-busy'),
+    disabled: a.getAttribute('aria-disabled'),
+  }));
+  await keep(testInfo, 'copy-pick-checking', { rest, pressed });
+  expect(rest.busy).toBeNull();
+  expect(rest.words).not.toBe('Checking…');
+  expect(pressed).toEqual({ words: 'Checking…', busy: 'true', disabled: 'true' });
+});
+
 /**
  * Fix round 1 of task 13, M-1: a press of "More results" with a key held, which opens it elsewhere,
  * is left to the browser, at rest and while the link waits: app.js neither marks the link for it
@@ -884,6 +904,13 @@ const WAITS = [
   ['POST', /^\/ui\/setup\/admin$/, (f) => f.jellyfin, 'Saving…'],
   ['POST', /^\/ui\/setup\/users\/add$/, (f) => f.jellyfin, 'Adding…'],
   ['POST', /^\/ui\/setup\/connections$/, null, 'Testing the connections…'],
+  // A copy's change: the search for the right title, and the season and episode of a show for one
+  // file, which the confirming screen reads from TMDB; and the two confirming forms, which read
+  // TMDB again and write the change.
+  ['GET', /^\/ui\/copy\/[0-9a-f]{16}\/change$/, (f) => f.labels.includes('Search'), 'Searching…'],
+  ['GET', /^\/ui\/copy\/[0-9a-f]{16}\/change$/, (f) => f.labels.includes('Next'), 'Checking…'],
+  ['POST', /^\/ui\/copy\/[0-9a-f]{16}\/change$/, null, 'Changing…'],
+  ['POST', /^\/ui\/copy\/[0-9a-f]{16}\/undo$/, null, 'Removing…'],
   // Setup's watch-reading forms can rightly take minutes, and carry the mark (`data-busy-long`)
   // that keeps app.js from putting them back after its minute (the small fault under finding 6
   // of the follow-up).
@@ -928,7 +955,7 @@ function formKinds() {
 }
 
 /**
- * The sixteen kinds of form that wait which the survey draws, by address: every one of [`WAITS`],
+ * The twenty kinds of form that wait which the survey draws, by address: every one of [`WAITS`],
  * setup's two that wait only with Jellyfin included, since the setup scenario has Jellyfin.
  */
 const WAITING_SEEN = [
@@ -945,6 +972,10 @@ const WAITING_SEEN = [
   'POST /ui/setup/admin: Saving…',
   'POST /ui/setup/users/add: Adding…',
   'POST /ui/setup/connections: Testing the connections…',
+  'GET /ui/copy/{id}/change: Searching…',
+  'GET /ui/copy/{id}/change: Checking…',
+  'POST /ui/copy/{id}/change: Changing…',
+  'POST /ui/copy/{id}/undo: Removing…',
   'POST /ui/setup/library: Saving…, long',
   'POST /ui/setup/finished: Saving…, long',
   'POST /ui/setup/confirm: Finishing setup…, long',

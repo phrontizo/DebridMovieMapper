@@ -1550,6 +1550,11 @@ pub struct Store {
     /// ([`Store::fail_ui_setting_row_reads`]). Shared by every clone.
     #[cfg(test)]
     failing_ui_setting_row: Arc<std::sync::Mutex<Option<&'static str>>>,
+    /// How many more reads of every torrent record ([`Store::try_all_torrents`]) succeed before
+    /// every later one fails, `usize::MAX` for no end ([`Store::fail_torrent_reads_after`]).
+    /// Shared by every clone.
+    #[cfg(test)]
+    torrent_reads_left: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Per lowercased hash: when this process opened its staging intent (monotonic) and the claim's
@@ -1601,6 +1606,8 @@ impl Store {
             stuck_writes_to_fail: Arc::default(),
             #[cfg(test)]
             failing_ui_setting_row: Arc::default(),
+            #[cfg(test)]
+            torrent_reads_left: Arc::new(usize::MAX.into()),
         })
     }
 
@@ -1624,6 +1631,7 @@ impl Store {
             setup_mark_reads_left: Arc::new(usize::MAX.into()),
             stuck_writes_to_fail: Arc::default(),
             failing_ui_setting_row: Arc::default(),
+            torrent_reads_left: Arc::new(usize::MAX.into()),
         })
     }
 
@@ -2834,6 +2842,21 @@ impl Store {
     /// changes lists from what is owned must not take an unread library for an empty one. A row
     /// that is read but does not decode is skipped and logged by its key.
     pub async fn try_all_torrents(&self) -> Result<Vec<(String, TorrentRecord)>, AppError> {
+        #[cfg(test)]
+        {
+            use std::sync::atomic::Ordering::SeqCst;
+            match self.torrent_reads_left.load(SeqCst) {
+                0 => {
+                    return Err(AppError::Task(
+                        "the torrent records could not be read".into(),
+                    ))
+                }
+                usize::MAX => {}
+                _ => {
+                    self.torrent_reads_left.fetch_sub(1, SeqCst);
+                }
+            }
+        }
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || {
             let txn = db.begin_read().map_err(db_err)?;
@@ -5865,6 +5888,14 @@ impl Store {
         })
         .await;
         Ok(Self::flatten_join(r)?.filter(|&at| at != 0))
+    }
+
+    /// Test helper: the next `reads` reads of every torrent record ([`Store::try_all_torrents`])
+    /// succeed, and every one after them fails, as a read the database refuses does.
+    #[cfg(test)]
+    pub(crate) fn fail_torrent_reads_after(&self, reads: usize) {
+        self.torrent_reads_left
+            .store(reads, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Test helper: the next `reads` reads of the setup mark succeed, and every one after them

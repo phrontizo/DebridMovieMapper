@@ -53,6 +53,17 @@ export const householdPages = [
   // and says so above "More results" (finding 47 of the follow-up).
   page('search-more-failing', (s) => `/ui/search?q=${s.searches.more_failing}&pages=2`),
   ...TITLES.map((key) => page(`title-${key.replaceAll('_', '-')}`, (s) => s.titles[key].path)),
+  // A copy's page, which only an admin is given: the item DMM could not identify, and the copy
+  // with a file a person corrected. Then the screens of a change of that copy's film file: the
+  // search for the right title with its results, the season and episode of a show found, the
+  // screen that confirms the change to the first film found; and the screen that confirms the
+  // removal of the correction.
+  page('copy-unmatched', (s) => s.copies.unmatched, false),
+  page('copy-corrected', (s) => s.copies.corrected, false),
+  page('copy-change-search', (s) => `${s.copies.corrected}/change?file=0&q=${s.searches.several}`, false),
+  page('copy-change-episode', (s) => `${s.copies.corrected}/change?file=0&to=s.302`, false),
+  page('copy-change-confirm', (s) => `${s.copies.corrected}/change?file=0&to=m.301`, false),
+  page('copy-undo-confirm', (s) => `${s.copies.corrected}/undo?file=1`, false),
   page('users', () => '/ui/users', false),
   page('finished', () => '/ui/finished', false),
   page('settings', () => '/ui/settings', false),

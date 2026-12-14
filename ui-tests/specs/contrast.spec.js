@@ -233,8 +233,9 @@ test('finding 13: no page has more than one filled button, in light and in dark'
   await keep(testInfo, 'finding-13', { crowded: Object.fromEntries(crowded), filled });
   expect(Object.keys(filled)).toHaveLength(visited.length * 2);
   // The screens whose main action is filled: sign-in, Search, a title the admin does not list,
-  // every setup screen that takes setup forward, and the two confirmations, the one that deletes
-  // in the problem colour.
+  // every setup screen that takes setup forward, the two confirmations, the one that deletes in the
+  // problem colour, and the search for a copy's right title, the season and episode of a show
+  // chosen for a copy's file, and a copy's two confirming screens.
   for (const [where, names] of [
     ['signin light', ['Sign in']],
     ['search dark', ['Search']],
@@ -242,6 +243,12 @@ test('finding 13: no page has more than one filled button, in light and in dark'
     ['setup-admin dark', ['Next: connections']],
     ['user-remove light', [`Remove ${s.users.member.name}`]],
     ['settings-move dark', ['Move the library']],
+    ['copy-change-search light', ['Search']],
+    ['copy-change-episode dark', ['Next']],
+    ['copy-change-confirm light', ['Change it']],
+    ['copy-change-confirm dark', ['Change it']],
+    ['copy-undo-confirm light', ['Remove the correction']],
+    ['copy-undo-confirm dark', ['Remove the correction']],
   ]) {
     expect(filled[where], where).toEqual(names);
   }
