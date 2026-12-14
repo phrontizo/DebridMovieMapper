@@ -71,6 +71,7 @@ The pages read the plans from the database and ask TMDB nothing.
 8. DMM never removes a set it could not split (ruling 23 of the torrent-holds-files plan, `keeping::is_unsplit_set`), by the list rule, by dedup or by an upgrade.
    `observe`'s reap still removes one the debrid service reports dead, or that has been stuck for `STALL_TIMEOUT_SECS`, as it removes any such torrent, since neither plays anything.
    Such a set is a torrent added directly that DMM reads as one film, with another video file of 700 MB or more, beside the film or beside nothing, that is a copy of nothing and whose name is not the film's own title and year.
+   A file a person placed, set to nothing included, does not make a set: DMM did not fail to place it (rule 19 of the re-match design).
    DMM splits a torrent into its titles only when the file names tell them apart for certain (ruling 17), so a hand-added torrent of several films whose names carry no year is read this way, and so is one of an undated film and a smaller dated one: the largest file is the film's copy, and the other films sit beside it.
    Its film keeps its leaving time, so it does not go back on the designated user's list, and the film's card reads "In a set DMM could not split, so it stays" in place of "Leaving".
    Its page and My watchlist say: "It is on no list, but stays: its copy is in a set whose other films DMM could not tell apart, and DMM never removes such a set."

@@ -68,7 +68,7 @@ Each module has a page under `docs/modules/`, named after it.
 | `jellyfin_client.rs` | Optional Jellyfin client |
 | `torrents.rs` | `TorrentRecord`: a torrent's record, the placements of its files and the view of it as one title's copy, `TitleCopy`; `Origin` |
 | `corrections.rs` | `Correction`: what a person said a file of a release is, found again in either debrid service's listing; what a release's corrections moved away from a title (`away_from`) |
-| `correcting.rs` | Making and removing a correction: `plan` works out what it changes on a copy (its record, its corrections row, its slots), and `apply` writes that in one transaction (`Store::apply_correction`) |
+| `correcting.rs` | Making and removing a correction: `plan` works out what it changes (the copy's record, its corrections row and its slots, the lists' entries, the plays, and the Jellyfin marks to clear), and `apply` writes that in one transaction (`Store::apply_correction`) |
 | `schema_v10.rs` | The rows of a version 9 database read as torrent records, list entries and an account move of version 10, for the schema step |
 | `store.rs` | `Store`: redb tables, schema v10 and migrations, the records of torrents and the copies they give (`all_copies`), typed accessors |
 | `error.rs` | `AppError` (`thiserror`) |
@@ -155,10 +155,11 @@ Every UI route is guarded by the `Host` allowlist, the same-origin check on POST
 Until first-start setup is finished, every route but the static files and the Jellyfin webhook (which answers 404 until then) leads to setup.
 After that, every route but sign-in, the static files and the Jellyfin webhook needs a session.
 When the service cannot read whether setup is finished, or a session's user, the route answers 500 and signs nobody out.
-The pages are the library, the watchlist, a title's page, search and, for an admin, users, the finished titles and the settings.
-The UI changes the database only through `Store` and the `users`, `watchlist` and `setup` modules.
-No page sets a watched mark or a resume position.
-Watch state comes from Jellyfin, through the sync, the webhook's events, the reading a link takes and the reading setup takes for the users it links (which `setup::confirm` writes), and from the played marks an earlier build's setup imported from a Trakt setup, which the store keeps.
+The pages are the library, the watchlist, a title's page with a member's change of what a title on their list is, search and, for an admin, users, the finished titles, the settings and a copy's page with its changes.
+The UI changes the database only through `Store` and the `users`, `watchlist`, `setup` and `correcting` modules.
+No page sets a watched mark or a resume position by hand.
+A correction moves a play from the title a file was shown as to the title it is, and clears the old title's played mark and position at Jellyfin (`docs/modules/correcting.md`).
+Otherwise watch state comes from Jellyfin, through the sync, the webhook's events, the reading a link takes and the reading setup takes for the users it links (which `setup::confirm` writes), and from the played marks an earlier build's setup imported from a Trakt setup, which the store keeps.
 `docs/design/watchlists.md` gives the rules the pages show and `docs/modules/ui.md` the routes.
 
 ## On-demand (synchronous, during WebDAV file reads)

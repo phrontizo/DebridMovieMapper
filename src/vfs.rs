@@ -1032,17 +1032,30 @@ impl DebridVfs {
                     // of every selected video file in the group) in those cases — the common
                     // mirror-only / pre-SP3 deployment has an empty `selection`, so this avoids the
                     // work entirely there.
-                    let present_files: std::collections::HashSet<(String, String)> =
+                    // Each emittable file comes with the episodes of this show it is placed on,
+                    // `None` for a file of a torrent shown by its fallback, which has no placement.
+                    type PlacedOn = Option<Vec<(u32, u32)>>;
+                    let present_files: HashMap<(String, String), PlacedOn> =
                         if show_tmdb.is_some() && !selection.is_empty() {
                             torrents
                                 .iter()
                                 .flat_map(|t| {
                                     let h = t.info().hash.to_ascii_lowercase();
-                                    t.files().map(move |(f, _, _)| (h.clone(), f.path.clone()))
+                                    t.files().map(move |(f, _, placement)| {
+                                        let placed_on = placement.map(|p| match p {
+                                            Placement::Episodes { tmdb_id, episodes }
+                                                if Some(*tmdb_id) == show_tmdb =>
+                                            {
+                                                episodes.clone()
+                                            }
+                                            _ => Vec::new(),
+                                        });
+                                        ((h.clone(), f.path.clone()), placed_on)
+                                    })
                                 })
                                 .collect()
                         } else {
-                            std::collections::HashSet::new()
+                            HashMap::new()
                         };
                     // Every file a season folder shows, keyed `Season NN/<name>`, or for a canonical
                     // name `Season NN/<name without its extension>`: copies of an episode in other
@@ -1137,16 +1150,26 @@ impl DebridVfs {
                             // below), so a slot moved off it (a repoint, a pack-served episode split
                             // to a single) hides it like a coded file, instead of leaving the
                             // episode listed twice. A file that maps to nothing is never hidden.
+                            // A slot counts only while the file it names is placed on its episode
+                            // (or is a fallback torrent's, which has no placement): one a writer
+                            // left on a file a correction moved to another episode hides nothing.
                             if let Some(tmdb) = show_tmdb {
                                 let selected_elsewhere = |&(s, e): &(u32, u32)| {
                                     selection
                                         .get(&crate::store::episode_slot(tmdb, s, e))
                                         .is_some_and(|sel| {
-                                            present_files.contains(&(
-                                                sel.hash.to_ascii_lowercase(),
-                                                sel.file_path.clone(),
-                                            )) && !(torrent.hash.eq_ignore_ascii_case(&sel.hash)
-                                                && file.path == sel.file_path)
+                                            present_files
+                                                .get(&(
+                                                    sel.hash.to_ascii_lowercase(),
+                                                    sel.file_path.clone(),
+                                                ))
+                                                .is_some_and(|placed_on| {
+                                                    placed_on
+                                                        .as_ref()
+                                                        .is_none_or(|on| on.contains(&(s, e)))
+                                                })
+                                                && !(torrent.hash.eq_ignore_ascii_case(&sel.hash)
+                                                    && file.path == sel.file_path)
                                         })
                                 };
                                 if !codes.is_empty() {
@@ -4460,6 +4483,52 @@ mod tests {
         );
         for names in BOTH_NAMINGS {
             assert_eq!(served(&slots, names), ["h_e03", "h_e04"], "{names:?}");
+        }
+    }
+
+    /// The selection gate counts an episode's slot only while the file it names is placed on that
+    /// episode. A slot of S01E05 left on a file a correction moved to S01E06 (written by a writer
+    /// that planned before the correction) hides no other copy of S01E05: the single copy of E05
+    /// and the corrected file, as E06, are both served.
+    #[test]
+    fn a_slot_left_on_a_file_a_correction_moved_hides_nothing() {
+        const FILE: &str = "Show.S01E05.mkv";
+        let torrents = || {
+            vec![
+                placed_torrent(
+                    vec![breaking_bad()],
+                    vec![episode_file(FILE, GB, 1396, &[(1, 6)])],
+                ),
+                ShownTorrent {
+                    info: torrent_of("h_e05", "h_e05", &[("Breaking.Bad.S01E05.mkv", GB)]),
+                    placed: Placed {
+                        titles: vec![breaking_bad()],
+                        files: vec![episode_file("Breaking.Bad.S01E05.mkv", GB, 1396, &[(1, 5)])],
+                    },
+                    fallback: named_from_the_torrent("Single", MediaType::Show),
+                },
+            ]
+        };
+        let mut slots = SelectionMap::new();
+        slots.insert(
+            crate::store::episode_slot(1396, 1, 5),
+            crate::store::SelectionEntry {
+                hash: "H_FIX".into(),
+                file_path: FILE.into(),
+            },
+        );
+        let season = format!("{BREAKING_BAD}/Season 01");
+        for names in BOTH_NAMINGS {
+            let vfs = DebridVfs::build_corrected(torrents(), &slots, names, &corrected(&[FILE]));
+            let mut hashes: Vec<String> = dir(&vfs.root, &season)
+                .values()
+                .filter_map(|node| match node {
+                    VfsNode::MediaFile { locator, .. } => Some(locator.hash.clone()),
+                    _ => None,
+                })
+                .collect();
+            hashes.sort();
+            assert_eq!(hashes, ["H_FIX", "h_e05"], "{names:?}");
         }
     }
 

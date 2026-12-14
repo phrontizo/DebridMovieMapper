@@ -458,6 +458,14 @@ pub fn fallback_metadata(info: &rd_client::TorrentInfo) -> MediaMetadata {
     }
 }
 
+/// Whether [`fallback_metadata`] names `info` by a cleaned name: false when every cleaned
+/// candidate is empty or generic and it falls back to the raw file name.
+pub fn names_by_a_cleaned_name(info: &rd_client::TorrentInfo) -> bool {
+    let named =
+        |(title, _): (String, Option<String>)| !title.is_empty() && !is_generic_title(&title);
+    named(clean_name(&info.filename)) || named(clean_name(representative_name(info)))
+}
+
 /// Last-resort title when neither the file nor the torrent name matched TMDB. Prefer the first
 /// cleaned candidate (torrent name, then representative file name) that is neither empty NOR
 /// GENERIC: a bare "Season 1"/"Episode" is a junk library entry — worse than the raw filename it

@@ -673,7 +673,7 @@ pub async fn link_jellyfin_with_reading(
         .await?
         .and_then(|s| s.identity.jellyfin_server);
     // The stored state of each title the reading covers, and that state once the updates apply.
-    let stored = stored_state_of(store, &user.id, &items, mount).await;
+    let stored = stored_state_of(store, &user.id, &items, mount).await?;
     let mut updates = updates_for(&items, mount, &stored, None);
     let mut after = stored;
     if let Some(server) = &server {

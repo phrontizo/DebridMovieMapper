@@ -3,7 +3,7 @@
 //! the season and episode of a show chosen for one file or one episode, the screen that says what
 //! the change does and confirms it, and a refusal in place of any of them.
 
-use super::copy::{record_name, sentences, sentences_for, To, CHANGING, CHECKING};
+use super::copy::{record_name, sentences_for, To, CHANGING, CHECKING};
 use super::not_found;
 use crate::correcting::{Plan, Refused, Target};
 use crate::scraper::MediaKind;
@@ -38,8 +38,6 @@ pub(super) struct Words {
     pub(super) which: &'static str,
     /// The class of the screens' article.
     pub(super) class: &'static str,
-    /// Whether the confirming sentences are told to the signed-in user: "your list", "Your play".
-    pub(super) told_to_viewer: bool,
     /// Who a warn line of the confirming screen names, as "A copy's confirming screen".
     pub(super) asker: &'static str,
     /// Who a warn line of the search names, as "A copy's search".
@@ -311,11 +309,15 @@ impl Steps<'_> {
                 return self.refuse(Refused::Unreadable);
             }
         };
-        let said = if self.words.told_to_viewer {
-            sentences_for(&plan, &users, &|_| None, Some(&self.ctx.user.id))
-        } else {
-            sentences(&plan, &users, &|_| None)
-        };
+        // Each copy's listing, so its files on nothing are said to be beside the title the tree
+        // shows them beside.
+        let listings: HashMap<String, crate::rd_client::TorrentInfo> = (self.ctx.app.store)
+            .load_all_infos()
+            .await
+            .into_values()
+            .map(|info| (info.hash.to_ascii_lowercase(), info))
+            .collect();
+        let said = sentences_for(&plan, &users, &listings, &|_| None, Some(&self.ctx.user.id));
         let status = problem.map_or(StatusCode::OK, self.words.status);
         self.screen(
             status,

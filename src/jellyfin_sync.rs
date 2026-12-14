@@ -173,28 +173,23 @@ pub(crate) fn updates_for(
 }
 
 /// The user's stored watch state of each title `items` map to: the state [`updates_for`] times an
-/// undated change against. A title with no stored state is left out.
+/// undated change against and finds each cut-off in. A title with no stored state is left out. A
+/// read that fails is the error (`Store::try_watch_of_titles`): taken for no state, it would let
+/// an old mark end a cut-off.
 pub(crate) async fn stored_state_of(
     store: &Store,
     user_id: &str,
     items: &[JellyfinItem],
     mount_path: &str,
-) -> HashMap<(MediaType, u64), TitleWatch> {
+) -> Result<HashMap<(MediaType, u64), TitleWatch>, AppError> {
     let titles: HashSet<(MediaType, u64)> = items
         .iter()
         .flat_map(|i| titles_of_item(i, mount_path))
         .map(|(mt, id, _)| (mt, id))
         .collect();
-    let mut stored = HashMap::new();
-    for (media_type, tmdb_id) in titles {
-        if let Some(w) = store
-            .get_watch(user_id.to_string(), media_type.clone(), tmdb_id)
-            .await
-        {
-            stored.insert((media_type, tmdb_id), w);
-        }
-    }
-    stored
+    store
+        .try_watch_of_titles(user_id.to_string(), titles.into_iter().collect())
+        .await
 }
 
 /// The time an undated item takes in a sync at `now`. On the user's first reading, when the store
@@ -228,7 +223,8 @@ fn undated_stamp(user: &UserRecord, first_reading: bool, now: u64) -> u64 {
 /// `Store::merge_reading`: every row of the user is first reckoned against that server, so a state
 /// with none recorded is recorded as in step with it (decision 3) and a state of another server
 /// has every item marked unwritten (rule 44), and an item still unwritten keeps its mark against an
-/// unplayed report (rule 41). A record that cannot be read fails it, and it writes nothing.
+/// unplayed report (rule 41). A record, or a stored watch state, that cannot be read fails it, and
+/// it writes nothing.
 async fn store_reading(
     store: &Store,
     mount: &str,
@@ -246,7 +242,7 @@ async fn store_reading(
     }
     let server = record_server(store).await?;
     let first_reading = !store.has_watch_state(user.id.clone()).await?;
-    let previous = stored_state_of(store, &user.id, items, mount).await;
+    let previous = stored_state_of(store, &user.id, items, mount).await?;
     let stamp = undated_stamp(&user, first_reading, now);
     let updates = updates_for(items, mount, &previous, Some(stamp));
     if updates.is_empty() && server.is_none() {
@@ -1027,6 +1023,47 @@ pub(crate) mod tests {
             assert_eq!(updates.len(), 1);
             assert_eq!(updates[0].item.position_secs, 120);
         }
+    }
+
+    /// Rule 26 of the re-match design: a reading whose read of the stored watch state fails stores
+    /// nothing, so Jellyfin's old mark of a film whose play a correction moved away does not end
+    /// the cut-off and put the play back.
+    #[tokio::test]
+    async fn a_reading_whose_stored_state_cannot_be_read_puts_no_moved_play_back() {
+        let store = Store::in_memory();
+        let old = WatchUpdate {
+            media_type: MediaType::Movie,
+            tmdb_id: 45745,
+            item: ItemWatch {
+                season: 0,
+                episode: 0,
+                played: true,
+                position_secs: 0,
+                last_played_at: Some(500),
+            },
+        };
+        store.merge_watch("u1".into(), vec![old]).await.unwrap();
+        store
+            .move_plays(vec![crate::store::PlayMove {
+                user_id: "u1".into(),
+                from: (MediaType::Movie, 45745, (0, 0)),
+                to: (MediaType::Movie, 206647, (0, 0)),
+                at: 1000,
+                server: None,
+                linked: false,
+            }])
+            .await
+            .unwrap();
+        let jo = stored_user(&store, "u1", "jf1").await;
+        let server = jellyfin_with(vec![movie_item("m1", 45745, 0, Some(500))], false).await;
+        store.fail_watch_reads(1);
+        let _ = sync_user(&store, &client(&server), &jo, 2000).await;
+        let row = store
+            .get_watch("u1".into(), MediaType::Movie, 45745)
+            .await
+            .unwrap();
+        assert_eq!(row.item(0, 0), None, "the old mark does not count");
+        assert_eq!(row.moved_away_at(0, 0), Some(1000));
     }
 
     // Review Focus 2

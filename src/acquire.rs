@@ -1615,8 +1615,10 @@ impl AcquisitionEngine {
     /// and added now, and return whether it is recorded. `acquire` gives the record of a torrent
     /// fetched for the one title `req` names (rule 6), or the lapsed copy's own record when it
     /// re-adds one, and a move the torrent's record as the old account held it (rule 45). With
-    /// `adding.replace` it is written over the record the hash has (the lapsed copy), noting in
-    /// `re_added` the status that record had; otherwise only where the hash has none.
+    /// `adding.replace` the record the hash has now (the lapsed copy, as any correction made during
+    /// the add left it) is made `Pending` in one write, noting in `re_added` the status it had, and
+    /// `record` is written only should that record have gone; otherwise `record` is written only
+    /// where the hash has none.
     async fn record_added(
         &self,
         req: &AcquireRequest,
@@ -1633,7 +1635,8 @@ impl AcquisitionEngine {
             re_added,
             ..record
         };
-        record.written_again(now_secs());
+        let now = now_secs();
+        record.written_again(now);
         // Ruling 25: a record a move brings over or a lapsed copy's, whose files are read, names
         // them as the debrid service lists them, when the add returns that listing; `observe` does
         // it otherwise for a move's.
@@ -1643,9 +1646,9 @@ impl AcquisitionEngine {
         // The file a correction places on the film is the one selected (rule 16 of the re-match
         // design). When the corrections cannot be read nothing is selected here; `observe` selects
         // once it can read them.
-        let selected = match &adding.info {
-            Some(info) => match self.store.corrections_of(hash.to_string()).await {
-                Ok(corrections) => Some(select_ids_for_record(info, &record, req, &corrections)),
+        let corrections = match &adding.info {
+            Some(_) => match self.store.corrections_of(hash.to_string()).await {
+                Ok(corrections) => Some(corrections),
                 Err(e) => {
                     warn!(
                         "acquire: tmdb {} — the corrections of {} could not be read ({e}); selecting its files later",
@@ -1657,6 +1660,12 @@ impl AcquisitionEngine {
             },
             None => None,
         };
+        let selected_for = |record: &TorrentRecord| match (&adding.info, &corrections) {
+            (Some(info), Some(corrections)) => {
+                Some(select_ids_for_record(info, record, req, corrections))
+            }
+            _ => None,
+        };
         // Record Pending immediately (the verdict belongs to observe). If a write fails, roll the
         // add back (as the upgrade engine's `record_staged` does): an untracked torrent would be
         // skipped by every later acquire as already in the account, and the account mirror would
@@ -1664,12 +1673,44 @@ impl AcquisitionEngine {
         // listing before the add, so the added torrent is ours to delete, on TorBox too, unless
         // the add re-added a lapsed copy: the listing may have missed it, and the torrent stays
         // under the lapsed record.
+        // A lapsed copy's record is changed as it is stored when the add returns, not written over
+        // with the one read before it: a correction made while the debrid service added it stands,
+        // and the copy is checked as the copy the correction left. Should its record have gone
+        // meanwhile, the one read before is written where the hash has none.
+        let mut selected = None;
         let written = if adding.replace {
-            self.store
-                .put_torrent(hash.to_string(), record)
-                .await
-                .map(|()| true)
+            let info = adding.info.clone();
+            let stored = Arc::new(std::sync::Mutex::new(None));
+            let kept = stored.clone();
+            let changed = self
+                .store
+                .update_torrent(hash.to_string(), move |stored| {
+                    stored.re_added = Some(stored.re_added.unwrap_or(stored.status));
+                    stored.status = OwnedStatus::Pending;
+                    stored.written_again(now);
+                    if let Some(info) = &info {
+                        stored.name_files_as_listed(info);
+                    }
+                    *kept.lock().unwrap_or_else(|e| e.into_inner()) = Some(stored.clone());
+                    true
+                })
+                .await;
+            let stored = stored.lock().unwrap_or_else(|e| e.into_inner()).take();
+            match (changed, stored) {
+                (Ok(true), Some(stored)) => {
+                    selected = selected_for(&stored);
+                    Ok(true)
+                }
+                (Ok(_), _) => {
+                    selected = selected_for(&record);
+                    self.store
+                        .put_torrent_if_absent(hash.to_string(), record)
+                        .await
+                }
+                (Err(e), _) => Err(e),
+            }
         } else {
+            selected = selected_for(&record);
             self.store
                 .put_torrent_if_absent(hash.to_string(), record)
                 .await
@@ -1915,7 +1956,7 @@ impl AcquisitionEngine {
             });
         match self
             .store
-            .settle_fetched(hash.to_string(), episodes, handed)
+            .settle_fetched(hash.to_string(), (req.kind, req.tmdb_id), episodes, handed)
             .await
         {
             Ok(true) => {}
@@ -2569,7 +2610,7 @@ impl AcquisitionEngine {
                 }
                 debug!(
                     "observe: hash {} its corrected file is not selected — selecting {} file(s)",
-                    hash,
+                    hash.get(..8).unwrap_or(hash),
                     select.len()
                 );
                 let csv = select
@@ -5062,7 +5103,7 @@ mod tests {
                 unplaced("Untitled.mkv", FEATURE_MIN_BYTES),
             ],
         );
-        assert!(crate::keeping::is_unsplit_set(&set));
+        assert!(crate::keeping::is_unsplit_set(&set, &[]));
         let st = store();
         st.put_torrent("hstuck".into(), set).await.unwrap();
         let seen = observe_stuck(&st, true, stuck_for(DAY)).await;
@@ -12639,6 +12680,222 @@ mod tests {
         );
     }
 
+    /// A provider that, while it adds a release, has an admin correct the copy's one file from
+    /// Skyfall to Spectre: the copy becomes one added directly holding Spectre, and its
+    /// corrections row says so, as `Store::apply_correction` writes them.
+    struct CorrectedDuringTheAdd {
+        inner: MockProvider,
+        store: Store,
+    }
+    impl std::fmt::Debug for CorrectedDuringTheAdd {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("CorrectedDuringTheAdd")
+                .finish_non_exhaustive()
+        }
+    }
+    #[async_trait]
+    impl DebridProvider for CorrectedDuringTheAdd {
+        fn name(&self) -> &'static str {
+            "corrected-during-the-add"
+        }
+        async fn get_torrents(&self) -> Result<Vec<crate::rd_client::Torrent>, reqwest::Error> {
+            self.inner.get_torrents().await
+        }
+        async fn get_torrent_info(&self, id: &str) -> Result<TI, reqwest::Error> {
+            self.inner.get_torrent_info(id).await
+        }
+        async fn add_magnet(&self, magnet: &str) -> Result<AddMagnetResponse, reqwest::Error> {
+            let lapsed = self.store.get_torrent("hcor".into()).await.unwrap();
+            let corrected =
+                TorrentRecord {
+                    origin: Origin::AddedDirectly,
+                    fetched_for: None,
+                    titles: vec![spectre()],
+                    files: crate::torrents::Files::Read(vec![
+                        crate::torrents::fixtures::film_file(SKYFALL_FILE, SKYFALL_BYTES, SPECTRE),
+                    ]),
+                    ..lapsed
+                };
+            self.store
+                .put_torrent("hcor".into(), corrected)
+                .await
+                .unwrap();
+            self.store
+                .put_corrections("hcor".into(), vec![skyfall_corrected_to_spectre()])
+                .await
+                .unwrap();
+            self.inner.add_magnet(magnet).await
+        }
+        async fn select_files(&self, t: &str, f: &str) -> Result<(), reqwest::Error> {
+            self.inner.select_files(t, f).await
+        }
+        async fn delete_torrent(&self, t: &str) -> Result<(), reqwest::Error> {
+            self.inner.delete_torrent(t).await
+        }
+        async fn resolve_url(
+            &self,
+            l: &crate::provider::FileLocator,
+        ) -> Result<String, crate::error::AppError> {
+            self.inner.resolve_url(l).await
+        }
+        async fn invalidate(&self, l: &crate::provider::FileLocator) {
+            self.inner.invalidate(l).await
+        }
+    }
+
+    /// A probe during which an admin corrects copy `hcor`'s one file from Skyfall to Spectre, as
+    /// [`CorrectedDuringTheAdd`] does during an add.
+    struct CorrectedDuringTheProbe {
+        store: Store,
+    }
+    #[async_trait]
+    impl Prober for CorrectedDuringTheProbe {
+        async fn probe(&self, _url: &str) -> Result<Vec<Track>, ProbeError> {
+            let checked = self.store.get_torrent("hcor".into()).await.unwrap();
+            let corrected =
+                TorrentRecord {
+                    origin: Origin::AddedDirectly,
+                    fetched_for: None,
+                    titles: vec![spectre()],
+                    files: crate::torrents::Files::Read(vec![
+                        crate::torrents::fixtures::film_file(SKYFALL_FILE, SKYFALL_BYTES, SPECTRE),
+                    ]),
+                    ..checked
+                };
+            self.store
+                .put_torrent("hcor".into(), corrected)
+                .await
+                .unwrap();
+            self.store
+                .put_corrections("hcor".into(), vec![skyfall_corrected_to_spectre()])
+                .await
+                .unwrap();
+            Ok(vec![])
+        }
+    }
+
+    /// A lapsed copy DMM fetched for Skyfall, added back and being checked for Skyfall, whose file
+    /// an admin corrects to Spectre while it is probed, is not settled through Skyfall: Skyfall's
+    /// slot is not written onto a release that no longer holds Skyfall.
+    #[tokio::test]
+    async fn a_copy_corrected_away_from_its_title_during_the_probe_takes_no_slot_of_it() {
+        let st = store();
+        let skyfall = crate::torrents::fixtures::film(SKYFALL, "Skyfall", "2012");
+        st.put_torrent(
+            "hcor".into(),
+            TorrentRecord {
+                status: OwnedStatus::Pending,
+                re_added: Some(OwnedStatus::Verified),
+                added_at: now_secs(),
+                ..crate::torrents::fixtures::fetched(
+                    &skyfall,
+                    vec![skyfall.clone()],
+                    vec![crate::torrents::fixtures::film_file(
+                        SKYFALL_FILE,
+                        SKYFALL_BYTES,
+                        SKYFALL,
+                    )],
+                )
+            },
+        )
+        .await
+        .unwrap();
+        let provider = listing_of_copy("hcor", &[(SKYFALL_FILE, SKYFALL_BYTES)]);
+        let eng = engine(
+            provider.clone(),
+            Arc::new(MockScraper::default()),
+            Arc::new(OkValidator(true)),
+            Arc::new(CorrectedDuringTheProbe { store: st.clone() }),
+            st.clone(),
+        );
+
+        eng.observe(&provider.torrents).await;
+
+        assert_eq!(
+            st.get_selection(crate::store::movie_slot(SKYFALL)).await,
+            None
+        );
+        let stays = st.get_torrent("hcor".into()).await.expect("the copy stays");
+        assert_eq!(
+            (stays.origin, stays.titles),
+            (Origin::AddedDirectly, vec![spectre()])
+        );
+        assert!(provider.deleted.lock().unwrap().is_empty());
+    }
+
+    /// A lapsed copy DMM fetched for Skyfall is fetched again, and while the debrid service adds it
+    /// an admin corrects its one file to Spectre. The re-add writes the copy as the correction
+    /// left it, `Pending` again, and `observe` then settles it as the copy of Spectre it is: it
+    /// never writes the lapsed record back over the correction, so the copy is never checked for
+    /// Skyfall and deleted as missing it.
+    #[tokio::test]
+    async fn a_correction_made_while_a_lapsed_copy_is_added_back_stands() {
+        let st = store();
+        let skyfall = crate::torrents::fixtures::film(SKYFALL, "Skyfall", "2012");
+        st.put_torrent(
+            "hcor".into(),
+            crate::torrents::fixtures::fetched(
+                &skyfall,
+                vec![skyfall.clone()],
+                vec![crate::torrents::fixtures::film_file(
+                    SKYFALL_FILE,
+                    SKYFALL_BYTES,
+                    SKYFALL,
+                )],
+            ),
+        )
+        .await
+        .unwrap();
+        let unlisted = copy_at_the_service("hcor", &[(SKYFALL_FILE, SKYFALL_BYTES)], false);
+        let provider = Arc::new(CorrectedDuringTheAdd {
+            inner: unlisted,
+            store: st.clone(),
+        });
+        let validator = Arc::new(NeverMatches::default());
+        let eng = engine_dead(
+            provider.clone(),
+            Arc::new(MockScraper {
+                candidates: vec![cand("hcor", true)],
+                ..Default::default()
+            }),
+            validator,
+            Arc::new(RecordingProber::default()),
+            st.clone(),
+            0,
+        );
+        let for_skyfall = AcquireRequest {
+            tmdb_id: SKYFALL,
+            ..req()
+        };
+
+        assert_eq!(
+            eng.acquire(for_skyfall).await,
+            AcquireOutcome::Pending("hcor".into())
+        );
+        // The time a copy may take to come in passes.
+        st.update_torrent("hcor".into(), |rec| {
+            rec.added_at -= 60;
+            true
+        })
+        .await
+        .unwrap();
+        let listed = vec![torrent("tid_hcor", "hcor", "downloaded", 100.0)];
+        for _ in 0..2 {
+            eng.observe(&listed).await;
+        }
+
+        assert!(provider.inner.deleted.lock().unwrap().is_empty());
+        let settled = st.get_torrent("hcor".into()).await.expect("the copy stays");
+        assert_eq!(
+            (settled.origin, settled.titles, settled.status),
+            (
+                Origin::AddedDirectly,
+                vec![spectre()],
+                OwnedStatus::Verified
+            )
+        );
+    }
+
     /// Rule 16 for an episode: a copy fetched for S01E02 of a show whose only file is named
     /// S01E05 and corrected to S01E02 is not missing the episode, though the time it may take to
     /// come in is long past. Its file serves S01E02 and not S01E05.
@@ -12893,6 +13150,45 @@ mod tests {
             !st.is_blacklisted(MediaKind::Movie, SPECTRE, "hcor".into())
                 .await
         );
+    }
+
+    /// The line `observe` logs when it selects a corrected file names the release by eight
+    /// characters of its hash, never the whole hash.
+    #[tokio::test]
+    async fn selecting_a_corrected_file_logs_eight_characters_of_the_hash() {
+        const HASH: &str = "0123456789abcdef0123456789abcdef01234567";
+        let st = store();
+        st.put_torrent(HASH.into(), spectre_fetched_pending())
+            .await
+            .unwrap();
+        st.put_corrections(HASH.into(), vec![skyfall_corrected_to_spectre()])
+            .await
+            .unwrap();
+        let provider = Arc::new(OneTorrent::new(
+            "real-debrid",
+            TI {
+                hash: HASH.into(),
+                ..corrected_copy_info(&[
+                    (SKYFALL_FILE, SKYFALL_BYTES, 0),
+                    ("Featurette.mkv", 300_000_000, 1),
+                ])
+            },
+        ));
+        let eng = engine(
+            provider.clone(),
+            Arc::new(MockScraper::default()),
+            Arc::new(NeverMatches::default()),
+            Arc::new(RecordingProber::default()),
+            st.clone(),
+        );
+        let listing = vec![torrent("tid_hcor", HASH, "downloaded", 100.0)];
+        let (_, logs) =
+            crate::test_log::capture_async(tracing::Level::DEBUG, eng.observe(&listing)).await;
+        assert!(
+            logs.contains("observe: hash 01234567 its corrected file is not selected"),
+            "{logs}"
+        );
+        assert!(!logs.contains(HASH), "{logs}");
     }
 
     /// Rule 16 in the check by name: a release fetched for Spectre that holds two files named for

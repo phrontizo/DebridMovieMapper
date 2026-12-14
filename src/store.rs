@@ -577,9 +577,10 @@ fn merge_watch_in(
 
 /// One play a correction moves (rule 25 of the re-match design): user `user_id`'s item `from`,
 /// a title and its `(season, episode)`, goes to the item `to`, and the item it left keeps a
-/// cut-off at `at`, the time of the correction (rule 26). With `server`, the Jellyfin server the
-/// user's plays are written to, the item that arrives is still to be written to it (rule 27). The
-/// server's id names a household's server, so `Debug` says only whether it is set.
+/// cut-off at `at`, the time of the correction (rule 26). When the user is `linked` to Jellyfin
+/// the item that arrives is still to be written there (rule 27, decision 10), also before the
+/// server's id is recorded; `server` is that id when it is. The server's id names a household's
+/// server, so `Debug` says only whether it is set.
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PlayMove {
     pub user_id: String,
@@ -587,6 +588,8 @@ pub struct PlayMove {
     pub to: (crate::vfs::MediaType, u64, (u32, u32)),
     pub at: u64,
     pub server: Option<String>,
+    #[serde(default)]
+    pub linked: bool,
 }
 
 impl std::fmt::Debug for PlayMove {
@@ -597,6 +600,7 @@ impl std::fmt::Debug for PlayMove {
             .field("to", &self.to)
             .field("at", &self.at)
             .field("server", &self.server.as_ref().map(|_| "<set>"))
+            .field("linked", &self.linked)
             .finish()
     }
 }
@@ -618,7 +622,8 @@ pub struct CorrectionWrite {
 /// (`TitleWatch::put_moved`, ruling 6), so after a swap Jellyfin's old marks of both items count
 /// only when dated later. A move whose item is no longer stored is skipped. With
 /// `server`, the row the item arrives in is reckoned against that server
-/// (`TitleWatch::reckon_against`) and the item is still to be written to it. A row a move reads
+/// (`TitleWatch::reckon_against`). For a `linked` user the item is still to be written, with a
+/// server recorded or not; a row with none is reckoned at the user's next reading. A row a move reads
 /// that does not decode fails the whole call, so a correction never writes over plays it could
 /// not read. Returns how many plays moved.
 pub(crate) fn move_plays_in(
@@ -650,7 +655,7 @@ pub(crate) fn move_plays_in(
             episode: *episode,
             ..item
         };
-        w.put_moved(arrived, m.server.is_some());
+        w.put_moved(arrived, m.linked);
     }
     for (key, (stored, w)) in &rows {
         if !writes_row(stored.as_ref(), w) {
@@ -841,7 +846,19 @@ fn apply_list_changes_in(
                     user_id,
                     media_type,
                     tmdb_id,
-                } => (user_id, media_type, tmdb_id, None),
+                    added_at,
+                    counts_from,
+                } => {
+                    // Only the entry the decision was made on, and never one kept forever.
+                    let key = list_key(&user_id, &media_type, tmdb_id);
+                    let unchanged = stored(&entries, &key)?.is_some_and(|e| {
+                        !e.keep_forever && e.added_at == added_at && e.counts_from == counts_from
+                    });
+                    if !unchanged {
+                        continue;
+                    }
+                    (user_id, media_type, tmdb_id, None)
+                }
             };
             let key = list_key(&user_id, &media_type, tmdb_id);
             let Some(removed) = entries.remove(key.as_str()).map_err(db_err)? else {
@@ -1538,6 +1555,14 @@ pub struct Store {
     /// intents from those an earlier process left (see [`Store::local_staging_age`]) without
     /// comparing wall-clock seconds, which a clock step or a same-second start would get wrong.
     local_staging: LocalStaging,
+    /// The releases a removal is deleting now ([`Store::claim_for_removal`]), lowercased. Shared by
+    /// every clone; its lock is the short section a removal's last check and a correction's write
+    /// both run in.
+    deleting: Deleting,
+    /// How many corrections this process has written ([`Store::corrections_written`]). Shared by
+    /// every clone; [`Store::apply_correction`] raises it inside the `deleting` section, after its
+    /// commit.
+    corrections_written: Arc<std::sync::atomic::AtomicU64>,
     /// How many more reads of the setup mark succeed before every later one fails, `usize::MAX`
     /// for no end ([`Store::fail_setup_mark_reads_after`]). Shared by every clone.
     #[cfg(test)]
@@ -1555,12 +1580,67 @@ pub struct Store {
     /// Shared by every clone.
     #[cfg(test)]
     torrent_reads_left: Arc<std::sync::atomic::AtomicUsize>,
+    /// How many of the next reads of a user's watch state of a title fail
+    /// ([`Store::fail_watch_reads`]). Shared by every clone.
+    #[cfg(test)]
+    watch_reads_to_fail: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Per lowercased hash: when this process opened its staging intent (monotonic) and the claim's
 /// generation ([`next_staging_generation`]), so a clear removes only the note of the intent it
 /// closed, never that of a claim opened right after it.
 type LocalStaging = Arc<std::sync::Mutex<HashMap<String, (tokio::time::Instant, u64)>>>;
+
+/// The lowercased hashes of the releases a removal is deleting now ([`RemovalClaim`]).
+type Deleting = Arc<std::sync::Mutex<std::collections::HashSet<String>>>;
+
+/// What a removal judged a release by: its record, `None` when it had none, and its corrections
+/// row, empty when it had none and `None` when the row did not decode, as the removal read them,
+/// and how many corrections had been written ([`Store::corrections_written`]) before it read them.
+#[derive(Clone, PartialEq)]
+pub struct Judged {
+    record: Option<TorrentRecord>,
+    row: Option<Vec<Correction>>,
+    written: u64,
+}
+
+impl Judged {
+    /// The release `hash` as `records` and `corrections`, read together, show it, read after the
+    /// pass read `written` from [`Store::corrections_written`].
+    pub fn of(
+        hash: &str,
+        records: &[(String, TorrentRecord)],
+        corrections: &crate::corrections::AllCorrections,
+        written: u64,
+    ) -> Self {
+        let key = hash.to_ascii_lowercase();
+        Judged {
+            written,
+            record: records
+                .iter()
+                .find(|(h, _)| h.eq_ignore_ascii_case(&key))
+                .map(|(_, rec)| rec.clone()),
+            row: (!corrections.unreadable.contains(&key))
+                .then(|| corrections.by_hash.get(&key).cloned().unwrap_or_default()),
+        }
+    }
+}
+
+/// A removal's hold on a release it is deleting ([`Store::claim_for_removal`]). While it is held a
+/// correction of the release is refused as changed; it is let go when dropped.
+pub struct RemovalClaim {
+    hash: String,
+    deleting: Deleting,
+}
+
+impl Drop for RemovalClaim {
+    fn drop(&mut self) {
+        self.deleting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.hash);
+    }
+}
 
 /// A process-unique generation for a staging claim's local note.
 fn next_staging_generation() -> u64 {
@@ -1600,6 +1680,8 @@ impl Store {
         Ok(Store {
             db: Arc::new(db),
             local_staging: LocalStaging::default(),
+            deleting: Deleting::default(),
+            corrections_written: Arc::default(),
             #[cfg(test)]
             setup_mark_reads_left: Arc::new(usize::MAX.into()),
             #[cfg(test)]
@@ -1608,6 +1690,8 @@ impl Store {
             failing_ui_setting_row: Arc::default(),
             #[cfg(test)]
             torrent_reads_left: Arc::new(usize::MAX.into()),
+            #[cfg(test)]
+            watch_reads_to_fail: Arc::default(),
         })
     }
 
@@ -1628,10 +1712,13 @@ impl Store {
         Ok(Store {
             db,
             local_staging: LocalStaging::default(),
+            deleting: Deleting::default(),
+            corrections_written: Arc::default(),
             setup_mark_reads_left: Arc::new(usize::MAX.into()),
             stuck_writes_to_fail: Arc::default(),
             failing_ui_setting_row: Arc::default(),
             torrent_reads_left: Arc::new(usize::MAX.into()),
+            watch_reads_to_fail: Arc::default(),
         })
     }
 
@@ -2823,6 +2910,28 @@ impl Store {
         self.get_json(TORRENTS_TABLE, hash, "get_torrent").await
     }
 
+    /// [`Store::get_torrent`], except that a read that fails, or a row that does not decode, fails
+    /// the call instead of reading as no record. The error names the row's key only.
+    pub async fn try_get_torrent(&self, hash: String) -> Result<Option<TorrentRecord>, AppError> {
+        let hash = hash.to_ascii_lowercase();
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<_, AppError> {
+            let txn = db.begin_read().map_err(db_err)?;
+            let table = txn.open_table(TORRENTS_TABLE).map_err(db_err)?;
+            let Some(raw) = table.get(hash.as_str()).map_err(db_err)? else {
+                return Ok(None);
+            };
+            serde_json::from_slice::<TorrentRecord>(raw.value())
+                .map(Some)
+                .map_err(|_| {
+                    let short = hash.get(..8).unwrap_or(&hash);
+                    AppError::Task(format!("torrents row {short} does not decode"))
+                })
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
     /// Every record with its hash. A read failure is logged and reads as none; a row that does not
     /// decode is logged by its key and skipped.
     pub async fn all_torrents(&self) -> Vec<(String, TorrentRecord)> {
@@ -2957,8 +3066,10 @@ impl Store {
     /// the record as it is then. `placed` was worked out from an earlier read of the record, so a
     /// file it holds that the record still holds keeps the record's `FileRecord`, and a title both
     /// hold keeps what the record stores of it: a quality or a language written since that read
-    /// survives, and only the files and titles the re-read added or dropped change. Returns whether
-    /// it wrote: `false` when there is no record, its files are unread, or nothing changed.
+    /// survives, and only the files and titles the re-read added or dropped change. The titles are
+    /// those the files written are placed on ([`crate::placing::titles_placed_on`]), so a file a
+    /// correction moved since that read keeps its title and the stale one is not written. Returns
+    /// whether it wrote: `false` when there is no record, its files are unread, or nothing changed.
     pub async fn replace_files(
         &self,
         hash: String,
@@ -2989,6 +3100,10 @@ impl Store {
                         .unwrap_or(title)
                 })
                 .collect();
+            // The titles the merged files are placed on: a file kept as the record stores it, which
+            // a correction made since the earlier read may have moved, takes its title with it, and
+            // a title only that read placed a file on goes.
+            let titles = crate::placing::titles_placed_on(&files, &titles, rec.titles.clone());
             if files == *stored && titles == rec.titles {
                 return false;
             }
@@ -3128,11 +3243,13 @@ impl Store {
     /// takes `quality`. Returns whether it wrote: `false` for no record, so a record removed while
     /// `observe` probed is never written back, for one that is only shown, which counts for
     /// nothing, and for one that no longer holds the title it was fetched for, which is never
-    /// settled through another title (`observe` rejects it on its next tick). A record that does
-    /// not decode is an `Err`, left as it is.
+    /// settled through another title (`observe` rejects it on its next tick), or the title
+    /// `checked` it was checked for, as a correction made while `observe` probed can leave it.
+    /// A record that does not decode is an `Err`, left as it is.
     pub async fn settle_fetched(
         &self,
         hash: String,
+        checked: (crate::scraper::MediaKind, u64),
         episodes: Vec<(u32, u32)>,
         quality: Option<crate::release::QualitySummary>,
     ) -> Result<bool, AppError> {
@@ -3147,7 +3264,8 @@ impl Store {
                 |rec| {
                     let lost_its_title = rec
                         .fetched_for
-                        .is_some_and(|f| !rec.holds(f.kind, f.tmdb_id));
+                        .is_some_and(|f| !rec.holds(f.kind, f.tmdb_id))
+                        || !rec.holds(checked.0, checked.1);
                     if !rec.counts() || lost_its_title {
                         return false;
                     }
@@ -3818,14 +3936,97 @@ impl Store {
             .await
     }
 
+    /// How many corrections this process has written. A removal pass reads it before it reads the
+    /// records it judges by and keeps it in each [`Judged`], so that [`Self::claim_for_removal`]
+    /// can tell that a correction was written during the pass (ruling 25).
+    pub fn corrections_written(&self) -> u64 {
+        self.corrections_written
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The last check a removal makes before it deletes the release `hash` (dedup, an upgrade's
+    /// prune and the list rule): its record and corrections row are still those it was `judged` by.
+    /// While they are, the release is claimed, and a correction of it is refused as changed until
+    /// the claim is dropped ([`Self::apply_correction`]), so a correction never lands between the
+    /// check and the deletes, and a person's correction never waits for a call to the debrid
+    /// service. `Ok(None)` when either changed, when any correction was written since the pass read
+    /// [`Self::corrections_written`] (ruling 25), or when another removal holds the release; a
+    /// record that does not decode has changed.
+    pub async fn claim_for_removal(
+        &self,
+        hash: &str,
+        judged: &Judged,
+    ) -> Result<Option<RemovalClaim>, AppError> {
+        let key = hash.to_ascii_lowercase();
+        let db = self.db.clone();
+        let deleting = self.deleting.clone();
+        let written = self.corrections_written.clone();
+        let judged = judged.clone();
+        let result =
+            tokio::task::spawn_blocking(move || -> Result<Option<RemovalClaim>, AppError> {
+                let mut held = deleting.lock().unwrap_or_else(|e| e.into_inner());
+                // A correction written since the pass read the count, of this release or of
+                // another its judgement may rest on, puts off the pass's deletes (ruling 25).
+                if held.contains(&key)
+                    || written.load(std::sync::atomic::Ordering::SeqCst) != judged.written
+                {
+                    return Ok(None);
+                }
+                let txn = db.begin_read().map_err(db_err)?;
+                let record = match txn.open_table(TORRENTS_TABLE) {
+                    Ok(table) => match table.get(key.as_str()).map_err(db_err)? {
+                        Some(v) => match serde_json::from_slice::<TorrentRecord>(v.value()) {
+                            Ok(record) => Some(record),
+                            Err(_) => return Ok(None),
+                        },
+                        None => None,
+                    },
+                    Err(redb::TableError::TableDoesNotExist(_)) => None,
+                    Err(e) => return Err(db_err(e)),
+                };
+                let row = match txn.open_table(CORRECTIONS_TABLE) {
+                    Ok(table) => match table.get(key.as_str()).map_err(db_err)? {
+                        Some(v) => serde_json::from_slice::<Vec<Correction>>(v.value()).ok(),
+                        None => Some(Vec::new()),
+                    },
+                    Err(redb::TableError::TableDoesNotExist(_)) => Some(Vec::new()),
+                    Err(e) => return Err(db_err(e)),
+                };
+                if record != judged.record || row != judged.row {
+                    return Ok(None);
+                }
+                held.insert(key.clone());
+                drop(held);
+                Ok(Some(RemovalClaim {
+                    hash: key,
+                    deleting: deleting.clone(),
+                }))
+            })
+            .await;
+        Self::flatten_join_app(result)
+    }
+
     /// Write a correction in one transaction (rule 8 of the re-match design): each copy's record
     /// and corrections row as the correction leaves them, its slots cleared, the list changes
     /// ([`Self::apply_list_changes`]) and the play moves ([`Self::move_plays`]). `Ok(false)`, with
     /// nothing written, when a stored record or corrections row is no longer the one the plan was
-    /// drawn from (a record gone, or a row that does not decode, is not).
+    /// drawn from (a record gone, or a row that does not decode, is not), or a removal is deleting
+    /// one of its releases ([`Self::claim_for_removal`]).
     pub async fn apply_correction(&self, write: CorrectionWrite) -> Result<bool, AppError> {
         let db = self.db.clone();
+        let deleting = self.deleting.clone();
+        let written = self.corrections_written.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<bool, AppError> {
+            // A release a removal is deleting is not corrected: the removal judged it as it was.
+            // Held to the commit, so no removal's last check runs between this one and the write.
+            let deleting = deleting.lock().unwrap_or_else(|e| e.into_inner());
+            if write
+                .copies
+                .iter()
+                .any(|copy| deleting.contains(&copy.hash.to_ascii_lowercase()))
+            {
+                return Ok(false);
+            }
             let txn = db.begin_write().map_err(db_err)?;
             if !Self::drawn_from_what_is_stored(&txn, &write.copies)? {
                 txn.abort().map_err(db_err)?;
@@ -3870,6 +4071,10 @@ impl Store {
             apply_list_changes_in(&txn, write.lists, write.now)?;
             move_plays_in(&txn, write.plays)?;
             txn.commit().map_err(db_err)?;
+            // Counted after the commit, inside the section a removal's last check runs in, so no
+            // removal that judged before this correction claims after it (ruling 25), and a pass
+            // that read the new count reads the new records. A commit that fails counts nothing.
+            written.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(true)
         })
         .await;
@@ -4754,8 +4959,67 @@ impl Store {
         media_type: crate::vfs::MediaType,
         tmdb_id: u64,
     ) -> Option<TitleWatch> {
+        #[cfg(test)]
+        if self.a_watch_read_fails() {
+            return None;
+        }
         let key = list_key(&user_id, &media_type, tmdb_id);
         self.get_json(WATCH_STATE_TABLE, key, "get_watch").await
+    }
+
+    /// One user's watch state of each of `titles` that has one, read in one transaction. A read
+    /// that fails fails the call, so a caller never takes an unread state for none and a cut-off
+    /// it holds for no cut-off (rule 26 of the re-match design). A row that does not decode is
+    /// logged by its key and left out, as a reading writes over it (`merged_watch`).
+    pub async fn try_watch_of_titles(
+        &self,
+        user_id: String,
+        titles: Vec<(crate::vfs::MediaType, u64)>,
+    ) -> Result<HashMap<(crate::vfs::MediaType, u64), TitleWatch>, AppError> {
+        #[cfg(test)]
+        if self.a_watch_read_fails() {
+            return Err(AppError::Task("the watch state could not be read".into()));
+        }
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<_, AppError> {
+            let txn = db.begin_read().map_err(db_err)?;
+            let table = txn.open_table(WATCH_STATE_TABLE).map_err(db_err)?;
+            let mut stored = HashMap::new();
+            for (media_type, tmdb_id) in titles {
+                let key = list_key(&user_id, &media_type, tmdb_id);
+                let Some(raw) = table.get(key.as_str()).map_err(db_err)? else {
+                    continue;
+                };
+                match serde_json::from_slice::<TitleWatch>(raw.value()) {
+                    Ok(w) => {
+                        stored.insert((media_type, tmdb_id), w);
+                    }
+                    Err(_) => warn!("watch_state row {key} does not decode; read as none"),
+                }
+            }
+            Ok(stored)
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
+    /// Test helper: the next `reads` reads of a user's watch state of a title fail, as a read the
+    /// database refuses does.
+    #[cfg(test)]
+    pub(crate) fn fail_watch_reads(&self, reads: usize) {
+        self.watch_reads_to_fail
+            .store(reads, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether this read of the watch state is one [`Store::fail_watch_reads`] makes fail.
+    #[cfg(test)]
+    fn a_watch_read_fails(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.watch_reads_to_fail.load(SeqCst) == 0 {
+            return false;
+        }
+        self.watch_reads_to_fail.fetch_sub(1, SeqCst);
+        true
     }
 
     /// [`Store::get_watch`], except that a read that fails, or a row that does not decode, fails
@@ -8675,6 +8939,34 @@ mod tests {
         );
     }
 
+    /// `replace_files` never writes stale titles over a correction: when the refresh placed the
+    /// file list from a record read before a correction moved its one file from Skyfall to
+    /// Spectre, the record keeps the corrected file and Spectre, and nothing is written.
+    #[tokio::test]
+    async fn replace_files_writes_no_stale_title_over_a_correction() {
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        let store = Store::in_memory();
+        let read = added_directly(
+            vec![film(37724, "Skyfall", "2012")],
+            vec![film_file("Skyfall.mkv", 9 * GB, 37724)],
+        );
+        store.put_torrent("h".into(), read.clone()).await.unwrap();
+        // The refresh placed the file list from the record as it was read.
+        let placed = read.placed().unwrap();
+        // Meanwhile a correction moves the file to Spectre.
+        let corrected = added_directly(
+            vec![film(206647, "Spectre", "2015")],
+            vec![film_file("Skyfall.mkv", 9 * GB, 206647)],
+        );
+        store
+            .put_torrent("h".into(), corrected.clone())
+            .await
+            .unwrap();
+
+        assert!(!store.replace_files("h".into(), placed).await.unwrap());
+        assert_eq!(store.get_torrent("h".into()).await, Some(corrected));
+    }
+
     /// Ruling 25: `name_files_as_listed` names a record's read files as the new account lists them,
     /// in one read-modify-write transaction against the record as it is then, keeping each file's
     /// placement and quality. It writes nothing when they are named so already, and makes no record
@@ -11362,11 +11654,14 @@ mod tests {
         assert!(st.all_left().await.is_empty());
     }
 
+    /// A drop of [`entry_fixture`]'s entry.
     fn drop_change(user: &str, media_type: MediaType, tmdb_id: u64) -> ListChange {
         ListChange::Drop {
             user_id: user.into(),
             media_type,
             tmdb_id,
+            added_at: 1,
+            counts_from: None,
         }
     }
 
@@ -11432,6 +11727,37 @@ mod tests {
         assert!(st.all_list_entries().await.is_empty());
         assert_eq!(st.all_left().await, vec![older]);
         assert_eq!(st.all_leaving().await, vec![(MediaType::Movie, 7, 200)]);
+    }
+
+    #[tokio::test]
+    async fn a_drop_of_an_entry_that_changed_since_or_is_kept_for_ever_changes_nothing() {
+        let kept = ListEntry {
+            keep_forever: true,
+            ..entry_fixture("u1", MediaType::Movie, 7)
+        };
+        let added_again = ListEntry {
+            added_at: 150,
+            ..entry_fixture("u1", MediaType::Movie, 7)
+        };
+        let counted_again = ListEntry {
+            counts_from: Some(150),
+            ..entry_fixture("u1", MediaType::Movie, 7)
+        };
+        for entry in [kept, added_again, counted_again] {
+            let st = Store::in_memory();
+            st.apply_list_changes(vec![ListChange::Add(entry.clone())], 100)
+                .await
+                .unwrap();
+            st.apply_list_changes(vec![drop_change("u1", MediaType::Movie, 7)], 200)
+                .await
+                .unwrap();
+            assert_eq!(
+                st.all_list_entries().await,
+                vec![entry.clone()],
+                "{entry:?}"
+            );
+            assert!(st.all_leaving().await.is_empty(), "{entry:?}");
+        }
     }
 
     #[tokio::test]
@@ -12689,6 +13015,7 @@ mod tests {
             to,
             at: 5000,
             server: server.map(str::to_string),
+            linked: server.is_some(),
         }
     }
 
@@ -13394,6 +13721,133 @@ mod tests {
         assert_eq!(st.all_list_entries().await.len(), 1);
         let moved = st.get_watch("u1".into(), MediaType::Movie, 206647).await;
         assert_eq!(moved.map(|w| w.items.len()), Some(1));
+    }
+
+    /// What a removal judged release "aaaa" by: its record and corrections row as stored now.
+    async fn judged_now(st: &Store) -> Judged {
+        judged_now_of(st, "aaaa").await
+    }
+
+    /// What a removal judged release `hash` by: the count of corrections written, then its record
+    /// and corrections row as stored now.
+    async fn judged_now_of(st: &Store, hash: &str) -> Judged {
+        let written = st.corrections_written();
+        Judged::of(
+            hash,
+            &st.try_all_torrents().await.unwrap(),
+            &st.try_all_corrections().await.unwrap(),
+            written,
+        )
+    }
+
+    /// A correction whose commit fails counts as no correction written, so it puts off no
+    /// removal.
+    #[tokio::test]
+    async fn a_correction_whose_commit_fails_leaves_the_count_unmoved() {
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        let (st, switch) = fail_writes::fail_after_arm_store();
+        let before = added_directly(
+            vec![film(37724, "Skyfall", "2012")],
+            vec![film_file("/Skyfall.mkv", 9_000, 37724)],
+        );
+        st.put_torrent("aaaa".into(), before.clone()).await.unwrap();
+        let per_commit = fail_writes::syncs_per_commit(&st, &switch).await;
+        switch.arm_after(0, per_commit);
+        let write = CorrectionWrite {
+            copies: vec![skyfall_to_spectre(&before)],
+            lists: vec![],
+            plays: vec![],
+            now: 0,
+        };
+        assert!(st.apply_correction(write).await.is_err());
+        assert_eq!(st.corrections_written(), 0);
+    }
+
+    /// Ruling 25: a removal claims nothing once any correction, of any release, was written after
+    /// it read the count, and claims while none was.
+    #[tokio::test]
+    async fn a_removal_claims_nothing_once_any_correction_was_written_since_it_judged() {
+        let (st, write) = a_correction_to_write().await;
+        st.put_torrent("bbbb".into(), write.copies[0].before.clone())
+            .await
+            .unwrap();
+        let judged = judged_now_of(&st, "bbbb").await;
+        drop(
+            st.claim_for_removal("bbbb", &judged)
+                .await
+                .unwrap()
+                .expect("no correction written since"),
+        );
+        assert!(st.apply_correction(write).await.unwrap());
+        assert!(
+            st.claim_for_removal("bbbb", &judged)
+                .await
+                .unwrap()
+                .is_none(),
+            "a correction of another release was written since"
+        );
+        let judged = judged_now_of(&st, "bbbb").await;
+        assert!(st
+            .claim_for_removal("bbbb", &judged)
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    /// A removal claims a release only while its record and corrections row are those it judged
+    /// it by, and while it holds the claim a correction of the release is refused as changed, with
+    /// nothing written. Once the claim is dropped the correction is written.
+    #[tokio::test]
+    async fn a_correction_is_refused_while_a_removal_holds_its_release() {
+        let (st, write) = a_correction_to_write().await;
+        let judged = judged_now(&st).await;
+        let claim = st
+            .claim_for_removal("AAAA", &judged)
+            .await
+            .unwrap()
+            .expect("unchanged since it was judged");
+        assert!(
+            st.claim_for_removal("aaaa", &judged)
+                .await
+                .unwrap()
+                .is_none(),
+            "one removal at a time"
+        );
+        assert!(!st.apply_correction(write.clone()).await.unwrap());
+        assert_eq!(
+            st.get_torrent("aaaa".into()).await,
+            Some(write.copies[0].before.clone())
+        );
+        assert!(st.all_list_entries().await.is_empty());
+
+        drop(claim);
+        assert!(st.apply_correction(write).await.unwrap());
+    }
+
+    /// A removal does not claim a release whose record or corrections row changed after it was
+    /// judged: the correction it raced with stands.
+    #[tokio::test]
+    async fn a_removal_does_not_claim_a_release_corrected_after_it_was_judged() {
+        let (st, write) = a_correction_to_write().await;
+        let judged = judged_now(&st).await;
+        assert!(st.apply_correction(write).await.unwrap());
+        assert!(st
+            .claim_for_removal("aaaa", &judged)
+            .await
+            .unwrap()
+            .is_none());
+
+        let (st, _) = a_correction_to_write().await;
+        let judged = judged_now(&st).await;
+        let (row, _) = two_corrections();
+        st.put_corrections("aaaa".into(), row).await.unwrap();
+        assert!(
+            st.claim_for_removal("aaaa", &judged)
+                .await
+                .unwrap()
+                .is_none(),
+            "only the row changed"
+        );
     }
 
     /// Rule 38 of the re-match design: when a stored record is no longer the one the plan was
@@ -14461,7 +14915,12 @@ mod tests {
         };
         store.put_owned("PACK".into(), pack.clone()).await.unwrap();
         assert!(store
-            .settle_fetched("pack".into(), vec![(1, 1), (1, 2)], Some(settled.clone()))
+            .settle_fetched(
+                "pack".into(),
+                (MediaKind::Series, 1396),
+                vec![(1, 1), (1, 2)],
+                Some(settled.clone())
+            )
             .await
             .unwrap());
         assert_eq!(
@@ -14496,7 +14955,12 @@ mod tests {
         };
         store.put_torrent("set".into(), set.clone()).await.unwrap();
         assert!(store
-            .settle_fetched("set".into(), vec![(9, 9)], Some(settled.clone()))
+            .settle_fetched(
+                "set".into(),
+                (MediaKind::Movie, 165),
+                vec![(9, 9)],
+                Some(settled.clone())
+            )
             .await
             .unwrap());
         assert_eq!(
@@ -14518,7 +14982,12 @@ mod tests {
         // Removed between `observe`'s read and its write: nothing comes back.
         store.remove_owned("pack".into()).await.unwrap();
         assert!(!store
-            .settle_fetched("pack".into(), vec![(1, 1)], Some(settled.clone()))
+            .settle_fetched(
+                "pack".into(),
+                (MediaKind::Series, 1396),
+                vec![(1, 1)],
+                Some(settled.clone())
+            )
             .await
             .unwrap());
         assert_eq!(store.get_torrent("pack".into()).await, None);
@@ -14533,7 +15002,12 @@ mod tests {
             .await
             .unwrap();
         assert!(!store
-            .settle_fetched("shown".into(), vec![], Some(settled))
+            .settle_fetched(
+                "shown".into(),
+                (MediaKind::Movie, 165),
+                vec![],
+                Some(settled)
+            )
             .await
             .unwrap());
         assert_eq!(store.get_torrent("shown".into()).await, Some(shown));
@@ -14582,7 +15056,7 @@ mod tests {
         ] {
             store.put_owned(hash.into(), film(stored)).await.unwrap();
             assert!(store
-                .settle_fetched(hash.into(), vec![], handed)
+                .settle_fetched(hash.into(), (MediaKind::Movie, 37724), vec![], handed)
                 .await
                 .unwrap());
             assert_eq!(
@@ -14624,10 +15098,41 @@ mod tests {
         };
         store.put_torrent("set".into(), set.clone()).await.unwrap();
         assert!(!store
-            .settle_fetched("set".into(), vec![], Some(unsettled.clone()))
+            .settle_fetched(
+                "set".into(),
+                (MediaKind::Movie, 165),
+                vec![],
+                Some(unsettled.clone())
+            )
             .await
             .unwrap());
         assert_eq!(store.get_torrent("set".into()).await, Some(set));
+    }
+
+    /// `settle_fetched` never settles a record that no longer holds the title it was checked for,
+    /// as a correction made while `observe` probed can leave a re-added copy: added directly,
+    /// fetched for nothing, and holding another film. It is left as it is and answers `false`.
+    #[tokio::test]
+    async fn settle_fetched_leaves_a_record_that_no_longer_holds_the_title_it_was_checked_for() {
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        let store = Store::in_memory();
+        let corrected = TorrentRecord {
+            status: OwnedStatus::Pending,
+            re_added: Some(OwnedStatus::Verified),
+            ..added_directly(
+                vec![film(206647, "Spectre", "2015")],
+                vec![film_file("Skyfall.mkv", 9 * GB, 206647)],
+            )
+        };
+        store
+            .put_torrent("hcor".into(), corrected.clone())
+            .await
+            .unwrap();
+        assert!(!store
+            .settle_fetched("hcor".into(), (MediaKind::Movie, 37724), vec![], None)
+            .await
+            .unwrap());
+        assert_eq!(store.get_torrent("hcor".into()).await, Some(corrected));
     }
 
     /// `settle_unchecked` settles a torrent DMM did not fetch for a title with no copy to check (a

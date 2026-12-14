@@ -9,6 +9,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::acquire::FEATURE_MIN_BYTES;
+use crate::corrections::{by_listed_path, AllCorrections, Correction};
 use crate::placing::names_the_film;
 use crate::scraper::MediaKind;
 use crate::store::ListSnapshot;
@@ -144,18 +145,20 @@ pub struct ListRemoval {
 /// when it holds a title in `due` and no title in `kept`, and its files have been read or its
 /// torrent is not in `present` (the lowercased hashes of the provider listing). A torrent in the
 /// account whose files are unread is left alone. A record that is only shown is never named, and
-/// nor is a set DMM could not split ([`is_unsplit_set`], ruling 23 of the plan), whatever is due
-/// and whether or not `present` holds it: the account mirror forgets the record of a torrent added
-/// directly that two listings in a row lack (`tasks::reap_absent_mirror_owned`).
+/// nor is a set DMM could not split ([`is_unsplit_set`], ruling 23 of the plan, read with the
+/// release's `corrections`), whatever is due and whether or not `present` holds it: the account
+/// mirror forgets the record of a torrent added directly that two listings in a row lack
+/// (`tasks::reap_absent_mirror_owned`).
 pub fn list_rule_removals(
     records: &[(String, TorrentRecord)],
     kept: &HashSet<TitleKey>,
     due: &HashSet<TitleKey>,
     present: &HashSet<String>,
+    corrections: &AllCorrections,
 ) -> Vec<ListRemoval> {
     records
         .iter()
-        .filter(|(_, rec)| rec.counts() && !is_unsplit_set(rec))
+        .filter(|(hash, rec)| rec.counts() && !is_unsplit_set(rec, corrections.of(hash)))
         .filter_map(|(hash, rec)| {
             let titles = rec.title_keys();
             if titles.iter().any(|t| kept.contains(t)) {
@@ -187,9 +190,31 @@ pub fn list_rule_removals(
 /// ([`list_rule_removals`]), unless it is also a set DMM could not split. By ruling 23 of the
 /// plan, when it is a set DMM could not split ([`is_unsplit_set`]), which the list rule never
 /// removes either. A torrent in both is never removed by the list rule. A torrent DMM fetched is
-/// never protected.
-pub fn protected(rec: &TorrentRecord) -> bool {
-    (rec.origin == Origin::AddedDirectly && rec.holds_unplaced_file()) || is_unsplit_set(rec)
+/// never protected. A file a person placed ([`placed_by_a_person`], from `corrections`, the
+/// release's corrections) is not one DMM could not place, wherever they placed it, so a corrected
+/// copy takes part in the removals like any other (rule 19 of the re-match design). With no
+/// corrections, as for a release whose row does not decode, every file counts (ruling 9).
+pub fn protected(rec: &TorrentRecord, corrections: &[Correction]) -> bool {
+    (rec.origin == Origin::AddedDirectly
+        && rec.holds_unplaced_file(&placed_by_a_person(rec, corrections)))
+        || is_unsplit_set(rec, corrections)
+}
+
+/// The paths of the record's files a person placed: those its release's `corrections` name,
+/// paired with the record's files as a listing's files are (`corrections::by_listed_path`, ruling 4
+/// of the re-match plan). None while its files are unread.
+pub(crate) fn placed_by_a_person(
+    rec: &TorrentRecord,
+    corrections: &[Correction],
+) -> HashSet<String> {
+    match &rec.files {
+        Files::Read(files) if !corrections.is_empty() => {
+            by_listed_path(corrections, &crate::correcting::listing_of_files(files))
+                .into_keys()
+                .collect()
+        }
+        _ => HashSet::new(),
+    }
 }
 
 /// Ruling 23 of the plan: whether the torrent is a set DMM could not split. It was added
@@ -200,13 +225,15 @@ pub fn protected(rec: &TorrentRecord) -> bool {
 /// titles apart, so a hand-added torrent of several films whose names give no year, or of an
 /// undated film and a smaller dated one, is read as one film with the others beside it. A second
 /// cut named with the film's title and year is the film itself, and rule 31 lets its torrent go. A
-/// torrent DMM fetched is never one.
-pub fn is_unsplit_set(rec: &TorrentRecord) -> bool {
+/// torrent DMM fetched is never one. A file a person placed ([`placed_by_a_person`], from
+/// `corrections`) is not such a copy of nothing: a person said what it is.
+pub fn is_unsplit_set(rec: &TorrentRecord, corrections: &[Correction]) -> bool {
     let (Origin::AddedDirectly, [film], Files::Read(files)) =
         (rec.origin, rec.titles.as_slice(), &rec.files)
     else {
         return false;
     };
+    let by_a_person = placed_by_a_person(rec, corrections);
     let the_films_copy = Placement::Film {
         tmdb_id: film.tmdb_id,
     };
@@ -222,6 +249,7 @@ pub fn is_unsplit_set(rec: &TorrentRecord) -> bool {
         && files.iter().any(|f| {
             f.bytes >= FEATURE_MIN_BYTES
                 && a_copy_of_nothing(&f.placement)
+                && !by_a_person.contains(&f.path)
                 && !names_the_film(&f.path, &film.title, film.year.as_deref())
         })
 }
@@ -296,8 +324,12 @@ struct HeldTitles {
 
 impl TorrentsByTitle {
     /// The counting records of `records` whose torrent is in `present`, the lowercased hashes of
-    /// the provider listing.
-    pub fn new(records: &[(String, TorrentRecord)], present: &HashSet<String>) -> Self {
+    /// the provider listing, each read with its release's `corrections`.
+    pub fn new(
+        records: &[(String, TorrentRecord)],
+        present: &HashSet<String>,
+        corrections: &AllCorrections,
+    ) -> Self {
         let mut in_account: Vec<(String, &TorrentRecord)> = records
             .iter()
             .filter(|(_, rec)| rec.counts())
@@ -307,7 +339,7 @@ impl TorrentsByTitle {
         in_account.sort_by(|a, b| a.0.cmp(&b.0));
         let torrents: Vec<HeldTitles> = in_account
             .into_iter()
-            .map(|(_, rec)| {
+            .map(|(hash, rec)| {
                 let titles: BTreeSet<TitleKey> = rec.title_keys().into_iter().collect();
                 let all_films = titles
                     .iter()
@@ -315,7 +347,7 @@ impl TorrentsByTitle {
                 HeldTitles {
                     titles,
                     all_films,
-                    unsplit: is_unsplit_set(rec),
+                    unsplit: is_unsplit_set(rec, corrections.of(&hash)),
                 }
             })
             .collect();
@@ -420,6 +452,31 @@ mod tests {
     const BREAKING_BAD: u64 = 1396;
     const TOY_STORY_3: u64 = 10193;
     const GB: u64 = 1_000_000_000;
+
+    /// [`super::protected`] of a release no person corrected.
+    fn protected(rec: &TorrentRecord) -> bool {
+        super::protected(rec, &[])
+    }
+
+    /// [`super::is_unsplit_set`] of a release no person corrected.
+    fn is_unsplit_set(rec: &TorrentRecord) -> bool {
+        super::is_unsplit_set(rec, &[])
+    }
+
+    /// [`super::list_rule_removals`] over releases no person corrected.
+    fn list_rule_removals(
+        records: &[(String, TorrentRecord)],
+        kept: &HashSet<TitleKey>,
+        due: &HashSet<TitleKey>,
+        present: &HashSet<String>,
+    ) -> Vec<ListRemoval> {
+        super::list_rule_removals(records, kept, due, present, &AllCorrections::default())
+    }
+
+    /// [`TorrentsByTitle::new`] over releases no person corrected.
+    fn by_title(records: &[(String, TorrentRecord)], present: &HashSet<String>) -> TorrentsByTitle {
+        TorrentsByTitle::new(records, present, &AllCorrections::default())
+    }
 
     fn skyfall() -> HeldTitle {
         film(SKYFALL, "Skyfall", "2012")
@@ -676,7 +733,7 @@ mod tests {
         present: &HashSet<String>,
     ) -> Option<StaysWith> {
         let kept = kept.iter().map(|key| (key.clone(), None)).collect();
-        stays_with(key, &TorrentsByTitle::new(records, present), &kept, 0)
+        stays_with(key, &by_title(records, present), &kept, 0)
     }
 
     /// Rule 57: a title nobody keeps stays with a torrent in the account that holds it and a kept
@@ -933,7 +990,7 @@ mod tests {
             ("a-set", set(Origin::Fetched, vec![a.clone(), c.clone()])),
             ("b-set", set(Origin::Fetched, vec![b.clone(), c.clone()])),
         ]);
-        let torrents = TorrentsByTitle::new(&records, &hashes(&["a-set", "b-set"]));
+        let torrents = by_title(&records, &hashes(&["a-set", "b-set"]));
         let named = |kept: &HashMap<TitleKey, Option<u64>>| {
             stays_with(&movie(QUANTUM), &torrents, kept, 1_000).and_then(|set| set.named)
         };
@@ -969,7 +1026,7 @@ mod tests {
             "set",
             set(Origin::AddedDirectly, vec![skyfall(), quantum()]),
         )]);
-        let torrents = TorrentsByTitle::new(&records, &hashes(&["set"]));
+        let torrents = by_title(&records, &hashes(&["set"]));
         let kept = HashMap::from([(movie(SKYFALL), Some(2_000)), (movie(QUANTUM), Some(3_000))]);
         assert_eq!(
             stays_with(&movie(SKYFALL), &torrents, &kept, 2_000).and_then(|set| set.named),
@@ -1007,7 +1064,7 @@ mod tests {
                     ..set(Origin::Fetched, vec![skyfall(), quantum()])
                 },
             )]);
-            let torrents = TorrentsByTitle::new(&records, &hashes(&["set"]));
+            let torrents = by_title(&records, &hashes(&["set"]));
             assert_eq!(
                 stays_with(&movie(QUANTUM), &torrents, &listed, 0).and_then(|set| set.named),
                 Some(movie(SKYFALL)),
@@ -1404,6 +1461,67 @@ mod tests {
         )));
     }
 
+    /// Skyfall added directly, with a making-of of `bytes` that a person set to "Not a film or
+    /// an episode", and that correction.
+    fn with_a_making_of_set_to_nothing(bytes: u64) -> (TorrentRecord, Vec<Correction>) {
+        use crate::torrents::fixtures::unplaced;
+        const MAKING_OF: &str = "Skyfall.Behind.The.Scenes.mkv";
+        let rec = added_directly(
+            vec![skyfall()],
+            vec![
+                film_file("Skyfall.2012.mkv", 8 * GB, SKYFALL),
+                unplaced(MAKING_OF, bytes),
+            ],
+        );
+        let correction = crate::corrections::fixtures::correction(
+            MAKING_OF,
+            bytes,
+            Placement::Film { tmdb_id: SKYFALL },
+            Placement::Nothing { beside: None },
+        );
+        (rec, vec![correction])
+    }
+
+    /// Rule 19 of the re-match design: a file a person set to nothing is not one DMM could not
+    /// place. A copy of one film with a 1.4 GB making-of set to nothing is no set DMM could not
+    /// split, and one with a 300 MB featurette set to nothing holds no unplaced file, so neither
+    /// is protected. With no correction read, as for a row that does not decode (ruling 9), both
+    /// stay protected.
+    #[test]
+    fn a_file_a_person_set_to_nothing_protects_nothing() {
+        for bytes in [1_400_000_000, 300_000_000] {
+            let (rec, corrections) = with_a_making_of_set_to_nothing(bytes);
+            assert!(!super::protected(&rec, &corrections), "{bytes}");
+            assert!(!super::is_unsplit_set(&rec, &corrections), "{bytes}");
+            assert!(protected(&rec), "{bytes}: uncorrected");
+        }
+    }
+
+    /// Rule 19 of the re-match design: the list rule removes a copy whose 1.4 GB making-of a person
+    /// set to nothing once its film is due, as it removes any copy of one film, and a page asked
+    /// why the film stays finds no set that keeps it.
+    #[test]
+    fn the_list_rule_removes_a_copy_whose_large_extra_a_person_set_to_nothing() {
+        let (rec, corrections) = with_a_making_of_set_to_nothing(1_400_000_000);
+        let held = records(vec![("copy", rec)]);
+        let corrected = AllCorrections {
+            by_hash: [("copy".to_string(), corrections)].into(),
+            ..AllCorrections::default()
+        };
+        let due = keys(&[movie(SKYFALL)]);
+        assert_eq!(
+            super::list_rule_removals(&held, &HashSet::new(), &due, &hashes(&["copy"]), &corrected),
+            vec![removal("copy", true, &[movie(SKYFALL)])]
+        );
+        let torrents = TorrentsByTitle::new(&held, &hashes(&["copy"]), &corrected);
+        assert!(!stays_in_an_unsplit_set(
+            &movie(SKYFALL),
+            &torrents,
+            &HashMap::new(),
+            0
+        ));
+    }
+
     /// Ruling 23: the list rule never removes a set DMM could not split. Its film is due, nothing it
     /// holds is kept and its files are read, and it stays, while a plain torrent of one film in the
     /// same state goes. It stays once the listing no longer shows it too: the account mirror
@@ -1443,7 +1561,7 @@ mod tests {
             ("set", read_as_one_film(skyfall(), FEATURE_MIN_BYTES)),
             ("single", single(Origin::AddedDirectly, quantum())),
         ]);
-        let torrents = TorrentsByTitle::new(&records, &hashes(&["set", "single"]));
+        let torrents = by_title(&records, &hashes(&["set", "single"]));
         let nothing_kept = HashMap::new();
         assert!(stays_in_an_unsplit_set(
             &movie(SKYFALL),
@@ -1473,7 +1591,7 @@ mod tests {
             &waiting,
             1_000
         ));
-        let gone = TorrentsByTitle::new(&records, &hashes(&["single"]));
+        let gone = by_title(&records, &hashes(&["single"]));
         assert!(!stays_in_an_unsplit_set(
             &movie(SKYFALL),
             &gone,

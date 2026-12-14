@@ -10,6 +10,7 @@ After a move to another server, or a link on a server other than the one a user'
 The writes need Jellyfin 10.9 or later (`jellyfin_client::WRITES_FROM`, `jellyfin_client.md`), and the Settings page refuses a move to an older server (`ui.md`).
 `write_outstanding` is the only caller of `JellyfinClient::mark_played` and `JellyfinClient::set_resume`, and it never marks an item unplayed or deletes anything on the server.
 It sends no read of its own, and nothing with no server named in the record or for a user with nothing unwritten for that server (`Store::unwritten_items`).
+When the user's stored watch state cannot be read it sends nothing for that user in that run, and says so at warn.
 A user the run did not read (the read failed, the run stopped for a waiting move, or no full read was due) gets no writing in that run (`the_writing_reads_nothing_of_its_own_over_whole_runs_of_the_job`).
 
 For each unwritten item the reading holds, the stored state and the server's come to their merge (`watch_state::merged`, rule 42), the server's reports folded and timed as the sync folds and times them (`updates_for`, with the run's time for an undated change).

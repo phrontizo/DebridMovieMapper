@@ -1426,10 +1426,14 @@ impl PrunePlan {
         }
     }
 
-    /// The hashes to prune, given the provider `listing` fetched for this swap. Called inside
+    /// The torrents to prune, given the provider `listing` fetched for this swap. Called inside
     /// [`apply_upgrade`]'s hold of `AppState::redundant_removal`, so everything it judges on, the
     /// records and, for a pack, its slots and the show's other copies, is read under the lock.
-    async fn resolve(&self, app: &AppState, listing: &[crate::rd_client::Torrent]) -> Vec<String> {
+    async fn resolve(
+        &self,
+        app: &AppState,
+        listing: &[crate::rd_client::Torrent],
+    ) -> Vec<Prunable> {
         match self {
             PrunePlan::Replaced(r) => {
                 prunable_after_swap(
@@ -1528,9 +1532,12 @@ struct ReplacedPrune {
 /// A torrent serves only as dedup counts it ([`crate::tasks::serving_torrents`]): listed
 /// `downloaded` in the swap's `listing`, not hidden by the instant repair, with a cached file list
 /// that shows a video; with an empty `listing` none does, while the carve-out still reads the
-/// cached lists. The records and the lists are read afresh, so a title listed while the pass
-/// ran counts. When the records or the lists cannot be read, nothing is pruned. `asked` says
-/// whether a swap asks, or a visit before it stages a candidate; only the log lines differ.
+/// cached lists. A release whose corrections row does not decode serves nothing either, and a
+/// file a person placed does not protect its torrent ([`crate::keeping::protected`]). The records,
+/// the lists and the corrections are read afresh, so a title listed while the pass ran counts.
+/// When the records, the lists or the corrections cannot be read, nothing is pruned. `asked` says
+/// whether a swap asks, or a visit before it stages a candidate; only the log lines differ. Each
+/// torrent to prune comes with its record and corrections row as read here ([`Prunable`]).
 async fn prunable_after_swap(
     app: &AppState,
     config: &crate::config::Config,
@@ -1538,7 +1545,7 @@ async fn prunable_after_swap(
     replaced: &[String],
     listing: &[crate::rd_client::Torrent],
     asked: Asked,
-) -> Vec<String> {
+) -> Vec<Prunable> {
     if replaced.is_empty() {
         return Vec::new();
     }
@@ -1547,6 +1554,9 @@ async fn prunable_after_swap(
         Asked::AtTheSwap => "pruning nothing",
         Asked::BeforeStaging => "every torrent a swap would replace counts as staying",
     };
+    // Read before the records: a correction written after this puts off the prune's deletes
+    // (ruling 25, `Store::claim_for_removal`).
+    let written = app.store.corrections_written();
     let records = match app.store.try_all_torrents().await {
         Ok(records) => records,
         Err(e) => {
@@ -1558,6 +1568,16 @@ async fn prunable_after_swap(
         Ok(lists) => lists,
         Err(e) => {
             warn!("upgrade: {media_type:?} tmdb {tmdb_id} the lists could not be read ({e}); {nothing_pruned}");
+            return Vec::new();
+        }
+    };
+    // What a person said of each release's files: a file a person placed protects nothing (rule 19
+    // of the re-match design), and a release whose row does not decode serves nothing (ruling 10),
+    // as dedup reads them. Without them neither can be told, so nothing is pruned.
+    let corrections = match app.store.try_all_corrections().await {
+        Ok(corrections) => corrections,
+        Err(e) => {
+            warn!("upgrade: {media_type:?} tmdb {tmdb_id} the corrections could not be read ({e}); {nothing_pruned}");
             return Vec::new();
         }
     };
@@ -1584,7 +1604,8 @@ async fn prunable_after_swap(
             std::collections::HashMap::new()
         }
     };
-    let serving = crate::tasks::serving_torrents(listing, &hidden, infos.values());
+    let mut serving = crate::tasks::serving_torrents(listing, &hidden, infos.values());
+    serving.retain(|hash, _| !corrections.unreadable.contains(hash));
     let without: std::collections::HashSet<String> =
         replaced.iter().map(|h| h.to_ascii_lowercase()).collect();
     let needed = crate::tasks::needed_torrents(
@@ -1611,7 +1632,7 @@ async fn prunable_after_swap(
             let rec = by_hash.get(&lc);
             let why = if needed.contains(&lc) {
                 Some("another title it holds needs it")
-            } else if rec.is_some_and(|rec| crate::keeping::protected(rec)) {
+            } else if rec.is_some_and(|rec| crate::keeping::protected(rec, corrections.of(&lc))) {
                 Some("added directly with a file DMM could not place, or a set DMM could not split")
             } else if rec.is_some_and(|rec| {
                 rec.origin == Origin::AddedDirectly
@@ -1633,8 +1654,19 @@ async fn prunable_after_swap(
             }
             why.is_none()
         })
-        .cloned()
+        .map(|h| Prunable {
+            hash: h.clone(),
+            judged: crate::store::Judged::of(h, &records, &corrections, written),
+        })
         .collect()
+}
+
+/// A torrent [`prunable_after_swap`] lets go, with what it was judged by: its record and its
+/// corrections row as read then, which the prune checks again right before its delete
+/// ([`prune_behind_staged`]).
+struct Prunable {
+    hash: String,
+    judged: crate::store::Judged,
 }
 
 /// Who asks [`prunable_after_swap`], which its log lines say: a swap, of the torrents it has just
@@ -1686,7 +1718,7 @@ async fn kept_after_swap(
     let mut ranks: Vec<Option<release::QualityRank>> = vec![None; copies.len()];
     for hash in replaced
         .iter()
-        .filter(|h| !pruned.iter().any(|p| p.eq_ignore_ascii_case(h)))
+        .filter(|h| !pruned.iter().any(|p| p.hash.eq_ignore_ascii_case(h)))
     {
         let Some(rec) = app.store.get_torrent(hash.clone()).await else {
             continue;
@@ -1981,7 +2013,9 @@ fn any_listed(hashes: &[String], listing: &[crate::rd_client::Torrent]) -> bool 
 /// the staged copy itself. A concurrent removal of it (dedup's fresh-title skip is bounded only by
 /// `UPGRADE_IDLE_SECS`, which a slow swap can outlast) would otherwise leave the title with neither
 /// copy. Returns `false`, with nothing pruned, when the staged record does not stand; the caller
-/// then defers.
+/// then defers. Nor is a copy pruned whose record or corrections row changed since rule 40 judged
+/// it: each is checked again and held right before its delete (`Store::claim_for_removal`), so a
+/// correction made meanwhile stands.
 ///
 /// `adopted` holds `(hash, torrent id)` of copies adopted earlier in the same show visit
 /// ([`ShowEpisodePass::adopted`]): one the listing doesn't show yet is deleted by that id
@@ -1989,21 +2023,39 @@ fn any_listed(hashes: &[String], listing: &[crate::rd_client::Torrent]) -> bool 
 async fn prune_behind_staged(
     app: &AppState,
     staged_hash: &str,
-    superseded: &[String],
+    superseded: &[Prunable],
     listing: &[crate::rd_client::Torrent],
     adopted: &[(String, String)],
 ) -> bool {
     if !staged_copy_stands(app, staged_hash).await {
         return false;
     }
-    for old in superseded {
-        if !old.eq_ignore_ascii_case(staged_hash) {
-            let added_id = adopted
-                .iter()
-                .find(|(h, _)| h.eq_ignore_ascii_case(old))
-                .map(|(_, id)| id.as_str());
-            prune_owned_hash_in(app, old, listing, added_id).await;
+    for Prunable { hash: old, judged } in superseded {
+        if old.eq_ignore_ascii_case(staged_hash) {
+            continue;
         }
+        let _claim = match app.store.claim_for_removal(old, judged).await {
+            Ok(Some(claim)) => claim,
+            Ok(None) => {
+                info!(
+                    "upgrade: {} changed since the swap judged it; not pruning it",
+                    old.get(..8).unwrap_or(old)
+                );
+                continue;
+            }
+            Err(e) => {
+                warn!(
+                    "upgrade: {} could not be checked again before its prune ({e}); not pruning it",
+                    old.get(..8).unwrap_or(old)
+                );
+                continue;
+            }
+        };
+        let added_id = adopted
+            .iter()
+            .find(|(h, _)| h.eq_ignore_ascii_case(old))
+            .map(|(_, id)| id.as_str());
+        prune_owned_hash_in(app, old, listing, added_id).await;
     }
     true
 }
@@ -3251,6 +3303,12 @@ async fn stage_and_await_cached(
                 Some(file) => (vec![file.id], Some(file.path.clone())),
                 None => {
                     discard_staged(app, hash, &added.id).await;
+                    // A corrected release of several films with no file for this one is
+                    // remembered as a set, as an uncorrected one is (rule 33), so no later pass
+                    // adds it again.
+                    if !corrections.is_empty() && crate::acquire::count_feature_videos(&info) > 1 {
+                        app.engine.note_set(hash);
+                    }
                     return Err(UpgradeSkip::NoChange("no video file".into()));
                 }
             }
@@ -6873,6 +6931,106 @@ mod tests {
         assert!(store.get_owned("hold".into()).await.is_none());
     }
 
+    /// The torrents `hashes`, each judged by its record and corrections row as `store` holds them
+    /// now, as [`prunable_after_swap`] gives them.
+    async fn judged_now(store: &Store, hashes: &[&str]) -> Vec<Prunable> {
+        let written = store.corrections_written();
+        let records = store.try_all_torrents().await.unwrap();
+        let corrections = store.try_all_corrections().await.unwrap();
+        hashes
+            .iter()
+            .map(|h| Prunable {
+                hash: h.to_string(),
+                judged: crate::store::Judged::of(h, &records, &corrections, written),
+            })
+            .collect()
+    }
+
+    /// A copy a person corrected after rule 40 judged it is not pruned: the prune checks its record
+    /// and corrections row again right before the delete, and the correction stands.
+    #[tokio::test]
+    async fn the_prune_never_deletes_a_copy_corrected_after_it_was_judged() {
+        let (store, app, deleted) = swap_with_staged_record(true).await;
+        let listing = app.provider.get_torrents().await.unwrap();
+        let superseded = judged_now(&store, &["hold"]).await;
+        let before = store.get_torrent("hold".into()).await.unwrap();
+        let correction = crate::corrections::fixtures::correction(
+            "Film.1080p.mkv",
+            8_000_000_000,
+            crate::torrents::Placement::Film { tmdb_id: 27205 },
+            crate::torrents::Placement::Film { tmdb_id: 206647 },
+        );
+        let write = crate::store::CorrectionWrite {
+            copies: vec![crate::correcting::CopyChange {
+                hash: "hold".into(),
+                before: before.clone(),
+                after: before,
+                corrections: vec![correction.clone()],
+                corrections_before: vec![],
+                slots: vec![],
+            }],
+            lists: vec![],
+            plays: vec![],
+            now: 0,
+        };
+        assert!(store.apply_correction(write).await.unwrap());
+
+        assert!(prune_behind_staged(&app, "hnew", &superseded, &listing, &[]).await);
+        assert!(deleted.lock().unwrap().is_empty());
+        assert!(store.get_torrent("hold".into()).await.is_some());
+        assert_eq!(
+            store.corrections_of("hold".into()).await.unwrap(),
+            vec![correction]
+        );
+    }
+
+    /// Ruling 25, the other order: a prune of two superseded copies, during whose first delete an
+    /// admin corrects another copy, one the prune's judgement may rest on. The second superseded
+    /// copy is unchanged, but a correction was written during the prune, so it waits for the next
+    /// pass.
+    #[tokio::test]
+    async fn the_prune_deletes_nothing_more_once_a_correction_is_written_during_it() {
+        let (store, _, _) = swap_with_staged_record(true).await;
+        let hold = store.get_torrent("hold".into()).await.unwrap();
+        for hash in ["hold2", "other"] {
+            store.put_torrent(hash.into(), hold.clone()).await.unwrap();
+        }
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let listed = |id: &str, hash: &str| Torrent {
+            id: id.into(),
+            hash: hash.into(),
+            status: "downloaded".into(),
+            ..Default::default()
+        };
+        let provider = Arc::new(crate::tasks::test_support::CorrectedAtTheFirstDelete {
+            inner: MockProvider {
+                torrents: vec![
+                    listed("told", "hold"),
+                    listed("told2", "hold2"),
+                    listed("tother", "other"),
+                    listed("tnew", "hnew"),
+                ],
+                deleted: deleted.clone(),
+                ..Default::default()
+            },
+            store: store.clone(),
+            hashes: vec!["other"],
+            applied: std::sync::Mutex::new(Vec::new()),
+        });
+        let scraper: Arc<dyn Scraper> = Arc::new(MockScraper::default());
+        let app = app_with(scraper, provider.clone(), store.clone());
+        let listing = app.provider.get_torrents().await.unwrap();
+        let superseded = judged_now(&store, &["hold", "hold2"]).await;
+
+        assert!(prune_behind_staged(&app, "hnew", &superseded, &listing, &[]).await);
+        assert_eq!(
+            *provider.applied.lock().unwrap(),
+            [("other".to_string(), true)]
+        );
+        assert_eq!(*deleted.lock().unwrap(), vec!["told".to_string()]);
+        assert!(store.get_torrent("hold2".into()).await.is_some());
+    }
+
     /// [`prune_behind_staged`], which consolidation prunes the scattered singles through as well:
     /// with the staged pack's record gone nothing is pruned; with it owned every superseded copy is,
     /// and never the staged copy itself.
@@ -6880,12 +7038,13 @@ mod tests {
     async fn prune_behind_staged_prunes_only_while_the_staged_copy_is_owned() {
         let (store, app, deleted) = swap_with_staged_record(false).await;
         let listing = app.provider.get_torrents().await.unwrap();
-        let superseded = vec!["hold".to_string(), "hnew".to_string()];
+        let superseded = judged_now(&store, &["hold", "hnew"]).await;
         assert!(!prune_behind_staged(&app, "hnew", &superseded, &listing, &[]).await);
         assert!(deleted.lock().unwrap().is_empty());
         assert!(store.get_owned("hold".into()).await.is_some());
 
         let (store, app, deleted) = swap_with_staged_record(true).await;
+        let superseded = judged_now(&store, &["hold", "hnew"]).await;
         assert!(prune_behind_staged(&app, "HNEW", &superseded, &listing, &[]).await);
         assert_eq!(*deleted.lock().unwrap(), vec!["told".to_string()]);
         assert!(store.get_owned("hold".into()).await.is_none());
@@ -6929,7 +7088,7 @@ mod tests {
                 .await
                 .unwrap();
             let listing = app.provider.get_torrents().await.unwrap();
-            let superseded = vec!["hold".to_string()];
+            let superseded = judged_now(&store, &["hold"]).await;
             assert!(
                 !prune_behind_staged(&app, "hnew", &superseded, &listing, &[]).await,
                 "{case}"
@@ -6963,7 +7122,8 @@ mod tests {
         };
         store.put_torrent("hnew".into(), as_a_set).await.unwrap();
         let listing = app.provider.get_torrents().await.unwrap();
-        assert!(prune_behind_staged(&app, "hnew", &["hold".to_string()], &listing, &[]).await);
+        let superseded = judged_now(&store, &["hold"]).await;
+        assert!(prune_behind_staged(&app, "hnew", &superseded, &listing, &[]).await);
         assert_eq!(*deleted.lock().unwrap(), vec!["told".to_string()]);
     }
 
@@ -6987,7 +7147,7 @@ mod tests {
                 ..Default::default()
             });
             let app = app_with(Arc::new(MockScraper::default()), provider, store.clone());
-            let superseded = vec!["hy1".to_string(), "hgone".to_string()];
+            let superseded = judged_now(&store, &["hy1", "hgone"]).await;
             let adopted = vec![("HY1".to_string(), "tadd".to_string())];
             assert!(prune_behind_staged(&app, "hpack", &superseded, &[], &adopted).await);
             assert_eq!(*deleted.lock().unwrap(), vec!["tadd".to_string()]);
@@ -9167,6 +9327,46 @@ mod tests {
         assert!(deleted.lock().unwrap().is_empty(), "nothing is deleted");
     }
 
+    /// Rule 19 of the re-match design with rule 40: a hand-added copy of the film whose 1.4 GB
+    /// making-of a person set to "Not a film or an episode" is no set DMM could not split and holds
+    /// no file DMM could not place, so when an upgrade replaces its film's copy it goes, as a plain
+    /// copy would.
+    #[tokio::test]
+    async fn after_a_swap_a_copy_whose_large_extra_a_person_set_to_nothing_goes() {
+        use crate::torrents::Placement;
+        const MAKING_OF: &str = "Copy/Making.Of.mkv";
+        let store = mem_store().await;
+        let copy = crate::torrents::fixtures::added_directly(
+            vec![held_film(SET_FILM, "M")],
+            vec![
+                film_file_of("Copy/M.mkv", SET_FILM, q1080_web_scored(10)),
+                crate::torrents::fixtures::unplaced(MAKING_OF, 1_400_000_000),
+            ],
+        );
+        store
+            .put_corrections(
+                "hcorrected".into(),
+                vec![crate::corrections::fixtures::correction(
+                    MAKING_OF,
+                    1_400_000_000,
+                    Placement::Film { tmdb_id: SET_FILM },
+                    Placement::Nothing { beside: None },
+                )],
+            )
+            .await
+            .unwrap();
+        let (app, _, deleted) = pass_over(&store, vec![("hcorrected", copy)]).await;
+
+        run_upgrade_once(&app).await;
+
+        assert_eq!(set_film_slot(&store).await, "hnew", "the slot moves");
+        assert!(store.get_torrent("hcorrected".into()).await.is_none());
+        assert!(deleted
+            .lock()
+            .unwrap()
+            .contains(&"t-hcorrected".to_string()));
+    }
+
     /// The file list of the downloaded torrent `id` (hash `hash`) holding `paths`, each 8 GB and
     /// selected.
     fn listed_files(id: &str, hash: &str, paths: &[&str]) -> TorrentInfo {
@@ -9713,6 +9913,37 @@ mod tests {
             "the set stays"
         );
         assert!(!deleted.lock().unwrap().contains(&"t-hset".to_string()));
+    }
+
+    /// Ruling 10 with rule 40, as dedup reads it: the library serves no copy of a release whose
+    /// corrections row does not decode, so a set stays after its film's swap while the only other
+    /// copy of a kept film it holds is in such a release. With the row readable the set goes.
+    #[tokio::test]
+    async fn a_replaced_set_stays_while_the_other_copy_of_its_kept_film_has_an_unreadable_row() {
+        for unreadable in [true, false] {
+            let store = mem_store().await;
+            if unreadable {
+                store.put_raw_row("corrections", "hother", b"not a correction");
+            }
+            let (app, _, deleted) = set_beside_another_copy_of_its_kept_film(
+                &store,
+                vec![feature_file(0, "N.2021.1080p.BluRay.REMUX.mkv")],
+            )
+            .await;
+
+            run_upgrade_once(&app).await;
+
+            assert_eq!(set_film_slot(&store).await, "hnew", "{unreadable}");
+            assert_eq!(
+                store.get_torrent("hset".into()).await.is_some(),
+                unreadable,
+                "the set stays only while the other copy's row does not decode"
+            );
+            assert_eq!(
+                deleted.lock().unwrap().contains(&"t-hset".to_string()),
+                !unreadable
+            );
+        }
     }
 
     /// Ruling 9 (ruling 26): a copy the pass prunes after a swap gets a removal mark that the scan's
@@ -16628,7 +16859,10 @@ mod tests {
                 config: app.config.get(),
             })
             .resolve(&app, &[])
-            .await,
+            .await
+            .into_iter()
+            .map(|p| p.hash)
+            .collect::<Vec<_>>(),
             vec!["x".to_string()],
             "a replaced torrent no record keeps is pruned, whatever the listing"
         );
@@ -23144,6 +23378,89 @@ mod tests {
                 .await
                 .map(|s| (s.hash, s.file_path)),
             Some(("hnew".to_string(), REMUX.to_string()))
+        );
+    }
+
+    /// A staged release of two feature-length films whose corrections place each on another film
+    /// has no file to check for the film. It is deleted again and remembered as a set, so the next
+    /// pass does not add it again.
+    #[tokio::test]
+    async fn a_corrected_set_with_no_file_for_the_film_is_remembered_and_not_added_again() {
+        const OTHER: &str = "Other.Film.2019.2160p.mkv";
+        const ANOTHER: &str = "Another.Film.2018.1080p.mkv";
+        let store = mem_store().await;
+        let hold = hold_the_film(&store).await;
+        let film = |tmdb_id| crate::torrents::Placement::Film { tmdb_id };
+        store
+            .put_corrections(
+                "hnew".into(),
+                vec![
+                    crate::corrections::fixtures::correction(
+                        OTHER,
+                        40_000_000_000,
+                        film(4240),
+                        film(4241),
+                    ),
+                    crate::corrections::fixtures::correction(
+                        ANOTHER,
+                        30_000_000_000,
+                        film(4242),
+                        film(4243),
+                    ),
+                ],
+            )
+            .await
+            .unwrap();
+        let mut info = remux_info();
+        info.files = vec![
+            TorrentFile {
+                id: 1,
+                path: OTHER.into(),
+                bytes: 40_000_000_000,
+                selected: 1,
+            },
+            TorrentFile {
+                id: 2,
+                path: ANOTHER.into(),
+                bytes: 30_000_000_000,
+                selected: 1,
+            },
+        ];
+        info.links = vec!["https://cdn/other".into(), "https://cdn/another".into()];
+        let added = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            added: added.clone(),
+            ..staging_mock(vec![hold_torrent()], info)
+        });
+        let app = app_with_validator(
+            Arc::new(MockScraper {
+                candidates: vec![remux_candidate()],
+                ..Default::default()
+            }),
+            provider,
+            store.clone(),
+            passing_prober(),
+            Arc::new(FixedValidator(TitleCheck::Match)),
+        );
+        for pass in 0..2 {
+            let res = try_upgrade_movie(
+                &UpgradePass::new(&app),
+                27205,
+                &["hold".to_string()],
+                &hold,
+                Duration::from_secs(0),
+            )
+            .await;
+            assert!(
+                matches!(res, Err(UpgradeSkip::NoChange(_))),
+                "{pass}: {res:?}"
+            );
+        }
+        assert_eq!(*added.lock().unwrap(), vec!["hnew".to_string()]);
+        assert!(app.engine.is_known_set("hnew"));
+        assert_eq!(
+            store.get_selection(movie_slot(27205)).await.unwrap().hash,
+            "hold"
         );
     }
 

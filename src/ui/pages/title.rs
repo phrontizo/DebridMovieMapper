@@ -467,11 +467,9 @@ fn members_refusal_unsent(refused: Refused) -> &'static str {
         }
         Refused::NotAllowed => "This is not on your list, or you have not started it.",
         Refused::Unreadable => {
-            "Something DMM needs to read could not be read, so it cannot be changed now. Try again in a minute."
+            "Something DMM needs to read could not be read, so it cannot be changed now."
         }
-        Refused::StillChecking | Refused::NotReadYet | Refused::Changed => {
-            members_refusal(refused)
-        }
+        Refused::StillChecking | Refused::NotReadYet | Refused::Changed => members_refusal(refused),
         Refused::NoSuchEpisode
         | Refused::TmdbUnavailable
         | Refused::NothingToChange
@@ -488,7 +486,6 @@ static MEMBERS_WORDS: Words = Words {
     back: BACK_TO_TITLE,
     which: "it",
     class: "change-page",
-    told_to_viewer: true,
     asker: "A change of a title on a list",
     searcher: "The search of a change of a title on a list",
 };
@@ -641,6 +638,12 @@ impl<'a> Mine<'a> {
 async fn my_change_screen(mine: &Mine<'_>, form: &Form) -> Response<Body> {
     let steps = mine.steps(false);
     if let Err(refused) = mine.allowed(false).await {
+        return steps.refuse(refused);
+    }
+    // What `correcting` refuses before it asks TMDB, such as a title the library serves from no
+    // copy it can name (rulings 18 and 19), is said before the search.
+    let ctx = mine.ctx;
+    if let Err(refused) = correcting::names_a_copy(&ctx.app, &ctx.user, &mine.subject()).await {
         return steps.refuse(refused);
     }
     let Some(to) = form.get("to") else {
@@ -805,8 +808,9 @@ async fn started_screen(ctx: &Ctx, title: (MediaType, u64)) -> Response<Body> {
 }
 
 /// What the title's page says after the viewer's own change of it, drawn only while the store
-/// holds a correction the viewer made from this title, or from the episode the address names, to
-/// the title it names.
+/// holds a correction the viewer made to the title the address names: of those, one made from the
+/// episode the address names first, then the latest. A file corrected before keeps what DMM showed
+/// before its first correction (decision 4), so what it was is not tested otherwise.
 async fn my_change_notice(
     ctx: &Ctx,
     title: &(MediaType, u64),
@@ -832,23 +836,29 @@ async fn my_change_notice(
             .is_some_and(|t| t.kind == kind && t.tmdb_id == id)
     };
     let all = ctx.app.store.try_all_corrections().await.ok()?;
+    let from_the_item = |c: &crate::corrections::Correction| match item {
+        None => true,
+        Some(item) => matches!(
+            &c.was,
+            Placement::Episodes { tmdb_id, episodes } if *tmdb_id == title.1 && episodes.contains(&item)
+        ),
+    };
     let made = all
         .by_hash
         .values()
         .flatten()
         .filter(|c| c.by == ctx.user.id && is(&c.title, to_kind, to_id))
-        .filter(|c| is(&c.was_title, from.kind, from.tmdb_id))
-        .filter(|c| match item {
-            None => true,
-            Some(item) => matches!(
-                &c.was,
-                Placement::Episodes { tmdb_id, episodes } if *tmdb_id == title.1 && episodes.contains(&item)
-            ),
-        })
-        .max_by_key(|c| c.at)?;
+        .max_by_key(|c| (from_the_item(c), c.at))?;
     let mut names = copy::Names::default();
     names.add(made.title.iter().chain(&made.was_title));
-    let name = |t: TitleRef| names.of(t, &|_| None);
+    let page_name = ctx
+        .app
+        .store
+        .get_title(title.0.clone(), title.1)
+        .await
+        .and_then(|r| copy::record_name(&r));
+    let name_of = |key: &(MediaType, u64)| (key == title).then(|| page_name.clone()).flatten();
+    let name = |t: TitleRef| names.of(t, &name_of);
     let was = match item {
         None => name(from),
         Some(item) => format!("{} of {}", copy::code(item), name(from)),
@@ -3078,6 +3088,43 @@ mod tests {
             names_no_copy(&body);
         }
 
+        /// Rule 39: the notice follows a member's change of a file that had an earlier
+        /// correction, whose row keeps what DMM showed before the first (decision 4): here an
+        /// admin had said the film was Casino Royale, and Sam said it is Spectre.
+        #[tokio::test]
+        async fn a_change_of_a_file_corrected_before_has_its_notice() {
+            let r = rig().await;
+            let sam = r.users["Sam"].0.clone();
+            let mut made = crate::corrections::fixtures::correction(
+                FILM_FILE,
+                8 * GB,
+                Placement::Film { tmdb_id: 36557 },
+                Placement::Film { tmdb_id: 206647 },
+            );
+            made.was_title = Some(film(36557, "Casino Royale", "2006"));
+            made.title = Some(film(206647, "Spectre", "2015"));
+            made.by = sam.id.clone();
+            made.by_name = sam.name.clone();
+            r.store
+                .put_corrections(SKYFALL.into(), vec![made])
+                .await
+                .unwrap();
+            let (_, body) = r
+                .page_as("Sam", "/ui/title/m/37724?did=changed&to=m.206647")
+                .await;
+            assert!(
+                body.contains(
+                    r#"<p class="notice good" role="status">Changed: what DMM showed as Skyfall (2012) is now the film Spectre (2015).</p>"#
+                ),
+                "{body}"
+            );
+            // Not for another member, who made no correction.
+            let (_, body) = r
+                .page_as("Kim", "/ui/title/m/37724?did=changed&to=m.206647")
+                .await;
+            assert!(!body.contains("Changed:"), "{body}");
+        }
+
         /// Rule 29: a change posted by hand for a title the member does not list, has not
         /// started, or for an episode they have not started, answers 403 and changes nothing, and
         /// so does one asked of a film for an episode. Their screens are refused the same way.
@@ -3324,7 +3371,7 @@ mod tests {
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
             assert!(
                 body.contains(
-                    r#"<p class="problem" role="alert">Something DMM needs to read could not be read, so it cannot be changed now. Try again in a minute.</p>"#
+                    r#"<p class="problem" role="alert">Something DMM needs to read could not be read, so it cannot be changed now.</p>"#
                 ),
                 "{body}"
             );
@@ -3393,7 +3440,7 @@ mod tests {
                 plan.lists.retain(
                     |c| matches!(c, ListChange::Add(e) if ids.contains(&e.user_id.as_str())),
                 );
-                copy::sentences_for(&plan, &users, &|_| None, Some(&sam.id))
+                copy::sentences_for(&plan, &users, &HashMap::new(), &|_| None, Some(&sam.id))
             };
             let said = added_for(&[&sam.id]);
             assert!(
@@ -3434,7 +3481,8 @@ mod tests {
             second.from.2 = (1, 1);
             second.to.2 = (1, 6);
             episodes.plays.push(second);
-            let said = copy::sentences_for(&episodes, &users, &|_| None, Some(&sam.id));
+            let said =
+                copy::sentences_for(&episodes, &users, &HashMap::new(), &|_| None, Some(&sam.id));
             assert!(
                 said.contains(
                     &"Your plays of 2 episodes of Breaking Bad (2008) move to other episodes of it."
@@ -3447,22 +3495,29 @@ mod tests {
 
         /// Rulings 18 and 19: when the library serves the film from no copy DMM can name, or the
         /// tree is older than a correction, the member is told that DMM cannot tell which file
-        /// they watched and that an admin can correct it, with nothing that would send the change
-        /// again.
+        /// they watched and that an admin can correct it, from the first screen on, before any
+        /// search, with nothing that would send the change again.
         #[tokio::test]
         async fn a_film_the_library_serves_from_no_copy_it_can_name_says_an_admin_can_correct_it() {
             let r = rig().await;
             *r.app.vfs.write().await = crate::vfs::DebridVfs::new();
+            // The first screen says so before the search, and every later one.
+            for path in [
+                "/ui/title/m/37724/change",
+                "/ui/title/m/37724/change?to=m.206647",
+            ] {
+                let (_, body) = r.page_as("Sam", path).await;
+                assert!(
+                    body.contains(&format!(
+                        r#"<p class="problem" role="alert">{NO_SUCH_COPY_LOADED}</p>"#
+                    )),
+                    "{path}: {body}"
+                );
+                assert!(!main_of(&body).contains("<form"), "{path}: {body}");
+            }
             let (_, body) = r
                 .page_as("Sam", "/ui/title/m/37724/change?to=m.206647")
                 .await;
-            assert!(
-                body.contains(&format!(
-                    r#"<p class="problem" role="alert">{NO_SUCH_COPY_LOADED}</p>"#
-                )),
-                "{body}"
-            );
-            assert!(!main_of(&body).contains("<form"), "{body}");
             assert!(
                 body.contains(r#"<a href="/ui/title/m/37724">Back to the title</a>"#),
                 "{body}"

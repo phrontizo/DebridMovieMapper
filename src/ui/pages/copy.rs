@@ -286,6 +286,49 @@ pub(super) fn what(placement: &Placement, name: &dyn Fn(TitleRef) -> String) -> 
     }
 }
 
+/// The title the tree shows a copy's files placed on nothing beside (`vfs`, rule 11 of the re-match
+/// design): the title of its largest video file placed on or beside a title it holds, among the
+/// files the debrid service's `listing` keeps (`vfs::emittable_video_files`), as the tree chooses,
+/// or among the record's files with no listing stored. `None` when it has no such file, and its
+/// files on nothing are then not shown with any title.
+fn served_beside(record: &TorrentRecord, listing: Option<&TorrentInfo>) -> Option<TitleRef> {
+    let Files::Read(files) = &record.files else {
+        return None;
+    };
+    let held = |title: &TitleRef| {
+        record
+            .titles
+            .iter()
+            .any(|t| t.kind == title.kind && t.tmdb_id == title.tmdb_id)
+    };
+    let placed = |path: &str| files.iter().find(|f| f.path == path).map(|f| &f.placement);
+    let videos: Vec<(u64, &Placement)> = match listing {
+        Some(info) => crate::vfs::emittable_video_files(info)
+            .into_iter()
+            .filter_map(|f| Some((f.bytes, placed(&f.path)?)))
+            .collect(),
+        None => files
+            .iter()
+            .filter(|f| is_video_file(&f.path))
+            .map(|f| (f.bytes, &f.placement))
+            .collect(),
+    };
+    videos
+        .into_iter()
+        .filter_map(|(bytes, placement)| Some((bytes, placed_title(placement).filter(held)?)))
+        .max_by_key(|&(bytes, _)| bytes)
+        .map(|(_, title)| title)
+}
+
+/// `placement` as the library shows it: a file placed on nothing in a copy whose files on nothing
+/// are shown `beside` a title ([`served_beside`]) is a file beside that title.
+fn as_served(placement: &Placement, beside: Option<TitleRef>) -> Placement {
+    match placement {
+        Placement::Nothing { beside: None } => Placement::Nothing { beside },
+        placed => placed.clone(),
+    }
+}
+
 /// What one file or several are shown as, after "shown": "as the film Skyfall (2012)", "as 7
 /// episodes of Breaking Bad (2008)", "beside Skyfall (2012)", "as or beside Skyfall (2012)" or
 /// "as nothing".
@@ -412,24 +455,18 @@ fn file_name(path: &str) -> &str {
 
 // ── the sentences of a change ────────────────────────────────────────────────
 
-/// What `plan` does, in sentences (rule 37): what the files become, which titles come off or go
-/// on whose list, whether DMM fetches the old titles again, and whose plays move. They name no
-/// file and no release, so a member's screen can draw them too. A title is named as the plan's
-/// records hold it, else as `name_of` names it; a user by their name in `users`.
-pub(crate) fn sentences(
-    plan: &Plan,
-    users: &HashMap<String, UserRecord>,
-    name_of: &dyn Fn(&(MediaType, u64)) -> Option<String>,
-) -> Vec<String> {
-    sentences_for(plan, users, name_of, None)
-}
-
-/// [`sentences`], told to the user whose id is `viewer`: their list is "your list", as the other
-/// pages name it ("your list and Jo's", "your list and on James's and Jo's"), and their play "your
-/// play".
+/// What `plan` does, in sentences (rule 37), told to the user whose id is `viewer`: what the files
+/// become, which titles come off or go on whose list, whether DMM fetches the old titles again, and
+/// whose plays move. They name no file and no release, so a member's screen can draw them too. A
+/// title is named as the plan's records hold it, else as `name_of` names it; a user by their name
+/// in `users`, in alphabetical order whatever its case. The viewer's list is "your list", as the
+/// other pages name it ("your list and Jo's", "your list and on James's and Jo's"), and their play
+/// "Your play". A copy's files on nothing are shown beside the title the tree shows them beside,
+/// read from its listing in `listings`, keyed by hash in lower case ([`served_beside`]).
 pub(crate) fn sentences_for(
     plan: &Plan,
     users: &HashMap<String, UserRecord>,
+    listings: &HashMap<String, TorrentInfo>,
     name_of: &dyn Fn(&(MediaType, u64)) -> Option<String>,
     viewer: Option<&str>,
 ) -> Vec<String> {
@@ -452,31 +489,76 @@ pub(crate) fn sentences_for(
     };
     let mut said = Vec::new();
 
-    // The files each copy moves, together.
-    let (mut before, mut after) = (Vec::new(), Vec::new());
+    // The files each copy moves, together, each as the library shows it before and after: a file
+    // on nothing is shown beside the copy's largest placed title, when it has one (rule 11).
+    let (mut before, mut after, mut set_aside) = (Vec::new(), Vec::new(), true);
     for copy in &plan.copies {
         if let (Files::Read(was), Files::Read(is)) = (&copy.before.files, &copy.after.files) {
+            let listing = listings.get(&copy.hash.to_ascii_lowercase());
+            let (was_beside, is_beside) = (
+                served_beside(&copy.before, listing),
+                served_beside(&copy.after, listing),
+            );
             for (a, b) in was.iter().zip(is) {
                 if a.placement != b.placement {
-                    before.push(&a.placement);
-                    after.push(&b.placement);
+                    before.push(as_served(&a.placement, was_beside));
+                    after.push(as_served(&b.placement, is_beside));
+                    set_aside &= b.placement == Placement::Nothing { beside: None };
                 }
             }
         }
     }
     if !before.is_empty() {
-        let set_aside = after
-            .iter()
-            .all(|p| matches!(p, Placement::Nothing { beside: None }));
-        let subject = match before.len() {
+        let (before, after): (Vec<&Placement>, Vec<&Placement>) =
+            (before.iter().collect(), after.iter().collect());
+        let n = before.len();
+        let subject = match n {
             1 => format!("The file shown {}", shown(&before, &name)),
             n => format!("The {n} files shown {}", shown(&before, &name)),
         };
-        said.push(match (before.len(), set_aside) {
-            (1, true) => format!("{subject} is no longer shown as a film or an episode."),
-            (_, true) => format!("{subject} are no longer shown as a film or an episode."),
-            (1, false) => format!("{subject} becomes {}.", becoming(&after, &name)),
-            (_, false) => format!("{subject} become {}.", becoming(&after, &name)),
+        // A file set to nothing that the library still shows beside a title stays there.
+        let beside: Vec<Option<TitleRef>> = after.iter().map(|p| placed_title(p)).collect();
+        let never_again = match n {
+            1 => "DMM will not read it as a film or an episode again",
+            _ => "DMM will not read them as films or episodes again",
+        };
+        // An undo shortens the row of the copy it acts on. One that puts a file back on nothing,
+        // or where the library already shows it, takes away a pin, so it says that (rule 13).
+        let undo = plan
+            .copies
+            .iter()
+            .any(|copy| copy.corrections.len() < copy.corrections_before.len());
+        said.push(if undo && (set_aside || before == after) {
+            match n {
+                1 => format!("{subject} goes back to what DMM read it as."),
+                _ => format!("{subject} go back to what DMM read them as."),
+            }
+        } else if !set_aside {
+            match n {
+                1 => format!("{subject} becomes {}.", becoming(&after, &name)),
+                _ => format!("{subject} become {}.", becoming(&after, &name)),
+            }
+        } else if beside.iter().all(Option::is_none) {
+            match n {
+                1 => format!("{subject} is no longer shown as a film or an episode."),
+                _ => format!("{subject} are no longer shown as a film or an episode."),
+            }
+        } else if before == after && beside.iter().all(|t| *t == beside[0]) {
+            match n {
+                1 => format!("{subject} stays beside it, and {never_again}."),
+                _ => format!("{subject} stay beside it, and {never_again}."),
+            }
+        } else {
+            match n {
+                1 => format!(
+                    "{subject} becomes {}, and {never_again}.",
+                    becoming(&after, &name)
+                ),
+                _ => format!(
+                    "{subject} become {}, and {never_again}.",
+                    becoming(&after, &name)
+                ),
+            }
         });
     }
 
@@ -501,6 +583,7 @@ pub(crate) fn sentences_for(
                 user_id,
                 media_type,
                 tmdb_id,
+                ..
             } => (false, user_id, media_type, *tmdb_id),
             ListChange::SetKeep { .. } => continue,
         };
@@ -510,22 +593,23 @@ pub(crate) fn sentences_for(
             .push(user_id.clone());
     }
     for ((on, title), ids) in lists {
-        let goes = if on { "goes on" } else { "comes off" };
+        let (goes, on_or_off) = if on {
+            ("goes on", "on")
+        } else {
+            ("comes off", "off")
+        };
         let yours = viewer.is_some_and(|v| ids.iter().any(|id| id == v));
         let mut whose: Vec<String> = ids
             .iter()
             .filter(|id| !yours || Some(id.as_str()) != viewer)
             .map(|id| user(id))
             .collect();
-        // Told to a user, the others' names are in order, as the other pages give them; the
-        // admin's screens keep the plan's order.
-        if viewer.is_some() {
-            whose.sort();
-        }
+        // The others' names in order, as the other pages give them.
+        whose.sort_by_key(|name| name.to_lowercase());
         let lists = match (yours, whose.len()) {
             (true, 0) => "your list".to_string(),
             (true, 1) => format!("your list and {}", possessives(&whose)),
-            (true, _) => format!("your list and on {}", possessives(&whose)),
+            (true, _) => format!("your list and {on_or_off} {}", possessives(&whose)),
             (false, 1) => format!("{} list", possessives(&whose)),
             (false, _) => format!("{} lists", possessives(&whose)),
         };
@@ -550,12 +634,15 @@ pub(crate) fn sentences_for(
         }
     }
 
-    // The plays that move, by user and by the two titles.
-    let mut plays: BTreeMap<(String, bool, String, String), (usize, bool)> = BTreeMap::new();
+    // The plays that move, by user, in alphabetical order, and by the two titles: the user's name
+    // lowercased, then as written, whether it is the viewer, and the two titles' names.
+    type Whose = (String, String, bool, String, String);
+    let mut plays: BTreeMap<Whose, (usize, bool)> = BTreeMap::new();
     for moved in &plan.plays {
         let same = moved.from.0 == moved.to.0 && moved.from.1 == moved.to.1;
         let entry = plays
             .entry((
+                user(&moved.user_id).to_lowercase(),
                 user(&moved.user_id),
                 viewer == Some(moved.user_id.as_str()),
                 key_name(&moved.from.0, moved.from.1),
@@ -567,7 +654,7 @@ pub(crate) fn sentences_for(
     if plays.is_empty() {
         said.push("No plays move.".to_string());
     }
-    for ((name, yours, from, to), (count, same)) in plays {
+    for ((_, name, yours, from, to), (count, same)) in plays {
         let who = if yours {
             "Your".to_string()
         } else {
@@ -690,7 +777,7 @@ pub(super) fn refusal(refused: Refused) -> &'static str {
         }
         Refused::NothingToChange => "DMM shows it as that already, so nothing was changed.",
         Refused::Changed => {
-            "The copy changed while this page was open, so nothing was changed. Look at it again."
+            "The library changed while this page was open, so nothing was changed. Look at it again."
         }
         Refused::Unreadable => {
             "Something DMM needs to read for this copy could not be read, so nothing was changed."
@@ -708,7 +795,7 @@ pub(super) fn refusal_unsent(refused: Refused) -> &'static str {
         Refused::TmdbUnavailable => "TMDB gave no answer. Try again in a minute.",
         Refused::NothingToChange => "DMM shows it as that already, so there is nothing to change.",
         Refused::Unreadable => {
-            "Something DMM needs to read for this copy could not be read, so it cannot be changed now. Try again in a minute."
+            "Something DMM needs to read for this copy could not be read, so it cannot be changed now."
         }
         Refused::Unsaved => "DMM could not prepare this change. Try again.",
         other => refusal(other),
@@ -776,33 +863,70 @@ fn arrival(record: &TorrentRecord, names: &Names) -> String {
 fn change_notice(
     form: &Form,
     rows: &[Row<'_>],
+    beside: Option<TitleRef>,
     name: &dyn Fn(TitleRef) -> String,
 ) -> Option<Notice> {
     if let Some(files) = form.get("files") {
+        if form.get("did")? == "undone" {
+            return undone_notice(files, rows);
+        }
         let (media_type, tmdb_id) = title_of_value(form.get("title")?)?;
         let title = TitleRef {
             kind: MediaKind::from(&media_type),
             tmdb_id,
         };
-        return title_notice(form.get("did")?, title, files, rows, name);
+        return title_notice(form.get("did")?, title, files, rows, beside, name);
     }
     let index: usize = form.get("file")?.parse().ok()?;
     let row = rows
         .iter()
         .find(|r| r.file.is_some_and(|(i, _)| i == index))?;
     let (_, file) = row.file?;
-    let what = what(&file.placement, name);
+    let what = what(&as_served(&file.placement, beside), name);
     match form.get("did")? {
-        "changed" if row.correction.is_some() => Some(Notice::worked(format!(
-            "Changed: {} is now {what}.",
-            file_name(&file.path)
-        ))),
+        "changed" if row.correction.is_some() => {
+            Some(Notice::worked(match (&file.placement, beside) {
+                (Placement::Nothing { beside: None }, Some(title)) => format!(
+                    "Changed: DMM will not read {} as a film or an episode again, and shows it \
+                     beside {}.",
+                    file_name(&file.path),
+                    name(title)
+                ),
+                _ => format!("Changed: {} is now {what}.", file_name(&file.path)),
+            }))
+        }
         "undone" if row.correction.is_none() => Some(Notice::worked(format!(
             "Correction removed: {} is {what} again.",
             file_name(&file.path)
         ))),
         _ => None,
     }
+}
+
+/// The notice after the removal of a correction that put back several files, from the address's
+/// `files`, the indexes of the files it moved: drawn only while none of them has a correction.
+fn undone_notice(files: &str, rows: &[Row<'_>]) -> Option<Notice> {
+    let mut indexes: Vec<usize> = files
+        .split(',')
+        .map(|i| i.parse().ok())
+        .collect::<Option<_>>()?;
+    indexes.sort_unstable();
+    indexes.dedup();
+    if indexes.len() < 2 {
+        return None;
+    }
+    for index in &indexes {
+        let row = rows
+            .iter()
+            .find(|r| r.file.is_some_and(|(i, _)| i == *index))?;
+        if row.correction.is_some() {
+            return None;
+        }
+    }
+    Some(Notice::worked(format!(
+        "Correction removed: the {} files it covered are as DMM read them again.",
+        indexes.len()
+    )))
 }
 
 /// The notice after a change of a whole title, from the address's `title`, the title the admin
@@ -813,6 +937,7 @@ fn title_notice(
     title: TitleRef,
     files: &str,
     rows: &[Row<'_>],
+    beside: Option<TitleRef>,
     name: &dyn Fn(TitleRef) -> String,
 ) -> Option<Notice> {
     if did != "changed" {
@@ -840,11 +965,27 @@ fn title_notice(
     let set_aside = now
         .iter()
         .all(|p| matches!(p, Placement::Nothing { beside: None }));
-    Some(Notice::worked(match (now.len(), set_aside) {
-        (1, true) => format!("Changed: {subject} is no longer shown as a film or an episode."),
-        (_, true) => format!("Changed: {subject} are no longer shown as a film or an episode."),
-        (1, false) => format!("Changed: {subject} is now {}.", becoming(&now, name)),
-        (_, false) => format!("Changed: {subject} are now {}.", becoming(&now, name)),
+    let served: Vec<Placement> = now.iter().map(|p| as_served(p, beside)).collect();
+    let now: Vec<&Placement> = served.iter().collect();
+    Some(Notice::worked(match (now.len(), set_aside, beside) {
+        (1, true, Some(shown_with)) => format!(
+            "Changed: DMM will not read {subject} as a film or an episode again, and shows it \
+             beside {}.",
+            name(shown_with)
+        ),
+        (_, true, Some(shown_with)) => format!(
+            "Changed: DMM will not read {subject} as films or episodes again, and shows them \
+             beside {}.",
+            name(shown_with)
+        ),
+        (1, true, None) => {
+            format!("Changed: {subject} is no longer shown as a film or an episode.")
+        }
+        (_, true, None) => {
+            format!("Changed: {subject} are no longer shown as a film or an episode.")
+        }
+        (1, false, _) => format!("Changed: {subject} is now {}.", becoming(&now, name)),
+        (_, false, _) => format!("Changed: {subject} are now {}.", becoming(&now, name)),
     }))
 }
 
@@ -891,7 +1032,8 @@ async fn copy_page(ctx: &Ctx, copy: &Held, form: &Form) -> Response<Body> {
         1 => format!("1 file, {}.", size_text(total)),
         n => format!("{n} files, {}.", size_text(total)),
     };
-    let notice = change_notice(form, &rows, &name);
+    let beside = served_beside(&copy.record, copy.listing.as_ref());
+    let notice = change_notice(form, &rows, beside, &name);
     // The titles a change of a whole title can name: those a video file is shown as or beside.
     let files: &[FileRecord] = match &copy.record.files {
         Files::Read(files) => files,
@@ -963,7 +1105,7 @@ async fn copy_page(ctx: &Ctx, copy: &Held, form: &Form) -> Response<Body> {
                                         span.size { (size_text(row.bytes)) }
                                     }
                                     @if let Some((index, file)) = row.file {
-                                        p.shown { "Shown as: " (what(&file.placement, &name)) }
+                                        p.shown { "Shown as: " (what(&as_served(&file.placement, beside), &name)) }
                                         @if let Some(c) = row.correction {
                                             p.corrected {
                                                 "Corrected by " (c.by_name) " on " (short_date(c.at)) ". "
@@ -1118,7 +1260,7 @@ fn subject_lines(copy: &Held, asked: Asked, names: &Names) -> Result<(String, Ma
                         " "
                         span.size { (size_text(file.bytes)) }
                     }
-                    p.shown { "Shown as: " (what(&file.placement, &name)) }
+                    p.shown { "Shown as: " (what(&as_served(&file.placement, served_beside(&copy.record, copy.listing.as_ref())), &name)) }
                 },
             ))
         }
@@ -1152,8 +1294,7 @@ fn subject_lines(copy: &Held, asked: Asked, names: &Names) -> Result<(String, Ma
     }
 }
 
-/// What a copy's screens say: Task 10's sentences, the way back to the copy, and the sentences of
-/// the confirming screen told as an admin reads them.
+/// What a copy's screens say: the refusals' sentences and the way back to the copy.
 static COPY_WORDS: Words = Words {
     unsent: refusal_unsent,
     sent: refusal,
@@ -1161,7 +1302,6 @@ static COPY_WORDS: Words = Words {
     back: BACK,
     which: "this file",
     class: "copy-page",
-    told_to_viewer: false,
     asker: "A copy's confirming screen",
     searcher: "A copy's search",
 };
@@ -1493,10 +1633,22 @@ async fn remove_correction(ctx: &Ctx, copy: &Held, form: &Form) -> Response<Body
     )
     .await;
     match made {
-        Ok(_) => redirect(&format!(
-            "{}?did=undone&file={index}",
-            copy_path(&copy.hash)
-        )),
+        // A correction made with a whole title's goes with the others of that act (decision 3),
+        // and the notice then covers every file it put back.
+        Ok(plan) => match moved(&plan).as_slice() {
+            moved @ [_, _, ..] => {
+                let moved: Vec<String> = moved.iter().map(usize::to_string).collect();
+                redirect(&format!(
+                    "{}?did=undone&files={}",
+                    copy_path(&copy.hash),
+                    moved.join(",")
+                ))
+            }
+            _ => redirect(&format!(
+                "{}?did=undone&file={index}",
+                copy_path(&copy.hash)
+            )),
+        },
         Err(refused) => match read_again(ctx, &copy.hash).await {
             Ok(now) => undo_confirm(ctx, &now, form, Some(refused)).await,
             Err(answer) => *answer,
@@ -1898,8 +2050,9 @@ mod tests {
             .unwrap();
         let (_, body) = r.page(&format!("/ui/copy/{ID}")).await;
         let text = readable(&body);
+        // The library still shows the file beside the film (rule 11).
         assert!(
-            text.contains("Shown as: not a film or an episode"),
+            text.contains("Shown as: a file beside Skyfall (2012)"),
             "{text}"
         );
         let date = crate::ui::model::short_date(1_765_000_000);
@@ -1957,7 +2110,7 @@ mod tests {
             // No change was tried, so the sentence says only that none can be made now.
             (
                 skyfall_copy(),
-                "Something DMM needs to read for this copy could not be read, so it cannot be changed now. Try again in a minute.",
+                "Something DMM needs to read for this copy could not be read, so it cannot be changed now.",
                 true,
             ),
         ] {
@@ -2185,6 +2338,60 @@ mod tests {
         );
     }
 
+    /// The admin's confirming screen calls the admin's own list "your list" and their play "Your
+    /// play", as every other page does, and names the others in alphabetical order, whatever their
+    /// case. A title that comes off several lists comes "off" each.
+    #[tokio::test]
+    async fn the_confirming_screen_tells_the_admin_of_their_own_list_and_play() {
+        let r = rig().await;
+        skyfall_held(&r.store).await;
+        let kim = person(&r.store, "Kim", Role::User).await;
+        let bea = person(&r.store, "bea", Role::User).await;
+        let mut started = Vec::new();
+        for id in [&r.admin.id, &kim.id, &bea.id] {
+            let stopped = crate::watch_state::WatchUpdate {
+                media_type: MediaType::Movie,
+                tmdb_id: 37724,
+                item: crate::watch_state::ItemWatch {
+                    season: 0,
+                    episode: 0,
+                    played: false,
+                    position_secs: 600,
+                    last_played_at: Some(1_700_000_100),
+                },
+            };
+            r.store
+                .merge_watch(id.clone(), vec![stopped])
+                .await
+                .unwrap();
+            started.push(ListChange::Add(new_entry(
+                id,
+                MediaType::Movie,
+                37724,
+                EntryOrigin::StartedWatching,
+                10,
+                false,
+            )));
+        }
+        r.store.apply_list_changes(started, 10).await.unwrap();
+        let (status, body) = r
+            .page(&format!("/ui/copy/{ID}/change?file=0&to=m.206647"))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let text = readable(&body);
+        for sentence in [
+            "Skyfall (2012) comes off your list and off bea's and Kim's.",
+            "Spectre (2015) goes on your list and on bea's and Kim's.",
+            "Your play of Skyfall (2012) moves to Spectre (2015).",
+        ] {
+            assert!(text.contains(sentence), "{sentence}: {text}");
+        }
+        assert!(!text.contains("Ada's"), "{text}");
+        let bea_at = text.find("bea's play").expect("bea's play");
+        let kim_at = text.find("Kim's play").expect("Kim's play");
+        assert!(bea_at < kim_at, "{text}");
+    }
+
     /// The fingerprint a confirming screen carries.
     fn drawn_of(body: &str) -> String {
         body.split(r#"name="drawn" value=""#)
@@ -2277,7 +2484,7 @@ mod tests {
         let body = body_text(resp).await;
         assert!(
             body.contains(
-                r#"<p class="problem" role="alert">The copy changed while this page was open, so nothing was changed. Look at it again.</p>"#
+                r#"<p class="problem" role="alert">The library changed while this page was open, so nothing was changed. Look at it again.</p>"#
             ),
             "{body}"
         );
@@ -2320,7 +2527,187 @@ mod tests {
         reads_as_a_copy_page_should(&body);
     }
 
+    /// Rule 11: a file beside a title set to "Not a film or an episode", in a copy that keeps a
+    /// placed title, stays in the library beside the title the tree shows it with, and the
+    /// confirming screen, the notice and the file's line say so.
+    #[tokio::test]
+    async fn a_file_beside_a_title_set_to_nothing_is_said_to_stay_beside_it() {
+        let r = rig().await;
+        skyfall_held(&r.store).await;
+        let (status, body) = r
+            .page(&format!("/ui/copy/{ID}/change?file=1&to=none"))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let text = readable(&body);
+        assert!(
+            text.contains(
+                "The file shown beside Skyfall (2012) stays beside it, and DMM will not read it as a film or an episode again."
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("no longer shown"), "{text}");
+        let drawn = drawn_of(&body);
+        let resp = r
+            .post_as(
+                &r.admin_token,
+                &format!("/ui/copy/{ID}/change"),
+                &format!("file=1&to=none&drawn={drawn}"),
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let (_, body) = r.page(location(&resp)).await;
+        let text = readable(&body);
+        assert!(
+            text.contains(
+                "Changed: DMM will not read Skyfall.2012.720p.mkv as a film or an episode again, and shows it beside Skyfall (2012)."
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("Shown as: a file beside Skyfall (2012)"),
+            "{text}"
+        );
+        assert!(!text.contains("not a film or an episode"), "{text}");
+        reads_as_a_copy_page_should(&body);
+    }
+
+    /// Rule 11: a file on nothing is shown as being beside the title whose folder the tree puts it
+    /// in. The tree goes by the largest file the debrid service keeps placed on a held title, so a
+    /// larger file of another title that the service keeps no data for does not count.
+    #[tokio::test]
+    async fn a_file_on_nothing_is_shown_beside_the_title_whose_folder_the_tree_puts_it_in() {
+        use crate::torrents::fixtures::unplaced;
+        const EXTRA: &str = "Skyfall.2012.1080p.BluRay/Skyfall.2012.480p.mkv";
+        let r = rig().await;
+        let record = added_directly(
+            vec![skyfall(), film(206647, "Spectre", "2015")],
+            vec![
+                film_file(MAIN, 8 * GB, 206647),
+                film_file(SMALL, 2 * GB, 37724),
+                unplaced(EXTRA, GB),
+            ],
+        );
+        let file = |id: u32, path: &str, bytes: u64, selected: u32| TorrentFile {
+            id,
+            path: path.to_string(),
+            bytes,
+            selected,
+        };
+        let listing = TorrentInfo {
+            files: vec![
+                file(1, MAIN, 8 * GB, 0),
+                file(2, SMALL, 2 * GB, 1),
+                file(3, EXTRA, GB, 1),
+            ],
+            ..skyfall_listing()
+        };
+        hold(&r.store, HASH, record.clone(), Some(listing.clone())).await;
+        let shown = crate::vfs::ShownTorrent {
+            fallback: crate::identification::fallback_metadata(&listing),
+            placed: record.placed().unwrap(),
+            info: listing,
+        };
+        let tree = crate::vfs::DebridVfs::build_placed(
+            vec![shown],
+            &crate::vfs::SelectionMap::new(),
+            crate::vfs::EpisodeNames::Original,
+        );
+        let folders = crate::vfs::test_support::names_in(&tree, "Movies");
+        let with_extra: Vec<&String> = folders
+            .iter()
+            .filter(|folder| {
+                crate::vfs::test_support::names_in(&tree, &format!("Movies/{folder}"))
+                    .iter()
+                    .any(|name| name == "Skyfall.2012.480p.mkv")
+            })
+            .collect();
+        assert_eq!(with_extra, ["Skyfall [tmdbid-37724]"]);
+
+        let (status, body) = r.page(&format!("/ui/copy/{ID}")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let text = readable(&body);
+        assert!(
+            text.contains("Shown as: a file beside Skyfall (2012)"),
+            "{text}"
+        );
+        assert!(!text.contains("beside Spectre"), "{text}");
+        let (status, body) = r
+            .page(&format!("/ui/copy/{ID}/change?file=2&to=m.206647"))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let text = readable(&body);
+        assert!(
+            text.contains("The file shown beside Skyfall (2012) becomes the film Spectre (2015)."),
+            "{text}"
+        );
+    }
+
     // ── removing a correction ──────────────────────────────────────────────
+
+    /// Rule 13: the confirming screen of an undo that puts a file back on nothing, or beside the
+    /// title it was beside, says it goes back to what DMM read it as. Removing the correction
+    /// takes away the pin a "will not read it as a film or an episode again" would promise, and
+    /// "becomes a file beside Skyfall (2012)" said of a file shown beside Skyfall says nothing.
+    #[tokio::test]
+    async fn an_undo_says_the_file_goes_back_to_what_dmm_read_it_as() {
+        use crate::torrents::fixtures::unplaced;
+        let cases = [
+            (
+                "a file DMM placed on nothing beside a film, corrected to another film",
+                added_directly(
+                    vec![skyfall()],
+                    vec![film_file(MAIN, 8 * GB, 37724), unplaced(SMALL, 2 * GB)],
+                ),
+                "m.206647",
+                "The file shown as the film Spectre (2015) goes back to what DMM read it as.",
+            ),
+            (
+                "a file beside a film set to nothing",
+                skyfall_copy(),
+                "none",
+                "The file shown beside Skyfall (2012) goes back to what DMM read it as.",
+            ),
+            (
+                "a file of a copy with no title, corrected to a film",
+                added_directly(
+                    Vec::new(),
+                    vec![unplaced(MAIN, 8 * GB), unplaced(SMALL, 2 * GB)],
+                ),
+                "m.206647",
+                "The file shown as the film Spectre (2015) goes back to what DMM read it as.",
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (case, record, to, said) in cases {
+            let r = rig().await;
+            hold(&r.store, HASH, record, Some(skyfall_listing())).await;
+            let (_, body) = r
+                .page(&format!("/ui/copy/{ID}/change?file=1&to={to}"))
+                .await;
+            let resp = r
+                .post_as(
+                    &r.admin_token,
+                    &format!("/ui/copy/{ID}/change"),
+                    &format!("file=1&to={to}&drawn={}", drawn_of(&body)),
+                )
+                .await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{case}");
+            let (status, body) = r.page(&format!("/ui/copy/{ID}/undo?file=1")).await;
+            assert_eq!(status, StatusCode::OK, "{case}: {body}");
+            let text = readable(&body);
+            let untrue = ["will not read", "no longer shown", "becomes"];
+            if !text.contains(said) || untrue.iter().any(|u| text.contains(u)) {
+                let sentence = text
+                    .split("   ")
+                    .find(|line| line.starts_with("The file shown"))
+                    .unwrap_or_default()
+                    .to_string();
+                wrong.push((case, sentence));
+            }
+            reads_as_a_copy_page_should(&body);
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
 
     /// Rule 13: removing a correction is confirmed as a change is, and the page then says so.
     #[tokio::test]
@@ -2393,6 +2780,48 @@ mod tests {
         // Nothing was tried, so the screen does not say nothing was changed.
         assert!(!body.contains("nothing was changed"), "{body}");
         assert_eq!(count(&body, "<button"), 0, "{body}");
+    }
+
+    /// Decision 3: removing one file's correction made with a whole title's removes those of every
+    /// file of that act, and the notice then covers each of them.
+    #[tokio::test]
+    async fn removing_a_whole_titles_correction_says_every_file_is_as_dmm_read_it() {
+        let r = rig().await;
+        skyfall_held(&r.store).await;
+        let (_, body) = r
+            .page(&format!("/ui/copy/{ID}/change?title=m.37724&to=m.206647"))
+            .await;
+        let resp = r
+            .post_as(
+                &r.admin_token,
+                &format!("/ui/copy/{ID}/change"),
+                &format!("title=m.37724&to=m.206647&drawn={}", drawn_of(&body)),
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let (_, body) = r.page(&format!("/ui/copy/{ID}/undo?file=1")).await;
+        let resp = r
+            .post_as(
+                &r.admin_token,
+                &format!("/ui/copy/{ID}/undo"),
+                &format!("file=1&drawn={}", drawn_of(&body)),
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let back = location(&resp).to_string();
+        assert_eq!(back, format!("/ui/copy/{ID}?did=undone&files=0,1"));
+        assert_eq!(
+            r.store.get_torrent(HASH.into()).await.unwrap(),
+            skyfall_copy()
+        );
+        let (_, body) = r.page(&back).await;
+        assert!(
+            body.contains(
+                r#"<p class="notice good" role="status">Correction removed: the 2 files it covered are as DMM read them again.</p>"#
+            ),
+            "{body}"
+        );
+        reads_as_a_copy_page_should(&body);
     }
 
     // ── what the page lists ────────────────────────────────────────────────
@@ -2603,7 +3032,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::CONFLICT);
         let body = body_text(resp).await;
         assert!(
-            body.contains("The copy changed while this page was open"),
+            body.contains("The library changed while this page was open"),
             "{body}"
         );
         assert_ne!(drawn_of(&body), stale, "{body}");
@@ -2894,7 +3323,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let said = sentences(&plan, &HashMap::new(), &|_| None);
+        let said = sentences_for(&plan, &HashMap::new(), &HashMap::new(), &|_| None, None);
         assert!(!said.is_empty());
         for sentence in &said {
             assert!(!sentence.contains("Skyfall.2012"), "{sentence}");

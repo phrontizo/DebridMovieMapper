@@ -48,6 +48,8 @@ A move gives the torrent's record as the old account held it, with its origin, w
 When `acquire` adds a lapsed copy again, it gives the copy's own record as it was, with its origin, its titles and its files' placements (`a_lapsed_re_add_keeps_a_directly_added_record`).
 The listing that made the copy read as lapsed may have missed a torrent the account still holds, and TorBox answers an add of a hash it holds with that torrent, so the record that is there keeps what it held.
 `record_added` notes on it the status the lapsed record had (`TorrentRecord::re_added`), and the settle drops the note.
+It writes that note over the record as it is stored then, in one read-modify-write (`Store::update_torrent`): the stored files, placements and titles stay, so a correction made while the add ran is kept, and the files it selects are chosen from the record it wrote.
+When no record is stored by then, it writes the record it was given.
 `observe` checks a lapsed copy DMM fetched as any fetched copy, since it passed that check once (`a_lapsed_re_add_of_a_torrent_that_really_left_is_recorded_as_today`).
 A lapsed copy added directly that was `Verified` was taken in without a check, and the same hash is the same content, so `observe` does not check it: once the debrid service has all of it, `Store::settle_re_added` makes it `Verified` again with every quality mark as it was (`a_re_added_lapsed_copy_added_directly_is_verified_again_unchecked`).
 A listing that shows it `downloaded` settles it at once, before `observe` looks up its file list or checks that the torrent still exists, so a lookup that keeps failing cannot delete a complete copy of the user's (`a_re_added_copy_listed_complete_is_settled_whatever_its_file_list_says`).

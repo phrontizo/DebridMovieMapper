@@ -450,7 +450,7 @@ Every page names DMM: at the start of the bar on a wider screen, at the foot of 
   A change to a user who has been removed says "That user no longer exists.", and a change to a user whose stored record cannot be read is refused with "That user's record could not be read, so nothing was changed." and changes nothing; the page that asks to confirm removing such a user says "That user's record could not be read." and offers no button.
   An admin who makes themselves a user lands on their own watchlist, which says "You are now a user.".
 
-A title shows one status: on a list, kept forever, leaving on a date, waiting, fetching, not found yet, cannot be fetched, in a set or unmatched.
+A title shows one status: on a list, kept forever, leaving on a date, waiting, fetching, not found yet, cannot be fetched, in a set, unmatched or set aside.
 "Waiting" means the title is on a list and the library holds no copy yet; DMM looks for it at its next run.
 "Fetching" means a copy is coming in, also when a copy that had arrived is no longer complete at the debrid service.
 "Not found yet" means the title is on a list and the last search found no usable copy; DMM tries again a day later, then weekly.
@@ -511,7 +511,7 @@ A play of the title the file was shown as moves to the title it is when that fil
 A show corrected as a whole moves each episode's play to the same episode of the other show.
 If the moved play is what put the old title on your list, the entry goes, and if you finished the old title by that play, it comes back to your list as it was.
 The title the file is now goes on your list as one you started, unless it is a film you watched to the end or you took it off your list after that play.
-A title you added yourself stays on your list, and DMM fetches it again at once if the library no longer holds a copy of it, or, for a show, of an episode the corrected file was.
+A title you added yourself stays on your list, and DMM looks for it again at its next run if the library no longer holds a copy of it, or, for a show, of an episode the corrected file was.
 With Jellyfin linked, DMM clears the old title's played mark and position there, and writes your play to the new title at the next read: played if you had watched it to the end, and otherwise the point you had reached.
 
 ### Keeping a title forever
@@ -524,6 +524,7 @@ While you keep a title you have watched, it is under "Watched" on My watchlist, 
 
 ### Correcting what a copy is
 
+A copy is one torrent in your debrid account.
 An admin can say what a copy's files really are when DMM read them wrong.
 Every copy has a page of its own, which only admins see: on a title's page, each line under "What the library holds" leads to it, and so does the card of an item DMM could not identify.
 The page lists every file the debrid service holds for the copy, with its size and what DMM shows it as: a film, episodes of a show, a file beside a title, or nothing.
@@ -533,7 +534,7 @@ Before anything changes, a screen says what the change does: what the files beco
 "Change it" makes the change, and the copy's page then says what the file now is.
 A corrected file says who corrected it, when, and what DMM showed it as before, with "Remove this correction", which confirms the same way and puts the file back to DMM's own reading.
 While DMM is still checking a copy, or has not read its files yet, the page says so and offers no change.
-If the copy changed while the screen was open, or TMDB does not answer, nothing is changed and the page says why.
+If the library changed while the screen was open, or TMDB does not answer, nothing is changed and the page says why.
 A copy whose every video file was said to be nothing shows in the library as "Set aside", and its card leads admins to its page.
 
 Anyone can correct a title on their own list once they have started it.

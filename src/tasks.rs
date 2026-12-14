@@ -3235,7 +3235,8 @@ pub(crate) struct DedupPlan {
 /// (rule 25), and its torrent is in `present` and `files`. Only such a torrent is a candidate, so a
 /// still-downloading, unchecked, absent or unread copy is never removed, nor ever displaces a
 /// playable one. A candidate must also not be [`crate::keeping::protected`] (rule 31, and ruling
-/// 23 of the plan for a set DMM could not split), and must hold
+/// 23 of the plan for a set DMM could not split), read with its release's `corrections` so that a
+/// file a person placed protects nothing (rule 19 of the re-match design), and must hold
 /// a duplicate: a copy another serving torrent serves at least as well. Candidates are taken worst
 /// first in the keep-priority: the rank of the recorded quality (not the served rank), then the
 /// score, of the best title the torrent holds a copy of; then whether a `selection` slot serves it;
@@ -3258,6 +3259,7 @@ pub(crate) fn plan_dedup(
     selection: &[(String, crate::store::SelectionEntry)],
     files: &HashMap<String, &crate::rd_client::TorrentInfo>,
     prefs: &crate::config::QualityPrefs,
+    corrections: &crate::corrections::AllCorrections,
 ) -> DedupPlan {
     let servable: HashMap<String, &crate::rd_client::TorrentInfo> = files
         .iter()
@@ -3274,7 +3276,7 @@ pub(crate) fn plan_dedup(
         .filter(|&i| {
             let torrent = &table.torrents[i];
             torrent.serves
-                && !crate::keeping::protected(torrent.rec)
+                && !crate::keeping::protected(torrent.rec, corrections.of(&torrent.hash))
                 && table.holds_a_duplicate(i, &marked)
         })
         .collect();
@@ -3745,6 +3747,9 @@ pub(crate) async fn dedup_owned(
     // what a prune deleted, and a prune reads them after these deletes. Only store reads and
     // writes and the provider's deletes happen under it; the tick took the run gate before.
     let _judging = app.redundant_removal.lock().await;
+    // Read before the records: a correction written after this puts off the pass's deletes
+    // (ruling 25, `Store::claim_for_removal`).
+    let written = app.store.corrections_written();
     let records = match app.store.try_all_torrents().await {
         Ok(records) => records,
         Err(e) => {
@@ -3764,13 +3769,14 @@ pub(crate) async fn dedup_owned(
     // Ruling 10: the tree serves no copy of a release whose corrections row does not decode, so
     // such a copy serves nothing here either. Without the corrections it cannot be told which
     // copies those are, so nothing is planned.
-    match app.store.try_all_corrections().await {
-        Ok(corrections) => serving.retain(|hash, _| !corrections.unreadable.contains(hash)),
+    let corrections = match app.store.try_all_corrections().await {
+        Ok(corrections) => corrections,
         Err(e) => {
             warn!("dedup: the corrections could not be read ({e}); nothing is planned this pass");
             return;
         }
-    }
+    };
+    serving.retain(|hash, _| !corrections.unreadable.contains(hash));
     let present: std::collections::HashSet<String> = serving.keys().cloned().collect();
     let now = crate::now_unix_secs();
     let (listed, leaving) = crate::keeping::listed_and_leaving(&lists);
@@ -3790,6 +3796,7 @@ pub(crate) async fn dedup_owned(
         &selection,
         &serving,
         &config.acquisition.prefs,
+        &corrections,
     );
     // Don't remove a torrent that holds a title with a FRESHLY-staged copy. The upgrade engine
     // records a staged hash owned BEFORE it repoints the selection and prunes the copies it
@@ -3872,6 +3879,27 @@ pub(crate) async fn dedup_owned(
     }
     let mut removed = 0usize;
     for h in &plan.remove {
+        // The last check before the deletes: the record and the corrections row are still those
+        // the plan judged, and no correction of the release is written while it is deleted
+        // (`Store::claim_for_removal`). A person may have corrected it since the plan was made.
+        let judged = crate::store::Judged::of(h, &records, &corrections, written);
+        let _claim = match app.store.claim_for_removal(h, &judged).await {
+            Ok(Some(claim)) => claim,
+            Ok(None) => {
+                info!(
+                    "dedup: {} changed since it was judged redundant; keeping it this pass",
+                    short(h)
+                );
+                continue;
+            }
+            Err(e) => {
+                warn!(
+                    "dedup: {} could not be checked again before its delete ({e}); keeping it this pass",
+                    short(h)
+                );
+                continue;
+            }
+        };
         // Delete every listed id; keep the record when any delete fails (retried next pass).
         let mut delete_failed = false;
         for id in id_by_hash.get(h).into_iter().flatten() {
@@ -4061,8 +4089,9 @@ pub(crate) async fn plan_reconcile_ops(
         let listed: HashSet<TitleKey> = listers_by.keys().cloned().collect();
         let kept = kept_titles(&records, &listed, &leaving, now, removal_delay_secs);
         let due = titles_due(&listed, &leaving, now, removal_delay_secs);
+        let corrections = corrections_for_the_list_rule(store).await;
         ops.extend(
-            list_rule_removals(&records, &kept, &due, &present)
+            list_rule_removals(&records, &kept, &due, &present, &corrections)
                 .into_iter()
                 .map(|removal| ReconcileOp::Remove {
                     hash: removal.hash,
@@ -4071,6 +4100,17 @@ pub(crate) async fn plan_reconcile_ops(
         );
     }
     Ok(ops)
+}
+
+/// The corrections the list rule reads to tell a file a person placed from one DMM could not place
+/// (`keeping::is_unsplit_set`, rule 19 of the re-match design). When the table cannot be read,
+/// none: every set DMM could not split then stays protected as before, which removes nothing
+/// wrongly.
+async fn corrections_for_the_list_rule(store: &Store) -> crate::corrections::AllCorrections {
+    store.try_all_corrections().await.unwrap_or_else(|e| {
+        warn!("reconcile: the corrections could not be read ({e}); a set DMM could not split stays whatever a person said of its files");
+        crate::corrections::AllCorrections::default()
+    })
 }
 
 /// Whether `torrents`, the provider listing, is a suspect wholesale-empty listing: empty while the
@@ -4092,6 +4132,8 @@ pub(crate) async fn listing_is_suspect(store: &Store, torrents: &[Torrent]) -> b
 /// torrent ([`crate::keeping::list_rule_removals`]), so no title it holds is kept. The lists are
 /// read through [`Store::list_snapshot`] and the records through [`Store::try_all_torrents`], each
 /// of which fails on what it cannot read; a failed read counts as not due, and is logged at warn.
+/// While it is due, what it was judged by comes back: its record and corrections row as read here,
+/// which the removal checks again as it claims the release (`Store::claim_for_removal`).
 async fn still_due_for_removal(
     store: &Store,
     hash: &str,
@@ -4099,7 +4141,8 @@ async fn still_due_for_removal(
     present: &std::collections::HashSet<String>,
     now: u64,
     removal_delay_secs: u64,
-) -> bool {
+    written: u64,
+) -> Option<crate::store::Judged> {
     use crate::keeping::{kept_titles, list_rule_removals, listed_and_leaving, titles_due};
     let lists = match store.list_snapshot().await {
         Ok(lists) => lists,
@@ -4108,7 +4151,7 @@ async fn still_due_for_removal(
                 "reconcile: the lists could not be read again before removing {} ({}); not removing it this run",
                 hash, e
             );
-            return false;
+            return None;
         }
     };
     let records = match store.try_all_torrents().await {
@@ -4118,18 +4161,20 @@ async fn still_due_for_removal(
                 "reconcile: the torrent records could not be read again before removing {} ({}); not removing it this run",
                 hash, e
             );
-            return false;
+            return None;
         }
     };
     let (listed, leaving) = listed_and_leaving(&lists);
     let due_now = titles_due(&listed, &leaving, now, removal_delay_secs);
     if !due.iter().all(|title| due_now.contains(title)) {
-        return false;
+        return None;
     }
     let kept = kept_titles(&records, &listed, &leaving, now, removal_delay_secs);
-    list_rule_removals(&records, &kept, &due_now, present)
+    let corrections = corrections_for_the_list_rule(store).await;
+    list_rule_removals(&records, &kept, &due_now, present, &corrections)
         .iter()
         .any(|removal| removal.hash.eq_ignore_ascii_case(hash))
+        .then(|| crate::store::Judged::of(hash, &records, &corrections, written))
 }
 
 /// Execute a `Remove`: delete the torrent `hash` from the provider, every listed torrent of it
@@ -4379,6 +4424,9 @@ pub async fn reconcile_wanted(
         }
     }
     let removal_delay_secs = run.config.watchlist.removal_delay_secs;
+    // Read before the plan reads the records: a correction written after this puts off the run's
+    // remaining removals (ruling 25, `Store::claim_for_removal`).
+    let written = store.corrections_written();
     let ops = match plan_reconcile_ops(store, &torrents, run.now, removal_delay_secs).await {
         Ok(ops) => ops,
         Err(e) => {
@@ -4431,13 +4479,42 @@ pub async fn reconcile_wanted(
         };
         // The plan is older than this run's earlier removals: a torrent one of whose titles went
         // back on a list since, or whose lists or records cannot be read now, is not removed.
-        if !still_due_for_removal(store, &hash, &due, &present, run.now, removal_delay_secs).await {
+        let Some(judged) = still_due_for_removal(
+            store,
+            &hash,
+            &due,
+            &present,
+            run.now,
+            removal_delay_secs,
+            written,
+        )
+        .await
+        else {
             debug!(
                 "reconcile: {} is no longer due for removal; skipping it this run",
                 hash
             );
             continue;
-        }
+        };
+        // Held across the deletes: a correction made since the check above leaves the torrent
+        // for the next run, and none is written while it is deleted (`Store::claim_for_removal`).
+        let _claim = match store.claim_for_removal(&hash, &judged).await {
+            Ok(Some(claim)) => claim,
+            Ok(None) => {
+                debug!(
+                    "reconcile: {} changed since it was found due; skipping it this run",
+                    hash.get(..8).unwrap_or(&hash)
+                );
+                continue;
+            }
+            Err(e) => {
+                warn!(
+                    "reconcile: {} could not be checked again before its removal ({e}); skipping it this run",
+                    hash.get(..8).unwrap_or(&hash)
+                );
+                continue;
+            }
+        };
         debug!(
             "reconcile: {} holds {:?}, on no list past the removal delay, and no title that is kept; removing it",
             hash, due
@@ -5262,6 +5339,98 @@ pub(crate) mod test_support {
     use crate::store::Store;
     use crate::tmdb_client::TmdbClient;
     use std::sync::Arc;
+
+    /// A debrid service at whose first delete an admin corrects the file of each of `hashes` to
+    /// Spectre, through `Store::apply_correction`; `applied` records, by hash, whether each
+    /// correction was written.
+    pub(crate) struct CorrectedAtTheFirstDelete {
+        pub(crate) inner: crate::provider::MockProvider,
+        pub(crate) store: Store,
+        pub(crate) hashes: Vec<&'static str>,
+        pub(crate) applied: std::sync::Mutex<Vec<(String, bool)>>,
+    }
+    impl std::fmt::Debug for CorrectedAtTheFirstDelete {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("CorrectedAtTheFirstDelete")
+                .finish_non_exhaustive()
+        }
+    }
+    #[async_trait::async_trait]
+    impl DebridProvider for CorrectedAtTheFirstDelete {
+        fn name(&self) -> &'static str {
+            "corrected-at-the-first-delete"
+        }
+        async fn get_torrents(&self) -> Result<Vec<crate::rd_client::Torrent>, reqwest::Error> {
+            self.inner.get_torrents().await
+        }
+        async fn get_torrent_info(
+            &self,
+            id: &str,
+        ) -> Result<crate::rd_client::TorrentInfo, reqwest::Error> {
+            self.inner.get_torrent_info(id).await
+        }
+        async fn add_magnet(
+            &self,
+            magnet: &str,
+        ) -> Result<crate::rd_client::AddMagnetResponse, reqwest::Error> {
+            self.inner.add_magnet(magnet).await
+        }
+        async fn select_files(&self, t: &str, f: &str) -> Result<(), reqwest::Error> {
+            self.inner.select_files(t, f).await
+        }
+        async fn delete_torrent(&self, t: &str) -> Result<(), reqwest::Error> {
+            let first = self.applied.lock().unwrap().is_empty();
+            if first {
+                for hash in &self.hashes {
+                    let before = self.store.get_torrent(hash.to_string()).await.unwrap();
+                    let after = crate::torrents::TorrentRecord {
+                        titles: vec![crate::torrents::fixtures::film(206647, "Spectre", "2015")],
+                        files: crate::torrents::Files::Read(vec![
+                            crate::torrents::fixtures::film_file(
+                                "Film.2010.1080p.mkv",
+                                2_000_000_000,
+                                206647,
+                            ),
+                        ]),
+                        ..before.clone()
+                    };
+                    let write = crate::store::CorrectionWrite {
+                        copies: vec![crate::correcting::CopyChange {
+                            hash: hash.to_string(),
+                            before,
+                            after,
+                            corrections: vec![crate::corrections::fixtures::correction(
+                                "Film.2010.1080p.mkv",
+                                2_000_000_000,
+                                crate::torrents::Placement::Film { tmdb_id: 27205 },
+                                crate::torrents::Placement::Film { tmdb_id: 206647 },
+                            )],
+                            corrections_before: vec![],
+                            slots: vec![],
+                        }],
+                        lists: vec![],
+                        plays: vec![],
+                        now: 0,
+                    };
+                    let written = self.store.apply_correction(write).await.unwrap();
+                    self.applied
+                        .lock()
+                        .unwrap()
+                        .push((hash.to_string(), written));
+                }
+            }
+            self.inner.delete_torrent(t).await
+        }
+        async fn resolve_url(
+            &self,
+            l: &crate::provider::FileLocator,
+        ) -> Result<String, crate::error::AppError> {
+            self.inner.resolve_url(l).await
+        }
+        async fn invalidate(&self, l: &crate::provider::FileLocator) {
+            self.inner.invalidate(l).await
+        }
+    }
 
     /// Mark first-start setup finished in `store`, so the jobs the setup gate holds back run.
     pub(crate) async fn finish_setup(store: &Store) {
@@ -8323,6 +8492,7 @@ mod tests {
             &slots_on(selected),
             &files_of(&listing),
             &default_prefs(),
+            &Default::default(),
         )
     }
 
@@ -8533,6 +8703,7 @@ mod tests {
             &slots_on(&hset(served)),
             &files_of(&listing),
             &default_prefs(),
+            &Default::default(),
         ))
     }
 
@@ -9378,7 +9549,7 @@ mod tests {
                 ),
             ],
         );
-        assert!(!crate::keeping::protected(&hand));
+        assert!(!crate::keeping::protected(&hand, &[]));
         let records = recs(vec![
             ("hand", hand),
             (
@@ -9433,6 +9604,65 @@ mod tests {
         }
     }
 
+    /// Rule 19 of the re-match design: a hand-added copy of Skyfall whose 1.4 GB making-of a
+    /// person set to "Not a film or an episode" is no set DMM could not split and holds no file DMM
+    /// could not place, so dedup removes it for a better copy of Skyfall, as it would a plain copy.
+    /// Without the correction it stays.
+    #[test]
+    fn dedup_removes_a_copy_whose_large_extra_a_person_set_to_nothing() {
+        use crate::corrections::{fixtures::correction, AllCorrections};
+        use crate::torrents::fixtures::{added_directly, film_file, unplaced};
+        use crate::torrents::Placement;
+        const MAKING_OF: &str = "Skyfall/Behind.The.Scenes.mkv";
+        let corrected = added_directly(
+            vec![film_title(SKYFALL)],
+            vec![
+                with_quality(
+                    film_file("Skyfall/Skyfall.720p.mkv", 4 * GB, SKYFALL),
+                    qs(720, 3_000, 1),
+                ),
+                unplaced(MAKING_OF, 1_400_000_000),
+            ],
+        );
+        let records = recs(vec![
+            ("corrected", corrected),
+            (
+                "sky",
+                films(Origin::AddedDirectly, &[(SKYFALL, qs(2160, 8_000, 1))]),
+            ),
+        ]);
+        let set_to_nothing = AllCorrections {
+            by_hash: [(
+                "corrected".to_string(),
+                vec![correction(
+                    MAKING_OF,
+                    1_400_000_000,
+                    Placement::Film { tmdb_id: SKYFALL },
+                    Placement::Nothing { beside: None },
+                )],
+            )]
+            .into(),
+            ..AllCorrections::default()
+        };
+        let listing = listing_of(&records);
+        let removed_with = |corrections: &AllCorrections| {
+            removed(&plan_dedup(
+                &records,
+                &[movie(SKYFALL)].into_iter().collect(),
+                &hset(&["corrected", "sky"]),
+                &[],
+                &files_of(&listing),
+                &default_prefs(),
+                corrections,
+            ))
+        };
+        assert_eq!(removed_with(&set_to_nothing), vec!["corrected"]);
+        assert!(
+            removed_with(&AllCorrections::default()).is_empty(),
+            "control: uncorrected, it is a set DMM could not split"
+        );
+    }
+
     /// Rule 31: a torrent DMM fetched has no such protection. A fetched pack with a special that
     /// maps to no episode goes for a better pack of its episodes, and a fetched film with a file
     /// placed on nothing goes for a better copy of the film.
@@ -9447,7 +9677,7 @@ mod tests {
             BREAKING_BAD,
         )];
         let pack = bb_pack(Origin::Fetched, eps(1, 1, 2), qs(720, 3_000, 1), special);
-        assert!(!crate::keeping::protected(&pack));
+        assert!(!crate::keeping::protected(&pack, &[]));
         let records = recs(vec![
             ("pack", pack),
             (
@@ -9645,6 +9875,7 @@ mod tests {
                 &[],
                 &files,
                 &default_prefs(),
+                &Default::default(),
             ))
         };
         assert!(
@@ -9724,6 +9955,7 @@ mod tests {
                 &slots_on(&hset(&["single"])),
                 &files,
                 &default_prefs(),
+                &Default::default(),
             ))
         };
         assert!(
@@ -9783,6 +10015,7 @@ mod tests {
             &[],
             &files,
             &default_prefs(),
+            &Default::default(),
         );
         assert_eq!(removed(&plan), vec!["rus2"]);
     }
@@ -11434,6 +11667,73 @@ mod reconcile_wanted_tests {
         );
     }
 
+    /// Rule 19 of the re-match design: a hand-added copy of Skyfall whose 1.4 GB making-of a person
+    /// set to "Not a film or an episode" goes once Skyfall's delay has run out, as a plain copy
+    /// would, and is still due when the removal runs. Without the correction it is a set DMM could
+    /// not split, and stays.
+    #[tokio::test]
+    async fn the_list_rule_removes_a_copy_whose_large_extra_a_person_set_to_nothing() {
+        use crate::torrents::fixtures::{added_directly, film, film_file, unplaced};
+        use crate::torrents::Placement;
+        const MAKING_OF: &str = "Skyfall/Making.Of.mkv";
+        for corrected in [true, false] {
+            let store = mem_store();
+            store
+                .put_torrent(
+                    "copy".into(),
+                    added_directly(
+                        vec![film(37724, "Skyfall", "2012")],
+                        vec![
+                            film_file("Skyfall/Skyfall.2012.mkv", 8_000_000_000, 37724),
+                            unplaced(MAKING_OF, 1_400_000_000),
+                        ],
+                    ),
+                )
+                .await
+                .unwrap();
+            if corrected {
+                store
+                    .put_corrections(
+                        "copy".into(),
+                        vec![crate::corrections::fixtures::correction(
+                            MAKING_OF,
+                            1_400_000_000,
+                            Placement::Film { tmdb_id: 37724 },
+                            Placement::Nothing { beside: None },
+                        )],
+                    )
+                    .await
+                    .unwrap();
+            }
+            leaving(&store, (MediaType::Movie, 37724), 100).await;
+            let torrents = vec![torrent("t1", "copy")];
+            let now = 100 + 604_800;
+            let planned = plan_reconcile_ops(&store, &torrents, now, 604_800)
+                .await
+                .unwrap();
+            let present: std::collections::HashSet<String> = ["copy".to_string()].into();
+            let due = [(MediaType::Movie, 37724)];
+            let written = store.corrections_written();
+            let still_due =
+                still_due_for_removal(&store, "copy", &due, &present, now, 604_800, written)
+                    .await
+                    .is_some();
+            if corrected {
+                assert_eq!(
+                    planned,
+                    vec![ReconcileOp::Remove {
+                        hash: "copy".into(),
+                        due: vec![(MediaType::Movie, 37724)],
+                    }]
+                );
+                assert!(still_due, "still due when the removal runs");
+            } else {
+                assert!(planned.is_empty(), "control: {planned:?}");
+                assert!(!still_due, "control");
+            }
+        }
+    }
+
     /// Rule 32: a listed film whose only copy sits in a set DMM fetched for another film is in the
     /// library, so it is not fetched.
     #[tokio::test]
@@ -12617,6 +12917,68 @@ mod reconcile_wanted_tests {
         run(1_000 + 604_800).await;
         assert_eq!(deleted.lock().unwrap().as_slice(), &["t1".to_string()]);
         assert!(store.get_owned("aaa".into()).await.is_none());
+    }
+
+    /// A correction of a torrent the list rule is deleting is refused as changed, so it is never
+    /// written over a copy that is going: the removal checks the torrent again and holds it from
+    /// that check to the end of its deletes.
+    #[tokio::test]
+    async fn a_correction_is_refused_while_the_list_rule_deletes_its_torrent() {
+        let store = mem_store();
+        store
+            .put_owned(
+                "aaa".into(),
+                owned_record(1396, MediaKind::Series, mirror()),
+            )
+            .await
+            .unwrap();
+        leaving(&store, (MediaType::Show, 1396), 1_000).await;
+        identify(&store, &[("t1", "AAA")]).await;
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let corrected = Arc::new(super::test_support::CorrectedAtTheFirstDelete {
+            inner: MockProvider {
+                torrents: vec![torrent("t1", "AAA")],
+                deleted: deleted.clone(),
+                ..Default::default()
+            },
+            store: store.clone(),
+            hashes: vec!["aaa"],
+            applied: std::sync::Mutex::new(Vec::new()),
+        });
+        let provider: Arc<dyn DebridProvider> = corrected.clone();
+        let tmdb = Arc::new(crate::tmdb_client::TmdbClient::offline().await);
+        let engine = super::test_support::test_engine(
+            provider.clone(),
+            store.clone(),
+            Arc::new(crate::scraper::MockScraper::default()),
+            None,
+            tmdb.clone(),
+        )
+        .await;
+        let idle = Arc::new(crate::read_activity::ReadActivity::without_startup_grace());
+        let config = super::test_support::default_config();
+        reconcile_wanted(
+            &engine,
+            &provider,
+            &tmdb,
+            &store,
+            &idle,
+            Duration::from_secs(300),
+            WatchlistRun {
+                now: 1_000 + 604_800,
+                config: &config,
+                gate: &crate::account_move::RunGate::default(),
+            },
+        )
+        .await;
+
+        assert_eq!(deleted.lock().unwrap().as_slice(), &["t1".to_string()]);
+        assert_eq!(
+            corrected.applied.lock().unwrap().as_slice(),
+            &[("aaa".to_string(), false)]
+        );
+        assert!(store.get_owned("aaa".into()).await.is_none());
+        assert!(store.corrections_of("aaa".into()).await.unwrap().is_empty());
     }
 
     /// A provider over `inner` whose first `delete_torrent` applies `changes` to the lists before
@@ -16643,6 +17005,117 @@ mod dedup_owned_tests {
             logs.contains("dedup: the corrections could not be read"),
             "{logs}"
         );
+    }
+
+    /// A correction that lands while dedup deletes: dedup plans to remove two worse copies of a
+    /// film, and while it deletes the first an admin corrects both copies' files to Spectre. The
+    /// copy being deleted is not corrected (the correction is refused as changed), and the other,
+    /// now Spectre's only copy, is not deleted: dedup checks each copy again right before its
+    /// delete and leaves one that changed since it judged it.
+    #[tokio::test]
+    async fn dedup_never_deletes_a_copy_corrected_after_it_was_judged() {
+        let store = mem_store();
+        for (hash, score) in [("best", 100), ("worse1", 50), ("worse2", 40)] {
+            store
+                .put_torrent(hash.into(), read(movie_owned(27205, score)))
+                .await
+                .unwrap();
+        }
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = Arc::new(super::test_support::CorrectedAtTheFirstDelete {
+            inner: MockProvider {
+                torrents: vec![
+                    torrent("t_best", "best"),
+                    torrent("t_worse1", "worse1"),
+                    torrent("t_worse2", "worse2"),
+                ],
+                deleted: deleted.clone(),
+                ..Default::default()
+            },
+            store: store.clone(),
+            hashes: vec!["worse1", "worse2"],
+            applied: std::sync::Mutex::new(Vec::new()),
+        });
+        let torrents = provider.get_torrents().await.unwrap();
+        let app = build_app(store.clone(), provider.clone(), true).await;
+        dedup_owned(
+            &app,
+            &app.config.get(),
+            &torrents,
+            &std::collections::HashSet::new(),
+            &servable(&torrents),
+            app.config.get().dedup_remove_duplicates,
+        )
+        .await;
+
+        let deleted = deleted.lock().unwrap().clone();
+        assert_eq!(deleted.len(), 1, "{deleted:?}");
+        let gone = deleted[0].trim_start_matches("t_");
+        let applied = provider.applied.lock().unwrap().clone();
+        for (hash, written) in &applied {
+            assert_eq!(*written, hash != gone, "{hash}: {applied:?}");
+        }
+        let corrected = if gone == "worse1" { "worse2" } else { "worse1" };
+        let stays = store.get_torrent(corrected.into()).await.expect("it stays");
+        assert_eq!(
+            stays.film_copy(206647).map(|f| f.bytes),
+            Some(2_000_000_000)
+        );
+        assert!(store.get_torrent(gone.into()).await.is_none());
+    }
+
+    /// Ruling 25, the other order: dedup plans to remove two worse copies of a film because the
+    /// best copy serves it, and while it deletes the first an admin corrects the best copy to
+    /// Spectre. The second worse copy is unchanged, but a correction was written during the pass,
+    /// so the rest of the pass's deletes wait for the next pass and the film keeps a copy.
+    #[tokio::test]
+    async fn dedup_deletes_nothing_more_once_a_correction_is_written_during_the_pass() {
+        let store = mem_store();
+        for (hash, score) in [("best", 100), ("worse1", 50), ("worse2", 40)] {
+            store
+                .put_torrent(hash.into(), read(movie_owned(27205, score)))
+                .await
+                .unwrap();
+        }
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = Arc::new(super::test_support::CorrectedAtTheFirstDelete {
+            inner: MockProvider {
+                torrents: vec![
+                    torrent("t_best", "best"),
+                    torrent("t_worse1", "worse1"),
+                    torrent("t_worse2", "worse2"),
+                ],
+                deleted: deleted.clone(),
+                ..Default::default()
+            },
+            store: store.clone(),
+            hashes: vec!["best"],
+            applied: std::sync::Mutex::new(Vec::new()),
+        });
+        let torrents = provider.get_torrents().await.unwrap();
+        let app = build_app(store.clone(), provider.clone(), true).await;
+        dedup_owned(
+            &app,
+            &app.config.get(),
+            &torrents,
+            &std::collections::HashSet::new(),
+            &servable(&torrents),
+            app.config.get().dedup_remove_duplicates,
+        )
+        .await;
+
+        assert_eq!(
+            *provider.applied.lock().unwrap(),
+            [("best".to_string(), true)]
+        );
+        let deleted = deleted.lock().unwrap().clone();
+        assert_eq!(deleted.len(), 1, "{deleted:?}");
+        let other = if deleted[0] == "t_worse1" {
+            "worse2"
+        } else {
+            "worse1"
+        };
+        assert!(store.get_torrent(other.into()).await.is_some());
     }
 
     /// Two present copies of the same title; selection points at the kept (better) one so quality

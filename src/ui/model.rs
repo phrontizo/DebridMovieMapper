@@ -1299,7 +1299,13 @@ async fn read_library(
     let (on_a_list, leaving) = keeping::listed_and_leaving(&lists);
     let delay = config.watchlist.removal_delay_secs;
     let kept = keeping::kept_until(&torrents, &on_a_list, &leaving, now, delay);
-    let sets = keeping::TorrentsByTitle::new(&torrents, &present);
+    // A file a person placed does not make a set DMM could not split, as the list rule reads it;
+    // a read that fails leaves every such set as DMM read it, as the list rule does then.
+    let corrections = store.try_all_corrections().await.unwrap_or_else(|e| {
+        warn!("The library could not read the corrections: {e}");
+        crate::corrections::AllCorrections::default()
+    });
+    let sets = keeping::TorrentsByTitle::new(&torrents, &present, &corrections);
     let mut listed: BTreeMap<(MediaType, u64), Vec<(String, bool)>> = BTreeMap::new();
     let mut viewer_listed_at: HashMap<(MediaType, u64), u64> = HashMap::new();
     for e in &lists.entries {
@@ -1466,12 +1472,17 @@ async fn read_library(
             }
         }
     };
+    // A member never reads a release's or a file's own name (ruling 24): when cleaning leaves
+    // nothing of it, their name for the item is the neutral one.
+    let admin = viewer.role == crate::users::Role::Admin;
     let mut unmatched: Vec<Unmatched> = unidentified
         .into_iter()
         .map(|(hash, rec, info)| {
             let meta = crate::identification::fallback_metadata(info);
             let name = meta.title.trim();
-            let name = if name.is_empty() {
+            let name = if !admin && !crate::identification::names_by_a_cleaned_name(info) {
+                ""
+            } else if name.is_empty() {
                 info.filename.trim()
             } else {
                 name
@@ -4040,6 +4051,53 @@ mod tests {
         let clip = cards.iter().find(|c| c.title == "Clip").unwrap();
         assert_eq!(clip.status, CardStatus::SetAside);
         assert_eq!(clip.copy, None);
+    }
+
+    /// Ruling 24: an unmatched item whose name cleaning leaves nothing of keeps its raw name for
+    /// an admin, and a member reads a neutral name, never a release's or a file's own.
+    #[tokio::test]
+    async fn a_member_never_reads_the_raw_name_of_an_unmatched_item() {
+        use crate::torrents::fixtures::{added_directly, unplaced};
+        let l = lib().await;
+        let sam = person(&l.store, "Sam").await;
+        let ada = crate::users::add_user(
+            &l.store,
+            crate::users::NewUser {
+                name: "Ada".into(),
+                role: crate::users::Role::Admin,
+                password: Some("password1".into()),
+                jellyfin: None,
+            },
+            2,
+        )
+        .await
+        .unwrap();
+        for (n, name) in [(95, "00000.mkv"), (96, "Home Video.mkv")] {
+            let rec = added_directly(Vec::new(), vec![unplaced(name, 900_000_000)]);
+            l.store.put_torrent(hash(n), rec).await.unwrap();
+            let listed = info(&hash(n), name);
+            l.store
+                .put_infos(vec![(listed.id.clone(), listed)])
+                .await
+                .unwrap();
+        }
+        let names = |cards: Vec<Card>| {
+            let mut names: Vec<String> = cards
+                .into_iter()
+                .filter(|c| c.status == CardStatus::Unmatched)
+                .map(|c| c.title)
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(
+            names(library_for(&l, &ada).await.cards()),
+            ["00000.mkv", "Home Video"]
+        );
+        assert_eq!(
+            names(library_for(&l, &sam).await.cards()),
+            ["Home Video", "Unnamed item"]
+        );
     }
 
     /// Ruling 4: the corrections are paired with every file of the record at once, so of two

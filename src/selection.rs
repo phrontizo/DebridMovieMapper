@@ -2672,8 +2672,15 @@ mod tests {
                 file_path: "Show.S05E01.720p.WEB.mkv".into(),
             },
         )];
-        let plan =
-            crate::tasks::plan_dedup(&records, &kept, &present, &selection, &files, &prefs());
+        let plan = crate::tasks::plan_dedup(
+            &records,
+            &kept,
+            &present,
+            &selection,
+            &files,
+            &prefs(),
+            &Default::default(),
+        );
         assert!(
             plan.remove.is_empty(),
             "the 720p single is kept beside {s05e01}: {plan:?}"
@@ -2732,9 +2739,16 @@ mod tests {
             .into();
             let kept = records.iter().flat_map(|(_, r)| r.title_keys()).collect();
             let present: HashSet<String> = ["single".to_string(), "pack".to_string()].into();
-            let removed =
-                crate::tasks::plan_dedup(&records, &kept, &present, &selection, &files, &prefs())
-                    .remove;
+            let removed = crate::tasks::plan_dedup(
+                &records,
+                &kept,
+                &present,
+                &selection,
+                &files,
+                &prefs(),
+                &Default::default(),
+            )
+            .remove;
             if moves {
                 assert_eq!(
                     repoints,

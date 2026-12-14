@@ -31,7 +31,8 @@ The film or the one episode that the library serves from no copy is refused with
 So is the film or the one episode it serves from more than one file, of one copy or of two, such as two versions of an episode under different original names, since DMM cannot tell which one the member watched (ruling 19); an admin corrects it from the copy's page.
 Of a whole show, each copy that serves an episode they have a play of is taken, every one of them where the library serves an episode from more than one.
 An episode the library serves from no copy is left out, and the show is `NoSuchCopy` only when the library serves none of the episodes they have a play of.
-`Unreadable` when the records cannot be read.
+`Unreadable` when the records cannot be read, and in place of `NoSuchCopy` when a release that holds the title has a corrections row that does not decode, or the corrections cannot be read, since the tree serves nothing from such a release and an admin cannot correct it from the copy's page either (`served_by_none`).
+`names_a_copy` runs these checks alone, with no TMDB, so a member's first screen can say the refusal before the search (`ui.md`).
 Those subjects are planned as an admin's are, with every refusal below, so a member's correction has an admin's effect on the copies it names.
 A refusal of any one copy refuses the whole plan, so one copy of a whole show that is still being checked or whose files are unread refuses the whole show's correction.
 A copy whose corrections row does not decode refuses it too, which can happen only while the tree is older than the row, since the tree serves nothing from such a release (ruling 9).
@@ -56,12 +57,11 @@ It refuses, with nothing changed:
 
 - `NoSuchCopy` for a release with no record, a path the record does not hold, a title none of its files is shown as or beside, and a file DMM does not treat as a video (`vfs::is_video_file` is false, as for a sample or an extra; ruling 11), since neither placing nor the engines place such a file;
 - `StillChecking` for a `Pending` copy that is not a lapsed copy added back (`re_added`), and `NotReadYet` for a copy whose files are unread (rule 18); an undo is refused the same way;
-- `Unreadable` for a release whose corrections row does not decode, so no correction is made or removed on it, and when the selection cannot be read (`Store::try_all_selection`), since a plan made without it would leave slots naming a moved file;
+- `Unreadable` for a record that cannot be read or does not decode (`Store::try_get_torrent`), for a release whose corrections row does not decode, so no correction is made or removed on it, and when the selection cannot be read (`Store::try_all_selection`), since a plan made without it would leave slots naming a moved file;
   also when the records, the lists (`Store::list_snapshot`), the watch state (`Store::try_all_watch`), the users, the designated user (`Store::try_ui_setting`), the time setup finished (`Store::try_setup_finished_at`) or the settings record cannot be read, since a plan made without one of them would move plays and drop entries against nothing;
 - `TmdbUnavailable` when TMDB does not answer within `tmdb_wait`, or answers an error, for the title or for the season (rule 5);
 - `NoSuchEpisode` for a season TMDB refuses (a 404) or an episode in the range it does not list, a range whose first episode is after its last included (rule 10);
-- `NothingToChange` when the record and the row would say the same as before, whoever said it and whenever (the same correction again), and for an undo of a file with no correction;
-  also for a change that shows every file as it is shown now, such as a file set to the film it is shown as or a whole title set to itself, though its row would say it (ruling 21), so an admin's page and a member's give the same answer.
+- `NothingToChange` for a change that shows every file as it is shown now, such as the same correction again, a file set to the film it is shown as or a whole title set to itself, though its row would say it (ruling 21), so an admin's page and a member's give the same answer, and for an undo of a file with no correction.
 
 The target's title is read from TMDB with its name, year, original and spoken languages, and IMDB id, which is empty when TMDB knows none (rule 4, decision 18).
 A file corrected to a film is placed as the film, and to episodes on those episodes, season 0 included.
@@ -87,7 +87,10 @@ A copy DMM fetched that no longer holds what it was fetched for becomes one adde
 What it holds is the film's copy for a fetch of a film and the episode for a fetch of one episode.
 A copy fetched for a whole season, or for a whole show, holds it while any one episode of that season or show is placed on a file, and becomes added directly only when none is (ruling 13).
 Only a file placed on the film or on an episode holds what the copy was fetched for, so a show copy left with only extras beside the show, or a film copy left with only a file beside the film, becomes added directly.
-One that still holds it stays fetched, and so does one that did not hold it before the correction either.
+One that still holds it stays fetched.
+One that held nothing it was fetched for before the correction either, such as a show's copy whose every file was beside the show, also becomes added directly once a correction moves its files.
+An undo that leaves the release no correction puts the copy back as DMM read it before the first correction, how it arrived included (rule 13), so such a copy is fetched for the show again and is not protected as one added directly with files DMM could not place (`a_fetched_copy_whose_files_were_all_beside_its_show_becomes_added_directly`).
+A partial undo, which leaves corrections in the row, follows what the copy holds, as a correction does.
 A copy a correction made added directly, whose row says DMM had fetched it, is fetched again with its `fetched_for` once it holds that again, whether by an undo or by a later correction (ruling 14).
 That holds for a record the account mirror adopted again, as added directly, after DMM forgot it: the corrections row outlives the record and is what remembers that DMM fetched the release.
 
@@ -127,7 +130,8 @@ A user's play of such an item moves when all three conditions of rule 25 hold:
 
 The play moves with its played mark, position and time, and the item it left keeps a cut-off at the plan's time (rule 26, `Store::move_plays`).
 When two of one user's plays would go to the same item, as when a whole show is corrected and two files land on one episode of B, the later play moves and the other stays where it was; of two plays of the same time, the first in the record's file order moves.
-A move is to be written to the server the settings record names when its user is linked to Jellyfin (`PlayMove::server`, rule 27), and to no server otherwise.
+A move is to be written to Jellyfin when its user is linked to it (`PlayMove::linked`, rule 27, decision 10), also before the settings record names a server, and is never written for a user who is not linked.
+`PlayMove::server` names the server when the settings record names one, and the row the play arrives in is then reckoned against it; a row with none is reckoned at the user's next reading.
 
 ## What follows for the lists
 
@@ -163,7 +167,7 @@ It also holds a listed show when an episode of it the corrected copy supplied is
 `apply(app, by, subject, target, drawn, now, tmdb_wait)` holds `AppState::jellyfin_gate` for reading from its plan to its last Jellyfin call, so the server the plan read from the settings record is the one it writes to.
 It plans again at `now` and refuses with `Changed` when the plan's fingerprint is not `drawn`, the one the confirming screen was drawn with (rule 38).
 When the plan made again does not encode, it refuses with `Unsaved` and logs the release's first eight characters at warn.
-It then writes the plan with `Store::apply_correction` in one transaction, the records, rows, slots, list changes and play moves together, which refuses with nothing written when a record or a corrections row is no longer the one the plan was drawn from (`Changed`); a write the store fails is `Unsaved`.
+It then writes the plan with `Store::apply_correction` in one transaction, the records, rows, slots, list changes and play moves together, which refuses with nothing written when a record or a corrections row is no longer the one the plan was drawn from, or while a removal is deleting one of the releases (`Store::claim_for_removal`), both as `Changed`; a write the store fails is `Unsaved`.
 The write waits for the user changes' lock (`users::user_changes_guard`).
 A reading of Jellyfin holds that lock from its reading of the store to its write (`jellyfin_sync`), so a reading under way cannot store the old item's play again after the correction moved it: the correction writes before the reading reads the store or after it has written.
 Under the lock a user's own correction is refused with `NotAllowed` when its title has left their list or the play it was allowed by is gone, since the list page takes the same lock to remove a title.
@@ -174,7 +178,7 @@ A correction made is logged at info with the user's name, the release's first ei
 No path is logged.
 
 Then, holding no lock but the gate, it clears the old marks on Jellyfin (rule 27, decision 10).
-For each user whose moves are to be written to the server, it reads the user's items once (`JellyfinClient::user_items`) and sends `DELETE /UserPlayedItems/{itemId}?userId={userId}` (`JellyfinClient::clear_played`) for each item Jellyfin reports played or started whose every film or episode (`jellyfin_sync::titles_of_item`) is one whose play moved.
+For each user linked to Jellyfin whose play moved, it reads the user's items once (`JellyfinClient::user_items`) and sends `DELETE /UserPlayedItems/{itemId}?userId={userId}` (`JellyfinClient::clear_played`) for each item Jellyfin reports played or started whose every film or episode (`jellyfin_sync::titles_of_item`) is one whose play moved.
 An item that also stands for an episode whose play stayed, such as a file of two episodes of which only one episode's play moved, is left alone.
 All of these calls together get ten seconds.
 A call that fails, or a Jellyfin that does not answer in time, is logged at warn with no address or key and changes nothing else: the correction is already written, and the cut-off keeps the old mark from counting (rule 26).

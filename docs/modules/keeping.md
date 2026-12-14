@@ -50,6 +50,8 @@ A film whose year the record does not know has no name that shows it, so every s
 The test errs towards keeping: a dated name whose title or year differs from TMDB's for the film also makes a set, even for a second cut of the film (`docs/design/watchlists.md`, rule 8).
 The other way round, a file of another film whose name reads as the film's own title and year, such as a namesake of the same year, or a same-year `Part 2` beside a film TMDB calls by the bare stem, shows the film; placing reads it as the same title too.
 A torrent DMM fetched is never one, and nor is one whose files are unread or that holds two titles.
+A file a person placed, set to nothing included, is never what DMM could not place: `protected` and `is_unsplit_set` take the release's corrections and leave such a file out (`placed_by_a_person`), so a making-of an admin said is nothing neither protects its torrent nor makes it a set.
+`list_rule_removals` and `TorrentsByTitle::new` take every release's corrections (`AllCorrections`) for the same reason.
 So the upgrade prune's carve-out for a torrent added directly whose files are unread (ruling 26, `upgrade::prunable_after_swap`) never meets an unsplit set, whose files are read by definition.
 `observe`'s reap of a dead or stuck torrent asks neither kind, so it removes a set the debrid service reports dead, or that has been stuck for `STALL_TIMEOUT_SECS`, as it does any such torrent.
 The test is a function of this module, and not a method of `TorrentRecord`, because placing already uses the record's types.

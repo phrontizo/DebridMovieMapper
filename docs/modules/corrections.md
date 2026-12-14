@@ -24,10 +24,6 @@ A file of another name or another size has no correction; a file listed under an
 `placing::place_torrent` places each file `by_listed_path` pairs as its correction says, before it reads any name (rule 6, `placing.md`).
 The scan's tree build takes the files it pairs as the corrected ones, which the tree names by their placement (rule 14, `tasks::corrected_files`, `vfs.md`).
 
-`of_file(corrections, path, bytes)` is the correction of one of a record's files: the one made at its path, else the closest of those made for a file of its name and size.
-It looks at the one file alone, as `torrents::listed_file` does, and keeps no account of the files other corrections took.
-So where two files of one name and size both lie close to a correction, it can give that correction to a file `by_listed_path` pairs with another correction, or give one correction to both files; a caller that has the whole listing uses `by_listed_path`.
-
 ## What the fetch and the check ask
 
 `away_from(corrections, kind, tmdb_id)` says what a release's corrections moved away from a title (rule 20), as an `Away`.
@@ -45,6 +41,7 @@ A request for a show that names no episode, and a title no correction places a f
 ## A row that cannot be read
 
 `AllCorrections` is every release's corrections as `Store::try_all_corrections` reads them: `by_hash`, the lists by lowercased hash, and `unreadable`, the hashes whose row does not decode.
+`of(hash)` gives one release's list, matched case-insensitively, and an empty list for a release with none or whose row does not decode.
 `has_any(hash)` is true for a release with at least one correction and for one whose row does not decode.
 
 A row that does not decode fails its own release and no other.

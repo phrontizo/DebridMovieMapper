@@ -63,6 +63,14 @@ impl AllCorrections {
         let hash = hash.to_ascii_lowercase();
         self.unreadable.contains(&hash) || self.by_hash.get(&hash).is_some_and(|c| !c.is_empty())
     }
+
+    /// The corrections of the release `hash`: none when it has none, and none when its row does
+    /// not decode, so a caller that subtracts what a person placed subtracts nothing then.
+    pub fn of(&self, hash: &str) -> &[Correction] {
+        self.by_hash
+            .get(&hash.to_ascii_lowercase())
+            .map_or(&[], Vec::as_slice)
+    }
 }
 
 /// Each correction under the path of the file of `info` it names (rule 3): the file listed at its
@@ -83,26 +91,6 @@ pub fn by_listed_path<'a>(
         .zip(corrections)
         .filter_map(|(at, c)| at.map(|i| (info.files[i].path.clone(), c)))
         .collect()
-}
-
-/// The correction of a record's file at `path`, of `bytes`: the one made at that path, else, of
-/// those made for a file of its name and size, the closest, the first of those as close. It looks
-/// at the one file alone, as `torrents::listed_file` does, so where two files of one name and size
-/// both lie close to a correction it can disagree with [`by_listed_path`], which a caller that has
-/// the whole listing uses.
-pub fn of_file<'a>(
-    corrections: &'a [Correction],
-    path: &str,
-    bytes: u64,
-) -> Option<&'a Correction> {
-    corrections.iter().find(|c| c.path == path).or_else(|| {
-        corrections
-            .iter()
-            .filter(|c| c.bytes == bytes)
-            .filter_map(|c| crate::torrents::closeness(path, &c.path).map(|key| (key, c)))
-            .min_by_key(|(key, _)| *key)
-            .map(|(_, c)| c)
-    })
 }
 
 /// What of a title a release's corrections moved its files away from (rule 20).
@@ -276,15 +264,12 @@ mod tests {
     }
 
     /// The corrections `by_listed_path` gives the files of `listed`, by the index of each in
-    /// `corrections`, and the same for `of_file` asked of each listed file as a record's file: the
-    /// two must agree, so the check of a listing and the placing of a record find the same
-    /// correction for one file.
+    /// `corrections`.
     fn found(corrections: &[Correction], listed: &[(&str, u64)]) -> Vec<(String, Option<usize>)> {
         let info = listing(listed);
         let index_of = |c: &Correction| corrections.iter().position(|o| std::ptr::eq(o, c));
         let by_path = by_listed_path(corrections, &info);
-        let found: Vec<(String, Option<usize>)> = info
-            .files
+        info.files
             .iter()
             .map(|f| {
                 (
@@ -292,19 +277,7 @@ mod tests {
                     by_path.get(&f.path).and_then(|c| index_of(c)),
                 )
             })
-            .collect();
-        let of_files: Vec<(String, Option<usize>)> = info
-            .files
-            .iter()
-            .map(|f| {
-                (
-                    f.path.clone(),
-                    of_file(corrections, &f.path, f.bytes).and_then(index_of),
-                )
-            })
-            .collect();
-        assert_eq!(of_files, found, "of_file and by_listed_path disagree");
-        found
+            .collect()
     }
 
     fn at(path: &str, index: Option<usize>) -> (String, Option<usize>) {

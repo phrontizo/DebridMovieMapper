@@ -191,9 +191,10 @@ impl Plan {
 /// correction to remove (rule 28). Any user, an admin too, may correct a title on their own list
 /// that they started (`Subject::Mine`, rules 29 and 30): [`mine`] refuses it first, then names the
 /// copies and files the library serves them as an admin would, and those are planned as an
-/// admin's are. For each copy, its record, the release's corrections (a row that does not decode
-/// is `Unreadable`), the release's cached listing (else the record's files) and the selection
-/// slots are read, and the target is read from TMDB once within `tmdb_wait` (rule 5). A refusal
+/// admin's are. For each copy, its record and the release's corrections (a read that fails or a
+/// row that does not decode is `Unreadable`), the release's cached listing (else the record's
+/// files) and the selection slots are read, and the target is read from TMDB once within
+/// `tmdb_wait` (rule 5). A refusal
 /// of any one copy refuses the whole plan. Then every record, the lists, the watch state, the
 /// users and the settings record are read ([`read_library`], `Unreadable` when one cannot be), and
 /// [`follow`] plans what follows for the plays and the lists.
@@ -224,8 +225,9 @@ pub(crate) async fn plan(
         };
         let record = app
             .store
-            .get_torrent(hash.clone())
+            .try_get_torrent(hash.clone())
             .await
+            .map_err(|_| Refused::Unreadable)?
             .ok_or(Refused::NoSuchCopy)?;
         may_be_corrected(&record, subject)?;
         let corrections = app
@@ -368,10 +370,11 @@ async fn still_allowed(store: &Store, by: &UserRecord, subject: &Subject) -> Res
 /// copy that serves one of the episodes ([`Served`]), each of them where the library serves an
 /// episode from two. A copy of what they have no play of is never named. The film or the one
 /// episode the library serves from no file, or from more than one file of one copy or of two, is
-/// `NoSuchCopy` (rulings 18 and 19); a copy the tree shows whose files are unread counts as
-/// serving what its record holds. Of a whole show, an episode it serves from no copy is left out,
-/// and the show is `NoSuchCopy` only when it serves none of them. `Unreadable` when the records
-/// cannot be read.
+/// `NoSuchCopy` (rulings 18 and 19), or `Unreadable` when served from none while a release that
+/// holds it has a corrections row that does not decode (ruling 9, [`served_by_none`]); a copy the
+/// tree shows whose files are unread counts as serving what its record holds. Of a whole show, an
+/// episode it serves from no copy is left out, and the show is refused so only when it serves none
+/// of them. `Unreadable` when the records cannot be read.
 async fn mine(
     app: &AppState,
     by: &UserRecord,
@@ -396,6 +399,9 @@ async fn mine(
     let mut subjects: Vec<Subject> = Vec::new();
     for item in asked {
         let copies = served.of(item);
+        if one_item && copies.is_empty() {
+            return Err(served_by_none(&app.store, &records, title).await);
+        }
         if one_item && copies.len() != 1 {
             return Err(Refused::NoSuchCopy);
         }
@@ -423,9 +429,46 @@ async fn mine(
         }
     }
     if subjects.is_empty() {
-        return Err(Refused::NoSuchCopy);
+        return Err(served_by_none(&app.store, &records, title).await);
     }
     Ok(subjects)
+}
+
+/// Whether a user's own correction (`Subject::Mine`) names a copy the library serves, as [`plan`]
+/// finds it before it asks TMDB anything: what [`mine`] refuses, so a member's first screen can say
+/// it before the search. Any other subject passes.
+pub(crate) async fn names_a_copy(
+    app: &AppState,
+    by: &UserRecord,
+    subject: &Subject,
+) -> Result<(), Refused> {
+    match subject {
+        Subject::Mine { title, episode } => mine(app, by, *title, *episode).await.map(|_| ()),
+        _ => Ok(()),
+    }
+}
+
+/// Why the library serves `title` from no copy: `Unreadable` when a release of `records` that
+/// holds it has a corrections row that does not decode, which the tree does not serve and no one
+/// can correct (ruling 9), or when the corrections cannot be read; else `NoSuchCopy`.
+async fn served_by_none(
+    store: &Store,
+    records: &HashMap<String, TorrentRecord>,
+    title: TitleRef,
+) -> Refused {
+    match store.try_all_corrections().await {
+        Ok(all) => {
+            let unreadable = records.iter().any(|(hash, record)| {
+                record.holds(title.kind, title.tmdb_id) && all.unreadable.contains(hash)
+            });
+            if unreadable {
+                Refused::Unreadable
+            } else {
+                Refused::NoSuchCopy
+            }
+        }
+        Err(e) => unreadable(e),
+    }
 }
 
 /// A copy the library serves an item from, as [`Served::from_tree`] finds it.
@@ -736,16 +779,15 @@ async fn follows_still(app: &AppState, plan: &Plan, now: u64) -> Result<(), Refu
 }
 
 /// Rule 27: clear, on Jellyfin, the played mark and position each user had of an item whose play
-/// moved, once, while Jellyfin still has the old item. Only the moves to be written to the server
-/// count (a user linked to Jellyfin, with a server named in the settings record), and only with a
-/// Jellyfin client. Each such user's items are read once, and each item Jellyfin reports played or
+/// moved, once, while Jellyfin still has the old item. Only the moves of a user linked to Jellyfin
+/// count, and only with a Jellyfin client. Each such user's items are read once, and each item Jellyfin reports played or
 /// started whose every film or episode (`jellyfin_sync::titles_of_item`) is one whose play moved
 /// is cleared (`JellyfinClient::clear_played`). All of it gets `wait`; a call that fails, or a
 /// Jellyfin that does not answer in time, is logged at warn and leaves the mark on the server,
 /// where rule 26 keeps it from counting. No log carries the server's address or key.
 async fn clear_old_marks(app: &AppState, plays: &[PlayMove], wait: Duration) {
     let mut moved_from: BTreeMap<&str, HashSet<&MappedItem>> = BTreeMap::new();
-    for m in plays.iter().filter(|m| m.server.is_some()) {
+    for m in plays.iter().filter(|m| m.linked) {
         moved_from.entry(&m.user_id).or_default().insert(&m.from);
     }
     if moved_from.is_empty() {
@@ -1001,7 +1043,8 @@ fn held_as_its_own(records: &[(String, TorrentRecord)], title: &TitleKey) -> boo
 /// (`TorrentRecord::in_library_since`); and the user has no later play of the item it goes to.
 /// Of two plays of one user that would go to one item, the later goes, the first of them when
 /// they are of the same time, and the other stays. Each move is at `now`, and is to be written to
-/// the Jellyfin server the settings record names when its user is linked to Jellyfin (rule 27).
+/// Jellyfin when its user is linked to it (rule 27, decision 10), naming the server the settings
+/// record names when it names one.
 fn plays_moved<'a>(
     copies: &'a [CopyChange],
     library: &Library,
@@ -1028,11 +1071,11 @@ fn plays_moved<'a>(
     let users: BTreeSet<&str> = library.watch.iter().map(|(u, ..)| u.as_str()).collect();
     let mut moved = Vec::new();
     for user in users {
-        let server = library
+        let linked = library
             .users
             .iter()
-            .find(|u| u.id == user && u.jellyfin_user_id.is_some())
-            .and(library.server.clone());
+            .any(|u| u.id == user && u.jellyfin_user_id.is_some());
+        let server = library.server.clone().filter(|_| linked);
         let mut landing: Vec<Moved<'a>> = Vec::new();
         for (copy, from, to) in &candidates {
             let Some(item) = stored(user, from) else {
@@ -1057,6 +1100,7 @@ fn plays_moved<'a>(
                     to: to.clone(),
                     at: now,
                     server: server.clone(),
+                    linked,
                 },
                 item: item.clone(),
                 copy,
@@ -1197,21 +1241,25 @@ fn list_changes(
             .iter()
             .filter(|e| is_of(&e.media_type, e.tmdb_id, &title))
         {
-            let only_this_copy = match e.origin {
-                EntryOrigin::DirectAdd => !held_as_own,
-                EntryOrigin::StartedWatching => {
-                    !moved_from(&e.user_id, &title).is_empty()
-                        && rows
-                            .get(&of(&e.user_id, &title))
-                            .is_some_and(|w| w.items.is_empty())
-                }
-                EntryOrigin::Ui | EntryOrigin::Setup => false,
-            };
+            // An entry its user keeps for ever is theirs, as one a person made is.
+            let only_this_copy = !e.keep_forever
+                && match e.origin {
+                    EntryOrigin::DirectAdd => !held_as_own,
+                    EntryOrigin::StartedWatching => {
+                        !moved_from(&e.user_id, &title).is_empty()
+                            && rows
+                                .get(&of(&e.user_id, &title))
+                                .is_some_and(|w| w.items.is_empty())
+                    }
+                    EntryOrigin::Ui | EntryOrigin::Setup => false,
+                };
             if only_this_copy {
                 let drop = ListChange::Drop {
                     user_id: e.user_id.clone(),
                     media_type: title.0.clone(),
                     tmdb_id: title.1,
+                    added_at: e.added_at,
+                    counts_from: e.counts_from,
                 };
                 changes.insert(of(&e.user_id, &title), (drop, false));
             }
@@ -1316,7 +1364,7 @@ fn to_fetch_again(
 ) -> Vec<TitleRef> {
     let dropped = |user: &str, title: &TitleKey| {
         lists.iter().any(|c| {
-            matches!(c, ListChange::Drop { user_id, media_type, tmdb_id }
+            matches!(c, ListChange::Drop { user_id, media_type, tmdb_id, .. }
                 if user_id == user && *media_type == title.0 && *tmdb_id == title.1)
         })
     };
@@ -1584,7 +1632,8 @@ pub(crate) fn listing_of_files(files: &[FileRecord]) -> TorrentInfo {
 /// the act back as its correction says it was, and takes those corrections off the row (rule 13).
 /// The record keeps its `added_at` and `first_written`, since it is the same copy in the library;
 /// its titles are those its files are placed on or beside, as `placing::place_torrent` takes them
-/// from the corrections and the record, and its origin follows [`arrival_after`] (rule 17).
+/// from the corrections and the record, and its origin follows [`arrival_after`] (rule 17), except
+/// that an undo that leaves the release no correction takes the arrival the row recorded (rule 13).
 fn plan_copy(
     drawn: &Drawn<'_>,
     change: Change<'_>,
@@ -1768,11 +1817,15 @@ fn plan_copy(
         files: Files::Read(placed),
         ..record.clone()
     };
-    (after.origin, after.fetched_for) = arrival_after(record, arrived, &after);
+    // An undo that leaves the release no correction puts the copy back as DMM read it before its
+    // first correction, how it arrived included (rule 13); otherwise the arrival follows what the
+    // copy holds now (rule 17).
+    (after.origin, after.fetched_for) = if !undone.is_empty() && corrections.is_empty() {
+        arrived
+    } else {
+        arrival_after(record, arrived, &after)
+    };
 
-    if after == *record && says_the_same(row, &corrections) {
-        return Err(Refused::NothingToChange);
-    }
     let slots = drawn
         .selection
         .iter()
@@ -1802,23 +1855,6 @@ fn listed<'a>(listing: &'a TorrentInfo, file: &FileRecord) -> Result<&'a Torrent
         .iter()
         .find(|l| l.path == file.path)
         .ok_or(Refused::NoSuchCopy)
-}
-
-/// Whether two corrections rows say the same of every file, whoever said it and whenever.
-fn says_the_same(a: &[Correction], b: &[Correction]) -> bool {
-    let what = |c: &Correction| {
-        (
-            c.path.clone(),
-            c.bytes,
-            c.to.clone(),
-            c.title.clone(),
-            c.was.clone(),
-            c.was_title.clone(),
-            c.origin,
-            c.fetched_for,
-        )
-    };
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| what(x) == what(y))
 }
 
 /// Whether the selection slot `slot`, which names `record`'s release with `entry`, still serves
@@ -1865,10 +1901,10 @@ fn arrival_before_corrections(
     }
 }
 
-/// How the copy `after` counts as having arrived (rules 13 and 17): a copy DMM fetched (`arrived`)
-/// that holds what it was fetched for is fetched, with what it was fetched for; one that no longer
-/// holds it is added directly, with nothing it was fetched for; and one that did not hold it
-/// before the correction either (`before`) stays as it was. A copy added directly stays so.
+/// How the copy `after` counts as having arrived (rules 13 and 17, rulings 13 and 14): a copy DMM
+/// fetched (`arrived`) that holds what it was fetched for is fetched, with what it was fetched for;
+/// one that does not hold it is added directly, with nothing it was fetched for, also when it did
+/// not hold it before the correction either. A copy added directly stays as it was (`before`).
 fn arrival_after(
     before: &TorrentRecord,
     arrived: (Origin, Option<FetchedFor>),
@@ -1877,12 +1913,6 @@ fn arrival_after(
     match arrived {
         (Origin::Fetched, fetched_for) if holds_what_it_was_fetched_for(after, fetched_for) => {
             (Origin::Fetched, fetched_for)
-        }
-        (Origin::Fetched, fetched_for)
-            if before.origin == Origin::Fetched
-                && !holds_what_it_was_fetched_for(before, fetched_for) =>
-        {
-            (before.origin, before.fetched_for)
         }
         (Origin::Fetched, _) => (Origin::AddedDirectly, None),
         (Origin::AddedDirectly, _) => (before.origin, before.fetched_for),
@@ -2650,6 +2680,63 @@ mod tests {
                 "{moved}"
             );
         }
+    }
+
+    /// Rule 17 and ruling 13: a copy fetched for a whole show whose files were all shown beside
+    /// it, and so held none of it, corrected as a whole to a film, holds nothing it was fetched
+    /// for and becomes added directly, and the film waits for the designated user's list. The
+    /// undo that leaves the release no correction puts it back as DMM read it before (rule 13):
+    /// fetched for the show, and so not protected from dedup and the prune as a copy added
+    /// directly with files DMM could not place would be.
+    #[tokio::test]
+    async fn a_fetched_copy_whose_files_were_all_beside_its_show_becomes_added_directly() {
+        let before = fetched(
+            &breaking_bad(),
+            vec![breaking_bad()],
+            vec![
+                beside("Breaking.Bad.Part.One.mkv", 2 * GB, MediaKind::Series, 1396),
+                beside("Breaking.Bad.Part.Two.mkv", GB, MediaKind::Series, 1396),
+            ],
+        );
+        let store = store_with(before).await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let whole = Subject::Title {
+            hash: HASH.into(),
+            title: TitleRef {
+                kind: MediaKind::Series,
+                tmdb_id: 1396,
+            },
+        };
+        corrected(&app, &whole, Some(&Target::Film(206647))).await;
+        let after = store.get_torrent(HASH.into()).await.unwrap();
+        assert_eq!(
+            (after.origin, after.fetched_for),
+            (Origin::AddedDirectly, None)
+        );
+        let records = store.try_all_torrents().await.unwrap();
+        let (listed, leaving) =
+            crate::keeping::listed_and_leaving(&store.list_snapshot().await.unwrap());
+        assert!(
+            crate::keeping::waiting_for_the_designated_user(&records, &listed, &leaving)
+                .contains(&SPECTRE_KEY)
+        );
+
+        corrected_at(&app, &undo("Breaking.Bad.Part.One.mkv"), None, NOW + 60).await;
+        let undone = store.get_torrent(HASH.into()).await.unwrap();
+        assert_eq!(
+            (undone.origin, undone.fetched_for),
+            (
+                Origin::Fetched,
+                Some(FetchedFor {
+                    kind: MediaKind::Series,
+                    tmdb_id: 1396,
+                    season: None,
+                    episode: None,
+                })
+            )
+        );
+        assert!(store.corrections_of(HASH.into()).await.unwrap().is_empty());
+        assert!(!crate::keeping::protected(&undone, &[]));
     }
 
     /// Rule 17: a fetched set that still holds the film it was fetched for stays fetched.
@@ -3968,6 +4055,45 @@ mod tests {
         assert!(may_correct(&store, &member, movie(37724)).await.is_err());
     }
 
+    /// A record that cannot be read is `Unreadable`, not a copy that is not there.
+    #[tokio::test]
+    async fn a_copy_whose_record_cannot_be_read_is_unreadable() {
+        let store = Store::in_memory();
+        store.put_raw_row("torrents", HASH, b"not a record");
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        assert_eq!(
+            planned(
+                &app,
+                &file_subject(SKYFALL_FILE),
+                Some(&Target::Film(206647))
+            )
+            .await,
+            Err(Refused::Unreadable)
+        );
+    }
+
+    /// Ruling 9: a member's own correction of a title the library serves from no copy, while a
+    /// release that holds it has a corrections row that does not decode, is `Unreadable` and not
+    /// `NoSuchCopy`, since an admin cannot correct that release either.
+    #[tokio::test]
+    async fn a_members_title_held_by_a_release_whose_corrections_cannot_be_read_is_unreadable() {
+        let store = store_with(skyfall_copy()).await;
+        store.put_raw_row("corrections", HASH, b"not a correction");
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        serving(&app, &[]).await;
+        let member = member();
+        listed(
+            &store,
+            vec![entry(&member.id, SKYFALL_KEY, EntryOrigin::Ui, 1)],
+        )
+        .await;
+        started(&store, &member.id, the_film(37724), 600, PLAYED_AT).await;
+        assert_eq!(
+            members_plan(&app, &mine(movie(37724), None), Some(&Target::Film(206647))).await,
+            Err(Refused::Unreadable)
+        );
+    }
+
     /// A release whose corrections row does not decode is never corrected, nor a correction of it
     /// removed.
     #[tokio::test]
@@ -4608,7 +4734,7 @@ mod tests {
             .await
             .unwrap();
         let set = || async { store.get_torrent(OTHER_HASH.into()).await.unwrap() };
-        assert!(crate::keeping::is_unsplit_set(&set().await));
+        assert!(crate::keeping::is_unsplit_set(&set().await, &[]));
         let (app, _tmdb) = app_over(&store, &[]).await;
         corrected(
             &app,
@@ -4629,7 +4755,7 @@ mod tests {
             "in hash order"
         );
         assert_eq!(owned[&(MediaType::Movie, 37724)].hashes, [OTHER_HASH]);
-        assert!(!crate::keeping::is_unsplit_set(&set().await));
+        assert!(!crate::keeping::is_unsplit_set(&set().await, &[]));
     }
 
     // ── what follows for the plays, the lists and Jellyfin ──────────────────
@@ -4746,6 +4872,7 @@ mod tests {
             to,
             at: NOW,
             server: server.map(str::to_string),
+            linked: server.is_some(),
         }
     }
 
@@ -4767,11 +4894,14 @@ mod tests {
         store.apply_list_changes(adds, NOW - 7_200).await.unwrap();
     }
 
-    fn dropped(user: &str, title: (MediaType, u64)) -> ListChange {
+    /// The drop of `user`'s entry for `title`, added at `at`.
+    fn dropped(user: &str, title: (MediaType, u64), at: u64) -> ListChange {
         ListChange::Drop {
             user_id: user.into(),
             media_type: title.0,
             tmdb_id: title.1,
+            added_at: at,
+            counts_from: None,
         }
     }
 
@@ -5014,6 +5144,37 @@ mod tests {
         assert!(!format!("{plan:?}").contains(SERVER));
     }
 
+    /// Decision 10: a linked user's moved play is still to be written before the server's id is
+    /// recorded, so Jellyfin's first report of B's item, not yet played, does not take it away.
+    #[tokio::test]
+    async fn a_linked_users_moved_play_stays_before_a_server_is_recorded() {
+        let store = store_with(only_skyfall()).await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        a_user(&store, "u1", Role::User, Some(JF_ONE)).await;
+        watched(&store, "u1", the_film(37724), Some(PLAYED_AT)).await;
+        let plan = corrected(&app, &file_subject(SKYFALL_FILE), Some(&to_spectre())).await;
+        assert_eq!(
+            plan.plays,
+            [PlayMove {
+                linked: true,
+                ..moved("u1", the_film(37724), the_film(206647), None)
+            }]
+        );
+        store
+            .merge_reading(
+                "u1".into(),
+                None,
+                vec![play_of(the_film(206647), false, 0, None)],
+            )
+            .await
+            .unwrap();
+        let kept = watch_of(&store, "u1", the_film(206647)).await;
+        assert_eq!(
+            kept.map(|w| (w.played, w.last_played_at)),
+            Some((true, Some(PLAYED_AT)))
+        );
+    }
+
     /// Two files of a copy corrected as a whole whose plays would land on one episode of B: the
     /// later play moves there, and the other stays where it is. A file named as episode 1 that DMM
     /// had placed on episode 2 goes to B's episode 1 by its name, as the other file does.
@@ -5059,6 +5220,36 @@ mod tests {
             .is_some());
     }
 
+    /// Rule 23: an entry its user keeps for ever is theirs, as one a person made is, so it stays
+    /// though only this copy made it.
+    #[tokio::test]
+    async fn an_entry_kept_for_ever_is_not_dropped() {
+        for origin in [EntryOrigin::DirectAdd, EntryOrigin::StartedWatching] {
+            let store = store_with(only_skyfall()).await;
+            watched(&store, "u1", the_film(37724), Some(PLAYED_AT)).await;
+            listed(
+                &store,
+                vec![ListEntry {
+                    keep_forever: true,
+                    ..entry("u1", SKYFALL_KEY, origin, PLAYED_AT)
+                }],
+            )
+            .await;
+            let (app, _tmdb) = app_over(&store, &[]).await;
+            let plan = planned(&app, &file_subject(SKYFALL_FILE), Some(&to_spectre()))
+                .await
+                .unwrap();
+            assert!(
+                !plan
+                    .lists
+                    .iter()
+                    .any(|c| matches!(c, ListChange::Drop { .. })),
+                "{origin:?}: {:?}",
+                plan.lists
+            );
+        }
+    }
+
     /// Rule 23: a `DirectAdd` entry for A is dropped, with no record of its leaving, when no copy
     /// added directly holds A any more, and A starts its removal delay; it stays when another does.
     #[tokio::test]
@@ -5076,7 +5267,7 @@ mod tests {
         .await;
         let (app, _tmdb) = app_over(&store, &[]).await;
         let plan = corrected(&app, &file_subject(SKYFALL_FILE), Some(&to_spectre())).await;
-        assert_eq!(plan.lists, [dropped("u1", SKYFALL_KEY)]);
+        assert_eq!(plan.lists, [dropped("u1", SKYFALL_KEY, NOW - 7_200)]);
         let lists = store.list_snapshot().await.unwrap();
         assert!(
             lists.entries.is_empty() && lists.left.is_empty(),
@@ -5132,7 +5323,7 @@ mod tests {
         let plan = planned(&app, &file_subject(SKYFALL_FILE), Some(&to_spectre()))
             .await
             .unwrap();
-        assert!(plan.lists.contains(&dropped("u1", SKYFALL_KEY)));
+        assert!(plan.lists.contains(&dropped("u1", SKYFALL_KEY, PLAYED_AT)));
 
         let store = store_with(breaking_bad_pair()).await;
         const SHOW: (MediaType, u64) = (MediaType::Show, 1396);
@@ -5156,12 +5347,12 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            !plan.lists.contains(&dropped("u1", SHOW)),
+            !plan.lists.contains(&dropped("u1", SHOW, PLAYED_AT)),
             "{:?}",
             plan.lists
         );
         assert!(
-            plan.lists.contains(&dropped("u2", SHOW)),
+            plan.lists.contains(&dropped("u2", SHOW, PLAYED_AT)),
             "{:?}",
             plan.lists
         );
@@ -5436,7 +5627,7 @@ mod tests {
         assert_eq!(
             plan.lists,
             [
-                dropped(&admin.id, SKYFALL_KEY),
+                dropped(&admin.id, SKYFALL_KEY, NOW - 7_200),
                 started_watching("u1", SPECTRE_KEY)
             ]
         );
@@ -5451,7 +5642,7 @@ mod tests {
                     EntryOrigin::StartedWatching,
                     NOW + 60
                 )),
-                dropped("u1", SPECTRE_KEY),
+                dropped("u1", SPECTRE_KEY, NOW),
             ]
         );
     }
@@ -5575,7 +5766,7 @@ mod tests {
         assert_eq!(
             plan.lists,
             [
-                dropped("u1", SKYFALL_KEY),
+                dropped("u1", SKYFALL_KEY, PLAYED_AT),
                 started_watching("u1", SPECTRE_KEY)
             ]
         );
@@ -5992,7 +6183,9 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(
-                !plan.lists.contains(&dropped("u1", SKYFALL_KEY)),
+                !plan
+                    .lists
+                    .contains(&dropped("u1", SKYFALL_KEY, NOW - 7_200)),
                 stays,
                 "fetched for {}: {:?}",
                 fetched_for.title,
@@ -6032,7 +6225,8 @@ mod tests {
             [moved("u1", the_film(37724), the_film(206647), None)]
         );
         assert!(
-            plan.lists.contains(&dropped("u1", SKYFALL_KEY)),
+            plan.lists
+                .contains(&dropped("u1", SKYFALL_KEY, NOW - 7_200)),
             "{:?}",
             plan.lists
         );

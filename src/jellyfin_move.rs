@@ -267,7 +267,16 @@ async fn plan(
             holding.entry(mapped).or_default().push(item);
         }
     }
-    let previous = stored_state_of(store, &user.id, items, mount).await;
+    let previous = match stored_state_of(store, &user.id, items, mount).await {
+        Ok(previous) => previous,
+        Err(e) => {
+            warn!(
+                "Jellyfin: the watch state of user {} could not be read, so nothing is written to the server this time: {e}",
+                user.id
+            );
+            return Vec::new();
+        }
+    };
     let reports: HashMap<MappedItem, ItemWatch> = updates_for(items, mount, &previous, Some(now))
         .into_iter()
         .map(|u| {

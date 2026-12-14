@@ -346,13 +346,19 @@ impl TorrentRecord {
 
     /// Whether it holds a file DMM could not place (rule 31): one placed on nothing that belongs
     /// beside no title or beside a show. A smaller file of a film, beside the film's copy, is not
-    /// one.
-    pub fn holds_unplaced_file(&self) -> bool {
-        self.read_files().iter().any(|f| match f.placement {
-            Placement::Nothing { beside: None } => true,
-            Placement::Nothing { beside: Some(t) } => t.kind == MediaKind::Series,
-            Placement::Film { .. } | Placement::Episodes { .. } => false,
-        })
+    /// one, and nor is a file at one of the paths `placed_by_a_person`: a person placed it.
+    pub fn holds_unplaced_file(
+        &self,
+        placed_by_a_person: &std::collections::HashSet<String>,
+    ) -> bool {
+        self.read_files()
+            .iter()
+            .filter(|f| !placed_by_a_person.contains(&f.path))
+            .any(|f| match f.placement {
+                Placement::Nothing { beside: None } => true,
+                Placement::Nothing { beside: Some(t) } => t.kind == MediaKind::Series,
+                Placement::Film { .. } | Placement::Episodes { .. } => false,
+            })
     }
 
     /// The title [`fetched_for`](Self::fetched_for) names when it holds that title, else its first
@@ -1235,9 +1241,11 @@ mod tests {
     }
 
     /// Rule 31: a file DMM could not place is one placed on nothing that belongs beside no title or
-    /// beside a show; a smaller file of a film, beside the film's copy, is not one.
+    /// beside a show; a smaller file of a film, beside the film's copy, is not one, and nor is a
+    /// file a person placed on nothing.
     #[test]
     fn a_file_beside_a_film_is_not_an_unplaced_file_and_one_beside_a_show_is() {
+        let none = std::collections::HashSet::new();
         let skyfall = || film(37724, "Skyfall", "2012");
         let skyfall_file = || film_file("Skyfall/Skyfall.mkv", 9_000, 37724);
 
@@ -1248,7 +1256,7 @@ mod tests {
                 beside("Skyfall/Alternate.Cut.mkv", 900, MediaKind::Movie, 37724),
             ],
         );
-        assert!(!with_a_second_file.holds_unplaced_file());
+        assert!(!with_a_second_file.holds_unplaced_file(&none));
 
         let with_a_special = added_directly(
             vec![show(1396, "Breaking Bad", "2008")],
@@ -1257,13 +1265,15 @@ mod tests {
                 beside("BB/Special.mkv", 900, MediaKind::Series, 1396),
             ],
         );
-        assert!(with_a_special.holds_unplaced_file());
+        assert!(with_a_special.holds_unplaced_file(&none));
 
         let with_a_home_video = added_directly(
             vec![skyfall()],
             vec![skyfall_file(), unplaced("Home.Video.mkv", 300)],
         );
-        assert!(with_a_home_video.holds_unplaced_file());
+        assert!(with_a_home_video.holds_unplaced_file(&none));
+        let set_to_nothing = ["Home.Video.mkv".to_string()].into();
+        assert!(!with_a_home_video.holds_unplaced_file(&set_to_nothing));
     }
 
     /// A debrid service's listing of a torrent's `files`, `(path, bytes)`, each selected.

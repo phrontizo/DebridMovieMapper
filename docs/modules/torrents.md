@@ -57,7 +57,7 @@ Such a torrent is a copy of unknown coverage (rule 42), which keeps the quality 
 A file beside a film gives the film no quality.
 While the files are unread it gives the `Unread` quality, again only for the record's one title.
 `holds_unplaced_file` is the test of rule 31: a file placed on nothing that names no title or names a show.
-A smaller file of a film, shown beside the film's copy, does not count, and nor does anything while the files are unread.
+A smaller file of a film, shown beside the film's copy, does not count, nor does a file at one of the paths it is given as placed by a person (`keeping::placed_by_a_person`), and nor does anything while the files are unread.
 `primary` is the title `fetched_for` names when the torrent holds it, and otherwise its first title.
 `placed` gives the titles and files of a record whose files are read, as a `Placed`.
 

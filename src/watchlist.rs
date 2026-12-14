@@ -92,11 +92,15 @@ pub enum ListChange {
         counts_from: Option<u64>,
     },
     /// Take an entry off with no record of its leaving: it writes no `list_left` row and keeps
-    /// any the user already has for the title. Otherwise it acts as a `Remove`.
+    /// any the user already has for the title. Applied only while the stored entry is the one the
+    /// decision was made on, as for `RemoveFinished`: the same `added_at` and `counts_from`, and
+    /// not kept forever. Otherwise it changes nothing.
     Drop {
         user_id: String,
         media_type: MediaType,
         tmdb_id: u64,
+        added_at: u64,
+        counts_from: Option<u64>,
     },
 }
 
