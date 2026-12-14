@@ -36,7 +36,7 @@ cargo test
 # Run a single test
 cargo test <test_name>
 
-# Live integration tests: run them per binary, as in the pre-commit gate in CLAUDE.md.
+# Live integration tests: run them per binary, as in the merge gate in CLAUDE.md.
 # Never run `cargo test -- --ignored` across all binaries: #[ignore] tests call live services, several
 # add and delete torrents on the configured debrid account, and some scan the whole library.
 # They need TMDB_API_KEY plus RD_API_TOKEN and/or TORBOX_API_KEY; a test whose provider token is unset
@@ -49,7 +49,8 @@ cargo test --test lifecycle_test -- --ignored --show-output
 cargo test --lib identification -- --ignored
 
 # The browser suite: the web UI's pages in Chromium, Firefox and WebKit, with Playwright in Docker
-# (see "Browser suite" below). It needs Docker and nothing else, and is the gate's last step.
+# (see "Browser suite" below). It needs Docker and nothing else. A commit runs a part of it, and the
+# whole of it is the merge gate's last step.
 cargo test --lib ui::browser -- --ignored --show-output
 
 # Read-only live identification and VFS test against every configured provider
@@ -127,10 +128,14 @@ An advisory with no fix is ignored by id in `.cargo/audit.toml`, each entry with
 
 ## Test gate
 
-**Before every commit, run all unit and integration tests.**
-The core gate runs for every configured provider:
+**Before every commit, run the commit gate: the unit suite and, when the commit changes the web UI, the browser tests of the pages it alters.**
+**Before a merge into `v2` or `main`, run the merge gate once on the tree to be merged: the unit suite, the live integration binaries and the whole browser suite.**
+The owner split the gate in two on 14 December 2026.
+Until then the whole gate ran before every commit, and the browser suite took 22 to 25 minutes of each run.
+"Which browser tests a commit runs", under "Browser suite" below, says how to pick a commit's tests.
+The live binaries run for every configured provider.
 
-The command is in `CLAUDE.md`, under "Development process".
+Both commands are in `CLAUDE.md`, under "Development process".
 
 Integration test binaries must run sequentially (not `-- --ignored` on all at once) because they share the live provider accounts and their rate limits, and the ignored set also holds full-library scans.
 The live provider tests skip a provider whose token is unset or blank, so configure only the providers you hold a live account for and blank a lapsed token (dotenvy doesn't override an exported value).
@@ -138,8 +143,8 @@ They read every token and key from the environment and `.env` (`common::token`),
 A test that needs a settings record, such as the account move's in `lifecycle_test`, builds one in its own temporary store from the token it read.
 `repair_integration_test` repairs live on both providers.
 The `protect_id` path (a transient failure after a same-id re-add) is covered only by `MockProvider` unit tests in `repair.rs`.
-The gate's last step is the browser suite (below), which reaches no live service and needs Docker.
-Do not commit if any test fails.
+The merge gate's last step is the whole browser suite (below), which reaches no live service and needs Docker.
+Do not commit, and do not merge, if any test of its gate fails.
 (CI and the Docker build run with `--locked` — if you bump `Cargo.toml`, run `cargo test --locked` / `cargo build --locked` locally too so a stale `Cargo.lock` is caught before CI rather than silently updated.)
 - `lifecycle_test` is the cross-provider add→appears→delete→disappears check, plus per-provider `lifecycle_acquire_sintel_by_imdb_real_debrid` / `lifecycle_acquire_sintel_by_imdb_torbox` tests (sharing `run_acquire`) that exercise the SP1 `AcquisitionEngine` end-to-end against each live provider.
   With both tokens set, both providers' acquire tests run; they don't go through `choose_provider`, which refuses that combination.
@@ -222,7 +227,7 @@ Do not commit if any test fails.
 ## Supplementary test files
 
 **Additional integration test files** (all `#[ignore]`, require API tokens): `test_all_rd_torrents.rs`, `test_short_titles.rs`, `test_media_generation.rs`, `video_player_simulation.rs`, `sp1_live_test.rs` (live Torrentio scraper smoke, incl. `scraper_live_through_http_proxy` which validates `SCRAPER_PROXY_URL` against a real proxy — negative control + positive case, the latter skipped when the proxy isn't routable).
-These are supplementary and not part of the pre-commit gate.
+These are supplementary and part of neither gate.
 `jellyfin_live_test.rs` checks `JellyfinClient` against the Jellyfin server in `JELLYFIN_URL`, with the key in `JELLYFIN_API_KEY`, and skips when either is unset or blank.
 Its reads send only `GET /Users`, `GET /Items` and `GET /System/Info`, and it never signs in, so `authenticate` is covered by the loopback tests alone.
 One test writes, `a_played_item_marked_played_again_with_its_own_date_reads_back_the_same`, and it skips with a line saying so unless `JELLYFIN_LIVE_WRITE=1` is set, so the command above runs every ignored test of the file and stays read-only.
@@ -237,7 +242,7 @@ It checks that it read as many items as the server's `TotalRecordCount`, none of
 The server may be someone's home server, so the test prints counts only: users, and per kind how many items carry a TMDB id, a path, a path under `JELLYFIN_RCLONE_MOUNT_PATH`, a played mark, a resume position and a last-played time.
 It never prints a name, a title, an id, a path, a date or the server's address, and its failure messages leave out the URL a request error would carry.
 `the_server_id_is_stable_across_two_reads` reads the server's id (`JellyfinClient::server_id`) twice, checks the two reads agree, and prints "ok" alone; no message formats the id.
-It is not part of the pre-commit gate.
+It is part of neither gate.
 `cargo test --lib identification -- --ignored` runs the 10 live-TMDB identification regression tests in `src/identification.rs` (short-title disambiguation, collection-prefix stripping; the absolute-episode pack check is the offline `a_dash_coded_season_pack_is_identified_by_its_show_name`).
 They are read-only and need only `TMDB_API_KEY` (they panic without it rather than skip); run them when changing `identification.rs`.
 They load `.env` through `crate::config::load_dotenv()`, so a `.env` it can't load fails them.
@@ -328,6 +333,43 @@ Every browser of the suite sends what is not for 127.0.0.1 or localhost to a pro
 `specs/loopback.spec.js` asks for 192.0.2.1, an address kept for documentation, and fails in any engine that does not answer with its own words for a proxy it cannot reach; `docs/modules/ui.md` gives those words.
 If something on the machine listens on port 9, the suite's requests off loopback go to it instead.
 The unit suite needs port 9 free as well: `test_loopback::closed_port()` and the tests that send to `http://127.0.0.1:9` use it as an address nothing answers on, so with a listener there those connection tests fail together.
+
+### Which browser tests a commit runs
+
+A commit runs the part of the suite its change can reach, and a merge runs all of it.
+A commit that changes nothing under `src/ui/` or `ui-tests/`, and not `docs/clickthrough.md`, runs no browser test.
+
+A commit that changes only a page's own file under `src/ui/pages/`, or a spec, runs the tests that name the page, in the four browsers: `UI_TESTS_ARGS='--grep=/(copy|title)/i'` for the copy's page and a title's.
+Playwright matches the expression against the project's name, the spec file's name and the test's title together.
+So `title` takes `title.spec.js` whole, the walk's test of every page whose name holds "title", each such page's load in `pages.spec.js`, and any other test whose title has the word.
+A changed spec is named by its file, as in `lists\.spec`.
+On 14 December 2026 `copy` chose 60 tests of the suite's 952 and `title` 364.
+
+A commit that changes a file every page shares runs every test in Chromium alone, `UI_TESTS_ARGS=--project=chromium`.
+Those files are `src/ui/model.rs`, `src/ui/html.rs`, `src/ui/http.rs`, the stylesheet and the script under `src/ui/static/`, the fixtures in `src/ui/browser.rs`, and anything under `ui-tests/lib/`.
+A commit that adds a page changes several of them, so it runs this part.
+On 14 December 2026 it ran 234 tests in 4.6 minutes, against 22 for the whole suite.
+The tests that measure every page inside one test (contrast, sideways scrolling, the screenshots, the sizes of what a finger presses) have no page in their title, so they run here and in the whole suite, and not with one page's tests.
+Firefox, the iPhone and the Android phone wait for the merge gate, and for CI, which runs the whole suite on every push to `v2`.
+
+A run of a part of the suite does not compare its record with `docs/clickthrough.md`.
+After a Chromium run the page it wrote, `target/ui-tests/clickthrough.md`, differs from a whole run's only in the line that names the browsers that walked, so comparing the two without that line shows whether the commit changed what a control does:
+
+```bash
+diff -u <(grep -v '^It walked in light in ' docs/clickthrough.md) <(grep -v '^It walked in light in ' target/ui-tests/clickthrough.md)
+```
+
+When the pages are meant to do what the new record says, write the page from it and keep the line that names the four browsers:
+
+```bash
+walked=$(grep -m1 '^It walked in light in ' docs/clickthrough.md)
+awk -v walked="$walked" '/^It walked in light in / { print walked; next } { print }' target/ui-tests/clickthrough.md > docs/clickthrough.md.new \
+  && mv docs/clickthrough.md.new docs/clickthrough.md
+```
+
+The merge gate's whole run then fails if the four browsers' records differ, or if the page is not the one it writes.
+
+### A part of the suite
 
 To run part of the suite while working, put Playwright's arguments in `UI_TESTS_ARGS`.
 The value is split at spaces and no quotes are read, so each argument must hold no space.

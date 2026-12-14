@@ -108,7 +108,18 @@ cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings
 
 If `cargo fmt --check` fails, run `cargo fmt`; do not hand-format around it. CI lints on the latest stable Rust, so keep the local toolchain current (`rustup update stable`). `rust-version` in Cargo.toml, the Dockerfile `FROM` line and the CI `msrv` job's toolchain are bumped together.
 
-Then run the test gate. Do not commit if any test fails.
+Then run the commit gate. Do not commit if any test fails.
+
+```bash
+cargo test --locked
+# Only when the commit changes the web UI (src/ui/, ui-tests/, docs/clickthrough.md): the browser tests of the pages it alters.
+# A page's own file under src/ui/pages/, or a spec: the tests that name the page, in the four browsers.
+UI_TESTS_ARGS='--grep=/(copy|title)/i' cargo test --lib ui::browser -- --ignored --show-output
+# A file every page shares (the model, the stylesheet, the fixtures, ui-tests/lib/): every test, in Chromium alone.
+UI_TESTS_ARGS=--project=chromium cargo test --lib ui::browser -- --ignored --show-output
+```
+
+Before a merge into `v2` or `main`, run the merge gate once on the tree to be merged:
 
 ```bash
 # Blank the token of a provider whose account is inactive first, e.g. `export RD_API_TOKEN=`.
@@ -122,9 +133,10 @@ cargo test --locked \
   && cargo test --lib ui::browser -- --ignored --show-output
 ```
 
+The owner split the gate in two on 14 December 2026, because the whole browser suite takes over 20 minutes; `docs/development.md` says which browser tests a commit runs.
 The live binaries share the provider accounts and their rate limits, so they run one after another. `lifecycle_test`, `probe_integration_test` and `repair_integration_test` add and delete a Creative-Commons *Sintel* torrent in whatever account the token names and clean up after themselves; if a `WARNING: live-test cleanup may have left a torrent behind` line appears on stderr, delete the torrent it names by hand. `integration_test` only reads the account. A provider whose token is unset or blank is skipped. `ui::browser` loads the pages in real browsers and needs only Docker.
 
-When adding or changing a feature, update the integration tests to cover the new behaviour. They are the final gate before a commit.
+When adding or changing a feature, update the integration tests to cover the new behaviour. They are the final gate before a merge.
 
 When a commit changes Cargo.lock, run `cargo audit --deny warnings` and regenerate THIRD-PARTY-NOTICES with cargo-about 0.9.3, the version CI pins. The file is generated, never hand-edited, and CI diffs it:
 
