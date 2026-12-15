@@ -90,6 +90,8 @@ It stores `state` under `MOVE_KEY` and `settings` as the settings record (its te
 It keeps `users`, `sessions`, `watchlist`, `list_left`, `leaving`, `watch_state` and `titles`, which are the users' and no account's, and the other `ui_settings` rows.
 It keeps `episode_plans` too: a plan names the episodes of a listed show the monitor planned to fetch, which depends on the lists and TMDB, not on the account, and the monitor's next run writes it again.
 It keeps `corrections` too: what a person said a release's files are holds in any account (`a_move_keeps_the_corrections`).
+It keeps `turned_away`, `pick_requests` and `slot_picks` as well: a release an admin turned away or picked is the same release in any account (`a_move_keeps_the_turned_away_releases_the_pick_requests_and_the_marks`).
+A mark is not live while the move has emptied its slot, and is live again once the slot names its release in the new account.
 It keeps `blacklist` and `upgrade_checks` too: a release a check rejected for a title is the same release in any account, and the cursor only orders the upgrade pass, whose rows for titles no longer owned the scan loop's daily prune drops.
 `meta` is kept as well, since it names no copy.
 A transaction that fails changes nothing (`a_move_forgets_the_old_accounts_records_and_keeps_the_users`, `a_move_that_fails_to_commit_changes_nothing`).
@@ -175,6 +177,32 @@ It is a `#[cfg(test)]` helper, for the tests and the browser suite's fixture.
 It first checks that each copy's stored record is the record the plan was drawn from and that its corrections row, none for no row, is the row it was drawn from; when one is not, or the record is gone, or a record or row does not decode, it returns `Ok(false)` and writes nothing, the list changes and play moves included (`a_record_that_changed_refuses_the_whole_write`).
 It writes nothing either while a removal holds one of the copies' releases (`claim_for_removal`, below).
 Otherwise it writes each copy's record and row (an empty row removes it), removes each slot the copy names while the slot still holds the entry the plan read (the same release and the same file), applies the list changes as `apply_list_changes` does (`apply_list_changes_in`) and moves the plays (`move_plays_in`), and returns `Ok(true)`.
+The `turned_away`, `pick_requests` and `slot_picks` tables hold what an admin decided about releases (the design `docs/superpowers/specs/2026-12-15-releases-behind-a-title-design.md`).
+`ensure_schema` creates them with no schema bump, and the version stays 10 (`a_database_opened_by_this_build_has_the_tables_and_still_says_version_10`).
+None of them expires.
+`turned_away` maps `<hash>` (a release turned away for everything) or `<hash>|<show>|<season>|<episode>` (one episode) to a JSON `turned_away::TurnedAwayRow`, the hash in lower case (`turned_away.md`).
+`turn_away(rows)` writes rows in one transaction, each in place of a row of the same release and scope.
+`allow_again(hash, scope)` deletes the row of that scope alone and answers whether there was one.
+`try_turned_away` reads every row into a `turned_away::TurnedAway`; a row that does not decode puts its hash among the unreadable, which are refused for everything, and the other rows read (`a_turned_away_row_that_does_not_decode_is_unreadable_and_the_others_read`).
+It fails only when the read fails as a whole.
+`pick_requests` maps `picking::PickScope::key` to a JSON `picking::PickRequest` (`picking.md`).
+`put_pick_request(req)` writes a request in place of one of its scope that is waiting, failed or does not decode, and answers `false` with nothing written while the scope's request is fetching, checking or has passed (`a_new_pick_replaces_a_waiting_or_failed_request_and_is_refused_while_one_is_on_its_way`).
+It stores the request's hash and its `passed_over` hashes in lower case, and `put_slot_picks` does the same for a mark (`a_pick_and_its_marks_store_their_hashes_in_lower_case`).
+`set_pick_state(expected, to)` is a compare-and-set: it writes only while the scope's stored request is `expected`, the same hash and `at` (`same_pick`) in `expected`'s state.
+`remove_pick_request(expected)` removes the scope's request only while it is the same hash and `at`, whatever its state, and answers whether it removed one.
+So a job that read a request, and then finds that a new pick replaced it, neither moves nor removes the new one (`a_state_change_aimed_at_a_replaced_request_writes_nothing`, `a_remove_aimed_at_a_replaced_request_removes_nothing`).
+`try_pick_requests` reads every request, leaving out a row that does not decode and failing only when the read fails as a whole.
+`slot_picks` maps a slot key to a JSON `picking::SlotPick`, the mark of the pick that filled the slot.
+A mark is live while the slot's `selection` row names its hash, in any case; `try_live_slot_picks` reads the marks with the selection in one read transaction and gives the live ones (`a_mark_is_live_while_its_slot_holds_its_hash`).
+A mark or a slot that does not decode is not live.
+`put_slot_picks(marks)` writes marks in one transaction; a pick writes each slot's mark before it repoints the slot, and the mark is live once the slot names its hash.
+Every write that puts another hash in a slot or removes the slot removes the slot's mark in the same transaction (`keep_mark_only_for`): `put_selection`, `repoint_selection_if` and `create_selection_if_absent` when they write, `forget_torrent` and `mark_removed_and_forget` for each slot they remove, `apply_correction` for each slot it clears, and the test-only `remove_selection`.
+A write of the mark's own hash keeps it.
+`forget_torrent` and `mark_removed_and_forget` also remove every mark that names the forgotten hash, whatever its slot holds, so a mark a swap wrote for a slot it never repointed cannot come alive later (`forgetting_a_release_drops_every_mark_that_names_it`).
+So a pick ends when its slot is given another release or its copy goes, and the mark does not come back with the hash (`a_slot_written_with_another_hash_drops_its_mark`).
+`stored_slot_picks` and `make_json_table_unreadable` are `#[cfg(test)]` helpers; `make_corrections_table_unreadable` and `make_selection_table_unreadable` call the second.
+`blacklist_entries_for(kind, tmdb_id)` reads one title's blacklist as `blacklisted_hashes_for` does, giving each hash its reason as the blacklist stores it and its `at`.
+`blacklist_remove(kind, tmdb_id, hash)` removes that title's entry for the hash and leaves the hash's entries for other titles.
 Three more tables hold watch state, title details and fetch misses, created by `ensure_schema` with no migration step.
 The `watch_state` table holds a `TitleWatch` per user and title, keyed by `<user id>|<m|s>|<tmdb id>` like the watchlist (`get_watch`, `all_watch`).
 `try_watch_of_titles(user, titles)` reads one user's watch state of several titles in one transaction; a read that fails fails the call, so no caller takes an unread state, or the cut-off it holds, for none, and a row that does not decode is logged by its key and left out, since a reading writes over it (`merged_watch`).

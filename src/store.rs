@@ -166,6 +166,70 @@ const STUCK_SINCE_TABLE: BytesTable = TableDefinition::new("stuck_since");
 /// without a schema bump: `ensure_schema` creates it on every open, and an older build never
 /// opens it.
 const CORRECTIONS_TABLE: BytesTable = TableDefinition::new("corrections");
+/// The releases an admin turned away ([`crate::turned_away`]): `<hash>` for a release turned away
+/// for everything, `<hash>|<show>|<season>|<episode>` for one episode, the hash in lower case ->
+/// serde_json(`TurnedAwayRow`). Authoritative: a row is removed only by "Allow again", never
+/// expires, and a move to another debrid account keeps it. Added without a schema bump:
+/// `ensure_schema` creates it on every open, and an older build never opens it.
+const TURNED_AWAY_TABLE: BytesTable = TableDefinition::new("turned_away");
+/// The picks of releases ([`crate::picking`]): `PickScope::key` -> serde_json(`PickRequest`). Kept
+/// by a move to another debrid account. Added without a schema bump, as `turned_away` is.
+const PICK_REQUESTS_TABLE: BytesTable = TableDefinition::new("pick_requests");
+/// The mark of a pick on each slot it filled: the slot key (`movie_slot` / `episode_slot`) ->
+/// serde_json(`SlotPick`). A mark is live while the slot's `selection` row names its hash; every
+/// write that puts another hash in the slot, or removes the slot, removes its mark in the same
+/// transaction ([`keep_mark_only_for`]). Kept by a move to another debrid account. Added without a
+/// schema bump, as `turned_away` is.
+const SLOT_PICKS_TABLE: BytesTable = TableDefinition::new("slot_picks");
+
+/// The key of a `turned_away` row.
+fn turned_away_key(hash: &str, scope: crate::turned_away::Scope) -> String {
+    let hash = hash.to_ascii_lowercase();
+    match scope {
+        crate::turned_away::Scope::Everything => hash,
+        crate::turned_away::Scope::Episode {
+            show,
+            season,
+            episode,
+        } => format!("{hash}|{show}|{season}|{episode}"),
+    }
+}
+
+/// Whether the stored request `stored` is the pick `expected`: the same release, picked at the
+/// same time. A new pick of the scope replaces a waiting or failed request, so a job that read a
+/// request moves it on or removes it only while it is still there.
+fn same_pick(stored: &crate::picking::PickRequest, expected: &crate::picking::PickRequest) -> bool {
+    stored.hash.eq_ignore_ascii_case(&expected.hash) && stored.at == expected.at
+}
+
+/// Lower-case `hashes` in place, as every hash a table stores is.
+fn lower_hashes(hashes: &mut [String]) {
+    for hash in hashes {
+        hash.make_ascii_lowercase();
+    }
+}
+
+/// Remove the mark of `slot` in `txn` unless it decodes and names `hash`: the slot is written with
+/// `hash`, or removed (`None`). So a pick ends when its slot is given another release or goes
+/// (rule 20 of the releases design), and the mark does not come back with its hash.
+fn keep_mark_only_for(
+    txn: &redb::WriteTransaction,
+    slot: &str,
+    hash: Option<&str>,
+) -> Result<(), redb::Error> {
+    let mut marks = txn.open_table(SLOT_PICKS_TABLE)?;
+    let keep = match hash {
+        None => false,
+        Some(hash) => marks.get(slot)?.is_some_and(|raw| {
+            serde_json::from_slice::<crate::picking::SlotPick>(raw.value())
+                .is_ok_and(|mark| mark.hash.eq_ignore_ascii_case(hash))
+        }),
+    };
+    if !keep {
+        marks.remove(slot)?;
+    }
+    Ok(())
+}
 
 /// The three list tables, read together by [`Store::list_snapshot`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1891,6 +1955,9 @@ impl Store {
             write_txn.open_table(REMOVED_HASHES_TABLE)?; // create if absent
             write_txn.open_table(STUCK_SINCE_TABLE)?; // create if absent
             write_txn.open_table(CORRECTIONS_TABLE)?; // create if absent
+            write_txn.open_table(TURNED_AWAY_TABLE)?; // create if absent
+            write_txn.open_table(PICK_REQUESTS_TABLE)?; // create if absent
+            write_txn.open_table(SLOT_PICKS_TABLE)?; // create if absent
             let mut meta = write_txn.open_table(META_TABLE)?; // create if absent
 
             // Only (re)stamp when the version actually advanced (fresh DB reads version 0, or a
@@ -3694,6 +3761,22 @@ impl Store {
         }
         for slot in &slots {
             selection.remove(slot.as_str())?;
+            keep_mark_only_for(txn, slot, None)?;
+        }
+        // Every pick of the release ends with it (rule 20 of the releases design), the marks of
+        // slots that name another release too, so none comes alive if the hash fills one again.
+        let mut marks = txn.open_table(SLOT_PICKS_TABLE)?;
+        let mut picked = Vec::new();
+        for row in marks.iter()? {
+            let (slot, raw) = row?;
+            let names_hash = serde_json::from_slice::<crate::picking::SlotPick>(raw.value())
+                .is_ok_and(|mark| mark.hash.eq_ignore_ascii_case(hash));
+            if names_hash {
+                picked.push(slot.value().to_string());
+            }
+        }
+        for slot in &picked {
+            marks.remove(slot.as_str())?;
         }
         Ok(slots)
     }
@@ -4064,6 +4147,7 @@ impl Store {
                             });
                         if names_it {
                             selection.remove(slot.as_str()).map_err(db_err)?;
+                            keep_mark_only_for(&txn, slot, None).map_err(db_err)?;
                         }
                     }
                 }
@@ -4351,6 +4435,70 @@ impl Store {
         })
         .await;
         Self::join_or_default("blacklisted_hashes_for", r)
+    }
+
+    /// Every blacklisted infohash (lowercased) of the title `kind` `tmdb_id`, with its entry's
+    /// reason, as the blacklist stores it, and its `at`. Read as [`Self::blacklisted_hashes_for`]
+    /// reads: a read failure is logged and reads as none. An entry with no reason gives an empty
+    /// one, and one with no `at` gives 0.
+    pub async fn blacklist_entries_for(
+        &self,
+        kind: crate::scraper::MediaKind,
+        tmdb_id: u64,
+    ) -> HashMap<String, (String, u64)> {
+        let prefix = blacklist_key(kind, tmdb_id, "");
+        let db = self.db.clone();
+        let r = tokio::task::spawn_blocking(move || {
+            let mut out = HashMap::new();
+            let label = "blacklist_entries_for";
+            let Some(txn) = Self::read_or_log(label, "begin_read", db.begin_read()) else {
+                return out;
+            };
+            let Some(table) =
+                Self::read_or_log(label, "open_table", txn.open_table(BLACKLIST_TABLE))
+            else {
+                return out;
+            };
+            // This title's rows are one contiguous key range (see `blacklisted_hashes_for`).
+            let Some(iter) = Self::read_or_log(label, "range", table.range(prefix.as_str()..))
+            else {
+                return out;
+            };
+            for entry in iter {
+                let (k, v) = match entry {
+                    Ok(kv) => kv,
+                    Err(e) => {
+                        error!("blacklist row read failed (skipped): {e}");
+                        continue;
+                    }
+                };
+                let Some(hash) = k.value().strip_prefix(&prefix) else {
+                    break;
+                };
+                let entry = serde_json::from_slice::<serde_json::Value>(v.value()).ok();
+                let field = |name: &str| entry.as_ref().and_then(|j| j.get(name).cloned());
+                let reason = field("reason")
+                    .and_then(|r| r.as_str().map(str::to_string))
+                    .unwrap_or_default();
+                let at = field("at").and_then(|a| a.as_u64()).unwrap_or(0);
+                out.insert(hash.to_ascii_lowercase(), (reason, at));
+            }
+            out
+        })
+        .await;
+        Self::join_or_default("blacklist_entries_for", r)
+    }
+
+    /// Remove the blacklist entry of `hash` for the title `kind` `tmdb_id` alone; none is no error.
+    /// A pick of a release that failed a check clears that title's automatic entry (rule 8).
+    pub async fn blacklist_remove(
+        &self,
+        kind: crate::scraper::MediaKind,
+        tmdb_id: u64,
+        hash: String,
+    ) -> Result<(), AppError> {
+        self.remove_key(BLACKLIST_TABLE, blacklist_key(kind, tmdb_id, &hash))
+            .await
     }
 
     // ── watchlist entries, left records and leaving times ─────────────────────
@@ -4886,22 +5034,14 @@ impl Store {
     /// can open it and every read of the corrections fails as a whole.
     #[cfg(test)]
     pub(crate) fn make_corrections_table_unreadable(&self) {
-        let txn = self.db.begin_write().unwrap();
-        txn.delete_table(CORRECTIONS_TABLE).unwrap();
-        let other: TableDefinition<&str, u64> = TableDefinition::new("corrections");
-        txn.open_table(other).unwrap().insert("x", 1).unwrap();
-        txn.commit().unwrap();
+        self.make_json_table_unreadable("corrections");
     }
 
     /// Test helper: replace the `selection` table with one of another value type, so no reader
     /// can open it and every read of the selection fails as a whole.
     #[cfg(test)]
     pub(crate) fn make_selection_table_unreadable(&self) {
-        let txn = self.db.begin_write().unwrap();
-        txn.delete_table(SELECTION_TABLE).unwrap();
-        let other: TableDefinition<&str, u64> = TableDefinition::new("selection");
-        txn.open_table(other).unwrap().insert("x", 1).unwrap();
-        txn.commit().unwrap();
+        self.make_json_table_unreadable("selection");
     }
 
     /// Test helper: undo [`Self::make_corrections_table_unreadable`], leaving an empty
@@ -6371,9 +6511,22 @@ impl Store {
 
     // ── selection accessors (SP3) ─────────────────────────────────────────────
 
+    /// Write `entry` to `slot`. The slot's pick mark is removed in the same transaction unless it
+    /// names `entry`'s hash ([`keep_mark_only_for`]).
     pub async fn put_selection(&self, slot: String, entry: SelectionEntry) -> Result<(), AppError> {
-        self.put_json(SELECTION_TABLE, slot, &entry, "SelectionEntry")
-            .await
+        let bytes = serde_json::to_vec(&entry)
+            .map_err(|e| AppError::Task(format!("serialise SelectionEntry for {slot}: {e}")))?;
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
+            let txn = db.begin_write()?;
+            txn.open_table(SELECTION_TABLE)?
+                .insert(slot.as_str(), bytes.as_slice())?;
+            keep_mark_only_for(&txn, &slot, Some(&entry.hash))?;
+            txn.commit()?;
+            Ok(())
+        })
+        .await;
+        Self::flatten_join(result)
     }
 
     /// Single-slot `selection` point lookup. Used by `acquire::record_verified` to gate a
@@ -6413,7 +6566,8 @@ impl Store {
 
     /// The compare-and-set behind [`Store::repoint_selection_if`] and
     /// [`Store::create_selection_if_absent`]: write `new` to `slot` only while its current entry is
-    /// `expected` (`None`: no entry).
+    /// `expected` (`None`: no entry). A write removes the slot's pick mark unless it names `new`'s
+    /// hash ([`keep_mark_only_for`]).
     async fn write_selection_if(
         &self,
         slot: String,
@@ -6442,6 +6596,9 @@ impl Store {
                     false
                 }
             };
+            if wrote {
+                keep_mark_only_for(&txn, &slot, Some(&new.hash)).map_err(AppError::Db)?;
+            }
             txn.commit().map_err(|e| AppError::Db(e.into()))?;
             Ok(wrote)
         })
@@ -6449,12 +6606,326 @@ impl Store {
         Self::flatten_join_app(result)
     }
 
+    // ── turned-away releases, pick requests and picked slots ─────────────────
+
+    /// Write `rows` to `turned_away` in one transaction, each under its hash in lower case and its
+    /// scope, in place of a row of the same release and scope.
+    pub async fn turn_away(
+        &self,
+        rows: Vec<crate::turned_away::TurnedAwayRow>,
+    ) -> Result<(), AppError> {
+        let rows = rows
+            .into_iter()
+            .map(|mut row| {
+                row.hash = row.hash.to_ascii_lowercase();
+                let key = turned_away_key(&row.hash, row.scope);
+                let bytes = serde_json::to_vec(&row)
+                    .map_err(|_| AppError::Task("a turned-away row does not encode".to_string()))?;
+                Ok((key, bytes))
+            })
+            .collect::<Result<Vec<_>, AppError>>()?;
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
+            let txn = db.begin_write()?;
+            {
+                let mut table = txn.open_table(TURNED_AWAY_TABLE)?;
+                for (key, bytes) in &rows {
+                    table.insert(key.as_str(), bytes.as_slice())?;
+                }
+            }
+            txn.commit()?;
+            Ok(())
+        })
+        .await;
+        Self::flatten_join(result)
+    }
+
+    /// "Allow again" (rule 31): delete the row of the release `hash` for `scope`. Answers whether
+    /// there was one.
+    pub async fn allow_again(
+        &self,
+        hash: String,
+        scope: crate::turned_away::Scope,
+    ) -> Result<bool, AppError> {
+        let key = turned_away_key(&hash, scope);
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<bool, redb::Error> {
+            let txn = db.begin_write()?;
+            let removed = txn
+                .open_table(TURNED_AWAY_TABLE)?
+                .remove(key.as_str())?
+                .is_some();
+            txn.commit()?;
+            Ok(removed)
+        })
+        .await;
+        Self::flatten_join(result)
+    }
+
+    /// Every turned-away release. A row that does not decode puts its hash among the unreadable,
+    /// which are refused for everything (decision 11), and the others read. A read that fails as a
+    /// whole, the table that cannot be opened or iterated or a row that cannot be read, fails the
+    /// call.
+    pub async fn try_turned_away(&self) -> Result<crate::turned_away::TurnedAway, AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<_, AppError> {
+            let txn = db.begin_read().map_err(db_err)?;
+            let table = txn.open_table(TURNED_AWAY_TABLE).map_err(db_err)?;
+            let mut out = crate::turned_away::TurnedAway::default();
+            for row in table.iter().map_err(db_err)? {
+                let (k, v) = row.map_err(db_err)?;
+                let key = k.value();
+                let hash = key.split('|').next().unwrap_or(key).to_ascii_lowercase();
+                match serde_json::from_slice::<crate::turned_away::TurnedAwayRow>(v.value()) {
+                    Ok(mut row) => {
+                        row.hash = hash.clone();
+                        out.rows.entry(hash).or_default().push(row);
+                    }
+                    Err(_) => {
+                        let release: String = hash.chars().take(8).collect();
+                        error!("a turned_away row of {release} does not decode; the release is refused for everything");
+                        out.unreadable.insert(hash);
+                    }
+                }
+            }
+            Ok(out)
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
+    /// Record the pick `req`, its hash lowered, under its scope's key (decision 7), in place of a
+    /// request of that scope that is waiting, failed or does not decode. `Ok(false)`, with nothing
+    /// written, while the scope's request is on its way ([`crate::picking::PickState::in_flight`]).
+    pub async fn put_pick_request(
+        &self,
+        mut req: crate::picking::PickRequest,
+    ) -> Result<bool, AppError> {
+        req.hash = req.hash.to_ascii_lowercase();
+        lower_hashes(&mut req.passed_over);
+        let key = req.scope.key();
+        let bytes = serde_json::to_vec(&req)
+            .map_err(|_| AppError::Task("a pick request does not encode".to_string()))?;
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<bool, redb::Error> {
+            let txn = db.begin_write()?;
+            let wrote = {
+                let mut table = txn.open_table(PICK_REQUESTS_TABLE)?;
+                let on_its_way = table.get(key.as_str())?.is_some_and(|raw| {
+                    serde_json::from_slice::<crate::picking::PickRequest>(raw.value())
+                        .is_ok_and(|stored| stored.state.in_flight())
+                });
+                if !on_its_way {
+                    table.insert(key.as_str(), bytes.as_slice())?;
+                }
+                !on_its_way
+            };
+            txn.commit()?;
+            Ok(wrote)
+        })
+        .await;
+        Self::flatten_join(result)
+    }
+
+    /// Every pick request, in key order. A row that does not decode is logged by its key and left
+    /// out. A read that fails as a whole fails the call.
+    pub async fn try_pick_requests(&self) -> Result<Vec<crate::picking::PickRequest>, AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<_, AppError> {
+            let txn = db.begin_read().map_err(db_err)?;
+            let table = txn.open_table(PICK_REQUESTS_TABLE).map_err(db_err)?;
+            let mut out = Vec::new();
+            for row in table.iter().map_err(db_err)? {
+                let (k, v) = row.map_err(db_err)?;
+                match serde_json::from_slice::<crate::picking::PickRequest>(v.value()) {
+                    Ok(req) => out.push(req),
+                    Err(_) => error!("pick request {} does not decode; it is left out", k.value()),
+                }
+            }
+            Ok(out)
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
+    /// Move the request `expected` to the state `to` (compare-and-set, one write transaction), only
+    /// while its scope's stored request is still `expected`: the same release and time
+    /// ([`same_pick`]), in `expected`'s state. So a move aimed at a request a new pick has since
+    /// replaced writes nothing. Answers whether it wrote: `false` when there is no request, it is
+    /// another or in another state, or it does not decode.
+    pub async fn set_pick_state(
+        &self,
+        expected: &crate::picking::PickRequest,
+        to: crate::picking::PickState,
+    ) -> Result<bool, AppError> {
+        let key = expected.scope.key();
+        let expected = expected.clone();
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<bool, AppError> {
+            let txn = db.begin_write().map_err(db_err)?;
+            let wrote = {
+                let mut table = txn.open_table(PICK_REQUESTS_TABLE).map_err(db_err)?;
+                let stored = table.get(key.as_str()).map_err(db_err)?.and_then(|raw| {
+                    serde_json::from_slice::<crate::picking::PickRequest>(raw.value()).ok()
+                });
+                match stored {
+                    Some(mut req) if same_pick(&req, &expected) && req.state == expected.state => {
+                        req.state = to;
+                        let bytes = serde_json::to_vec(&req).map_err(|_| {
+                            AppError::Task("a pick request does not encode".to_string())
+                        })?;
+                        table
+                            .insert(key.as_str(), bytes.as_slice())
+                            .map_err(db_err)?;
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            txn.commit().map_err(db_err)?;
+            Ok(wrote)
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
+    /// Remove the request `expected`, only while its scope's stored request is the same release
+    /// and time ([`same_pick`]), whatever its state, so a remove aimed at a request a new pick has
+    /// since replaced removes nothing. Answers whether it removed one.
+    pub async fn remove_pick_request(
+        &self,
+        expected: &crate::picking::PickRequest,
+    ) -> Result<bool, AppError> {
+        let key = expected.scope.key();
+        let expected = expected.clone();
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<bool, redb::Error> {
+            let txn = db.begin_write()?;
+            let removed = {
+                let mut table = txn.open_table(PICK_REQUESTS_TABLE)?;
+                let names_it = table.get(key.as_str())?.is_some_and(|raw| {
+                    serde_json::from_slice::<crate::picking::PickRequest>(raw.value())
+                        .is_ok_and(|stored| same_pick(&stored, &expected))
+                });
+                if names_it {
+                    table.remove(key.as_str())?;
+                }
+                names_it
+            };
+            txn.commit()?;
+            Ok(removed)
+        })
+        .await;
+        Self::flatten_join(result)
+    }
+
+    /// Write each `(slot, mark)` of `marks` in one transaction, in place of the slot's mark. A mark
+    /// is written before its slot is repointed to its hash, which keeps it, and is live once the
+    /// slot names that hash ([`Self::try_live_slot_picks`]).
+    pub async fn put_slot_picks(
+        &self,
+        marks: Vec<(String, crate::picking::SlotPick)>,
+    ) -> Result<(), AppError> {
+        let rows = marks
+            .into_iter()
+            .map(|(slot, mut mark)| {
+                mark.hash = mark.hash.to_ascii_lowercase();
+                lower_hashes(&mut mark.passed_over);
+                let bytes = serde_json::to_vec(&mark)
+                    .map_err(|_| AppError::Task("a slot's pick does not encode".to_string()))?;
+                Ok((slot, bytes))
+            })
+            .collect::<Result<Vec<_>, AppError>>()?;
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
+            let txn = db.begin_write()?;
+            {
+                let mut table = txn.open_table(SLOT_PICKS_TABLE)?;
+                for (slot, bytes) in &rows {
+                    table.insert(slot.as_str(), bytes.as_slice())?;
+                }
+            }
+            txn.commit()?;
+            Ok(())
+        })
+        .await;
+        Self::flatten_join(result)
+    }
+
+    /// The live marks, by slot: those whose slot's `selection` row names their hash, read with
+    /// the selection in one read transaction. A mark or a slot that does not decode is not live. A
+    /// read that fails as a whole fails the call.
+    pub async fn try_live_slot_picks(
+        &self,
+    ) -> Result<HashMap<String, crate::picking::SlotPick>, AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<_, AppError> {
+            let txn = db.begin_read().map_err(db_err)?;
+            let marks = txn.open_table(SLOT_PICKS_TABLE).map_err(db_err)?;
+            let selection = txn.open_table(SELECTION_TABLE).map_err(db_err)?;
+            let mut out = HashMap::new();
+            for row in marks.iter().map_err(db_err)? {
+                let (k, v) = row.map_err(db_err)?;
+                let slot = k.value();
+                let Ok(mark) = serde_json::from_slice::<crate::picking::SlotPick>(v.value()) else {
+                    error!("the pick of slot {slot} does not decode; it is not live");
+                    continue;
+                };
+                let live = selection
+                    .get(slot)
+                    .map_err(db_err)?
+                    .and_then(|raw| serde_json::from_slice::<SelectionEntry>(raw.value()).ok())
+                    .is_some_and(|entry| entry.hash.eq_ignore_ascii_case(&mark.hash));
+                if live {
+                    out.insert(slot.to_string(), mark);
+                }
+            }
+            Ok(out)
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
+    /// Test helper: every stored mark, live or not.
+    #[cfg(test)]
+    pub(crate) async fn stored_slot_picks(&self) -> HashMap<String, crate::picking::SlotPick> {
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || {
+            Self::scan_json::<crate::picking::SlotPick>(&db, SLOT_PICKS_TABLE, "slot_picks")
+                .into_iter()
+                .collect()
+        })
+        .await
+        .unwrap()
+    }
+
+    /// Test helper: replace the JSON table `name` with one of another value type, so no reader can
+    /// open it and every read of it fails as a whole.
+    #[cfg(test)]
+    pub(crate) fn make_json_table_unreadable(&self, name: &str) {
+        let txn = self.db.begin_write().unwrap();
+        let json: TableDefinition<&str, &[u8]> = TableDefinition::new(name);
+        txn.delete_table(json).unwrap();
+        let other: TableDefinition<&str, u64> = TableDefinition::new(name);
+        txn.open_table(other).unwrap().insert("x", 1).unwrap();
+        txn.commit().unwrap();
+    }
+
     /// Test-only: production removes a slot only with the record its entry names
     /// ([`Store::forget_torrent`], which matches the slot inside its transaction), never by key from a
     /// snapshot that a concurrent repoint may have outdated.
     #[cfg(test)]
     pub async fn remove_selection(&self, slot: String) -> Result<(), AppError> {
-        self.remove_key(SELECTION_TABLE, slot).await
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
+            let txn = db.begin_write()?;
+            txn.open_table(SELECTION_TABLE)?.remove(slot.as_str())?;
+            keep_mark_only_for(&txn, &slot, None)?;
+            txn.commit()?;
+            Ok(())
+        })
+        .await;
+        Self::flatten_join(result)
     }
 
     /// Every slot, as [`Self::all_selection`] reads them, but a read that fails as a whole (no
@@ -6878,8 +7349,9 @@ impl Store {
     /// the transaction commits), the removal marks, the cached listings (`torrent_infos`, keyed by
     /// the old account's ids), the searches that found nothing and the stuck times its listings
     /// counted (`stuck_since`). The users and their sessions,
-    /// lists and watch state, the leaving times, the title records, the blacklist and the upgrade
-    /// cursor are kept. On `Err` nothing changed.
+    /// lists and watch state, the leaving times, the title records, the blacklist, the upgrade
+    /// cursor, the corrections, the turned-away releases, the pick requests and the picks' slot
+    /// marks are kept. On `Err` nothing changed.
     pub async fn begin_account_move(
         &self,
         state: crate::account_move::MoveState,
@@ -15608,6 +16080,540 @@ mod tests {
         // Idempotent: a second prune with the same owned set removes nothing.
         assert_eq!(store.prune_upgrade_checks_not_owned().await, 0);
     }
+
+    // ── turned-away releases, pick requests and picked slots ─────────────────
+
+    use crate::picking::{PickRequest, PickScope, PickState, SlotPick};
+    use crate::turned_away::fixtures::{episode, row};
+    use crate::turned_away::Scope;
+
+    /// The mark of a pick of `hash` that passed over "pppp".
+    fn mark(hash: &str) -> SlotPick {
+        SlotPick {
+            hash: hash.into(),
+            passed_over: vec!["pppp".into()],
+            by: "a1".into(),
+            at: 10,
+        }
+    }
+
+    fn serving(hash: &str) -> SelectionEntry {
+        SelectionEntry {
+            hash: hash.into(),
+            file_path: "f.mkv".into(),
+        }
+    }
+
+    fn film_scope(tmdb_id: u64) -> PickScope {
+        PickScope {
+            title: crate::torrents::TitleRef {
+                kind: MediaKind::Movie,
+                tmdb_id,
+            },
+            episode: None,
+        }
+    }
+
+    fn pick_of(scope: PickScope, hash: &str, state: PickState) -> PickRequest {
+        PickRequest {
+            scope,
+            hash: hash.into(),
+            holds: crate::release::Holds::Film,
+            passed_over: vec!["pppp".into()],
+            by: "a1".into(),
+            by_name: "Admin".into(),
+            at: 10,
+            state,
+        }
+    }
+
+    /// The hashes of the marks stored, live or not, by slot.
+    async fn stored_marks(st: &Store) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = st
+            .stored_slot_picks()
+            .await
+            .into_iter()
+            .map(|(slot, mark)| (slot, mark.hash))
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[tokio::test]
+    async fn turned_away_rows_read_back_lowered_and_are_allowed_again_by_scope() {
+        let st = Store::in_memory();
+        st.turn_away(vec![
+            row("AAAA", Scope::Everything, vec![], 1),
+            row("aaaa", episode(9, 2, 3), vec![], 2),
+            row("bbbb", episode(9, 1, 1), vec![], 3),
+        ])
+        .await
+        .unwrap();
+        let all = st.try_turned_away().await.unwrap();
+        assert!(all.unreadable.is_empty());
+        let scopes = |hash: &str| -> Vec<(String, Scope)> {
+            all.of(hash)
+                .iter()
+                .map(|r| (r.hash.clone(), r.scope))
+                .collect()
+        };
+        assert_eq!(
+            scopes("aaaa"),
+            vec![
+                ("aaaa".to_string(), Scope::Everything),
+                ("aaaa".to_string(), episode(9, 2, 3)),
+            ]
+        );
+        assert_eq!(scopes("bbbb"), vec![("bbbb".to_string(), episode(9, 1, 1))]);
+
+        assert!(st
+            .allow_again("AAAA".into(), episode(9, 2, 3))
+            .await
+            .unwrap());
+        assert!(!st
+            .allow_again("aaaa".into(), episode(9, 2, 3))
+            .await
+            .unwrap());
+        assert!(!st
+            .allow_again("bbbb".into(), Scope::Everything)
+            .await
+            .unwrap());
+        let all = st.try_turned_away().await.unwrap();
+        assert_eq!(all.of("aaaa").len(), 1);
+        assert_eq!(all.of("aaaa")[0].scope, Scope::Everything);
+        assert_eq!(all.of("bbbb").len(), 1);
+    }
+
+    /// Decision 11: a row that does not decode refuses its hash for everything and the other rows
+    /// read; a table that cannot be read fails the read.
+    #[tokio::test]
+    async fn a_turned_away_row_that_does_not_decode_is_unreadable_and_the_others_read() {
+        let st = Store::in_memory();
+        st.turn_away(vec![row("aaaa", Scope::Everything, vec![], 1)])
+            .await
+            .unwrap();
+        st.put_raw_row("turned_away", "cccc|9|1|1", b"not a row");
+        let all = st.try_turned_away().await.unwrap();
+        assert_eq!(
+            all.unreadable,
+            std::collections::HashSet::from(["cccc".to_string()])
+        );
+        assert_eq!(all.of("aaaa").len(), 1);
+        assert!(all.refuses("cccc", MediaKind::Movie, 7, &[]));
+
+        st.make_json_table_unreadable("turned_away");
+        assert!(st.try_turned_away().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn blacklist_entries_for_gives_each_hash_its_reason_and_time_for_the_title_only() {
+        let st = Store::in_memory();
+        st.blacklist_add(MediaKind::Movie, 7, "AAAA".into(), "wrong title", 100)
+            .await
+            .unwrap();
+        st.blacklist_add(MediaKind::Movie, 7, "bbbb".into(), "probe failed", 200)
+            .await
+            .unwrap();
+        st.blacklist_add(MediaKind::Series, 7, "cccc".into(), "x", 1)
+            .await
+            .unwrap();
+        st.blacklist_add(MediaKind::Movie, 70, "dddd".into(), "x", 1)
+            .await
+            .unwrap();
+        st.blacklist_add(MediaKind::Series, 9, "aaaa".into(), "x", 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            st.blacklist_entries_for(MediaKind::Movie, 7).await,
+            HashMap::from([
+                ("aaaa".to_string(), ("wrong title".to_string(), 100)),
+                ("bbbb".to_string(), ("probe failed".to_string(), 200)),
+            ])
+        );
+
+        st.blacklist_remove(MediaKind::Movie, 7, "AAAA".into())
+            .await
+            .unwrap();
+        assert!(!st.is_blacklisted(MediaKind::Movie, 7, "aaaa".into()).await);
+        assert!(st.is_blacklisted(MediaKind::Series, 9, "aaaa".into()).await);
+        assert!(st.is_blacklisted(MediaKind::Movie, 7, "bbbb".into()).await);
+    }
+
+    /// Decision 7: one request per scope; a new pick replaces one that is waiting or failed, and is
+    /// refused, with nothing written, while one is on its way.
+    #[tokio::test]
+    async fn a_new_pick_replaces_a_waiting_or_failed_request_and_is_refused_while_one_is_on_its_way(
+    ) {
+        let scope = film_scope(7);
+        let failed = PickState::Failed {
+            reason: "wrong title".into(),
+            at: 5,
+        };
+        for before in [PickState::Waiting, failed] {
+            let st = Store::in_memory();
+            assert!(st
+                .put_pick_request(pick_of(scope, "aaaa", before))
+                .await
+                .unwrap());
+            assert!(st
+                .put_pick_request(pick_of(scope, "bbbb", PickState::Waiting))
+                .await
+                .unwrap());
+            assert_eq!(
+                st.try_pick_requests().await.unwrap(),
+                vec![pick_of(scope, "bbbb", PickState::Waiting)]
+            );
+        }
+        for on_its_way in [
+            PickState::Fetching { since: 1 },
+            PickState::Checking,
+            PickState::Passed { slot_files: vec![] },
+        ] {
+            let st = Store::in_memory();
+            let first = pick_of(scope, "aaaa", on_its_way);
+            assert!(st.put_pick_request(first.clone()).await.unwrap());
+            assert!(!st
+                .put_pick_request(pick_of(scope, "bbbb", PickState::Waiting))
+                .await
+                .unwrap());
+            assert_eq!(st.try_pick_requests().await.unwrap(), vec![first.clone()]);
+
+            // Another scope is another request, and a remove takes out only the request it names.
+            st.put_pick_request(pick_of(film_scope(8), "cccc", PickState::Waiting))
+                .await
+                .unwrap();
+            assert_eq!(st.try_pick_requests().await.unwrap().len(), 2);
+            assert!(st.remove_pick_request(&first).await.unwrap());
+            assert_eq!(st.try_pick_requests().await.unwrap().len(), 1);
+            assert!(!st.remove_pick_request(&first).await.unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn set_pick_state_writes_only_while_the_stored_request_is_the_expected_one() {
+        let st = Store::in_memory();
+        let scope = film_scope(7);
+        let waiting = pick_of(scope, "aaaa", PickState::Waiting);
+        assert!(!st
+            .set_pick_state(&waiting, PickState::Checking)
+            .await
+            .unwrap());
+        assert!(st.try_pick_requests().await.unwrap().is_empty());
+
+        st.put_pick_request(waiting.clone()).await.unwrap();
+        assert!(!st
+            .set_pick_state(
+                &pick_of(scope, "aaaa", PickState::Checking),
+                PickState::Waiting
+            )
+            .await
+            .unwrap());
+        assert!(st
+            .set_pick_state(&waiting, PickState::Fetching { since: 3 })
+            .await
+            .unwrap());
+        assert!(!st
+            .set_pick_state(&waiting, PickState::Checking)
+            .await
+            .unwrap());
+        assert_eq!(
+            st.try_pick_requests().await.unwrap(),
+            vec![pick_of(scope, "aaaa", PickState::Fetching { since: 3 })]
+        );
+    }
+
+    /// The job reads a waiting request, and the admin picks again before the job moves it on: the
+    /// move aimed at the request read writes nothing, and the new pick stays as it was.
+    #[tokio::test]
+    async fn a_state_change_aimed_at_a_replaced_request_writes_nothing() {
+        let st = Store::in_memory();
+        let scope = film_scope(7);
+        let read = pick_of(scope, "aaaa", PickState::Waiting);
+        st.put_pick_request(read.clone()).await.unwrap();
+        for replacement in [
+            pick_of(scope, "bbbb", PickState::Waiting),
+            PickRequest {
+                at: 11,
+                ..pick_of(scope, "aaaa", PickState::Waiting)
+            },
+        ] {
+            assert!(st.put_pick_request(replacement.clone()).await.unwrap());
+            assert!(!st
+                .set_pick_state(&read, PickState::Fetching { since: 3 })
+                .await
+                .unwrap());
+            assert_eq!(st.try_pick_requests().await.unwrap(), vec![replacement]);
+        }
+    }
+
+    /// The job reads a failed request to drop it, and the admin picks again before the job
+    /// removes it: the remove aimed at the request read removes nothing.
+    #[tokio::test]
+    async fn a_remove_aimed_at_a_replaced_request_removes_nothing() {
+        let st = Store::in_memory();
+        let scope = film_scope(7);
+        let read = pick_of(
+            scope,
+            "aaaa",
+            PickState::Failed {
+                reason: "wrong title".into(),
+                at: 5,
+            },
+        );
+        st.put_pick_request(read.clone()).await.unwrap();
+        let fresh = PickRequest {
+            at: 20,
+            ..pick_of(scope, "aaaa", PickState::Waiting)
+        };
+        st.put_pick_request(fresh.clone()).await.unwrap();
+        assert!(!st.remove_pick_request(&read).await.unwrap());
+        assert_eq!(st.try_pick_requests().await.unwrap(), vec![fresh.clone()]);
+        assert!(st.remove_pick_request(&fresh).await.unwrap());
+        assert!(st.try_pick_requests().await.unwrap().is_empty());
+    }
+
+    /// The hashes a pick passed over are stored in lower case, on the request and on each mark,
+    /// as the picked hash is.
+    #[tokio::test]
+    async fn a_pick_and_its_marks_store_their_hashes_in_lower_case() {
+        let st = Store::in_memory();
+        let mut req = pick_of(film_scope(7), "AAAA", PickState::Waiting);
+        req.passed_over = vec!["PPPP".into(), "QqQq".into()];
+        st.put_pick_request(req).await.unwrap();
+        let stored = st.try_pick_requests().await.unwrap();
+        assert_eq!(stored[0].hash, "aaaa");
+        assert_eq!(stored[0].passed_over, vec!["pppp", "qqqq"]);
+
+        let mut slot_mark = mark("AAAA");
+        slot_mark.passed_over = vec!["PPPP".into()];
+        st.put_slot_picks(vec![(movie_slot(7), slot_mark)])
+            .await
+            .unwrap();
+        let marks = st.stored_slot_picks().await;
+        assert_eq!(marks[&movie_slot(7)].hash, "aaaa");
+        assert_eq!(marks[&movie_slot(7)].passed_over, vec!["pppp"]);
+    }
+
+    /// A request that does not decode is left out and the others read; a table that cannot be
+    /// read fails the read.
+    #[tokio::test]
+    async fn a_pick_request_that_does_not_decode_is_left_out() {
+        let st = Store::in_memory();
+        st.put_pick_request(pick_of(film_scope(7), "aaaa", PickState::Waiting))
+            .await
+            .unwrap();
+        st.put_raw_row("pick_requests", "m|8", b"not a request");
+        assert_eq!(st.try_pick_requests().await.unwrap().len(), 1);
+        // A pick of that scope replaces the row nobody can read.
+        assert!(st
+            .put_pick_request(pick_of(film_scope(8), "bbbb", PickState::Waiting))
+            .await
+            .unwrap());
+        assert_eq!(st.try_pick_requests().await.unwrap().len(), 2);
+
+        st.make_json_table_unreadable("pick_requests");
+        assert!(st.try_pick_requests().await.is_err());
+    }
+
+    /// Decision 2: a mark is live while its slot's `selection` row names its hash, in any case.
+    #[tokio::test]
+    async fn a_mark_is_live_while_its_slot_holds_its_hash() {
+        let st = Store::in_memory();
+        st.put_selection(movie_slot(7), serving("AAAA"))
+            .await
+            .unwrap();
+        st.put_selection(episode_slot(9, 1, 1), serving("zzzz"))
+            .await
+            .unwrap();
+        st.put_slot_picks(vec![
+            (movie_slot(7), mark("aaaa")),
+            (episode_slot(9, 1, 1), mark("bbbb")),
+            (movie_slot(8), mark("cccc")),
+        ])
+        .await
+        .unwrap();
+        assert_eq!(
+            st.try_live_slot_picks().await.unwrap(),
+            HashMap::from([(movie_slot(7), mark("aaaa"))])
+        );
+        // A swap writes the mark before it repoints the slot: the write of the mark's own hash
+        // keeps it, and it is live from then on.
+        st.put_selection(episode_slot(9, 1, 1), serving("BBBB"))
+            .await
+            .unwrap();
+        assert_eq!(
+            st.try_live_slot_picks().await.unwrap(),
+            HashMap::from([
+                (movie_slot(7), mark("aaaa")),
+                (episode_slot(9, 1, 1), mark("bbbb")),
+            ])
+        );
+
+        st.put_raw_row("slot_picks", &movie_slot(5), b"not a mark");
+        assert_eq!(st.try_live_slot_picks().await.unwrap().len(), 2);
+        st.make_json_table_unreadable("slot_picks");
+        assert!(st.try_live_slot_picks().await.is_err());
+    }
+
+    /// Decision 2: every write that puts another hash in a slot, or removes the slot, drops the
+    /// slot's mark in the same transaction, so a pick ends when it is replaced or its copy goes
+    /// and cannot come back with the hash (rule 20). A write of the mark's own hash keeps it, and
+    /// a compare-and-set that does not write leaves it.
+    #[tokio::test]
+    async fn a_slot_written_with_another_hash_drops_its_mark() {
+        // put_selection.
+        let st = Store::in_memory();
+        st.put_selection(movie_slot(7), serving("aaaa"))
+            .await
+            .unwrap();
+        st.put_slot_picks(vec![(movie_slot(7), mark("aaaa"))])
+            .await
+            .unwrap();
+        st.put_selection(
+            movie_slot(7),
+            SelectionEntry {
+                hash: "AAAA".into(),
+                file_path: "other.mkv".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(stored_marks(&st).await.len(), 1, "the same hash keeps it");
+        st.put_selection(movie_slot(7), serving("bbbb"))
+            .await
+            .unwrap();
+        assert!(stored_marks(&st).await.is_empty(), "put_selection");
+        st.put_selection(movie_slot(7), serving("aaaa"))
+            .await
+            .unwrap();
+        assert!(st.try_live_slot_picks().await.unwrap().is_empty());
+
+        // repoint_selection_if and create_selection_if_absent.
+        let st = Store::in_memory();
+        st.put_selection(movie_slot(7), serving("aaaa"))
+            .await
+            .unwrap();
+        st.put_slot_picks(vec![
+            (movie_slot(7), mark("aaaa")),
+            (movie_slot(8), mark("aaaa")),
+        ])
+        .await
+        .unwrap();
+        assert!(!st
+            .repoint_selection_if(movie_slot(7), serving("zzzz"), serving("bbbb"))
+            .await
+            .unwrap());
+        assert_eq!(stored_marks(&st).await.len(), 2, "nothing written");
+        assert!(st
+            .repoint_selection_if(movie_slot(7), serving("aaaa"), serving("bbbb"))
+            .await
+            .unwrap());
+        assert!(st
+            .create_selection_if_absent(movie_slot(8), serving("bbbb"))
+            .await
+            .unwrap());
+        assert!(stored_marks(&st).await.is_empty(), "repoint and create");
+
+        // forget_torrent and mark_removed_and_forget.
+        for removed in [false, true] {
+            let st = Store::in_memory();
+            seed_forget_fixture(&st, "abc", &[("m|1", "ABC"), ("m|2", "other")]).await;
+            st.put_slot_picks(vec![
+                ("m|1".into(), mark("abc")),
+                ("m|2".into(), mark("other")),
+            ])
+            .await
+            .unwrap();
+            if removed {
+                st.mark_removed_and_forget("abc".into(), 5).await.unwrap();
+            } else {
+                st.forget_torrent("abc".into()).await.unwrap();
+            }
+            assert_eq!(
+                stored_marks(&st).await,
+                vec![("m|2".to_string(), "other".to_string())],
+                "removed {removed}"
+            );
+        }
+
+        // apply_correction: the slot it clears loses its mark, a slot it leaves keeps it.
+        let (st, write) = a_correction_to_write().await;
+        st.put_slot_picks(vec![
+            ("m|37724".into(), mark("aaaa")),
+            ("m|1".into(), mark("aaaa")),
+        ])
+        .await
+        .unwrap();
+        assert!(st.apply_correction(write).await.unwrap());
+        assert_eq!(
+            stored_marks(&st).await,
+            vec![("m|1".to_string(), "aaaa".to_string())]
+        );
+    }
+
+    /// Rule 20: forgetting a release ends every pick of it, so a mark whose slot names another
+    /// release, written by a swap that never repointed the slot, cannot come alive when the
+    /// release reaches that slot again some other way.
+    #[tokio::test]
+    async fn forgetting_a_release_drops_every_mark_that_names_it() {
+        for removed in [false, true] {
+            let st = Store::in_memory();
+            seed_forget_fixture(&st, "abc", &[("m|1", "other"), ("m|2", "other")]).await;
+            st.put_slot_picks(vec![
+                ("m|1".into(), mark("ABC")),
+                ("m|2".into(), mark("other")),
+                ("m|3".into(), mark("abc")),
+            ])
+            .await
+            .unwrap();
+            if removed {
+                st.mark_removed_and_forget("abc".into(), 5).await.unwrap();
+            } else {
+                st.forget_torrent("abc".into()).await.unwrap();
+            }
+            assert_eq!(
+                stored_marks(&st).await,
+                vec![("m|2".to_string(), "other".to_string())],
+                "removed {removed}"
+            );
+            st.put_selection("m|1".into(), serving("abc"))
+                .await
+                .unwrap();
+            let live = st.try_live_slot_picks().await.unwrap();
+            assert_eq!(live.keys().collect::<Vec<_>>(), vec!["m|2"]);
+        }
+    }
+
+    /// The three tables are created when a database is opened, a new one or one an earlier build
+    /// of version 10 wrote without them, and the schema's version stays 10.
+    #[tokio::test]
+    async fn a_database_opened_by_this_build_has_the_tables_and_still_says_version_10() {
+        let names = ["turned_away", "pick_requests", "slot_picks"];
+        let fresh = TempDb::new("releases_fresh");
+        drop(Store::open(&fresh.path).unwrap());
+        let (tables, version) = tables_and_version(&fresh.path);
+        for name in names {
+            assert!(tables.contains(&name.to_string()), "{name} {tables:?}");
+        }
+        assert_eq!(version, 10);
+
+        let earlier = TempDb::new("releases_earlier_v10");
+        {
+            let db = Database::create(&earlier.path).unwrap();
+            let txn = db.begin_write().unwrap();
+            txn.open_table(META_TABLE)
+                .unwrap()
+                .insert(SCHEMA_VERSION_KEY, &10u64)
+                .unwrap();
+            txn.commit().unwrap();
+        }
+        drop(Store::open(&earlier.path).unwrap());
+        let (tables, version) = tables_and_version(&earlier.path);
+        for name in names {
+            assert!(tables.contains(&name.to_string()), "{name} {tables:?}");
+        }
+        assert_eq!(version, 10);
+    }
 }
 
 #[cfg(test)]
@@ -16254,6 +17260,71 @@ mod account_move_tests {
         assert_eq!(
             store.try_all_corrections().await.unwrap().by_hash,
             HashMap::from([("aaaa".to_string(), corrections)])
+        );
+    }
+
+    /// Decision 1: the move keeps the turned-away releases, the pick requests and the marks. A
+    /// mark is not live while the move has emptied its slot, and is again once the slot names its
+    /// release in the new account.
+    #[tokio::test]
+    async fn a_move_keeps_the_turned_away_releases_the_pick_requests_and_the_marks() {
+        use crate::picking::{PickRequest, PickScope, PickState, SlotPick};
+        use crate::turned_away::{fixtures::row, Scope};
+        let store = Store::in_memory();
+        library(&store).await;
+        store
+            .turn_away(vec![row("aaaa", Scope::Everything, vec![], 1)])
+            .await
+            .unwrap();
+        let request = PickRequest {
+            scope: PickScope {
+                title: crate::torrents::TitleRef {
+                    kind: crate::scraper::MediaKind::Movie,
+                    tmdb_id: 1,
+                },
+                episode: None,
+            },
+            hash: "bbbb".into(),
+            holds: crate::release::Holds::Film,
+            passed_over: vec![],
+            by: "a1".into(),
+            by_name: "Admin".into(),
+            at: 1,
+            state: PickState::Waiting,
+        };
+        store.put_pick_request(request.clone()).await.unwrap();
+        let mark = SlotPick {
+            hash: "bbbb".into(),
+            passed_over: vec![],
+            by: "a1".into(),
+            at: 1,
+        };
+        store
+            .put_slot_picks(vec![(movie_slot(1), mark.clone())])
+            .await
+            .unwrap();
+
+        store
+            .begin_account_move(one_waiting(), &new_account())
+            .await
+            .unwrap();
+
+        assert_eq!(store.try_turned_away().await.unwrap().of("aaaa").len(), 1);
+        assert_eq!(store.try_pick_requests().await.unwrap(), vec![request]);
+        assert!(store.try_live_slot_picks().await.unwrap().is_empty());
+        store
+            .put_selection(
+                movie_slot(1),
+                SelectionEntry {
+                    hash: "bbbb".into(),
+                    file_path: "f.mkv".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.try_live_slot_picks().await.unwrap(),
+            HashMap::from([(movie_slot(1), mark)])
         );
     }
 

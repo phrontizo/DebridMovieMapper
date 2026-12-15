@@ -29,3 +29,4 @@ A copy whose resolution is **above** the ceiling is never unknown (whatever its 
 `QualitySummary::of_owned` snapshots an owned file's quality bypassing `score`'s hard filters (an over-ceiling file keeps its resolution, scored as if uncapped)
 `QualitySummary::label` gives the short text the UI shows: a resolution (`4K` from 2160, `1080p`, `720p`, otherwise `SD`) followed by a source tier (`Remux` from 8000, `BluRay` from 6000, `WEB` from 3000, `HDTV` from 1000), such as `1080p BluRay`.
 A part that is not known is left out, and a summary with neither is `Unknown quality`.
+`Holds` says what a release holds of the title it was searched for, for the release list and a pick (`picking.md`): `Film`, `ThisEpisode`, `Season(n)`, `Seasons(first, last)`, which cannot be picked, or `Unknown`.

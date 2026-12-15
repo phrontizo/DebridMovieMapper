@@ -75,6 +75,20 @@ impl Source {
     }
 }
 
+/// What a release holds of the title it was searched for (rule 6 of the releases design).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Holds {
+    Film,
+    /// The one episode searched.
+    ThisEpisode,
+    /// Every episode of one season.
+    Season(u32),
+    /// The seasons from the first to the second; such a release cannot be picked.
+    Seasons(u32, u32),
+    /// Its name says nothing DMM can read about which episodes it holds.
+    Unknown,
+}
+
 #[derive(Debug, Clone)]
 pub struct ReleaseInfo {
     pub info_hash: String,
