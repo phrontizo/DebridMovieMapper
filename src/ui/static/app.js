@@ -546,20 +546,41 @@
   // waiting words need (app.css, `--waiting-width`), and the box beside it the basis it has while
   // the search waits (`--box-basis`): nothing moves while it waits, typed or pressed. Without the
   // script Search is as wide as its own words.
-  document.querySelectorAll("form[data-live]").forEach(function (form) {
-    if (!form.dataset.busy) {
-      return;
-    }
-    form.style.setProperty("--box-basis", "0px");
-    buttonsOf(form).forEach(function (button) {
-      var nodes = Array.prototype.slice.call(button.childNodes);
-      button.textContent = form.dataset.busy;
-      var width = button.getBoundingClientRect().width;
-      button.textContent = "";
-      nodes.forEach(function (node) {
-        button.appendChild(node);
+  function holdRoom() {
+    document.querySelectorAll("form[data-live]").forEach(function (form) {
+      if (!form.dataset.busy) {
+        return;
+      }
+      form.style.setProperty("--box-basis", "0px");
+      buttonsOf(form).forEach(function (button) {
+        var nodes = Array.prototype.slice.call(button.childNodes);
+        button.textContent = form.dataset.busy;
+        var width = button.getBoundingClientRect().width;
+        button.textContent = "";
+        nodes.forEach(function (node) {
+          button.appendChild(node);
+        });
+        button.style.setProperty("--waiting-width", width + "px");
       });
-      button.style.setProperty("--waiting-width", width + "px");
+    });
+  }
+
+  // The width is measured once the page's stylesheets apply: WebKit can run this script before
+  // they have loaded, when the button has the browser's own padding. A stylesheet that fails to
+  // load leaves Search as wide as its own words.
+  var unstyled = Array.prototype.filter.call(document.querySelectorAll('link[rel="stylesheet"]'), function (link) {
+    return !link.sheet;
+  });
+  var loading = unstyled.length;
+  if (!loading) {
+    holdRoom();
+  }
+  unstyled.forEach(function (link) {
+    link.addEventListener("load", function () {
+      loading -= 1;
+      if (!loading) {
+        holdRoom();
+      }
     });
   });
   // Search as the person types (ends).

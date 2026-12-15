@@ -355,8 +355,14 @@ for (const [device, size] of [
   ['a phone', { width: 360, height: 740 }],
   ['a desktop', { width: 1280, height: 800 }],
 ]) {
-  test(`on ${device} the box keeps its width while a search waits, typed or pressed`, async ({ page }) => {
+  test(`on ${device} the box keeps its width while a search waits, typed or pressed, with the stylesheet slow to come`, async ({ page }) => {
     await page.setViewportSize(size);
+    // WebKit can run the deferred script before the stylesheet applies; a stylesheet held back
+    // a moment makes that sure, so a width measured without the stylesheet shows here.
+    await page.route('**/ui/static/app.css*', async (route) => {
+      await new Promise((done) => setTimeout(done, 500));
+      await route.continue();
+    });
     await page.goto(at(s, '/ui/search'));
     const width = () => box(page).evaluate((el) => el.getBoundingClientRect().width);
     const rest = await width();
