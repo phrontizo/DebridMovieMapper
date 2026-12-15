@@ -323,6 +323,10 @@ async fn check(
             debug!("The check of {media_type:?} {tmdb_id} could not read the corrections: {e}");
             Availability::Unknown
         }
+        Err(crate::acquire::RankError::TurnedAway(e)) => {
+            debug!("The check of {media_type:?} {tmdb_id} could not read the turned-away releases: {e}");
+            Availability::Unknown
+        }
         Err(crate::acquire::RankError::Search(e)) => {
             debug!("The check of {media_type:?} {tmdb_id} could not scrape: {e}");
             Availability::Unknown

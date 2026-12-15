@@ -311,15 +311,43 @@ struct Scraped {
     shown_sets: HashSet<String>,
 }
 
-/// Why [`AcquisitionEngine::rank_candidates`] has no candidates to give: the corrections table
-/// could not be read, so no search was made, or the search failed. A single row that does not
-/// decode fails only its own release, which the ranking leaves out.
+/// Why [`AcquisitionEngine::rank_candidates`] has no candidates to give: the corrections table or
+/// the turned-away releases could not be read, so no search was made, or the search failed. A
+/// single row that does not decode fails only its own release, which the ranking leaves out.
 #[derive(Debug, thiserror::Error)]
 pub enum RankError {
     #[error("the corrections could not be read ({0})")]
     Corrections(AppError),
+    #[error("the turned-away releases could not be read ({0})")]
+    TurnedAway(AppError),
     #[error("{0}")]
     Search(AppError),
+}
+
+/// The episodes a request asks for: the one it names, or none for a film or a request that names
+/// none.
+fn wanted_episodes(req: &AcquireRequest) -> Vec<(u32, u32)> {
+    match (req.season, req.episode) {
+        (Some(s), Some(e)) => vec![(s, e)],
+        _ => Vec::new(),
+    }
+}
+
+/// What `acquire` answers when it has no ranking to try for `req`, with the reason logged at warn:
+/// a table it ranks by could not be read, so no search was made, or the search failed.
+fn not_ranked(req: &AcquireRequest, e: RankError) -> AcquireOutcome {
+    match e {
+        RankError::Corrections(e) => warn!(
+            "acquire: tmdb {} — the corrections table could not be read ({e}); no title is searched for until it can be",
+            req.tmdb_id
+        ),
+        RankError::TurnedAway(e) => warn!(
+            "acquire: tmdb {} — the turned-away releases could not be read ({e}); no title is searched for until they can be",
+            req.tmdb_id
+        ),
+        RankError::Search(e) => warn!("scrape failed for {}: {}", req.imdb_id, e),
+    }
+    AcquireOutcome::TemporarilyUnavailable
 }
 
 pub struct AcquisitionEngine {
@@ -509,6 +537,15 @@ struct Settling<'a> {
     rec: &'a TorrentRecord,
     req: AcquireRequest,
     holds_title: bool,
+}
+
+/// What people said of the releases that `observe` reads as it settles a copy: the corrections of
+/// the copy's files (rule 16 of the re-match design), and the releases an admin turned away (rule
+/// 29 of the releases design).
+#[derive(Clone, Copy)]
+struct Said<'a> {
+    corrections: &'a [Correction],
+    turned_away: &'a crate::turned_away::TurnedAway,
 }
 
 /// `ACQUIRE_DEAD_TIMEOUT_SECS` from `config`.
@@ -945,11 +982,12 @@ impl AcquisitionEngine {
     }
 
     /// The scrape, filter and rank that `acquire` starts with, on its own: the candidates
-    /// [`Self::acquire`] would try for `req`, best first, without those on the title's blacklist or
-    /// those the filters refuse. `acquire` runs these same steps. It adds and records nothing, so
-    /// it runs whether or not fetching is on ([`Self::set_fetching_enabled`]). A failed scrape, or
-    /// corrections that could not be read, is the error. It ranks with the quality prefs the
-    /// configuration holds when it starts.
+    /// [`Self::acquire`] would try for `req`, best first, without those on the title's blacklist,
+    /// those turned away for it, or those the filters refuse. `acquire` runs these same steps. It
+    /// adds and records nothing, so it runs whether or not fetching is on
+    /// ([`Self::set_fetching_enabled`]). A failed scrape, or corrections or turned-away releases
+    /// that could not be read, is the error. It ranks with the quality prefs the configuration
+    /// holds when it starts.
     pub async fn rank_candidates(
         &self,
         req: &AcquireRequest,
@@ -964,18 +1002,26 @@ impl AcquisitionEngine {
         config: &crate::config::Config,
         req: &AcquireRequest,
     ) -> Result<Vec<ReleaseInfo>, RankError> {
+        let turned_away = self
+            .store
+            .try_turned_away()
+            .await
+            .map_err(RankError::TurnedAway)?;
         Ok(self
-            .scrape_and_rank(&config.acquisition.prefs, req)
+            .scrape_and_rank(&config.acquisition.prefs, req, &turned_away)
             .await?
             .ranked)
     }
 
     /// [`Self::rank_candidates`] under `prefs`, with how many candidates the scrape returned, which
-    /// `acquire`'s log lines report.
+    /// `acquire`'s log lines report. `turned_away` is the turned-away releases the caller read for
+    /// its run: one turned away for this title, or for the requested episode, is left out (rule 29
+    /// of the releases design).
     async fn scrape_and_rank(
         &self,
         prefs: &QualityPrefs,
         req: &AcquireRequest,
+        turned_away: &crate::turned_away::TurnedAway,
     ) -> Result<Scraped, RankError> {
         // Rule 20 of the re-match design: a release a person corrected away from this title (or
         // the requested episode) is not taken for it, nor is one whose corrections row does not
@@ -986,10 +1032,7 @@ impl AcquisitionEngine {
             .corrected_away_from(req.kind, req.tmdb_id)
             .await
             .map_err(RankError::Corrections)?;
-        let wanted: Vec<(u32, u32)> = match (req.season, req.episode) {
-            (Some(s), Some(e)) => vec![(s, e)],
-            _ => Vec::new(),
-        };
+        let wanted = wanted_episodes(req);
         let candidates = self
             .scraper
             .find(&req.imdb_id, req.kind, req.season, req.episode)
@@ -1010,6 +1053,7 @@ impl AcquisitionEngine {
         let mut parsed: Vec<ReleaseInfo> = Vec::new();
         let mut blacklisted = 0usize;
         let mut refused = 0usize;
+        let mut turned = 0usize;
         let mut shown_sets = HashSet::new();
         for c in &candidates {
             let r = release::parse(c);
@@ -1023,6 +1067,10 @@ impl AcquisitionEngine {
                 .is_some_and(|away| away.refuses(&wanted))
             {
                 refused += 1;
+                continue;
+            }
+            if turned_away.refuses(&hash, req.kind, req.tmdb_id, &wanted) {
+                turned += 1;
                 continue;
             }
             if release::search_result_shows_a_set(c) {
@@ -1039,11 +1087,12 @@ impl AcquisitionEngine {
         );
         let ranked = release::rank(parsed, &prefs);
         debug!(
-            "acquire: tmdb {} — {} ranked after filters ({} blacklisted, {} corrected away); top: [{}]",
+            "acquire: tmdb {} — {} ranked after filters ({} blacklisted, {} corrected away, {} turned away); top: [{}]",
             req.tmdb_id,
             ranked.len(),
             blacklisted,
             refused,
+            turned,
             ranked
                 .iter()
                 .take(3)
@@ -1111,6 +1160,14 @@ impl AcquisitionEngine {
             }
         };
         let now = now_secs();
+        // The turned-away releases, read once for the call (rule 29 of the releases design): a
+        // copy turned away for the request does not hold it, and a release turned away for it is
+        // not ranked. A read that fails searches nothing (decision 11 of the releases plan).
+        let turned_away = match self.store.try_turned_away().await {
+            Ok(turned_away) => turned_away,
+            Err(e) => return not_ranked(&req, RankError::TurnedAway(e)),
+        };
+        let wanted = wanted_episodes(&req);
 
         // Rule 32: a title the library holds is not fetched, whatever torrent holds its copy. A
         // counting record that holds the title and supplies the request (`supplies_request`: for a
@@ -1123,11 +1180,15 @@ impl AcquisitionEngine {
         // idempotent answer (the record is taken as present) rather than fetching again on a
         // listing blip. A present torrent of the show that does not hold the episode (a pack with
         // only some files selected) answers nothing, and the add loop never adds it again (rule
-        // 37).
+        // 37). A copy turned away for the request counts as missing (rule 24 of the releases
+        // design): the search runs, and leaves it out.
         let holding: Vec<&(String, TorrentRecord)> = records
             .iter()
-            .filter(|(_, rec)| {
-                rec.counts() && rec.holds(req.kind, req.tmdb_id) && supplies_request(rec, &req)
+            .filter(|(hash, rec)| {
+                rec.counts()
+                    && rec.holds(req.kind, req.tmdb_id)
+                    && supplies_request(rec, &req)
+                    && !turned_away.refuses(hash, req.kind, req.tmdb_id, &wanted)
             })
             .collect();
         if !holding.is_empty() {
@@ -1151,19 +1212,12 @@ impl AcquisitionEngine {
             found,
             ranked,
             shown_sets,
-        } = match self.scrape_and_rank(&config.acquisition.prefs, &req).await {
+        } = match self
+            .scrape_and_rank(&config.acquisition.prefs, &req, &turned_away)
+            .await
+        {
             Ok(scraped) => scraped,
-            Err(RankError::Corrections(e)) => {
-                warn!(
-                    "acquire: tmdb {} — the corrections table could not be read ({e}); no title is searched for until it can be",
-                    req.tmdb_id
-                );
-                return AcquireOutcome::TemporarilyUnavailable;
-            }
-            Err(RankError::Search(e)) => {
-                warn!("scrape failed for {}: {}", req.imdb_id, e);
-                return AcquireOutcome::TemporarilyUnavailable;
-            }
+            Err(e) => return not_ranked(&req, e),
         };
 
         if ranked.is_empty() {
@@ -1894,6 +1948,9 @@ impl AcquisitionEngine {
     /// longer holds the title it was fetched for (the next tick rejects it for that title), or when
     /// the write failed (the next tick checks it again). A file the release's `corrections` place
     /// supplies the episodes they name, and none its name gives (rule 16 of the re-match design).
+    /// A copy takes the slot of a film or an episode its release is turned away for (rule 29 of
+    /// the releases design) only when the slot is empty or already names it, never one another
+    /// copy holds (ruling 9).
     async fn record_verified(
         &self,
         hash: &str,
@@ -1901,8 +1958,12 @@ impl AcquisitionEngine {
         info: &TorrentInfo,
         selected_path: &str,
         unverified: bool,
-        corrections: &[Correction],
+        said: Said<'_>,
     ) -> bool {
+        let Said {
+            corrections,
+            turned_away,
+        } = said;
         let req = &settling.req;
         // Compute the episode set for a series (this hash's `provides` — the season-pack churn fix);
         // a movie supplies none. Code-less files that name their episode (`show_episode_files`, how
@@ -1989,7 +2050,8 @@ impl AcquisitionEngine {
             .and_then(|rec| rec.quality_of(req.kind, req.tmdb_id).cloned());
 
         // Write the selection slot(s). For a MOVIE the acquire path is authoritative for the single
-        // title slot (re-acquire repoints to the fresh copy), so write unconditionally. For a SERIES
+        // title slot (re-acquire repoints to the fresh copy), so write it unless the copy is turned
+        // away for the film and another copy holds the slot. For a SERIES
         // pack, DON'T let a pack take a sibling-episode slot that already serves a different,
         // BETTER release: it would serve a worse file, and the scan loop's selection repoint would
         // move the slot straight back. `provides` (set above) already covers the whole pack
@@ -1997,12 +2059,30 @@ impl AcquisitionEngine {
         let Some(id) = crate::vfs::tmdb_id_of(&req.metadata) else {
             return true;
         };
+        // A copy turned away for a slot (rule 29 of the releases design) takes it only when the
+        // slot is empty or already names this copy: it serves until a replacement passes (rule 25)
+        // and never writes over another copy (ruling 9).
         match req.kind {
             MediaKind::Movie => {
+                let slot = crate::store::movie_slot(id);
+                if turned_away.refuses(hash, MediaKind::Movie, id, &[])
+                    && self
+                        .store
+                        .get_selection(slot.clone())
+                        .await
+                        .is_some_and(|existing| !existing.hash.eq_ignore_ascii_case(hash))
+                {
+                    debug!(
+                        "observe: tmdb {} hash {} is turned away for the film; its slot stays with another copy",
+                        id,
+                        hash.get(..8).unwrap_or(hash)
+                    );
+                    return true;
+                }
                 let _ = self
                     .store
                     .put_selection(
-                        crate::store::movie_slot(id),
+                        slot,
                         crate::store::SelectionEntry {
                             hash: hash.to_string(),
                             file_path: selected_path.to_string(),
@@ -2013,11 +2093,25 @@ impl AcquisitionEngine {
             MediaKind::Series => {
                 for (s, e, path) in &eps {
                     let slot = crate::store::episode_slot(id, *s, *e);
+                    let turned_away_for_it =
+                        turned_away.refuses(hash, MediaKind::Series, id, &[(*s, *e)]);
                     let overwrite = match self.store.get_selection(slot.clone()).await {
                         // Empty slot → take it.
                         None => true,
                         // Already ours → idempotent re-point (e.g. file_path refresh).
                         Some(existing) if existing.hash.eq_ignore_ascii_case(hash) => true,
+                        // Another copy's, and this pack is turned away for the episode → keep it.
+                        Some(existing) if turned_away_for_it => {
+                            debug!(
+                                "observe: tmdb {} hash {} is turned away for S{:02}E{:02}; its slot stays with {}",
+                                id,
+                                hash.get(..8).unwrap_or(hash),
+                                s,
+                                e,
+                                existing.hash.get(..8).unwrap_or(&existing.hash)
+                            );
+                            false
+                        }
                         Some(existing) => match self
                             .store
                             .get_torrent(existing.hash.clone())
@@ -2214,6 +2308,23 @@ impl AcquisitionEngine {
         } else {
             Some(Default::default())
         };
+        // The turned-away releases, read when a copy is still being checked: a pack takes no slot
+        // of an episode it is turned away for (rule 29 of the releases design). When the read
+        // fails, the copies being checked wait for the next tick.
+        let turned_away: Option<crate::turned_away::TurnedAway> = if records
+            .iter()
+            .any(|(_, r)| r.counts() && r.status == OwnedStatus::Pending)
+        {
+            match self.store.try_turned_away().await {
+                Ok(all) => Some(all),
+                Err(e) => {
+                    warn!("observe: the turned-away releases could not be read ({e}); the copies being checked wait for the next tick");
+                    None
+                }
+            }
+        } else {
+            Some(Default::default())
+        };
         // Set once a title check this tick finds TMDB unreachable (see the validation step).
         let mut tmdb_down = false;
         for (hash, rec) in &records {
@@ -2391,6 +2502,9 @@ impl AcquisitionEngine {
             let Some(corrections) = &corrections else {
                 continue;
             };
+            let Some(turned_away) = &turned_away else {
+                continue;
+            };
             let corrected: &[Correction] = corrections
                 .by_hash
                 .get(&hash.to_ascii_lowercase())
@@ -2508,7 +2622,9 @@ impl AcquisitionEngine {
                 };
                 if !names_the_film
                     || (self.fetching_enabled()
-                        && self.single_film_untried(config, req, not_addable).await)
+                        && self
+                            .single_film_untried(config, req, turned_away, not_addable)
+                            .await)
                 {
                     debug!(
                         "observe: tmdb {} hash {} holds several films{}; setting it aside",
@@ -2792,7 +2908,10 @@ impl AcquisitionEngine {
                             &info,
                             &selected_path,
                             unverified,
-                            corrected,
+                            Said {
+                                corrections: corrected,
+                                turned_away,
+                            },
                         )
                         .await
                     {
@@ -3267,18 +3386,22 @@ impl AcquisitionEngine {
     }
 
     /// Whether a single-film release of `req`'s film is still untried (rule 35): one the search
-    /// returns, ranked as `acquire` ranks it and off the title's blacklist, that neither its search
-    /// result nor an earlier file list shows to be a set, and that `acquire` would add
-    /// (`not_addable` says which it would not: one in the account or still coming in, or one the
-    /// library records for another title). A search that fails tells nothing and answers `false`,
-    /// so the set is checked as it is.
+    /// returns, ranked as `acquire` ranks it, off the title's blacklist and not in `turned_away` for
+    /// it, that neither its search result nor an earlier file list shows to be a set, and that
+    /// `acquire` would add (`not_addable` says which it would not: one in the account or still
+    /// coming in, or one the library records for another title). A search that fails tells nothing
+    /// and answers `false`, so the set is checked as it is.
     async fn single_film_untried(
         &self,
         config: &crate::config::Config,
         req: &AcquireRequest,
+        turned_away: &crate::turned_away::TurnedAway,
         not_addable: impl Fn(&str) -> bool,
     ) -> bool {
-        match self.scrape_and_rank(&config.acquisition.prefs, req).await {
+        match self
+            .scrape_and_rank(&config.acquisition.prefs, req, turned_away)
+            .await
+        {
             Ok(Scraped {
                 ranked, shown_sets, ..
             }) => ranked.iter().any(|cand| {
@@ -11748,6 +11871,409 @@ mod tests {
                 request.kind
             );
             assert!(st.get_torrent("h1".into()).await.is_none());
+        }
+    }
+
+    // ── turned-away releases ──────────────────────────────────────────────────────────────────
+
+    /// Turn the release `hash` away for `scope`, as an admin would.
+    async fn turn_away(st: &Store, hash: &str, scope: crate::turned_away::Scope) {
+        st.turn_away(vec![crate::turned_away::fixtures::row(
+            hash,
+            scope,
+            vec![],
+            1,
+        )])
+        .await
+        .unwrap();
+    }
+
+    /// The scope of the episode `(1, episode)` of the show 27205.
+    fn episode_of_27205(episode: u32) -> crate::turned_away::Scope {
+        crate::turned_away::fixtures::episode(27205, 1, episode)
+    }
+
+    /// Rule 29: a release turned away for a film is left out of the ranking, and the next release
+    /// is added in its place.
+    #[tokio::test]
+    async fn a_release_turned_away_for_a_film_is_not_fetched_for_it() {
+        let st = store();
+        turn_away(&st, "h1", crate::turned_away::Scope::Everything).await;
+        let eng = engine(
+            provider_adding("downloaded", "h2"),
+            Arc::new(MockScraper {
+                candidates: vec![cand("h1", true), cand("h2", true)],
+                ..Default::default()
+            }),
+            Arc::new(OkValidator(true)),
+            Arc::new(CannedProber(Ok(vec![]))),
+            st.clone(),
+        );
+        assert_eq!(
+            eng.acquire(req()).await,
+            AcquireOutcome::Pending("h2".into())
+        );
+        assert!(st.get_torrent("h1".into()).await.is_none());
+    }
+
+    /// Rule 29 reads the table for the episode at hand: a release turned away for one episode is
+    /// still a release of the others.
+    #[tokio::test]
+    async fn a_release_turned_away_for_one_episode_is_still_fetched_for_another() {
+        let st = store();
+        turn_away(&st, "h1", episode_of_27205(2)).await;
+        let (eng, _) = engine_offering_h1(&st);
+        assert_eq!(
+            eng.acquire(series_req_for(2)).await,
+            AcquireOutcome::NoAcceptableRelease
+        );
+        assert_eq!(
+            eng.acquire(series_req_for(3)).await,
+            AcquireOutcome::Pending("h1".into())
+        );
+    }
+
+    /// Rule 24: a film whose only copy is turned away counts as missing. The copy counts, is in
+    /// the listing and holds the film, yet the search runs and another release is added.
+    #[tokio::test]
+    async fn a_film_whose_only_copy_is_turned_away_is_fetched() {
+        let st = store();
+        st.put_owned(
+            "hold".into(),
+            TitleCopy {
+                request: req(),
+                origin: Origin::Fetched,
+                added_at: 1,
+                status: OwnedStatus::Verified,
+                provides: vec![],
+                quality: None,
+            },
+        )
+        .await
+        .unwrap();
+        turn_away(&st, "hold", crate::turned_away::Scope::Everything).await;
+        let provider = Arc::new(MockProvider {
+            torrents: vec![torrent("tid_hold", "hold", "downloaded", 100.0)],
+            add_magnet: Some(AddMagnetResponse {
+                id: "tid_h2".into(),
+                uri: String::new(),
+            }),
+            ..Default::default()
+        });
+        let scraper = Arc::new(MockScraper {
+            candidates: vec![cand("hold", true), cand("h2", true)],
+            ..Default::default()
+        });
+        let eng = engine(
+            provider.clone(),
+            scraper.clone(),
+            Arc::new(OkValidator(true)),
+            Arc::new(CannedProber(Ok(vec![]))),
+            st.clone(),
+        );
+        assert_eq!(
+            eng.acquire(req()).await,
+            AcquireOutcome::Pending("h2".into())
+        );
+        assert_eq!(scraper.call_count(), 1, "searched");
+        assert_eq!(*provider.added.lock().unwrap(), ["h2"]);
+        assert_eq!(
+            st.get_owned("hold".into()).await.unwrap().status,
+            OwnedStatus::Verified,
+            "the copy turned away stays as it was"
+        );
+    }
+
+    /// Rule 24 for an episode: an episode only a turned-away pack supplies is fetched, and one the
+    /// same pack supplies that is not turned away is not.
+    #[tokio::test]
+    async fn an_episode_only_a_turned_away_pack_supplies_is_fetched() {
+        let st = store();
+        st.put_owned(
+            "hpack".into(),
+            TitleCopy {
+                request: series_req_for(1),
+                origin: Origin::Fetched,
+                added_at: 1,
+                status: OwnedStatus::Verified,
+                provides: vec![(1, 1), (1, 2), (1, 3)],
+                quality: None,
+            },
+        )
+        .await
+        .unwrap();
+        turn_away(&st, "hpack", episode_of_27205(3)).await;
+        let provider = Arc::new(MockProvider {
+            torrents: vec![torrent("tid_hpack", "hpack", "downloaded", 100.0)],
+            add_magnet: Some(AddMagnetResponse {
+                id: "tid_h1".into(),
+                uri: String::new(),
+            }),
+            ..Default::default()
+        });
+        let scraper = Arc::new(MockScraper {
+            candidates: vec![cand("h1", true)],
+            ..Default::default()
+        });
+        let eng = engine(
+            provider.clone(),
+            scraper.clone(),
+            Arc::new(OkValidator(true)),
+            Arc::new(CannedProber(Ok(vec![]))),
+            st.clone(),
+        );
+        assert_eq!(
+            eng.acquire(series_req_for(2)).await,
+            AcquireOutcome::Acquired("hpack".into())
+        );
+        assert_eq!(
+            scraper.call_count(),
+            0,
+            "no search for an episode the pack serves"
+        );
+        assert_eq!(
+            eng.acquire(series_req_for(3)).await,
+            AcquireOutcome::Pending("h1".into())
+        );
+        assert_eq!(*provider.added.lock().unwrap(), ["h1"]);
+    }
+
+    /// Decision 11: when the turned-away releases cannot be read, the title is not searched for in
+    /// this run, and nothing is added.
+    #[tokio::test]
+    async fn a_turned_away_read_that_fails_searches_nothing() {
+        let st = store();
+        st.make_json_table_unreadable("turned_away");
+        let (eng, scraper) = engine_offering_h1(&st);
+        assert_eq!(
+            eng.acquire(req()).await,
+            AcquireOutcome::TemporarilyUnavailable
+        );
+        assert_eq!(scraper.call_count(), 0, "no search");
+        assert!(st.get_torrent("h1".into()).await.is_none());
+    }
+
+    /// Rule 29 at `observe`'s check of a pack: a pack fetched for (1, 1) and turned away for
+    /// (1, 3) is settled, and takes the slots of (1, 1) and (1, 2). The slot of (1, 3) names
+    /// another copy, which it does not write over (ruling 9).
+    #[tokio::test]
+    async fn observe_writes_no_slot_of_an_episode_its_pack_is_turned_away_for() {
+        let st = store();
+        let (eng, listing) = a_pack_being_checked(&st).await;
+        turn_away(&st, "hp", episode_of_27205(3)).await;
+        st.put_selection(
+            crate::store::episode_slot(27205, 1, 3),
+            crate::store::SelectionEntry {
+                hash: "hother".into(),
+                file_path: "Other.S01E03.mkv".into(),
+            },
+        )
+        .await
+        .unwrap();
+        eng.observe(&listing).await;
+        assert_eq!(
+            st.get_owned("hp".into()).await.unwrap().status,
+            OwnedStatus::Verified,
+            "settled"
+        );
+        let slot = |episode: u32| {
+            let st = st.clone();
+            async move {
+                st.get_selection(crate::store::episode_slot(27205, 1, episode))
+                    .await
+                    .map(|s| s.hash)
+            }
+        };
+        assert_eq!(slot(1).await.as_deref(), Some("hp"));
+        assert_eq!(slot(2).await.as_deref(), Some("hp"));
+        assert_eq!(
+            slot(3).await.as_deref(),
+            Some("hother"),
+            "no slot of the episode it is turned away for"
+        );
+    }
+
+    /// The pack `hp` of the show 27205, fetched for (1, 1), still being checked, whose listing
+    /// holds (1, 1) to (1, 3), and an engine that passes it.
+    async fn a_pack_being_checked(
+        st: &Store,
+    ) -> (AcquisitionEngine, Vec<crate::rd_client::Torrent>) {
+        st.put_owned(
+            "hp".into(),
+            TitleCopy {
+                request: series_req_for(1),
+                origin: Origin::Fetched,
+                added_at: now_secs(),
+                status: OwnedStatus::Pending,
+                provides: vec![(1, 1)],
+                quality: None,
+            },
+        )
+        .await
+        .unwrap();
+        let file = |id: u32, episode: u32| TorrentFile {
+            id,
+            path: format!("Show.S01E0{episode}.1080p.mkv"),
+            bytes: 1_000_000_000,
+            selected: 1,
+        };
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            torrent_info: Some(TI {
+                id: "tid_hp".into(),
+                hash: "hp".into(),
+                status: "downloaded".into(),
+                files: vec![file(0, 1), file(1, 2), file(2, 3)],
+                links: vec![
+                    "https://cdn/e01".into(),
+                    "https://cdn/e02".into(),
+                    "https://cdn/e03".into(),
+                ],
+                ..Default::default()
+            }),
+            resolved_url: Some("https://cdn/e01".into()),
+            ..Default::default()
+        });
+        let eng = engine(
+            provider,
+            Arc::new(MockScraper::default()),
+            Arc::new(OkValidator(true)),
+            Arc::new(CannedProber(Ok(vec![]))),
+            st.clone(),
+        );
+        (eng, vec![torrent("tid_hp", "hp", "downloaded", 100.0)])
+    }
+
+    /// Decision 11 in `observe`: when the turned-away releases cannot be read, a copy still being
+    /// checked waits for the next tick, and none of its slots is written.
+    #[tokio::test]
+    async fn a_copy_being_checked_waits_while_the_turned_away_releases_cannot_be_read() {
+        let st = store();
+        let (eng, listing) = a_pack_being_checked(&st).await;
+        st.make_json_table_unreadable("turned_away");
+        for _ in 0..2 {
+            eng.observe(&listing).await;
+        }
+        assert_eq!(
+            st.get_owned("hp".into()).await.unwrap().status,
+            OwnedStatus::Pending,
+            "it waits"
+        );
+        for episode in 1..=3 {
+            assert_eq!(
+                st.get_selection(crate::store::episode_slot(27205, 1, episode))
+                    .await,
+                None,
+                "no slot of (1, {episode}) is written"
+            );
+        }
+    }
+
+    /// The three states of a slot before a copy turned away for it is settled: empty, naming the
+    /// copy itself (at a stale path), or naming another copy.
+    const SLOT_BEFORE: [Option<&str>; 3] = [None, Some("self"), Some("other")];
+
+    /// Ruling 9 for an episode: a pack just checked and turned away for (1, 3) takes the slot of
+    /// (1, 3) only when the slot is empty or already names the pack. It never writes over another
+    /// copy, whichever is better.
+    #[tokio::test]
+    async fn a_pack_turned_away_for_an_episode_takes_its_slot_only_when_empty_or_its_own() {
+        for before in SLOT_BEFORE {
+            let st = store();
+            let (eng, listing) = a_pack_being_checked(&st).await;
+            turn_away(&st, "hp", episode_of_27205(3)).await;
+            let slot = crate::store::episode_slot(27205, 1, 3);
+            let named = before.map(|who| if who == "self" { "hp" } else { "hother" });
+            if let Some(hash) = named {
+                st.put_selection(
+                    slot.clone(),
+                    crate::store::SelectionEntry {
+                        hash: hash.into(),
+                        file_path: "stale.mkv".into(),
+                    },
+                )
+                .await
+                .unwrap();
+            }
+            eng.observe(&listing).await;
+            let after = st.get_selection(slot).await;
+            match before {
+                None | Some("self") => {
+                    let after = after.unwrap_or_else(|| panic!("{before:?}: the slot is taken"));
+                    assert_eq!(after.hash, "hp", "{before:?}");
+                    assert_eq!(after.file_path, "Show.S01E03.1080p.mkv", "{before:?}");
+                }
+                Some(_) => assert_eq!(
+                    after.map(|s| (s.hash, s.file_path)),
+                    Some(("hother".to_string(), "stale.mkv".to_string())),
+                    "another copy's slot is never written over"
+                ),
+            }
+        }
+    }
+
+    /// Ruling 9 for a film: a copy just checked and turned away for its film takes the film's slot
+    /// only when the slot is empty or already names the copy. It never writes over another copy.
+    #[tokio::test]
+    async fn a_film_copy_turned_away_takes_its_slot_only_when_empty_or_its_own() {
+        for before in SLOT_BEFORE {
+            let st = store();
+            st.put_owned(
+                "h1".into(),
+                TitleCopy {
+                    request: req(),
+                    origin: Origin::Fetched,
+                    added_at: now_secs(),
+                    status: OwnedStatus::Pending,
+                    provides: vec![],
+                    quality: None,
+                },
+            )
+            .await
+            .unwrap();
+            turn_away(&st, "h1", crate::turned_away::Scope::Everything).await;
+            let slot = crate::store::movie_slot(27205);
+            let named = before.map(|who| if who == "self" { "h1" } else { "hother" });
+            if let Some(hash) = named {
+                st.put_selection(
+                    slot.clone(),
+                    crate::store::SelectionEntry {
+                        hash: hash.into(),
+                        file_path: "stale.mkv".into(),
+                    },
+                )
+                .await
+                .unwrap();
+            }
+            let eng = engine(
+                provider_returning("downloaded", "h1"),
+                Arc::new(MockScraper::default()),
+                Arc::new(OkValidator(true)),
+                Arc::new(CannedProber(Ok(vec![]))),
+                st.clone(),
+            );
+            eng.observe(&[torrent("tid_h1", "h1", "downloaded", 100.0)])
+                .await;
+            assert_eq!(
+                st.get_owned("h1".into()).await.unwrap().status,
+                OwnedStatus::Verified,
+                "{before:?}: settled"
+            );
+            let after = st.get_selection(slot).await;
+            match before {
+                None | Some("self") => {
+                    let after = after.unwrap_or_else(|| panic!("{before:?}: the slot is taken"));
+                    assert_eq!(after.hash, "h1", "{before:?}");
+                    assert_ne!(
+                        after.file_path, "stale.mkv",
+                        "{before:?}: its path is written"
+                    );
+                }
+                Some(_) => assert_eq!(
+                    after.map(|s| (s.hash, s.file_path)),
+                    Some(("hother".to_string(), "stale.mkv".to_string())),
+                    "another copy's slot is never written over"
+                ),
+            }
         }
     }
 

@@ -3136,10 +3136,10 @@ pub(crate) async fn group_owned_by_tmdb(
     group_owned(&store.all_copies().await)
 }
 
-/// Every copy ([`Store::try_all_copies`]: one per title a counting record holds) grouped by its
-/// title through [`group_owned`]; fails when the owned records cannot be read. The episode monitor
-/// uses it, since an unread library taken for an empty one would make every aired episode look
-/// unowned.
+/// Test only: every copy ([`Store::try_all_copies`]: one per title a counting record holds)
+/// grouped by its title through [`group_owned`]; fails when the owned records cannot be read. The
+/// episode monitor groups its copies so once it has left out what is turned away.
+#[cfg(test)]
 pub(crate) async fn try_group_owned_by_tmdb(
     store: &Store,
 ) -> Result<std::collections::BTreeMap<(MediaType, u64), OwnedGroup>, AppError> {
@@ -4009,7 +4009,9 @@ fn listers_by_title(
 ///
 /// Movies are fetched and fetched again here; show episodes are `monitor_episodes`'. A title's
 /// owned group holds every torrent that holds it, so a film held only inside another title's
-/// torrent is in the library and is not fetched (rule 32). Removal is per torrent, whole (rules 22
+/// torrent is in the library and is not fetched (rule 32). A copy turned away for its title counts
+/// for no fetch, so a film it alone holds is fetched (rule 24 of the releases design); when the
+/// turned-away releases cannot be read, no fetch is planned. Removal is per torrent, whole (rules 22
 /// to 25): a torrent goes when it holds a title nobody lists whose leaving time
 /// (`Store::all_leaving`) is `removal_delay_secs` old, and no title that is kept
 /// ([`crate::keeping::list_rule_removals`]). A torrent in the account whose files are unread stays.
@@ -4050,38 +4052,56 @@ pub(crate) async fn plan_reconcile_ops(
         );
     }
 
-    let mut ops = Vec::new();
-    for (key, listers) in &listers_by {
-        let (media_type, tmdb_id) = key.clone();
-        let owned_group = owned_by.get(key);
+    // The copies a fetch counts: a copy turned away for its title is none (rule 24 of the releases
+    // design), so a film held only by such a copy is fetched. When the turned-away releases cannot
+    // be read, nothing is fetched this run (decision 11 of the releases plan); the removals below
+    // do not read them.
+    let fetchable_by = match store.try_turned_away().await {
+        Ok(turned_away) => Some(group_owned(
+            &turned_away.strip(crate::torrents::copies(&records)),
+        )),
+        Err(e) => {
+            warn!("reconcile: the turned-away releases could not be read ({e}); no title is fetched this run");
+            None
+        }
+    };
 
-        // available = ANY owned hash for this title is present in the listing. Show episodes are
-        // the monitor's, so a show's view carries no aired episodes and plans no fetch here.
-        let view = TitleView {
-            tmdb_id,
-            media_type,
-            listers: listers.clone(),
-            owned: owned_group.map(|g| Owned {
-                available: listing_suspect || g.hashes.iter().any(|h| present.contains(h)),
-                owned_episodes: Vec::new(),
-                covered_episodes: Vec::new(),
-            }),
-            aired_episodes: Vec::new(),
-        };
-        for action in reconcile_title(&view) {
-            match action {
-                Action::AcquireMovie { tmdb_id } => {
-                    ops.push(ReconcileOp::Acquire {
-                        tmdb_id,
-                        kind: MediaKind::Movie,
-                        season: None,
-                        episode: None,
-                        imdb_id: stored_imdb_id(store, MediaType::Movie, tmdb_id, owned_group)
-                            .await,
-                        ui_added_at: listers.iter().filter_map(|l| l.ui_added_at).min(),
-                    });
+    let mut ops = Vec::new();
+    // Every listed title is looked at for a fetch, or none when the read failed.
+    if let Some(fetchable_by) = &fetchable_by {
+        for (key, listers) in &listers_by {
+            let (media_type, tmdb_id) = key.clone();
+            let owned_group = owned_by.get(key);
+
+            // available = ANY owned hash for this title that is not turned away for it is present in
+            // the listing. Show episodes are the monitor's, so a show's view carries no aired episodes
+            // and plans no fetch here.
+            let view = TitleView {
+                tmdb_id,
+                media_type,
+                listers: listers.clone(),
+                owned: fetchable_by.get(key).map(|g| Owned {
+                    available: listing_suspect || g.hashes.iter().any(|h| present.contains(h)),
+                    owned_episodes: Vec::new(),
+                    covered_episodes: Vec::new(),
+                }),
+                aired_episodes: Vec::new(),
+            };
+            for action in reconcile_title(&view) {
+                match action {
+                    Action::AcquireMovie { tmdb_id } => {
+                        ops.push(ReconcileOp::Acquire {
+                            tmdb_id,
+                            kind: MediaKind::Movie,
+                            season: None,
+                            episode: None,
+                            imdb_id: stored_imdb_id(store, MediaType::Movie, tmdb_id, owned_group)
+                                .await,
+                            ui_added_at: listers.iter().filter_map(|l| l.ui_added_at).min(),
+                        });
+                    }
+                    Action::AcquireEpisode { .. } => {} // no aired episodes in this view
                 }
-                Action::AcquireEpisode { .. } => {} // no aired episodes in this view
             }
         }
     }
@@ -5142,8 +5162,8 @@ pub async fn monitor_episodes(
 
     // Same owned-grouping + availability logic as plan_reconcile_ops (shared helper). An unread
     // library taken for an empty one would make every aired episode look unowned.
-    let mut owned_by = match try_group_owned_by_tmdb(store).await {
-        Ok(owned_by) => owned_by,
+    let copies = match store.try_all_copies().await {
+        Ok(copies) => copies,
         Err(e) => {
             warn!(
                 "monitor_episodes: the owned records could not be read ({}); skipping this run",
@@ -5152,6 +5172,17 @@ pub async fn monitor_episodes(
             return;
         }
     };
+    // A copy supplies no episode its release is turned away for, so an episode only such a copy
+    // supplies is fetched (rule 24 of the releases design). Unread, every episode of a pack turned
+    // away for one could look held, so the run plans no fetch (decision 11 of the releases plan).
+    let turned_away = match store.try_turned_away().await {
+        Ok(turned_away) => turned_away,
+        Err(e) => {
+            warn!("monitor_episodes: the turned-away releases could not be read ({e}); skipping this run");
+            return;
+        }
+    };
+    let mut owned_by = group_owned(&turned_away.strip(copies));
     let present: HashSet<String> = torrents
         .iter()
         .map(|t| t.hash.to_ascii_lowercase())
@@ -7137,6 +7168,35 @@ mod tests {
             );
             assert_eq!(new.is_empty(), !adopted, "{listing_at}");
         }
+    }
+
+    /// Rule 30: the account mirror does not read the turned-away releases. A release turned away
+    /// for everything that someone adds at the debrid service, with no record, is recorded as
+    /// added directly.
+    #[tokio::test]
+    async fn the_mirror_takes_in_a_turned_away_release() {
+        let tmdb = TmdbClient::offline().await;
+        let store = mirror_test_store();
+        store
+            .turn_away(vec![crate::turned_away::fixtures::row(
+                "aaa",
+                crate::turned_away::Scope::Everything,
+                vec![],
+                1,
+            )])
+            .await
+            .unwrap();
+        let prefs = crate::config::AcquisitionConfig::default().prefs;
+        mirror_pass_new_titles(
+            &store,
+            &tmdb,
+            &prefs,
+            &[mirror_movie("aaa", 1)],
+            crate::now_unix_secs(),
+        )
+        .await;
+        let rec = store.get_torrent("aaa".into()).await.expect("taken in");
+        assert_eq!(rec.origin, crate::torrents::Origin::AddedDirectly);
     }
 
     /// A TRANSIENT TMDB failure (here a 503 on every attempt) stops the pass asking TMDB (one retry
@@ -11510,6 +11570,80 @@ mod reconcile_wanted_tests {
         );
     }
 
+    /// Rule 24: a listed film whose only copy is turned away counts as missing, though the copy is
+    /// in the listing, and is fetched.
+    #[tokio::test]
+    async fn plan_fetches_a_listed_film_whose_only_copy_is_turned_away() {
+        let store = mem_store();
+        list(&store, "alice", MediaType::Movie, 27205, EntryOrigin::Ui, 5).await;
+        store
+            .put_owned(
+                "abc".into(),
+                owned_record(27205, MediaKind::Movie, Origin::Fetched),
+            )
+            .await
+            .unwrap();
+        store
+            .turn_away(vec![crate::turned_away::fixtures::row(
+                "abc",
+                crate::turned_away::Scope::Everything,
+                vec![],
+                1,
+            )])
+            .await
+            .unwrap();
+        let torrents = vec![torrent("t1", "abc")];
+        assert_eq!(
+            plan_reconcile_ops(&store, &torrents, 100, 604_800)
+                .await
+                .unwrap(),
+            vec![ReconcileOp::Acquire {
+                tmdb_id: 27205,
+                kind: MediaKind::Movie,
+                season: None,
+                episode: None,
+                imdb_id: None,
+                ui_added_at: Some(5),
+            }]
+        );
+    }
+
+    /// Decision 11: when the turned-away releases cannot be read, the plan fetches nothing, says
+    /// so at warn, and still plans the list rule's removals.
+    #[tokio::test]
+    async fn a_turned_away_read_that_fails_plans_no_fetch() {
+        let store = mem_store();
+        list(&store, "alice", MediaType::Movie, 27205, EntryOrigin::Ui, 5).await;
+        store
+            .put_owned(
+                "gone".into(),
+                owned_record(30, MediaKind::Movie, Origin::Fetched),
+            )
+            .await
+            .unwrap();
+        leaving(&store, (MediaType::Movie, 30), 0).await;
+        identify(&store, &[("t30", "gone")]).await;
+        store.make_json_table_unreadable("turned_away");
+        let torrents = vec![torrent("t30", "gone")];
+        let (ops, logs) = crate::test_log::capture_async(
+            tracing::Level::WARN,
+            plan_reconcile_ops(&store, &torrents, 10_000_000, 604_800),
+        )
+        .await;
+        assert_eq!(
+            ops.unwrap(),
+            vec![ReconcileOp::Remove {
+                hash: "gone".into(),
+                due: vec![(MediaType::Movie, 30)],
+            }],
+            "no fetch, the removal still"
+        );
+        assert!(
+            logs.contains("WARN") && logs.contains("turned-away"),
+            "{logs}"
+        );
+    }
+
     /// A listed movie the library holds is left alone, watched or not: watching a title does not
     /// take it off anyone's list here, and nothing on a list is removed.
     #[tokio::test]
@@ -14977,6 +15111,87 @@ mod monitor_episodes_tests {
         assert_eq!(
             store.all_episode_plans().await,
             HashMap::from([(80, episode_plan(&[(1, 2), (1, 3)], 100))])
+        );
+    }
+
+    /// Show 80, listed, held by the pack `held` of (1, 1) to (1, 3), with the three episodes aired.
+    async fn a_listed_show_held_by_a_pack(store: &Store) -> MonitorRig {
+        use crate::provider::MockProvider;
+        use crate::torrents::Origin;
+        super::test_support::list(store, "alice", MediaType::Show, 80, EntryOrigin::Ui, 1).await;
+        store
+            .put_owned(
+                "held".into(),
+                show_record(
+                    80,
+                    "tt0000080",
+                    Origin::AddedDirectly,
+                    vec![(1, 1), (1, 2), (1, 3)],
+                ),
+            )
+            .await
+            .unwrap();
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            torrents: vec![listed_torrent("t80", "held")],
+            ..Default::default()
+        });
+        let routes = vec![
+            (
+                "/tv/80?api_key=k".to_string(),
+                Reply::json(r#"{"name":"Eighty","seasons":[{"season_number":1}]}"#),
+            ),
+            (
+                "/tv/80/season/1?api_key=k".to_string(),
+                Reply::json(
+                    r#"{"episodes":[{"episode_number":1,"air_date":"2020-01-01"},{"episode_number":2,"air_date":"2020-01-08"},{"episode_number":3,"air_date":"2020-01-15"}]}"#,
+                ),
+            ),
+        ];
+        MonitorRig::new(store, provider, routes, vec![]).await
+    }
+
+    /// Rule 24: an episode only a turned-away pack supplies counts as missing, and is the only one
+    /// of the pack's episodes the monitor plans.
+    #[tokio::test]
+    async fn the_monitor_plans_the_episode_a_pack_is_turned_away_for_and_nothing_else() {
+        let store = Store::in_memory();
+        let rig = a_listed_show_held_by_a_pack(&store).await;
+        store
+            .turn_away(vec![crate::turned_away::fixtures::row(
+                "held",
+                crate::turned_away::fixtures::episode(80, 1, 3),
+                vec![],
+                1,
+            )])
+            .await
+            .unwrap();
+
+        rig.run(&store, 100, 60).await;
+
+        assert_eq!(rig.scraper.call_count(), 1, "one search");
+        assert_eq!(
+            store.all_episode_plans().await,
+            HashMap::from([(80, episode_plan(&[(1, 3)], 100))])
+        );
+    }
+
+    /// Decision 11: when the turned-away releases cannot be read, the monitor plans no fetch and
+    /// says so at warn.
+    #[tokio::test]
+    async fn the_monitor_plans_no_fetch_when_the_turned_away_releases_cannot_be_read() {
+        let store = Store::in_memory();
+        let rig = a_listed_show_held_by_a_pack(&store).await;
+        store.forget_torrent("held".into()).await.unwrap();
+        store.make_json_table_unreadable("turned_away");
+
+        let ((), logs) =
+            crate::test_log::capture_async(tracing::Level::WARN, rig.run(&store, 100, 60)).await;
+
+        assert_eq!(rig.scraper.call_count(), 0, "no search");
+        assert!(store.all_episode_plans().await.is_empty());
+        assert!(
+            logs.contains("WARN") && logs.contains("turned-away"),
+            "{logs}"
         );
     }
 

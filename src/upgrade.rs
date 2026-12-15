@@ -85,6 +85,10 @@ struct UpgradePass<'a> {
     /// asks before staging whether dedup would undo the swap ([`kept_after_swap`]). Empty before
     /// then, as for a handler a test drives without a pass.
     listing: std::sync::OnceLock<Vec<crate::rd_client::Torrent>>,
+    /// The turned-away releases, read by the first step of the pass that needs them and kept for
+    /// the rest of it ([`turned_away`]). A read that fails is not kept, so the next step reads
+    /// again.
+    turned_away: tokio::sync::OnceCell<crate::turned_away::TurnedAway>,
 }
 
 impl<'a> UpgradePass<'a> {
@@ -94,6 +98,7 @@ impl<'a> UpgradePass<'a> {
             app,
             config: app.config.get(),
             listing: std::sync::OnceLock::new(),
+            turned_away: tokio::sync::OnceCell::new(),
         }
     }
 }
@@ -2126,6 +2131,23 @@ async fn corrected_away_from(
         })
 }
 
+/// The releases an admin turned away (rule 29 of the releases design), read once for the pass. A
+/// read that fails defers, so nothing is staged until the table can be read (decision 11 of the
+/// releases plan).
+async fn turned_away<'p>(
+    app: &'p UpgradePass<'_>,
+) -> Result<&'p crate::turned_away::TurnedAway, UpgradeSkip> {
+    app.turned_away
+        .get_or_try_init(|| app.store.try_turned_away())
+        .await
+        .map_err(|e| {
+            warn!(
+                "upgrade: the turned-away releases could not be read ({e}); no title is searched for until they can be"
+            );
+            UpgradeSkip::Deferred("the turned-away releases could not be read".into())
+        })
+}
+
 /// Whether `away` refuses a pack of `season`: a season's request is a request for each of its
 /// episodes, so a release moved away from any of them is refused (rule 20 of the re-match design).
 fn refuses_season(away: &crate::corrections::Away, season: u32) -> bool {
@@ -2137,7 +2159,8 @@ fn refuses_season(away: &crate::corrections::Away, season: u32) -> bool {
 
 /// Rank all CACHED target-improvement candidates best-first, skipping owned and blacklisted
 /// hashes, releases a person corrected away from the title or the episode `req` names (rule 20 of
-/// the re-match design), for a film a release of several films (a set, rule 33: its search result
+/// the re-match design) or an admin turned away for either (rule 29 of the releases design), for a
+/// film a release of several films (a set, rule 33: its search result
 /// shows one, [`release::search_result_shows_a_set`], or its file list showed one,
 /// `AcquisitionEngine::is_known_set`), candidates whose reported file is a known-unverifiable
 /// container ([`known_unverifiable`]) and anything failing `score()`'s hard filters (ceiling / cam /
@@ -2176,6 +2199,8 @@ async fn rank_changes(
     // Beside the blacklist, the releases a person corrected away from this title, or from the
     // episode `req` names (rule 20 of the re-match design).
     let corrected_away = corrected_away_from(app, media, tmdb_id).await?;
+    // Nor a release an admin turned away for the title, or for the episode `req` names.
+    let turned_away = turned_away(app).await?;
     let wanted: Vec<(u32, u32)> = match (req.season, req.episode) {
         (Some(s), Some(e)) => vec![(s, e)],
         _ => Vec::new(),
@@ -2198,6 +2223,9 @@ async fn rank_changes(
             .get(&hash)
             .is_some_and(|away| away.refuses(&wanted))
         {
+            continue;
+        }
+        if turned_away.refuses(&hash, media, tmdb_id, &wanted) {
             continue;
         }
         // Rule 33: a film is never upgraded to a release of several films, whose search result
@@ -2336,8 +2364,22 @@ async fn try_upgrade_movie(
     //    quality from its file name first): it is deliberately baselined via the ceiling-penalised
     //    `effective_score` (see the corrective-downgrade path). Checked BEFORE the scrape so a title
     //    with no copy left doesn't waste a scrape. (`owned_rec` is still used below for the
-    //    request's imdb_id/metadata — only the quality BASELINE is widened here.)
-    let Some(current) = best_owned_quality(app, MediaKind::Movie, tmdb_id, &film_copies).await
+    //    request's imdb_id/metadata — only the quality BASELINE is widened here.) A copy an admin
+    //    turned away for the film sets no bar (rule 24 of the releases design): the film is
+    //    upgraded as though it held only its other copies, and when it holds no other, the
+    //    reconcile job fetches it as a missing film.
+    let turned_away = turned_away(app).await?;
+    let bar_copies: Vec<String> = film_copies
+        .iter()
+        .filter(|h| !turned_away.refuses(h, MediaKind::Movie, tmdb_id, &[]))
+        .cloned()
+        .collect();
+    if bar_copies.is_empty() && !film_copies.is_empty() {
+        return Err(UpgradeSkip::NoChange(
+            "every copy of the film is turned away; it is fetched as a missing film".into(),
+        ));
+    }
+    let Some(current) = best_owned_quality(app, MediaKind::Movie, tmdb_id, &bar_copies).await
     else {
         return Err(UpgradeSkip::NoChange("no owned copy left".into()));
     };
@@ -3862,6 +3904,9 @@ async fn correct_over_ceiling_packs(
     let Ok(corrected_away) = corrected_away_from(app, MediaKind::Series, tmdb_id).await else {
         return PackCorrection::Deferred;
     };
+    let Ok(turned_away) = turned_away(app).await else {
+        return PackCorrection::Deferred;
+    };
     // Settled packs only: a `Pending` copy is `observe`'s.
     for (pack_hash, rec) in owned
         .iter()
@@ -3926,10 +3971,12 @@ async fn correct_over_ceiling_packs(
             if blacklist.contains(&hash) {
                 continue;
             }
-            // Nor a pack a person corrected away from an episode of this season.
+            // Nor a pack a person corrected away from an episode of this season, or an admin
+            // turned away for one (decision 12 of the releases plan).
             if corrected_away
                 .get(&hash)
                 .is_some_and(|away| refuses_season(away, season))
+                || turned_away.refuses_season(&hash, tmdb_id, season)
             {
                 continue;
             }
@@ -4827,6 +4874,7 @@ async fn consolidate_show_seasons(
         .blacklisted_hashes_for(MediaKind::Series, tmdb_id)
         .await;
     let corrected_away = corrected_away_from(app, MediaKind::Series, tmdb_id).await?;
+    let turned_away = turned_away(app).await?;
     for season in seasons {
         // One search per season: a waiting switch stops the pass before the next one. A season
         // consolidated already is recorded and stays.
@@ -4922,6 +4970,7 @@ async fn consolidate_show_seasons(
                 || corrected_away
                     .get(&hash)
                     .is_some_and(|away| refuses_season(away, season))
+                || turned_away.refuses_season(&hash, tmdb_id, season)
             {
                 continue;
             }
@@ -23728,6 +23777,240 @@ mod tests {
         .await;
         assert!(h.added.lock().unwrap().is_empty(), "never staged");
         assert!(h.app.store.get_owned(h.pack_hash.clone()).await.is_some());
+    }
+
+    // ── turned-away releases ──────────────────────────────────────────────────────────────────
+
+    /// Turn the release `hash` away for `scope`, as an admin would.
+    async fn turn_away(store: &Store, hash: &str, scope: crate::turned_away::Scope) {
+        store
+            .turn_away(vec![crate::turned_away::fixtures::row(
+                hash,
+                scope,
+                vec![],
+                1,
+            )])
+            .await
+            .unwrap();
+    }
+
+    /// Rule 29: a better release turned away for the film is not staged for it.
+    #[tokio::test]
+    async fn a_better_release_turned_away_for_the_film_is_not_staged_for_it() {
+        let store = mem_store().await;
+        let hold = hold_the_film(&store).await;
+        turn_away(&store, "hnew", crate::turned_away::Scope::Everything).await;
+        let (res, added) =
+            film_upgrade_with_the_remux_on_offer(&store, &hold, TitleCheck::Match).await;
+        assert!(matches!(res, Err(UpgradeSkip::NoChange(_))), "{res:?}");
+        assert!(added.is_empty(), "never staged: {added:?}");
+        assert_eq!(
+            store.get_selection(movie_slot(27205)).await.unwrap().hash,
+            "hold"
+        );
+    }
+
+    /// Decision 11: when the turned-away releases cannot be read, the film's upgrade is put off to
+    /// a later tick and nothing is staged.
+    #[tokio::test]
+    async fn a_turned_away_read_that_fails_defers_the_film_s_upgrade() {
+        let store = mem_store().await;
+        let hold = hold_the_film(&store).await;
+        store.make_json_table_unreadable("turned_away");
+        let (res, added) =
+            film_upgrade_with_the_remux_on_offer(&store, &hold, TitleCheck::Match).await;
+        assert!(matches!(res, Err(UpgradeSkip::Deferred(_))), "{res:?}");
+        assert!(added.is_empty(), "never staged: {added:?}");
+    }
+
+    /// Rule 29 per episode: a release turned away for (1, 2) is not a candidate for that slot,
+    /// and is one for (1, 4).
+    #[tokio::test]
+    async fn a_release_turned_away_for_one_episode_is_staged_only_for_another() {
+        let store = mem_store().await;
+        turn_away(
+            &store,
+            "hx",
+            crate::turned_away::fixtures::episode(SHOW_TMDB, 1, 2),
+        )
+        .await;
+        let app = app_with(
+            Arc::new(MockScraper::default()),
+            Arc::new(MockProvider::default()),
+            store.clone(),
+        );
+        let pass = UpgradePass::new(&app);
+        let ranked_for = |episode: u32| {
+            let pass = &pass;
+            async move {
+                let req = AcquireRequest {
+                    imdb_id: "tt9".into(),
+                    tmdb_id: SHOW_TMDB,
+                    kind: MediaKind::Series,
+                    season: Some(1),
+                    episode: Some(episode),
+                    original_language: Some("eng".into()),
+                    spoken_languages: Some(vec![]),
+                    metadata: show_meta(),
+                };
+                rank_changes(
+                    pass,
+                    MediaKind::Series,
+                    SHOW_TMDB,
+                    &[single_candidate(episode, "hx", "1080p", "1080p.WEB-DL")],
+                    &q_sd_web_unverified(),
+                    &[],
+                    &req,
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|(r, _)| r.info_hash)
+                .collect::<Vec<_>>()
+            }
+        };
+        assert!(ranked_for(2).await.is_empty(), "turned away for (1, 2)");
+        assert_eq!(ranked_for(4).await, ["hx"]);
+    }
+
+    /// Decision 12: consolidation stages no season pack turned away for an episode of the season.
+    #[tokio::test]
+    async fn consolidation_never_stages_a_pack_turned_away_for_an_episode_of_the_season() {
+        let store = mem_store().await;
+        seed_two_scattered_episodes(&store).await;
+        turn_away(
+            &store,
+            "hpack",
+            crate::turned_away::fixtures::episode(SHOW_TMDB, 1, 2),
+        )
+        .await;
+        let added = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            torrents: show_listing(),
+            add_magnet: Some(AddMagnetResponse {
+                id: "tpack".into(),
+                uri: String::new(),
+            }),
+            torrent_info: Some(pack_info()),
+            resolved_url: Some("https://cdn/p1".into()),
+            added: added.clone(),
+            ..Default::default()
+        });
+        let app = app_with(
+            Arc::new(MockScraper {
+                candidates: vec![season_pack_candidate()],
+                ..Default::default()
+            }),
+            provider,
+            store.clone(),
+        );
+        let res = consolidate_show_seasons(
+            &UpgradePass::new(&app),
+            SHOW_TMDB,
+            &group_two(),
+            &copies_of(&app, &owned_two()).await,
+            &[(1, 1), (1, 2)],
+            &[],
+            Duration::from_secs(300),
+        )
+        .await;
+        assert!(res.is_ok(), "{res:?}");
+        assert!(added.lock().unwrap().is_empty(), "never staged");
+        for h in ["e1", "e2"] {
+            assert!(store.get_owned(h.into()).await.is_some(), "{h} kept");
+        }
+    }
+
+    /// Decision 12 in the correction of a pack above the ceiling: no replacement pack is staged
+    /// for a season it is turned away for an episode of.
+    #[tokio::test]
+    async fn pack_correction_never_stages_a_pack_turned_away_for_an_episode_of_the_season() {
+        let mut h = show_harness_pack_2160_with_1080_candidate().await;
+        h.set_allow_downgrade(true);
+        turn_away(
+            &h.app.store,
+            &h.cand_1080_hash,
+            crate::turned_away::fixtures::episode(h.tmdb, 1, 2),
+        )
+        .await;
+        upgrade_show_episodes_and_packs(
+            &UpgradePass::new(&h.app),
+            h.tmdb,
+            &h.group_hashes,
+            Duration::from_secs(0),
+        )
+        .await;
+        assert!(h.added.lock().unwrap().is_empty(), "never staged");
+        assert!(h.app.store.get_owned(h.pack_hash.clone()).await.is_some());
+    }
+
+    /// Rule 24: a copy turned away does not set the bar a film's upgrade is judged by. With a
+    /// 2160p copy turned away and a 1080p copy, a 2160p release is staged against the 1080p.
+    #[tokio::test]
+    async fn a_turned_away_copy_does_not_set_the_bar() {
+        let store = mem_store().await;
+        let copy = |quality: QualitySummary| TitleCopy {
+            request: movie_req(),
+            origin: Origin::Fetched,
+            added_at: 1,
+            status: OwnedStatus::Verified,
+            provides: vec![],
+            quality: Some(quality),
+        };
+        store
+            .put_owned("h2160".into(), copy(q2160_remux()))
+            .await
+            .unwrap();
+        let h1080 = copy(q1080_web());
+        store
+            .put_owned("h1080".into(), h1080.clone())
+            .await
+            .unwrap();
+        store
+            .put_selection(
+                movie_slot(27205),
+                SelectionEntry {
+                    hash: "h1080".into(),
+                    file_path: "M.2020.1080p.WEB-DL.mkv".into(),
+                },
+            )
+            .await
+            .unwrap();
+        turn_away(&store, "h2160", crate::turned_away::Scope::Everything).await;
+        let added = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            added: added.clone(),
+            ..staging_mock(
+                listing_of(&["h2160", "h1080"]),
+                staged_movie_info("h4k", "M.2020.2160p.WEB-DL.mkv"),
+            )
+        });
+        let app = app_with(
+            Arc::new(MockScraper {
+                candidates: vec![RawCandidate {
+                    name: "Torrentio\n4k".into(),
+                    description: "M.2020.2160p.WEB-DL.x265\nRD+".into(),
+                    info_hash: "h4k".into(),
+                    file_idx: Some(0),
+                    file_name: Some("M.2020.2160p.WEB-DL.mkv".into()),
+                }],
+                ..Default::default()
+            }),
+            provider,
+            store.clone(),
+        );
+        let mut config = (*app.config.get()).clone();
+        config.acquisition.prefs.max_resolution = crate::config::MaxResolution::P2160;
+        app.config.set(config);
+        let _ = try_upgrade_movie(
+            &UpgradePass::new(&app),
+            27205,
+            &["h1080".to_string(), "h2160".to_string()],
+            &h1080,
+            Duration::from_secs(0),
+        )
+        .await;
+        assert_eq!(*added.lock().unwrap(), ["h4k"], "staged against the 1080p");
     }
 
     /// Ruling 8: consolidation stages a season pack whose S01E01 and S01E02 files a person

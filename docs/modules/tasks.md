@@ -218,10 +218,16 @@ Until first-start setup is finished both return at once, before they list the pr
 Once either finds setup finished, it turns the engine's fetching on (`AcquisitionEngine::set_fetching_enabled`) before it plans, so a run nudged right after setup fetches without waiting for the next scan tick.
 Both work from each listed title's listers, sorted by user id, with each user's watched episodes from the stored watch state, filtered by the entry's `counts_from`.
 `plan_reconcile_ops` reads them through `group_listers_by_title`, and `monitor_episodes` builds the same with `listers_by_title` from one read of the entries and the watch state, which its finish check also uses.
-`plan_reconcile_ops` reads the torrent records once through `Store::try_all_torrents`, and `monitor_episodes` reads the copies through `try_group_owned_by_tmdb`; both fail when the table cannot be read, rather than read it as empty.
+`plan_reconcile_ops` reads the torrent records once through `Store::try_all_torrents`, and `monitor_episodes` reads the copies through `Store::try_all_copies`; both fail when the table cannot be read, rather than read it as empty.
 On that failure `plan_reconcile_ops` returns the error, and each job logs it at warn and ends its run with nothing fetched or removed, since an unread library would make every listed title look unowned.
-`group_owned_by_tmdb`, which reads a failure as no copies, is left only for tests.
+`group_owned_by_tmdb` and `try_group_owned_by_tmdb` are left only for tests.
 A title's group (`group_owned`, over `torrents::copies`) holds every torrent that holds the title, so a film held only inside another title's torrent is in the library and neither job fetches it (rule 32 of the torrent-holds-files design).
+Both jobs also read the turned-away table once per run (`Store::try_turned_away`) and leave out of the copies they count for a fetch every copy turned away for its title, and every episode a pack is turned away for (`TurnedAway::strip`, rule 24 of the releases design).
+So a listed film held only by a turned-away copy is fetched, and so is an episode only a turned-away pack supplies, while the pack's other episodes are not (`plan_fetches_a_listed_film_whose_only_copy_is_turned_away`, `the_monitor_plans_the_episode_a_pack_is_turned_away_for_and_nothing_else`).
+When the table cannot be read, `plan_reconcile_ops` plans no fetch that run and still plans its removals, which do not read it, and `monitor_episodes` logs at warn and ends its run (`a_turned_away_read_that_fails_plans_no_fetch`, `the_monitor_plans_no_fetch_when_the_turned_away_releases_cannot_be_read`).
+The list rule's removals read every copy, turned away or not, and so does `plan_reconcile_ops`' `stored_imdb_id`.
+The episode monitor hands `stored_imdb_id` the copies left after `strip`, so a show held only by copies turned away for everything takes its IMDb id from `Store::get_title`, or else from TMDB.
+The account mirror does not read the table, so a turned-away release the account holds is taken in as any other (`the_mirror_takes_in_a_turned_away_release`).
 At the start of each run, once the listing is fetched and before it plans, `reconcile_wanted` calls `Store::clear_leaving_where_unowned`, which clears the leaving time and the fetch misses of every title that has a leaving time and no owned record at all, in one transaction.
 If that call fails, the run logs it at warn and ends there, fetching and removing nothing, since it cannot tell what is owned.
 After each torrent's removal the run calls it again, so a title whose last torrent went loses its leaving time and fetch misses before the next removal starts, and a copy the user adds back while the run's other deletes go on is kept.

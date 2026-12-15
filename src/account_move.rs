@@ -682,12 +682,84 @@ struct RefusedHere {
 
 /// What a run reads before it handles a release: the records of the new account that give a copy
 /// (they count and hold a title), by lowercased hash; the titles on a list, and those that wait for
-/// the designated user ([`titles_that_wait`]); and the new account's listing, as lowercased hashes.
+/// the designated user ([`titles_that_wait`]); the new account's listing, as lowercased hashes; and
+/// the releases an admin turned away.
 struct RunReads {
     records: HashMap<String, TorrentRecord>,
     listed: HashSet<TitleKey>,
     waits: BTreeSet<TitleKey>,
     present: HashSet<String>,
+    turned_away: crate::turned_away::TurnedAway,
+}
+
+/// Rule 30 of the releases design for the waiting `item`, release `hash`, whose torrent's record is
+/// `record`: whether it is turned away for every slot it would fill and no slot needs it. Its slots
+/// are those of the titles it is asked for (on a list, or waiting for the designated user when it
+/// was asked for one, as [`still_asked_for`] reads them): a film's, or each episode it holds of a
+/// show (the show's, when it is known to hold none). A slot its release is not turned away for is
+/// one it serves, and a slot it is turned away for still needs it while no checked copy in the new
+/// account that is not turned away for that slot fills it, since a copy turned away keeps serving
+/// until a replacement passes (rule 25). Either keeps the release; a release turned away for every
+/// slot, each filled by another copy, is given up. Its reading is per title and episode, as rule 29
+/// reads it, so a pack turned away for one episode still serves the others.
+fn turned_away_and_needed_nowhere(
+    item: &MoveItem,
+    hash: &str,
+    record: &TorrentRecord,
+    reads: &RunReads,
+) -> bool {
+    use crate::scraper::MediaKind;
+    let turned_away = &reads.turned_away;
+    // A release with no turned-away row, readable or not, is turned away for nothing.
+    if turned_away.of(hash).is_empty() && !turned_away.unreadable.contains(hash) {
+        return false;
+    }
+    // Whether a checked copy in the new account, other than this release, fills the slot of the
+    // `kind` title `tmdb_id` at `episode`, and is not turned away for it. A copy whose torrent
+    // the new account no longer lists fills nothing.
+    let filled_elsewhere = |kind: MediaKind, tmdb_id: u64, episode: Option<(u32, u32)>| {
+        let episodes: Vec<(u32, u32)> = episode.into_iter().collect();
+        reads.records.iter().any(|(other, rec)| {
+            other != hash
+                && reads.present.contains(other)
+                && rec.status == OwnedStatus::Verified
+                && rec.holds(kind, tmdb_id)
+                && episode.is_none_or(|ep| rec.episodes_of(tmdb_id).contains(&ep))
+                && !turned_away.refuses(other, kind, tmdb_id, &episodes)
+        })
+    };
+    // Whether this release serves, or still fills, the slot of the `kind` title `tmdb_id` at
+    // `episode`.
+    let needed = |kind: MediaKind, tmdb_id: u64, episode: Option<(u32, u32)>| {
+        let episodes: Vec<(u32, u32)> = episode.into_iter().collect();
+        !turned_away.refuses(hash, kind, tmdb_id, &episodes)
+            || !filled_elsewhere(kind, tmdb_id, episode)
+    };
+    let asked_for = |key: &TitleKey| {
+        reads.listed.contains(key) || (item.on_no_list && reads.waits.contains(key))
+    };
+    for title in &record.titles {
+        let key = (crate::tasks::media_type_of(title.kind), title.tmdb_id);
+        if !asked_for(&key) {
+            continue;
+        }
+        let episodes = match title.kind {
+            MediaKind::Movie => Vec::new(),
+            MediaKind::Series => record.episodes_of(title.tmdb_id),
+        };
+        let slots: Vec<Option<(u32, u32)>> = if episodes.is_empty() {
+            vec![None]
+        } else {
+            episodes.into_iter().map(Some).collect()
+        };
+        if slots
+            .into_iter()
+            .any(|episode| needed(title.kind, title.tmdb_id, episode))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Rules 32 to 34 of the settings design and 43 to 45 of the torrent-holds-files design for one
@@ -775,6 +847,16 @@ async fn handle(app: &AppState, item: &MoveItem, reads: &RunReads, may_ask: bool
         debug!(
             "move: tmdb {} has left every list; {hash} is given up",
             title.1
+        );
+        return Handled::GivenUp;
+    }
+    // Rule 30 of the releases design: a release turned away for what it would fill is not asked
+    // for, unless a slot still needs it. One the new account holds already was handled above.
+    if turned_away_and_needed_nowhere(item, &hash, &record, reads) {
+        debug!(
+            "move: tmdb {}: {} is turned away for every slot it would fill, and other copies fill them; given up",
+            title.1,
+            hash.get(..8).unwrap_or(&hash)
         );
         return Handled::GivenUp;
     }
@@ -937,6 +1019,13 @@ pub async fn run_once(app: &AppState) -> usize {
         warn!("move: the new account's listing is empty while the library is not; trying again at the next run");
         return 0;
     }
+    let turned_away = match app.store.try_turned_away().await {
+        Ok(turned_away) => turned_away,
+        Err(e) => {
+            warn!("move: the turned-away releases could not be read ({e}); trying again at the next run");
+            return 0;
+        }
+    };
     let reads = RunReads {
         records,
         listed,
@@ -945,6 +1034,7 @@ pub async fn run_once(app: &AppState) -> usize {
             .iter()
             .map(|t| t.hash.to_ascii_lowercase())
             .collect(),
+        turned_away,
     };
     let (mut handled, mut asked) = (0, 0);
     let mut kept = Vec::with_capacity(state.waiting.len());
@@ -3890,6 +3980,255 @@ mod tests {
         assert_eq!(added.lock().unwrap().len(), 4, "nothing is asked for twice");
     }
 
+    // ── turned-away releases (rule 30 of the releases design) ────────────────────────────────
+
+    /// Turn the release `hash` away for `scope`, listed under `titles`.
+    async fn turn_away(
+        store: &Store,
+        hash: &str,
+        scope: crate::turned_away::Scope,
+        titles: Vec<crate::torrents::TitleRef>,
+    ) {
+        store
+            .turn_away(vec![crate::turned_away::fixtures::row(
+                hash, scope, titles, 1,
+            )])
+            .await
+            .unwrap();
+    }
+
+    /// A `Verified` copy `hash` of the `kind` title `tmdb_id` in the new account, supplying
+    /// `provides`.
+    async fn checked_in_the_new_account(
+        store: &Store,
+        hash: &str,
+        kind: MediaKind,
+        tmdb_id: u64,
+        provides: &[(u32, u32)],
+    ) {
+        let episode = provides.first().map(|(_, e)| *e);
+        store
+            .put_owned(hash.into(), owned(kind, tmdb_id, episode, provides))
+            .await
+            .unwrap();
+    }
+
+    /// Store a move whose waiting releases are `items`.
+    async fn waiting_for(store: &Store, items: Vec<MoveItem>) {
+        save_state(
+            store,
+            &MoveState {
+                waiting: items,
+                ..MoveState::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    /// Rule 30: a release turned away for everything it holds, whose film a checked copy in the
+    /// new account fills, is given up and not added.
+    #[tokio::test]
+    async fn a_release_turned_away_for_everything_it_holds_and_filling_no_slot_is_given_up() {
+        let store = Store::in_memory();
+        let mut app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
+        listed(&store, MediaKind::Movie, 1).await;
+        checked_in_the_new_account(&store, "other", MediaKind::Movie, 1, &[]).await;
+        turn_away(&store, "bad", crate::turned_away::Scope::Everything, vec![]).await;
+        waiting_for(&store, vec![film_item("bad", 1)]).await;
+        let account = supplying(&["bad"], &["other"]);
+        let added = account.added.clone();
+        on_new_account(&mut app, account);
+
+        assert_eq!(run_once(&app).await, 1);
+
+        assert!(added.lock().unwrap().is_empty(), "nothing is added");
+        let state = load_state(&store).await.unwrap().unwrap();
+        assert!(state.waiting.is_empty());
+        assert_eq!((state.brought_over, state.given_up), (0, 1));
+    }
+
+    /// Rule 30: the move never gives up a copy that still fills a slot. A release turned away for
+    /// everything, whose film no other copy fills, is asked for, so it keeps serving until a
+    /// replacement passes (rule 25).
+    #[tokio::test]
+    async fn a_turned_away_release_that_still_fills_a_slot_is_brought_over() {
+        let store = Store::in_memory();
+        let mut app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
+        listed(&store, MediaKind::Movie, 1).await;
+        turn_away(&store, "bad", crate::turned_away::Scope::Everything, vec![]).await;
+        waiting_for(&store, vec![film_item("bad", 1)]).await;
+        let account = supplying(&["bad"], &[]);
+        let added = account.added.clone();
+        on_new_account(&mut app, account);
+
+        assert_eq!(run_once(&app).await, 1);
+
+        assert_eq!(*added.lock().unwrap(), ["bad"]);
+        assert_eq!(waiting(&store).await, ["bad"]);
+        let state = load_state(&store).await.unwrap().unwrap();
+        assert_eq!(state.given_up, 0);
+    }
+
+    /// Rule 30: a checked copy that has lapsed from the new account fills no slot. A release
+    /// turned away for everything whose film only that copy held is asked for.
+    #[tokio::test]
+    async fn a_turned_away_release_is_brought_over_when_the_other_copy_has_lapsed() {
+        let store = Store::in_memory();
+        let mut app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
+        listed(&store, MediaKind::Movie, 1).await;
+        listed(&store, MediaKind::Movie, 2).await;
+        checked_in_the_new_account(&store, "lapsed", MediaKind::Movie, 1, &[]).await;
+        checked_in_the_new_account(&store, "two", MediaKind::Movie, 2, &[]).await;
+        turn_away(&store, "bad", crate::turned_away::Scope::Everything, vec![]).await;
+        waiting_for(&store, vec![film_item("bad", 1)]).await;
+        // The new account lists another film's copy, and not `lapsed`.
+        let account = supplying(&["bad"], &["two"]);
+        let added = account.added.clone();
+        on_new_account(&mut app, account);
+
+        assert_eq!(run_once(&app).await, 1);
+
+        assert_eq!(*added.lock().unwrap(), ["bad"]);
+        assert_eq!(load_state(&store).await.unwrap().unwrap().given_up, 0);
+    }
+
+    /// Rule 30 read on its own: a release with no turned-away row is never one to give up for
+    /// being turned away, even when no title it holds is asked for.
+    #[test]
+    fn a_release_not_turned_away_is_never_given_up_as_turned_away() {
+        let item = film_item("film", 1);
+        let reads = RunReads {
+            records: HashMap::new(),
+            listed: HashSet::new(),
+            waits: BTreeSet::new(),
+            present: HashSet::new(),
+            turned_away: crate::turned_away::TurnedAway::default(),
+        };
+        assert!(!turned_away_and_needed_nowhere(
+            &item,
+            "film",
+            &item.record_to_write(),
+            &reads
+        ));
+    }
+
+    /// Rule 30 and ruling 2: a set turned away for everything from the page of one of its films
+    /// (its row lists that film alone) is refused for every film it holds, so its slots decide.
+    /// While the other film has no other copy, the set still fills that film's slot and is asked
+    /// for; once a checked copy fills it too, the set is given up.
+    #[tokio::test]
+    async fn a_set_turned_away_for_one_film_is_brought_over_for_the_others() {
+        for other_film_has_a_copy in [false, true] {
+            let store = Store::in_memory();
+            let mut app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
+            listed(&store, MediaKind::Movie, 1).await;
+            listed(&store, MediaKind::Movie, 2).await;
+            let one = film(1, "One", "2001");
+            let set = fetched(
+                &one,
+                vec![one.clone(), film(2, "Two", "2002")],
+                vec![
+                    film_file("Set/One.2001.1080p.mkv", 9 * GB, 1),
+                    film_file("Set/Two.2002.1080p.mkv", 8 * GB, 2),
+                ],
+            );
+            turn_away(
+                &store,
+                "set",
+                crate::turned_away::Scope::Everything,
+                vec![crate::torrents::TitleRef {
+                    kind: MediaKind::Movie,
+                    tmdb_id: 1,
+                }],
+            )
+            .await;
+            checked_in_the_new_account(&store, "one", MediaKind::Movie, 1, &[]).await;
+            let mut held = vec!["one"];
+            if other_film_has_a_copy {
+                checked_in_the_new_account(&store, "two", MediaKind::Movie, 2, &[]).await;
+                held.push("two");
+            }
+            let asked_for: HashSet<TitleKey> =
+                [(MediaType::Movie, 1), (MediaType::Movie, 2)].into();
+            waiting_for(&store, plan(&[("set".to_string(), set)], &asked_for).items).await;
+            let account = supplying(&["set"], &held);
+            let added = account.added.clone();
+            on_new_account(&mut app, account);
+
+            assert_eq!(run_once(&app).await, 1);
+
+            let state = load_state(&store).await.unwrap().unwrap();
+            if other_film_has_a_copy {
+                assert!(added.lock().unwrap().is_empty(), "nothing is added");
+                assert_eq!(state.given_up, 1);
+            } else {
+                assert_eq!(*added.lock().unwrap(), ["set"], "asked for film 2's slot");
+                assert_eq!(state.given_up, 0);
+            }
+        }
+    }
+
+    /// Rule 30: a pack turned away for one episode is still a copy of the others, so it is asked
+    /// for, though a checked copy fills the episode it is turned away for.
+    #[tokio::test]
+    async fn a_pack_turned_away_for_one_episode_is_brought_over() {
+        let store = Store::in_memory();
+        let mut app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
+        listed(&store, MediaKind::Series, 5).await;
+        checked_in_the_new_account(&store, "e2", MediaKind::Series, 5, &[(1, 2)]).await;
+        let pack = TorrentRecord {
+            files: crate::torrents::Files::Read(vec![
+                episode_file("/Show.S01E01.1080p.mkv", 900_000_000, 5, &[(1, 1)]),
+                episode_file("/Show.S01E02.1080p.mkv", 900_000_000, 5, &[(1, 2)]),
+            ]),
+            ..TorrentRecord::single_title(&owned(MediaKind::Series, 5, Some(1), &[]))
+        };
+        turn_away(
+            &store,
+            "pack",
+            crate::turned_away::fixtures::episode(5, 1, 2),
+            vec![],
+        )
+        .await;
+        waiting_for(
+            &store,
+            plan(
+                &[("pack".to_string(), pack)],
+                &[(MediaType::Show, 5)].into(),
+            )
+            .items,
+        )
+        .await;
+        let account = supplying(&["pack"], &["e2"]);
+        let added = account.added.clone();
+        on_new_account(&mut app, account);
+
+        assert_eq!(run_once(&app).await, 1);
+
+        assert_eq!(*added.lock().unwrap(), ["pack"]);
+        assert_eq!(load_state(&store).await.unwrap().unwrap().given_up, 0);
+    }
+
+    /// Decision 11: while the turned-away releases cannot be read, a run handles nothing, and the
+    /// next run tries again.
+    #[tokio::test]
+    async fn a_run_handles_nothing_while_the_turned_away_releases_cannot_be_read() {
+        let store = Store::in_memory();
+        let mut app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
+        listed(&store, MediaKind::Movie, 1).await;
+        waiting_for(&store, vec![film_item("film", 1)]).await;
+        store.make_json_table_unreadable("turned_away");
+        let account = supplying(&["film"], &[]);
+        let added = account.added.clone();
+        on_new_account(&mut app, account);
+
+        assert_eq!(run_once(&app).await, 0);
+
+        assert!(added.lock().unwrap().is_empty(), "nothing is added");
+        assert_eq!(waiting(&store).await, ["film"]);
+    }
+
     /// Rule 32's pacing: a run asks the new account for no more than [`RELEASES_PER_RUN`]
     /// releases, while the ones it asked for wait for their check. The state survives a restart
     /// (rule 36): a new `AppState` over the same store goes on, settling the checked copies, which
@@ -4690,6 +5029,7 @@ mod tests {
             listed: HashSet::from([(MediaType::Movie, 1)]),
             waits: BTreeSet::new(),
             present: HashSet::new(),
+            turned_away: crate::turned_away::TurnedAway::default(),
         };
         let per_commit = crate::store::fail_writes::syncs_per_commit(&store, &switch).await;
         switch.arm_after(2, per_commit);

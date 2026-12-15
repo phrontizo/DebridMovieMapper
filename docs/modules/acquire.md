@@ -18,6 +18,16 @@ Nothing is written to the blacklist for it (rule 21), and a search whose every c
 A release whose corrections row does not decode is left out for every title, a film or an episode, and the search still takes another release (`a_search_leaves_out_a_release_whose_corrections_row_does_not_decode`).
 The corrections are read before the search.
 When the table cannot be read at all, no search is made and the call fails, so `acquire` answers `TemporarilyUnavailable`, and the warning says that no title is searched for until the table can be read (`a_correction_read_that_fails_skips_the_search`).
+`scrape_and_rank` also leaves out a release an admin turned away for the requested film or show, or for the episode the request names (rule 29 of the releases design, `TurnedAway::refuses`).
+A release turned away for one episode is still taken for another (`a_release_turned_away_for_a_film_is_not_fetched_for_it`, `a_release_turned_away_for_one_episode_is_still_fetched_for_another`).
+`acquire` and `rank_candidates` read the turned-away table once per call, before the search.
+When it cannot be read, the call fails with `RankError::TurnedAway`, `acquire` answers `TemporarilyUnavailable` and searches nothing, and a title's page shows the title's availability as unknown (`a_turned_away_read_that_fails_searches_nothing`).
+A row that does not decode refuses its hash for every title.
+A copy turned away for the request does not hold it, so `acquire` does not answer `Acquired` with it and fetches another release (rule 24; `a_film_whose_only_copy_is_turned_away_is_fetched`, `an_episode_only_a_turned_away_pack_supplies_is_fetched`).
+The check of a set for an untried single-film release (`single_film_untried`) ranks with the same table.
+`observe` reads the table once per tick, when a copy waits for its check.
+A copy it passes takes the slot of a film or an episode its release is turned away for only when the slot is empty or already names it, so the copy serves until a replacement passes, and it never writes over another copy, whichever is better (ruling 9; `observe_writes_no_slot_of_an_episode_its_pack_is_turned_away_for`, `a_pack_turned_away_for_an_episode_takes_its_slot_only_when_empty_or_its_own`, `a_film_copy_turned_away_takes_its_slot_only_when_empty_or_its_own`).
+When that read fails, the copies being checked wait for the next tick and no slot is written (`a_copy_being_checked_waits_while_the_turned_away_releases_cannot_be_read`).
 A title's page uses it to say what could be fetched for a title the library does not hold (see `ui.md`).
 `acquire` reads every torrent record first (`Store::try_all_torrents`), and a read that fails fetches nothing (`TemporarilyUnavailable`).
 Before any search it answers `Acquired` with a torrent the library holds that holds the title, whatever that torrent was fetched for, when the torrent supplies the request and is in the account or still coming in (rule 32, `a_film_held_inside_another_titles_torrent_is_not_fetched`, `an_episode_a_set_already_holds_is_not_fetched`).

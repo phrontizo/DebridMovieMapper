@@ -62,6 +62,13 @@ A correction that only moved the title to another file of the same release refus
 `acquire` and every upgrade staging site read this from `Store::corrected_away_from` where they read the blacklist, and write nothing to the blacklist for it.
 A release whose corrections row does not decode is refused for every title, as one corrected away from the whole title is, and no check rejects, deletes or blacklists a copy of it by its names: `observe` leaves such a copy as it is, though a dead or stuck one is still reaped.
 When the corrections table cannot be read at all, the search is not made, so no title is fetched or upgraded until it can be.
+
+**Turned-away releases** (rules 24, 25, 29 and 30 of the releases design): a release an admin turned away for a title, or for an episode, is never fetched or staged for it, and is still taken for the titles and episodes it was not turned away for.
+`acquire`, every upgrade staging site, `observe`'s slot writes and the account move read the table (`Store::try_turned_away`) once per call, pass or run; a pack correction or consolidation refuses a pack turned away for any episode of its season.
+A copy turned away for its slot counts as missing: the reconcile job and the episode monitor fetch a replacement, `acquire` does not answer `Acquired` with it, and the upgrade engine takes no bar from it.
+Until the replacement passes, the copy may still serve the slot: `observe` writes a copy it passes into the slot of a film or an episode it is turned away for when the slot is empty or already names it, and never over another copy (ruling 9).
+A row that does not decode refuses its hash for everything.
+A read that fails as a whole fetches and stages nothing: `acquire` answers `TemporarilyUnavailable`, the upgrade pass defers the title, the planners plan no fetch, `observe` leaves its copies waiting and the move handles nothing that run.
 A copy whose release has corrections is checked by them: a file they place on the title being checked is the one checked, its title check answers that it matches without reading its name, and its probe runs as for any copy.
 When no file is placed on that title, the check by name passes over every file a correction places elsewhere.
 A corrected file that is listed but not selected is selected first, and the copy waits a tick; it is never judged by a name meanwhile.
