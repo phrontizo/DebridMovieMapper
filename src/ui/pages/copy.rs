@@ -1669,6 +1669,7 @@ mod tests {
     use crate::torrents::{Files, Placement, TorrentRecord};
     use crate::ui::html::wording::{assert_wording, readable};
     use crate::ui::test_support::*;
+    use crate::ui::title_search::{NO_NUMBER_MATCH, UNAVAILABLE};
     use crate::ui::UiService;
     use crate::users::Role;
     use crate::watchlist::{new_entry, EntryOrigin, ListChange};
@@ -1686,10 +1687,14 @@ mod tests {
     const SAMPLE: &str = "Skyfall.2012.1080p.BluRay/Sample/skyfall.sample.mkv";
 
     /// TMDB's answer to a request for `path`: Skyfall and Spectre, a film whose name holds markup,
-    /// the shows Better Call Saul and Breaking Bad, the latter with its seasons 0 to 2, a search that finds Spectre and Breaking Bad whatever was typed, and a 404
-    /// for anything else.
+    /// the shows Better Call Saul and Breaking Bad, the latter with its seasons 0 to 2, a search that finds Spectre and Breaking Bad whatever was typed, a find that
+    /// knows no title for tt0000002, and a 404 for anything else.
     fn tmdb_answer(path: &str) -> Reply {
         let body = match path {
+            "/find/tt0000002" => Some(
+                r#"{"movie_results":[],"person_results":[],"tv_results":[],"tv_episode_results":[]}"#
+                    .to_string(),
+            ),
             "/movie/37724" => Some(
                 r#"{"title":"Skyfall","release_date":"2012-10-25","original_language":"en","spoken_languages":[{"iso_639_1":"en"}]}"#.to_string(),
             ),
@@ -2176,6 +2181,62 @@ mod tests {
         );
         assert!(!body.contains("/ui/list/add"), "{body}");
         assert!(!body.contains("Add to my list"), "{body}");
+        reads_as_a_copy_page_should(&body);
+    }
+
+    /// The search for the right title searches as the person types, as the Search page's does:
+    /// its form alone carries the mark, naming the results region, which every load draws, empty
+    /// with nothing searched for, beside an empty line that announces. With results the region
+    /// says how many titles it offers, and with a sentence in place of them, that sentence.
+    #[tokio::test]
+    async fn the_search_for_the_right_title_searches_as_the_person_types() {
+        let r = rig().await;
+        skyfall_held(&r.store).await;
+        let base = format!("/ui/copy/{ID}/change");
+        let said_line = r#"<p class="said" id="results-said" aria-live="polite"></p>"#;
+        let (_, body) = r.page(&format!("{base}?file=1")).await;
+        assert!(
+            body.contains(&format!(
+                r#"<form method="get" action="{base}" data-live="results" role="search" class="search" data-busy="Searching…">"#
+            )),
+            "{body}"
+        );
+        assert_eq!(count(&body, "data-live"), 1, "{body}");
+        assert!(body.contains(r#"<div id="results"></div>"#), "{body}");
+        assert!(body.contains(said_line), "{body}");
+
+        let (_, body) = r.page(&format!("{base}?file=1&q=spectre")).await;
+        assert!(
+            body.contains(r#"<div id="results" data-said="2 results."><ul class="picks">"#),
+            "{body}"
+        );
+        assert!(body.contains(said_line), "{body}");
+        reads_as_a_copy_page_should(&body);
+
+        let (_, body) = r.page(&format!("{base}?file=1&q=tt0000002")).await;
+        assert!(
+            body.contains(&format!(
+                r#"<div id="results" data-said="{NO_NUMBER_MATCH}"><p class="dim">{NO_NUMBER_MATCH}</p></div>"#
+            )),
+            "{body}"
+        );
+        reads_as_a_copy_page_should(&body);
+
+        r.tmdb_down.store(true, Ordering::SeqCst);
+        let ui = UiService::new(r.app.clone()).with_tmdb_wait(Duration::from_millis(300));
+        let resp = ui
+            .handle(signed(
+                get(&format!("{base}?file=1&q=spectre")),
+                &r.admin_token,
+            ))
+            .await;
+        let body = body_text(resp).await;
+        assert!(
+            body.contains(&format!(
+                r#"<div id="results" data-said="{UNAVAILABLE}"><p class="problem">{UNAVAILABLE}</p></div>"#
+            )),
+            "{body}"
+        );
         reads_as_a_copy_page_should(&body);
     }
 

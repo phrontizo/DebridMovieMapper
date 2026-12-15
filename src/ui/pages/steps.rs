@@ -11,8 +11,9 @@ use crate::torrents::TitleRef;
 use crate::ui::html::{layout, Nav};
 use crate::ui::http::{page, Form};
 use crate::ui::title_search::{
-    find_by_imdb, imdb_number, query_of, read_searches, searches_of, store_stubs, year_of, Hit,
-    HINT, NO_MATCH, NO_MATCH_WITH_YEAR, NO_NUMBER_MATCH, SEARCHING, UNAVAILABLE,
+    find_by_imdb, imdb_number, query_of, read_searches, results_region, results_said, searches_of,
+    store_stubs, year_of, Hit, HINT, NO_MATCH, NO_MATCH_WITH_YEAR, NO_NUMBER_MATCH, RESULTS,
+    SEARCHING, UNAVAILABLE,
 };
 use crate::ui::Ctx;
 use crate::users::UserRecord;
@@ -141,6 +142,16 @@ impl Steps<'_> {
         } else {
             Some(search(self.ctx, &query, self.words.searcher).await)
         };
+        // What a screen reader hears once `app.js` draws the results: how many lines the list
+        // holds, `now`'s line without a link among them, or the sentence drawn in their place.
+        let said = match &found {
+            None => None,
+            Some(Err(())) => Some(UNAVAILABLE.to_string()),
+            Some(Ok((hits, _))) if hits.is_empty() => {
+                Some(search_nothing(self.ctx, &query).to_string())
+            }
+            Some(Ok((hits, _))) => Some(results_said(hits.len())),
+        };
         let results = match &found {
             None => html! {},
             Some(Err(())) => html! { p.problem { (UNAVAILABLE) } },
@@ -181,7 +192,9 @@ impl Steps<'_> {
         self.screen(
             StatusCode::OK,
             html! {
-                form method="get" action=(here) role="search" class="search" data-busy=(SEARCHING) {
+                // It searches as the person types, into the results region (`data-live`), with
+                // the carried fields.
+                form method="get" action=(here) data-live=(RESULTS) role="search" class="search" data-busy=(SEARCHING) {
                     @for (field, value) in &self.carried {
                         input type="hidden" name=(field) value=(value);
                     }
@@ -190,7 +203,7 @@ impl Steps<'_> {
                     button.primary type="submit" { "Search" }
                     p class="hint" id="q-hint" { (HINT) }
                 }
-                (results)
+                (results_region(said.as_deref(), results))
                 p.alone { (self.back()) }
             },
         )

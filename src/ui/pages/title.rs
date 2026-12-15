@@ -3021,6 +3021,60 @@ mod tests {
             r.nothing_was_changed().await;
         }
 
+        /// A member's search for what a title really is searches as the person types, as an
+        /// admin's does: its form alone carries the mark, the results region is on every load,
+        /// empty with nothing searched for, and it says how many lines it lists.
+        #[tokio::test]
+        async fn a_members_search_searches_as_the_person_types() {
+            let r = rig().await;
+            let said_line = r#"<p class="said" id="results-said" aria-live="polite"></p>"#;
+            let (_, body) = r.page_as("Sam", "/ui/title/m/37724/change").await;
+            assert!(
+                body.contains(r#"<form method="get" action="/ui/title/m/37724/change" data-live="results" role="search" class="search" data-busy="Searching…">"#),
+                "{body}"
+            );
+            assert_eq!(body.matches("data-live").count(), 1, "{body}");
+            assert!(body.contains(r#"<div id="results"></div>"#), "{body}");
+            assert!(body.contains(said_line), "{body}");
+            for (path, said) in [
+                ("/ui/title/m/37724/change?q=spectre", "2 results."),
+                ("/ui/title/s/1396/change?q=spectre", "2 results."),
+                (
+                    "/ui/title/s/1396/change?item=S01E02&q=spectre",
+                    "2 results.",
+                ),
+            ] {
+                let (_, body) = r.page_as("Sam", path).await;
+                assert!(
+                    body.contains(&format!(
+                        r#"<div id="results" data-said="{said}"><ul class="picks">"#
+                    )),
+                    "{path}: {body}"
+                );
+                assert!(body.contains(said_line), "{path}: {body}");
+                assert_eq!(body.matches("data-live").count(), 1, "{body}");
+                crate::ui::html::wording::assert_wording(&body);
+            }
+        }
+
+        /// A member's whole-show search that finds the show itself lists it without a link, "DMM
+        /// shows it as this now", and counts it with the others: the screen reader hears as many
+        /// results as the screen lists.
+        #[tokio::test]
+        async fn a_members_search_counts_the_title_it_already_is_among_its_results() {
+            let r = rig().await;
+            let (_, body) = r.page_as("Sam", "/ui/title/s/1396/change?q=spectre").await;
+            assert!(
+                readable(&body).contains("Breaking Bad (2008) · Show · DMM shows it as this now"),
+                "{body}"
+            );
+            assert_eq!(body.matches("<li>").count(), 2, "{body}");
+            assert!(
+                body.contains(r#"<div id="results" data-said="2 results.">"#),
+                "{body}"
+            );
+        }
+
         /// Rule 39: the confirmed change answers 303 to the title's page, which says what was done
         /// while the store agrees that this member made it.
         #[tokio::test]
@@ -5529,8 +5583,10 @@ mod tests {
     }
 
     // Notes ruling 3
+    // The owner allowed DOMParser for the search as the person types on 15 December 2026: it
+    // reads the service's own answer to a search, once, inside that block alone.
     #[test]
-    fn the_script_loads_what_is_available_and_puts_it_in_as_text() {
+    fn the_script_puts_what_is_available_in_as_text_and_parses_markup_only_in_the_live_search() {
         let js = crate::ui::APP_JS;
         assert!(js.contains("[data-availability]"), "{js}");
         assert!(js.contains("textContent"), "{js}");
@@ -5538,12 +5594,49 @@ mod tests {
             "innerHTML",
             "outerHTML",
             "insertAdjacentHTML",
-            "DOMParser",
             "createContextualFragment",
             "document.write",
         ] {
             assert!(!js.contains(markup), "{markup}");
         }
+        let begins = "// Search as the person types (begins).";
+        let ends = "// Search as the person types (ends).";
+        assert_eq!(js.matches(begins).count(), 1, "{js}");
+        assert_eq!(js.matches(ends).count(), 1, "{js}");
+        let (before, rest) = js.split_once(begins).unwrap();
+        let (live, after) = rest.split_once(ends).expect("the end mark after the start");
+        assert_eq!(js.matches("DOMParser").count(), 1, "{js}");
+        assert_eq!(live.matches("DOMParser").count(), 1, "{live}");
+        assert!(!before.contains("DOMParser") && !after.contains("DOMParser"));
+    }
+
+    /// The search as the person types asks only for the form's own address, on the page's own
+    /// origin, sends the session's cookie and takes a redirect (to sign-in, once a session has
+    /// ended) for a failure, not an answer.
+    #[test]
+    fn the_live_search_asks_only_the_forms_own_address_on_this_origin() {
+        // The live block alone, so that another fetch of the script cannot stand in for it.
+        let (_, rest) = crate::ui::APP_JS
+            .split_once("// Search as the person types (begins).")
+            .unwrap();
+        let (live, _) = rest
+            .split_once("// Search as the person types (ends).")
+            .unwrap();
+        assert!(
+            live.contains(r#"new URL(form.getAttribute("action"), location.href)"#),
+            "{live}"
+        );
+        assert!(
+            live.contains("new URL(address).origin !== location.origin"),
+            "{live}"
+        );
+        assert_eq!(live.matches("fetch(").count(), 1, "{live}");
+        assert!(
+            live.contains(
+                r#"fetch(address, { credentials: "same-origin", redirect: "error", signal: request.signal })"#
+            ),
+            "{live}"
+        );
     }
 
     /// The script takes an image for one that failed before it ran only when it is `complete`, has

@@ -1178,6 +1178,7 @@ function restWidths(oldWords) {
         const roomFor = (words) => Math.max(width, frame + canvas.measureText(words).width);
         return {
           action: form.getAttribute('action').replace(/[0-9a-f]{16}/, '{id}'),
+          live: form.hasAttribute('data-live'),
           own,
           busy: form.dataset.busy,
           width,
@@ -1197,7 +1198,11 @@ function restWidths(oldWords) {
   );
 }
 
-test('finding 6: at rest a waiting button is as wide as without the script', async ({ page, context }, testInfo) => {
+// On a form that searches as the person types, Search waits at every pause, so with the script it
+// is at rest as wide as its waiting words need, the room the page without the script would give
+// them, and nothing moves while it waits (the coordinator's ruling on the review of the search as
+// you type, 15 December 2026); every other waiting button is as wide as without the script.
+test('finding 6: at rest a waiting button is as wide as without the script, and a search as you type\'s Search as its waiting words need', async ({ page, context }, testInfo) => {
   test.setTimeout(SURVEY_TIMEOUT);
   const withJellyfin = await start('household-jellyfin');
   // The pages, in the household with Jellyfin, which has every page of the household too.
@@ -1215,7 +1220,13 @@ test('finding 6: at rest a waiting button is as wide as without the script', asy
   const found = [];
   const add = (where, script, none) => {
     script.forEach(({ look, ...b }, i) =>
-      found.push({ page: where, ...b, withoutScript: none[i]?.width ?? null, look: { script: look, withoutScript: none[i]?.look ?? null } }),
+      found.push({
+        page: where,
+        ...b,
+        withoutScript: none[i]?.width ?? null,
+        waitingWithoutScript: none[i]?.waiting ?? null,
+        look: { script: look, withoutScript: none[i]?.look ?? null },
+      }),
     );
   };
   for (const path of pages) {
@@ -1236,10 +1247,13 @@ test('finding 6: at rest a waiting button is as wide as without the script', asy
   }
   await plainPage.close();
   const longer = found.filter((b) => b.then > b.width + 0.5);
-  const differ = found.filter((b) => b.withoutScript === null || Math.abs(b.width - b.withoutScript) > 0.5);
+  const wanted = (b) => (b.live ? b.waitingWithoutScript : b.withoutScript);
+  const differ = found.filter((b) => b.withoutScript === null || Math.abs(b.width - wanted(b)) > 0.5);
   await keep(testInfo, 'finding-6-rest-widths', { longer, differ, found });
   expect(found.length).toBeGreaterThan(0);
   expect(longer.length).toBeGreaterThan(0);
+  // The search page's Search is measured, and its waiting words are longer than its own.
+  expect(found.filter((b) => b.live && b.waitingWithoutScript > b.withoutScript + 0.5).length).toBeGreaterThan(0);
   expect(differ).toEqual([]);
 });
 

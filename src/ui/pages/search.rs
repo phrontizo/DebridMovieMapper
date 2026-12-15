@@ -20,9 +20,9 @@ use crate::ui::html::{layout, place_notice, title_list, view_switch, Nav, Notice
 use crate::ui::http::{card_id, page, Form};
 use crate::ui::model::{load_library, poster_file, reason_text, Card, CardStatus, Library};
 use crate::ui::title_search::{
-    find_by_imdb, imdb_number, pages_of, query_of, read_searches, searches_of, store_stubs,
-    year_of, Found, Hit, HINT, MAX_PAGES, NO_MATCH, NO_MATCH_WITH_YEAR, NO_NUMBER_MATCH, SEARCHING,
-    UNAVAILABLE,
+    find_by_imdb, imdb_number, pages_of, query_of, read_searches, results_region, results_said,
+    searches_of, store_stubs, year_of, Found, Hit, HINT, MAX_PAGES, NO_MATCH, NO_MATCH_WITH_YEAR,
+    NO_NUMBER_MATCH, RESULTS, SEARCHING, UNAVAILABLE,
 };
 use crate::ui::Ctx;
 use dav_server::body::Body;
@@ -135,8 +135,9 @@ fn card_for(hit: &Hit, library: &Library) -> Card {
 
 fn form(query: &str) -> Markup {
     html! {
-        // A search asks TMDB, so the button says so while it waits (finding 6).
-        form method="get" action="/ui/search" role="search" class="search" data-busy=(SEARCHING) {
+        // A search asks TMDB, so the button says so while it waits (finding 6). It searches as the
+        // person types, into the results region (`data-live`).
+        form method="get" action="/ui/search" data-live=(RESULTS) role="search" class="search" data-busy=(SEARCHING) {
             label for="q" { "Search for a film or show" }
             input #q type="search" name="q" value=(query) maxlength="100" aria-describedby="q-hint" autofocus;
             button.primary type="submit" { "Search" }
@@ -145,8 +146,16 @@ fn form(query: &str) -> Markup {
     }
 }
 
-/// The search page, with the notice of a list change made on it, if any, under its heading.
-fn search_page(ctx: &Ctx, notice: Option<&Notice>, query: &str, results: Markup) -> Response<Body> {
+/// The search page, with the notice of a list change made on it, if any, under its heading, and
+/// `results` in the results region, which says `said` to a screen reader once `app.js` draws it.
+/// The notice stays outside the region, and `app.js` takes it away when it draws another.
+fn search_page(
+    ctx: &Ctx,
+    notice: Option<&Notice>,
+    query: &str,
+    said: Option<&str>,
+    results: Markup,
+) -> Response<Body> {
     page(
         StatusCode::OK,
         layout(
@@ -159,7 +168,7 @@ fn search_page(ctx: &Ctx, notice: Option<&Notice>, query: &str, results: Markup)
                     (notice)
                 }
                 (form(query))
-                (results)
+                (results_region(said, results))
             },
         ),
     )
@@ -199,7 +208,7 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
                 Err(e) => warn!("The search page could not read the library for a notice: {e}"),
             }
         }
-        return search_page(&ctx, notice.as_ref(), &query, html! {});
+        return search_page(&ctx, notice.as_ref(), &query, None, html! {});
     }
     let mut library = match load_library(&ctx.app, &ctx.config, &ctx.user, ctx.now).await {
         Ok(library) => library,
@@ -207,10 +216,19 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
     };
     let notice = super::watchlist::list_notice(&ctx, req.uri().query(), &library).await;
     let pages = pages_of(form.as_ref().and_then(|f| f.get("pages")));
-    // The page with a sentence in place of results, and the notice under the heading.
-    let without_results = |notice: Option<crate::ui::html::TitleNotice>, said: Markup| {
-        search_page(&ctx, notice.map(|n| n.notice).as_ref(), &query, said)
-    };
+    // The page with a sentence in place of results, which is also what a screen reader hears, and
+    // the notice under the heading.
+    let without_results =
+        |notice: Option<crate::ui::html::TitleNotice>, said: &str, drawn: Markup| {
+            search_page(
+                &ctx,
+                notice.map(|n| n.notice).as_ref(),
+                &query,
+                Some(said),
+                drawn,
+            )
+        };
+    let unavailable = html! { p.problem { (UNAVAILABLE) } };
     let tmdb = &ctx.app.tmdb_client;
     let (hits, more, nothing) = if let Some(number) = imdb_number(&query) {
         // A number names one title, so its card stands alone and no text search is made. The
@@ -218,13 +236,13 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
         // page's bound (finding 47 of the follow-up).
         match find_by_imdb(tmdb, number, ctx.tmdb_wait, "The search page's find").await {
             Ok(hits) => (hits, html! {}, NO_NUMBER_MATCH),
-            Err(()) => return without_results(notice, html! { p.problem { (UNAVAILABLE) } }),
+            Err(()) => return without_results(notice, UNAVAILABLE, unavailable),
         }
     } else {
         let searches = searches_of(&query, ctx.now);
         let with_year = searches.len() > 1;
         let Some(found) = read_searches(tmdb, &searches, pages, ctx.tmdb_wait).await else {
-            return without_results(notice, html! { p.problem { (UNAVAILABLE) } });
+            return without_results(notice, UNAVAILABLE, unavailable);
         };
         let retried = form.as_ref().is_some_and(|f| f.get("again").is_some());
         let more = more_markup(&query, pages, &found, with_year, retried);
@@ -244,7 +262,7 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
         };
     }
     if hits.is_empty() {
-        return without_results(notice, html! { p.dim { (nothing) } });
+        return without_results(notice, nothing, html! { p.dim { (nothing) } });
     }
     let cards: Vec<Card> = hits.iter().map(|hit| card_for(hit, &library)).collect();
     let back = search_address(&query, pages);
@@ -255,6 +273,7 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
         &ctx,
         notice.as_ref(),
         &query,
+        Some(&results_said(cards.len())),
         html! {
             div.toolbar { (view_switch()) }
             (title_list(&cards, &back, in_card.as_ref()))
@@ -1976,6 +1995,144 @@ mod tests {
         }
     }
 
+    /// The results region of a page that searched for nothing: there, and empty, with no sentence.
+    const EMPTY_REGION: &str = r#"<div id="results"></div>"#;
+    /// The line that only announces, empty as the page draws it: `app.js` puts a region's
+    /// sentence in it once a search made as the person types is drawn.
+    const SAID_LINE: &str = r#"<p class="said" id="results-said" aria-live="polite"></p>"#;
+
+    /// The Search page's form searches as the person types, and names the region it fills; no
+    /// other form of the page does, a card's add, keep and remove among them.
+    #[tokio::test]
+    async fn only_the_search_form_searches_as_the_person_types() {
+        let f = fixture(fake_tmdb(Some(MOVIE), Some(SHOW)).await).await;
+        let sam = f
+            .store
+            .all_users()
+            .await
+            .into_iter()
+            .find(|u| u.name == "Sam")
+            .unwrap();
+        title(&f.store, MediaType::Movie, 10, "Movie Hit", None).await;
+        list(&f.store, &sam, MediaType::Movie, 10, false).await;
+        for path in ["/ui/search", "/ui/search?q=hit"] {
+            let (_, body) = f.get(path).await;
+            assert!(
+                body.contains(concat!(
+                    r#"<form method="get" action="/ui/search" data-live="results" role="search" "#,
+                    r#"class="search" data-busy="Searching…">"#
+                )),
+                "{path}: {body}"
+            );
+            assert_eq!(body.matches("data-live").count(), 1, "{path}: {body}");
+        }
+        let (_, body) = f.get("/ui/search?q=hit").await;
+        for other in [r#"action="/ui/list/add""#, r#"action="/ui/list/remove""#] {
+            assert!(body.contains(other), "{other} in {body}");
+        }
+    }
+
+    /// Every load of the page draws the results region and the line that announces, the line
+    /// always empty; with nothing searched for the region is empty too, and with results it holds
+    /// them and says how many it shows.
+    #[tokio::test]
+    async fn the_page_draws_its_results_region_and_an_empty_line_that_announces() {
+        let f = fixture(fake_tmdb(Some(MOVIE), Some(SHOW)).await).await;
+        for path in [
+            "/ui/search",
+            "/ui/search?q=",
+            "/ui/search?q=%20%20",
+            "/ui/search?did=added&title=m.10",
+        ] {
+            let (status, body) = f.get(path).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert!(body.contains(EMPTY_REGION), "{path}: {body}");
+            assert!(body.contains(SAID_LINE), "{path}: {body}");
+            assert_eq!(body.matches(r#"id="results""#).count(), 1, "{body}");
+            assert_wording(&body);
+        }
+        let (_, body) = f.get("/ui/search?q=hit").await;
+        let at = body
+            .find(r#"<div id="results" data-said="2 results."><div class="toolbar">"#)
+            .expect(&body);
+        assert!(body[at..].contains("Movie Hit"), "{body}");
+        assert!(body.contains(SAID_LINE), "{body}");
+        assert_eq!(body.matches(r#"id="results""#).count(), 1, "{body}");
+    }
+
+    /// The region's sentence for a screen reader counts the cards it draws: "1 result." for one,
+    /// and "12 results." for twelve.
+    #[tokio::test]
+    async fn the_results_region_says_how_many_titles_it_shows() {
+        for (films, shows, said) in [(1, 0, "1 result."), (7, 5, "12 results.")] {
+            let f = fixture(
+                tmdb_answering(move |a| {
+                    if a.is(MediaType::Movie, "even", None) {
+                        Some(page_of(
+                            MediaType::Movie,
+                            1,
+                            1,
+                            films,
+                            &rows(1, films, "Film"),
+                        ))
+                    } else if a.is(MediaType::Show, "even", None) {
+                        Some(page_of(
+                            MediaType::Show,
+                            1,
+                            1,
+                            shows,
+                            &rows(11, shows, "Show"),
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .await,
+            )
+            .await;
+            let (_, body) = f.get("/ui/search?q=even").await;
+            assert_eq!(card_ids(&body).len() as u64, films + shows, "{body}");
+            assert!(
+                body.contains(&format!(r#"<div id="results" data-said="{said}">"#)),
+                "{said}: {body}"
+            );
+            assert_wording(&body);
+        }
+    }
+
+    /// Where the results are a sentence in place of a list, the region's sentence for a screen
+    /// reader is that sentence: what helps when nothing matches, and TMDB's silence.
+    #[tokio::test]
+    async fn a_region_that_holds_a_sentence_in_place_of_titles_says_that_sentence() {
+        let empty = r#"{"results":[]}"#;
+        let f = fixture(fake_tmdb(Some(empty), Some(empty)).await).await;
+        for (query, said) in [("zzz", NO_MATCH), ("zzz%202024", NO_MATCH_WITH_YEAR)] {
+            let (_, body) = f.get(&format!("/ui/search?q={query}")).await;
+            assert!(
+                body.contains(&format!(
+                    r#"<div id="results" data-said="{said}"><p class="dim">{said}</p></div>"#
+                )),
+                "{query}: {body}"
+            );
+            assert_wording(&body);
+        }
+        let f = fixture(tmdb_answering(find).await).await;
+        let (_, body) = f.get("/ui/search?q=tt0000002").await;
+        assert!(
+            body.contains(&format!(r#"data-said="{NO_NUMBER_MATCH}"><p class="dim">"#)),
+            "{body}"
+        );
+        let f = fixture(fake_tmdb(None, None).await).await;
+        let (_, body) = f.get("/ui/search?q=hit").await;
+        assert!(
+            body.contains(&format!(
+                r#"<div id="results" data-said="{NO_ANSWER}"><p class="problem">{NO_ANSWER}</p></div>"#
+            )),
+            "{body}"
+        );
+        assert_wording(&body);
+    }
+
     #[tokio::test]
     async fn the_query_is_escaped_in_the_page_and_capped_at_100_characters() {
         let empty = r#"{"results":[]}"#;
@@ -2083,7 +2240,9 @@ mod tests {
         let (status, body) = f.get("/ui/search?did=added&title=m.10").await;
         assert_eq!(status, StatusCode::OK);
         assert!(
-            body.contains(r#"<form method="get" action="/ui/search" role="search""#),
+            body.contains(
+                r#"<form method="get" action="/ui/search" data-live="results" role="search""#
+            ),
             "{body}"
         );
         assert!(!body.contains(r#"<p class="notice"#), "{body}");

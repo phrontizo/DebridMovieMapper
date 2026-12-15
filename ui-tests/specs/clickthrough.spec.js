@@ -438,6 +438,12 @@ async function press(page, context, stop, c, s, previous, watch, touch) {
   try {
     const locator = page.locator(CONTROLS).nth(c.index);
     const plan = c.kind === 'submit' ? typed(c, s) : {};
+    // A search that searches as the person types asks for what the walk types once the walk stops
+    // typing, so its answer is waited for from before the typing.
+    const live = c.kind === 'submit' && (await locator.evaluate((el) => Boolean(el.form?.dataset.live)));
+    const searched = live
+      ? page.waitForResponse((r) => r.request().resourceType() === 'fetch', { timeout: LOAD }).then(() => true, () => false)
+      : null;
     const ready = await locator.evaluate(prepare, [CONTROLS, plan]);
     const same = (x) => x && `${x.kind} ${x.words} ${(x.path ?? x.action ?? '').replace(/[0-9a-f]{16}/g, '{id}')}`;
     if (ready.at !== c.index || same(ready.control) !== same(c)) {
@@ -465,6 +471,28 @@ async function press(page, context, stop, c, s, previous, watch, touch) {
     // console error or a refused request that tap causes is the press's (fix round 1, F-M7).
     const from = watch.problems.length;
     const fromOwn = watch.own.length;
+    // The walk lets the search its typing started be drawn before it presses, as a person who
+    // waits for the results does, so that the press does not stop that search on its way, which
+    // the browser reports as a request that failed. What the search does is the press's, under the
+    // watch.
+    if (live && ready.filled?.typed.length) {
+      if (!(await searched)) {
+        p.failures.push('the search made as the walk typed got no answer');
+        return p;
+      }
+      await locator.evaluate(
+        (el) =>
+          new Promise((done) => {
+            const form = el.form;
+            if (!form.hasAttribute('aria-busy')) return done();
+            new MutationObserver((_, watching) => {
+              if (form.hasAttribute('aria-busy')) return;
+              watching.disconnect();
+              done();
+            }).observe(form, { attributes: true, attributeFilter: ['aria-busy'] });
+          }),
+      );
+    }
     // No control is pressed while it cannot be seen (finding 36 of the follow-up). Up to 48 rem the
     // bar holds its last controls behind "Menu", which the walk presses first, as a person would.
     // Above 48 rem "Menu" is not drawn, and the walk presses it on a window of a phone's width,

@@ -440,11 +440,12 @@ pub(crate) mod wording {
 
     /// What a person reads of `body`: the text between its tags, the `title`, `alt`, `aria-label`
     /// and `placeholder` of its elements, and the words `app.js` shows from a form's or a link's
-    /// `data-busy` and a line's `data-checking` and `data-failed`. The markup, and every other
-    /// attribute such as an address, a class or a form value, is left out.
+    /// `data-busy`, a line's `data-checking` and `data-failed`, and a search's results region's
+    /// `data-said`. The markup, and every other attribute such as an address, a class or a form
+    /// value, is left out.
     pub(crate) fn readable(body: &str) -> String {
         let read_aloud = Regex::new(
-            r#"\s(?:title|alt|aria-label|placeholder|data-busy|data-checking|data-failed)="([^"]*)""#,
+            r#"\s(?:title|alt|aria-label|placeholder|data-busy|data-checking|data-failed|data-said)="([^"]*)""#,
         )
         .unwrap();
         let tags = Regex::new(r"<[^>]*>").unwrap();
@@ -572,6 +573,11 @@ pub(crate) mod wording {
         // And the words it puts beside the link when the check fails.
         assert_eq!(
             breaks(r#"<p data-failed="The provider could not be read."></p>"#).len(),
+            1
+        );
+        // And the sentence it moves from a search's results into the line that announces.
+        assert_eq!(
+            breaks(r#"<div data-said="2 torrents found."></div>"#).len(),
             1
         );
     }

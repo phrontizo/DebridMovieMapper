@@ -396,6 +396,8 @@ Every page names DMM: at the start of the bar on a wider screen, at the foot of 
   Any signed-in user can open any title's page, and every signed-in user sees there who lists the title and how far each of them has got.
   An admin can add the title to, or take it off, another user's list from there.
 - Search finds films and shows on TMDB and adds one to your list from the results.
+  It searches as you type: once you stop typing for a moment, with at least two characters in the box, the results appear without a press of Search, and the address changes to that search, so a reload shows it again.
+  Search and Enter still work, and without JavaScript a search is made by pressing them.
   The results come in TMDB's own order, films and shows taken in turn, and nothing TMDB returns is left out.
   TMDB matches the words of a title and nothing else, so an obscure title with a common name can be far down its list.
   To reach such a title:
@@ -528,7 +530,7 @@ A copy is one torrent in your debrid account.
 An admin can say what a copy's files really are when DMM read them wrong.
 Every copy has a page of its own, which only admins see: on a title's page, each line under "What the library holds" leads to it, and so does the card of an item DMM could not identify.
 The page lists every file the debrid service holds for the copy, with its size and what DMM shows it as: a film, episodes of a show, a file beside a title, or nothing.
-Each video file has "Change", which searches TMDB for the film or show it really is, and "Not a film or an episode"; each title the copy holds has both as well, for all its files at once.
+Each video file has "Change", which searches TMDB for the film or show it really is, as you type, as Search does, and "Not a film or an episode"; each title the copy holds has both as well, for all its files at once.
 A show chosen for one file asks for the season and the episode, filled in from the file's name, and a range when the file holds more than one episode.
 Before anything changes, a screen says what the change does: what the files become, which titles come off or go on whose list, whether DMM fetches the old title again, and whose plays move.
 "Change it" makes the change, and the copy's page then says what the file now is.

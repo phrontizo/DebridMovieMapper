@@ -9,6 +9,7 @@ use crate::vfs::MediaType;
 use futures_util::future::join_all;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use futures_util::FutureExt;
+use maud::{html, Markup};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tracing::{debug, warn};
@@ -48,6 +49,31 @@ pub(crate) const HINT: &str = "A year after the title narrows the search: Dune 2
 /// What a search form's button says while TMDB is asked, and what "More results" says while the
 /// page it leads to is read, since it is the same act (finding 45 of the follow-up).
 pub(crate) const SEARCHING: &str = "Searching…";
+
+/// The id of the region that holds a search's results. A form that searches as the person types
+/// names it in its `data-live`, and `app.js` puts the same region of the page it asks for in its
+/// place; the line that announces is `results-said`.
+pub(crate) const RESULTS: &str = "results";
+
+/// What a screen reader hears once a search made as the person types is drawn with `n` results.
+pub(crate) fn results_said(n: usize) -> String {
+    if n == 1 {
+        "1 result.".to_string()
+    } else {
+        format!("{n} results.")
+    }
+}
+
+/// A search's results, in the region every load of a page that searches draws, and the line that
+/// announces, which the page draws empty. `said` is the sentence `app.js` moves into that line
+/// when it draws the region in place of the page's own: the number of results, or the sentence
+/// drawn in place of a list. With nothing searched for the region is empty and says nothing.
+pub(crate) fn results_region(said: Option<&str>, results: Markup) -> Markup {
+    html! {
+        div id=(RESULTS) data-said=[said] { (results) }
+        p class="said" id=(format!("{RESULTS}-said")) aria-live="polite" {}
+    }
+}
 
 /// The kinds each search asks for, in the order their results are taken in turn.
 const KINDS: [MediaType; 2] = [MediaType::Movie, MediaType::Show];

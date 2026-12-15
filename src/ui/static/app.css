@@ -648,12 +648,20 @@ form.search label {
 
 /* The box starts at 12 rem and gives way to its button, which grows to hold "Searching…" while the
    search waits, so the two still share a line: a text box's own least width would otherwise beat
-   its basis and push the button under it. */
+   its basis and push the button under it. On a form that searches as the person types, app.js sets
+   `--box-basis` to nothing, as the box is while the search waits, so that Search, as wide at rest
+   as "Searching…" needs, shares the box's line on a narrow screen too. */
 form.search input[type="search"] {
-  flex: 1 1 12rem;
+  flex: 1 1 var(--box-basis, 12rem);
   width: auto;
   min-width: 0;
   max-width: 28rem;
+}
+
+/* On a form that searches as the person types, Search is at rest as wide as "Searching…" needs,
+   a width app.js measures; without the script it is as wide as its own words. */
+form.search[data-live] button {
+  min-width: var(--waiting-width, auto);
 }
 
 /* While the search waits, the box gives way from nothing, so the button's longer words never push
@@ -666,6 +674,18 @@ form.search[aria-busy="true"] input[type="search"] {
 form.search .hint {
   flex-basis: 100%;
   margin: 0;
+}
+
+/* The line a screen reader hears once a search made as the person types is drawn: out of sight
+   and out of the page's flow, so it moves nothing, and still read, which `display: none` or
+   `hidden` would stop. */
+.said {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 /* Under the search's results while TMDB has more: a secondary line that says how much there is,
