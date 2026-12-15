@@ -133,13 +133,23 @@ fn card_for(hit: &Hit, library: &Library) -> Card {
     }
 }
 
-fn form(query: &str) -> Markup {
+/// Whether the address points into the page, at a card: "More results" leads to a page past the
+/// first, or to `again`, and a list change made on the page leads back with `did`, each with the
+/// fragment of a card. The box then does not take focus, which in WebKit can win over the scroll
+/// to the card and leave the person at the top of the page.
+fn points_into(form: Option<&Form>) -> bool {
+    form.is_some_and(|f| {
+        f.get("again").is_some() || f.get("did").is_some() || pages_of(f.get("pages")) > 1
+    })
+}
+
+fn form(query: &str, focus: bool) -> Markup {
     html! {
         // A search asks TMDB, so the button says so while it waits (finding 6). It searches as the
         // person types, into the results region (`data-live`).
         form method="get" action="/ui/search" data-live=(RESULTS) role="search" class="search" data-busy=(SEARCHING) {
             label for="q" { "Search for a film or show" }
-            input #q type="search" name="q" value=(query) maxlength="100" aria-describedby="q-hint" autofocus;
+            input #q type="search" name="q" value=(query) maxlength="100" aria-describedby="q-hint" autofocus[focus];
             button.primary type="submit" { "Search" }
             p class="hint" id="q-hint" { (HINT) }
         }
@@ -148,11 +158,13 @@ fn form(query: &str) -> Markup {
 
 /// The search page, with the notice of a list change made on it, if any, under its heading, and
 /// `results` in the results region, which says `said` to a screen reader once `app.js` draws it.
-/// The notice stays outside the region, and `app.js` takes it away when it draws another.
+/// The notice stays outside the region, and `app.js` takes it away when it draws another. The box
+/// takes focus when `focus`, as it does unless the address [`points_into`] the page.
 fn search_page(
     ctx: &Ctx,
     notice: Option<&Notice>,
     query: &str,
+    focus: bool,
     said: Option<&str>,
     results: Markup,
 ) -> Response<Body> {
@@ -167,7 +179,7 @@ fn search_page(
                 @if let Some(notice) = notice {
                     (notice)
                 }
-                (form(query))
+                (form(query, focus))
                 (results_region(said, results))
             },
         ),
@@ -194,6 +206,7 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
         .as_ref()
         .and_then(|form| form.get("q").map(str::to_string));
     let query = query_of(raw.as_deref());
+    let focus = !points_into(form.as_ref());
     // With nothing searched for there are no cards, so the library is read only for the notice of
     // a list change the address carries. A read that fails costs the notice, not the page.
     if query.is_empty() {
@@ -208,7 +221,7 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
                 Err(e) => warn!("The search page could not read the library for a notice: {e}"),
             }
         }
-        return search_page(&ctx, notice.as_ref(), &query, None, html! {});
+        return search_page(&ctx, notice.as_ref(), &query, focus, None, html! {});
     }
     let mut library = match load_library(&ctx.app, &ctx.config, &ctx.user, ctx.now).await {
         Ok(library) => library,
@@ -224,6 +237,7 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
                 &ctx,
                 notice.map(|n| n.notice).as_ref(),
                 &query,
+                focus,
                 Some(said),
                 drawn,
             )
@@ -273,6 +287,7 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
         &ctx,
         notice.as_ref(),
         &query,
+        focus,
         Some(&results_said(cards.len())),
         html! {
             div.toolbar { (view_switch()) }
@@ -1822,6 +1837,41 @@ mod tests {
                 "{body}"
             );
             assert_wording(&body);
+        }
+    }
+
+    /// A search page the address points into lands on a card, so its box does not take focus,
+    /// which in WebKit can win over the scroll to the card: "More results" (`pages` past the
+    /// first, and `again`) and the landing after a list change (`did` and `title`). A plain
+    /// search, and the page with nothing searched for, focus the box. The box keeps its words.
+    #[tokio::test]
+    async fn a_search_the_address_points_into_leaves_its_box_unfocused() {
+        let film = r#"{"results":[{"id":10,"title":"Film Hit","release_date":"2011-05-01"}]}"#;
+        let f = fixture(fake_tmdb(Some(film), Some(SHOW)).await).await;
+        let box_at_rest = r#"maxlength="100" aria-describedby="q-hint">"#;
+        let box_focused = r#"maxlength="100" aria-describedby="q-hint" autofocus>"#;
+        for path in ["/ui/search", "/ui/search?q=hit", "/ui/search?q=hit&pages=1"] {
+            let (_, body) = f.get(path).await;
+            assert!(body.contains(box_focused), "{path}: {body}");
+        }
+        for (path, words) in [
+            ("/ui/search?q=hit&pages=2", "hit"),
+            ("/ui/search?q=hit&pages=3&again=1", "hit"),
+            ("/ui/search?q=hit&again=1", "hit"),
+            ("/ui/search?q=hit&did=added&title=m.10", "hit"),
+            ("/ui/search?q=hit&pages=2&did=removed&title=m.10", "hit"),
+            ("/ui/search?did=added&title=m.10", ""),
+        ] {
+            let (status, body) = f.get(path).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert!(body.contains(box_at_rest), "{path}: {body}");
+            assert!(!body.contains("autofocus"), "{path}: {body}");
+            assert!(
+                body.contains(&format!(
+                    r#"<input id="q" type="search" name="q" value="{words}""#
+                )),
+                "{path}: {body}"
+            );
         }
     }
 

@@ -548,11 +548,14 @@ async function press(page, context, stop, c, s, previous, watch, touch) {
     for (const r of navigations) p.chain.push((await r.response())?.status() ?? null);
     p.answer = p.chain[0] ?? null;
     p.ended = kept(page.url(), s, typedValues);
-    // A browser can scroll to an address's fragment after the page's `load`: WebKit read once in
-    // eighty presses of "More results" at the top of the page. So the walk waits, for no longer
-    // than a press may take to be made, until the element the fragment names, when the page has
-    // one, has its top in the window, and then reads the page; what it reads is judged as ever, so
-    // a fragment the browser never brings into view still fails its press.
+    // A browser can scroll to an address's fragment after the page's `load`. WebKit read once in
+    // eighty presses of "More results" at the top of the page, because the search box's
+    // `autofocus` won over the scroll to the card; a search the address points into now draws its
+    // box without it (landing.spec.js), and the wait stays for a scroll that comes late. The walk
+    // waits, for no longer than a press may take to be made, until the element the fragment
+    // names, when the page has one, has its top in the window, and then reads the page; what it
+    // reads is judged as ever, so a fragment the browser never brings into view still fails its
+    // press.
     await page
       .waitForFunction(
         () => {
