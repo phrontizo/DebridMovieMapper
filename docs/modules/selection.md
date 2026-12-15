@@ -1,7 +1,7 @@
 # `selection.rs`
 
 **Serve the best copy already in the account.**
-PURE `plan_selection_repoints(records, selection, present, rules, prefs)` + idle-gated executor `repoint_to_better_copies(store, read_activity, idle_window, hidden_ids, current_data, rules, prefs)` (`RepointRules { max_resolution, allow_resolution_downgrade }`), called by the scan loop after `dedup_owned`: a `selection` slot moves from the copy it serves (present, settled, owned) to another present `Verified` copy of the same title that supplies it, at a STRICTLY higher `release::quality_rank` (best rank, then score, then smallest hash).
+PURE `plan_selection_repoints(records, selection, present, rules, prefs, decided)` + idle-gated executor `repoint_to_better_copies(store, read_activity, idle_window, hidden_ids, current_data, rules, prefs)` (`RepointRules { max_resolution, allow_resolution_downgrade }`), called by the scan loop after `dedup_owned`: a `selection` slot moves from the copy it serves (present, settled, owned) to another present `Verified` copy of the same title that supplies it, at a STRICTLY higher `release::quality_rank` (best rank, then score, then smallest hash).
 Both planners read the torrents' records (`Store::all_torrents`) and take a title's copies from the files each record places on it.
 A record that is only shown counts for nothing and gives no copy.
 Nor does a record whose files are unread, since it has no file a slot could name, and a slot serving such a copy is left alone, as one serving an unsettled copy is.
@@ -35,8 +35,21 @@ The VFS serves such a film from the torrent that holds the most bytes of it (`De
 A chosen multi-episode file gets the slots of the later episodes it is placed on too (as `observe` slots every episode a file carries), and a show whose copies' episodes all have slots is skipped before its files are looked up.
 Without it the VFS listed such an episode once per copy for good: on 2026-11-12, copies that a dedup bug had deleted were re-added by hand and adopted by the mirror with no slots, and two shows listed 28 episodes twice.
 Nothing is deleted; a slot serving an absent/unsettled copy is left to the VFS fallback; repair-hidden torrents aren't candidates, and nor is a copy of a release whose corrections row does not decode, which the tree does not serve (ruling 10, `the_executor_never_repoints_onto_a_copy_whose_corrections_row_does_not_decode`); a pass that cannot read the corrections table at all moves and creates no slot that tick and logs at warn (`the_executor_moves_no_slot_while_the_corrections_table_cannot_be_read`); an empty listing plans nothing; each write is a compare-and-set (`Store::create_selection_if_absent`, `Store::repoint_selection_if`) so a concurrent upgrade swap, `observe` write or dedup clear wins.
+What an admin decided comes before rank (rules 18, 25 and 29 of the releases design).
+Both planners take a `Decided`: the turned-away releases, the live pick marks by slot and the hashes of the open picks.
+The executor reads them once per tick through `DecidedTables::read`, and dedup reads them the same way.
+A slot whose live mark names the copy it serves is never moved, however much better another copy is (`a_picked_slot_is_never_moved`, `the_executor_keeps_a_picked_slot`).
+The planner checks that the mark names the slot's own hash, so a mark left on another hash holds nothing (`a_slot_whose_mark_is_dead_moves_as_today`).
+A copy turned away for a slot ranks below every other copy of it.
+No slot moves onto such a copy and none is made on one, and a copy turned away for one episode is still a copy of the others (`no_slot_moves_onto_a_turned_away_copy`).
+A slot such a copy serves moves to the best other copy, a worse one too, one slot at a time as replacements arrive; only the ceiling and audio-language filters still apply (`a_slot_served_by_a_turned_away_copy_moves_to_any_other_copy`).
+A slot only turned-away copies can serve stays where it is (`a_slot_a_turned_away_copy_alone_can_serve_stays`).
+A mark on a copy turned away for its slot holds nothing, so the slot moves as for any turned-away copy.
+The copy of an open pick (decision 20 of the releases plan) takes no slot, and a slot it already serves stays, until the pick job swaps it in (`an_open_pick_s_copy_is_left_to_the_pick_job`).
+When the turned-away releases, the marks or the pick requests cannot be read, the executor moves and creates no slot that tick and logs at warn (decision 11, `the_executor_moves_no_slot_while_a_decided_table_cannot_be_read`).
 Two exceptions keep it from undoing the upgrade engine: a slot serving a checked copy moves onto an unchecked one only for a strictly higher resolution, and with `ALLOW_RESOLUTION_DOWNGRADE` on no slot moves onto a copy above `MAX_RESOLUTION`.
-Every repoint raises the slot's per-file rank, so it converges.
+Every repoint raises the slot's per-file rank, or moves it off a copy turned away for it onto one that is not, so it converges.
+A slot served by a turned-away copy moves onto an unchecked copy at any resolution; the ceiling rule still holds for it.
 A slot whose title has no other copy is skipped before any file lookup, and a candidate file whose quality rank does not beat the served file is skipped before its path is parsed; this is exact because `served_rank` never exceeds the rank of the quality it is given.
 A candidate's files are indexed once per plan, on its first lookup (`FileIndex`: a film's copy, or a show's largest file per first placed episode, among the files the listing shows), so a pack offered for many slots is not looked through again for each one.
 `served_rank` and `takes_slot_from` are `pub(crate)`: dedup uses `served_rank`, `observe`'s pack gate `takes_slot_from` (which wraps the private `unchecked_may_displace`).

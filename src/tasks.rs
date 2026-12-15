@@ -3232,7 +3232,8 @@ pub(crate) struct DedupPlan {
 /// downgrade is the upgrade engine's job, under `ALLOW_RESOLUTION_DOWNGRADE`).
 ///
 /// A torrent serves its copies when its record counts, is settled (`Verified`), has its files read
-/// (rule 25), and its torrent is in `present` and `files`. Only such a torrent is a candidate, so a
+/// (rule 25), and its torrent is in `files`, the torrents the caller can serve with their file
+/// lists, as [`needed_torrents`] takes them. Only such a torrent is a candidate, so a
 /// still-downloading, unchecked, absent or unread copy is never removed, nor ever displaces a
 /// playable one. A candidate must also not be [`crate::keeping::protected`] (rule 31, and ruling
 /// 23 of the plan for a set DMM could not split), read with its release's `corrections` so that a
@@ -3250,23 +3251,26 @@ pub(crate) struct DedupPlan {
 /// needed. A torrent that holds a kept title it has no copy of, such as a show whose files all sit
 /// beside it with no episode read (rule 42), is always needed, whatever serves its other copies.
 /// How a torrent arrived plays no other part: a copy added directly competes on quality like
-/// one DMM fetched. `present` and `files` are keyed by lowercased hash, and the plan lists
-/// lowercased hashes.
+/// one DMM fetched. `files` is keyed by lowercased hash, and the plan lists lowercased hashes.
+///
+/// What an admin decided (`decided`, rules 18, 25 and 29 of the releases design) comes before
+/// quality. A copy turned away for its film or episode serves it worse than any other copy, so it
+/// makes no other copy redundant, and any copy that is not turned away makes it so. A copy a live
+/// mark names for the slot serves it better than any other, so it makes every other copy of it
+/// redundant, and its torrent is never removed. Nor is a torrent turned away for something it
+/// holds while a `selection` slot names it: it keeps serving until its slots have moved to
+/// replacements. An open pick's copy serves nothing here, so it is neither removed nor makes the
+/// copy it is to replace redundant before the pick job swaps it in.
 pub(crate) fn plan_dedup(
     records: &[(String, crate::torrents::TorrentRecord)],
     kept: &std::collections::HashSet<crate::keeping::TitleKey>,
-    present: &std::collections::HashSet<String>,
     selection: &[(String, crate::store::SelectionEntry)],
     files: &HashMap<String, &crate::rd_client::TorrentInfo>,
     prefs: &crate::config::QualityPrefs,
     corrections: &crate::corrections::AllCorrections,
+    decided: crate::selection::Decided<'_>,
 ) -> DedupPlan {
-    let servable: HashMap<String, &crate::rd_client::TorrentInfo> = files
-        .iter()
-        .filter(|(hash, _)| present.contains(hash.as_str()))
-        .map(|(hash, info)| (hash.clone(), *info))
-        .collect();
-    let table = CopyTable::of(records, &servable, prefs);
+    let table = CopyTable::of(records, files, prefs, decided);
     let served: std::collections::HashSet<String> = selection
         .iter()
         .map(|(_, entry)| entry.hash.to_ascii_lowercase())
@@ -3275,7 +3279,11 @@ pub(crate) fn plan_dedup(
     let mut candidates: Vec<usize> = (0..table.torrents.len())
         .filter(|&i| {
             let torrent = &table.torrents[i];
+            // A pick holds its slot (rule 18 of the releases design), and a copy turned away for
+            // something it holds keeps serving until no slot names it (rule 25).
             torrent.serves
+                && !torrent.picked
+                && !(torrent.turned_away && served.contains(&torrent.hash))
                 && !crate::keeping::protected(torrent.rec, corrections.of(&torrent.hash))
                 && table.holds_a_duplicate(i, &marked)
         })
@@ -3314,9 +3322,24 @@ pub(crate) fn needed_torrents(
     files: &HashMap<String, &crate::rd_client::TorrentInfo>,
     prefs: &crate::config::QualityPrefs,
 ) -> std::collections::HashSet<String> {
+    let nothing = crate::selection::DecidedTables::default();
+    needed_under(records, kept, without, files, prefs, nothing.decided())
+}
+
+/// [`needed_torrents`] with copies compared as [`plan_dedup`] compares them under `decided`: a
+/// copy turned away for what it holds serves it worse than any other copy, a live mark's copy
+/// serves its slot better than any other, and an open pick's copy serves nothing.
+fn needed_under(
+    records: &[(String, crate::torrents::TorrentRecord)],
+    kept: &std::collections::HashSet<crate::keeping::TitleKey>,
+    without: &std::collections::HashSet<String>,
+    files: &HashMap<String, &crate::rd_client::TorrentInfo>,
+    prefs: &crate::config::QualityPrefs,
+    decided: crate::selection::Decided<'_>,
+) -> std::collections::HashSet<String> {
     let without: std::collections::HashSet<String> =
         without.iter().map(|h| h.to_ascii_lowercase()).collect();
-    let table = CopyTable::of(records, files, prefs);
+    let table = CopyTable::of(records, files, prefs, decided);
     let mut needed: std::collections::HashSet<String> = (0..table.torrents.len())
         .filter(|&i| table.needed(i, kept, &without))
         .map(|i| table.torrents[i].hash.clone())
@@ -3356,6 +3379,31 @@ impl CopyOf {
         let (kind, tmdb_id) = self.kind_and_id();
         (media_type_of(kind), tmdb_id)
     }
+
+    /// The `selection` slot of the film or the episode.
+    fn slot(self) -> String {
+        match self {
+            CopyOf::Film(tmdb_id) => crate::store::movie_slot(tmdb_id),
+            CopyOf::Episode {
+                show,
+                season,
+                episode,
+            } => crate::store::episode_slot(show, season, episode),
+        }
+    }
+
+    /// The film's TMDB id with `None`, or the show's with the episode, as
+    /// [`crate::selection::Decided::refuses`] takes them.
+    fn tmdb_and_episode(self) -> (u64, Option<(u32, u32)>) {
+        match self {
+            CopyOf::Film(tmdb_id) => (tmdb_id, None),
+            CopyOf::Episode {
+                show,
+                season,
+                episode,
+            } => (show, Some((season, episode))),
+        }
+    }
 }
 
 /// A counting torrent whose files are read, as [`CopyTable`] holds it.
@@ -3363,9 +3411,14 @@ struct WeighedTorrent<'a> {
     /// Lowercased.
     hash: String,
     rec: &'a crate::torrents::TorrentRecord,
-    /// It serves its copies: it is settled (`Verified`), and its torrent is among those the caller
-    /// can serve.
+    /// It serves its copies: it is settled (`Verified`), its torrent is among those the caller can
+    /// serve, and it is no open pick's copy, which the pick job swaps in (decision 20 of the
+    /// releases plan).
     serves: bool,
+    /// A live mark names it for a slot of a copy it holds (rule 18 of the releases design).
+    picked: bool,
+    /// It is turned away for a film or an episode it holds a copy of (rule 29).
+    turned_away: bool,
     /// The films and episodes it holds a copy of.
     copies: Vec<CopyOf>,
     /// The titles it holds but has no copy of: a show whose files all sit beside it with no
@@ -3385,6 +3438,25 @@ struct WeighedCopy {
     rank: crate::release::QualityRank,
     /// That file is tagged only with audio languages other than the title's.
     dub: bool,
+    /// The torrent is turned away for the film or the episode: it serves it worse than any copy
+    /// that is not (rule 25 of the releases design).
+    turned_away: bool,
+    /// A live mark names the torrent for the film's or the episode's slot, and it is not turned
+    /// away for it: it serves it better than any other copy (rule 18).
+    picked: bool,
+}
+
+impl WeighedCopy {
+    /// Whether this copy serves its film or episode at least as well as `mine` does. A copy
+    /// turned away for it never does, and none does as well as a picked one. A picked copy does
+    /// as well as any other. Otherwise it does when its rank is the same or better (a turned-away
+    /// `mine` ranks below every other copy) and it is no dub unless `mine` is one too.
+    fn serves_at_least_as_well_as(&self, mine: &WeighedCopy) -> bool {
+        !self.turned_away
+            && !mine.picked
+            && (self.picked
+                || ((mine.turned_away || self.rank >= mine.rank) && (!self.dub || mine.dub)))
+    }
 }
 
 /// The copies of films and episodes in the counting torrents whose files are read, by film and
@@ -3400,10 +3472,13 @@ impl<'a> CopyTable<'a> {
     /// The table of `records`, with `files` the torrents that can serve, by lowercased hash. Only a
     /// film or an episode two torrents hold is compared, so only those files are ranked and read
     /// for their language tags; a copy held once gets the lowest rank, which nothing reads.
+    /// `decided` is what an admin decided, read into each copy ([`WeighedCopy`]) and torrent
+    /// ([`WeighedTorrent`]).
     fn of(
         records: &'a [(String, crate::torrents::TorrentRecord)],
         files: &HashMap<String, &crate::rd_client::TorrentInfo>,
         prefs: &crate::config::QualityPrefs,
+        decided: crate::selection::Decided<'_>,
     ) -> CopyTable<'a> {
         use crate::release::quality_rank;
         use crate::selection::{copy_tags_wrong_audio, served_rank, title_audio_prefs};
@@ -3435,11 +3510,15 @@ impl<'a> CopyTable<'a> {
                 .into_iter()
                 .filter(|title| !copied.contains(title))
                 .collect();
-            let serves = rec.status == OwnedStatus::Verified && files.contains_key(&hash);
+            let serves = rec.status == OwnedStatus::Verified
+                && files.contains_key(&hash)
+                && !decided.open(&hash);
             torrents.push(WeighedTorrent {
                 hash,
                 rec,
                 serves,
+                picked: false,
+                turned_away: false,
                 copies,
                 uncopied,
             });
@@ -3457,13 +3536,22 @@ impl<'a> CopyTable<'a> {
         let mut by_copy = HashMap::new();
         for (copy, held) in holders {
             let (kind, tmdb_id) = copy.kind_and_id();
+            let (decided_id, episode) = copy.tmdb_and_episode();
+            let slot = copy.slot();
             let mut weighed = Vec::new();
             for &(torrent, file) in &held {
+                let hash = &torrents[torrent].hash;
+                let turned_away = decided.refuses(hash, decided_id, episode);
+                let picked = !turned_away && decided.picked(&slot, hash);
+                torrents[torrent].turned_away |= turned_away;
+                torrents[torrent].picked |= picked;
                 if held.len() < 2 {
                     weighed.push(WeighedCopy {
                         torrent,
                         rank: quality_rank(None),
                         dub: false,
+                        turned_away,
+                        picked,
                     });
                     continue;
                 }
@@ -3484,7 +3572,13 @@ impl<'a> CopyTable<'a> {
                 let dub = files
                     .get(&torrents[torrent].hash)
                     .is_some_and(|info| copy_tags_wrong_audio(info, &file.path, audio));
-                weighed.push(WeighedCopy { torrent, rank, dub });
+                weighed.push(WeighedCopy {
+                    torrent,
+                    rank,
+                    dub,
+                    turned_away,
+                    picked,
+                });
             }
             by_copy.insert(copy, weighed);
         }
@@ -3496,8 +3590,9 @@ impl<'a> CopyTable<'a> {
     }
 
     /// Whether a torrent other than `i` that serves, and that `remains` keeps, serves `copy` at
-    /// least as well as `i` does: at the same or a better rank, and not as a dub unless `i` serves
-    /// it as one too.
+    /// least as well as `i` does ([`WeighedCopy::serves_at_least_as_well_as`]): at the same or a
+    /// better rank, and not as a dub unless `i` serves it as one too, with what an admin decided
+    /// read first.
     fn served_as_well_elsewhere(
         &self,
         i: usize,
@@ -3513,8 +3608,7 @@ impl<'a> CopyTable<'a> {
             other.torrent != i
                 && torrent.serves
                 && remains(torrent)
-                && other.rank >= mine.rank
-                && (!other.dub || mine.dub)
+                && other.serves_at_least_as_well_as(mine)
         })
     }
 
@@ -3710,11 +3804,13 @@ pub(crate) fn serving_torrents<'a>(
 /// records ([`Store::try_all_torrents`]), through [`crate::keeping::kept_titles`]. When either read
 /// fails the pass plans nothing, since a title read as kept by no list could lose its only copy.
 /// It plans nothing either when the corrections table cannot be read, since it then cannot tell
-/// which copies the tree serves (below).
+/// which copies the tree serves (below), nor when the turned-away releases, the pick marks or the
+/// pick requests cannot be read ([`crate::selection::DecidedTables::read`], decision 11 of the
+/// releases plan).
 /// Before it deletes, it asks [`needed_torrents`] once more with every planned removal left out,
-/// and keeps any torrent that still holds a needed copy.
+/// and under what an admin decided, and keeps any torrent that still holds a needed copy.
 ///
-/// Only copies the VFS can serve take part ([`plan_dedup`]'s `present`, [`serving_torrents`] over
+/// Only copies the VFS can serve take part ([`plan_dedup`]'s `files`, [`serving_torrents`] over
 /// `hidden_ids` and the files this tick identified, `current`). A copy left only as a hidden or
 /// not-yet-downloaded torrent, or one the tick has no files for (its cached info lists no video
 /// file, or its info lookup failed), is skipped like a `Pending` one — never ranked, removed or
@@ -3777,7 +3873,16 @@ pub(crate) async fn dedup_owned(
         }
     };
     serving.retain(|hash, _| !corrections.unreadable.contains(hash));
-    let present: std::collections::HashSet<String> = serving.keys().cloned().collect();
+    // What an admin decided (rules 18, 25 and 29 of the releases design): a pick keeps its copy,
+    // a turned-away copy makes no other redundant, and an open pick's copy is left to the pick
+    // job. Without them nothing is planned (decision 11 of the releases plan).
+    let decided = match crate::selection::DecidedTables::read(&app.store).await {
+        Ok(decided) => decided,
+        Err(e) => {
+            warn!("dedup: the turned-away releases or the picks could not be read ({e}); nothing is planned this pass");
+            return;
+        }
+    };
     let now = crate::now_unix_secs();
     let (listed, leaving) = crate::keeping::listed_and_leaving(&lists);
     let kept = crate::keeping::kept_titles(
@@ -3792,11 +3897,11 @@ pub(crate) async fn dedup_owned(
     let mut plan = plan_dedup(
         &records,
         &kept,
-        &present,
         &selection,
         &serving,
         &config.acquisition.prefs,
         &corrections,
+        decided.decided(),
     );
     // Don't remove a torrent that holds a title with a FRESHLY-staged copy. The upgrade engine
     // records a staged hash owned BEFORE it repoints the selection and prunes the copies it
@@ -3827,12 +3932,13 @@ pub(crate) async fn dedup_owned(
     // keeps a fault in the order of the marking from deleting the only copy of a kept title. It
     // judges with the planner's own table, so it cannot catch a fault in how copies are compared.
     let planned: std::collections::HashSet<String> = plan.remove.iter().cloned().collect();
-    let needed = needed_torrents(
+    let needed = needed_under(
         &records,
         &kept,
         &planned,
         &serving,
         &config.acquisition.prefs,
+        decided.decided(),
     );
     plan.remove.retain(|h| {
         let keep_it = needed.contains(h);
@@ -5806,6 +5912,7 @@ pub(crate) mod test_support {
 mod tests {
     use super::*;
     use crate::rd_client::Torrent;
+    use crate::selection::fixtures::{decided, undecided, whole};
 
     /// A pass of the account mirror that nothing stops ([`record_mirror_owned`]) over
     /// `current_data`, each listing shown as identified as its title
@@ -8548,11 +8655,11 @@ mod tests {
         plan_dedup(
             records,
             &every_title(records),
-            present,
             &slots_on(selected),
-            &files_of(&listing),
+            &files_in(&listing, present),
             &default_prefs(),
             &Default::default(),
+            undecided(),
         )
     }
 
@@ -8621,6 +8728,16 @@ mod tests {
             .iter()
             .map(|info| (info.hash.to_ascii_lowercase(), info))
             .collect()
+    }
+
+    /// [`files_of`] the torrents of `listing` in `present`, those still in the account.
+    fn files_in<'l>(
+        listing: &'l [crate::rd_client::TorrentInfo],
+        present: &std::collections::HashSet<String>,
+    ) -> HashMap<String, &'l crate::rd_client::TorrentInfo> {
+        let mut files = files_of(listing);
+        files.retain(|hash, _| present.contains(hash));
+        files
     }
 
     /// The default acquisition prefs (`AUDIO_LANGUAGE=original`, resolved per title).
@@ -8759,11 +8876,11 @@ mod tests {
         removed(&plan_dedup(
             records,
             &kept.iter().cloned().collect(),
-            &hset(present),
             &slots_on(&hset(served)),
-            &files_of(&listing),
+            &files_in(&listing, &hset(present)),
             &default_prefs(),
             &Default::default(),
+            undecided(),
         ))
     }
 
@@ -9709,11 +9826,11 @@ mod tests {
             removed(&plan_dedup(
                 &records,
                 &[movie(SKYFALL)].into_iter().collect(),
-                &hset(&["corrected", "sky"]),
                 &[],
                 &files_of(&listing),
                 &default_prefs(),
                 corrections,
+                undecided(),
             ))
         };
         assert_eq!(removed_with(&set_to_nothing), vec!["corrected"]);
@@ -9931,11 +10048,11 @@ mod tests {
             removed(&plan_dedup(
                 &records,
                 &every_title(&records),
-                &hset(&["eng", "rus"]),
                 &[],
                 &files,
                 &default_prefs(),
                 &Default::default(),
+                undecided(),
             ))
         };
         assert!(
@@ -10011,11 +10128,11 @@ mod tests {
             removed(&plan_dedup(
                 &records,
                 &every_title(&records),
-                &hset(&["pack", "single"]),
                 &slots_on(&hset(&["single"])),
                 &files,
                 &default_prefs(),
                 &Default::default(),
+                undecided(),
             ))
         };
         assert!(
@@ -10071,13 +10188,253 @@ mod tests {
         let plan = plan_dedup(
             &records,
             &every_title(&records),
-            &hset(&["eng", "rus1", "rus2"]),
             &[],
             &files,
             &default_prefs(),
             &Default::default(),
+            undecided(),
         );
         assert_eq!(removed(&plan), vec!["rus2"]);
+    }
+
+    // ── what an admin decided: picks and turned-away releases ─────────────────────────────────
+
+    /// The slot `slot` on `hash`.
+    fn slot_on(slot: String, hash: &str) -> (String, crate::store::SelectionEntry) {
+        (
+            slot,
+            crate::store::SelectionEntry {
+                hash: hash.into(),
+                file_path: String::new(),
+            },
+        )
+    }
+
+    /// The hashes `plan_dedup` removes, sorted, with every torrent of `records` in the account,
+    /// `kept` the titles kept, `selection` the slots and `tables` what an admin decided.
+    fn dedup_decided(
+        records: &[(String, crate::torrents::TorrentRecord)],
+        kept: &[crate::keeping::TitleKey],
+        selection: &[(String, crate::store::SelectionEntry)],
+        tables: &crate::selection::DecidedTables,
+    ) -> Vec<String> {
+        let listing = listing_of(records);
+        removed(&plan_dedup(
+            records,
+            &kept.iter().cloned().collect(),
+            selection,
+            &files_of(&listing),
+            &default_prefs(),
+            &Default::default(),
+            tables.decided(),
+        ))
+    }
+
+    /// Decision 20 of the releases plan: a live mark makes its copy the best for its slot, so a
+    /// better copy of the film is the one removed, unless it holds another kept title.
+    #[test]
+    fn a_picked_copy_is_kept_over_a_better_one() {
+        let records = recs(vec![
+            (
+                "pick",
+                films(Origin::Fetched, &[(SKYFALL, qs(1080, 3_000, 1))]),
+            ),
+            (
+                "better",
+                films(Origin::AddedDirectly, &[(SKYFALL, qs(2160, 8_000, 1))]),
+            ),
+        ]);
+        let slots = [slot_on(crate::store::movie_slot(SKYFALL), "pick")];
+        let kept = [movie(SKYFALL)];
+        let none = crate::selection::DecidedTables::default();
+        assert_eq!(dedup_decided(&records, &kept, &slots, &none), ["pick"]);
+        let picked = decided(
+            vec![],
+            vec![(crate::store::movie_slot(SKYFALL), "pick")],
+            &[],
+        );
+        assert_eq!(dedup_decided(&records, &kept, &slots, &picked), ["better"]);
+
+        // A better copy that also holds another kept film stays for it.
+        let records = recs(vec![
+            (
+                "pick",
+                films(Origin::Fetched, &[(SKYFALL, qs(1080, 3_000, 1))]),
+            ),
+            (
+                "set",
+                films(
+                    Origin::AddedDirectly,
+                    &[(SKYFALL, qs(2160, 8_000, 1)), (QUANTUM, qs(2160, 8_000, 1))],
+                ),
+            ),
+        ]);
+        assert!(
+            dedup_decided(&records, &[movie(SKYFALL), movie(QUANTUM)], &slots, &picked).is_empty()
+        );
+        assert_eq!(dedup_decided(&records, &kept, &slots, &picked), ["set"]);
+    }
+
+    /// Decision 20: a copy of an open pick is left alone. It is not removed, and it does not make
+    /// the copy it is to replace redundant before the pick job swaps it in.
+    #[test]
+    fn a_copy_of_an_open_pick_is_never_removed() {
+        let none = crate::selection::DecidedTables::default();
+        for (open_quality, other_quality) in [
+            (qs(720, 3_000, 1), qs(1080, 3_000, 1)),
+            (qs(2160, 8_000, 1), qs(1080, 3_000, 1)),
+        ] {
+            let records = recs(vec![
+                (
+                    "open",
+                    films(Origin::Fetched, &[(SKYFALL, open_quality.clone())]),
+                ),
+                (
+                    "other",
+                    films(Origin::AddedDirectly, &[(SKYFALL, other_quality)]),
+                ),
+            ]);
+            let kept = [movie(SKYFALL)];
+            assert_eq!(
+                dedup_decided(&records, &kept, &[], &none).len(),
+                1,
+                "{open_quality:?}: one goes without the pick"
+            );
+            let open = decided(vec![], vec![], &["open"]);
+            assert!(
+                dedup_decided(&records, &kept, &[], &open).is_empty(),
+                "{open_quality:?}"
+            );
+        }
+    }
+
+    /// Rule 29: a copy turned away for a film serves it worse than any other copy, so it never
+    /// makes another copy redundant, whatever its quality, and once no slot names it any other
+    /// copy makes it redundant.
+    #[test]
+    fn a_turned_away_copy_makes_no_other_copy_redundant() {
+        let records = recs(vec![
+            (
+                "uhd",
+                films(Origin::Fetched, &[(SKYFALL, qs(2160, 8_000, 1))]),
+            ),
+            (
+                "low",
+                films(Origin::AddedDirectly, &[(SKYFALL, qs(720, 3_000, 1))]),
+            ),
+        ]);
+        let kept = [movie(SKYFALL)];
+        let none = crate::selection::DecidedTables::default();
+        assert_eq!(dedup_decided(&records, &kept, &[], &none), ["low"]);
+        let turned = decided(vec![whole("uhd")], vec![], &[]);
+        assert_eq!(dedup_decided(&records, &kept, &[], &turned), ["uhd"]);
+        let both = decided(vec![whole("uhd"), whole("low")], vec![], &[]);
+        assert!(dedup_decided(&records, &kept, &[], &both).is_empty());
+    }
+
+    /// Rule 25: a copy marked bad stays while it fills a slot: while it is the only copy, while
+    /// its replacement is still being checked, and while the slot still names it after the
+    /// replacement passed. Once the slot moves to the replacement, it goes.
+    #[test]
+    fn a_copy_marked_bad_stays_until_a_replacement_serves_its_slot() {
+        let bad = films(Origin::Fetched, &[(SKYFALL, qs(2160, 8_000, 1))]);
+        let new = films(Origin::Fetched, &[(SKYFALL, qs(1080, 3_000, 1))]);
+        let kept = [movie(SKYFALL)];
+        let turned = decided(vec![whole("bad")], vec![], &[]);
+        let on_bad = [slot_on(crate::store::movie_slot(SKYFALL), "bad")];
+        let on_new = [slot_on(crate::store::movie_slot(SKYFALL), "new")];
+
+        let alone = recs(vec![("bad", bad.clone())]);
+        assert!(dedup_decided(&alone, &kept, &on_bad, &turned).is_empty());
+
+        let checking = recs(vec![
+            ("bad", bad.clone()),
+            (
+                "new",
+                crate::torrents::TorrentRecord {
+                    status: OwnedStatus::Pending,
+                    ..new.clone()
+                },
+            ),
+        ]);
+        assert!(dedup_decided(&checking, &kept, &on_bad, &turned).is_empty());
+
+        let passed = recs(vec![("bad", bad), ("new", new)]);
+        assert!(
+            dedup_decided(&passed, &kept, &on_bad, &turned).is_empty(),
+            "it still fills its slot"
+        );
+        assert_eq!(dedup_decided(&passed, &kept, &on_new, &turned), ["bad"]);
+    }
+
+    /// Rule 25: a pack turned away for one episode stays while it is the only copy of another
+    /// kept episode, and the single of the episode it is turned away for is not redundant.
+    #[test]
+    fn a_pack_bad_for_one_episode_stays_while_it_is_the_only_copy_of_another_kept_episode() {
+        use crate::scraper::MediaKind;
+        let records = recs(vec![
+            (
+                "pack",
+                qrec(
+                    MediaKind::Series,
+                    7,
+                    eps(1, 1, 2),
+                    Some(qs(2160, 8_000, 1)),
+                    Origin::Fetched,
+                ),
+            ),
+            (
+                "single",
+                qrec(
+                    MediaKind::Series,
+                    7,
+                    vec![(1, 1)],
+                    Some(qs(720, 3_000, 1)),
+                    Origin::Fetched,
+                ),
+            ),
+        ]);
+        let kept = [(MediaType::Show, 7)];
+        let none = crate::selection::DecidedTables::default();
+        assert_eq!(dedup_decided(&records, &kept, &[], &none), ["single"]);
+        let turned = decided(
+            vec![crate::turned_away::fixtures::row(
+                "pack",
+                crate::turned_away::fixtures::episode(7, 1, 1),
+                vec![],
+                1,
+            )],
+            vec![],
+            &[],
+        );
+        assert!(dedup_decided(&records, &kept, &[], &turned).is_empty());
+    }
+
+    /// Rule 30's other half: a set turned away for everything stays while another kept title
+    /// needs it, and goes once none does.
+    #[test]
+    fn a_set_turned_away_stays_while_another_kept_title_needs_it() {
+        let records = recs(vec![
+            (
+                "set",
+                films(
+                    Origin::AddedDirectly,
+                    &[(SKYFALL, qs(2160, 8_000, 1)), (QUANTUM, qs(2160, 8_000, 1))],
+                ),
+            ),
+            (
+                "sky",
+                films(Origin::Fetched, &[(SKYFALL, qs(720, 3_000, 1))]),
+            ),
+        ]);
+        let turned = decided(vec![whole("set")], vec![], &[]);
+        assert!(
+            dedup_decided(&records, &[movie(SKYFALL), movie(QUANTUM)], &[], &turned).is_empty()
+        );
+        assert_eq!(
+            dedup_decided(&records, &[movie(SKYFALL)], &[], &turned),
+            ["set"]
+        );
     }
 
     #[test]
@@ -17220,6 +17577,77 @@ mod dedup_owned_tests {
             logs.contains("dedup: the corrections could not be read"),
             "{logs}"
         );
+    }
+
+    /// Decision 11 of the releases plan: a dedup pass that cannot read the turned-away releases,
+    /// the marks or the pick requests removes nothing, and says so at warn.
+    #[tokio::test]
+    async fn dedup_removes_nothing_while_a_decided_table_cannot_be_read() {
+        for table in ["turned_away", "slot_picks", "pick_requests"] {
+            let (store, deleted, torrents, provider) = fixture().await;
+            store.make_json_table_unreadable(table);
+            let app = build_app(store.clone(), provider, true).await;
+            let ((), logs) = crate::test_log::capture_async(
+                tracing::Level::WARN,
+                dedup_owned(
+                    &app,
+                    &app.config.get(),
+                    &torrents,
+                    &std::collections::HashSet::new(),
+                    &servable(&torrents),
+                    app.config.get().dedup_remove_duplicates,
+                ),
+            )
+            .await;
+            assert!(
+                deleted.lock().unwrap().is_empty(),
+                "{table}: nothing deleted"
+            );
+            assert!(store.get_owned("worse".into()).await.is_some(), "{table}");
+            assert!(
+                logs.contains("dedup: the turned-away releases or the picks could not be read"),
+                "{table}: {logs}"
+            );
+        }
+    }
+
+    /// Rule 18 through the store: the copy a live mark names is kept, and the better copy of the
+    /// film is the one deleted.
+    #[tokio::test]
+    async fn dedup_keeps_the_picked_copy_and_deletes_the_better_one() {
+        let (store, deleted, torrents, provider) = fixture().await;
+        store
+            .put_selection(
+                movie_slot(27205),
+                SelectionEntry {
+                    hash: "worse".into(),
+                    file_path: "m.mkv".into(),
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .put_slot_picks(vec![(
+                movie_slot(27205),
+                crate::picking::SlotPick {
+                    passed_over: vec!["better".into()],
+                    ..crate::selection::fixtures::mark("worse")
+                },
+            )])
+            .await
+            .unwrap();
+        let app = build_app(store.clone(), provider, true).await;
+        dedup_owned(
+            &app,
+            &app.config.get(),
+            &torrents,
+            &std::collections::HashSet::new(),
+            &servable(&torrents),
+            app.config.get().dedup_remove_duplicates,
+        )
+        .await;
+        assert_eq!(*deleted.lock().unwrap(), vec!["t_better".to_string()]);
+        assert!(store.get_owned("worse".into()).await.is_some());
     }
 
     /// A correction that lands while dedup deletes: dedup plans to remove two worse copies of a

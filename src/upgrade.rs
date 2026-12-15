@@ -4262,6 +4262,18 @@ async fn upgrade_show_episodes_and_packs(
         // the file the slot names (`slot_copy`), each as dedup and the selection repoint rank it.
         // Otherwise a candidate that beats only this singleton — any known one, when the singleton
         // is unknown — would move the slot off a better copy.
+        // A copy turned away for the episode sets no bar (rule 24 of the releases design): the
+        // slot it serves counts as missing. When the singleton is turned away and no other copy
+        // serves the slot, the episode monitor fetches the episode as a missing one, as a film
+        // whose every copy is turned away is fetched by the reconcile job.
+        let Ok(away) = turned_away(app).await else {
+            return ShowEpisodePass {
+                deferred: true,
+                adopted: tick.adopted,
+                ..Default::default()
+            };
+        };
+        let refused = |h: &str| away.refuses(h, MediaKind::Series, tmdb_id, &[(season, episode)]);
         let served_other: Option<(String, String)> = app
             .store
             .get_selection(crate::store::episode_slot(tmdb_id, season, episode))
@@ -4273,17 +4285,41 @@ async fn upgrade_show_episodes_and_packs(
                     .chain(tick.adopted.iter().map(|(h, _)| h))
                     .find(|h| h.eq_ignore_ascii_case(&sel.hash))
                     .map(|h| (h.clone(), sel.file_path))
-            });
+            })
+            .filter(|(other, _)| !refused(other));
+        let singleton_refused = refused(hash);
+        if singleton_refused && served_other.is_none() {
+            debug!(
+                "upgrade: tmdb {} s{}e{} is served only by a copy turned away for it; the episode monitor fetches it",
+                tmdb_id, season, episode
+            );
+            continue;
+        }
         let mut baseline = Vec::with_capacity(2);
-        if let Some(copy) = episode_copy(app, hash, tmdb_id, (season, episode)).await {
-            baseline.push(copy.quality);
+        if !singleton_refused {
+            if let Some(copy) = episode_copy(app, hash, tmdb_id, (season, episode)).await {
+                baseline.push(copy.quality);
+            }
         }
         if let Some((other, path)) = &served_other {
             if let Some(copy) = slot_copy(app, other, tmdb_id, path).await {
                 baseline.push(copy.quality);
             }
         }
-        let q = if served_other.is_some() {
+        let q = if singleton_refused {
+            // The turned-away singleton sets no bar, so the copy the slot names must. When it
+            // cannot be read as a copy of the show, nothing sets one, and the episode is left to
+            // the episode monitor as one no other copy serves.
+            let Some(bar) = best_quality(&app.config.acquisition.prefs, baseline.iter().cloned())
+            else {
+                debug!(
+                    "upgrade: tmdb {} s{}e{} has no bar: its singleton is turned away for it and the copy its slot names cannot be read",
+                    tmdb_id, season, episode
+                );
+                continue;
+            };
+            bar
+        } else if served_other.is_some() {
             best_quality(&app.config.acquisition.prefs, baseline.iter().cloned()).unwrap_or(q)
         } else {
             q
@@ -16325,6 +16361,142 @@ mod tests {
                 "{single:?}: a candidate better than the served pack is adopted"
             );
         }
+    }
+
+    /// Rule 24 of the releases design in phase (a): a copy turned away for the episode it serves
+    /// sets no bar. The better pack serving (1, 1) is turned away for it, so the 1080p WEB single
+    /// that beats only the 720p singleton is adopted and takes the slot.
+    #[tokio::test]
+    async fn a_slot_served_by_a_copy_turned_away_for_it_sets_no_bar_for_an_episode() {
+        let mut h = show_harness_singleton_720_ep().await;
+        let pack = "pk".to_string();
+        h.app
+            .store
+            .put_owned(
+                pack.clone(),
+                TitleCopy {
+                    provides: vec![(1, 1), (1, 2)],
+                    ..ep_record(1, 1, q1080_bluray())
+                },
+            )
+            .await
+            .unwrap();
+        h.app
+            .store
+            .put_selection(
+                crate::store::episode_slot(h.tmdb, 1, 1),
+                SelectionEntry {
+                    hash: pack.clone(),
+                    file_path: "S.S01E01.1080p.BluRay.mkv".into(),
+                },
+            )
+            .await
+            .unwrap();
+        turn_away(
+            &h.app.store,
+            &pack,
+            crate::turned_away::fixtures::episode(h.tmdb, 1, 1),
+        )
+        .await;
+        h.group_hashes = vec![h.old_720_hash.clone(), pack.clone()];
+        let pass = upgrade_show_episodes_and_packs(
+            &UpgradePass::new(&h.app),
+            h.tmdb,
+            &h.group_hashes,
+            Duration::from_secs(0),
+        )
+        .await;
+        assert!(!pass.deferred);
+        assert_eq!(*h.added.lock().unwrap(), [h.cand_1080_hash.clone()]);
+        assert_eq!(
+            h.app
+                .store
+                .get_selection(crate::store::episode_slot(h.tmdb, 1, 1))
+                .await
+                .unwrap()
+                .hash,
+            h.cand_1080_hash,
+            "the slot moves off the copy turned away for it"
+        );
+    }
+
+    /// Rule 24 in phase (a): a singleton turned away for its episode, which no other copy serves,
+    /// sets no bar and is not upgraded either. The episode counts as missing, and the episode
+    /// monitor fetches it, as the reconcile job fetches a film whose every copy is turned away.
+    #[tokio::test]
+    async fn an_episode_only_a_turned_away_singleton_serves_is_left_to_the_episode_monitor() {
+        let h = show_harness_singleton_720_ep().await;
+        turn_away(
+            &h.app.store,
+            &h.old_720_hash,
+            crate::turned_away::fixtures::episode(h.tmdb, 1, 1),
+        )
+        .await;
+        let pass = upgrade_show_episodes_and_packs(
+            &UpgradePass::new(&h.app),
+            h.tmdb,
+            &h.group_hashes,
+            Duration::from_secs(0),
+        )
+        .await;
+        assert!(!pass.deferred);
+        assert!(h.added.lock().unwrap().is_empty(), "nothing staged");
+        assert_eq!(
+            h.app
+                .store
+                .get_selection(crate::store::episode_slot(h.tmdb, 1, 1))
+                .await
+                .unwrap()
+                .hash,
+            h.old_720_hash
+        );
+    }
+
+    /// Rule 24 in phase (a): when the singleton is turned away for its episode and the copy the
+    /// slot names cannot be read as a copy of the show, nothing sets a bar, so the episode is left
+    /// to the episode monitor. An unknown bar would let any known candidate move the slot off a
+    /// copy that may well be better.
+    #[tokio::test]
+    async fn a_turned_away_singleton_beside_a_slot_copy_that_cannot_be_read_sets_no_bar() {
+        let mut h = show_harness_singleton_720_ep().await;
+        let unread = "gone".to_string();
+        h.app
+            .store
+            .put_selection(
+                crate::store::episode_slot(h.tmdb, 1, 1),
+                SelectionEntry {
+                    hash: unread.clone(),
+                    file_path: "S.S01E01.2160p.REMUX.mkv".into(),
+                },
+            )
+            .await
+            .unwrap();
+        turn_away(
+            &h.app.store,
+            &h.old_720_hash,
+            crate::turned_away::fixtures::episode(h.tmdb, 1, 1),
+        )
+        .await;
+        h.group_hashes = vec![h.old_720_hash.clone(), unread.clone()];
+        let pass = upgrade_show_episodes_and_packs(
+            &UpgradePass::new(&h.app),
+            h.tmdb,
+            &h.group_hashes,
+            Duration::from_secs(0),
+        )
+        .await;
+        assert!(!pass.deferred);
+        assert!(h.added.lock().unwrap().is_empty(), "nothing staged");
+        assert_eq!(
+            h.app
+                .store
+                .get_selection(crate::store::episode_slot(h.tmdb, 1, 1))
+                .await
+                .unwrap()
+                .hash,
+            unread,
+            "the slot stays where it is"
+        );
     }
 
     /// A pack with NO recorded quality serving an episode is the lowest quality too: phase (a2)

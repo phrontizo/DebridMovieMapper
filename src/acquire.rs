@@ -1950,7 +1950,8 @@ impl AcquisitionEngine {
     /// supplies the episodes they name, and none its name gives (rule 16 of the re-match design).
     /// A copy takes the slot of a film or an episode its release is turned away for (rule 29 of
     /// the releases design) only when the slot is empty or already names it, never one another
-    /// copy holds (ruling 9).
+    /// copy holds (ruling 9). An episode's slot held by a copy turned away for that episode goes to
+    /// this copy whatever their quality (rule 25).
     async fn record_verified(
         &self,
         hash: &str,
@@ -2134,6 +2135,19 @@ impl AcquisitionEngine {
                             // (`selection::episode_slot_quality`: a file its record does not place
                             // on the show at the copy's), and this pack's at the quality the settle
                             // wrote. With no quality on either side nothing is provable → keep.
+                            // A holder turned away for the episode ranks below any copy that is
+                            // not (rule 25 of the releases design), so this copy takes the slot
+                            // whatever their quality.
+                            Some(_)
+                                if turned_away.refuses(
+                                    &existing.hash,
+                                    MediaKind::Series,
+                                    id,
+                                    &[(*s, *e)],
+                                ) =>
+                            {
+                                true
+                            }
                             Some(old) => {
                                 let old_quality = crate::selection::episode_slot_quality(
                                     &old,
@@ -12168,6 +12182,110 @@ mod tests {
         }
     }
 
+    /// A 2160p pack `hpack` of (1, 1) and (1, 2) holds the slot of (1, 1), turned away for that
+    /// episode when `turned`, and a 1080p single `hsingle` fetched for (1, 1) is settled. Returns
+    /// the hash the slot of (1, 1) names after.
+    async fn a_single_settled_beside_a_pack_serving_its_slot(turned: bool) -> String {
+        let st = store();
+        let q = |resolution: u16, source_tier: i64| {
+            Some(crate::release::QualitySummary {
+                cached: true,
+                source_tier,
+                resolution,
+                score: 1,
+                unverified: false,
+            })
+        };
+        st.put_owned(
+            "hpack".into(),
+            TitleCopy {
+                request: series_req_for(1),
+                origin: Origin::Fetched,
+                added_at: 1,
+                status: OwnedStatus::Verified,
+                provides: vec![(1, 1), (1, 2)],
+                quality: q(2160, 8_000),
+            },
+        )
+        .await
+        .unwrap();
+        st.put_selection(
+            crate::store::episode_slot(27205, 1, 1),
+            crate::store::SelectionEntry {
+                hash: "hpack".into(),
+                file_path: "Pack/Show.S01E01.2160p.REMUX.mkv".into(),
+            },
+        )
+        .await
+        .unwrap();
+        if turned {
+            turn_away(&st, "hpack", episode_of_27205(1)).await;
+        }
+        st.put_owned(
+            "hsingle".into(),
+            TitleCopy {
+                request: series_req_for(1),
+                origin: Origin::Fetched,
+                added_at: now_secs(),
+                status: OwnedStatus::Pending,
+                provides: vec![(1, 1)],
+                quality: q(1080, 3_000),
+            },
+        )
+        .await
+        .unwrap();
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            torrent_info: Some(TI {
+                id: "tid_hsingle".into(),
+                hash: "hsingle".into(),
+                status: "downloaded".into(),
+                files: vec![TorrentFile {
+                    id: 0,
+                    path: "Show.S01E01.1080p.WEB.mkv".into(),
+                    bytes: 1_000_000_000,
+                    selected: 1,
+                }],
+                links: vec!["https://cdn/e01".into()],
+                ..Default::default()
+            }),
+            resolved_url: Some("https://cdn/e01".into()),
+            ..Default::default()
+        });
+        let eng = engine(
+            provider,
+            Arc::new(MockScraper::default()),
+            Arc::new(OkValidator(true)),
+            Arc::new(CannedProber(Ok(vec![]))),
+            st.clone(),
+        );
+        eng.observe(&[torrent("tid_hsingle", "hsingle", "downloaded", 100.0)])
+            .await;
+        assert_eq!(
+            st.get_owned("hsingle".into()).await.unwrap().status,
+            OwnedStatus::Verified,
+            "settled"
+        );
+        st.get_selection(crate::store::episode_slot(27205, 1, 1))
+            .await
+            .unwrap()
+            .hash
+    }
+
+    /// Rule 25 at `observe`'s slot gate: a copy turned away for a slot ranks below any copy that
+    /// is not, so a single settled to replace a pack turned away for its episode takes the slot,
+    /// though the pack is 2160p and the single 1080p. Without the row the better pack keeps it.
+    #[tokio::test]
+    async fn a_replacement_takes_an_episode_slot_from_a_turned_away_pack() {
+        assert_eq!(
+            a_single_settled_beside_a_pack_serving_its_slot(false).await,
+            "hpack"
+        );
+        assert_eq!(
+            a_single_settled_beside_a_pack_serving_its_slot(true).await,
+            "hsingle"
+        );
+    }
+
     /// The three states of a slot before a copy turned away for it is settled: empty, naming the
     /// copy itself (at a stale path), or naming another copy.
     const SLOT_BEFORE: [Option<&str>; 3] = [None, Some("self"), Some("other")];
@@ -15448,6 +15566,7 @@ mod tests {
                 allow_resolution_downgrade: false,
             },
             &prefs(),
+            crate::selection::DecidedTables::default().decided(),
         );
         assert!(plan.is_empty(), "{plan:?}");
     }
@@ -15757,6 +15876,7 @@ mod tests {
                 allow_resolution_downgrade: false,
             },
             &prefs(),
+            crate::selection::DecidedTables::default().decided(),
         );
         (st, plan)
     }

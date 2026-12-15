@@ -67,14 +67,25 @@ When the corrections table cannot be read at all, the search is not made, so no 
 `acquire`, every upgrade staging site, `observe`'s slot writes and the account move read the table (`Store::try_turned_away`) once per call, pass or run; a pack correction or consolidation refuses a pack turned away for any episode of its season.
 A copy turned away for its slot counts as missing: the reconcile job and the episode monitor fetch a replacement, `acquire` does not answer `Acquired` with it, and the upgrade engine takes no bar from it.
 Until the replacement passes, the copy may still serve the slot: `observe` writes a copy it passes into the slot of a film or an episode it is turned away for when the slot is empty or already names it, and never over another copy (ruling 9).
+A copy turned away for a slot ranks below every copy that is not, whatever their quality.
+So `observe` writes a replacement it passes over an episode slot such a copy holds, the selection repoint moves a slot off it to any other copy and never onto it, and dedup counts it as serving its film or episode worse than any other copy.
+Dedup removes it only once no slot names it and no kept title or episode needs it, so a pack turned away for one episode stays while it holds the only copy of another (rule 25).
+The upgrade engine's single-episode phase takes no bar from a copy turned away for the episode, and leaves an episode served only by such a copy to the episode monitor.
 A row that does not decode refuses its hash for everything.
 A read that fails as a whole fetches and stages nothing: `acquire` answers `TemporarilyUnavailable`, the upgrade pass defers the title, the planners plan no fetch, `observe` leaves its copies waiting and the move handles nothing that run.
+The selection repoint and dedup move and remove nothing that tick.
 A copy whose release has corrections is checked by them: a file they place on the title being checked is the one checked, its title check answers that it matches without reading its name, and its probe runs as for any copy.
 When no file is placed on that title, the check by name passes over every file a correction places elsewhere.
 A corrected file that is listed but not selected is selected first, and the copy waits a tick; it is never judged by a name meanwhile.
 So a corrected copy that comes back for a check, after a lapse and a re-add or after an account move, is not deleted as the wrong title, and a corrected film's release is never set aside as a set by the names of its files.
 The upgrade engine chooses files the same way (ruling 8): the film it stages is checked on the file the corrections place on it, else on the file a fetch checks by its name, and a staged pack's episodes come from the corrections before the names, at the per-episode phases, pack correction and consolidation, so its slots name the files as corrected.
 Consolidation's check that no file of the pack plays below an owned copy reads the files as corrected too, and a staged film release with any correction is not set aside as a set by its files' names, as at the fetch.
+
+**Picks** (rules 18 and 20 of the releases design): a pick's mark on a slot is live while the slot names the picked hash (`Store::try_live_slot_picks`).
+The selection repoint never moves a slot a live mark holds, and dedup counts the marked copy as serving its film or episode better than any other, so it never removes it and removes a better copy that only duplicates it.
+A mark on a copy since turned away for its slot holds nothing.
+A copy of a pick still open, requested and not failed, is left alone: the repoint gives it no slot and keeps a slot it serves, and dedup neither removes it nor lets it make another copy redundant, until the pick job swaps it in.
+When the marks or the pick requests cannot be read, the repoint and dedup move and remove nothing that tick.
 
 **Selection inversion:** "which release represents this title/episode" is a persisted `selection` table (slot → `{hash, file_path}`) that `vfs::build` consults on every scan; a slot with no managed selection keeps the pre-SP3 behaviour (for a movie, the streamable torrent that holds the most bytes of it, where a torrent of several titles counts with the film's file and a torrent of one title with its whole size; every distinct file name of an unmanaged show episode, which under canonical episode names is one file per episode).
 
@@ -123,6 +134,7 @@ A torrent added directly that holds a file DMM could not place is never removed 
 Nor is a torrent whose files DMM has not read (rule 25).
 A copy of a release whose corrections row does not decode is left out of dedup altogether, as a copy repair hides is: the tree does not serve it, so it makes no other copy redundant and is not removed (ruling 10 of the re-match plan).
 The selection repoint does not move a slot onto such a copy either.
+A pick or a turned-away release changes how dedup compares copies (rules 18 and 25 of the releases design, under "Turned-away releases" and "Picks" above).
 A set DMM could not split is protected too, and the list rule never removes it either (ruling 23 of the plan, `docs/design/watchlists.md`): a torrent added directly that DMM reads as one film, with another video of 700 MB or more beside the film or beside nothing whose name is not the film's own title and year.
 Dedup removes nothing before first-start setup is finished, on a suspect listing, while the library is being read, or while `DEDUP_REMOVE_DUPLICATES` is off.
 
