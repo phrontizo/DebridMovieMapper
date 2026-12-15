@@ -30,3 +30,12 @@ A copy whose resolution is **above** the ceiling is never unknown (whatever its 
 `QualitySummary::label` gives the short text the UI shows: a resolution (`4K` from 2160, `1080p`, `720p`, otherwise `SD`) followed by a source tier (`Remux` from 8000, `BluRay` from 6000, `WEB` from 3000, `HDTV` from 1000), such as `1080p BluRay`.
 A part that is not known is left out, and a summary with neither is `Unknown quality`.
 `Holds` says what a release holds of the title it was searched for, for the release list and a pick (`picking.md`): `Film`, `ThisEpisode`, `Season(n)`, `Seasons(first, last)`, which cannot be picked, or `Unknown`.
+`holds_of` reads it from a search result: `Film` when no episode was searched; otherwise `Seasons` when the torrent's name (the first line of the description) names several seasons (`vfs::season_span`: `Show.S01-S04`, `Seasons 1 to 4`, `Show.S01.S02`), `ThisEpisode` for a single episode (`upgrade::is_single_episode_stream`), `Season(n)` for a pack (`upgrade::is_pack_stream`) whose season token is `n` and whose name carries no episode code (`vfs::parse_se_all`), and `Unknown` for anything else.
+A range or a handful of episodes (`S01E01-E05`, `S01E01E02`) is `Unknown`: it is no whole season, and its name does not say which episodes of the season it lacks.
+`ReleaseInfo::name` is the release's name as the release list shows it: the first line of the description, which is Torrentio's name of the release; when the description has none, the name of the file the result plays (`behaviorHints.filename`); and otherwise empty.
+The result's own `name` is the addon's label (`Torrentio\n4k`), which names no release, so it is never used.
+`score_parts` takes `score` apart for the release list's "How it scored" (`releases.md`).
+It gives the terms that apply, in the order `score` adds them, each with its points: `Ready`, `Resolution`, `WrongAudio`, `Source` (a tagged source), `Hevc` and `Hdr` (when the preferences ask for them), `Container` (one the probe can read), `Seeders` and `Size` (when the result gives them; the size's points are negative for a sample or an absurd size).
+The points sum to `score` for every release and preference (`the_parts_add_up_to_the_score`).
+A release `score` drops gives its `HardFilter` in place of the parts: `Cam`, `AboveMaxResolution(height)` or `NotReadyNoSeeders`, checked in `score`'s order.
+`score` itself is unchanged.

@@ -58,6 +58,11 @@ pub enum AppError {
         "the runs in flight did not end in time, so the move was not made and nothing changed"
     )]
     LibraryBusy,
+
+    /// A search of a show's releases (`releases::search`) named no episode. A show's releases are
+    /// searched one episode at a time, so nothing was searched.
+    #[error("a show's releases are searched one episode at a time, and no episode was named")]
+    NoEpisode,
 }
 
 /// Why a connection test failed (`Connections::test_debrid`, `Connections::test_tmdb`,
