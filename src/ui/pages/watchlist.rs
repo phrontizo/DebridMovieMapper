@@ -7,6 +7,7 @@
 //! right, and a change that succeeds redirects to the form's `back` when `safe_back` accepts it,
 //! with what the change did beside it, which the page there says ([`list_notice`]).
 
+use super::search::at_card;
 use super::users::is_user_id;
 use super::{form_error, message, user_error_message};
 use crate::error::AppError;
@@ -32,6 +33,7 @@ use crate::watchlist::{
 use dav_server::body::Body;
 use hyper::{Request, Response, StatusCode};
 use maud::{html, Markup};
+use std::borrow::Cow;
 use tracing::{info, warn};
 
 /// The page.
@@ -268,7 +270,7 @@ where
     };
     let malformed = || {
         let (back, to) = way_back(&form);
-        form_error(FormError::Malformed, Some(&ctx.user), back, to)
+        form_error(FormError::Malformed, Some(&ctx.user), &back, to)
     };
     let Some((media_type, tmdb_id)) = form.title() else {
         return malformed();
@@ -344,8 +346,10 @@ where
             // a card's id, so a change made from a card lands on it; what the page there says
             // travels beside it, and names only the title, what was done, and whose list.
             let back = safe_back(form.get("back"), WATCHLIST);
+            // With no notice, a way back to the Search page at a card says so with a field of
+            // its own, so that the page there does not focus its box (`search::at_card`).
             let Some(did) = did else {
-                return redirect(&with_fields(back, &NOTICE_FIELDS, &[]));
+                return redirect(&at_card(&with_fields(back, &NOTICE_FIELDS, &[])));
             };
             let mut fields = vec![("did", did.code()), ("title", value.as_str())];
             if user.id != ctx.user.id {
@@ -360,11 +364,12 @@ where
 /// The link a refused list form offers, whether it could not be read or the change was refused:
 /// back to the page the form came from, which its `back` names when [`safe_back`] takes it, as
 /// it does for the redirect after a change that was made, else to the watchlist. So a refusal
-/// under a filter leads back to that filter.
-fn way_back(form: &Form) -> (&str, &'static str) {
+/// under a filter leads back to that filter, and one from the Search page at a card leads back
+/// there with the field that keeps the page's box unfocused (`search::at_card`).
+fn way_back(form: &Form) -> (Cow<'_, str>, &'static str) {
     match safe_back(form.get("back"), "") {
-        "" => (WATCHLIST, TO_WATCHLIST),
-        back => (back, "Back to the page you came from."),
+        "" => (Cow::Borrowed(WATCHLIST), TO_WATCHLIST),
+        back => (at_card(back), "Back to the page you came from."),
     }
 }
 
@@ -393,7 +398,7 @@ enum Refused {
 }
 
 /// The page that says why a list change was not made, with the link [`way_back`] gives.
-fn refused(ctx: &Ctx, why: Refused, (back, to): (&str, &str)) -> Response<Body> {
+fn refused(ctx: &Ctx, why: Refused, (back, to): (Cow<'_, str>, &str)) -> Response<Body> {
     let (status, heading, text) = match why {
         Refused::NotYours => (
             StatusCode::FORBIDDEN,
@@ -427,7 +432,7 @@ fn refused(ctx: &Ctx, why: Refused, (back, to): (&str, &str)) -> Response<Body> 
         status,
         Some(&ctx.user),
         heading,
-        html! { (text) " " a href=(back) { (to) } },
+        html! { (text) " " a href=(&*back) { (to) } },
     )
 }
 
@@ -1688,6 +1693,75 @@ mod tests {
         assert_eq!(location(&resp), "/ui/library");
         let entries = f.store.all_list_entries().await;
         assert!(f.entry_of(&entries, &f.sam, 1).unwrap().keep_forever);
+    }
+
+    /// A way back to the Search page that keeps a card's fragment and carries no notice says so
+    /// with `card=1`, which the page reads to leave its box unfocused, so that the browser lands
+    /// on the card: the redirect of a change that says nothing of itself, here a keep whose lists
+    /// could not be read first. A way back to another page is left as it was.
+    #[tokio::test]
+    async fn a_change_with_no_notice_back_to_a_search_at_a_card_says_it_points_at_the_card() {
+        let f = fixture().await;
+        known(&f.store, MediaType::Movie, 1, "Alpha", None, None).await;
+        list(&f.store, &f.sam, MediaType::Movie, 1, false).await;
+        f.store
+            .put_undecodable_list_row(crate::store::ListTable::Left);
+        for (back, to) in [
+            (
+                "/ui/search?q=alpha%26pages=2%23card-m-1",
+                "/ui/search?q=alpha&pages=2&card=1#card-m-1",
+            ),
+            (
+                "/ui/search?q=alpha%23card-m-1",
+                "/ui/search?q=alpha&card=1#card-m-1",
+            ),
+            ("/ui/search?q=alpha", "/ui/search?q=alpha"),
+            ("/ui/library%23card-m-1", "/ui/library#card-m-1"),
+        ] {
+            let resp = f
+                .post(
+                    "/ui/list/keep",
+                    &format!("media_type=m&tmdb_id=1&keep=1&back={back}"),
+                )
+                .await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{back}");
+            assert_eq!(location(&resp), to, "{back}");
+        }
+    }
+
+    /// The link of a refused list change, or of a list form that cannot be read, back to the
+    /// Search page at a card carries `card=1`, so the page leaves its box unfocused and the
+    /// browser lands on the card. A link back to another page is left as it was.
+    #[tokio::test]
+    async fn a_refused_change_back_to_a_search_at_a_card_says_it_points_at_the_card() {
+        let f = fixture().await;
+        known(&f.store, MediaType::Movie, 1, "Alpha", None, None).await;
+        let ann = person(&f.store, "Ann", Role::User).await;
+        let link = |to: &str| format!(r#"<a href="{to}">Back to the page you came from.</a>"#);
+        for (form, status) in [
+            // `keep` missing: the form cannot be read.
+            ("media_type=m&tmdb_id=1", StatusCode::BAD_REQUEST),
+            // Another user's list, named by someone who is not an admin.
+            (
+                &*format!("media_type=m&tmdb_id=1&keep=1&user_id={}", ann.id),
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            for (back, to) in [
+                (
+                    "/ui/search?q=alpha%23card-m-1",
+                    "/ui/search?q=alpha&amp;card=1#card-m-1",
+                ),
+                ("/ui/library%23card-m-1", "/ui/library#card-m-1"),
+            ] {
+                let resp = f
+                    .post("/ui/list/keep", &format!("{form}&back={back}"))
+                    .await;
+                assert_eq!(resp.status(), status, "{form} {back}");
+                let body = body_text(resp).await;
+                assert!(body.contains(&link(to)), "{form} {back}: {body}");
+            }
+        }
     }
 
     #[tokio::test]

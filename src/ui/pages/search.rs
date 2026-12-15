@@ -17,7 +17,7 @@
 
 use super::{message, thousands};
 use crate::ui::html::{layout, place_notice, title_list, view_switch, Nav, Notice};
-use crate::ui::http::{card_id, page, Form};
+use crate::ui::http::{card_id, page, with_fields, Form};
 use crate::ui::model::{load_library, poster_file, reason_text, Card, CardStatus, Library};
 use crate::ui::title_search::{
     find_by_imdb, imdb_number, pages_of, query_of, read_searches, results_region, results_said,
@@ -28,6 +28,7 @@ use crate::ui::Ctx;
 use dav_server::body::Body;
 use hyper::{Request, Response, StatusCode};
 use maud::{html, Markup};
+use std::borrow::Cow;
 use tracing::warn;
 
 /// What the page says above the count when a later page of the view was not answered, and the
@@ -134,13 +135,30 @@ fn card_for(hit: &Hit, library: &Library) -> Card {
 }
 
 /// Whether the address points into the page, at a card: "More results" leads to a page past the
-/// first, or to `again`, and a list change made on the page leads back with `did`, each with the
-/// fragment of a card. The box then does not take focus, which in WebKit can win over the scroll
-/// to the card and leave the person at the top of the page.
+/// first, or to `again`, a list change made on the page leads back with `did`, and any other way
+/// back to it at a card with `card` ([`at_card`]), each with the fragment of a card. The box then
+/// does not take focus, which in WebKit can win over the scroll to the card and leave the person
+/// at the top of the page.
 fn points_into(form: Option<&Form>) -> bool {
     form.is_some_and(|f| {
-        f.get("again").is_some() || f.get("did").is_some() || pages_of(f.get("pages")) > 1
+        f.get("again").is_some()
+            || f.get("did").is_some()
+            || f.get("card").is_some()
+            || pages_of(f.get("pages")) > 1
     })
+}
+
+/// `back`, a way back [`safe_back`](crate::ui::http::safe_back) gave, with `card=1` added when it
+/// leads to this page at a card, so that [`points_into`] reads it. The server never sees an
+/// address's fragment, so a way back that carries no notice, as a list change that says nothing
+/// of itself and a refused one lead back, says it this way. Nothing else on the page reads it.
+pub(super) fn at_card(back: &str) -> Cow<'_, str> {
+    match back.split_once('#') {
+        Some((page, _)) if page.split('?').next() == Some("/ui/search") => {
+            Cow::Owned(with_fields(back, &["card"], &[("card", "1")]))
+        }
+        _ => Cow::Borrowed(back),
+    }
 }
 
 fn form(query: &str, focus: bool) -> Markup {
@@ -1861,6 +1879,8 @@ mod tests {
             ("/ui/search?q=hit&did=added&title=m.10", "hit"),
             ("/ui/search?q=hit&pages=2&did=removed&title=m.10", "hit"),
             ("/ui/search?did=added&title=m.10", ""),
+            ("/ui/search?q=hit&card=1", "hit"),
+            ("/ui/search?card=1", ""),
         ] {
             let (status, body) = f.get(path).await;
             assert_eq!(status, StatusCode::OK, "{path}");
@@ -1872,6 +1892,52 @@ mod tests {
                 )),
                 "{path}: {body}"
             );
+        }
+    }
+
+    /// `card=1`, which a way back to the page at a card carries when nothing else in it says so,
+    /// changes nothing on the page but the box's focus: not the notice, the pages read, "More
+    /// results", a card's way back or the form's fields, which are all a search as the person types
+    /// writes to the address.
+    #[tokio::test]
+    async fn the_field_that_says_the_address_points_at_a_card_changes_only_the_focus() {
+        let f = fixture(
+            tmdb_answering(|a| {
+                if a.is(MediaType::Movie, "hit", None) {
+                    Some(page_of(
+                        MediaType::Movie,
+                        a.page,
+                        3,
+                        60,
+                        &rows(100 * u64::from(a.page), 20, "Film"),
+                    ))
+                } else if a.is(MediaType::Show, "hit", None) {
+                    Some(answer(MediaType::Show, 1, 0, 0, &[]))
+                } else {
+                    None
+                }
+            })
+            .await,
+        )
+        .await;
+        let focused = r#" autofocus>"#;
+        for plain in [
+            "/ui/search?q=hit",
+            "/ui/search?q=hit&pages=2",
+            "/ui/search?q=hit&did=added&title=m.101",
+            "/ui/search",
+        ] {
+            let (_, want) = f.get(plain).await;
+            let with = if plain.contains('?') {
+                format!("{plain}&card=1")
+            } else {
+                format!("{plain}?card=1")
+            };
+            let (status, got) = f.get(&with).await;
+            assert_eq!(status, StatusCode::OK, "{with}");
+            assert!(!got.contains("autofocus"), "{with}: {got}");
+            assert!(!got.contains("card=1"), "{with}: {got}");
+            assert_eq!(got, want.replace(focused, ">"), "{with}");
         }
     }
 
