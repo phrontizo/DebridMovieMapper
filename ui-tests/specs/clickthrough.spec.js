@@ -337,9 +337,14 @@ const LEADS_TO = [
       `no notice says it: ${a.notice ?? 'none'}`,
   },
   {
+    // A set says "that set", and a release the library holds goes on to say what DMM does next, in
+    // the copy page's words.
     says: 'says DMM never fetches the release again',
     when: post(/^\/ui\/title\/[ms]\/\d+\/never$/),
-    holds: (a, c, w) => (a.noticeGood && fresh(a, w) && a.notice === 'DMM never fetches that release again.') || `no notice says it: ${a.notice ?? 'none'}`,
+    holds: (a, c, w) =>
+      (a.noticeGood && fresh(a, w) &&
+        /^DMM never fetches that (release again\.|set again, for any of its titles\.)( DMM fetches a replacement and keeps this copy until one passes its checks\.| Nothing is fetched, since nobody lists it\.| Nothing is fetched until setup is finished\.)?$/.test(a.notice ?? '')) ||
+      `no notice says it: ${a.notice ?? 'none'}`,
   },
   {
     says: 'says DMM may fetch the release again',

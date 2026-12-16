@@ -549,19 +549,22 @@ When DMM cannot tell which file in the library they watched, it says so and leav
 An admin can see every release the search finds for a title and choose the one DMM fetches.
 At the end of a title's page, "Show the releases" searches once and lists them best first; on a show's page, choose the season and episode first.
 Each release says what it holds, its quality, its size and the language of its sound, whether the debrid service has it ready, and its score, and "How it scored" shows where the points came from.
-Marks say which release the library holds, which one DMM would choose, and which ones failed a check or were turned away.
+Marks say which release the library holds, which one DMM would choose, which one an admin picked, which ones failed a check or were turned away, and which ones a correction moved to another title.
 A release DMM would never fetch, such as a camera recording or one above `MAX_RESOLUTION`, is greyed at the end of the list with the reason.
 
 "Pick this release" asks DMM to fetch that release and swap it in for the copy the library holds.
 The page answers at once, and the picked release's line under "What the library holds" says how far the pick has got: waiting to be fetched, being fetched, or being checked.
-A pick of the copy the library already holds is checked where it is, so its line says it is waiting to be checked.
+A pick of the copy the library already holds is checked where it is, so its line says it is being checked from the start.
+A pick that passed says the same until DMM swaps it in.
 DMM checks a picked release as it checks any other, and swaps it in only when it passes; after that, the upgrade engine never replaces it with one of the releases that ranked above it when you picked.
 If the pick fails, the title's page says why for seven days, and the library keeps the copy it had.
 A release that holds several seasons cannot be picked.
-Nothing can be picked for a title that is leaving, or for one that is in the library only because it came inside a release fetched for another title.
+Nothing can be picked for a title that is leaving, for one that is in the library only because it came inside a release fetched for another title, or for one nobody lists that the library does not hold as its own.
+A pick of a title that starts leaving before DMM takes it up fails, and the page says nobody lists the title.
 Picks made before setup is finished wait until it is.
 
 "Never fetch this" turns a release away for every title it holds: DMM never fetches it again for any title, from a list, an upgrade or a move.
+When the library holds that release, the page says what DMM does next, as it does after a copy is marked as bad.
 The releases turned away for a title are listed at the end of its page, with who turned each away and when, and "Allow again" undoes it.
 Members do not see any of this.
 
@@ -577,6 +580,7 @@ When the search finds nothing, the copy stays, and its page says "Nothing else w
 Nothing is fetched for a title nobody lists, for a special, for an episode everyone who lists the show has watched, or before setup is finished, and the page says so.
 After marking an episode, a link on the copy's page leads to that episode's releases on the show's page, where you can pick another one.
 The mark is listed with the title's releases turned away, and "Allow again" there undoes it.
+On an admin's title page the copy's line under "What the library holds" ends "marked as bad".
 Members do not see any of this.
 
 ### Linking Jellyfin

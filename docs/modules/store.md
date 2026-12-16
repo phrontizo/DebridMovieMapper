@@ -191,15 +191,16 @@ It fails only when the read fails as a whole.
 `put_pick_request(req)` writes a request in place of one of its scope that is waiting, failed or does not decode, and answers `false` with nothing written while the scope's request is fetching, checking or has passed (`a_new_pick_replaces_a_waiting_or_failed_request_and_is_refused_while_one_is_on_its_way`).
 It stores the request's hash and its `passed_over` hashes in lower case, and `put_slot_picks` does the same for a mark (`a_pick_and_its_marks_store_their_hashes_in_lower_case`).
 `set_pick_state(expected, to)` is a compare-and-set: it writes only while the scope's stored request is `expected`, the same hash and `at` (`same_pick`) in `expected`'s state.
-`put_pick_back(expected)` is the same compare-and-set, and moves the request to `Waiting` and adds one to its `fetch_retakes` (`putting_a_pick_back_to_waiting_counts_and_writes_only_the_expected_request`).
-`put_pick_off(expected, now)` is the same compare-and-set, and moves the request to `Fetching { since: now }` and sets its `check_put_off_at` to `now` unless it is set already (`putting_a_check_off_keeps_the_time_it_was_first_put_off`).
+A move to `Passed` also clears `check_put_off_at`, since a check that passed is no longer put off.
+`put_pick_back(expected)` is the same compare-and-set, and moves the request to `Waiting`, adds one to its `fetch_retakes` and clears its `check_put_off_at`, since the job then fetches a new copy (`putting_a_pick_back_to_waiting_counts_and_writes_only_the_expected_request`, `a_pick_put_back_or_passed_is_no_longer_put_off`).
+`put_pick_off(expected, now, to)` is the same compare-and-set, and moves the request to `to` and sets its `check_put_off_at` to `now` unless it is set already (`putting_a_check_off_keeps_the_time_it_was_first_put_off`).
 `remove_pick_request(expected)` removes the scope's request only while it is the same hash and `at`, whatever its state, and answers whether it removed one.
 So a job that read a request, and then finds that a new pick replaced it, neither moves nor removes the new one (`a_state_change_aimed_at_a_replaced_request_writes_nothing`, `a_remove_aimed_at_a_replaced_request_removes_nothing`).
 `try_pick_requests` reads every request, leaving out a row that does not decode and failing only when the read fails as a whole.
 `slot_picks` maps a slot key to a JSON `picking::SlotPick`, the mark of the pick that filled the slot.
 A mark is live while the slot's `selection` row names its hash, in any case; `try_live_slot_picks` reads the marks with the selection in one read transaction and gives the live ones (`a_mark_is_live_while_its_slot_holds_its_hash`).
 A mark or a slot that does not decode is not live.
-`put_slot_picks(marks)` writes marks in one transaction; a pick writes each slot's mark before it repoints the slot, and the mark is live once the slot names its hash.
+`put_slot_picks(marks)` writes marks in one transaction, and a mark is live once its slot names its hash; only tests call it, since a pick's swap writes each slot with its mark through `swap_in_pick_slots`.
 Every write that puts another hash in a slot or removes the slot removes the slot's mark in the same transaction (`keep_mark_only_for`): `put_selection`, `repoint_selection_if` and `create_selection_if_absent` when they write, `forget_torrent` and `mark_removed_and_forget` for each slot they remove, `apply_correction` for each slot it clears, and the test-only `remove_selection`.
 A write of the mark's own hash keeps it.
 `forget_torrent` and `mark_removed_and_forget` also remove every mark that names the forgotten hash, whatever its slot holds, so a mark a swap wrote for a slot it never repointed cannot come alive later (`forgetting_a_release_drops_every_mark_that_names_it`).

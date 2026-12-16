@@ -5057,11 +5057,7 @@ impl Store {
     /// can open it.
     #[cfg(test)]
     pub(crate) fn make_watchlist_table_unreadable(&self) {
-        let txn = self.db.begin_write().unwrap();
-        txn.delete_table(WATCHLIST_TABLE).unwrap();
-        let other: TableDefinition<&str, u64> = TableDefinition::new("watchlist");
-        txn.open_table(other).unwrap().insert("x", 1).unwrap();
-        txn.commit().unwrap();
+        self.make_json_table_unreadable(WATCHLIST_TABLE.name());
     }
 
     /// Test helper: replace the `leaving` table with one of another value type, so no reader can
@@ -6901,19 +6897,27 @@ impl Store {
     /// Move the request `expected` to the state `to` (compare-and-set, one write transaction), only
     /// while its scope's stored request is still `expected`: the same release and time
     /// ([`same_pick`]), in `expected`'s state. So a move aimed at a request a new pick has since
-    /// replaced writes nothing. Answers whether it wrote: `false` when there is no request, it is
+    /// replaced writes nothing. A move to `Passed` ends any put-off of its check
+    /// (`check_put_off_at`). Answers whether it wrote: `false` when there is no request, it is
     /// another or in another state, or it does not decode.
     pub async fn set_pick_state(
         &self,
         expected: &crate::picking::PickRequest,
         to: crate::picking::PickState,
     ) -> Result<bool, AppError> {
-        self.change_pick(expected, move |req| req.state = to).await
+        self.change_pick(expected, move |req| {
+            if matches!(to, crate::picking::PickState::Passed { .. }) {
+                req.check_put_off_at = None;
+            }
+            req.state = to;
+        })
+        .await
     }
 
     /// Put the request `expected` back to `Waiting` and count the time in its `fetch_retakes`
-    /// (ruling 21), under the same compare-and-set as [`Self::set_pick_state`]. Answers whether
-    /// it wrote.
+    /// (ruling 21), under the same compare-and-set as [`Self::set_pick_state`]. It is then fetched
+    /// as a new copy, so the time the check of the copy it had was first put off goes (ruling 29).
+    /// Answers whether it wrote.
     pub async fn put_pick_back(
         &self,
         expected: &crate::picking::PickRequest,
@@ -6921,21 +6925,22 @@ impl Store {
         self.change_pick(expected, |req| {
             req.state = crate::picking::PickState::Waiting;
             req.fetch_retakes = req.fetch_retakes.saturating_add(1);
+            req.check_put_off_at = None;
         })
         .await
     }
 
-    /// Move the request `expected`, whose check was put off at `now`, back to `Fetching { since:
-    /// now }`, and note `now` as when its check was first put off unless that is noted already
-    /// (ruling 22), under the same compare-and-set as [`Self::set_pick_state`]. Answers whether it
-    /// wrote.
+    /// Move the request `expected`, put off at `now`, to the state `to`, and note `now` as when it
+    /// was first put off unless that is noted already (rulings 22 and 27), under the same
+    /// compare-and-set as [`Self::set_pick_state`]. Answers whether it wrote.
     pub async fn put_pick_off(
         &self,
         expected: &crate::picking::PickRequest,
         now: u64,
+        to: crate::picking::PickState,
     ) -> Result<bool, AppError> {
         self.change_pick(expected, move |req| {
-            req.state = crate::picking::PickState::Fetching { since: now };
+            req.state = to;
             req.check_put_off_at.get_or_insert(now);
         })
         .await
@@ -7011,8 +7016,8 @@ impl Store {
     }
 
     /// Write each `(slot, mark)` of `marks` in one transaction, in place of the slot's mark. A mark
-    /// is written before its slot is repointed to its hash, which keeps it, and is live once the
-    /// slot names that hash ([`Self::try_live_slot_picks`]).
+    /// is live once its slot names its hash ([`Self::try_live_slot_picks`]). A pick's swap writes
+    /// its slots and their marks together through [`Self::swap_in_pick_slots`].
     pub async fn put_slot_picks(
         &self,
         marks: Vec<(String, crate::picking::SlotPick)>,
@@ -16645,14 +16650,60 @@ mod tests {
         assert_eq!(st.try_pick_requests().await.unwrap()[0].fetch_retakes, 2);
     }
 
-    /// Ruling 22: putting a request's check off moves it back to `Fetching` and keeps the time
-    /// the check was first put off, under the same compare-and-set as any other move.
+    /// Ruling 29: a request put back to waiting is fetched as a new copy, so the time its check
+    /// was first put off goes with it; and a check that passed is no longer put off.
+    #[tokio::test]
+    async fn a_pick_put_back_or_passed_is_no_longer_put_off() {
+        let st = Store::in_memory();
+        let scope = film_scope(7);
+        let put_off = |state| PickRequest {
+            check_put_off_at: Some(100),
+            ..pick_of(scope, "aaaa", state)
+        };
+        let fetching = put_off(PickState::Fetching { since: 3 });
+        st.put_pick_request(put_off(PickState::Waiting))
+            .await
+            .unwrap();
+        assert!(st
+            .set_pick_state(&put_off(PickState::Waiting), fetching.state.clone())
+            .await
+            .unwrap());
+        assert!(st.put_pick_back(&fetching).await.unwrap());
+        assert_eq!(
+            st.try_pick_requests().await.unwrap()[0].check_put_off_at,
+            None
+        );
+
+        let checking = PickRequest {
+            fetch_retakes: 1,
+            ..put_off(PickState::Checking)
+        };
+        assert!(st
+            .remove_pick_request(&st.try_pick_requests().await.unwrap()[0])
+            .await
+            .unwrap());
+        st.put_pick_request(checking.clone()).await.unwrap();
+        let passed = PickState::Passed { slot_files: vec![] };
+        assert!(st.set_pick_state(&checking, passed).await.unwrap());
+        assert_eq!(
+            st.try_pick_requests().await.unwrap()[0].check_put_off_at,
+            None
+        );
+    }
+
+    /// Ruling 22: putting a request's check off moves it to the state given, here back to
+    /// `Fetching`, and keeps the time the check was first put off, under the same compare-and-set
+    /// as any other move.
     #[tokio::test]
     async fn putting_a_check_off_keeps_the_time_it_was_first_put_off() {
         let st = Store::in_memory();
         let scope = film_scope(7);
         let checking = pick_of(scope, "aaaa", PickState::Checking);
-        assert!(!st.put_pick_off(&checking, 100).await.unwrap());
+        let fetching = |since| PickState::Fetching { since };
+        assert!(!st
+            .put_pick_off(&checking, 100, fetching(100))
+            .await
+            .unwrap());
         st.put_pick_request(pick_of(scope, "aaaa", PickState::Waiting))
             .await
             .unwrap();
@@ -16664,10 +16715,17 @@ mod tests {
             .await
             .unwrap());
         assert!(!st
-            .put_pick_off(&pick_of(scope, "aaaa", PickState::Waiting), 100)
+            .put_pick_off(
+                &pick_of(scope, "aaaa", PickState::Waiting),
+                100,
+                fetching(100)
+            )
             .await
             .unwrap());
-        assert!(st.put_pick_off(&checking, 100).await.unwrap());
+        assert!(st
+            .put_pick_off(&checking, 100, fetching(100))
+            .await
+            .unwrap());
         let once = PickRequest {
             check_put_off_at: Some(100),
             ..pick_of(scope, "aaaa", PickState::Fetching { since: 100 })
@@ -16681,7 +16739,8 @@ mod tests {
                     state: PickState::Checking,
                     ..once.clone()
                 },
-                250
+                250,
+                fetching(250)
             )
             .await
             .unwrap());

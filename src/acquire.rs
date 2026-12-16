@@ -3703,8 +3703,12 @@ impl AcquisitionEngine {
     /// title's copy is not its copy); for an episode, a record that supplies that one episode of the
     /// show and no other. A pack covering other episodes, any still-present copy, a `Pending`
     /// record still in flight ([`in_flight`]: the listing may not show it yet), a record that only
-    /// shows its torrent, and `new_hash` itself are all kept. `present` must be a confirmed,
-    /// non-empty listing (the caller guards off an unknown/empty one, like `observe`).
+    /// shows its torrent, and `new_hash` itself are all kept. So is a copy a pick request still open
+    /// names, since the pick job bounds an open pick whose copy stays missing (ruling 30 of the
+    /// releases plan). A copy only a live mark names is reaped like any other: its mark goes with
+    /// its slot, and nothing else would ever end it. A read of the requests that fails reaps
+    /// nothing. `present` must be a confirmed, non-empty listing (the caller
+    /// guards off an unknown/empty one, like `observe`).
     async fn reap_lapsed_superseded(
         &self,
         req: &AcquireRequest,
@@ -3712,8 +3716,25 @@ impl AcquisitionEngine {
         present: &std::collections::HashSet<String>,
         dead_timeout: Duration,
     ) {
+        let picked = match self.store.try_pick_requests().await {
+            Ok(requests) => requests
+                .into_iter()
+                .filter(|r| !matches!(r.state, crate::picking::PickState::Failed { .. }))
+                .map(|r| r.hash.to_ascii_lowercase())
+                .collect::<std::collections::HashSet<String>>(),
+            Err(e) => {
+                warn!(
+                    "acquire: tmdb {} — the pick requests could not be read ({e}); reaping no lapsed copy",
+                    req.tmdb_id
+                );
+                return;
+            }
+        };
         for (hash, rec) in self.store.all_torrents().await {
             if hash.eq_ignore_ascii_case(new_hash) || !rec.counts() {
+                continue;
+            }
+            if picked.contains(&hash.to_ascii_lowercase()) {
                 continue;
             }
             let same_slot = match (req.kind, req.season, req.episode) {
@@ -16424,12 +16445,11 @@ mod tests {
         assert_forgotten(&switch.reopen(), "hold").await;
     }
 
-    /// Carried item 2 of the releases plan (rule 20) at `acquire`'s reap of a lapsed copy: a picked
-    /// copy the listing shows stays with its slot and its mark; one the listing lacks is forgotten
-    /// with its slot, and its pick ends with it. One listing decides, as for any copy (the
-    /// whole-branch review weighs that rule).
+    /// Ruling 30 of the releases plan: a pick swapped in, its request gone, whose torrent then left
+    /// the account, is not kept by its mark. The reap forgets the record, the mark goes with its
+    /// slot (rule 20), and the replacement takes the slot with no mark standing over it.
     #[tokio::test]
-    async fn reap_lapsed_superseded_ends_a_pick_only_with_its_lapsed_copy() {
+    async fn reap_lapsed_superseded_forgets_a_swapped_in_pick_whose_torrent_left() {
         let st = store();
         seed_owned_with_slot(&st, "hold", OwnedStatus::Verified).await;
         let slot = crate::store::movie_slot(27205);
@@ -16439,6 +16459,7 @@ mod tests {
         )])
         .await
         .unwrap();
+        assert!(st.try_pick_requests().await.unwrap().is_empty());
         let eng = engine(
             Arc::new(MockProvider::default()),
             Arc::new(MockScraper::default()),
@@ -16446,26 +16467,130 @@ mod tests {
             Arc::new(CannedProber(Ok(vec![]))),
             st.clone(),
         );
+        let present: std::collections::HashSet<String> = ["hnew".to_string()].into();
+        eng.reap_lapsed_superseded(&req(), "hnew", &present, Duration::from_secs(600))
+            .await;
 
-        let listed: std::collections::HashSet<String> =
-            ["hnew".to_string(), "hold".to_string()].into();
-        eng.reap_lapsed_superseded(&req(), "hnew", &listed, Duration::from_secs(600))
+        assert!(st.get_torrent("hold".into()).await.is_none());
+        assert!(st.get_selection(slot.clone()).await.is_none());
+        assert!(st.try_live_slot_picks().await.unwrap().is_empty());
+        st.put_selection(
+            slot.clone(),
+            crate::store::SelectionEntry {
+                hash: "hnew".into(),
+                file_path: "new.mkv".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            st.get_selection(slot).await.map(|e| e.hash),
+            Some("hnew".to_string())
+        );
+        assert!(st.try_live_slot_picks().await.unwrap().is_empty());
+    }
+
+    /// Carried item 2 of the releases plan (rule 20), with ruling 30, at `acquire`'s reap of a
+    /// lapsed copy: a copy a pick still open names stays, since the pick job bounds that pick
+    /// (ruling 27); once the pick has failed, the lapsed copy is forgotten with its slot.
+    #[tokio::test]
+    async fn reap_lapsed_superseded_keeps_a_copy_an_open_pick_names() {
+        let st = store();
+        seed_owned_with_slot(&st, "hold", OwnedStatus::Verified).await;
+        let eng = engine(
+            Arc::new(MockProvider::default()),
+            Arc::new(MockScraper::default()),
+            Arc::new(OkValidator(true)),
+            Arc::new(CannedProber(Ok(vec![]))),
+            st.clone(),
+        );
+        let reap = |present: &[&str]| {
+            let present: std::collections::HashSet<String> =
+                present.iter().map(|h| h.to_string()).collect();
+            let eng = &eng;
+            async move {
+                eng.reap_lapsed_superseded(&req(), "hnew", &present, Duration::from_secs(600))
+                    .await
+            }
+        };
+
+        let open = crate::picking::PickRequest {
+            scope: crate::picking::PickScope {
+                title: crate::torrents::TitleRef {
+                    kind: MediaKind::Movie,
+                    tmdb_id: 27205,
+                },
+                episode: None,
+            },
+            hash: "hold".into(),
+            holds: crate::release::Holds::Film,
+            passed_over: vec![],
+            by: "u1".into(),
+            by_name: "Admin".into(),
+            at: 1,
+            state: crate::picking::PickState::Waiting,
+            fetch_retakes: 0,
+            check_put_off_at: None,
+        };
+        st.put_pick_request(open.clone()).await.unwrap();
+        reap(&["hnew", "hold"]).await;
+        assert!(st.get_torrent("hold".into()).await.is_some());
+        reap(&["hnew"]).await;
+        assert!(
+            st.get_torrent("hold".into()).await.is_some(),
+            "an open pick keeps a lapsed copy"
+        );
+        for state in [
+            crate::picking::PickState::Fetching { since: 1 },
+            crate::picking::PickState::Checking,
+        ] {
+            let now = st
+                .try_pick_requests()
+                .await
+                .unwrap()
+                .into_iter()
+                .next()
+                .unwrap();
+            assert!(st.set_pick_state(&now, state).await.unwrap());
+            reap(&["hnew"]).await;
+            assert!(st.get_torrent("hold".into()).await.is_some());
+        }
+        let open = st
+            .try_pick_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+
+        let failed = crate::picking::PickState::Failed {
+            reason: "Gone".into(),
+            at: 2,
+        };
+        assert!(st.set_pick_state(&open, failed).await.unwrap());
+        reap(&["hnew"]).await;
+        assert!(
+            st.get_torrent("hold".into()).await.is_none(),
+            "named by no pick, a lapsed copy is forgotten"
+        );
+    }
+
+    /// Ruling 29: a reap that cannot read the picks forgets nothing.
+    #[tokio::test]
+    async fn reap_lapsed_superseded_forgets_nothing_while_the_picks_cannot_be_read() {
+        let st = store();
+        seed_owned_with_slot(&st, "hold", OwnedStatus::Verified).await;
+        st.make_json_table_unreadable("pick_requests");
+        let eng = engine(
+            Arc::new(MockProvider::default()),
+            Arc::new(MockScraper::default()),
+            Arc::new(OkValidator(true)),
+            Arc::new(CannedProber(Ok(vec![]))),
+            st.clone(),
+        );
+        let present: std::collections::HashSet<String> = ["hnew".to_string()].into();
+        eng.reap_lapsed_superseded(&req(), "hnew", &present, Duration::from_secs(600))
             .await;
         assert!(st.get_torrent("hold".into()).await.is_some());
-        assert_eq!(
-            st.try_live_slot_picks().await.unwrap().len(),
-            1,
-            "the pick stands"
-        );
-
-        let lapsed: std::collections::HashSet<String> = ["hnew".to_string()].into();
-        eng.reap_lapsed_superseded(&req(), "hnew", &lapsed, Duration::from_secs(600))
-            .await;
-        assert!(st.get_torrent("hold".into()).await.is_none());
-        assert!(st.get_selection(slot).await.is_none());
-        assert!(
-            st.stored_slot_picks().await.is_empty(),
-            "the pick ended with its copy"
-        );
     }
 }

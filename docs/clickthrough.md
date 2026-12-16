@@ -15,7 +15,7 @@ Each table is a page and each row a control.
 "Result" says whether the press did what its words promise, by the check the walk makes for it, whether it was refused for a reason the page gives, or whether it failed.
 A link that leaves the pages is listed with where it leads, and not followed.
 
-66 pages, 1159 controls on them, 697 presses.
+66 pages, 1167 controls on them, 705 presses.
 
 ## signin
 
@@ -27,7 +27,7 @@ In the `household` scenario, with nobody signed in: 1 control, 1 control pressed
 
 ## library
 
-In the `household` scenario, signed in as the admin: 131 controls, 131 controls pressed here.
+In the `household` scenario, signed in as the admin: 134 controls, 134 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is pressed here for every page of this scenario and person, which draw the same 9 controls.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
@@ -153,6 +153,9 @@ Its frame, the navigation with "Sign out" and the footer, is pressed here for ev
 | Link "Zwart Hall" (Zwart Hall (2015), hidden from a screen reader) | GET /ui/title/m/121 | 200 | /ui/title/m/121 | "Zwart Hall (2015)" | Done: shows the page it names |
 | Link "Zwart Hall (2015)" (Zwart Hall (2015)) | GET /ui/title/m/121 | 200 | /ui/title/m/121 | "Zwart Hall (2015)" | Done: shows the page it names |
 | Button "Add to my list" (Zwart Hall (2015)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.121#card-m-121 | "Library"; notice: "Zwart Hall is on your list." | Done: says the title is on the list |
+| Link "Zwin Estuary Waiting" (Zwin Estuary (2020), hidden from a screen reader) | GET /ui/title/s/211 | 200 | /ui/title/s/211 | "Zwin Estuary (2020)" | Done: shows the page it names |
+| Link "Zwin Estuary (2020)" (Zwin Estuary (2020)) | GET /ui/title/s/211 | 200 | /ui/title/s/211 | "Zwin Estuary (2020)" | Done: shows the page it names |
+| Button "Add to my list" (Zwin Estuary (2020)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=s.211#card-s-211 | "Library"; notice: "Zwin Estuary is on your list." | Done: says the title is on the list |
 | Link "Zwolle Point Fetching" (Zwolle Point (2013), hidden from a screen reader) | GET /ui/title/m/122 | 200 | /ui/title/m/122 | "Zwolle Point (2013)" | Done: shows the page it names |
 | Link "Zwolle Point (2013)" (Zwolle Point (2013)) | GET /ui/title/m/122 | 200 | /ui/title/m/122 | "Zwolle Point (2013)" | Done: shows the page it names |
 | Button "Add to my list" (Zwolle Point (2013)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.122#card-m-122 | "Library"; notice: "Zwolle Point is on your list." | Done: says the title is on the list |
@@ -354,7 +357,7 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Keep forever" (On Jo's list since {date}, added when DMM was set up. Not…) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/m/101?did=kept&title=m.101&user=Jo | "The Quiet Harbour (2019)"; notice: "The Quiet Harbour is kept forever on Jo's list." | Done: says the title is kept forever |
 | Button "Remove" (On Jo's list since {date}, added when DMM was set up. Not…) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/m/101?did=removed&title=m.101&user=Jo | "The Quiet Harbour (2019)"; notice: "The Quiet Harbour is off Jo's list." | Done: says the title is off the list |
 | Link "Film · 1080p BluRay · added directly" (Film · 1080p BluRay · added directly) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "The.Quiet.Harbour.1080p.BluRay.x264" | Done: shows the page it names |
-| Button "Show the releases" (Releases) | GET /ui/title/m/101 (releases) | 200 | /ui/title/m/101?releases=1 | "The Quiet Harbour (2019)"; refusal: "TMDB gave no answer, so DMM could not search. Try again." | Refused (shows the releases found) |
+| Button "Show the releases" (Releases) | GET /ui/title/m/101 (releases) | 200 | /ui/title/m/101?releases=1#releases | "The Quiet Harbour (2019)"; refusal: "TMDB gave no answer, so DMM could not search. Try again." | Refused (shows the releases found) |
 
 ## title-leaving
 
@@ -366,7 +369,7 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Add to my list" | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/title/m/102?did=back&title=m.102 | "Northern Lights (2016)"; notice: "Northern Lights is back on your list." | Done: says the title is on the list |
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/m/102?did=added&title=m.102&user=James | "Northern Lights (2016)"; notice: "Northern Lights is on James's list." | Done: says the title is on the list |
 | Link "Film · 1080p BluRay · added directly" (Film · 1080p BluRay · added directly) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "Northern.Lights.1080p.BluRay.x264"; refusal: "DMM has not read this copy's files yet." | Done: shows the page it names |
-| Button "Show the releases" (Releases) | GET /ui/title/m/102 (releases) | 200 | /ui/title/m/102?releases=1 | "Northern Lights (2016)"; refusal: "TMDB gave no answer, so DMM could not search. Try again." | Refused (shows the releases found) |
+| Button "Show the releases" (Releases) | GET /ui/title/m/102 (releases) | 200 | /ui/title/m/102?releases=1#releases | "Northern Lights (2016)"; refusal: "TMDB gave no answer, so DMM could not search. Try again." | Refused (shows the releases found) |
 
 ## title-waiting
 
@@ -379,7 +382,7 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Keep forever" (On Jo's list since {date}, added here. Not started.) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/m/103?did=kept&title=m.103&user=Jo | "Paper Kites (2021)"; notice: "Paper Kites is kept forever on Jo's list." | Done: says the title is kept forever |
 | Button "Remove" (On Jo's list since {date}, added here. Not started.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/m/103?did=removed&title=m.103&user=Jo | "Paper Kites (2021)"; notice: "Paper Kites is off Jo's list." | Done: says the title is off the list |
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/m/103?did=added&title=m.103&user=James | "Paper Kites (2021)"; notice: "Paper Kites is on James's list." | Done: says the title is on the list |
-| Button "Show the releases" (Releases) | GET /ui/title/m/103 (releases) | 200 | /ui/title/m/103?releases=1 | "Paper Kites (2021)" | Done: shows the releases found |
+| Button "Show the releases" (Releases) | GET /ui/title/m/103 (releases) | 200 | /ui/title/m/103?releases=1#releases | "Paper Kites (2021)" | Done: shows the releases found |
 
 ## title-not-found
 
@@ -391,7 +394,7 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Keep forever" (On your list since {date}, added here.) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/m/104?did=kept&title=m.104 | "Lost Signal (2003)"; notice: "Lost Signal is kept forever." | Done: says the title is kept forever |
 | Button "Remove" (On your list since {date}, added here.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/m/104?did=removed&title=m.104 | "Lost Signal (2003)"; notice: "Lost Signal is off your list." | Done: says the title is off the list |
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/m/104?did=added&title=m.104&user=James | "Lost Signal (2003)"; notice: "Lost Signal is on James's list." | Done: says the title is on the list |
-| Button "Show the releases" (Releases) | GET /ui/title/m/104 (releases) | 200 | /ui/title/m/104?releases=1 | "Lost Signal (2003)" | Done: shows the releases found |
+| Button "Show the releases" (Releases) | GET /ui/title/m/104 (releases) | 200 | /ui/title/m/104?releases=1#releases | "Lost Signal (2003)" | Done: shows the releases found |
 
 ## title-cannot-fetch
 
@@ -405,7 +408,7 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Keep forever" (On Jo's list since {date}, added here. Not started.) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/s/206?did=kept&title=s.206&user=Jo | "Far Meadow (2019)"; notice: "Far Meadow is kept forever on Jo's list." | Done: says the title is kept forever |
 | Button "Remove" (On Jo's list since {date}, added here. Not started.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/s/206?did=removed&title=s.206&user=Jo | "Far Meadow (2019)"; notice: "Far Meadow is off Jo's list." | Done: says the title is off the list |
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/s/206?did=added&title=s.206&user=James | "Far Meadow (2019)"; notice: "Far Meadow is on James's list." | Done: says the title is on the list |
-| Button "Show the releases" (Releases) | GET /ui/title/s/206 (releases, season, episode) | 200 | /ui/title/s/206?releases=1&season=1&episode=1 | "Far Meadow (2019)"; refusal: "TMDB gave no answer, so DMM could not search. Try again." | Refused (shows the releases found) |
+| Button "Show the releases" (Releases) | GET /ui/title/s/206 (releases, season, episode) | 200 | /ui/title/s/206?releases=1&season=1&episode=1#releases | "Far Meadow (2019)"; refusal: "TMDB gave no answer, so DMM could not search. Try again." | Refused (shows the releases found) |
 
 ## title-kept
 
@@ -418,7 +421,7 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Remove" (On your list since {date}, added here.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/m/105?did=removed&title=m.105 | "Evergreen (2012)"; notice: "Evergreen is off your list." | Done: says the title is off the list |
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/m/105?did=added&title=m.105&user=James | "Evergreen (2012)"; notice: "Evergreen is on James's list." | Done: says the title is on the list |
 | Link "Film · 1080p BluRay · added directly" (Film · 1080p BluRay · added directly) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "Evergreen.1080p.BluRay.x264"; refusal: "DMM has not read this copy's files yet." | Done: shows the page it names |
-| Button "Show the releases" (Releases) | GET /ui/title/m/105 (releases) | 200 | /ui/title/m/105?releases=1 | "Evergreen (2012)"; refusal: "TMDB gave no answer, so DMM could not search. Try again." | Refused (shows the releases found) |
+| Button "Show the releases" (Releases) | GET /ui/title/m/105 (releases) | 200 | /ui/title/m/105?releases=1#releases | "Evergreen (2012)"; refusal: "TMDB gave no answer, so DMM could not search. Try again." | Refused (shows the releases found) |
 
 ## title-in-a-set
 
@@ -430,7 +433,7 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Add to my list" | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/title/m/116?did=added&title=m.116 | "Return to the Lighthouse (2003)"; notice: "Return to the Lighthouse is on your list." | Done: says the title is on the list |
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/m/116?did=added&title=m.116&user=James | "Return to the Lighthouse (2003)"; notice: "Return to the Lighthouse is on James's list." | Done: says the title is on the list |
 | Link "Film · 1080p BluRay · part of a set of 3 films · came with The Lighthouse Keeper" (Film · 1080p BluRay · part of a set of 3 films · came with…) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "Lighthouse.Trilogy.1080p.BluRay.x264" | Done: shows the page it names |
-| Button "Show the releases" (Releases) | GET /ui/title/m/116 (releases) | 200 | /ui/title/m/116?releases=1 | "Return to the Lighthouse (2003)"; refusal: "TMDB gave no answer, so DMM could not search. Try again." | Refused (shows the releases found) |
+| Button "Show the releases" (Releases) | GET /ui/title/m/116 (releases) | 200 | /ui/title/m/116?releases=1#releases | "Return to the Lighthouse (2003)"; refusal: "TMDB gave no answer, so DMM could not search. Try again." | Refused (shows the releases found) |
 
 ## title-unsplit-set
 
@@ -442,7 +445,7 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Add to my list" | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/title/m/118?did=added&title=m.118 | "Tidal Shift (2010)"; notice: "Tidal Shift is on your list." | Done: says the title is on the list |
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/m/118?did=added&title=m.118&user=James | "Tidal Shift (2010)"; notice: "Tidal Shift is on James's list." | Done: says the title is on the list |
 | Link "Film · 1080p BluRay · added directly" (Film · 1080p BluRay · added directly) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "Tidal.Shift.1080p.BluRay.x264" | Done: shows the page it names |
-| Button "Show the releases" (Releases) | GET /ui/title/m/118 (releases) | 200 | /ui/title/m/118?releases=1 | "Tidal Shift (2010)"; refusal: "TMDB gave no answer, so DMM could not search. Try again." | Refused (shows the releases found) |
+| Button "Show the releases" (Releases) | GET /ui/title/m/118 (releases) | 200 | /ui/title/m/118?releases=1#releases | "Tidal Shift (2010)"; refusal: "TMDB gave no answer, so DMM could not search. Try again." | Refused (shows the releases found) |
 
 ## title-long-name
 
@@ -456,7 +459,7 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Remove" (On James's list since {date}, added here. Not started.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/m/107?did=removed&title=m.107&user=James | "The Extraordinarily Long and Winding Chronicle of the Family Who Recorded Every Single Evening of Their Lives (2017)"; notice: "The Extraordinarily Long and Winding Chronicle of the Family Who Recorded Every Single Evening of Their Lives is off James's list." | Done: says the title is off the list |
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/m/107?did=added&title=m.107&user=Jo | "The Extraordinarily Long and Winding Chronicle of the Family Who Recorded Every Single Evening of Their Lives (2017)"; notice: "The Extraordinarily Long and Winding Chronicle of the Family Who Recorded Every Single Evening of Their Lives is on Jo's list." | Done: says the title is on the list |
 | Link "Film · 1080p BluRay · added directly" (Film · 1080p BluRay · added directly) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "The.Extraordinarily.Long.and.Winding.Chronicle.of.the.Family.Who.Recorded.Every.Single.Evening.of.Their.Lives.1080p.BluRay.x264"; refusal: "DMM has not read this copy's files yet." | Done: shows the page it names |
-| Button "Show the releases" (Releases) | GET /ui/title/m/107 (releases) | 200 | /ui/title/m/107?releases=1 | "The Extraordinarily Long and Winding Chronicle of the Family Who Recorded Every Single Evening of Their Lives (2017)"; refusal: "TMDB gave no answer, so DMM could not search. Try again." | Refused (shows the releases found) |
+| Button "Show the releases" (Releases) | GET /ui/title/m/107 (releases) | 200 | /ui/title/m/107?releases=1#releases | "The Extraordinarily Long and Winding Chronicle of the Family Who Recorded Every Single Evening of Their Lives (2017)"; refusal: "TMDB gave no answer, so DMM could not search. Try again." | Refused (shows the releases found) |
 
 ## title-no-poster
 
@@ -470,7 +473,7 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Remove" (On Jo's list since {date}, added here. Not started.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/m/108?did=removed&title=m.108&user=Jo | "Small Hours (2020)"; notice: "Small Hours is off Jo's list." | Done: says the title is off the list |
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/m/108?did=added&title=m.108&user=James | "Small Hours (2020)"; notice: "Small Hours is on James's list." | Done: says the title is on the list |
 | Link "Film · 1080p BluRay · added directly" (Film · 1080p BluRay · added directly) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "Small.Hours.1080p.BluRay.x264"; refusal: "DMM has not read this copy's files yet." | Done: shows the page it names |
-| Button "Show the releases" (Releases) | GET /ui/title/m/108 (releases) | 200 | /ui/title/m/108?releases=1 | "Small Hours (2020)"; refusal: "TMDB gave no answer, so DMM could not search. Try again." | Refused (shows the releases found) |
+| Button "Show the releases" (Releases) | GET /ui/title/m/108 (releases) | 200 | /ui/title/m/108?releases=1#releases | "Small Hours (2020)"; refusal: "TMDB gave no answer, so DMM could not search. Try again." | Refused (shows the releases found) |
 
 ## title-broken-poster
 
@@ -483,7 +486,7 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Remove" (On your list since {date}, added here.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/m/109?did=removed&title=m.109 | "Static (2018)"; notice: "Static is off your list." | Done: says the title is off the list |
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/m/109?did=added&title=m.109&user=James | "Static (2018)"; notice: "Static is on James's list." | Done: says the title is on the list |
 | Link "Film · 1080p BluRay · added directly" (Film · 1080p BluRay · added directly) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "Static.1080p.BluRay.x264"; refusal: "DMM has not read this copy's files yet." | Done: shows the page it names |
-| Button "Show the releases" (Releases) | GET /ui/title/m/109 (releases) | 200 | /ui/title/m/109?releases=1 | "Static (2018)"; refusal: "TMDB gave no answer, so DMM could not search. Try again." | Refused (shows the releases found) |
+| Button "Show the releases" (Releases) | GET /ui/title/m/109 (releases) | 200 | /ui/title/m/109?releases=1#releases | "Static (2018)"; refusal: "TMDB gave no answer, so DMM could not search. Try again." | Refused (shows the releases found) |
 
 ## title-ended
 
@@ -496,7 +499,7 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Remove" (On your list since {date}, added when DMM was set up.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/s/201?did=removed&title=s.201 | "Harbour Lights (2014)"; notice: "Harbour Lights is off your list." | Done: says the title is off the list |
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/s/201?did=added&title=s.201&user=James | "Harbour Lights (2014)"; notice: "Harbour Lights is on James's list." | Done: says the title is on the list |
 | Link "10 episodes, seasons 1 to 2 · 1080p BluRay · added directly" (10 episodes, seasons 1 to 2 · 1080p BluRay · added directly) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "Harbour.Lights.1080p.BluRay.x264"; refusal: "DMM has not read this copy's files yet." | Done: shows the page it names |
-| Button "Show the releases" (Releases) | GET /ui/title/s/201 (releases, season, episode) | 200 | /ui/title/s/201?releases=1&season=2&episode=1 | "Harbour Lights (2014)"; refusal: "TMDB gave no answer, so DMM could not search. Try again." | Refused (shows the releases found) |
+| Button "Show the releases" (Releases) | GET /ui/title/s/201 (releases, season, episode) | 200 | /ui/title/s/201?releases=1&season=2&episode=1#releases | "Harbour Lights (2014)"; refusal: "TMDB gave no answer, so DMM could not search. Try again." | Refused (shows the releases found) |
 
 ## title-under-way
 
@@ -511,7 +514,7 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Remove" (On Jo's list since {date}, added here. Not started.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/s/202?did=removed&title=s.202&user=Jo | "Slow Rivers (2022)"; notice: "Slow Rivers is off Jo's list." | Done: says the title is off the list |
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/s/202?did=added&title=s.202&user=James | "Slow Rivers (2022)"; notice: "Slow Rivers is on James's list." | Done: says the title is on the list |
 | Link "12 episodes, seasons 1 to 2 · 1080p BluRay · added directly" (12 episodes, seasons 1 to 2 · 1080p BluRay · added directly) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "Slow.Rivers.1080p.BluRay.x264"; refusal: "DMM has not read this copy's files yet." | Done: shows the page it names |
-| Button "Show the releases" (Releases) | GET /ui/title/s/202 (releases, season, episode) | 200 | /ui/title/s/202?releases=1&season=2&episode=1 | "Slow Rivers (2022)"; refusal: "TMDB gave no answer, so DMM could not search. Try again." | Refused (shows the releases found) |
+| Button "Show the releases" (Releases) | GET /ui/title/s/202 (releases, season, episode) | 200 | /ui/title/s/202?releases=1&season=2&episode=1#releases | "Slow Rivers (2022)"; refusal: "TMDB gave no answer, so DMM could not search. Try again." | Refused (shows the releases found) |
 
 ## title-season-coming
 
@@ -526,7 +529,7 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Keep forever" (On Jo's list since {date}, added here. Not started.) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/s/203?did=kept&title=s.203&user=Jo | "Winter Line (2023)"; notice: "Winter Line is kept forever on Jo's list." | Done: says the title is kept forever |
 | Button "Remove" (On Jo's list since {date}, added here. Not started.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/s/203?did=removed&title=s.203&user=Jo | "Winter Line (2023)"; notice: "Winter Line is off Jo's list." | Done: says the title is off the list |
 | Link "8 episodes, season 1 · 1080p BluRay · added directly" (8 episodes, season 1 · 1080p BluRay · added directly) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "Winter.Line.1080p.BluRay.x264"; refusal: "DMM has not read this copy's files yet." | Done: shows the page it names |
-| Button "Show the releases" (Releases) | GET /ui/title/s/203 (releases, season, episode) | 200 | /ui/title/s/203?releases=1&season=1&episode=1 | "Winter Line (2023)"; refusal: "TMDB gave no answer, so DMM could not search. Try again." | Refused (shows the releases found) |
+| Button "Show the releases" (Releases) | GET /ui/title/s/203 (releases, season, episode) | 200 | /ui/title/s/203?releases=1&season=1&episode=1#releases | "Winter Line (2023)"; refusal: "TMDB gave no answer, so DMM could not search. Try again." | Refused (shows the releases found) |
 
 ## title-fetching
 
@@ -539,7 +542,7 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Remove" (On your list since {date}, added here.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/s/204?did=removed&title=s.204 | "Deep Field (2025)"; notice: "Deep Field is off your list." | Done: says the title is off the list |
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/s/204?did=added&title=s.204&user=James | "Deep Field (2025)"; notice: "Deep Field is on James's list." | Done: says the title is on the list |
 | Link "1 episode, season 1 · 1080p BluRay · being fetched (42%)" (1 episode, season 1 · 1080p BluRay · being fetched (42%)) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "A copy"; refusal: "DMM is still checking this copy. It can be changed once the check is done." | Done: shows the page it names |
-| Button "Show the releases" (Releases) | GET /ui/title/s/204 (releases, season, episode) | 200 | /ui/title/s/204?releases=1&season=1&episode=1 | "Deep Field (2025)"; refusal: "TMDB gave no answer, so DMM could not search. Try again." | Refused (shows the releases found) |
+| Button "Show the releases" (Releases) | GET /ui/title/s/204 (releases, season, episode) | 200 | /ui/title/s/204?releases=1&season=1&episode=1#releases | "Deep Field (2025)"; refusal: "TMDB gave no answer, so DMM could not search. Try again." | Refused (shows the releases found) |
 
 ## title-up-to-date
 
@@ -552,7 +555,7 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Remove" (On your list since {date}, added here.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/s/205?did=removed&title=s.205 | "Tidewater (2024)"; notice: "Tidewater is off your list." | Done: says the title is off the list |
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/s/205?did=added&title=s.205&user=James | "Tidewater (2024)"; notice: "Tidewater is on James's list." | Done: says the title is on the list |
 | Link "9 episodes, seasons 1 to 2 · 1080p BluRay · added directly" (9 episodes, seasons 1 to 2 · 1080p BluRay · added directly) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "Tidewater.1080p.BluRay.x264"; refusal: "DMM has not read this copy's files yet." | Done: shows the page it names |
-| Button "Show the releases" (Releases) | GET /ui/title/s/205 (releases, season, episode) | 200 | /ui/title/s/205?releases=1&season=2&episode=1 | "Tidewater (2024)"; refusal: "TMDB gave no answer, so DMM could not search. Try again." | Refused (shows the releases found) |
+| Button "Show the releases" (Releases) | GET /ui/title/s/205 (releases, season, episode) | 200 | /ui/title/s/205?releases=1&season=2&episode=1#releases | "Tidewater (2024)"; refusal: "TMDB gave no answer, so DMM could not search. Try again." | Refused (shows the releases found) |
 
 ## title-partway
 
@@ -565,7 +568,7 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Remove" (On your list since {date}, added here.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/m/110?did=removed&title=m.110 | "Night Ferry (2015)"; notice: "Night Ferry is off your list." | Done: says the title is off the list |
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/m/110?did=added&title=m.110&user=James | "Night Ferry (2015)"; notice: "Night Ferry is on James's list." | Done: says the title is on the list |
 | Link "Film · 1080p BluRay · added directly" (Film · 1080p BluRay · added directly) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "Night.Ferry.1080p.BluRay.x264"; refusal: "DMM has not read this copy's files yet." | Done: shows the page it names |
-| Button "Show the releases" (Releases) | GET /ui/title/m/110 (releases) | 200 | /ui/title/m/110?releases=1 | "Night Ferry (2015)"; refusal: "TMDB gave no answer, so DMM could not search. Try again." | Refused (shows the releases found) |
+| Button "Show the releases" (Releases) | GET /ui/title/m/110 (releases) | 200 | /ui/title/m/110?releases=1#releases | "Night Ferry (2015)"; refusal: "TMDB gave no answer, so DMM could not search. Try again." | Refused (shows the releases found) |
 
 ## title-search-only
 
@@ -576,7 +579,7 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 |---|---|---|---|---|---|
 | Button "Add to my list" | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/title/m/301?did=added&title=m.301 | "Harbour Master (2018)"; notice: "Harbour Master is on your list." | Done: says the title is on the list |
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/m/301?did=added&title=m.301&user=James | "Harbour Master (2018)"; notice: "Harbour Master is on James's list." | Done: says the title is on the list |
-| Button "Show the releases" (Releases) | GET /ui/title/m/301 (releases) | 200 | /ui/title/m/301?releases=1 | "Harbour Master (2018)" | Done: shows the releases found |
+| Button "Show the releases" (Releases) | GET /ui/title/m/301 (releases) | 200 | /ui/title/m/301?releases=1#releases | "Harbour Master (2018)" | Done: shows the releases found |
 
 ## title-unfinished
 
@@ -590,7 +593,7 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Remove" (On James's list since {date}, added here. Not started.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/m/119?did=removed&title=m.119&user=James | "Zero Meridian (2014)"; notice: "Zero Meridian is off James's list." | Done: says the title is off the list |
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/m/119?did=added&title=m.119&user=Jo | "Zero Meridian (2014)"; notice: "Zero Meridian is on Jo's list." | Done: says the title is on the list |
 | Link "Film · 1080p BluRay · being fetched (63%)" (Film · 1080p BluRay · being fetched (63%)) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "Zero.Meridian.1080p.BluRay.x264"; refusal: "DMM has not read this copy's files yet." | Done: shows the page it names |
-| Button "Show the releases" (Releases) | GET /ui/title/m/119 (releases) | 200 | /ui/title/m/119?releases=1 | "Zero Meridian (2014)"; refusal: "TMDB gave no answer, so DMM could not search. Try again." | Refused (shows the releases found) |
+| Button "Show the releases" (Releases) | GET /ui/title/m/119 (releases) | 200 | /ui/title/m/119?releases=1#releases | "Zero Meridian (2014)"; refusal: "TMDB gave no answer, so DMM could not search. Try again." | Refused (shows the releases found) |
 
 ## title-missing-episodes
 
@@ -606,7 +609,7 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Remove" (On Jo's list since {date}, added here. Not started.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/s/207?did=removed&title=s.207&user=Jo | "Zodiac Coast (2024)"; notice: "Zodiac Coast is off Jo's list." | Done: says the title is off the list |
 | Link "6 episodes, season 1 · 1080p BluRay · added directly" (6 episodes, season 1 · 1080p BluRay · added directly) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "Zodiac.Coast.1080p.BluRay.x264"; refusal: "DMM has not read this copy's files yet." | Done: shows the page it names |
 | Link "1 episode, season 2 · 1080p BluRay · being fetched" (1 episode, season 2 · 1080p BluRay · being fetched) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "A copy"; refusal: "DMM is still checking this copy. It can be changed once the check is done." | Done: shows the page it names |
-| Button "Show the releases" (Releases) | GET /ui/title/s/207 (releases, season, episode) | 200 | /ui/title/s/207?releases=1&season=2&episode=2 | "Zodiac Coast (2024)"; refusal: "TMDB gave no answer, so DMM could not search. Try again." | Refused (shows the releases found) |
+| Button "Show the releases" (Releases) | GET /ui/title/s/207 (releases, season, episode) | 200 | /ui/title/s/207?releases=1&season=2&episode=2#releases | "Zodiac Coast (2024)"; refusal: "TMDB gave no answer, so DMM could not search. Try again." | Refused (shows the releases found) |
 
 ## title-missing-cannot-fetch
 
@@ -620,7 +623,7 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Remove" (On Jo's list since {date}, added here. Not started.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/s/208?did=removed&title=s.208&user=Jo | "Zone Seven (2024)"; notice: "Zone Seven is off Jo's list." | Done: says the title is off the list |
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/s/208?did=added&title=s.208&user=James | "Zone Seven (2024)"; notice: "Zone Seven is on James's list." | Done: says the title is on the list |
 | Link "6 episodes, season 1 · 1080p BluRay · added directly" (6 episodes, season 1 · 1080p BluRay · added directly) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "Zone.Seven.1080p.BluRay.x264"; refusal: "DMM has not read this copy's files yet." | Done: shows the page it names |
-| Button "Show the releases" (Releases) | GET /ui/title/s/208 (releases, season, episode) | 200 | /ui/title/s/208?releases=1&season=1&episode=1 | "Zone Seven (2024)"; refusal: "TMDB gave no answer, so DMM could not search. Try again." | Refused (shows the releases found) |
+| Button "Show the releases" (Releases) | GET /ui/title/s/208 (releases, season, episode) | 200 | /ui/title/s/208?releases=1&season=1&episode=1#releases | "Zone Seven (2024)"; refusal: "TMDB gave no answer, so DMM could not search. Try again." | Refused (shows the releases found) |
 
 ## title-missing-fetching
 
@@ -635,7 +638,7 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/s/209?did=added&title=s.209&user=Jo | "Zuma Point (2024)"; notice: "Zuma Point is on Jo's list." | Done: says the title is on the list |
 | Link "6 episodes, season 1 · 1080p BluRay · added directly" (6 episodes, season 1 · 1080p BluRay · added directly) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "Zuma.Point.1080p.BluRay.x264"; refusal: "DMM has not read this copy's files yet." | Done: shows the page it names |
 | Link "1 episode, season 2 · 1080p BluRay · being fetched" (1 episode, season 2 · 1080p BluRay · being fetched) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "A copy"; refusal: "DMM is still checking this copy. It can be changed once the check is done." | Done: shows the page it names |
-| Button "Show the releases" (Releases) | GET /ui/title/s/209 (releases, season, episode) | 200 | /ui/title/s/209?releases=1&season=2&episode=1 | "Zuma Point (2024)"; refusal: "TMDB gave no answer, so DMM could not search. Try again." | Refused (shows the releases found) |
+| Button "Show the releases" (Releases) | GET /ui/title/s/209 (releases, season, episode) | 200 | /ui/title/s/209?releases=1&season=2&episode=1#releases | "Zuma Point (2024)"; refusal: "TMDB gave no answer, so DMM could not search. Try again." | Refused (shows the releases found) |
 
 ## copy-unmatched
 
@@ -740,13 +743,13 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Remove" (On James's list since {date}, added here. Not started.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/m/121?did=removed&title=m.121&user=James | "Zwart Hall (2015)"; notice: "Zwart Hall is off James's list." | Done: says the title is off the list |
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/m/121?did=added&title=m.121&user=Jo | "Zwart Hall (2015)"; notice: "Zwart Hall is on Jo's list." | Done: says the title is on the list |
 | Link "Film · 1080p BluRay · added directly" (Film · 1080p BluRay · added directly) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "Zwart.Hall.1080p.BluRay.x264"; refusal: "DMM has not read this copy's files yet." | Done: shows the page it names |
-| Button "Show the releases" (Releases) | GET /ui/title/m/121 (releases) | 200 | /ui/title/m/121?releases=1 | "Zwart Hall (2015)" | Done: shows the releases found |
+| Button "Show the releases" (Releases) | GET /ui/title/m/121 (releases) | 200 | /ui/title/m/121?releases=2#releases | "Zwart Hall (2015)" | Done: shows the releases found |
 | Button "How it scored" (Zwart.Hall.2015.1080p.BluRay.x265.HDR 1080p · BluRay · HEVC…) | nothing |  | /ui/title/m/121?releases=1 | "Zwart Hall (2015)" | Done (no check: what it should lead to is not known) |
 | Button "Pick this release" (Zwart.Hall.2015.1080p.BluRay.x265.HDR 1080p · BluRay · HEVC…) | POST /ui/title/m/121/pick (hash, holds, passed) | 303, 200 | /ui/title/m/121?did=picked | "Zwart Hall (2015)"; notice: "DMM fetches the release you picked. This page says how far it has got." | Done: says DMM fetches the release picked |
 | Button "Never fetch this" (Zwart.Hall.2015.1080p.BluRay.x265.HDR 1080p · BluRay · HEVC…) | POST /ui/title/m/121/never (hash, name) | 303, 200 | /ui/title/m/121?did=never&hash={id}{id}00000002 | "Zwart Hall (2015)"; notice: "DMM never fetches that release again." | Done: says DMM never fetches the release again |
 | Button "How it scored" (Zwart.Hall.2015.1080p.BluRay.x264 1080p · BluRay · H.264 · 8…) | nothing |  | /ui/title/m/121?releases=1 | "Zwart Hall (2015)" | Done (no check: what it should lead to is not known) |
 | Button "Pick this release" (Zwart.Hall.2015.1080p.BluRay.x264 1080p · BluRay · H.264 · 8…) | POST /ui/title/m/121/pick (hash, holds, passed) | 303, 200 | /ui/title/m/121?did=picked | "Zwart Hall (2015)"; notice: "DMM fetches the release you picked. This page says how far it has got." | Done: says DMM fetches the release picked |
-| Button "Never fetch this" (Zwart.Hall.2015.1080p.BluRay.x264 1080p · BluRay · H.264 · 8…) | POST /ui/title/m/121/never (hash, name) | 303, 200 | /ui/title/m/121?did=never&hash={id}{id}00000000 | "Zwart Hall (2015)"; notice: "DMM never fetches that release again." | Done: says DMM never fetches the release again |
+| Button "Never fetch this" (Zwart.Hall.2015.1080p.BluRay.x264 1080p · BluRay · H.264 · 8…) | POST /ui/title/m/121/never (hash, name) | 303, 200 | /ui/title/m/121?did=never&hash={id}{id}00000000 | "Zwart Hall (2015)"; notice: "DMM never fetches that release again. DMM fetches a replacement and keeps this copy until one passes its checks." | Done: says DMM never fetches the release again |
 | Button "How it scored" (Zwart.Hall.2015.1080p.WEB.x264 1080p · WEB · H.264 · 3 GB…) | nothing |  | /ui/title/m/121?releases=1 | "Zwart Hall (2015)" | Done (no check: what it should lead to is not known) |
 | Button "Allow again" (Zwart.Hall.2015.1080p.WEB.x264 1080p · WEB · H.264 · 3 GB…) | POST /ui/title/m/121/allow (hash, scope) | 303, 200 | /ui/title/m/121?did=allowed&hash={id}{id}00000003&scope=all | "Zwart Hall (2015)"; notice: "DMM may fetch that release again." | Done: says DMM may fetch the release again |
 | Button "How it scored" (Zwart.Hall.2015.1080p.WEB-DL.x265 1080p · WEB · HEVC · 4.2…) | nothing |  | /ui/title/m/121?releases=1 | "Zwart Hall (2015)" | Done (no check: what it should lead to is not known) |
@@ -756,14 +759,16 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 
 ## title-releases-show
 
-In the `household` scenario, signed in as the admin: 20 controls, 11 controls pressed here.
+In the `household` scenario, signed in as the admin: 22 controls, 13 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
 | Button "Add to my list" | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/title/s/211?did=added&title=s.211 | "Zwin Estuary (2020)"; notice: "Zwin Estuary is on your list." | Done: says the title is on the list |
-| Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/s/211?did=added&title=s.211&user=James | "Zwin Estuary (2020)"; notice: "Zwin Estuary is on James's list." | Done: says the title is on the list |
-| Button "Show the releases" (Releases) | GET /ui/title/s/211 (releases, season, episode) | 200 | /ui/title/s/211?releases=1&season=1&episode=2 | "Zwin Estuary (2020)" | Done: shows the releases found |
+| Button "Keep forever" (On James's list since {date}, added here. Not started.) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/s/211?did=kept&title=s.211&user=James | "Zwin Estuary (2020)"; notice: "Zwin Estuary is kept forever on James's list." | Done: says the title is kept forever |
+| Button "Remove" (On James's list since {date}, added here. Not started.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/s/211?did=removed&title=s.211&user=James | "Zwin Estuary (2020)"; notice: "Zwin Estuary is off James's list." | Done: says the title is off the list |
+| Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/s/211?did=added&title=s.211&user=Jo | "Zwin Estuary (2020)"; notice: "Zwin Estuary is on Jo's list." | Done: says the title is on the list |
+| Button "Show the releases" (Releases) | GET /ui/title/s/211 (releases, season, episode) | 200 | /ui/title/s/211?releases=2&season=1&episode=2#releases | "Zwin Estuary (2020)" | Done: shows the releases found |
 | Button "How it scored" (Zwin.Estuary.S01-S03.1080p.BluRay.x265 Seasons 1 to 3 ·…) | nothing |  | /ui/title/s/211?releases=1&season=1&episode=2 | "Zwin Estuary (2020)" | Done (no check: what it should lead to is not known) |
 | Button "Never fetch this" (Zwin.Estuary.S01-S03.1080p.BluRay.x265 Seasons 1 to 3 ·…) | POST /ui/title/s/211/never (hash, name, season, episode) | 303, 200 | /ui/title/s/211?did=never&hash={id}{id}00000008&season=1&episode=2 | "Zwin Estuary (2020)"; notice: "DMM never fetches that release again." | Done: says DMM never fetches the release again |
 | Button "How it scored" (Zwin.Estuary.S01.1080p.BluRay.x265 Season 1, all 6 episodes…) | nothing |  | /ui/title/s/211?releases=1&season=1&episode=2 | "Zwin Estuary (2020)" | Done (no check: what it should lead to is not known) |
@@ -786,7 +791,7 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/m/122?did=added&title=m.122&user=Jo | "Zwolle Point (2013)"; notice: "Zwolle Point is on Jo's list." | Done: says the title is on the list |
 | Link "Film · 1080p BluRay · added directly" (Film · 1080p BluRay · added directly) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "Zwolle.Point.1080p.BluRay.x264"; refusal: "DMM has not read this copy's files yet." | Done: shows the page it names |
 | Link "Film · 1080p BluRay · Picked: being fetched (42%)" (Film · 1080p BluRay · Picked: being fetched (42%)) | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "A copy"; refusal: "DMM is still checking this copy. It can be changed once the check is done." | Done: shows the page it names |
-| Button "Show the releases" (Releases) | GET /ui/title/m/122 (releases) | 200 | /ui/title/m/122?releases=1 | "Zwolle Point (2013)" | Done: shows the releases found |
+| Button "Show the releases" (Releases) | GET /ui/title/m/122 (releases) | 200 | /ui/title/m/122?releases=1#releases | "Zwolle Point (2013)" | Done: shows the releases found |
 
 ## users
 
@@ -990,7 +995,7 @@ Its frame, the navigation with "Sign out" and the footer, is pressed here for ev
 
 ## library-member
 
-In the `household` scenario, signed in as the member: 125 controls, 119 controls pressed here.
+In the `household` scenario, signed in as the member: 128 controls, 122 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is the same 6 controls as on `watchlist-member`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
@@ -1105,6 +1110,9 @@ Its frame, the navigation with "Sign out" and the footer, is the same 6 controls
 | Link "Zwart Hall" (Zwart Hall (2015), hidden from a screen reader) | GET /ui/title/m/121 | 200 | /ui/title/m/121 | "Zwart Hall (2015)" | Done: shows the page it names |
 | Link "Zwart Hall (2015)" (Zwart Hall (2015)) | GET /ui/title/m/121 | 200 | /ui/title/m/121 | "Zwart Hall (2015)" | Done: shows the page it names |
 | Button "Add to my list" (Zwart Hall (2015)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.121#card-m-121 | "Library"; notice: "Zwart Hall is on your list." | Done: says the title is on the list |
+| Link "Zwin Estuary Waiting" (Zwin Estuary (2020), hidden from a screen reader) | GET /ui/title/s/211 | 200 | /ui/title/s/211 | "Zwin Estuary (2020)" | Done: shows the page it names |
+| Link "Zwin Estuary (2020)" (Zwin Estuary (2020)) | GET /ui/title/s/211 | 200 | /ui/title/s/211 | "Zwin Estuary (2020)" | Done: shows the page it names |
+| Button "Add to my list" (Zwin Estuary (2020)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=s.211#card-s-211 | "Library"; notice: "Zwin Estuary is on your list." | Done: says the title is on the list |
 | Link "Zwolle Point Fetching" (Zwolle Point (2013), hidden from a screen reader) | GET /ui/title/m/122 | 200 | /ui/title/m/122 | "Zwolle Point (2013)" | Done: shows the page it names |
 | Link "Zwolle Point (2013)" (Zwolle Point (2013)) | GET /ui/title/m/122 | 200 | /ui/title/m/122 | "Zwolle Point (2013)" | Done: shows the page it names |
 | Button "Add to my list" (Zwolle Point (2013)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.122#card-m-122 | "Library"; notice: "Zwolle Point is on your list." | Done: says the title is on the list |

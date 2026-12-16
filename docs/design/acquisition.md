@@ -92,6 +92,9 @@ A release that is new, or that was ranked below the pick and is better now, repl
 It is not staged when a copy above the pick stays beside it and dedup would rank that copy at least as high once the pick ended, since the new copy would then be removed and the film would end on a copy nobody picked.
 Consolidation takes a pack over a season with a picked episode only when the pack beats each pick.
 A pick made while the pass runs holds its slot: before a swap writes a slot, it reads the marks afresh and defers when the slot holds one the pass did not read or one that passes over the staged release.
+The same fresh read defers the swap when the staged release was turned away for the slot while the pass ran.
+`acquire`'s reap of a lapsed copy keeps a copy an open pick request names, since the pick job bounds that pick; a copy only a live mark names is reaped, and its mark goes with it.
+The pick job's swap writes no slot onto a torrent the account's listing does not hold, and a pick whose copy stays missing for a day fails.
 A pick above `MAX_RESOLUTION` stays while `ALLOW_RESOLUTION_DOWNGRADE` is off, since replacing it is a corrective downgrade.
 An upgrade swap's prune compares copies as dedup does, so it keeps a torrent that holds another title's live pick while that title is kept.
 When the marks or the pick requests cannot be read, the repoint and dedup move and remove nothing that tick, the upgrade pass defers the title, and a swap prunes nothing.

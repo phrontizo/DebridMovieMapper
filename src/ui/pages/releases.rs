@@ -11,8 +11,7 @@
 use super::copy::{code, size_text};
 use super::{form_error, message, thousands};
 use crate::corrections::Away;
-use crate::keeping::{self, TitleKey};
-use crate::picking::{self, PickRequest, PickScope, PickState, Requested};
+use crate::picking::{self, NotPickable, PickRequest, PickScope, PickState, Requested};
 use crate::release::{Codec, HardFilter, Holds, Part, ScorePart, Source};
 use crate::releases::{self, Facts, Line, Mark, ReleaseList, Unpickable};
 use crate::scraper::MediaKind;
@@ -45,8 +44,12 @@ const MOST_PASSED_OVER: usize = 200;
 /// a failed request.
 const FAILED_SHOWN_SECS: u64 = 7 * 86_400;
 
-/// The sentence of a pick refused because one of its film or episode is on its way (decision 7).
-const PICK_ON_ITS_WAY: &str = "A pick of this is still being fetched. Pick again once it is done.";
+/// The sentence of a pick refused because one of its film or episode is on its way (decision 7),
+/// whether it waits, is being fetched or is being checked.
+const PICK_ON_ITS_WAY: &str = "A pick of this is still on its way. Pick again once it is done.";
+
+/// The id of the box of the releases, which "Show the releases" and "Pick another release" lead to.
+pub(crate) const RELEASES_ID: &str = "releases";
 
 /// The sentence of a release of several seasons (decision 23).
 const SEVERAL_SEASONS: &str = "This release holds several seasons, so it cannot be picked.";
@@ -166,10 +169,11 @@ fn is_failed(r: &PickRequest) -> bool {
 /// How far the open pick `r` has got, as its line says it (rule 21): "Picked: waiting to be
 /// fetched", "Picked: being fetched (42%)", "Picked: being checked", with the episode for a show's
 /// pick: "Picked for S01E03: being checked". A pick of a copy `settled` in the library is checked
-/// where it is, with nothing to fetch: "Picked: waiting to be checked", then "being checked".
+/// where it is, with nothing to fetch, so it reads "Picked: being checked" from the start, and a
+/// pick that passed keeps those words until it is swapped in (ruling 26).
 fn progress_words(r: &PickRequest, progress: Option<f64>, settled: bool) -> String {
     let how = match &r.state {
-        PickState::Waiting if settled => "waiting to be checked".to_string(),
+        PickState::Waiting if settled => "being checked".to_string(),
         PickState::Waiting => "waiting to be fetched".to_string(),
         PickState::Fetching { .. } if settled => "being checked".to_string(),
         PickState::Fetching { .. } => match progress {
@@ -227,7 +231,8 @@ pub(super) async fn notice(
                 .zip(hash.as_deref())
                 .is_some_and(|(t, h)| is_turned_away(t, h)) =>
         {
-            Some(Notice::worked("DMM never fetches that release again."))
+            let (turned, hash) = turned.zip(hash.as_deref())?;
+            Some(Notice::worked(never_words(ctx, turned, hash).await))
         }
         DID_ALLOWED
             if turned
@@ -237,6 +242,40 @@ pub(super) async fn notice(
             Some(Notice::worked("DMM may fetch that release again."))
         }
         _ => None,
+    }
+}
+
+/// The notice once "Never fetch this" turned the release `hash` away, in the copy page's words for
+/// a mark of a whole copy: a release of several titles is "that set", and for a release the library
+/// holds the notice goes on to say what DMM does next ([`super::copy::next_after_never`]).
+async fn never_words(ctx: &Ctx, turned: &TurnedAway, hash: &str) -> String {
+    let titles: Vec<(MediaType, u64)> = turned
+        .of(hash)
+        .iter()
+        .find(|row| row.scope == Scope::Everything)
+        .map(|row| {
+            row.titles
+                .iter()
+                .map(|t| (crate::tasks::media_type_of(t.kind), t.tmdb_id))
+                .collect()
+        })
+        .unwrap_or_default();
+    let done = match titles.len() {
+        0 | 1 => "DMM never fetches that release again.",
+        _ => "DMM never fetches that set again, for any of its titles.",
+    };
+    let held = ctx
+        .app
+        .store
+        .get_torrent(hash.to_string())
+        .await
+        .is_some_and(|rec| rec.counts());
+    if !held || titles.is_empty() {
+        return done.to_string();
+    }
+    match super::copy::next_after_never(ctx, hash, &titles).await {
+        Some(next) => format!("{done} {next}"),
+        None => done.to_string(),
     }
 }
 
@@ -280,31 +319,25 @@ pub(super) struct Held<'a> {
     pub picks: &'a Picks,
 }
 
-/// Whether a pick may be made for `title` (rule 32): it is on a list, or it is neither leaving nor
-/// in the library only inside releases DMM fetched for other titles. `Err` holds the sentence that
+/// Whether a pick may be made for `title` ([`picking::may_pick`]). `Err` holds the sentence that
 /// says why not.
 fn may_pick(
     title: &(MediaType, u64),
     lists: &ListSnapshot,
     records: &[(String, TorrentRecord)],
 ) -> Result<(), &'static str> {
-    let key: TitleKey = title.clone();
-    let (listed, leaving) = keeping::listed_and_leaving(lists);
-    if listed.contains(&key) {
-        return Ok(());
-    }
-    if leaving.contains_key(&key) {
-        return Err("Nothing can be picked for a title that is leaving.");
-    }
-    if keeping::only_came_along(records, &key) {
-        return Err("Nothing can be picked for a title that only came with another one.");
-    }
-    Ok(())
+    picking::may_pick(title, lists, records).map_err(|why| match why {
+        NotPickable::Leaving => "Nothing can be picked for a title that is leaving.",
+        NotPickable::CameAlong => {
+            "Nothing can be picked for a title that only came with another one."
+        }
+        NotPickable::NobodyLists => "Nothing can be picked for a title nobody lists.",
+    })
 }
 
 /// Whether DMM fetches for `title` (rule 32): the title a pick may be made for, and not one that
-/// is leaving or only came along inside releases DMM fetched for other titles, for which a mark as
-/// bad fetches nothing.
+/// is leaving, only came along inside releases DMM fetched for other titles, or is on no list and
+/// not held as the library's own, for which a mark as bad fetches nothing.
 pub(super) fn is_fetched_for(
     title: &(MediaType, u64),
     lists: &ListSnapshot,
@@ -336,15 +369,20 @@ fn episode_asked(query: Option<&Form>, coverage: &[(String, Vec<(u32, u32)>)]) -
 }
 
 /// The box of the releases (rules 1 to 9): the form that asks for the list, a show's with the
-/// season and the episode, and, when `query` carries `releases=1`, the list one search finds,
-/// within `Ctx::list_wait` as a whole.
+/// season and the episode, and, when `query` carries `releases=1` or `releases=2`, the list one
+/// search finds, within `Ctx::list_wait` as a whole.
 pub(super) async fn releases_box(ctx: &Ctx, held: &Held<'_>, query: Option<&str>) -> Markup {
     let title = held.title;
     let path = title_path(title);
     let query = Form::parse(query.unwrap_or_default().as_bytes()).ok();
     let show = title.0 == MediaType::Show;
     let (season, episode) = episode_asked(query.as_ref(), held.coverage);
-    let asked = query.as_ref().and_then(|q| q.get("releases")) == Some("1");
+    let asked_with = query.as_ref().and_then(|q| q.get("releases"));
+    let asked = matches!(asked_with, Some("1" | "2"));
+    // The form leads to the box itself, `#releases`, so the page lands on the list, which sits at
+    // its end. A browser only scrolls to a fragment of the address it is on, so a page that shows
+    // the list asks again with the other value, and a press searches again.
+    let asks_with = if asked_with == Some("1") { "2" } else { "1" };
     let list = match asked {
         true => {
             let list = list(ctx, held, show.then_some((season, episode)));
@@ -362,10 +400,10 @@ pub(super) async fn releases_box(ctx: &Ctx, held: &Held<'_>, query: Option<&str>
         false => None,
     };
     html! {
-        section.box.releases {
+        section.box.releases #(RELEASES_ID) {
             h2 { "Releases" }
-            form.inline.ask method="get" action=(path) data-busy=(SEARCHING) {
-                input type="hidden" name="releases" value="1";
+            form.inline.ask method="get" action=(format!("{path}#{RELEASES_ID}")) data-busy=(SEARCHING) {
+                input type="hidden" name="releases" value=(asks_with);
                 @if show {
                     label for="season" { "Season" }
                     " "

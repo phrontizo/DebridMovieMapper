@@ -295,7 +295,8 @@ test('a film in a set DMM could not split says it stays, and why', async ({ page
 // another away. Opening the page lists nothing; "Show the releases" lists them all, best
 // first, with the copy the library holds marked, the one that failed a check and the one turned
 // away saying so, and the camera recording and the release above the highest resolution greyed at
-// the end with the filter that dropped each and nothing to press.
+// the end with the filter that dropped each and nothing to press. The page lands on the list,
+// which sits at its end, so the press shows what it did.
 test("an admin's page lists a film's releases on asking, with their marks, the filtered ones greyed", async ({ page, context }) => {
   await signIn(context, s, 'admin');
   const film = s.releases.film;
@@ -303,6 +304,8 @@ test("an admin's page lists a film's releases on asking, with their marks, the f
   await expect(page.locator('li.release')).toHaveCount(0);
   await page.getByRole('button', { name: 'Show the releases' }).click();
   await expect(page).toHaveURL(/[?&]releases=1/);
+  await expect(page).toHaveURL(/#releases$/);
+  await expect(page.locator('section#releases h2')).toBeInViewport();
   const lines = page.locator('li.release');
   await expect(lines).toHaveCount(6);
   await expect(page.locator('section.releases p.dim')).toHaveText('6 releases found, best first.');

@@ -163,11 +163,16 @@ where
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     if ctx.user.role != Role::Admin {
+        // A mark as bad changes nothing about what a copy is, so its address says so.
+        let why = match route(req.uri().path()) {
+            Some((_, Step::Bad)) => "Only an admin can change a copy or mark it as bad. ",
+            _ => "Only an admin can change what a copy is. ",
+        };
         return message(
             StatusCode::FORBIDDEN,
             Some(&ctx.user),
             "Admins only",
-            html! { "Only an admin can change what a copy is. " (home_link()) },
+            html! { (why) (home_link()) },
         );
     }
     let path = req.uri().path().to_string();
@@ -288,7 +293,7 @@ pub(super) fn code((season, episode): (u32, u32)) -> String {
 }
 
 /// Episodes as a phrase: "S01E02", "S01E02 to S01E04" for a run of one season, else each code.
-fn codes(episodes: &[(u32, u32)]) -> String {
+pub(super) fn codes(episodes: &[(u32, u32)]) -> String {
     let mut sorted = episodes.to_vec();
     sorted.sort_unstable();
     sorted.dedup();
@@ -1121,7 +1126,7 @@ async fn copy_page(ctx: &Ctx, copy: &Held, form: &Form) -> Response<Body> {
                     @if marks.rows.is_none() {
                         p.problem { "Whether this copy is marked as bad could not be read." }
                     } @else if marks.unreadable {
-                        p.marked { "DMM never fetches this release again: its mark as bad could not be read." }
+                        p.marked { "DMM never fetches this release again: why could not be read." }
                     } @else if let Some(row) = whole_mark {
                         p.marked { (marks.line(row)) }
                     } @else {
@@ -1309,20 +1314,34 @@ impl Marks {
 
     /// The line of `row`: who marked what as bad, when and why, and that nothing else was found
     /// when that is so. "Marked as bad by Ada on 3 Dec: Poor sound.", or for an episode "S02E03
-    /// marked as bad by Ada on 3 Dec: Wrong language.".
+    /// marked as bad by Ada on 3 Dec: Wrong language.". A release turned away with "Never fetch
+    /// this" was not marked as bad, and reads as the title page's mark words it: "Never fetched
+    /// since 3 Dec, by Ada.", or "S02E03 never fetched since 3 Dec, by Ada.".
     fn line(&self, row: &TurnedAwayRow) -> String {
-        let what = match row.scope {
-            Scope::Everything => "Marked as bad".to_string(),
+        let episode = match row.scope {
+            Scope::Everything => None,
             Scope::Episode {
                 season, episode, ..
-            } => format!("{} marked as bad", code((season, episode))),
+            } => Some(code((season, episode))),
         };
-        let mut line = format!(
-            "{what} by {} on {}: {}.",
-            row.by_name,
-            short_date(row.at),
-            row.reason.words()
-        );
+        let mut line = if row.reason == Reason::TurnedAway {
+            let what = match episode {
+                None => "Never fetched".to_string(),
+                Some(code) => format!("{code} never fetched"),
+            };
+            format!("{what} since {}, by {}.", short_date(row.at), row.by_name)
+        } else {
+            let what = match episode {
+                None => "Marked as bad".to_string(),
+                Some(code) => format!("{code} marked as bad"),
+            };
+            format!(
+                "{what} by {} on {}: {}.",
+                row.by_name,
+                short_date(row.at),
+                row.reason.words()
+            )
+        };
         if self.nothing_else_found(row) {
             line.push(' ');
             line.push_str(NOTHING_ELSE_FOUND);
@@ -1403,6 +1422,32 @@ impl Marked {
 /// otherwise a replacement. `None` when the lists or the records could not be read, and the page
 /// then says nothing of it.
 async fn next_after_mark(ctx: &Ctx, copy: &Held, marked: &Marked) -> Option<&'static str> {
+    let episodes = match marked {
+        Marked::Whole => None,
+        Marked::Episodes { show, episodes, .. } => Some((*show, episodes.as_slice())),
+    };
+    next_after_turning_away(ctx, &copy.hash, &marked.titles(copy), episodes).await
+}
+
+/// What DMM does once the release `hash` the library holds is turned away for everything, for
+/// the titles `titles` it holds: the words [`next_after_mark`] gives a mark of the whole copy, so a
+/// title's page says what the copy's page says (minor 6 of the releases plan's pages review).
+pub(super) async fn next_after_never(
+    ctx: &Ctx,
+    hash: &str,
+    titles: &[(MediaType, u64)],
+) -> Option<&'static str> {
+    next_after_turning_away(ctx, hash, titles, None).await
+}
+
+/// What DMM does once the release `hash` is turned away from `titles`, or from `episodes` of a
+/// show when they are given ([`next_after_mark`]).
+async fn next_after_turning_away(
+    ctx: &Ctx,
+    hash: &str,
+    titles: &[(MediaType, u64)],
+    episodes: Option<(u64, &[(u32, u32)])>,
+) -> Option<&'static str> {
     let store = &ctx.app.store;
     if store.setup_finished_at().await.is_none() {
         return Some(NOT_UNTIL_SETUP);
@@ -1412,7 +1457,7 @@ async fn next_after_mark(ctx: &Ctx, copy: &Held, marked: &Marked) -> Option<&'st
         Err(e) => {
             warn!(
                 "A copy's mark as bad could not read the lists for {}: {e}",
-                short(&copy.hash)
+                short(hash)
             );
             return None;
         }
@@ -1422,22 +1467,21 @@ async fn next_after_mark(ctx: &Ctx, copy: &Held, marked: &Marked) -> Option<&'st
         Err(e) => {
             warn!(
                 "A copy's mark as bad could not read the records for {}: {e}",
-                short(&copy.hash)
+                short(hash)
             );
             return None;
         }
     };
-    let fetched = marked
-        .titles(copy)
+    let fetched = titles
         .iter()
         .any(|title| super::releases::is_fetched_for(title, &lists, &records));
     if !fetched {
         return Some(NOBODY_LISTS_IT);
     }
-    let Marked::Episodes { show, episodes, .. } = marked else {
+    let Some((show, episodes)) = episodes else {
         return Some(FETCHES_A_REPLACEMENT);
     };
-    match episodes_fetched_again(store, &lists.entries, *show, episodes).await {
+    match episodes_fetched_again(store, &lists.entries, show, episodes).await {
         Ok(true) => Some(FETCHES_A_REPLACEMENT),
         Ok(false)
             if episodes
@@ -1450,7 +1494,7 @@ async fn next_after_mark(ctx: &Ctx, copy: &Held, marked: &Marked) -> Option<&'st
         Err(e) => {
             warn!(
                 "A copy's mark as bad could not read the plays for {}: {e}",
-                short(&copy.hash)
+                short(hash)
             );
             None
         }
@@ -1531,10 +1575,11 @@ async fn bad_notice(
             }
             let first = *episodes.iter().min()?;
             let href = format!(
-                "{}?season={}&episode={}",
+                "{}?season={}&episode={}#{}",
                 title_path(&(MediaType::Show, *show)),
                 first.0,
-                first.1
+                first.1,
+                super::releases::RELEASES_ID
             );
             (
                 format!("{} marked as bad.", codes(episodes)),
@@ -4310,7 +4355,7 @@ mod tests {
         );
         assert!(
             body.contains(
-                r#"<a href="/ui/title/s/1396?season=2&amp;episode=3">Pick another release for S02E03</a>"#
+                r#"<a href="/ui/title/s/1396?season=2&amp;episode=3#releases">Pick another release for S02E03</a>"#
             ),
             "{body}"
         );
@@ -4395,7 +4440,7 @@ mod tests {
             "{body}"
         );
         assert!(
-            body.contains(r#"<a href="/ui/title/s/1396?season=0&amp;episode=1">"#),
+            body.contains(r#"<a href="/ui/title/s/1396?season=0&amp;episode=1#releases">"#),
             "{body}"
         );
     }
@@ -4593,7 +4638,7 @@ mod tests {
             assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
             assert!(!body.contains("Mark as bad"), "{body}");
             assert!(
-                body.contains("Only an admin can change what a copy is."),
+                body.contains("Only an admin can change a copy or mark it as bad."),
                 "{body}"
             );
             let resp = r.ui.handle(get(&path)).await;
@@ -4604,6 +4649,11 @@ mod tests {
         for form in ["reason=poor-sound", "file=3&reason=poor-sound"] {
             let resp = r.post_as(&r.member_token, &path, form).await;
             assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{form}");
+            let body = body_text(resp).await;
+            assert!(
+                body.contains("Only an admin can change a copy or mark it as bad."),
+                "{body}"
+            );
             let resp = r.ui.handle(post(&path, form)).await;
             assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{form}");
         }
@@ -4824,6 +4874,51 @@ mod tests {
         reads_as_a_copy_page_should(&film);
     }
 
+    /// A release turned away with "Never fetch this" was not marked as bad, and its copy's page
+    /// words it as the title page does, for the whole copy and for an episode, and offers no mark
+    /// where it applies.
+    #[tokio::test]
+    async fn a_release_never_fetched_reads_as_the_title_page_words_it() {
+        use crate::turned_away::fixtures::{episode, row};
+        use crate::turned_away::{Reason, Scope};
+        let r = rig().await;
+        skyfall_served(&r.store).await;
+        pack_held(&r.store).await;
+        const AT: u64 = 1_800_000_000;
+        let never = |hash, scope| TurnedAwayRow {
+            reason: Reason::TurnedAway,
+            ..row(hash, scope, vec![], AT)
+        };
+        r.store
+            .turn_away(vec![
+                never(HASH, Scope::Everything),
+                never(PACK, episode(1396, 2, 3)),
+            ])
+            .await
+            .unwrap();
+        let (_, film) = r.page(&format!("/ui/copy/{ID}")).await;
+        let film = readable(&film);
+        assert!(
+            film.contains(&format!(
+                "Never fetched since {}, by Admin.",
+                short_date(AT)
+            )),
+            "{film}"
+        );
+        assert!(!film.contains("Marked as bad"), "{film}");
+        assert!(!film.contains("Turned away"), "{film}");
+        let (_, pack) = r.page(&format!("/ui/copy/{PACK_ID}")).await;
+        assert!(
+            readable(&pack).contains(&format!(
+                "S02E03 never fetched since {}, by Admin.",
+                short_date(AT)
+            )),
+            "{pack}"
+        );
+        assert!(!readable(&pack).contains("marked as bad by"), "{pack}");
+        reads_as_a_copy_page_should(&pack);
+    }
+
     /// A release whose row does not decode is turned away for everything, and the page says so
     /// and offers no mark; when the rows cannot be read at all it says that and offers none.
     #[tokio::test]
@@ -4834,9 +4929,8 @@ mod tests {
         let (_, body) = r.page(&format!("/ui/copy/{PACK_ID}")).await;
         assert!(mark_links(&body).is_empty(), "{body}");
         assert!(
-            readable(&body).contains(
-                "DMM never fetches this release again: its mark as bad could not be read."
-            ),
+            readable(&body)
+                .contains("DMM never fetches this release again: why could not be read."),
             "{body}"
         );
         r.store.make_json_table_unreadable("turned_away");

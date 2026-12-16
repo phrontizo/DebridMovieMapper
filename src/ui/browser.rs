@@ -1637,9 +1637,9 @@ fn title_json(title: &(MediaType, u64), name: &str) -> Value {
 /// - [`RELEASES_FILM`], Zwart Hall, which the library holds in one of the six releases the search
 ///   finds ([`releases_of`]). One of the others failed a check two days ago, and Alex turned
 ///   another away three days ago for its picture.
-/// - [`RELEASES_SHOW`], Zwin Estuary, which nobody lists and the library does not hold, whose
-///   second episode the search finds in its own release, in a pack of its first season, and in a
-///   release of its first three seasons.
+/// - [`RELEASES_SHOW`], Zwin Estuary, which James lists, so that a release can be picked for it,
+///   and which the library does not hold, whose second episode the search finds in its own
+///   release, in a pack of its first season, and in a release of its first three seasons.
 /// - [`PICKED_FILM`], Zwolle Point, which the library holds, and whose pick Alex made an hour ago
 ///   is being fetched, 42 percent of the way.
 ///
@@ -1694,6 +1694,16 @@ async fn hold_releases(app: &AppState, alex: &UserRecord, james: &UserRecord, no
         }])
         .await
         .unwrap();
+
+    list(
+        store,
+        james,
+        &RELEASES_SHOW,
+        EntryOrigin::Ui,
+        false,
+        ago(11),
+    )
+    .await;
 
     hold(store, PICKED_FILM, "Zwolle Point", Copy::held(), now).await;
     list(store, james, &PICKED_FILM, EntryOrigin::Ui, false, ago(12)).await;
@@ -2700,8 +2710,9 @@ async fn household_of(jellyfin: bool) -> Scenario {
     titles.insert("own_show".into(), own_changes["show"].clone());
     // The titles whose releases an admin's page lists, and the one with a pick on its way.
     let releases = hold_releases(&app, &alex, &james, now).await;
-    // The two James lists, whose listers `listers.spec.js` matches too.
+    // The three James lists, whose listers `listers.spec.js` matches too.
     titles.insert("releases_film".into(), releases["film"].clone());
+    titles.insert("releases_show".into(), releases["show"].clone());
     titles.insert("releases_picked".into(), releases["picked"].clone());
     // The film and the show whose copies Alex marked as bad, which James lists too.
     let marked = hold_marked_bad(&app, &alex, &james, now).await;
@@ -3271,14 +3282,15 @@ mod tests {
         }
         assert_eq!(waiting.matches("<article").count(), 2, "{waiting}");
         // James's "Fetching" holds four cards, the film whose pick is on its way among them, so
-        // the spec that follows his filter checks the whole list's order on more than two.
+        // the spec that follows his filter checks the whole list's order on more than two. The show
+        // whose releases are listed waits among his.
         let james_id = s.json["users"]["other"]["id"].as_str().unwrap();
         let james = crate::users::find(&s.app.store, james_id).await.unwrap();
         let token = session(&s.app.store, &james).await;
         let resp = s.ui.handle(signed(get("/ui/watchlist"), &token)).await;
         assert_eq!(
             filters(&body_text(resp).await),
-            ["All 15", "Fetching 4", "Waiting 1", "Not found yet 1"]
+            ["All 16", "Fetching 4", "Waiting 2", "Not found yet 1"]
         );
     }
 
@@ -3549,6 +3561,7 @@ mod tests {
         )
         .await;
         assert_eq!(show.matches(r#"<li class="release">"#).count(), 3, "{show}");
+        // James lists the show, so its releases can be picked (ruling 25 of the releases plan).
         for said in [
             "This episode · 1080p",
             "Season 1, all 6 episodes · 1080p",
@@ -3556,6 +3569,11 @@ mod tests {
         ] {
             assert!(show.contains(said), "{said}: {show}");
         }
+        assert_eq!(
+            show.matches(">Pick this release</button>").count(),
+            2,
+            "{show}"
+        );
 
         let picked = page_of(&s, "admin", &path("picked")).await;
         assert!(picked.contains("Picked: being fetched (42%)"), "{picked}");
@@ -3741,6 +3759,7 @@ mod tests {
             ("missing_episodes", &["James", "Jo"][..]),
             ("missing_cannot_fetch", &["Jo"][..]),
             ("missing_fetching", &["James"][..]),
+            ("releases_show", &["James"][..]),
         ] {
             assert_eq!(s.json["titles"][key]["listers"], json!(listers), "{key}");
         }

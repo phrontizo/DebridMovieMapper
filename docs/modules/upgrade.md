@@ -58,14 +58,16 @@ On the film path the picked copy alone sets the bar, and the swap replaces the p
 A better copy, such as one in a set that rule 40 keeps for another film, does not set the bar and is not replaced.
 It stays beside the new copy, though, and once the swap has ended the pick, dedup would remove the new copy if the better one ranks at least as high.
 So `kept_after_swap` counts every copy above the pick as staying, and a release that would lose to one of them is not staged: the pick keeps its slot (ruling 13 of the releases plan, `the_pick_is_judged_against_its_own_score`).
-Such a copy counts only while dedup would count it as serving (`tasks::serving_torrents`): one hidden by the instant repair, or whose cached file list shows no video or is missing, holds nothing against the release (ruling 15, `a_copy_above_the_pick_that_cannot_be_served_does_not_hold_back_an_upgrade`).
-When the cached file lists cannot be read, every such copy counts.
+Such a copy counts only while dedup would count it as serving (`tasks::serving_torrents`): one hidden by the instant repair, or whose cached file list shows no video or is missing, holds nothing against the release (ruling 15, `a_copy_above_the_pick_that_cannot_be_served_does_not_hold_back_an_upgrade`, `a_copy_above_the_pick_hidden_by_repair_does_not_hold_back_an_upgrade`).
+When the cached file lists cannot be read, every such copy counts (`unreadable_file_lists_count_every_staying_copy`).
 The per-episode phases already judge an episode at the copy its slot names, which is the pick.
 Consolidation would end every pick of the season, so while a slot of the season holds a live pick, it takes a pack only when `is_target_improvement` rates the pack an `Upgrade` on each pick, at the quality its copy serves the episode (ruling 12, `consolidation_does_not_take_a_pack_that_does_not_beat_a_pick`, `consolidation_takes_a_pack_that_beats_a_pick`).
 A pick whose copy is not among the show's copies cannot be judged, and the season is left as it is.
 A pick made while the pass runs is missing from the pass's read.
-So under `AppState::redundant_removal`, before it writes a slot, `apply_upgrade` and consolidation read the live marks of the slots they write afresh (`pick_since_the_pass_read`).
+So under `AppState::redundant_removal`, before it writes a slot, `apply_upgrade` and consolidation read the live marks of the slots they write afresh, with the turned-away releases (`decided_since_the_pass_read`).
 They roll the staged copy back and defer when one of those slots holds a mark the pass did not read, or a mark that passes over the staged release, or when the marks or the turned-away releases cannot be read (ruling 14, `a_pick_made_while_the_pass_ran_holds_its_slot_against_the_swap`, `consolidation_defers_for_a_pick_made_while_the_pass_ran`).
+They defer too when the fresh read turns the staged release away for one of those slots, so "Never fetch this" or a mark as bad written while the pass ran stops the swap (ruling 28, `a_release_turned_away_while_the_pass_ran_is_not_swapped_in`).
+The log line names the staged release by the first eight characters of its hash.
 A mark counts there only as the repoint and dedup honour it (`live_pick`), so a mark on a copy turned away for its slot holds nothing (ruling 15, `a_mark_on_a_turned_away_copy_does_not_hold_back_the_swap`).
 A pick above `MAX_RESOLUTION` is the bar, so every candidate is a corrective downgrade: nothing is staged while `ALLOW_RESOLUTION_DOWNGRADE` is off, and with it on a release within the ceiling is staged unless it was passed over (`a_pick_above_the_ceiling_stays_while_downgrades_are_off`).
 A film or show one of whose present copies belongs to a pick still open (requested and not failed) is deferred, as a film with a `Pending` copy is, and the pick job swaps that copy in (decision 20 of the releases plan; `a_title_with_an_open_pick_is_deferred`, `a_show_with_an_open_pick_is_deferred`).
@@ -86,7 +88,9 @@ It first checks the file of what was searched where it is, as `stage_pick` check
 It adds, deletes and blacklists nothing.
 `check_staged` is `check_file` with the staged copy deleted after a failure, and a wrong title or a probe reject blacklisted.
 
-`swap_in_pick(app, config, title, hash, slot_files, marks)` lists the account and then takes `redundant_removal`, as the upgrade's swap does (ruling 27, `the_swap_waits_for_redundant_removal`).
+`swap_in_pick(app, config, title, hash, slot_files, marks, staged_now)` lists the account and then takes `redundant_removal`, as the upgrade's swap does (ruling 27, `the_swap_waits_for_redundant_removal`).
+A listing that does not hold the pick's torrent swaps nothing and prunes nothing, and answers `PickNotSwapped::NotInTheAccount`, which the pick job counts as a put-off (`picking.md`); a pick `staged_now`, added in the same run, is exempt, since the debrid service can list an add late.
+Any other reason it swaps nothing is `PickNotSwapped::Waits`, with the words the job logs.
 Under it, it reads the turned-away releases afresh and leaves out each slot the release is turned away for.
 What it prunes: for a film, the film's other copies that count, through `supersede_hashes`; for a show, the copies that served the slots it fills, once no other slot names them and every other episode they hold is held by another listed copy.
 A read of a copy the swap changes within the idle window of `config` puts it off with nothing changed, and so does a pick whose record no longer stands (`Verified`, counting, holding the title).

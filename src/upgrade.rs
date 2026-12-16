@@ -2009,10 +2009,11 @@ async fn apply_upgrade(
     let _judging = app.redundant_removal.lock().await;
     // A pick swapped into one of the staged slots while the pass ran, or one that passes the staged
     // release over, holds the slot (ruling 14 of the releases plan): the pass chose the release
-    // without it. Roll the staged copy back, as for a read below; the next pass judges the slot
-    // against the pick.
+    // without it. A staged release turned away for one of the slots since the pass read the table
+    // is not swapped in either (ruling 28). Roll the staged copy back, as for a read below; the
+    // next pass judges the slot again.
     let slots: Vec<String> = staged.slot_files.iter().map(|(s, _)| s.clone()).collect();
-    if let Some(reason) = pick_since_the_pass_read(app, &staged.hash, &slots).await {
+    if let Some(reason) = decided_since_the_pass_read(app, &staged.hash, &slots).await {
         roll_back_recorded(app, &staged).await;
         return Err(SwapSkip::Deferred(reason));
     }
@@ -2083,18 +2084,20 @@ async fn apply_upgrade(
     Ok(())
 }
 
-/// Why the swap to the staged release `staged` must not write `slots` now, if it must not (ruling
-/// 14 of the releases plan): one of them holds a live pick the pass did not read
-/// ([`UpgradePass::decided`]; a pass that read no marks read none), or a live pick that passes
-/// `staged` over. A pick counts only as the repoint and dedup honour it ([`live_pick`]), so a mark
-/// on a copy turned away for its slot holds nothing (ruling 15). The turned-away releases and the
-/// live marks, all that decides whether a mark holds, are read afresh, by a caller holding
-/// `AppState::redundant_removal`, and a read that fails defers too.
-async fn pick_since_the_pass_read(
+/// Why the swap to the staged release `staged` must not write `slots` now, if it must not (rulings
+/// 14 and 28 of the releases plan): `staged` is now turned away for one of them, as "Never fetch
+/// this" pressed while the pass ran does; one of them holds a live pick the pass did not read
+/// ([`UpgradePass::decided`]; a pass that read no marks read none); or a live pick passes `staged`
+/// over. A pick counts only as the repoint and dedup honour it ([`live_pick`]), so a mark on a
+/// copy turned away for its slot holds nothing (ruling 15). The turned-away releases and the live
+/// marks are read afresh, by a caller holding `AppState::redundant_removal`, and a read that fails
+/// defers too.
+async fn decided_since_the_pass_read(
     app: &UpgradePass<'_>,
     staged: &str,
     slots: &[String],
 ) -> Option<String> {
+    let short = staged.get(..8).unwrap_or(staged);
     let read_now = async {
         Ok::<_, crate::error::AppError>(crate::selection::DecidedTables {
             turned_away: app.store.try_turned_away().await?,
@@ -2112,6 +2115,13 @@ async fn pick_since_the_pass_read(
     };
     let read = app.decided.get();
     for slot in slots {
+        let refused = crate::selection::parse_slot(slot)
+            .is_some_and(|key| now.decided().refuses(staged, key.tmdb, key.episode));
+        if refused {
+            return Some(format!(
+                "{short} was turned away for slot {slot} while the pass ran; deferring"
+            ));
+        }
         let Some(mark) = live_pick(&now, slot) else {
             continue;
         };
@@ -2129,7 +2139,7 @@ async fn pick_since_the_pass_read(
             .any(|h| h.eq_ignore_ascii_case(staged))
         {
             return Some(format!(
-                "the pick of slot {slot} passes over {staged}; deferring"
+                "the pick of slot {slot} passes over {short}; deferring"
             ));
         }
     }
@@ -2501,6 +2511,36 @@ pub(crate) async fn pick_in_the_account(
 /// The pick job's reason for a release whose files span seasons.
 pub(crate) const SEVERAL_SEASONS: &str = "SeveralSeasons";
 
+/// Why [`swap_in_pick`] swapped nothing in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PickNotSwapped {
+    /// The account's listing does not hold the pick's torrent (ruling 27 of the releases plan).
+    NotInTheAccount,
+    /// Anything else, said in the words given: the pick waits for the next run.
+    Waits(String),
+}
+
+impl From<String> for PickNotSwapped {
+    fn from(why: String) -> Self {
+        PickNotSwapped::Waits(why)
+    }
+}
+
+impl From<&str> for PickNotSwapped {
+    fn from(why: &str) -> Self {
+        PickNotSwapped::Waits(why.to_string())
+    }
+}
+
+impl std::fmt::Display for PickNotSwapped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PickNotSwapped::NotInTheAccount => f.write_str("the account does not list it"),
+            PickNotSwapped::Waits(why) => f.write_str(why),
+        }
+    }
+}
+
 /// Swap the pick `hash` into the slots `slot_files` of the title `title`, with `marks` (one per
 /// slot), and prune what it replaced, as the upgrade swaps a staged copy in (decision 21 of the
 /// releases plan). Under `AppState::redundant_removal`, like every swap and dedup (ruling 27): the
@@ -2512,7 +2552,10 @@ pub(crate) const SEVERAL_SEASONS: &str = "SeveralSeasons";
 /// What is pruned then: for a film, its other copies ([`supersede_hashes`]); for a show, the copies
 /// that served the slots it filled, once no slot names them and every other episode they hold is
 /// held by another copy. Each through rule 40 ([`prunable_after_swap`]) and a claim right before
-/// its delete. `Err` says why nothing was swapped; the pick waits for the next run.
+/// its delete. Before any of it the listing must hold the pick's torrent, so no slot is written
+/// onto a torrent the account does not hold and nothing is pruned behind one (ruling 27); a pick
+/// `staged_now`, added in this run, is exempt, since the debrid service can list an add late.
+/// `Err` says why nothing was swapped; the pick waits for the next run.
 pub(crate) async fn swap_in_pick(
     app: &AppState,
     config: &std::sync::Arc<crate::config::Config>,
@@ -2520,7 +2563,8 @@ pub(crate) async fn swap_in_pick(
     hash: &str,
     slot_files: &[(String, String)],
     marks: Vec<(String, crate::picking::SlotPick)>,
-) -> Result<(), String> {
+    staged_now: bool,
+) -> Result<(), PickNotSwapped> {
     let pass = UpgradePass::with_config(app, config.clone());
     let idle_window = Duration::from_secs(config.upgrade.idle_secs);
     let hash = hash.to_ascii_lowercase();
@@ -2533,6 +2577,9 @@ pub(crate) async fn swap_in_pick(
         .map_err(|e| format!("the listing failed before the swap ({e})"))?;
     if crate::tasks::listing_is_suspect(&app.store, &listing).await {
         return Err("the listing is empty while torrents are known".into());
+    }
+    if !staged_now && !listing.iter().any(|t| t.hash.eq_ignore_ascii_case(&hash)) {
+        return Err(PickNotSwapped::NotInTheAccount);
     }
     let _judging = app.redundant_removal.lock().await;
     let turned_away = app
@@ -2643,7 +2690,7 @@ pub(crate) async fn swap_in_pick(
     match app.store.swap_in_pick_slots(writes).await {
         Ok(true) => {}
         Ok(false) => return Err("a slot changed since the swap read it".into()),
-        Err(e) => return Err(format!("the slots could not be written ({e})")),
+        Err(e) => return Err(format!("the slots could not be written ({e})").into()),
     }
     info!(
         "picking: {media_type:?} {tmdb_id} now served from the pick {}",
@@ -6073,13 +6120,16 @@ async fn consolidate_show_seasons(
             // in-memory checks and the provider's deletes only.
             let _judging = app.redundant_removal.lock().await;
             // A pick swapped into a slot of the season while the pass ran, or one that passes the
-            // pack over, holds its slot, as at [`apply_upgrade`] (ruling 14 of the releases plan).
+            // pack over, holds its slot, and a pack turned away for one of them since is not taken,
+            // as at [`apply_upgrade`] (rulings 14 and 28 of the releases plan).
             let season_slots: Vec<String> = eps
                 .iter()
                 .filter(|(s, _, _)| *s == season)
                 .map(|(s, e, _)| crate::store::episode_slot(tmdb_id, *s, *e))
                 .collect();
-            if let Some(reason) = pick_since_the_pass_read(app, &r.info_hash, &season_slots).await {
+            if let Some(reason) =
+                decided_since_the_pass_read(app, &r.info_hash, &season_slots).await
+            {
                 discard_staged(app, &r.info_hash, &torrent_id).await;
                 return Err(UpgradeSkip::Deferred(format!("s{season} {reason}")));
             }
@@ -25710,6 +25760,76 @@ mod tests {
         }
     }
 
+    /// Ruling 15 of the releases plan: a copy above the pick that the instant repair hides serves
+    /// nothing in dedup, so it holds back no upgrade, even with a cached file list that shows both
+    /// films. Shown, the same copy holds the REMUX back (`the_pick_is_judged_against_its_own_score`).
+    #[tokio::test]
+    async fn a_copy_above_the_pick_hidden_by_repair_does_not_hold_back_an_upgrade() {
+        for hidden in [false, true] {
+            let store = mem_store().await;
+            put_set_info(&store, &["Set/M.2020.mkv", "Set/N.2021.mkv"]).await;
+            let set = crate::torrents::fixtures::added_directly(
+                vec![held_film(SET_FILM, "M"), held_film(OTHER_FILM, "N")],
+                set_files(q2160_remux(), q1080_remux()),
+            );
+            let single = crate::torrents::fixtures::added_directly(
+                vec![held_film(SET_FILM, "M")],
+                vec![film_file_of("M.2020.720p.WEB.mkv", SET_FILM, q720_web())],
+            );
+            list_movie(&store, OTHER_FILM).await;
+            let (app, _, _) = pass_over(&store, vec![("hset", set), ("hpick", single)]).await;
+            pick(&store, movie_slot(SET_FILM), "hpick", &[]).await;
+            let mut config = (*app.config.get()).clone();
+            uhd_ceiling(&mut config);
+            app.config.set(config);
+            if hidden {
+                app.repair_manager.mark_broken("t-hset").await;
+            }
+
+            run_upgrade_once(&app).await;
+
+            let expected = if hidden { "hnew" } else { "hpick" };
+            assert_eq!(set_film_slot(&store).await, expected, "hidden: {hidden}");
+        }
+    }
+
+    /// Ruling 15 of the releases plan: when the cached file lists cannot be read, every copy the
+    /// swap leaves in place counts, which stages less. The set's 2160p copy, whose file list would
+    /// show no video, then holds the REMUX back, and the pick keeps its slot.
+    #[tokio::test]
+    async fn unreadable_file_lists_count_every_staying_copy() {
+        for unreadable in [false, true] {
+            let store = mem_store().await;
+            put_set_info(&store, &["Set/readme.txt"]).await;
+            let set = crate::torrents::fixtures::added_directly(
+                vec![held_film(SET_FILM, "M"), held_film(OTHER_FILM, "N")],
+                set_files(q2160_remux(), q1080_remux()),
+            );
+            let single = crate::torrents::fixtures::added_directly(
+                vec![held_film(SET_FILM, "M")],
+                vec![film_file_of("M.2020.720p.WEB.mkv", SET_FILM, q720_web())],
+            );
+            list_movie(&store, OTHER_FILM).await;
+            let (app, _, _) = pass_over(&store, vec![("hset", set), ("hpick", single)]).await;
+            pick(&store, movie_slot(SET_FILM), "hpick", &[]).await;
+            let mut config = (*app.config.get()).clone();
+            uhd_ceiling(&mut config);
+            app.config.set(config);
+            if unreadable {
+                store.make_json_table_unreadable("torrent_infos");
+            }
+
+            run_upgrade_once(&app).await;
+
+            let expected = if unreadable { "hpick" } else { "hnew" };
+            assert_eq!(
+                set_film_slot(&store).await,
+                expected,
+                "unreadable: {unreadable}"
+            );
+        }
+    }
+
     /// Rule 17 in consolidation: no season pack is staged that the admin passed over for an
     /// episode of the season whose slot holds a pick. Without it passed over, the pack is staged.
     #[tokio::test]
@@ -26349,6 +26469,34 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Ruling 28 of the releases plan: "Never fetch this" pressed on the staged release after the
+    /// pass read the turned-away releases stops the swap. The slot stays with `hold`, and the
+    /// staged copy is rolled back.
+    #[tokio::test]
+    async fn a_release_turned_away_while_the_pass_ran_is_not_swapped_in() {
+        let (store, app, deleted) = swap_with_staged_record(true).await;
+        let pass = UpgradePass::new(&app);
+        decided(&pass).await.unwrap();
+        turn_away(&store, "hnew", crate::turned_away::Scope::Everything).await;
+        let r = apply_upgrade(
+            &pass,
+            staged_movie_swap(),
+            replacing_hold(&app),
+            Duration::from_secs(300),
+        )
+        .await;
+        assert!(matches!(r, Err(SwapSkip::Deferred(_))), "{r:?}");
+        assert_eq!(
+            store.get_selection(movie_slot(27205)).await.unwrap().hash,
+            "hold"
+        );
+        assert_eq!(
+            *deleted.lock().unwrap(),
+            ["tnew"],
+            "the staged copy is rolled back"
+        );
     }
 
     /// Ruling 15 of the releases plan: the swap's fresh read of the marks honours a mark as the

@@ -117,6 +117,46 @@ pub(crate) enum Requested {
     SetupNotFinished,
 }
 
+/// Why no pick may be made for a title (rule 32, ruling 25).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NotPickable {
+    /// It is on no list and has a leaving time.
+    Leaving,
+    /// It is in the library only inside releases DMM fetched for other titles.
+    CameAlong,
+    /// It is on no list, and the library does not hold it at all.
+    NobodyLists,
+}
+
+/// Whether a pick may be made for the title `key` (rules 20 and 32, ruling 25): it is on a list,
+/// or the library holds it as its own and it is not leaving, so it waits for the designated user
+/// ([`keeping::waiting_for_the_designated_user`]). A pick for any other title would be fetched for
+/// a title DMM is not keeping, and its copy would then put the title on the designated user's
+/// list. `lists` and `records` are the lists and every torrent record, both read whole.
+///
+/// [`keeping::waiting_for_the_designated_user`]: crate::keeping::waiting_for_the_designated_user
+pub(crate) fn may_pick(
+    key: &crate::keeping::TitleKey,
+    lists: &crate::store::ListSnapshot,
+    records: &[(String, TorrentRecord)],
+) -> Result<(), NotPickable> {
+    use crate::keeping;
+    let (listed, leaving) = keeping::listed_and_leaving(lists);
+    if listed.contains(key) {
+        return Ok(());
+    }
+    if leaving.contains_key(key) {
+        return Err(NotPickable::Leaving);
+    }
+    if keeping::waiting_for_the_designated_user(records, &listed, &leaving).contains(key) {
+        return Ok(());
+    }
+    if keeping::only_came_along(records, key) {
+        return Err(NotPickable::CameAlong);
+    }
+    Err(NotPickable::NobodyLists)
+}
+
 /// Record the pick `req` and wake the pick job, answering at once (rule 10): the job fetches,
 /// checks and swaps it in on its own.
 pub(crate) async fn request(app: &AppState, req: PickRequest) -> Result<Requested, AppError> {
@@ -148,6 +188,11 @@ pub(crate) const UNVERIFIABLE: &str = "Unverifiable";
 /// The probe could not fetch the pick's file for a day (`observe`'s verify deadline, and the
 /// job's bound on a check put off, ruling 22).
 const PROBE_UNFETCHABLE: &str = "ProbeUnfetchable";
+/// The title is one no pick may be made for when the job takes the pick up (rule 32): nobody lists
+/// it, and the library does not hold it as its own.
+const NOT_LISTED: &str = "NotListed";
+/// TMDB knows no IMDB id for the title, so the search cannot be made.
+const NO_IMDB_ID: &str = "NoImdbId";
 
 /// The page's words for why a pick failed, from the reason its request holds (decision 23 and the
 /// wording rules of DESIGN.md).
@@ -164,6 +209,9 @@ pub(crate) fn failure_words(reason: &str) -> &'static str {
         // The reason of a check put off for a day as well as of a file the probe could not fetch.
         PROBE_UNFETCHABLE => "DMM could not check it",
         NOT_OFFERED => "the search no longer offers this release",
+        NOT_LISTED => "nobody lists the title",
+        // As the pages word a title with no IMDB id elsewhere ("its details are incomplete").
+        NO_IMDB_ID => "the title's details are incomplete",
         crate::upgrade::SEVERAL_SEASONS => "it holds several seasons",
         TURNED_AWAY => "it is turned away for this title",
         CORRECTED_AWAY => "a correction moved it to another title",
@@ -321,8 +369,8 @@ async fn trusted_listing(app: &AppState, req: &PickRequest) -> Option<Vec<Torren
 /// inferred from the record. One that passes is swapped in with the slots its files fill
 /// ([`crate::upgrade::pick_in_the_account`]); one turned away for every slot it would fill fails.
 /// A check that is put off leaves the request `Fetching`, so the next run takes it up again from
-/// its copy without searching (ruling 21), and keeps the time it was first put off: one put off
-/// again a day or more after that fails `ProbeUnfetchable`, with nothing deleted (ruling 22).
+/// its copy without searching (ruling 21), and counts against the put-off bound ([`put_off`]), as
+/// a copy the account's listing does not hold does (ruling 27): that leaves the request as it is.
 async fn settle_copy(
     app: &AppState,
     config: &Arc<Config>,
@@ -330,12 +378,17 @@ async fn settle_copy(
     areq: &AcquireRequest,
     listing: &[Torrent],
 ) -> Step {
-    let short = short(&req.hash);
     let Some(torrent) = listing
         .iter()
         .find(|t| t.hash.eq_ignore_ascii_case(&req.hash))
     else {
-        debug!("picking: the account does not list the copy of the pick {short}; it waits");
+        put_off(
+            app,
+            req,
+            "the account does not list its copy",
+            req.state.clone(),
+        )
+        .await;
         return Step::Done;
     };
     let Some(req) = move_to(app, req, PickState::Checking).await else {
@@ -343,19 +396,8 @@ async fn settle_copy(
     };
     let checking = &req;
     let waits = |why: String| async move {
-        let now = now_secs();
-        let first = checking.check_put_off_at.unwrap_or(now);
-        if now.saturating_sub(first) >= CHECK_PUT_OFF_LIMIT_SECS {
-            info!(
-                "picking: the check of the pick {short} has been put off for a day ({why}); it fails"
-            );
-            fail(app, checking, PROBE_UNFETCHABLE).await;
-            return;
-        }
-        debug!("picking: the check of the pick {short} is put off: {why}");
-        if let Err(e) = app.store.put_pick_off(checking, now).await {
-            warn!("picking: the pick {short} could not be put off ({e})");
-        }
+        let to = PickState::Fetching { since: now_secs() };
+        put_off(app, checking, &why, to).await;
     };
     match crate::upgrade::pick_in_the_account(app, config, &req, areq, &torrent.id).await {
         Ok(slot_files) if slot_files.is_empty() => {
@@ -367,7 +409,7 @@ async fn settle_copy(
                 slot_files: slot_files.clone(),
             };
             if let Some(passed) = move_to(app, &req, to).await {
-                swap_held(app, config, &passed, &slot_files).await;
+                swap_held(app, config, &passed, &slot_files, false).await;
             }
             Step::Done
         }
@@ -399,9 +441,29 @@ async fn wait_again(app: &AppState, req: &PickRequest) -> Option<PickRequest> {
     move_to(app, req, PickState::Waiting).await
 }
 
-/// How long the check of a copy where it is may go on being put off before the pick fails as
-/// `ProbeUnfetchable` (ruling 22), as `observe`'s verify deadline bounds a fetched copy.
+/// How long a pick may go on being put off before it fails as `ProbeUnfetchable` (rulings 22 and
+/// 27), as `observe`'s verify deadline bounds a fetched copy.
 const CHECK_PUT_OFF_LIMIT_SECS: u64 = 24 * 3600;
+
+/// Put the pick `req` off for `why`, moving it to `to` (rulings 22 and 27): a check of its copy
+/// that gave no verdict, a staging check put off, or a copy the account's listing does not hold.
+/// The time of the first put-off is kept, and the next put-off a day or more after it fails the
+/// pick `ProbeUnfetchable` with nothing deleted, so no request stays in flight, and no staged
+/// release is added again and again, for good.
+async fn put_off(app: &AppState, req: &PickRequest, why: &str, to: PickState) {
+    let short = short(&req.hash);
+    let now = now_secs();
+    let first = req.check_put_off_at.unwrap_or(now);
+    if now.saturating_sub(first) >= CHECK_PUT_OFF_LIMIT_SECS {
+        info!("picking: the pick {short} has been put off for a day ({why}); it fails");
+        fail(app, req, PROBE_UNFETCHABLE).await;
+        return;
+    }
+    debug!("picking: the pick {short} is put off: {why}");
+    if let Err(e) = app.store.put_pick_off(req, now, to).await {
+        warn!("picking: the pick {short} could not be put off ({e})");
+    }
+}
 
 /// How many times a request found `Fetching` with its copy gone may be fetched again (ruling 21).
 const FETCH_RETAKES: u32 = 2;
@@ -460,10 +522,14 @@ enum Step {
     Busy,
 }
 
-/// Take up the waiting pick `req` under `config`: search what it was picked for again (decision
-/// 5), then, under the run gate, find it in the account, stage it when it is ready, or fetch it.
+/// Take up the waiting pick `req` under `config`: check again that a pick may be made for its
+/// title ([`still_pickable`]), search what it was picked for again (decision 5), then, under the
+/// run gate, find it in the account, stage it when it is ready, or fetch it.
 async fn take_up(app: &AppState, config: &Arc<Config>, req: &PickRequest) -> Step {
     let short = short(&req.hash);
+    if !still_pickable(app, req).await {
+        return Step::Done;
+    }
     let Some(areq) = request_of(app, req).await else {
         return Step::Done;
     };
@@ -553,7 +619,7 @@ async fn take_up(app: &AppState, config: &Arc<Config>, req: &PickRequest) -> Ste
                     slot_files: staged.slot_files.clone(),
                 };
                 if let Some(passed) = move_to(app, &checking, to).await {
-                    swap_held(app, config, &passed, &staged.slot_files).await;
+                    swap_held(app, config, &passed, &staged.slot_files, true).await;
                 }
                 Step::Done
             }
@@ -566,8 +632,9 @@ async fn take_up(app: &AppState, config: &Arc<Config>, req: &PickRequest) -> Ste
                 Step::Done
             }
             Err(crate::upgrade::PickStaging::Deferred(why)) => {
-                debug!("picking: the pick {short} waits: {why}");
-                move_to(app, &checking, PickState::Waiting).await;
+                // Staging deleted the copy again. The next run adds it again, so the put-off is
+                // bounded as a check where it is (ruling 27).
+                put_off(app, &checking, &why, PickState::Waiting).await;
                 Step::Done
             }
             Err(crate::upgrade::PickStaging::Busy) => {
@@ -580,9 +647,45 @@ async fn take_up(app: &AppState, config: &Arc<Config>, req: &PickRequest) -> Ste
     }
 }
 
+/// Whether the title of the waiting pick `req` is still one a pick may be made for ([`may_pick`]),
+/// as the page checked when the pick was made (rule 32): a title that started leaving since, or
+/// whose copy went, fails the pick `NotListed`, so nothing is fetched for a title DMM is not
+/// keeping. The lists and the records are read whole, and a read that fails leaves the pick
+/// waiting: an unread library is not taken for an empty one.
+async fn still_pickable(app: &AppState, req: &PickRequest) -> bool {
+    let short = short(&req.hash);
+    let lists = match app.store.list_snapshot().await {
+        Ok(lists) => lists,
+        Err(e) => {
+            warn!("picking: the lists could not be read ({e}); the pick {short} waits");
+            return false;
+        }
+    };
+    let records = match app.store.try_all_torrents().await {
+        Ok(records) => records,
+        Err(e) => {
+            warn!("picking: the records could not be read ({e}); the pick {short} waits");
+            return false;
+        }
+    };
+    let key = (
+        MediaType::from(req.scope.title.kind),
+        req.scope.title.tmdb_id,
+    );
+    match may_pick(&key, &lists, &records) {
+        Ok(()) => true,
+        Err(why) => {
+            debug!("picking: no pick may be made for the title of {short} now ({why:?})");
+            fail(app, req, NOT_LISTED).await;
+            false
+        }
+    }
+}
+
 /// The request a fetch of what `req` was picked for would be built from: a copy the library holds
 /// of the title gives it, else TMDB, as a fetch builds it; the episode is the one searched. `None`
-/// when neither can, and the pick then waits, or fails when TMDB knows no IMDB id for the title.
+/// when neither can, and the pick then waits, or fails `NoImdbId` when TMDB knows no IMDB id for
+/// the title.
 async fn request_of(app: &AppState, req: &PickRequest) -> Option<AcquireRequest> {
     let kind = req.scope.title.kind;
     let tmdb_id = req.scope.title.tmdb_id;
@@ -621,7 +724,7 @@ async fn request_of(app: &AppState, req: &PickRequest) -> Option<AcquireRequest>
     {
         Ok(Some(areq)) => Some(areq),
         Ok(None) => {
-            fail(app, req, NOT_OFFERED).await;
+            fail(app, req, NO_IMDB_ID).await;
             None
         }
         Err(e) => {
@@ -729,19 +832,22 @@ async fn swap(
     slot_files: &[(String, String)],
 ) {
     let _run = app.run_gate.run().await;
-    swap_held(app, config, req, slot_files).await;
+    swap_held(app, config, req, slot_files, false).await;
 }
 
 /// Swap the pick `req`, which passed with `slot_files`, into its slots under `config`, and remove
 /// its request once it is in. The caller holds the run gate: a second read of it here would wait
-/// behind a switch that waits for the first. One whose copy no longer stands fails; any other
-/// reason it could not be swapped in (a read in progress, a slot that changed) leaves it to the
-/// next run.
+/// behind a switch that waits for the first. One whose copy no longer stands fails. One whose
+/// torrent the account's listing does not hold is put off as it is, still `Passed` ([`put_off`],
+/// ruling 27), unless it was `staged_now`, in this run, which a listing may not show yet. Any
+/// other reason it could not be swapped in (a read in progress, a slot that changed) leaves it to
+/// the next run.
 async fn swap_held(
     app: &AppState,
     config: &Arc<Config>,
     req: &PickRequest,
     slot_files: &[(String, String)],
+    staged_now: bool,
 ) {
     let short = short(&req.hash);
     let kind = req.scope.title.kind;
@@ -791,11 +897,23 @@ async fn swap_held(
         })
         .collect();
     let title = (MediaType::from(kind), tmdb_id);
-    match crate::upgrade::swap_in_pick(app, config, title, &req.hash, slot_files, marks).await {
+    let swapped =
+        crate::upgrade::swap_in_pick(app, config, title, &req.hash, slot_files, marks, staged_now)
+            .await;
+    match swapped {
         Ok(()) => {
             if let Err(e) = app.store.remove_pick_request(req).await {
                 warn!("picking: the request of the pick {short} could not be removed ({e})");
             }
+        }
+        Err(crate::upgrade::PickNotSwapped::NotInTheAccount) => {
+            put_off(
+                app,
+                req,
+                "the account does not list its copy",
+                req.state.clone(),
+            )
+            .await;
         }
         Err(why) => debug!("picking: the pick {short} is not swapped in yet: {why}"),
     }
@@ -1281,7 +1399,7 @@ mod job_tests {
     /// the film, with nothing swapped. `observe` passes it and writes no slot; the next run swaps it.
     #[tokio::test]
     async fn a_pick_the_job_finds_not_ready_is_left_pending() {
-        let (app, store, deleted, _) =
+        let (mut app, store, deleted, _) =
             film_app(film_release(false), "downloaded", audio("eng")).await;
         store.put_pick_request(film_pick()).await.unwrap();
 
@@ -1322,6 +1440,7 @@ mod job_tests {
             "observe writes no slot"
         );
 
+        listing_the_pick(&mut app, &deleted);
         run_once(&app).await;
         assert_eq!(
             served(&store, movie_slot(FILM)).await.as_deref(),
@@ -1657,12 +1776,25 @@ mod job_tests {
         assert!(deleted.lock().unwrap().is_empty());
 
         app.read_activity = Arc::new(crate::read_activity::ReadActivity::without_startup_grace());
+        listing_the_pick(&mut app, &deleted);
         run_once(&app).await;
         assert_eq!(
             served(&store, movie_slot(FILM)).await.as_deref(),
             Some("hpick")
         );
         assert!(requests(&store).await.is_empty());
+    }
+
+    /// Make `app` read the account as it is once the pick's release is in it, as `tpick` beside
+    /// `told`, deleting into `deleted`: a listing that lacks the pick's copy puts its swap off
+    /// (ruling 27).
+    fn listing_the_pick(app: &mut AppState, deleted: &Arc<Mutex<Vec<String>>>) {
+        app.provider = Arc::new(service(
+            vec![listed("told", "hold"), listed("tpick", "hpick")],
+            pick_info("downloaded", &["M.2020.720p.WEB-DL.mkv"]),
+            deleted,
+            &Arc::default(),
+        ));
     }
 
     /// Carried item 5 of the releases plan (ruling 27): the pick's swap and its prune wait while
@@ -2482,6 +2614,314 @@ mod job_tests {
             Some("hpick")
         );
         assert!(requests(&store).await.is_empty());
+    }
+
+    /// Put `req` in place of the request stored for its scope, whatever state that one is in.
+    async fn replace_request(store: &Store, req: PickRequest) {
+        if let Some(stored) = requests(store).await.into_iter().next() {
+            assert!(store.remove_pick_request(&stored).await.unwrap());
+        }
+        assert!(store.put_pick_request(req).await.unwrap());
+    }
+
+    /// Ruling 27 (engine I1): a `Fetching` request whose copy settled `Verified` and then left
+    /// the account is put off, its first put-off time noted, and fails `ProbeUnfetchable` once
+    /// that is a day old, so its scope is not locked for good. Nothing is added or deleted.
+    #[tokio::test]
+    async fn a_settled_copy_missing_from_the_account_is_put_off_then_fails_after_a_day() {
+        let (app, store, deleted, added) =
+            film_app(film_release(true), "downloaded", audio("eng")).await;
+        store
+            .put_owned("hpick".into(), fetched_pick(OwnedStatus::Verified))
+            .await
+            .unwrap();
+        store
+            .put_pick_request(PickRequest {
+                state: PickState::Fetching { since: 1 },
+                ..film_pick()
+            })
+            .await
+            .unwrap();
+
+        run_once(&app).await;
+        let put_off = requests(&store).await.remove(0);
+        assert!(put_off.state.in_flight(), "{put_off:?}");
+        assert!(
+            put_off.check_put_off_at.is_some(),
+            "the missing copy counts as a put-off: {put_off:?}"
+        );
+
+        replace_request(
+            &store,
+            PickRequest {
+                check_put_off_at: Some(now_secs() - CHECK_PUT_OFF_LIMIT_SECS - 1),
+                ..put_off
+            },
+        )
+        .await;
+        run_once(&app).await;
+        assert_eq!(
+            failed_for(&requests(&store).await[0]),
+            Some(PROBE_UNFETCHABLE)
+        );
+        assert!(added.lock().unwrap().is_empty());
+        assert!(deleted.lock().unwrap().is_empty());
+    }
+
+    /// Ruling 27 (engine I2): a `Passed` pick whose torrent the account no longer lists swaps
+    /// nothing in and prunes nothing: the slot keeps `hold`, which stays in the account. The pick
+    /// is put off, and fails once that is a day old.
+    #[tokio::test]
+    async fn a_passed_pick_whose_copy_left_the_account_swaps_and_prunes_nothing() {
+        let (app, store, deleted, _) =
+            film_app(film_release(true), "downloaded", audio("eng")).await;
+        store
+            .put_owned("hpick".into(), fetched_pick(OwnedStatus::Verified))
+            .await
+            .unwrap();
+        let passed = PickRequest {
+            state: PickState::Passed {
+                slot_files: vec![(movie_slot(FILM), "M.2020.720p.WEB-DL.mkv".into())],
+            },
+            ..film_pick()
+        };
+        store.put_pick_request(passed.clone()).await.unwrap();
+
+        run_once(&app).await;
+        assert_eq!(
+            served(&store, movie_slot(FILM)).await.as_deref(),
+            Some("hold")
+        );
+        assert!(store.try_live_slot_picks().await.unwrap().is_empty());
+        assert!(store.get_torrent("hold".into()).await.is_some());
+        assert!(deleted.lock().unwrap().is_empty(), "nothing is pruned");
+        let put_off = requests(&store).await.remove(0);
+        assert_eq!(put_off.state, passed.state, "it waits to be swapped in");
+        assert!(put_off.check_put_off_at.is_some(), "{put_off:?}");
+
+        replace_request(
+            &store,
+            PickRequest {
+                check_put_off_at: Some(now_secs() - CHECK_PUT_OFF_LIMIT_SECS - 1),
+                ..put_off
+            },
+        )
+        .await;
+        run_once(&app).await;
+        assert_eq!(
+            failed_for(&requests(&store).await[0]),
+            Some(PROBE_UNFETCHABLE)
+        );
+        assert_eq!(
+            served(&store, movie_slot(FILM)).await.as_deref(),
+            Some("hold")
+        );
+        assert!(deleted.lock().unwrap().is_empty());
+    }
+
+    /// Ruling 27 (engine I3): a ready pick whose staging check is put off goes back to waiting
+    /// with its first put-off time noted, and once that is a day old the next put-off fails it
+    /// `ProbeUnfetchable`. Each staged copy is deleted again, so nothing is left in the account.
+    #[tokio::test]
+    async fn a_ready_pick_whose_staging_check_keeps_being_put_off_fails_after_a_day() {
+        let (app, store, deleted, added) = film_app(
+            film_release(true),
+            "downloaded",
+            Arc::new(AlwaysDeferringProber),
+        )
+        .await;
+        store.put_pick_request(film_pick()).await.unwrap();
+
+        run_once(&app).await;
+        let waiting = requests(&store).await.remove(0);
+        assert_eq!(waiting.state, PickState::Waiting, "{waiting:?}");
+        assert!(
+            waiting.check_put_off_at.is_some(),
+            "the put-off is noted: {waiting:?}"
+        );
+
+        replace_request(
+            &store,
+            PickRequest {
+                check_put_off_at: Some(now_secs() - CHECK_PUT_OFF_LIMIT_SECS - 1),
+                ..waiting
+            },
+        )
+        .await;
+        run_once(&app).await;
+        assert_eq!(
+            failed_for(&requests(&store).await[0]),
+            Some(PROBE_UNFETCHABLE)
+        );
+        assert_eq!(added.lock().unwrap().len(), 2);
+        assert_eq!(
+            deleted.lock().unwrap().as_slice(),
+            ["tpick", "tpick"],
+            "every staged copy is deleted again"
+        );
+        assert!(store.get_torrent("hpick".into()).await.is_none());
+    }
+
+    /// Ruling 29: a request whose copy went is fetched again with its put-off time cleared, so a
+    /// put-off of the copy it had does not count against the new one.
+    #[tokio::test]
+    async fn a_pick_fetched_again_starts_its_put_off_afresh() {
+        let (app, store, _, added) =
+            film_app(film_release(false), "downloaded", audio("eng")).await;
+        store
+            .put_pick_request(PickRequest {
+                state: PickState::Fetching { since: 1 },
+                check_put_off_at: Some(1),
+                ..film_pick()
+            })
+            .await
+            .unwrap();
+
+        run_once(&app).await;
+
+        assert_eq!(added.lock().unwrap().len(), 1, "fetched again");
+        let req = requests(&store).await.remove(0);
+        assert!(matches!(req.state, PickState::Fetching { .. }), "{req:?}");
+        assert_eq!(req.check_put_off_at, None);
+    }
+
+    /// Rule 32 and ruling 29: the job checks again, when it takes a request up, that the title is
+    /// one a pick may be made for. A title that started leaving since the pick fails it, with
+    /// nothing searched or added.
+    #[tokio::test]
+    async fn a_pick_of_a_title_that_started_leaving_fails_when_it_is_taken_up() {
+        let (app, store, _, added) = film_app(film_release(true), "downloaded", audio("eng")).await;
+        crate::tasks::test_support::list(
+            &store,
+            "a",
+            MediaType::Movie,
+            FILM,
+            crate::watchlist::EntryOrigin::Ui,
+            1,
+        )
+        .await;
+        store.put_pick_request(film_pick()).await.unwrap();
+        store
+            .apply_list_changes(
+                vec![crate::watchlist::ListChange::Remove {
+                    user_id: "a".into(),
+                    media_type: MediaType::Movie,
+                    tmdb_id: FILM,
+                    reason: crate::watchlist::LeftReason::Removed,
+                }],
+                now_secs(),
+            )
+            .await
+            .unwrap();
+        assert!(!store.all_leaving().await.is_empty(), "the film is leaving");
+
+        run_once(&app).await;
+
+        assert_eq!(failed_for(&requests(&store).await[0]), Some(NOT_LISTED));
+        assert_eq!(failure_words(NOT_LISTED), "nobody lists the title");
+        assert!(added.lock().unwrap().is_empty());
+    }
+
+    /// A TMDB on loopback that knows the film, with `imdb` as its IMDB id, and the app made to
+    /// read it. Keep the server for as long as the app reads it.
+    async fn film_tmdb(
+        app: &mut AppState,
+        imdb: Option<&str>,
+    ) -> crate::test_loopback::routes::Server {
+        use crate::test_loopback::routes::{spawn, Reply};
+        let ids = match imdb {
+            Some(id) => format!(r#"{{"imdb_id":"{id}"}}"#),
+            None => r#"{"imdb_id":null}"#.to_string(),
+        };
+        let tmdb = spawn(vec![
+            ("/movie/27205/external_ids?api_key=k", Reply::json(&ids)),
+            (
+                "/movie/27205?api_key=k",
+                Reply::json(
+                    r#"{"title":"M","release_date":"2020-01-01","original_language":"en",
+                        "spoken_languages":[{"iso_639_1":"en"}]}"#,
+                ),
+            ),
+        ])
+        .await;
+        app.tmdb_client = Arc::new(
+            crate::tmdb_client::TmdbClient::with_base_url("k".into(), tmdb.base_url.clone())
+                .unwrap(),
+        );
+        tmdb
+    }
+
+    /// Rule 32 needs the records to tell a title the library holds as its own: a run that cannot
+    /// read them takes no request up, and the pick waits, though TMDB would give the search what
+    /// it needs.
+    #[tokio::test]
+    async fn a_pick_waits_while_the_records_cannot_be_read() {
+        let search = scraper(vec![film_release(true)]);
+        let store = mem_store().await;
+        hold_film(&store).await;
+        let added = Arc::new(Mutex::new(Vec::new()));
+        let mut app = app_with(
+            search.clone(),
+            service(
+                vec![listed("told", "hold")],
+                pick_info("downloaded", &["M.2020.720p.WEB-DL.mkv"]),
+                &Arc::default(),
+                &added,
+            ),
+            store.clone(),
+            audio("eng"),
+        )
+        .await;
+        let _tmdb = film_tmdb(&mut app, Some("tt1")).await;
+        store.put_pick_request(film_pick()).await.unwrap();
+        store.fail_torrent_reads_after(0);
+
+        run_once(&app).await;
+
+        store.fail_torrent_reads_after(usize::MAX);
+        assert_eq!(requests(&store).await[0].state, PickState::Waiting);
+        assert_eq!(search.call_count(), 0, "nothing is searched");
+        assert!(added.lock().unwrap().is_empty());
+    }
+
+    /// Ruling 29: a title TMDB knows no IMDB id for fails the pick with a reason of its own, worded
+    /// as the pages word such a title.
+    #[tokio::test]
+    async fn a_pick_of_a_title_with_no_imdb_id_says_its_details_are_incomplete() {
+        let store = mem_store().await;
+        crate::tasks::test_support::list(
+            &store,
+            "a",
+            MediaType::Movie,
+            FILM,
+            crate::watchlist::EntryOrigin::Ui,
+            1,
+        )
+        .await;
+        let added = Arc::new(Mutex::new(Vec::new()));
+        let mut app = app_with(
+            scraper(vec![film_release(true)]),
+            service(
+                vec![],
+                pick_info("downloaded", &["M.2020.720p.WEB-DL.mkv"]),
+                &Arc::default(),
+                &added,
+            ),
+            store.clone(),
+            audio("eng"),
+        )
+        .await;
+        let _tmdb = film_tmdb(&mut app, None).await;
+        store.put_pick_request(film_pick()).await.unwrap();
+
+        run_once(&app).await;
+
+        assert_eq!(failed_for(&requests(&store).await[0]), Some(NO_IMDB_ID));
+        assert_eq!(
+            failure_words(NO_IMDB_ID),
+            "the title's details are incomplete"
+        );
+        assert!(added.lock().unwrap().is_empty());
     }
 
     /// `in_the_account`'s pending arm: a copy in the account still being checked is left to

@@ -185,7 +185,7 @@ test("a copy's mark as bad of one episode posts and redirects", async ({ page, c
   await expect(page.getByRole('status')).toHaveText('S01E03 marked as bad. DMM fetches a replacement and keeps this copy until one passes its checks.');
   await expect(page.getByRole('link', { name: 'Pick another release for S01E03' })).toHaveAttribute(
     'href',
-    `${h.titles.marked_show.path}?season=1&episode=3`,
+    `${h.titles.marked_show.path}?season=1&episode=3#releases`,
   );
 });
 

@@ -9,7 +9,7 @@ This module holds the stored types of a pick, which the store keeps in its `pick
 A `PickRequest` is the pick as the title page records it (rule 10).
 It holds the `PickScope`, the release's hash in lower case, what the release holds (`release::Holds`), the hashes ranked above it in the list it was picked from, the admin's id and name, the time, its `PickState`, and `fetch_retakes`, the times the job fetched it again after its copy went (below).
 `fetch_retakes` is `#[serde(default)]`, so a request stored before it existed reads with none (`a_request_stored_without_a_count_reads_with_none`).
-`check_put_off_at`, also `#[serde(default)]`, is when the check of its copy where it is was first put off (below).
+`check_put_off_at`, also `#[serde(default)]`, is when the request was first put off (below).
 A `PickScope` is the title (`torrents::TitleRef`) and, for a show, the episode searched.
 `key` gives its key in `pick_requests`: `m|<id>` for a film, and `s|<id>|<season>|<episode>` for an episode.
 There is one request per key.
@@ -32,7 +32,15 @@ It is live while the slot's `selection` row names its hash, and the store remove
 
 `request(app, req)` records the pick and wakes the pick job (`AppState::pick_nudge`), and answers at once (rule 10).
 It answers `InFlight`, with nothing written, while the scope's request is on its way (decision 7, `a_new_pick_while_one_is_fetched_is_refused`), and `SetupNotFinished` when it is recorded before first-start setup is finished: the job takes it up once setup is done (rule 34, `a_request_before_setup_waits`).
-`request` and `Requested` are `pub` until the title page calls them.
+The title page's pick (`ui/pages/releases.rs`) calls `request`.
+
+## Who a pick may be made for
+
+`may_pick(key, lists, records)` says whether a pick may be made for a title (rules 20 and 32, ruling 25).
+It may when someone lists the title, or when the library holds the title as its own and the title is not leaving, so that it waits for the designated user (`keeping::waiting_for_the_designated_user`).
+Otherwise it answers why not: `Leaving`, `CameAlong` for a title that only came along inside a release DMM fetched for another, or `NobodyLists`.
+A pick for any other title would be fetched for a title DMM is not keeping, and its copy would then put the title on the designated user's list.
+The title page offers and accepts a pick only where `may_pick` allows one, and the job asks it again when it takes a request up (below).
 
 ## The pick job
 
@@ -46,14 +54,19 @@ A request found `Checking`, or `Fetching` with no record and no staging intent, 
 If its release has been blacklisted for the title since, it fails with that entry's reason instead (`a_pick_left_on_its_way_whose_release_was_blacklisted_since_fails_with_that_reason`).
 A `Fetching` request with no record waits while a staging intent is open on its hash.
 Each time a `Fetching` request goes back to waiting this way, `Store::put_pick_back` counts it in `fetch_retakes`, and the third time it would go back it fails with `Gone` instead, so a copy that keeps going is fetched again at most twice (ruling 21, `a_pick_whose_copy_keeps_going_is_fetched_again_twice_then_fails`).
+`put_pick_back` also clears `check_put_off_at`, since the copy fetched next is a new one, and its put-offs count afresh (ruling 29, `a_pick_fetched_again_starts_its_put_off_afresh`).
 
 Every run takes each `Fetching` request on from its release's record, so no request is left to `observe` alone (ruling 16).
 A copy still `Pending` waits for `observe`.
 A settled copy of the title is taken on as a release the account holds is (below), whether `observe` passed it as a pick, settled it as a plain copy because it read the picks before the request was `Fetching`, or could not write the pass (`a_pick_observe_settled_as_a_plain_copy_is_swapped_in_on_the_next_run`, `a_pick_whose_pass_could_not_be_noted_is_swapped_in_on_the_next_run`).
 A record that is no copy of the title fails the request with `NotACopy`.
 
-A waiting request is searched for again first (decision 5), through the scraper's own limiter and outside `FETCH_BUDGET_PER_RUN`.
+A waiting request is first checked against `may_pick` again, from the lists and every record read whole (rule 32, ruling 29).
+A title that started leaving since the pick, or that DMM no longer keeps, fails the request with `NotListed`, with nothing fetched (`a_pick_of_a_title_that_started_leaving_fails_when_it_is_taken_up`).
+A read of the lists or the records that fails leaves the request waiting, so an unread library is not taken for an empty one (`a_pick_waits_while_the_records_cannot_be_read`).
+Then the request is searched for again (decision 5), through the scraper's own limiter and outside `FETCH_BUDGET_PER_RUN`.
 The search is built from a copy the library holds of the title, else from TMDB as a fetch builds it, for the episode searched.
+A title TMDB gives no IMDB id cannot be searched, and fails with `NoImdbId` (`a_pick_of_a_title_with_no_imdb_id_says_its_details_are_incomplete`).
 A release the search no longer ranks, or now drops with a hard filter, fails with `NotOffered` (`a_release_the_search_no_longer_offers_fails_the_pick`).
 So does one whose search says it holds several seasons (`SeveralSeasons`, `a_release_the_search_says_holds_several_seasons_fails_the_pick`), one turned away for what was searched (`TurnedAway`, `a_pick_turned_away_for_its_title_fails_with_nothing_added`), and one a correction moved away from it (`CorrectedAway`, `a_pick_corrected_away_from_its_title_fails_with_nothing_added`).
 Then the title's blacklist entry for the hash, if any, is removed; another title's entry stays (rule 8, `a_pick_of_a_release_that_failed_a_check_clears_its_entry`).
@@ -70,7 +83,8 @@ Nothing is added, deleted or blacklisted for it, and anything but a `Pass` fails
 A check that is put off (the probe or the title check deferred, the copy not ready, the service busy) leaves the request `Fetching`, so the next run takes it up from its copy without searching again (ruling 21, `a_check_in_the_account_that_is_put_off_is_taken_up_without_a_new_search`).
 `Store::put_pick_off` writes that move and notes the time in `check_put_off_at` the first time only.
 The `since` of `Fetching` cannot serve, since it is set when the release is added and each put-off resets it.
-A check put off again a day or more after it was first put off fails the pick with `ProbeUnfetchable`, as `observe`'s verify deadline bounds a fetched copy, with nothing deleted, so the scope is free for another pick (ruling 22, `a_check_put_off_for_a_day_fails_the_pick`).
+A request put off again a day or more after it was first put off fails with `ProbeUnfetchable`, as `observe`'s verify deadline bounds a fetched copy, with nothing deleted, so the scope is free for another pick (ruling 22, `a_check_put_off_for_a_day_fails_the_pick`).
+The same bound covers a settled copy the account's listing does not hold: the request is put off as it is, still `Fetching`, and fails once the put-off is a day old (ruling 27, `a_settled_copy_missing_from_the_account_is_put_off_then_fails_after_a_day`).
 The slots it fills come from the debrid service's file list, chosen as `stage_pick` chooses them, so a copy whose record has not read its files passes too.
 A release the account lists with no record waits while a staging intent is open on it: a stopped process left it mid-staging, for the staging sweep to delete, or another job is staging it now (`a_pick_whose_release_is_being_staged_waits`).
 With no intent, it fails with `NotACopy`, and so does a record that is no copy of the title.
@@ -81,6 +95,7 @@ It is not held to being better than the copy it replaces: a 720p pick replaces a
 A wrong title or a probe reject fails with the blacklist's reason, and the blacklist entry is written; the staged copy is deleted and leaves no record (rule 15, `a_pick_that_fails_its_probe_is_blacklisted_and_says_why`).
 A pack whose files span seasons fails with `SeveralSeasons`, one that lacks the episode searched with `EpisodeMissing`, and a film's release with no file for the film with `FilmMissing`; each is deleted again (`a_ready_pack_whose_files_span_seasons_fails_and_is_deleted`, `a_ready_release_that_lacks_the_episode_fails_and_is_deleted`, `a_ready_release_with_no_file_for_the_film_fails_saying_so`).
 A release staging finds not ready is deleted again as staging deletes one, and fetched at once in the same run (decision 6, `a_ready_release_that_staging_finds_not_ready_is_fetched_as_pending`).
+A staging check that is put off deletes the staged copy and puts the request back to waiting, and counts against the same day's bound, so a ready release is not added and deleted again for good (ruling 27, `a_ready_pick_whose_staging_check_keeps_being_put_off_fails_after_a_day`).
 A release that is not ready is fetched as a fetch adds one: the request goes `Fetching` before the add, and the torrent is recorded `Pending` and fetched for the title (`AcquisitionEngine::add_release`, rule 12, `a_pick_the_job_finds_not_ready_is_left_pending`).
 `observe` checks it as it checks any fetch, and fails it where `stage_pick` would (`acquire.md`): tracks it cannot read fail it with `Unverifiable` (ruling 18, `a_pending_pick_whose_tracks_cannot_be_read_fails_and_is_deleted_unblacklisted`), as does a `Pass` that checked no audio, under `AUDIO_LANGUAGE=original` for a title whose languages are unknown (`a_pending_pick_whose_probe_checked_no_audio_fails_as_at_staging`), and files that span seasons with `SeveralSeasons` (`a_pending_pack_whose_files_span_seasons_fails_at_observe_as_at_staging`).
 An add the debrid service refuses fails with `AddFailed` (`a_pick_the_debrid_service_will_not_add_fails`).
@@ -91,6 +106,9 @@ A `Passed` request is swapped in under the run gate (`upgrade::swap_in_pick`).
 Each slot gets a `SlotPick` with the request's `passed_over`, admin and time.
 Once the swap is in, the request is removed.
 A swap that is put off (a read in progress, a slot that changed) leaves it `Passed` for the next run with nothing rolled back (decision 21, `a_read_in_progress_defers_the_swap_with_nothing_rolled_back`).
+The swap first checks that the account's listing holds the pick's torrent, so no slot is written onto a torrent that left the account and nothing is pruned behind one (ruling 27).
+A pick whose torrent the listing does not hold is put off, still `Passed`, against the day's bound above (`a_passed_pick_whose_copy_left_the_account_swaps_and_prunes_nothing`).
+A pick staged in the same run is exempt, since the debrid service can list an add late.
 A pick whose copy no longer stands fails with `Gone` (`a_passed_pick_whose_copy_is_gone_fails`), and one turned away since it passed for every slot it fills fails with `TurnedAway`, so its scope is free for another pick (`a_passed_pick_turned_away_since_fails`).
 A pick puts nothing on a list (rule 20, `a_pick_does_not_put_the_title_on_a_list`).
 
@@ -101,5 +119,5 @@ A pick puts nothing on a list (rule 20, `a_pick_does_not_put_the_title_on_a_list
 `Dead`, `Stalled`, `NeverResolved`, `InfoUnfetchable`, `SelectStuck` and `AddFailed` are "the debrid service could not fetch it".
 `Unverifiable` is "DMM could not check its sound".
 `ProbeUnfetchable` is "DMM could not check it", since it covers a check put off for a day as well as a file the probe could not fetch.
-The job's own reasons are worded too: `NotOffered` is "the search no longer offers this release", `SeveralSeasons` "it holds several seasons", `TurnedAway` "it is turned away for this title" and `CorrectedAway` "a correction moved it to another title".
+The job's own reasons are worded too: `NotOffered` is "the search no longer offers this release", `SeveralSeasons` "it holds several seasons", `TurnedAway` "it is turned away for this title", `CorrectedAway` "a correction moved it to another title", `NotListed` "nobody lists the title" and `NoImdbId` "the title's details are incomplete", as the pages word a title with no IMDB id elsewhere.
 Any other reason is "something went wrong", among them `NotACopy`, and `Gone`, which a pick's copy that `observe` removed for no check's reason fails with.
