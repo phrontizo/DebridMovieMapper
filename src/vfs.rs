@@ -2267,6 +2267,60 @@ static GLUED_SEASON_RANGE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:^|[^a-z0-9])s(\d{1,2})[-~](\d{1,2})(?:[^a-z0-9]|$)").unwrap()
 });
 
+/// The first and last season a torrent's `name` names when it names several, lower first: the
+/// first range token of two different seasons ([`SEASON_RANGE_RE`]: `Show.S01-S04`,
+/// `Seasons 1 to 4`), else the first two different seasons named apart (`Show.S01.S02`), read as
+/// [`season_range`] reads a file name.
+pub(crate) fn season_span(name: &str) -> Option<(u32, u32)> {
+    range_token(name)
+        .or_else(|| seasons_apart(name))
+        .map(|(a, b)| (a.min(b), a.max(b)))
+}
+
+/// The two numbers of the first range token in `s` ([`SEASON_RANGE_RE`]) that names two different
+/// seasons, in the order `s` gives them.
+fn range_token(s: &str) -> Option<(u32, u32)> {
+    SEASON_RANGE_RE.captures_iter(s).find_map(|c| {
+        let mut numbers = c
+            .iter()
+            .skip(1)
+            .flatten()
+            .filter_map(|m| m.as_str().parse::<u32>().ok());
+        match (numbers.next(), numbers.next()) {
+            (Some(a), Some(b)) if a != b => Some((a, b)),
+            _ => None,
+        }
+    })
+}
+
+/// The first season token in `s` and the first later one that names another season: two different
+/// seasons named apart (`Show.S01.S02`). `season_tokens` reads only the first, so this reads on past
+/// it, and an aspect ratio (`16x9`) names no second season.
+fn seasons_apart(s: &str) -> Option<(u32, u32)> {
+    let first = season_tokens(s).0?;
+    let mut at = 0;
+    while let Some(cap) = SEASON_RE.captures_at(s, at) {
+        let Some(whole) = cap.get(0) else { break };
+        let number = |i| cap.get(i).and_then(|m| m.as_str().parse::<u32>().ok());
+        let nxnn = cap
+            .get(3)
+            .filter(|m| !is_channel_layout_codec(s, m) && !is_aspect_ratio(s, m))
+            .and_then(|m| m.as_str().parse::<u32>().ok());
+        if let Some(other) = number(1)
+            .or_else(|| number(2))
+            .or(nxnn)
+            .filter(|&n| n != first)
+        {
+            return Some((first, other));
+        }
+        at = match whole.as_str().chars().next_back() {
+            Some(c) if !c.is_ascii_alphanumeric() => whole.end() - c.len_utf8(),
+            _ => whole.end(),
+        };
+    }
+    None
+}
+
 /// The first season of the range of seasons a file or directory name (`dir`) names rather than
 /// one season, or `None`: a range token ([`SEASON_RANGE_RE`]) of two different seasons, in a
 /// directory a glued `S01-03` ([`GLUED_SEASON_RANGE_RE`]) whose second number is the greater (not
@@ -2274,19 +2328,8 @@ static GLUED_SEASON_RANGE_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// (`Show.S01.S02`), where an aspect ratio (`16x9`, a single digit after the `x`) names no second
 /// season.
 fn season_range(s: &str, dir: bool) -> Option<u32> {
-    let ranged = SEASON_RANGE_RE.captures_iter(s).find_map(|c| {
-        let mut numbers = c
-            .iter()
-            .skip(1)
-            .flatten()
-            .filter_map(|m| m.as_str().parse::<u32>().ok());
-        match (numbers.next(), numbers.next()) {
-            (Some(a), Some(b)) if a != b => Some(a),
-            _ => None,
-        }
-    });
-    if ranged.is_some() {
-        return ranged;
+    if let Some((first, _)) = range_token(s) {
+        return Some(first);
     }
     if dir {
         let glued = GLUED_SEASON_RANGE_RE.captures_iter(s).find_map(|c| {
@@ -2300,29 +2343,7 @@ fn season_range(s: &str, dir: bool) -> Option<u32> {
             return glued;
         }
     }
-    // Two different strong tokens apart: `season_tokens` reads only the first, so read on past it.
-    let first = season_tokens(s).0?;
-    let mut at = 0;
-    while let Some(cap) = SEASON_RE.captures_at(s, at) {
-        let Some(whole) = cap.get(0) else { break };
-        let number = |i| cap.get(i).and_then(|m| m.as_str().parse::<u32>().ok());
-        let nxnn = cap
-            .get(3)
-            .filter(|m| !is_channel_layout_codec(s, m) && !is_aspect_ratio(s, m))
-            .and_then(|m| m.as_str().parse::<u32>().ok());
-        if number(1)
-            .or_else(|| number(2))
-            .or(nxnn)
-            .is_some_and(|n| n != first)
-        {
-            return Some(first);
-        }
-        at = match whole.as_str().chars().next_back() {
-            Some(c) if !c.is_ascii_alphanumeric() => whole.end() - c.len_utf8(),
-            _ => whole.end(),
-        };
-    }
-    None
+    seasons_apart(s).map(|(first, _)| first)
 }
 
 /// Whether the `NxNN` token whose season digits are `season` (a match in `s` that ends at the

@@ -32,6 +32,7 @@ pub mod rd_client;
 pub mod reacquire;
 pub mod read_activity;
 pub mod release;
+pub mod releases;
 pub mod repair;
 pub mod scheduler;
 pub mod schema_v10;

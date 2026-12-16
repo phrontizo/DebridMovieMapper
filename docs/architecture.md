@@ -47,6 +47,7 @@ Each module has a page under `docs/modules/`, named after it.
 | `read_activity.rs` | `ReadActivity`: the in-memory read tracker behind the idle gates and the start-up grace |
 | `scraper.rs` | `Scraper` trait and `TorrentioScraper` |
 | `release.rs` | Release-name parser, `score` / `rank`, `quality_rank`, `is_target_improvement` |
+| `releases.rs` | The release list of a title: one search for a film or an episode, every release found in `rank`'s order with the hard-filtered ones after, the marks a title's page shows on each, DMM's choice, and whether a release can be picked |
 | `probe.rs` | MKV/MP4 track reader that checks audio and subtitle languages |
 | `acquire.rs` | `AcquisitionEngine`: optimistic `acquire`, and `observe`, which settles `Pending` torrents |
 | `unfinished.rs` | `Unfinished`: the torrents the last listing showed unfinished, and since when each has been stuck |

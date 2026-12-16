@@ -91,6 +91,11 @@ pub enum Holds {
 
 #[derive(Debug, Clone)]
 pub struct ReleaseInfo {
+    /// The release's name: the first line of the search result's description, which is
+    /// Torrentio's name of the release, else the name of the file it plays
+    /// (`behaviorHints.filename`), else empty. The result's own `name` is the addon's label
+    /// (`Torrentio\n4k`), which names no release.
+    pub name: String,
     pub info_hash: String,
     pub file_name: Option<String>,
     pub resolution: Option<u16>,
@@ -527,7 +532,18 @@ pub fn parse(c: &RawCandidate) -> ReleaseInfo {
         .unwrap_or(Container::Other);
     let source = detect_source(&lower);
 
+    let name = c
+        .description
+        .lines()
+        .next()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .or(c.file_name.as_deref())
+        .unwrap_or_default()
+        .to_string();
+
     ReleaseInfo {
+        name,
         info_hash: c.info_hash.clone(),
         file_name: c.file_name.clone(),
         resolution,
@@ -799,6 +815,111 @@ pub fn score(r: &ReleaseInfo, prefs: &QualityPrefs) -> Option<i64> {
         }
     }
     Some(s)
+}
+
+/// The hard filter that keeps a release out of [`score`], in the order `score` applies them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HardFilter {
+    Cam,
+    AboveMaxResolution(u16),
+    NotReadyNoSeeders,
+}
+
+/// One term of [`score`], in the order it adds them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    Ready,
+    Resolution(u16),
+    WrongAudio,
+    Source(Source),
+    Hevc,
+    Hdr,
+    Container,
+    Seeders(u32),
+    Size(u64),
+}
+
+/// A term of [`score`] and the points it adds, negative for a penalty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScorePart {
+    pub part: Part,
+    pub points: i64,
+}
+
+/// [`score`] taken apart for the release list's "How it scored": each term that applies to `r`, in
+/// the order `score` adds them, whose points sum to `score`; or the hard filter that drops it.
+pub fn score_parts(r: &ReleaseInfo, prefs: &QualityPrefs) -> Result<Vec<ScorePart>, HardFilter> {
+    if r.source == Source::Cam {
+        return Err(HardFilter::Cam);
+    }
+    if let Some(res) = r.resolution {
+        if res > prefs.max_resolution.height() {
+            return Err(HardFilter::AboveMaxResolution(res));
+        }
+    }
+    if !r.cached && r.seeders == Some(0) {
+        return Err(HardFilter::NotReadyNoSeeders);
+    }
+    let mut parts = Vec::new();
+    let mut add = |part, points| parts.push(ScorePart { part, points });
+    if r.cached {
+        add(Part::Ready, CACHED_BONUS);
+    }
+    if let Some(res) = r.resolution {
+        add(Part::Resolution(res), res as i64 * 100);
+    }
+    if wrong_audio_language(r, prefs) {
+        add(Part::WrongAudio, -50_000);
+    }
+    if r.source != Source::Other {
+        add(Part::Source(r.source), r.source.tier_score());
+    }
+    if prefs.prefer_hevc && r.codec == Codec::Hevc {
+        add(Part::Hevc, 5_000);
+    }
+    if prefs.prefer_hdr && r.hdr {
+        add(Part::Hdr, 3_000);
+    }
+    if r.container.is_verifiable() {
+        add(Part::Container, 2_000);
+    }
+    if let Some(seeders) = r.seeders {
+        add(Part::Seeders(seeders), seeders.min(1000) as i64 * 2);
+    }
+    if let Some(sz) = r.size_bytes {
+        let points = if (50_000_000..=80_000_000_000).contains(&sz) {
+            (sz / 1_000_000_000).min(15) as i64 * 200
+        } else {
+            -4_000
+        };
+        add(Part::Size(sz), points);
+    }
+    Ok(parts)
+}
+
+/// What the search result `c` holds of the title searched: `Film` when no episode was searched;
+/// for the episode `searched`, `Seasons` when its name names several seasons, `ThisEpisode` for
+/// a single episode, `Season` for a pack of one season whose name carries no episode code, and
+/// `Unknown` otherwise, a range or a handful of episodes (`S01E01-E05`, `S01E01E02`) among them.
+pub fn holds_of(c: &RawCandidate, searched: Option<(u32, u32)>) -> Holds {
+    if searched.is_none() {
+        return Holds::Film;
+    }
+    let name = c.description.lines().next().unwrap_or_default();
+    if let Some((first, last)) = crate::vfs::season_span(name) {
+        return Holds::Seasons(first, last);
+    }
+    if crate::upgrade::is_single_episode_stream(c) {
+        return Holds::ThisEpisode;
+    }
+    // A pack whose name carries an episode code holds a range or a handful of episodes, not
+    // necessarily the whole season.
+    if crate::upgrade::is_pack_stream(c) && crate::vfs::parse_se_all(name).is_empty() {
+        if let Some(season) = crate::vfs::season_tokens(name).0 {
+            return Holds::Season(season);
+        }
+    }
+    Holds::Unknown
 }
 
 /// `score`'s coarse terms: cached availability, resolution and the wrong-`AUDIO_LANGUAGE` penalty.
@@ -3595,5 +3716,204 @@ mod tests {
         ] {
             assert!(!web_source_is_a_title_word(name), "{name}");
         }
+    }
+
+    #[test]
+    fn parse_keeps_the_release_name() {
+        let named = parse(&raw(
+            "Torrentio\n4k",
+            "Dune.2021.2160p.UHD.BluRay.x265\n👤 12 💾 40 GB",
+            "h",
+            None,
+        ));
+        assert_eq!(named.name, "Dune.2021.2160p.UHD.BluRay.x265");
+        // With no description, the name is the file's, and never the addon's two-line label.
+        let file_only = parse(&raw("Torrentio\n4k", "", "h", Some("Dune.2021.2160p.mkv")));
+        assert_eq!(file_only.name, "Dune.2021.2160p.mkv");
+        let nameless = parse(&raw("Torrentio\n4k", " \nRD+", "h", None));
+        assert_eq!(nameless.name, "");
+    }
+
+    /// The releases the score's tests read: cached and not, 480p to 2160p, HEVC and AVC, HDR, a
+    /// tagged source and none, a size under 50 MB and one over 80 GB, a wrong-language tag, and
+    /// each hard filter.
+    fn scored_fixtures() -> Vec<ReleaseInfo> {
+        [
+            ("A.1080p.x265\nRD+", Some("A.1080p.mkv")),
+            ("A.1080p.x265", Some("A.1080p.mkv")),
+            ("A.1080p.x264", Some("A.1080p.avi")),
+            ("A.2160p.x265\nRD+", Some("A.2160p.mkv")),
+            (
+                "Movie.2023.2160p.UHD.BluRay.x265.HDR\n\u{1f4be} 30 GB \u{1f464} 9\nRD+",
+                None,
+            ),
+            ("Movie.720p.BluRay.x265\n\u{1f4be} 6 GB", Some("Movie.mkv")),
+            ("Movie.480p.HDTV.XviD\n\u{1f464} 4", Some("Movie.avi")),
+            (
+                "Movie.2023.1080p.BluRay.x265.HDR.DDP5.1-GRP\n\u{1f4be} 8.4 GB \u{1f464} 42\nRD+",
+                Some("Movie.mp4"),
+            ),
+            (
+                "Movie.1080p.REMUX.x264\n\u{1f4be} 35 GB \u{1f464} 2000",
+                Some("Movie.mkv"),
+            ),
+            ("A.1080p.x265\n\u{1f4be} 20 MB", Some("A.mkv")),
+            ("A.1080p.x265\n\u{1f4be} 120 GB", Some("A.mkv")),
+            ("A.1080p.x265\n\u{1f4be} 150 MB", Some("A.mkv")),
+            (
+                "M.2020.1080p.BluRay.x264.Rus\n\u{1f1f7}\u{1f1fa}\nRD+",
+                None,
+            ),
+            ("M.2020.1080p.WEB.x264.ENG\n\u{1f1ec}\u{1f1e7}\nRD+", None),
+            ("M.2020.1080p.WEB.x264.MULTi\n\u{1f464} 0", None),
+            ("Movie.2025.1080p.HDCAM.x265\nRD+", Some("Movie.mkv")),
+            ("Movie.Untagged\n\u{1f464} 7", None),
+        ]
+        .into_iter()
+        .map(|(desc, file)| parse(&raw("Torrentio", desc, "h", file)))
+        .collect()
+    }
+
+    #[test]
+    fn the_parts_add_up_to_the_score() {
+        let preferences = [
+            prefs(),
+            QualityPrefs {
+                max_resolution: MaxResolution::P2160,
+                prefer_hevc: false,
+                prefer_hdr: true,
+                ..prefs()
+            },
+            prefs().with_resolved_audio(Some("en"), &[]),
+            QualityPrefs {
+                audio: AudioReq::Lang("ru".into()),
+                max_resolution: MaxResolution::P2160,
+                ..prefs()
+            },
+        ];
+        for p in &preferences {
+            for r in scored_fixtures() {
+                let summed = score_parts(&r, p)
+                    .ok()
+                    .map(|parts| parts.iter().map(|x| x.points).sum::<i64>());
+                assert_eq!(summed, score(&r, p), "{} under {p:?}", r.name);
+            }
+        }
+    }
+
+    #[test]
+    fn the_parts_come_in_the_order_score_adds_them() {
+        let r = parse(&raw(
+            "Torrentio\n1080p",
+            "Movie.2023.1080p.BluRay.x265\n\u{1f464} 12 \u{1f4be} 8 GB\nRD+",
+            "h",
+            Some("Movie.2023.1080p.BluRay.x265.mkv"),
+        ));
+        let parts: Vec<Part> = score_parts(&r, &prefs())
+            .unwrap()
+            .into_iter()
+            .map(|p| p.part)
+            .collect();
+        assert_eq!(
+            parts,
+            vec![
+                Part::Ready,
+                Part::Resolution(1080),
+                Part::Source(Source::BluRay),
+                Part::Hevc,
+                Part::Container,
+                Part::Seeders(12),
+                Part::Size(8_000_000_000),
+            ]
+        );
+        let points: Vec<i64> = score_parts(&r, &prefs())
+            .unwrap()
+            .into_iter()
+            .map(|p| p.points)
+            .collect();
+        assert_eq!(
+            points,
+            vec![CACHED_BONUS, 108_000, 6_000, 5_000, 2_000, 24, 1_600]
+        );
+        let wrong = parse(&raw(
+            "Torrentio",
+            "M.2020.720p.WEB.Rus\n\u{1f1f7}\u{1f1fa}",
+            "h",
+            None,
+        ));
+        let english = prefs().with_resolved_audio(Some("en"), &[]);
+        assert_eq!(
+            score_parts(&wrong, &english).unwrap()[..2],
+            [
+                ScorePart {
+                    part: Part::Resolution(720),
+                    points: 72_000
+                },
+                ScorePart {
+                    part: Part::WrongAudio,
+                    points: -50_000
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn each_hard_filter_is_named() {
+        let p = prefs();
+        let cam = parse(&raw(
+            "Torrentio",
+            "Movie.2025.1080p.HDCAM.x265\nRD+",
+            "h",
+            None,
+        ));
+        assert_eq!(score_parts(&cam, &p), Err(HardFilter::Cam));
+        let uhd = parse(&raw("Torrentio", "A.2160p.x265\nRD+", "h", None));
+        assert_eq!(
+            score_parts(&uhd, &p),
+            Err(HardFilter::AboveMaxResolution(2160))
+        );
+        let dead = parse(&raw("Torrentio", "A.1080p.x265\n\u{1f464} 0", "h", None));
+        assert_eq!(score_parts(&dead, &p), Err(HardFilter::NotReadyNoSeeders));
+        for r in [&cam, &uhd, &dead] {
+            assert_eq!(score(r, &p), None);
+        }
+    }
+
+    #[test]
+    fn holds_of_reads_what_a_release_holds() {
+        let named = |name: &str| raw("Torrentio", &format!("{name}\n\u{1f464} 5"), "h", None);
+        let ep = Some((2, 3));
+        assert_eq!(
+            holds_of(&named("Show.S02E03.1080p"), ep),
+            Holds::ThisEpisode
+        );
+        assert_eq!(holds_of(&named("Show.S02.1080p"), ep), Holds::Season(2));
+        assert_eq!(
+            holds_of(&named("Show.S01-S04.1080p"), ep),
+            Holds::Seasons(1, 4)
+        );
+        assert_eq!(
+            holds_of(&named("Show Seasons 1 to 4"), ep),
+            Holds::Seasons(1, 4)
+        );
+        assert_eq!(
+            holds_of(&named("Show.S01.S02.1080p"), ep),
+            Holds::Seasons(1, 2)
+        );
+        assert_eq!(
+            holds_of(&named("Show S02 S03 720p"), ep),
+            Holds::Seasons(2, 3)
+        );
+        assert_eq!(holds_of(&named("Show Complete Series"), ep), Holds::Unknown);
+        // Several episodes are no season pack: what of the season they hold is unknown.
+        for name in [
+            "Show.S02E01-E05.1080p",
+            "Show.S02E01-05.1080p",
+            "Show.S02E01E02.1080p",
+            "Show.S02E03.S02E04.1080p",
+        ] {
+            assert_eq!(holds_of(&named(name), ep), Holds::Unknown, "{name}");
+        }
+        assert_eq!(holds_of(&named("Dune.2021.2160p"), None), Holds::Film);
     }
 }

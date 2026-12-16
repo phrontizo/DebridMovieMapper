@@ -3366,7 +3366,7 @@ fn rank_cached_pack_candidates(
 /// a batch `[Group] Show - 01-12` has no such number). A season pack's name carries none
 /// (`Show.S01.1080p…`) or a range (`S01E01-E10`, `S01E01-10`, `S01E01-S01E10`, `S01E01~E10`), and
 /// a stream without a recognisable code is kept: its content is unknown until staged.
-fn is_single_episode_stream(c: &crate::release::RawCandidate) -> bool {
+pub(crate) fn is_single_episode_stream(c: &crate::release::RawCandidate) -> bool {
     let name = c.description.lines().next().unwrap_or_default();
     match crate::vfs::parse_se_all(name).len() {
         0 => crate::identification::trailing_episode_number(name).is_some(),
@@ -3384,7 +3384,7 @@ fn is_single_episode_stream(c: &crate::release::RawCandidate) -> bool {
 /// rejected. A name with an episode word (`Season 1 Episode 5`, `S01.Ep05`) or a trailing ` - NN`
 /// number (the anime form `[Group] Show S2 - 05`) is kept, as is one with no code or season token
 /// (`Show Complete Series`): those are singles, or their content is unknown until staged.
-fn is_pack_stream(c: &crate::release::RawCandidate) -> bool {
+pub(crate) fn is_pack_stream(c: &crate::release::RawCandidate) -> bool {
     let name = c.description.lines().next().unwrap_or_default();
     if EPISODE_RANGE_RE.is_match(name) {
         return true;
