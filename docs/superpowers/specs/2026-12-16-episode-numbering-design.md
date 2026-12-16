@@ -64,9 +64,10 @@ For the pick above the cap the owner chose between keeping the copy until an adm
    Cinemeta is read for every show with an IMDb id when its record is made and when it is refreshed (`titles.rs`, every 7 days and by the daily refresh): one read per show.
    TMDB's seasons are read for their episode ids only when Cinemeta's episode counts per season differ from TMDB's; when they match, the show is stored as numbered alike (rule 4) without those reads (the builder's check found the cost of reading every season of every show not worth it; my call).
    A failed Cinemeta read keeps the stored translation and is retried at the next refresh; a Cinemeta answer that does not decode is treated as a failed read.
-3. A translation is used only if it is consistent: no two IMDb episodes name the same TMDB episode, and every TMDB episode named exists in TMDB's seasons.
+3. A translation is used only if it is consistent: no two IMDb episodes name the same TMDB episode, and at least one names an episode TMDB has.
+   An id TMDB does not list means the IMDb episode has no TMDB counterpart: Cinemeta gives Money Heist's 22 Netflix-cut episodes such ids (corrected while planning; the first wording would have refused Money Heist's own translation).
    An inconsistent translation is logged once at warn and not used.
-4. A show whose translation maps every IMDb episode to the same TMDB (season, episode) is the common case and changes nothing.
+4. A show whose translation maps no IMDb episode to a different TMDB (season, episode) is the common case and changes nothing.
 
 ### Searching
 
