@@ -2894,6 +2894,8 @@ impl Store {
     /// Upsert the JSON encoding of `value` at `key` in `def`, in one write transaction. Serialised
     /// BEFORE the transaction opens, so a serde failure writes nothing: it is logged (`what` names
     /// the record type) and returned as `AppError::Task`, never a phantom `Ok` (see `flatten_join`).
+    /// Both name the table and the record type and never the key, which for a `sessions` row is
+    /// the session token.
     async fn put_json<T: serde::Serialize>(
         &self,
         def: BytesTable,
@@ -2904,8 +2906,11 @@ impl Store {
         let bytes = match serde_json::to_vec(value) {
             Ok(b) => b,
             Err(e) => {
-                error!("Failed to serialise {what} for {key}: {e}");
-                return Err(AppError::Task(format!("serialise {what} for {key}: {e}")));
+                let table = def.name();
+                error!("Failed to serialise {what} for a row of {table}: {e}");
+                return Err(AppError::Task(format!(
+                    "serialise {what} for a row of {table}: {e}"
+                )));
             }
         };
         let db = self.db.clone();
@@ -14810,6 +14815,42 @@ mod tests {
             assert!(logs.contains(key), "{content}: {logs}");
             assert!(!logs.contains(content), "{content}: {logs}");
         }
+    }
+
+    /// A record that does not serialise is logged and returned as an error that names its table and
+    /// record type, never its key: the key of a `sessions` row is the session token.
+    #[tokio::test]
+    async fn a_session_that_does_not_serialise_names_no_token() {
+        struct Unserialisable;
+        impl serde::Serialize for Unserialisable {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("refused"))
+            }
+        }
+        let token = "c2Vzc2lvbi10b2tlbi10aGF0LWlzLXNlY3JldA";
+        let st = Store::in_memory();
+        let (written, logs) = crate::test_log::capture_async(
+            tracing::Level::ERROR,
+            st.put_json(
+                SESSIONS_TABLE,
+                token.to_string(),
+                &Unserialisable,
+                "session",
+            ),
+        )
+        .await;
+        let error = written
+            .expect_err("a record that does not serialise is an error")
+            .to_string();
+        for shown in [&logs, &error] {
+            assert!(
+                shown.contains("session") && shown.contains("sessions"),
+                "{shown}"
+            );
+            assert!(shown.contains("refused"), "{shown}");
+            assert!(!shown.contains(&token[..8]), "{shown}");
+        }
+        assert_eq!(st.get_session(token.to_string()).await, None);
     }
 
     #[tokio::test]
