@@ -57,3 +57,16 @@ What is not told apart, and what it costs:
   That costs a search, and the result is right when both keys find the same title, since the files of one title are placed together.
 
 A group that matches nothing is placed on nothing, and a search that fails places none of the torrent's files.
+
+## Episode numbers in file names
+
+TMDB's episode numbers are the ones DMM uses, but the release search and most release names follow IMDb's, and for some shows the two differ.
+Money Heist's last part is season 3 at TMDB and `S05` in most file names.
+`numbering.rs` draws the translation from Cinemeta's list, which gives each of IMDb's episodes the id of the TMDB episode it is, and reads all of a release's files in one numbering (`docs/modules/numbering.md`).
+A release is read in IMDb's numbering when IMDb has every episode its files name.
+The exception is a release found by TMDB's own number, for an episode IMDb does not have: it is read in TMDB's numbering, unless TMDB does not have one of its files' numbers and one of them, the same or another, has a different number there.
+A release that names an episode IMDb does not have is read in TMDB's numbering, as is every release of a show with no translation.
+The placing does not use this yet: it takes every number as TMDB's.
+
+A translation cannot turn one cut of a season into another.
+Netflix cut Money Heist's first two parts into 22 episodes where TMDB lists the 15 of the Spanish broadcast, so those 22 have no TMDB episode, and a file of one read in IMDb's numbering has no episode.

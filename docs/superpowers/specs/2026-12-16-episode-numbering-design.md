@@ -82,12 +82,19 @@ For the pick above the cap the owner chose between keeping the copy until an adm
    `vfs::parse_se_all` stays the one parser of episode codes; this function decides what the parsed numbers mean.
    The tree serves a file whose numbers were translated under a name built from its placement, in TMDB's numbering, as it already serves a corrected file (`vfs.rs`, `renumbered`), whichever file-name setting is in force.
    The Jellyfin watch sync then reads TMDB's numbers from every served name and needs no translation of its own (my call, after the builder's check).
-8. A release is read in one numbering for all its files:
+8. A release is read in one numbering for all its files, by the first of these that applies:
    - with no usable translation for the title, the numbers are TMDB's, as today;
-   - a release DMM fetched for a TMDB episode that has no IMDb counterpart (its record's `fetched_for`, or the request a check runs against) was found by a search in TMDB's numbers, so it is read in TMDB's numbering, as today;
-   - if any file's numbers name an episode TMDB has and IMDb does not, the release is read in TMDB's numbering;
-   - otherwise, if every file's numbers name an IMDb episode, each is translated, and a file whose IMDb episode has no TMDB counterpart is not placed;
+   - if any file's numbers name an episode TMDB has and IMDb does not, the numbers are TMDB's;
+   - if every file's numbers name an IMDb episode, TMDB does not have one of the numbers, and one of them (the same or another) has a different number at TMDB, the numbers are IMDb's, whatever the release was fetched for;
+   - a release DMM fetched for a TMDB episode that has no IMDb counterpart (its record's `fetched_for`, or the request a check runs against) was found by a search in TMDB's numbers, so the numbers are TMDB's, as today;
+   - if every file's numbers name an IMDb episode, the numbers are IMDb's;
    - otherwise the numbers are TMDB's, as today.
+
+   In IMDb's numbering each number is translated, and a file whose IMDb episode has no TMDB counterpart is not placed.
+   The files' own numbers come before what the release was fetched for because of complete sets (corrected while building; the first wording had them the other way round).
+   A set of Money Heist fetched for S01E01, which has no IMDb counterpart, holds seasons 4 and 5, which TMDB does not have; read in TMDB's numbering, its Part 3 would be served as Part 5.
+   They come first only when translating would move a file.
+   A pack of another cut that only has more episodes than TMDB's puts no file in a wrong slot when it is read as named, and the owner chose to accept such packs.
 
    Where DMM has only a release's name (`release::holds_of`, the release list's season line and the "several seasons" refusal), the name's season numbers are read by the same rule, and "several seasons" is judged on the TMDB seasons they translate to: a Money Heist release named "S03-S04" is all in TMDB's season 2 and counts as one season (my call).
 9. A correction outranks this reading, as it outranks file names today (`corrections::checked_file`).
