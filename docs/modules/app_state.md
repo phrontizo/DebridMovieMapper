@@ -3,9 +3,11 @@
 `AppState` — `Clone` bundle of shared handles (provider, tmdb, cinemeta, vfs, store, repair, config, connections, env, jellyfin, http, scraper, engine, read_activity, reconcile_nudge, pick_nudge, scan_nudge, run_gate, jellyfin_gate, redundant_removal, jellyfin_events, first_scan, env_moved) carried by the scheduler's jobs.
 `config` is a `config::ConfigHandle`: each job reads it once at the start of a run (`ConfigHandle::get`), and the web UI once per request (`ui.md`), so every clone of the `AppState` sees a change from its next read (`config.md`).
 `connections` holds the four connections (`connections.md`), and `provider`, `tmdb_client`, `scraper` and `jellyfin_client` are its holders: `provider` is the `SwitchProvider` and `scraper` the `SwitchScraper`, under the types they always had, `tmdb_client` is its one TMDB client, and `jellyfin_client` is the `JellyfinHolder`, whose `get` gives the client at that moment.
+`AppState::build` puts the `SwitchScraper` inside one `NumberedScraper` (`scraper.md`), which is both `AppState::scraper` and the engine's, so every search names an episode by TMDB's number (`every_search_of_the_app_is_translated`).
 `cinemeta` is the one `CinemetaClient` (`cinemeta.md`), which `AppState::build` makes itself: it has no key and no address a setting could change.
 `env` is the `EnvOnly` the state was built with, holding no password reset.
 `reconcile_nudge` is the `watch::Sender<u64>` that runs the reconcile job and the episode monitor early; a nudge is `send_modify(|n| *n = n.wrapping_add(1))`.
+`renumber::Refresher` sends one too, once it has tried to read a new show the monitor held back (`renumber.md`).
 `AppState::build` takes it from the engine (`AcquisitionEngine::reconcile_nudge`, a clone that shares the channel), so a nudge `observe` sends when it removes a torrent reaches the jobs the scheduler runs (`a_nudge_the_engine_sends_wakes_the_reconcile_job`).
 A test `AppState` built by hand makes a channel of its own, so a test that wants `observe`'s nudge subscribes to the engine's.
 `pick_nudge` is one of the same kind that runs the pick job early (`picking.md`): a pick request sends it, `observe` once a pick's copy passed, and the reconcile job at the end of each run.

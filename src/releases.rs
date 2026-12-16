@@ -5,6 +5,7 @@
 use crate::config::QualityPrefs;
 use crate::corrections::Away;
 use crate::error::AppError;
+use crate::numbering::Numbering;
 use crate::release::{self, HardFilter, Holds, RawCandidate, ReleaseInfo, ScorePart};
 use crate::scraper::Scraper;
 use crate::store::AcquireRequest;
@@ -16,6 +17,9 @@ use std::collections::{HashMap, HashSet};
 pub(crate) struct Line {
     pub info: ReleaseInfo,
     pub holds: Holds,
+    /// The TMDB season it holds only part of, as its name gives it (`release::part_of`); `holds`
+    /// is then `Unknown`.
+    pub part_of: Option<u32>,
     /// How it scored, or the hard filter that dropped it.
     pub parts: Result<Vec<ScorePart>, HardFilter>,
     /// `release::score`; `None` for a line a hard filter dropped.
@@ -80,11 +84,14 @@ pub(crate) struct Facts<'a> {
 /// languages, as `acquire` resolves it before it ranks. Nothing is left out for the blacklist, a
 /// correction or a turned-away row: [`marks`] shows those. A show request that names no episode
 /// is refused with [`AppError::NoEpisode`] and searches nothing: the search would answer for the
-/// first episode, and every line would read as a film.
+/// first episode, and every line would read as a film. `req` names the episode by TMDB's number;
+/// `scraper` asks for it by the search's (`scraper::NumberedScraper`), and `numbering`, the show's
+/// translation in force, says what each name holds at TMDB.
 pub(crate) async fn search(
     scraper: &dyn Scraper,
     prefs: &QualityPrefs,
     req: &AcquireRequest,
+    numbering: Option<&Numbering>,
 ) -> Result<ReleaseList, AppError> {
     if crate::acquire::requests_no_episode(req) {
         return Err(AppError::NoEpisode);
@@ -106,7 +113,7 @@ pub(crate) async fn search(
         if !seen.insert(hash.clone()) {
             continue;
         }
-        let line = line(c, &prefs, searched);
+        let line = line(c, &prefs, searched, numbering);
         if line.score.is_some() {
             infos.push(line.info.clone());
             scored.insert(hash, line);
@@ -286,11 +293,17 @@ pub(crate) fn passed_over(list: &ReleaseList, hash: &str) -> Vec<String> {
 }
 
 /// The line of the search result `c`, scored under `prefs`, for the episode `searched` (none for a
-/// film).
-fn line(c: &RawCandidate, prefs: &QualityPrefs, searched: Option<(u32, u32)>) -> Line {
+/// film) of a show translated by `numbering`.
+fn line(
+    c: &RawCandidate,
+    prefs: &QualityPrefs,
+    searched: Option<(u32, u32)>,
+    numbering: Option<&Numbering>,
+) -> Line {
     let info = release::parse(c);
     Line {
-        holds: release::holds_of(c, searched),
+        holds: release::holds_of(c, searched, numbering),
+        part_of: release::part_of(c, searched, numbering),
         parts: release::score_parts(&info, prefs),
         score: release::score(&info, prefs),
         shows_a_set: release::search_result_shows_a_set(c),
@@ -383,7 +396,7 @@ mod tests {
     #[tokio::test]
     async fn the_list_is_ranked_as_rank_ranks_and_the_filtered_come_last() {
         let req = film();
-        let list = search(&mock(five()), &prefs(), &req).await.unwrap();
+        let list = search(&mock(five()), &prefs(), &req, None).await.unwrap();
         let resolved = prefs().with_resolved_audio(Some("en"), &[]);
         let expected: Vec<String> =
             release::rank(five().iter().map(release::parse).collect(), &resolved)
@@ -414,7 +427,9 @@ mod tests {
             cand("ABCD", "First.1080p.BluRay.x265\n👤 5 💾 4 GB"),
             cand("abcd", "Second.720p.WEB.x264\n👤 9 💾 2 GB"),
         ];
-        let list = search(&mock(results), &prefs(), &film()).await.unwrap();
+        let list = search(&mock(results), &prefs(), &film(), None)
+            .await
+            .unwrap();
         assert_eq!(list.ranked.len() + list.filtered.len(), 1);
         assert_eq!(list.ranked[0].info.name, "First.1080p.BluRay.x265");
     }
@@ -462,13 +477,13 @@ mod tests {
             ..Default::default()
         };
         let req = request(MediaKind::Series, Some((1, 2)));
-        search(&scraper, &prefs(), &req).await.unwrap();
+        search(&scraper, &prefs(), &req, None).await.unwrap();
         assert_eq!(
             scraper.finds(),
             vec![("tt0000009".to_string(), MediaKind::Series, Some(1), Some(2))]
         );
         let scraper = Recording::default();
-        search(&scraper, &prefs(), &film()).await.unwrap();
+        search(&scraper, &prefs(), &film(), None).await.unwrap();
         assert_eq!(
             scraper.finds(),
             vec![("tt0000009".to_string(), MediaKind::Movie, None, None)]
@@ -487,7 +502,7 @@ mod tests {
                 episode,
                 ..request(MediaKind::Series, None)
             };
-            let answer = search(&scraper, &prefs(), &req).await;
+            let answer = search(&scraper, &prefs(), &req, None).await;
             assert!(
                 matches!(answer, Err(AppError::NoEpisode)),
                 "{season:?} {episode:?}: {answer:?}"
@@ -498,9 +513,32 @@ mod tests {
 
     fn line_of(hash: &str, desc: &str, req: &AcquireRequest) -> Line {
         let searched = req.season.zip(req.episode);
-        line(&cand(hash, desc), &prefs(), searched)
+        line(&cand(hash, desc), &prefs(), searched, None)
     }
 
+    /// The search's seasons 3 and 4 are Money Heist's TMDB season 2. A pack of both is that
+    /// season, so DMM may choose it and an admin may pick it; a pack of one is part of it.
+    #[tokio::test]
+    async fn a_translated_show_lists_what_each_release_holds_at_tmdb() {
+        let results = vec![
+            cand("aaaa", "Show.S03-S04.1080p.BluRay.x265\n👤 5 💾 4 GB"),
+            cand("bbbb", "Show.S03.720p.BluRay.x265\n👤 5 💾 4 GB"),
+        ];
+        let req = request(MediaKind::Series, Some((2, 1)));
+        let numbering = crate::numbering::fixtures::money_heist();
+        let list = search(&mock(results), &prefs(), &req, Some(&numbering))
+            .await
+            .unwrap();
+        let held: Vec<_> = list.ranked.iter().map(|l| (l.holds, l.part_of)).collect();
+        assert_eq!(held, [(Holds::Season(2), None), (Holds::Unknown, Some(2))]);
+        let nothing = Held::default();
+        assert_eq!(dmms_choice(&list, &req, &nothing.facts()), Some(0));
+        for line in &list.ranked {
+            assert_eq!(pickable(line, &[]), Ok(()));
+        }
+    }
+
+    #[derive(Default)]
     struct Held {
         held: HashSet<String>,
         picked: HashSet<String>,

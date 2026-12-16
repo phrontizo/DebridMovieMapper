@@ -234,9 +234,12 @@ A title's group (`group_owned`, over `torrents::copies`) holds every torrent tha
 Both jobs also read the turned-away table once per run (`Store::try_turned_away`) and leave out of the copies they count for a fetch every copy turned away for its title, and every episode a pack is turned away for (`TurnedAway::strip`, rule 24 of the releases design).
 So a listed film held only by a turned-away copy is fetched, and so is an episode only a turned-away pack supplies, while the pack's other episodes are not (`plan_fetches_a_listed_film_whose_only_copy_is_turned_away`, `the_monitor_plans_the_episode_a_pack_is_turned_away_for_and_nothing_else`).
 When the table cannot be read, `plan_reconcile_ops` plans no fetch that run and still plans its removals, which do not read it, and `monitor_episodes` logs at warn and ends its run (`a_turned_away_read_that_fails_plans_no_fetch`, `the_monitor_plans_no_fetch_when_the_turned_away_releases_cannot_be_read`).
-The list rule's removals read every copy, turned away or not, and so does `plan_reconcile_ops`' `stored_imdb_id`.
-The episode monitor hands `stored_imdb_id` the copies left after `strip`, so a show held only by copies turned away for everything takes its IMDb id from `Store::get_title`, or else from TMDB.
-The account mirror does not read the table, so a turned-away release the account holds is taken in as any other (`the_mirror_takes_in_a_turned_away_release`).
+The list rule's removals read every copy, turned away or not, and so does each job's `stored_imdb_id`.
+A show's translation is stored under the id `renumber` takes from every copy, so the monitor has to search by the same one (`the_monitor_takes_the_imdb_id_of_a_turned_away_copy`).
+`monitor_episodes` plans a new show whose episode numbers `renumber::Refresher` has not tried to read since start-up, and does not fetch it (`Refresher::holds_back`, `renumber.md`).
+It asks before the pacer is asked, so the show takes nothing of the budget and gets no miss (`the_monitor_holds_a_show_back_until_its_numbers_were_tried`).
+It reads the `numbering` rows once per run for this, and a read that fails is logged at warn and ends the run (`the_monitor_fetches_nothing_when_the_numberings_cannot_be_read`).
+The account mirror does not read the turned-away table, so a turned-away release the account holds is taken in as any other (`the_mirror_takes_in_a_turned_away_release`).
 At the start of each run, once the listing is fetched and before it plans, `reconcile_wanted` calls `Store::clear_leaving_where_unowned`, which clears the leaving time and the fetch misses of every title that has a leaving time and no owned record at all, in one transaction.
 If that call fails, the run logs it at warn and ends there, fetching and removing nothing, since it cannot tell what is owned.
 After each torrent's removal the run calls it again, so a title whose last torrent went loses its leaving time and fetch misses before the next removal starts, and a copy the user adds back while the run's other deletes go on is kept.

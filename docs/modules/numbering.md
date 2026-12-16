@@ -6,7 +6,9 @@ The release search and most release names follow IMDb's numbering, called "the s
 The rules are 3 to 8 of `docs/superpowers/specs/2026-12-16-episode-numbering-design.md`, as corrected by the plan `docs/superpowers/plans/2026-12-16-episode-numbering.md`.
 
 The module does no I/O.
-`renumber.rs` draws the translations and stores them (`renumber.md`), and nothing in the service asks the search or reads a release by them yet.
+`renumber.rs` draws the translations and stores them (`renumber.md`).
+Every search asks by them (`scraper::NumberedScraper`), and the release list and a pick read releases' names by them (`release::holds_of`).
+Nothing in the service reads a release's files by them yet.
 
 `NumberingRow` is what is stored of a show, and `Numberings` holds the translations in force, by a show's TMDB id (`of`) or IMDb id (`by_imdb`).
 A show with no translation in force is in neither.
@@ -50,6 +52,7 @@ Money Heist's S03E09 is asked for as S05E09, and its S01E14 as S01E14.
 
 `one_search_season` says whether one pack can hold a TMDB season.
 It is false for Money Heist's season 2, which lies in two of the search's seasons, and true for a season with no counterpart at all.
+The upgrade engine looks for no pack of a season for which it is false (`upgrade.md`).
 
 ## Reading a release
 

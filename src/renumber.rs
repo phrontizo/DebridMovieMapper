@@ -9,7 +9,7 @@ use crate::scraper::MediaKind;
 use crate::tasks::{group_owned, stored_imdb_id};
 use crate::tmdb_client::{error_is_permanent, is_well_formed_imdb_id};
 use crate::vfs::MediaType;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::time::{timeout, Instant};
@@ -49,6 +49,11 @@ struct PutOff {
     /// at the end: a service can fail on one show alone, and that show would otherwise end every
     /// pass before the shows after it.
     ended_a_pass: HashMap<u64, u64>,
+    /// The shows a pass has tried to read since start-up, or would have had an outage not ended it.
+    tried: HashSet<u64>,
+    /// The shows the episode monitor was told to leave ([`Refresher::holds_back`]) and no pass has
+    /// tried since.
+    held_back: HashSet<u64>,
 }
 
 /// A show to read.
@@ -103,11 +108,17 @@ impl Refresher {
     /// a day. The first time Cinemeta or TMDB gives no answer ends the pass and puts the next off
     /// for an hour, so an outage costs one call's retries an hour. A failure changes no row, and
     /// the translation in force stays in force. Once the pass has run for [`TIME_LIMIT`] it starts
-    /// no further show, and the next run goes on with those left. Until first-start setup is
-    /// finished nothing is read, like the rest of the reconcile job.
+    /// no further show, and the next run goes on with those left. Listed shows with no row are read
+    /// first, then the others from the one read longest ago, so a show left out of one pass is
+    /// ahead of those that pass read. Until first-start setup is finished nothing is read, like the
+    /// rest of the reconcile job.
     pub(crate) async fn run(&self, app: &AppState, now: u64) -> usize {
         let started = Instant::now();
-        if now < self.put_off().pass_until || app.store.setup_finished_at().await.is_none() {
+        if self.is_put_off(now) {
+            self.wake_for_those_tried(app);
+            return 0;
+        }
+        if app.store.setup_finished_at().await.is_none() {
             return 0;
         }
         let mut due = match due(app, now).await {
@@ -125,9 +136,11 @@ impl Refresher {
             due.retain(|d| put_off.shows_until.get(&d.show).is_none_or(|at| now >= *at));
             due.sort_by_key(|d| {
                 let ended = put_off.ended_a_pass.get(&d.show).copied();
-                (ended, !(d.listed && d.row.is_none()), d.show)
+                let read_at = d.row.as_ref().map_or(0, |row| row.fetched_at);
+                (ended, !(d.listed && d.row.is_none()), read_at, d.show)
             });
         }
+        let all_due: Vec<u64> = due.iter().map(|d| d.show).collect();
         let mut read = 0;
         for d in due {
             if started.elapsed() >= TIME_LIMIT {
@@ -135,7 +148,9 @@ impl Refresher {
                 break;
             }
             let show = d.show;
-            match refresh(app, d, now).await {
+            let outcome = refresh(app, d, now).await;
+            self.put_off().tried.insert(show);
+            match outcome {
                 Ok(()) => {
                     read += 1;
                     self.put_off().ended_a_pass.remove(&show);
@@ -156,14 +171,81 @@ impl Refresher {
                     let mut put_off = self.put_off();
                     put_off.pass_until = now.saturating_add(PASS_PUT_OFF_SECS);
                     put_off.ended_a_pass.insert(show, now);
+                    put_off.tried.extend(all_due);
                     break;
                 }
             }
         }
+        self.wake_for_those_tried(app);
         if read > 0 {
             debug!("renumber: read the episode numbers of {read} show(s)");
         }
         read
+    }
+
+    /// Whether the episode monitor is to leave `show` for a later run, since a fetch now could ask
+    /// for the wrong episode: it has no `numbering` row (`has_row`) and no pass has tried it since
+    /// start-up. A try that failed counts, and so does a pass put off for an outage, so the show is
+    /// then fetched by TMDB's numbers. `imdb_id` is the stored one ([`stored_imdb_id`]); a show
+    /// with none, or with one that is not well formed, is never read and so never waited for. The
+    /// pass that tries a show held back here wakes the watchlist jobs.
+    pub(crate) fn holds_back(
+        &self,
+        show: u64,
+        imdb_id: Option<&str>,
+        has_row: bool,
+        now: u64,
+    ) -> bool {
+        if has_row || !imdb_id.is_some_and(is_well_formed_imdb_id) {
+            return false;
+        }
+        let mut put_off = self.put_off();
+        if now < put_off.pass_until {
+            put_off.tried.insert(show);
+        }
+        if put_off.tried.contains(&show) {
+            return false;
+        }
+        put_off.held_back.insert(show);
+        true
+    }
+
+    /// Whether an outage has put the next pass off beyond `now`. Every show held back then counts
+    /// as tried: one added while the failed pass was under way was not among the shows that pass
+    /// counted, and would otherwise wait for as long as the passes are put off.
+    fn is_put_off(&self, now: u64) -> bool {
+        let mut put_off = self.put_off();
+        if now >= put_off.pass_until {
+            return false;
+        }
+        let PutOff {
+            tried, held_back, ..
+        } = &mut *put_off;
+        tried.extend(held_back.iter().copied());
+        true
+    }
+
+    /// Wake the reconcile job and the episode monitor when a show held back since the last pass
+    /// was tried, so it is fetched now and not at the monitor's next run. Each show held back
+    /// wakes them once.
+    fn wake_for_those_tried(&self, app: &AppState) {
+        let mut put_off = self.put_off();
+        let PutOff {
+            tried, held_back, ..
+        } = &mut *put_off;
+        let waiting = held_back.len();
+        held_back.retain(|show| !tried.contains(show));
+        if held_back.len() < waiting {
+            app.reconcile_nudge.send_modify(|n| *n = n.wrapping_add(1));
+        }
+    }
+
+    /// One that counts every show as tried: its passes are put off for good.
+    #[cfg(test)]
+    pub(crate) fn put_off_for_good() -> Self {
+        let refresher = Self::default();
+        refresher.put_off().pass_until = u64::MAX;
+        refresher
     }
 
     fn put_off(&self) -> MutexGuard<'_, PutOff> {
@@ -830,8 +912,121 @@ mod tests {
         assert_eq!(rig.run(T).await, 2);
         let two = [7, 8].map(|id| record_target(&imdb(id)));
         assert_eq!(rig.cinemeta.requests(), two);
+        assert!(held_back(&rig, 9, T + 1), "it waits for the next run");
         assert_eq!(rig.run(T + 1).await, 1);
         assert!(rig.row(9).await.is_some());
+        assert!(!held_back(&rig, 9, T + 1));
+    }
+
+    /// A pass that has time for two shows, as in [`a_pass_starts_no_show_after_two_minutes`], reads
+    /// those that have waited longest, whatever their numbers, so a show left out of one pass is
+    /// not left out of every pass. A show no pass has tried goes first.
+    #[tokio::test(start_paused = true)]
+    async fn the_show_that_waited_longest_is_read_first() {
+        let cinemeta = (6..=9).flat_map(alike_at_cinemeta).collect();
+        let mut rig = Rig::new(cinemeta, Vec::new()).await;
+        for (id, read) in [(6, 8), (7, 9), (8, 10)] {
+            rig.hold(&format!("h{id}"), id).await;
+            let row = alike_row(&imdb(id), T - read * DAY);
+            rig.put_row(id, &row).await;
+        }
+        rig.hold("h9", 9).await;
+        let routes: Vec<_> = (6..=9).flat_map(|id| at_tmdb(id, &[(1, 2)])).collect();
+        let asked = std::sync::Mutex::new(BTreeSet::new());
+        let tmdb = crate::test_loopback::serve_fn(move |request| {
+            let target = request.split(' ').nth(1).unwrap();
+            if asked.lock().unwrap().insert(target.to_string()) {
+                return crate::test_loopback::Reply::json(429, "").header("Retry-After", "70");
+            }
+            let (_, reply) = routes.iter().find(|(t, _)| t == target).unwrap();
+            crate::test_loopback::Reply::json(reply.status, reply.body.clone())
+        })
+        .await;
+        rig.app.tmdb_client =
+            Arc::new(TmdbClient::with_base_url("k".into(), tmdb.base.clone()).unwrap());
+        assert_eq!(rig.run(T).await, 2);
+        assert_eq!(rig.run(T + 1).await, 2);
+        let asked = [9, 8, 7, 6].map(|id| record_target(&imdb(id)));
+        assert_eq!(rig.cinemeta.requests(), asked);
+    }
+
+    /// Whether the refresher holds show `id` back, which has an IMDb id and no row.
+    fn held_back(rig: &Rig, id: u64, now: u64) -> bool {
+        rig.refresher.holds_back(id, Some(&imdb(id)), false, now)
+    }
+
+    /// A show is held back until a pass has tried it, whatever the try gave, and the jobs are woken
+    /// once for it. An outage lets every show go.
+    #[tokio::test]
+    async fn a_show_is_held_back_until_it_was_tried() {
+        let cinemeta = vec![
+            (record_target(&imdb(7)), Reply::json("{}")),
+            (record_target(&imdb(8)), Reply::status(403)),
+        ];
+        let rig = Rig::new(cinemeta, Vec::new()).await;
+        let mut woken = rig.app.reconcile_nudge.subscribe();
+        for id in [7, 9] {
+            rig.list(id, &imdb(id)).await;
+            assert!(held_back(&rig, id, T), "{id}");
+        }
+        assert!(
+            !rig.refresher.holds_back(7, Some(&imdb(7)), true, T),
+            "a row"
+        );
+        assert!(!rig.refresher.holds_back(7, None, false, T), "no IMDb id");
+        assert!(
+            !rig.refresher.holds_back(7, Some("seven"), false, T),
+            "an id Cinemeta cannot be asked for"
+        );
+        rig.run(T).await;
+        assert!(!held_back(&rig, 7, T), "its answer cannot be read");
+        assert!(!held_back(&rig, 9, T), "Cinemeta does not have it");
+        assert!(woken.has_changed().unwrap());
+        woken.mark_unchanged();
+
+        // Cinemeta does not answer for show 8, which ends the pass before show 10.
+        rig.list(8, &imdb(8)).await;
+        rig.list(10, &imdb(10)).await;
+        assert!(held_back(&rig, 8, T) && held_back(&rig, 10, T));
+        rig.run(T + 1).await;
+        assert!(woken.has_changed().unwrap());
+        woken.mark_unchanged();
+        assert!(!held_back(&rig, 8, T + 1) && !held_back(&rig, 10, T + 1));
+
+        // The pass is put off for an hour: a show listed now is not waited for, then or later.
+        rig.list(11, &imdb(11)).await;
+        assert!(!held_back(&rig, 11, T + HOUR));
+        assert!(!held_back(&rig, 11, T + 2 * HOUR));
+        assert!(held_back(&rig, 12, T + 2 * HOUR), "a show listed later");
+        rig.run(T + 2 * HOUR).await;
+        assert!(!woken.has_changed().unwrap(), "show 12 is not read yet");
+    }
+
+    /// A show added and held back while a pass is under way is not among the shows that pass
+    /// listed. When an outage ends the pass, the next run is put off, lets the show go and wakes
+    /// the jobs once, so the show does not wait for the outage to end.
+    #[tokio::test]
+    async fn a_run_that_is_put_off_lets_go_of_the_shows_held_back() {
+        let down = vec![(record_target(&imdb(8)), Reply::status(403))];
+        let rig = Rig::new(down, Vec::new()).await;
+        let mut woken = rig.app.reconcile_nudge.subscribe();
+        rig.list(8, &imdb(8)).await;
+        // The pass does not list show 9, as if it was added once the pass had read the lists.
+        assert!(held_back(&rig, 9, T));
+        rig.run(T).await;
+        rig.list(9, &imdb(9)).await;
+        assert!(!woken.has_changed().unwrap(), "show 9 was not tried");
+
+        assert_eq!(rig.run(T + 1).await, 0);
+        assert_eq!(rig.cinemeta.requests().len(), 1, "the run was put off");
+        assert!(woken.has_changed().unwrap());
+        woken.mark_unchanged();
+        assert!(
+            !held_back(&rig, 9, T + HOUR),
+            "nor once the put-off is over"
+        );
+        rig.run(T + 2).await;
+        assert!(!woken.has_changed().unwrap(), "once");
     }
 
     /// TMDB can ask for five minutes' patience ten times in one call. The show is given up after
@@ -1119,6 +1314,20 @@ mod tests {
         assert_eq!(rig.run(T).await, 3);
         let asked = ["tt0000005", "tt0000066", "tt0000777"].map(record_target);
         assert_eq!(rig.cinemeta.requests(), asked);
+    }
+
+    /// A copy whose release is turned away still says which IMDb id the show is searched by, here
+    /// and in the episode monitor.
+    #[tokio::test]
+    async fn a_turned_away_copy_gives_the_imdb_id() {
+        use crate::turned_away::{fixtures::row, Scope};
+        let rig = Rig::new(Vec::new(), Vec::new()).await;
+        rig.list(6, "tt0000666").await;
+        rig.hold_as("h6", 6, "tt0000066").await;
+        let turned_away = row("h6", Scope::Everything, vec![], 1);
+        rig.app.store.turn_away(vec![turned_away]).await.unwrap();
+        assert_eq!(rig.run(T).await, 1);
+        assert_eq!(rig.cinemeta.requests(), [record_target("tt0000066")]);
     }
 
     /// The setup gate holds it back with the rest of the reconcile job.

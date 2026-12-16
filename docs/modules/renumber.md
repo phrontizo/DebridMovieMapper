@@ -3,7 +3,7 @@
 Reads each show's translation between the search's episode numbers (IMDb's) and TMDB's, stores it and keeps it fresh.
 What a translation is and how it is drawn is in `numbering.md`, and Cinemeta's client in `cinemeta.md`.
 The rules are 1 to 4 of `docs/superpowers/specs/2026-12-16-episode-numbering-design.md`, as changed by the decisions in `docs/superpowers/plans/2026-12-16-episode-numbering.md`.
-The search and the placing do not use the stored translations yet.
+Every search asks by the translation in force (`scraper.md`), and the placing of files does not use it yet.
 
 ## When it runs
 
@@ -14,6 +14,7 @@ Until first-start setup is finished it reads nothing (`nothing_is_read_before_se
 It looks at each show that is on a list or that a counting record holds.
 The show's IMDb id is the one a fetch searches by, which `tasks::stored_imdb_id` gives both: an owned copy's, else the title record's (`a_show_is_asked_for_by_the_imdb_id_dmm_has`).
 With another order here, a search could ask for an id that no translation is stored under.
+A copy turned away for everything counts as any other does, here and in the episode monitor (`a_turned_away_copy_gives_the_imdb_id`, `the_monitor_takes_the_imdb_id_of_a_turned_away_copy`).
 A show with no such id, or with one that is not well formed, is left out.
 
 A show is read when:
@@ -23,6 +24,30 @@ A show is read when:
 - its row is a day old and holds a translation, in `read` or in `in_force`, or seven days old and holds none (`a_differing_show_is_read_daily_and_another_weekly`).
 
 A listed show with no row goes first, so that a show just added is soon searched for by the right numbers (`a_listed_show_with_no_row_is_read_first`).
+The others follow from the one read longest ago, and one never read counts as the oldest.
+A show left out of one pass is therefore ahead of those that pass read, and it is reached in the end (`the_show_that_waited_longest_is_read_first`).
+
+## A new show waits for its first read
+
+A show fetched before its numbers are read could get the wrong episodes.
+So the episode monitor leaves a show alone while it has no row and no pass has tried it since start-up (`Refresher::holds_back`).
+The scheduler gives the monitor the reconcile job's own `Refresher`, which keeps in memory which shows it has tried.
+With a second one, the monitor would never learn of a try and would hold a new show back until the process ends.
+The reconcile job fetches only films, so it needs no such check.
+
+One try is enough, whatever came of it (`a_show_is_held_back_until_it_was_tried`).
+An outage that ends a pass counts as a try of every show that was due in it.
+While the next pass is put off, no show is held back, and one the monitor asks about then is not held back later either.
+A show added while the failed pass was under way can already be held back without being among the shows that pass counted.
+The next run, which is put off, counts it as tried and wakes the two jobs for it (`a_run_that_is_put_off_lets_go_of_the_shows_held_back`).
+A show fetched after a failed try is searched for by TMDB's numbers (`a_cinemeta_outage_holds_a_new_show_back_for_one_try`).
+
+A show the two-minute limit left out has not been tried, so it waits for the next pass.
+One with no stored IMDb id, or with one that is not well formed, is never read and never waits.
+
+When a pass has tried a show the monitor held back, it wakes the two watchlist jobs (`AppState::reconcile_nudge`), so the show does not wait for the monitor's next run as well (`a_new_show_is_searched_for_once_its_numbers_are_read`).
+Each such show wakes them once.
+A fetch an admin asks for by hand, from the release list or as a pick, does not wait.
 
 ## Reading a show
 

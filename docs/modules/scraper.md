@@ -10,3 +10,9 @@ That refusal stops only the start that seeds the settings record (`settings::Set
 The seed does not check the address, and the Settings page shows a sentence of its own for one it refuses, so the error's text is seen in the start-up warning about a stored address (`connections.md`).
 `connections::Connections` checks the address it builds the release search from, and the Settings page the address a save would store (rule 13).
 Only a 40-hex explicit `infoHash` is accepted (a base32 hash is treated as missing, since every other path keys torrents by 40-hex), and `find` returns no candidates, without a request, for an IMDB id that isn't `tt<digits>`
+
+`NumberedScraper` is the search the rest of DMM uses (`AppState::scraper`, and the engine's).
+It is given an episode by TMDB's number and asks the scraper inside it for the number the search has for that episode (`Numbering::asked_as`, `numbering.md`).
+At each search it reads the translation in force from `Store::numberings`, by the IMDb id searched, so a new translation applies to the next search.
+A film, an episode of a show numbered alike and one the search has no counterpart of are asked for as given (`numbered_scraper_asks_for_the_searchs_episode`).
+`AppState::build` makes it once, around the connections' scraper, so no caller translates (`every_search_of_the_app_is_translated`).

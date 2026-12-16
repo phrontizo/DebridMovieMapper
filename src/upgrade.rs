@@ -3847,6 +3847,15 @@ fn season_has_scatter(owned: &[(String, TitleCopy)], season: u32) -> bool {
         >= 2
 }
 
+/// Whether the search has the TMDB season `season` of the show `tmdb_id` as two or more of its own.
+/// A pack holds one of the search's seasons, so none is looked for that would hold all of this one.
+fn split_by_the_search(app: &AppState, tmdb_id: u64, season: u32) -> bool {
+    let numberings = app.store.numberings();
+    numberings
+        .of(tmdb_id)
+        .is_some_and(|numbering| !numbering.one_search_season(season))
+}
+
 /// Rank scraped consolidation / pack-correction candidates: keep only the CACHED, in-ceiling
 /// (score-passing) packs not in `owned_hashes` (and not a known-unverifiable container —
 /// [`known_unverifiable`]), best first under `prefs` (which callers pass as the title's
@@ -4639,7 +4648,8 @@ async fn upgrade_episode_slot(
 /// Keeps the old pack when no conforming replacement exists — a sole over-ceiling copy is never
 /// deleted with nothing to replace it — and never adopts a replacement carrying the title's
 /// wrong-language penalty ([`rank_cached_pack_candidates`]). A pack rule 40 would keep
-/// ([`prunable_after_swap`]) is not corrected at all.
+/// ([`prunable_after_swap`]) is not corrected at all, nor is one of a season the search has as
+/// several ([`split_by_the_search`]).
 ///
 /// `exclude_hashes` are never staged as a replacement: every hash the show owns NOW (not just in the
 /// tick-start `owned` snapshot) — a single adopted earlier this tick is listed under the season's
@@ -4702,6 +4712,13 @@ async fn correct_over_ceiling_packs(
         let season = rec.provides[0].0;
         if rec.provides.iter().any(|(s, _)| *s != season) {
             continue; // single-season packs only
+        }
+        if split_by_the_search(app, tmdb_id, season) {
+            debug!(
+                "upgrade: tmdb {} over-ceiling pack {} kept as it is: the search has season {} as several, and no pack of it is searched for",
+                tmdb_id, short_hash(pack_hash), season
+            );
+            continue;
         }
         // Nor one the correction could not prune (rule 40 and ruling 26): added directly with a
         // file DMM could not place, needed by another kept title, or added directly with its files
@@ -5766,6 +5783,13 @@ async fn consolidate_show_seasons(
         // re-notify). Require genuine scatter to merge. (Once episodes accumulate into ≥2 records the
         // season is consolidated; a single record is left for the acquisition path to fill.)
         if !season_has_scatter(owned, season) {
+            continue;
+        }
+        if split_by_the_search(app, tmdb_id, season) {
+            debug!(
+                "consolidate: tmdb {} s{}: the search has this season as several, so no pack holds it",
+                tmdb_id, season
+            );
             continue;
         }
         // A `Pending` record supplying the season is `observe`'s (still downloading or unchecked):
@@ -14062,6 +14086,57 @@ mod tests {
         );
     }
 
+    /// A TMDB season 1 of two episodes, as the search has it: its S01E01 and its S02E01, which no
+    /// one pack holds, or its S02E01 and S02E02, which one can.
+    fn season_one_at_the_search(split: bool) -> crate::numbering::Numbering {
+        let second = if split { (2, 1) } else { (2, 2) };
+        let first = if split { (1, 1) } else { (2, 1) };
+        crate::numbering::fixtures::of_pairs(&[(first, (1, 1)), (second, (1, 2))])
+    }
+
+    /// No pack holds the whole of a TMDB season the search has as two, so none is searched for. A
+    /// season it has as one of its own is consolidated as before.
+    #[tokio::test]
+    async fn a_season_split_by_the_search_is_not_consolidated() {
+        for split in [true, false] {
+            let store = mem_store().await;
+            seed_two_scattered_episodes(&store).await;
+            let numbering = season_one_at_the_search(split);
+            let row = crate::numbering::fixtures::row_in_force("tt9", numbering);
+            store.put_numbering(SHOW_TMDB, row).await.unwrap();
+            let scraper = Arc::new(MockScraper {
+                candidates: vec![season_pack_candidate()],
+                ..Default::default()
+            });
+            let added = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+                torrents: show_listing(),
+                add_magnet: Some(AddMagnetResponse {
+                    id: "tpack".into(),
+                    uri: String::new(),
+                }),
+                torrent_info: Some(pack_info()),
+                resolved_url: Some("https://cdn/p1".into()),
+                added: added.clone(),
+                ..Default::default()
+            });
+            let app = app_with(scraper.clone(), provider, store.clone());
+            let res = consolidate_show_seasons(
+                &UpgradePass::new(&app),
+                SHOW_TMDB,
+                &group_two(),
+                &copies_of(&app, &owned_two()).await,
+                &[(1, 1), (1, 2)],
+                &[],
+                Duration::from_secs(300),
+            )
+            .await;
+            assert!(res.is_ok(), "{res:?}");
+            assert_eq!(scraper.call_count(), usize::from(!split), "split={split}");
+            assert_eq!(added.lock().unwrap().is_empty(), split, "split={split}");
+        }
+    }
+
     /// Ruling 29 for consolidation: each episode of the season is a single added directly that also
     /// holds a file DMM could not place, so rule 40 keeps every single after a consolidation, and a
     /// pack of the same rank would only duplicate them: dedup would remove it. So it is never
@@ -14797,6 +14872,45 @@ mod tests {
                 .hash,
             h.old_720_hash
         );
+    }
+
+    /// A pack of a TMDB season the search has as two is left as it is, with nothing searched.
+    #[tokio::test]
+    async fn a_season_split_by_the_search_is_not_corrected_as_a_pack() {
+        for split in [true, false] {
+            let mut h = show_harness_pack_2160_with_1080_candidate().await;
+            h.set_allow_downgrade(true);
+            let numbering = season_one_at_the_search(split);
+            let row = crate::numbering::fixtures::row_in_force("tt9", numbering);
+            h.app.store.put_numbering(h.tmdb, row).await.unwrap();
+            let scraper = Arc::new(MockScraper {
+                candidates: h
+                    .app
+                    .scraper
+                    .find("tt9", MediaKind::Series, None, None)
+                    .await
+                    .unwrap(),
+                ..Default::default()
+            });
+            h.app.scraper = scraper.clone();
+            let owned = vec![(
+                h.pack_hash.clone(),
+                h.app.store.get_owned(h.pack_hash.clone()).await.unwrap(),
+            )];
+            let corrected = correct_over_ceiling_packs(
+                &UpgradePass::new(&h.app),
+                h.tmdb,
+                &owned,
+                &h.group_hashes,
+                "tt9",
+                Duration::from_secs(0),
+                &mut Vec::new(),
+            )
+            .await;
+            assert_eq!(corrected, PackCorrection::Done);
+            assert_eq!(scraper.call_count(), usize::from(!split), "split={split}");
+            assert_eq!(h.added.lock().unwrap().is_empty(), split, "split={split}");
+        }
     }
 
     #[tokio::test]

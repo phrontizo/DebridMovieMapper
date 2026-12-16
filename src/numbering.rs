@@ -482,7 +482,7 @@ impl Reading {
 /// Translations the tests of every module share.
 #[cfg(test)]
 pub(crate) mod fixtures {
-    use super::{Ep, Numbering};
+    use super::{Ep, Numbering, NumberingRow};
 
     /// Money Heist: TMDB id 71446, IMDb id `tt6468322`.
     ///
@@ -508,6 +508,25 @@ pub(crate) mod fixtures {
                 .into_iter()
                 .flat_map(|(s, episodes)| (1..=episodes).map(move |e| (s, e)))
                 .collect(),
+        }
+    }
+
+    /// A show of these episodes, each as (the search's number, TMDB's), the search's in order.
+    pub(crate) fn of_pairs(pairs: &[(Ep, Ep)]) -> Numbering {
+        Numbering {
+            search: pairs.iter().map(|&(ep, same)| (ep, Some(same))).collect(),
+            tmdb: pairs.iter().map(|&(_, same)| same).collect(),
+        }
+    }
+
+    /// A row whose translation `in_force` was read under `imdb_id`.
+    pub(crate) fn row_in_force(imdb_id: &str, in_force: Numbering) -> NumberingRow {
+        NumberingRow {
+            imdb_id: imdb_id.into(),
+            fetched_at: 1,
+            read: Some(in_force.clone()),
+            in_force: Some(in_force),
+            problem: None,
         }
     }
 }

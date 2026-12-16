@@ -52,6 +52,7 @@ A line marked as added with the fixes of 6 December 2026, or with the search cha
 - What the release search finds for a title is "a release", and the one DMM would fetch is "DMM's choice". An admin may "pick" a release, "Never fetch this" turns one away, and "Allow again" undoes that; a member's page shows none of it (added with the build of 15 December 2026; the owner has not read it on the pages).
   A release a filter dropped names its filter: "A camera recording", "Above the highest resolution (2160p)", "Not ready and no one shares it" (added with the build of 15 December 2026; the owner has not read it on the pages).
   A release that holds a whole season says how many episodes TMDB lists for it, "Season 2, all 10 episodes", or "Season 2, every episode" when TMDB does not say (added with the build of 15 December 2026; the owner has not read it on the pages).
+  A release that holds only some of a season, because the search counts that season as two, says "Part of season 2" (added with the build of 16 December 2026; the owner has not read it on the pages).
 - The pages never say "the provider" or "the UI". A place where something was done on a page reads "here".
 - A title whose name is not known reads "Title not known yet", never a TMDB number. The pages do not mention IMDB.
 - DMM fetches a copy, and the pages say "fetch" for that act and never "download" in any form: "What can be fetched", "being fetched (42%)" (added with the fixes of 6 December 2026; the owner asked for the fix and has not seen it in this form).

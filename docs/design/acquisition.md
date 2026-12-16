@@ -146,6 +146,14 @@ A show's copies are the files placed on its episodes, whatever else their torren
 A torrent whose files all sit beside a show, with no episode read (rule 42), is never replaced as that show's copy.
 A show swap deletes a torrent only as rule 40 allows: while another kept title needs it, or while it was added directly and holds a file DMM could not place (rule 31), the slot moves and the torrent stays.
 Pack correction leaves such an over-ceiling pack as it is.
+Neither pack correction nor consolidation looks for a pack of a season the search has as two or more of its own, since none holds the whole season (`docs/modules/upgrade.md`).
+
+## Episode numbers
+
+The search numbers episodes as IMDb does, and for some shows TMDB numbers them otherwise: TMDB's season 3 of Money Heist is the search's season 5.
+DMM names an episode by TMDB's number throughout, and every search is translated in one place (`scraper::NumberedScraper`) by what `renumber.rs` keeps stored.
+The first search for a new show could bring the wrong episodes, so the episode monitor fetches the show only once its numbers were read or a read was tried and failed (`docs/modules/renumber.md`).
+Until then the show spends none of the fetch budget, and its next search is not pushed back.
 
 ## Dedup
 

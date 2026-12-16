@@ -1,9 +1,10 @@
 use crate::error::AppError;
 use crate::provider::ProviderKind;
 use crate::release::RawCandidate;
+use crate::store::Store;
 use async_trait::async_trait;
 use regex::Regex;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use tracing::{debug, warn};
 
 /// Movie vs series — the two Stremio stream endpoints.
@@ -425,18 +426,59 @@ impl Scraper for TorrentioScraper {
     }
 }
 
+/// The release search as the service uses it: an episode named by TMDB's number is asked for by the
+/// search's own. A show with no translation in force is asked for by TMDB's numbers, and so is an
+/// episode the search does not have.
+pub struct NumberedScraper {
+    pub inner: Arc<dyn Scraper>,
+    /// Where the translations in force are kept ([`Store::numberings`]).
+    pub store: Store,
+}
+
+#[async_trait]
+impl Scraper for NumberedScraper {
+    async fn find(
+        &self,
+        imdb_id: &str,
+        kind: MediaKind,
+        season: Option<u32>,
+        episode: Option<u32>,
+    ) -> Result<Vec<RawCandidate>, AppError> {
+        let (season, episode) = match (kind, season, episode) {
+            (MediaKind::Series, Some(s), Some(e)) => {
+                let numberings = self.store.numberings();
+                let (s, e) = numberings
+                    .by_imdb(imdb_id)
+                    .map_or((s, e), |numbering| numbering.asked_as((s, e)));
+                (Some(s), Some(e))
+            }
+            _ => (season, episode),
+        };
+        self.inner.find(imdb_id, kind, season, episode).await
+    }
+
+    #[cfg(test)]
+    fn base_url(&self) -> Option<String> {
+        self.inner.base_url()
+    }
+}
+
+/// One `find` call a [`MockScraper`] got: the IMDB id, the season and the episode.
+#[cfg(test)]
+pub type MockFind = (String, Option<u32>, Option<u32>);
+
 /// Test-only scraper returning canned candidates, and recording what it was asked.
 #[cfg(test)]
 #[derive(Default)]
 pub struct MockScraper {
     pub candidates: Vec<RawCandidate>,
-    /// The IMDB id of each `find` call, in call order. Build with `..Default::default()`.
-    pub calls: std::sync::Mutex<Vec<String>>,
+    /// Each `find` call, in call order. Build with `..Default::default()`.
+    pub calls: std::sync::Mutex<Vec<MockFind>>,
 }
 
 #[cfg(test)]
 impl MockScraper {
-    fn log(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+    fn log(&self) -> std::sync::MutexGuard<'_, Vec<MockFind>> {
         self.calls
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -444,6 +486,11 @@ impl MockScraper {
 
     /// The IMDB ids `find` was asked for, in order.
     pub fn asked(&self) -> Vec<String> {
+        self.log().iter().map(|(id, _, _)| id.clone()).collect()
+    }
+
+    /// Every `find` call, in order.
+    pub fn finds(&self) -> Vec<MockFind> {
         self.log().clone()
     }
 
@@ -460,10 +507,10 @@ impl Scraper for MockScraper {
         &self,
         imdb_id: &str,
         _kind: MediaKind,
-        _season: Option<u32>,
-        _episode: Option<u32>,
+        season: Option<u32>,
+        episode: Option<u32>,
     ) -> Result<Vec<RawCandidate>, AppError> {
-        self.log().push(imdb_id.to_string());
+        self.log().push((imdb_id.to_string(), season, episode));
         Ok(self.candidates.clone())
     }
 }
@@ -843,6 +890,33 @@ mod tests {
             .unwrap();
         assert_eq!(mock.asked(), vec!["tt1".to_string(), "tt2".to_string()]);
         assert_eq!(mock.call_count(), 2);
+    }
+
+    /// Money Heist's TMDB season 3 is the search's season 5. A film, a show whose numbers are the
+    /// same in both and an episode the search does not have are asked for as they are.
+    #[tokio::test]
+    async fn numbered_scraper_asks_for_the_searchs_episode() {
+        use crate::numbering::fixtures::{money_heist, row_in_force};
+        let store = Store::in_memory();
+        let row = row_in_force("tt6468322", money_heist());
+        store.put_numbering(71446, row).await.unwrap();
+        let mock = std::sync::Arc::new(MockScraper::default());
+        let scraper = NumberedScraper {
+            inner: mock.clone(),
+            store,
+        };
+        let ep = |s, e| (Some(s), Some(e));
+        for (id, kind, asked, reached) in [
+            ("tt6468322", MediaKind::Series, ep(3, 9), ep(5, 9)),
+            ("tt6468322", MediaKind::Series, ep(1, 14), ep(1, 14)),
+            ("tt0000001", MediaKind::Series, ep(3, 9), ep(3, 9)),
+            ("tt0000002", MediaKind::Movie, (None, None), (None, None)),
+        ] {
+            scraper.find(id, kind, asked.0, asked.1).await.unwrap();
+            let last = mock.finds().pop().unwrap();
+            assert_eq!(last, (id.to_string(), reached.0, reached.1), "{asked:?}");
+        }
+        assert_eq!(mock.call_count(), 4);
     }
 
     /// A loopback HTTP server that answers every request with a fixed status + body.

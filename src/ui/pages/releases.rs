@@ -17,8 +17,8 @@ use crate::releases::{self, Facts, Line, Mark, ReleaseList, Unpickable};
 use crate::scraper::MediaKind;
 use crate::short_hash;
 use crate::store::{episode_of_slot, episode_slot, movie_slot, AcquireRequest, ListSnapshot};
-use crate::tasks::build_acquire_request;
-use crate::torrents::{TitleRef, TorrentRecord};
+use crate::tasks::{build_acquire_request, group_owned, stored_imdb_id};
+use crate::torrents::{copies, TitleRef, TorrentRecord};
 use crate::turned_away::{Reason, Scope, TurnedAway, TurnedAwayRow};
 use crate::ui::html::{title_path, Notice};
 use crate::ui::http::{redirect, Form, FormError};
@@ -435,7 +435,7 @@ async fn list(ctx: &Ctx, held: &Held<'_>, episode: Option<(u32, u32)>) -> Markup
             "DMM could not read the releases it never fetches, so it searched nothing. Try again.",
         );
     };
-    let req = match request_for(ctx, title, episode).await {
+    let req = match request_for(ctx, title, held.records, episode).await {
         Ok(req) => req,
         Err(text) => return problem(text),
     };
@@ -452,7 +452,14 @@ async fn list(ctx: &Ctx, held: &Held<'_>, episode: Option<(u32, u32)>) -> Markup
         }
     };
     let blacklist = store.blacklist_entries_for(kind, title.1).await;
-    let found = match releases::search(&*ctx.app.scraper, &ctx.config.acquisition.prefs, &req).await
+    let numberings = store.numberings();
+    let found = match releases::search(
+        &*ctx.app.scraper,
+        &ctx.config.acquisition.prefs,
+        &req,
+        numberings.by_imdb(&req.imdb_id),
+    )
+    .await
     {
         Ok(found) => found,
         Err(e) => {
@@ -529,20 +536,18 @@ async fn list(ctx: &Ctx, held: &Held<'_>, episode: Option<(u32, u32)>) -> Markup
 }
 
 /// The search request for the film `title`, or `episode` of the show, as the fetch engine builds
-/// it, from the IMDB id the title record holds, else TMDB's, waiting for TMDB no longer than
-/// `Ctx::tmdb_wait`. `Err` holds the sentence the box says in place of the list.
+/// it, from the IMDB id a fetch takes ([`stored_imdb_id`]): that of a copy among `records`, the
+/// turned-away ones included, else the title record's, else TMDB's. It waits for TMDB no longer
+/// than `Ctx::tmdb_wait`. `Err` holds the sentence the box says in place of the list.
 async fn request_for(
     ctx: &Ctx,
     title: &(MediaType, u64),
+    records: &[(String, TorrentRecord)],
     episode: Option<(u32, u32)>,
 ) -> Result<AcquireRequest, &'static str> {
     const NO_ANSWER: &str = "TMDB gave no answer, so DMM could not search. Try again.";
-    let hint = ctx
-        .app
-        .store
-        .get_title(title.0.clone(), title.1)
-        .await
-        .and_then(|r| r.imdb_id);
+    let owned = group_owned(&copies(records));
+    let hint = stored_imdb_id(&ctx.app.store, title.0.clone(), title.1, owned.get(title)).await;
     let build = build_acquire_request(
         &ctx.app.tmdb_client,
         title.1,
@@ -761,7 +766,10 @@ fn facts_text(line: &Line, show: bool, counts: &HashMap<u32, usize>) -> String {
     let info = &line.info;
     let mut parts = Vec::new();
     if show {
-        parts.push(holds_words(line.holds, counts));
+        parts.push(match line.part_of {
+            Some(season) => format!("Part of season {season}"),
+            None => holds_words(line.holds, counts),
+        });
     }
     if let Some(res) = info.resolution {
         parts.push(format!("{res}p"));

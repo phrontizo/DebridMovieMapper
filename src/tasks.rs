@@ -5196,7 +5196,9 @@ async fn record_episode_plan(
 /// ([`AcquisitionEngine::set_fetching_enabled`]), since the scan tick may not have yet. A show whose
 /// release a move to another debrid account still asks the new account for is not fetched
 /// (`account_move::waiting_titles`; a state that cannot be read ends the run), and while a switch
-/// to another account waits for `run.gate` the run stops at its next show.
+/// to another account waits for `run.gate` the run stops at its next show. A new show whose episode
+/// numbers `refresher` has not tried to read yet is planned and not fetched
+/// ([`crate::renumber::Refresher::holds_back`]).
 ///
 /// Each run also records what it planned ([`record_episode_plan`], the `episode_plans` table):
 /// once the lists are read, the plans of shows on no list go, and each show it plans with a
@@ -5205,12 +5207,13 @@ async fn record_episode_plan(
 /// run still plans every later show. A show waiting for a move, a show with an incomplete aired
 /// set and a show the run does not reach keep the plan they had, and a list that cannot be read
 /// ends the run before any plan is removed or written.
-pub async fn monitor_episodes(
+pub(crate) async fn monitor_episodes(
     engine: &AcquisitionEngine,
     provider: &Arc<dyn DebridProvider>,
     tmdb: &TmdbClient,
     store: &Store,
     assumed: &AssumedCoverage,
+    refresher: &crate::renumber::Refresher,
     run: WatchlistRun<'_>,
 ) {
     use crate::wanted::Action;
@@ -5293,7 +5296,18 @@ pub async fn monitor_episodes(
             return;
         }
     };
+    // A show's IMDb id is taken from these, turned-away copies included, as `renumber` takes it:
+    // a translation is found by the id the search is made with.
+    let all_copies_by = group_owned(&copies);
     let mut owned_by = group_owned(&turned_away.strip(copies));
+    // Read before the refresher is asked: a show it reads meanwhile counts as tried there.
+    let numbered: HashSet<u64> = match store.numbering_rows().await {
+        Ok(rows) => rows.into_iter().map(|(show, _)| show).collect(),
+        Err(e) => {
+            warn!("monitor_episodes: the episode numberings could not be read ({e}); skipping this run");
+            return;
+        }
+    };
     let present: HashSet<String> = torrents
         .iter()
         .map(|t| t.hash.to_ascii_lowercase())
@@ -5385,7 +5399,14 @@ pub async fn monitor_episodes(
         if actions.is_empty() {
             continue;
         }
-        let imdb_hint = stored_imdb_id(store, MediaType::Show, tmdb_id, owned_group).await;
+        let all_copies = all_copies_by.get(&(MediaType::Show, tmdb_id));
+        let imdb_hint = stored_imdb_id(store, MediaType::Show, tmdb_id, all_copies).await;
+        // Before the pacer is asked, so the show costs no budget and its search is not pushed back.
+        let has_row = numbered.contains(&tmdb_id);
+        if refresher.holds_back(tmdb_id, imdb_hint.as_deref(), has_row, now) {
+            debug!("monitor_episodes: tmdb {tmdb_id} waits until its episode numbers were read; not fetching it");
+            continue;
+        }
         for action in actions {
             // `plan_episode_actions` plans episode fetches only.
             let Action::AcquireEpisode {
@@ -14825,6 +14846,7 @@ mod reconcile_wanted_tests {
             tmdb,
             store,
             &assumed,
+            &crate::renumber::Refresher::put_off_for_good(),
             WatchlistRun {
                 now: run.now,
                 config: &super::test_support::default_config(),
@@ -14989,6 +15011,7 @@ mod reconcile_wanted_tests {
             &tmdb,
             &store,
             &assumed,
+            &crate::renumber::Refresher::put_off_for_good(),
             WatchlistRun {
                 now: run.now,
                 config: &super::test_support::default_config(),
@@ -15479,6 +15502,7 @@ mod monitor_episodes_tests {
             &tmdb,
             &store,
             &AssumedCoverage::default(),
+            &crate::renumber::Refresher::put_off_for_good(),
             WatchlistRun {
                 now: 100,
                 config: &super::test_support::default_config(),
@@ -15599,6 +15623,85 @@ mod monitor_episodes_tests {
         );
     }
 
+    /// A show is searched for under the IMDb id of its copy though every copy is turned away, since
+    /// its episode numbers are read under that id.
+    #[tokio::test]
+    async fn the_monitor_takes_the_imdb_id_of_a_turned_away_copy() {
+        use crate::turned_away::{fixtures::row, Scope};
+        let store = Store::in_memory();
+        let rig = a_listed_show_held_by_a_pack(&store).await;
+        store
+            .put_title(
+                MediaType::Show,
+                80,
+                super::test_support::title_with_imdb("tt0000099"),
+            )
+            .await
+            .unwrap();
+        store
+            .turn_away(vec![row("held", Scope::Everything, vec![], 1)])
+            .await
+            .unwrap();
+
+        rig.run(&store, 100, 60).await;
+
+        assert_eq!(rig.scraper.asked(), ["tt0000080"; 3]);
+    }
+
+    /// Show 80 has no `numbering` row and the refresher has not tried it, so it is planned and not
+    /// searched for: it takes nothing of the budget of one search, which goes to the show after it,
+    /// and no miss is written. Show 81 has a row, and show 82 no IMDb id DMM has stored, so nothing
+    /// is waited for.
+    #[tokio::test]
+    async fn the_monitor_holds_a_show_back_until_its_numbers_were_tried() {
+        use crate::provider::MockProvider;
+        let store = Store::in_memory();
+        let mut routes = Vec::new();
+        for (added, id) in (1..).zip([80, 81, 82]) {
+            super::test_support::list(&store, "u1", MediaType::Show, id, EntryOrigin::Ui, added)
+                .await;
+            routes.extend(show_routes(id, &[1]));
+        }
+        for (id, imdb_id) in [(80, "tt0000080"), (81, "tt0000081")] {
+            let title = super::test_support::title_with_imdb(imdb_id);
+            store.put_title(MediaType::Show, id, title).await.unwrap();
+        }
+        routes.push((
+            "/tv/82/external_ids?api_key=k".into(),
+            Reply::json(r#"{"imdb_id":"tt0000082"}"#),
+        ));
+        let alike = crate::numbering::NumberingRow {
+            imdb_id: "tt0000081".into(),
+            fetched_at: 1,
+            read: None,
+            in_force: None,
+            problem: None,
+        };
+        store.put_numbering(81, alike).await.unwrap();
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider::default());
+        let rig = MonitorRig::new(&store, provider, routes, vec![]).await;
+        let refresher = crate::renumber::Refresher::default();
+
+        rig.run_with(&store, 100, 1, &refresher).await;
+        assert_eq!(rig.scraper.asked(), ["tt0000081"]);
+        rig.run_with(&store, 200, 60, &refresher).await;
+        assert_eq!(
+            rig.scraper.asked(),
+            ["tt0000081", "tt0000081", "tt0000082", "tt0000082"]
+        );
+        let misses = store.all_fetch_misses().await;
+        assert!(!misses.keys().any(|slot| slot.contains("80")), "{misses:?}");
+        assert_eq!(
+            store.all_episode_plans().await.get(&80),
+            Some(&episode_plan(&[(1, 1), (1, 2)], 200))
+        );
+
+        // A refresher that has tried it: the show is fetched, and nothing had pushed it back.
+        let tried = crate::renumber::Refresher::put_off_for_good();
+        rig.run_with(&store, 201, 60, &tried).await;
+        assert_eq!(rig.scraper.asked()[4..], ["tt0000080"; 2]);
+    }
+
     /// Decision 11: when the turned-away releases cannot be read, the monitor plans no fetch and
     /// says so at warn.
     #[tokio::test]
@@ -15606,6 +15709,8 @@ mod monitor_episodes_tests {
         let store = Store::in_memory();
         let rig = a_listed_show_held_by_a_pack(&store).await;
         store.forget_torrent("held".into()).await.unwrap();
+        let title = super::test_support::title_with_imdb("tt0000080");
+        store.put_title(MediaType::Show, 80, title).await.unwrap();
         store.make_json_table_unreadable("turned_away");
 
         let ((), logs) =
@@ -15615,6 +15720,26 @@ mod monitor_episodes_tests {
         assert!(store.all_episode_plans().await.is_empty());
         assert!(
             logs.contains("WARN") && logs.contains("turned-away"),
+            "{logs}"
+        );
+    }
+
+    /// Without the rows the monitor cannot tell which shows are new, so the run ends.
+    #[tokio::test]
+    async fn the_monitor_fetches_nothing_when_the_numberings_cannot_be_read() {
+        let store = Store::in_memory();
+        let rig = a_listed_show_held_by_a_pack(&store).await;
+        store.forget_torrent("held".into()).await.unwrap();
+        let title = super::test_support::title_with_imdb("tt0000080");
+        store.put_title(MediaType::Show, 80, title).await.unwrap();
+        store.make_json_table_unreadable("numbering");
+
+        let ((), logs) =
+            crate::test_log::capture_async(tracing::Level::WARN, rig.run(&store, 100, 60)).await;
+
+        assert_eq!(rig.scraper.call_count(), 0, "no search");
+        assert!(
+            logs.contains("WARN") && logs.contains("episode numberings"),
             "{logs}"
         );
     }
@@ -15812,6 +15937,7 @@ mod monitor_episodes_tests {
         let config = super::test_support::default_config();
         let gate = Arc::new(crate::account_move::RunGate::default());
         let assumed = AssumedCoverage::default();
+        let refresher = crate::renumber::Refresher::put_off_for_good();
         let run = gate.run().await;
         let monitor = monitor_episodes(
             &engine,
@@ -15819,6 +15945,7 @@ mod monitor_episodes_tests {
             &tmdb,
             &store,
             &assumed,
+            &refresher,
             WatchlistRun {
                 now: 100,
                 config: &config,
@@ -16003,6 +16130,7 @@ mod monitor_episodes_tests {
             &tmdb,
             &store,
             &AssumedCoverage::default(),
+            &crate::renumber::Refresher::put_off_for_good(),
             WatchlistRun {
                 now: 100,
                 config: &super::test_support::default_config(),
@@ -16087,6 +16215,7 @@ mod monitor_episodes_tests {
         let assumed = AssumedCoverage::default();
         let config = super::test_support::default_config();
         let gate = crate::account_move::RunGate::default();
+        let refresher = crate::renumber::Refresher::put_off_for_good();
         let run = || {
             monitor_episodes(
                 &engine,
@@ -16094,6 +16223,7 @@ mod monitor_episodes_tests {
                 &tmdb,
                 &store,
                 &assumed,
+                &refresher,
                 WatchlistRun {
                     now: 100,
                     config: &config,
@@ -16188,6 +16318,7 @@ mod monitor_episodes_tests {
             &tmdb,
             &store,
             &AssumedCoverage::default(),
+            &crate::renumber::Refresher::put_off_for_good(),
             WatchlistRun {
                 now: 100,
                 config: &super::test_support::default_config(),
@@ -16294,6 +16425,7 @@ mod monitor_episodes_tests {
         let config = super::test_support::default_config();
         let gate = Arc::new(crate::account_move::RunGate::default());
         let assumed = AssumedCoverage::default();
+        let refresher = crate::renumber::Refresher::put_off_for_good();
         let run = gate.run().await;
         let monitor = monitor_episodes(
             &engine,
@@ -16301,6 +16433,7 @@ mod monitor_episodes_tests {
             &tmdb,
             &store,
             &assumed,
+            &refresher,
             WatchlistRun {
                 now: 100,
                 config: &config,
@@ -16387,12 +16520,25 @@ mod monitor_episodes_tests {
         }
 
         async fn run(&self, store: &Store, now: u64, fetch_budget: usize) {
+            let refresher = crate::renumber::Refresher::put_off_for_good();
+            self.run_with(store, now, fetch_budget, &refresher).await
+        }
+
+        /// [`Self::run`] beside a reconcile job whose refresher is `refresher`.
+        async fn run_with(
+            &self,
+            store: &Store,
+            now: u64,
+            fetch_budget: usize,
+            refresher: &crate::renumber::Refresher,
+        ) {
             monitor_episodes(
                 &self.engine,
                 &self.provider,
                 &self.tmdb,
                 store,
                 &AssumedCoverage::default(),
+                refresher,
                 WatchlistRun {
                     now,
                     config: &super::test_support::config_with_budget(fetch_budget),
@@ -16465,6 +16611,7 @@ mod monitor_episodes_tests {
             &tmdb,
             &store,
             &AssumedCoverage::default(),
+            &crate::renumber::Refresher::put_off_for_good(),
             WatchlistRun {
                 now: NOW,
                 config: &config,
@@ -17320,6 +17467,7 @@ mod monitor_episodes_tests {
             &tmdb,
             store,
             &AssumedCoverage::default(),
+            &crate::renumber::Refresher::put_off_for_good(),
             WatchlistRun {
                 now,
                 config: &super::test_support::default_config(),

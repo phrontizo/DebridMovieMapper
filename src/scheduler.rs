@@ -786,8 +786,13 @@ async fn name_listed_titles(
 
 /// One run of the episode monitor: [`monitor_episodes`] under the configuration as the run starts,
 /// with `assumed`, which outlives the runs. It does nothing while no provider or no TMDB key is set
-/// (`Connections::ready_to_run`).
-async fn episode_job(app: &AppState, assumed: &crate::tasks::AssumedCoverage) {
+/// (`Connections::ready_to_run`). `refresher` is the reconcile job's: it says which new shows still
+/// wait for their episode numbers ([`Refresher::holds_back`]).
+async fn episode_job(
+    app: &AppState,
+    assumed: &crate::tasks::AssumedCoverage,
+    refresher: &Refresher,
+) {
     if !app.connections.ready_to_run() {
         return;
     }
@@ -799,6 +804,7 @@ async fn episode_job(app: &AppState, assumed: &crate::tasks::AssumedCoverage) {
         &app.tmdb_client,
         &app.store,
         assumed,
+        refresher,
         WatchlistRun {
             now: crate::now_unix_secs(),
             config: &config,
@@ -983,7 +989,11 @@ pub async fn run(app: AppState, shutdown: watch::Receiver<bool>) {
     // other's wake-up.
     let reconcile_app = app.clone();
     let namer = Arc::new(TitleNamer::new(shutdown.clone()));
+    // The episode monitor asks it which new shows it has not tried to read yet. Both jobs must
+    // share this one: the reconcile job's passes note in it which shows they tried, so a monitor
+    // with one of its own would hold a new show back until the process ends.
     let refresher = Arc::new(Refresher::default());
+    let monitor_refresher = refresher.clone();
     let config = app.config.clone();
     handles.push(tokio::spawn(periodic_or_nudged(
         move || Duration::from_secs(config.get().watchlist.sync_interval_secs),
@@ -1011,7 +1021,8 @@ pub async fn run(app: AppState, shutdown: watch::Receiver<bool>) {
         move || {
             let app = monitor_app.clone();
             let assumed = assumed.clone();
-            async move { episode_job(&app, &assumed).await }
+            let refresher = monitor_refresher.clone();
+            async move { episode_job(&app, &assumed, &refresher).await }
         },
     )));
 
@@ -1960,7 +1971,7 @@ mod tests {
 
         reconcile_job(&app, &Refresher::default(), &namer, crate::now_unix_secs()).await;
         namer.finished().await;
-        episode_job(&app, &assumed).await;
+        episode_job(&app, &assumed, &Refresher::default()).await;
         run_upgrade_once(&app).await;
         assert_eq!(app.connections.ready_checks(), 3);
         assert_eq!(app.connections.provider.refused_calls(), 0);
@@ -1971,7 +1982,7 @@ mod tests {
         reconcile_job(&app, &Refresher::default(), &namer, crate::now_unix_secs()).await;
         let after_reconcile = calls.load(Ordering::SeqCst);
         assert!(after_reconcile > 0, "the reconcile job lists the account");
-        episode_job(&app, &assumed).await;
+        episode_job(&app, &assumed, &Refresher::default()).await;
         let after_episodes = calls.load(Ordering::SeqCst);
         assert!(
             after_episodes > after_reconcile,
@@ -2712,6 +2723,143 @@ mod tests {
         run_and_name(&app, 10_000_000).await;
         assert_eq!(cinemeta.requests().len(), 1);
         assert_eq!(*deleted.lock().unwrap(), vec!["t1".to_string()]);
+    }
+
+    /// An app as start-up builds it, whose searches find nothing and are recorded, with the show 9
+    /// ([`with_a_listed_show`]) and the film 10 listed and neither held. TMDB has the show, and a
+    /// show 8, as one season of two aired episodes, and Cinemeta answers `reply` for show 9.
+    async fn app_with_a_new_show(
+        reply: crate::test_loopback::routes::Reply,
+    ) -> (
+        AppState,
+        Arc<crate::scraper::MockScraper>,
+        [crate::test_loopback::routes::Server; 2],
+    ) {
+        use crate::test_loopback::routes::{spawn, Reply};
+        use crate::vfs::MediaType;
+        let mut settings = crate::settings::Settings::default();
+        settings.debrid.provider = Some("torbox".into());
+        settings.debrid.token = Some("t".into());
+        settings.tmdb.api_key = Some("k".into());
+        let env = crate::config::EnvOnly::from_parts(None, None, None, None, None);
+        let store = crate::store::Store::in_memory();
+        crate::tasks::test_support::finish_setup(&store).await;
+        let mut app = AppState::build(store, &settings, env).unwrap();
+        let scraper = Arc::new(crate::scraper::MockScraper::default());
+        app.connections.scraper.set(Some(scraper.clone()));
+        let provider = Arc::new(crate::provider::MockProvider::default());
+        app.connections.provider.set(Some(provider));
+        let show =
+            Reply::json(r#"{"name":"A show","seasons":[{"season_number":1,"episode_count":2}]}"#);
+        let season = Reply::json(
+            r#"{"episodes":[{"id":101,"episode_number":1,"air_date":"2020-01-01"},{"id":102,"episode_number":2,"air_date":"2020-01-08"}]}"#,
+        );
+        let film = Reply::json(r#"{"title":"Ten","release_date":"2001-02-03"}"#);
+        let tmdb = spawn(vec![
+            ("/tv/8?api_key=k", show.clone()),
+            ("/tv/8/season/1?api_key=k", season.clone()),
+            ("/tv/9?api_key=k", show),
+            ("/tv/9/season/1?api_key=k", season),
+            ("/movie/10?api_key=k", film),
+        ])
+        .await;
+        app.tmdb_client = Arc::new(
+            crate::tmdb_client::TmdbClient::with_base_url("k".into(), tmdb.base_url.clone())
+                .unwrap(),
+        );
+        let cinemeta = with_a_listed_show(&mut app, reply).await;
+        let ui = crate::watchlist::EntryOrigin::Ui;
+        crate::tasks::test_support::list(&app.store, "u1", MediaType::Movie, 10, ui, 1).await;
+        let film = crate::titles::TitleRecord {
+            title: "Ten".into(),
+            imdb_id: Some("tt0000010".into()),
+            ..Default::default()
+        };
+        app.store
+            .put_title(MediaType::Movie, 10, film)
+            .await
+            .unwrap();
+        (app, scraper, [tmdb, cinemeta])
+    }
+
+    /// One reconcile run and its naming pass, with `refresher`, and whether it woke the watchlist
+    /// jobs.
+    async fn reconcile_with(app: &AppState, refresher: &Refresher) -> bool {
+        let woken = app.reconcile_nudge.subscribe();
+        let (_tx, namer) = namer();
+        reconcile_job(app, refresher, &namer, crate::now_unix_secs()).await;
+        namer.finished().await;
+        woken.has_changed().unwrap()
+    }
+
+    /// Neither watchlist job searches for a new show before its numbers were read: the reconcile
+    /// run fetches films alone, and the episode monitor holds the show back. The read wakes the
+    /// monitor, which then asks by the search's numbers. Here the search has TMDB's S01E02 as its
+    /// S02E01.
+    #[tokio::test]
+    async fn a_new_show_is_searched_for_once_its_numbers_are_read() {
+        use crate::test_loopback::routes::Reply;
+        let video = |s, e, id| serde_json::json!({"season": s, "episode": e, "moviedb_id": id});
+        let record = serde_json::json!({"meta": {"videos": [video(1, 1, 101), video(2, 1, 102)]}});
+        let (app, scraper, _servers) = app_with_a_new_show(Reply::json(&record.to_string())).await;
+        let refresher = Refresher::default();
+        let assumed = crate::tasks::AssumedCoverage::default();
+
+        episode_job(&app, &assumed, &refresher).await;
+        assert!(scraper.finds().is_empty(), "{:?}", scraper.finds());
+        assert!(
+            reconcile_with(&app, &refresher).await,
+            "the jobs were woken"
+        );
+        assert_eq!(scraper.finds(), [("tt0000010".into(), None, None)]);
+        assert!(!reconcile_with(&app, &refresher).await, "once");
+
+        episode_job(&app, &assumed, &refresher).await;
+        let of_the_show = |s, e| ("tt0000009".to_string(), Some(s), Some(e));
+        assert_eq!(scraper.finds()[1..], [of_the_show(1, 1), of_the_show(2, 1)]);
+    }
+
+    /// While Cinemeta is down a show is held back for one try, and one listed while the next pass
+    /// is put off for none. Both are fetched by TMDB's numbers.
+    #[tokio::test]
+    async fn a_cinemeta_outage_holds_a_new_show_back_for_one_try() {
+        use crate::vfs::MediaType;
+        let down = crate::test_loopback::routes::Reply::status(403);
+        let (app, scraper, [_tmdb, cinemeta]) = app_with_a_new_show(down).await;
+        let refresher = Refresher::default();
+        let assumed = crate::tasks::AssumedCoverage::default();
+
+        episode_job(&app, &assumed, &refresher).await;
+        assert!(scraper.finds().is_empty(), "{:?}", scraper.finds());
+        assert!(
+            reconcile_with(&app, &refresher).await,
+            "the jobs were woken"
+        );
+        episode_job(&app, &assumed, &refresher).await;
+        let of = |id: &str, s, e| (id.to_string(), Some(s), Some(e));
+        assert_eq!(
+            scraper.finds()[1..],
+            [of("tt0000009", 1, 1), of("tt0000009", 1, 2)]
+        );
+
+        let ui = crate::watchlist::EntryOrigin::Ui;
+        crate::tasks::test_support::list(&app.store, "u1", MediaType::Show, 8, ui, 2).await;
+        let title = crate::titles::TitleRecord {
+            title: "Eight".into(),
+            imdb_id: Some("tt0000008".into()),
+            ..Default::default()
+        };
+        app.store
+            .put_title(MediaType::Show, 8, title)
+            .await
+            .unwrap();
+        reconcile_with(&app, &refresher).await;
+        assert_eq!(cinemeta.requests().len(), 1, "the pass was put off");
+        episode_job(&app, &assumed, &refresher).await;
+        assert_eq!(
+            scraper.finds()[3..],
+            [of("tt0000008", 1, 1), of("tt0000008", 1, 2)]
+        );
     }
 
     // ── listed titles get their records ───────────────────────────────────

@@ -32,6 +32,10 @@ A part that is not known is left out, and a summary with neither is `Unknown qua
 `Holds` says what a release holds of the title it was searched for, for the release list and a pick (`picking.md`): `Film`, `ThisEpisode`, `Season(n)`, `Seasons(first, last)`, which cannot be picked, or `Unknown`.
 `holds_of` reads it from a search result: `Film` when no episode was searched; otherwise `Seasons` when the torrent's name (the first line of the description) names several seasons (`vfs::season_span`: `Show.S01-S04`, `Seasons 1 to 4`, `Show.S01.S02`), `ThisEpisode` for a single episode (`upgrade::is_single_episode_stream`), `Season(n)` for a pack (`upgrade::is_pack_stream`) whose season token is `n` and whose name carries no episode code (`vfs::parse_se_all`), and `Unknown` for anything else.
 A range or a handful of episodes (`S01E01-E05`, `S01E01E02`) is `Unknown`: it is no whole season, and its name does not say which episodes of the season it lacks.
+The seasons in a name are the search's and those `holds_of` answers are TMDB's, so for a show with a translation it is given the `Numbering` and asks `Numbering::named_seasons` (`numbering.md`).
+Two of the search's seasons can then be one `Season` (`a_name_of_two_search_seasons_can_be_one_season`).
+A pack of one of them alone is `Unknown`, and `part_of` gives the TMDB season it is part of.
+A pack of a season TMDB lists no episode of is `Unknown` with no `part_of`, whatever season TMDB has under that number (`a_season_tmdb_does_not_list_holds_nothing_known`).
 `ReleaseInfo::name` is the release's name as the release list shows it: the first line of the description, which is Torrentio's name of the release; when the description has none, the name of the file the result plays (`behaviorHints.filename`); and otherwise empty.
 The result's own `name` is the addon's label (`Torrentio\n4k`), which names no release, so it is never used.
 `score_parts` takes `score` apart for the release list's "How it scored" (`releases.md`).

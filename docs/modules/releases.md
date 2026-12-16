@@ -6,10 +6,12 @@ The list is never stored, so the page searches again each time it is asked for (
 
 ## The search
 
-`search(scraper, prefs, req)` makes one `Scraper::find` for what the `AcquireRequest` names, through the limiter every search shares, and counts against no fetch budget (rule 3).
+`search(scraper, prefs, req, numbering)` makes one `Scraper::find` for what the `AcquireRequest` names, through the limiter every search shares, and counts against no fetch budget (rule 3).
 An episode's search also returns the season packs that hold it (rule 2).
 A show is searched one episode at a time, so a show request that names no episode is refused with `AppError::NoEpisode` before any search (`acquire::requests_no_episode`, `a_show_is_searched_one_episode_at_a_time`); the search would otherwise answer for the first episode, and every line would read as a film.
 A hash the search gives twice is listed once, as its first result.
+`req` names the episode by TMDB's number, and the scraper translates it (`scraper::NumberedScraper`).
+`numbering` is the translation the show is searched by, if it has one, and the releases' names are read with it (`a_translated_show_lists_what_each_release_holds_at_tmdb`).
 `prefs` is resolved against the title's original and spoken languages before anything is scored, as `acquire` resolves it, so a release tagged in another language carries the same penalty on the list as in a fetch.
 
 The answer is a `ReleaseList`.
@@ -17,7 +19,7 @@ The answer is a `ReleaseList`.
 `filtered` holds the ones a hard filter dropped, in the order the search gave them; each `Line` there carries its `HardFilter` in `parts`, and `score` is `None`.
 Nothing is left out for the blacklist, a correction or a turned-away row: those are marks.
 
-A `Line` holds the parsed release (`ReleaseInfo`, with its name, which is empty for a result that names neither its release nor its file, so a page must give such a line words of its own), what it holds (`release::holds_of`), its score taken apart (`release::score_parts`), its score, and whether the search result shows a release of several films (`release::search_result_shows_a_set`).
+A `Line` holds the parsed release (`ReleaseInfo`, with its name, which is empty for a result that names neither its release nor its file, so a page must give such a line words of its own), what it holds (`release::holds_of`), the TMDB season it holds only part of (`release::part_of`), its score taken apart (`release::score_parts`), its score, and whether the search result shows a release of several films (`release::search_result_shows_a_set`).
 
 ## The marks
 

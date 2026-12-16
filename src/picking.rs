@@ -539,8 +539,14 @@ async fn take_up(app: &AppState, config: &Arc<Config>, req: &PickRequest) -> Ste
     let wanted: Vec<(u32, u32)> = req.scope.episode.into_iter().collect();
     // The search goes through the scraper's own limiter, outside the run gate and outside
     // `FETCH_BUDGET_PER_RUN`.
-    let list = match crate::releases::search(app.scraper.as_ref(), &config.acquisition.prefs, &areq)
-        .await
+    let numberings = app.store.numberings();
+    let list = match crate::releases::search(
+        app.scraper.as_ref(),
+        &config.acquisition.prefs,
+        &areq,
+        numberings.by_imdb(&areq.imdb_id),
+    )
+    .await
     {
         Ok(list) => list,
         Err(e) => {

@@ -48,7 +48,7 @@ Each module has a page under `docs/modules/`, named after it.
 | `repair.rs` | Repair state machine and instant repair |
 | `reacquire.rs` | `materialise`, for the instant repair only |
 | `read_activity.rs` | `ReadActivity`: the in-memory read tracker behind the idle gates and the start-up grace |
-| `scraper.rs` | `Scraper` trait and `TorrentioScraper` |
+| `scraper.rs` | `Scraper` trait, `TorrentioScraper`, and `NumberedScraper`, which asks for an episode by the search's number |
 | `release.rs` | Release-name parser, `score` / `rank`, `quality_rank`, `is_target_improvement` |
 | `releases.rs` | The release list of a title: one search for a film or an episode, every release found in `rank`'s order with the hard-filtered ones after, the marks a title's page shows on each, DMM's choice, and whether a release can be picked |
 | `probe.rs` | MKV/MP4 track reader that checks audio and subtitle languages |
@@ -119,6 +119,7 @@ The jobs:
 - **Episode monitor** = `monitor_episodes` (every `EPISODE_CHECK_INTERVAL_SECS`, or at once on a nudge).
   It fetches the aired episodes of listed shows, and takes a show off the list of each user who has finished it.
   For each listed show it reaches with an aired set complete but for seasons TMDB answers 404 for, it writes the episodes it planned to fetch to `episode_plans`, which the pages read for each episode's state.
+  It leaves a new show alone until the reconcile job's `renumber::Refresher` has tried once to read its episode numbers, and that read then wakes it.
   It removes no library content.
   Each run of either job starts at most `FETCH_BUDGET_PER_RUN` searches, titles added in the UI first.
 - **Jellyfin watch sync** = `scheduler::jellyfin_job`, which runs `jellyfin_sync::sync_and_maintain_lists` (every `JELLYFIN_SYNC_INTERVAL_SECS`, dropping to once an hour while events from Jellyfin's Webhook plugin arrive).

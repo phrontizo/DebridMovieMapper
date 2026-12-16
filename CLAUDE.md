@@ -96,6 +96,7 @@ The modules, by area (`docs/architecture.md` has a table of what each holds):
 - Fetches are paced: a reconcile or episode run starts at most `FETCH_BUDGET_PER_RUN` searches, UI-added titles first, and a search that found nothing waits a day, then a week.
 - Runs that list the debrid account then write or delete hold `AppState::run_gate` for reading, new jobs too; `jellyfin_gate` does the same for Jellyfin. Dedup, the upgrade pass's prunes and a pick's swap also hold `AppState::redundant_removal` (ruling 27). Each removal claims its release right before its delete (`Store::claim_for_removal`): a correction of a claimed release is refused as changed, and a correction written during a pass puts off the rest of that pass's deletes.
 - Episode codes are parsed in one place, `vfs::parse_se_all`, so the VFS and the engine agree on which file supplies which episode.
+- An episode is named by TMDB's number everywhere, and `scraper::NumberedScraper`, the one search of `AppState` and the engine, alone translates it to the search's. The episode monitor fetches a new show only once `renumber::Refresher` has tried to read its numbers.
 - Logs never carry a token, the token-bearing scraper URL or a CDN URL, and name a release by the first eight characters of its hash (`short_hash`; a test in `mapper.rs` checks every log call that names a hash).
 
 ## Development process

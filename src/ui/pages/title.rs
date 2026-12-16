@@ -15,7 +15,7 @@ use crate::keeping::{self, TitleKey};
 use crate::release::{quality_rank, QualitySummary};
 use crate::scraper::MediaKind;
 use crate::store::ListSnapshot;
-use crate::tasks::{build_acquire_request, group_owned, RecordCoverage};
+use crate::tasks::{build_acquire_request, group_owned, stored_imdb_id, RecordCoverage};
 use crate::titles::{ensure_title_for_page, TitleRecord};
 use crate::tmdb_client::{is_youtube_key, ShowStatus};
 use crate::torrents::{HeldTitle, Origin, Placement, TitleCopy, TitleRef, TorrentRecord};
@@ -276,13 +276,15 @@ async fn check_unheld(
 }
 
 /// Ask the scraper what the fetch engine would try for `title`: a movie, or a show's first
-/// episode. The request is built as the fetch engine builds it, from the IMDB id the title record
-/// holds, else TMDB's. The check ranks and labels under `config`, the request's reading of the
-/// configuration, so a save that lands while it runs changes neither. It waits for the request's
-/// build, which only reads TMDB (its external ids and its details), no longer than `tmdb_wait`,
-/// and answers as when it cannot read TMDB when that runs out, which also frees the one check that
-/// may run; a read dropped so keeps the place it reserved in the client's pacing (fix round 1 of
-/// task 13, F-1). The run's own builds are not bounded, and the scrape keeps its own limits.
+/// episode. The request is built as the fetch engine builds it, from the IMDB id a fetch takes
+/// ([`stored_imdb_id`]): that of a copy, such as one whose torrent has left the account, else the
+/// title record's, else TMDB's. Records that cannot be read give no copy. The check ranks and labels
+/// under `config`, the request's reading of the configuration, so a save that lands while it runs
+/// changes neither. It waits for the request's build, which only reads TMDB (its external ids and
+/// its details), no longer than `tmdb_wait`, and answers as when it cannot read TMDB when that runs
+/// out, which also frees the one check that may run; a read dropped so keeps the place it reserved
+/// in the client's pacing (fix round 1 of task 13, F-1). The run's own builds are not bounded, and
+/// the scrape keeps its own limits.
 async fn check(
     app: &AppState,
     config: &Config,
@@ -294,11 +296,8 @@ async fn check(
         MediaType::Movie => (MediaKind::Movie, None, None),
         MediaType::Show => (MediaKind::Series, Some(1), Some(1)),
     };
-    let hint = app
-        .store
-        .get_title(media_type.clone(), tmdb_id)
-        .await
-        .and_then(|r| r.imdb_id);
+    let owned = group_owned(&app.store.all_copies().await);
+    let hint = stored_imdb_id(&app.store, title.0.clone(), tmdb_id, owned.get(title)).await;
     let build = build_acquire_request(&app.tmdb_client, tmdb_id, kind, season, episode, hint);
     let Ok(built) = tokio::time::timeout(tmdb_wait, build).await else {
         debug!(
@@ -7223,6 +7222,41 @@ mod tests {
             reads_as_a_page_should(&body);
         }
 
+        /// A show the search numbers differently: a pack of one of the search's seasons can be part
+        /// of a season of TMDB's, and a pack of two can be the whole of it. A pack of the search's
+        /// season 2, which is no season of TMDB's, holds nothing known.
+        #[tokio::test]
+        async fn a_line_says_which_season_a_release_is_part_of() {
+            let results = vec![
+                result(61, "Bravo.S03-S04.1080p.BluRay.x265", "👤 40 💾 30 GB\nRD+"),
+                result(62, "Bravo.S03.1080p.BluRay.x265", "👤 40 💾 15 GB\nRD+"),
+                result(63, "Bravo.S02.1080p.BluRay.x265", "👤 40 💾 15 GB\nRD+"),
+            ];
+            let (r, _, _, token) = setup(results).await;
+            let numbering = crate::numbering::fixtures::money_heist();
+            let row = crate::numbering::fixtures::row_in_force("tt0000002", numbering);
+            r.store.put_numbering(2, row).await.unwrap();
+            let body = page_as(&r, &token, "/ui/title/s/2?releases=1&season=2&episode=3").await;
+            let mut said: Vec<(String, String)> = release_lines(&body)
+                .into_iter()
+                .map(|l| (name_of(l), text(l)))
+                .collect();
+            said.sort();
+            for ((name, line), (of, holds)) in said.iter().zip([
+                ("Bravo.S02.1080p.BluRay.x265", "Episodes not known · 1080p"),
+                (
+                    "Bravo.S03-S04.1080p.BluRay.x265",
+                    "Season 2, all 10 episodes · 1080p",
+                ),
+                ("Bravo.S03.1080p.BluRay.x265", "Part of season 2 · 1080p"),
+            ]) {
+                assert_eq!(name, of);
+                assert!(line.contains(holds), "{line}");
+            }
+            assert_eq!(said.len(), 3);
+            reads_as_a_page_should(&body);
+        }
+
         /// Rule 7, decision 8 and ruling 2: each mark in its words, the date with "Never fetched"
         /// and with a failed check; a release turned away offers "Allow again" in place of a pick,
         /// and one a correction moved away offers neither a pick nor "Never fetch this". A row
@@ -7391,6 +7425,61 @@ mod tests {
             );
             assert_eq!(scraper.call_count(), 0);
             reads_as_a_page_should(&body);
+        }
+
+        /// The film and the show each held by a copy under another IMDB id than the title record's,
+        /// `tt0000011` and `tt0000022`, both turned away for everything. Neither torrent is among
+        /// the stored details, so what can be fetched is checked for both titles.
+        async fn hold_under_other_ids(r: &Rig) {
+            use crate::torrents::fixtures::{added_directly, episode_file, film, film_file, show};
+            use crate::turned_away::fixtures::row;
+            let mut alpha = film(1, "Alpha", "2010");
+            alpha.imdb_id = "tt0000011".into();
+            let mut bravo = show(2, "Bravo", "2011");
+            bravo.imdb_id = "tt0000022".into();
+            let film = film_file("Alpha.mkv", 1_000_000, 1);
+            let episode = episode_file("Bravo.S03E09.mkv", 1_000_000, 2, &[(3, 9)]);
+            for (n, title, file) in [(71, alpha, film), (72, bravo, episode)] {
+                let record = added_directly(vec![title], vec![file]);
+                r.store.put_torrent(hash(n), record).await.unwrap();
+                let turned_away = row(&hash(n), Scope::Everything, vec![], 1);
+                r.store.turn_away(vec![turned_away]).await.unwrap();
+            }
+        }
+
+        /// The release list and the check of what can be fetched search by the IMDB id a fetch
+        /// searches by, a copy's before the title record's, so a show's translation is found.
+        #[tokio::test]
+        async fn both_searches_of_the_page_take_the_imdb_id_of_a_copy() {
+            let (r, scraper, _, token) = setup(film_results()).await;
+            hold_under_other_ids(&r).await;
+            for (path, asked) in [
+                ("m/1?releases=1", ("tt0000011", None, None)),
+                (
+                    "s/2?releases=1&season=3&episode=9",
+                    ("tt0000022", Some(3), Some(9)),
+                ),
+                ("m/1/availability", ("tt0000011", None, None)),
+                ("s/2/availability", ("tt0000022", Some(1), Some(1))),
+            ] {
+                let before = scraper.call_count();
+                page_as(&r, &token, &format!("/ui/title/{path}")).await;
+                let (id, season, episode) = asked;
+                let asked = (id.to_string(), season, episode);
+                assert_eq!(scraper.finds()[before..], [asked], "{path}");
+            }
+        }
+
+        /// Records that cannot be read read as none, as the rest of the page takes them, so both
+        /// searches go by the title record's id.
+        #[tokio::test]
+        async fn both_searches_take_the_title_records_id_when_the_copies_cannot_be_read() {
+            let (r, scraper, _, token) = setup(film_results()).await;
+            hold_under_other_ids(&r).await;
+            r.store.make_json_table_unreadable("torrents");
+            page_as(&r, &token, "/ui/title/m/1?releases=1").await;
+            page_as(&r, &token, "/ui/title/m/1/availability").await;
+            assert_eq!(scraper.asked(), ["tt0000001"; 2]);
         }
 
         /// A search that never answers.
