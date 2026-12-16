@@ -2852,7 +2852,8 @@ impl Store {
     /// changed record is re-serialised and written back, and the result is `Ok(Some(changed))`. A
     /// record that won't deserialise or re-serialise is an `Err` (`AppError::Task`, prefixed with
     /// `ctx`), never a phantom `Ok`: the transaction is dropped without committing, so the caller
-    /// learns the change did not land.
+    /// learns the change did not land. Every table it updates is keyed by hash, and the error names
+    /// the release by its first eight characters.
     fn update_json<T: serde::Serialize + serde::de::DeserializeOwned>(
         db: &Database,
         def: BytesTable,
@@ -2872,12 +2873,18 @@ impl Store {
                 None => None,
                 Some(raw) => {
                     let mut rec = serde_json::from_slice::<T>(&raw).map_err(|e| {
-                        AppError::Task(format!("{ctx}: corrupt record for {key}: {e}"))
+                        AppError::Task(format!(
+                            "{ctx}: corrupt record for {}: {e}",
+                            short_hash(key)
+                        ))
                     })?;
                     let changed = f(&mut rec);
                     if changed {
                         let bytes = serde_json::to_vec(&rec).map_err(|e| {
-                            AppError::Task(format!("{ctx}: re-serialise failed for {key}: {e}"))
+                            AppError::Task(format!(
+                                "{ctx}: re-serialise failed for {}: {e}",
+                                short_hash(key)
+                            ))
                         })?;
                         table
                             .insert(key, bytes.as_slice())
@@ -14851,6 +14858,46 @@ mod tests {
             assert!(!shown.contains(&token[..8]), "{shown}");
         }
         assert_eq!(st.get_session(token.to_string()).await, None);
+    }
+
+    /// A record `update_json` cannot decode, or cannot encode again once changed, is an error that
+    /// names its release by the first eight characters of the hash it is keyed by.
+    #[tokio::test]
+    async fn an_update_that_fails_names_the_release_by_eight_characters() {
+        let hash = "abf2c46e0bce83ab23895c1c3a8def560931419f";
+        let st = Store::in_memory();
+        st.put_raw_owned_row(hash, b"not a record");
+        let corrupt = st
+            .update_torrent(hash.to_string(), |_| true)
+            .await
+            .expect_err("a record that does not decode is an error")
+            .to_string();
+        assert!(corrupt.contains("corrupt record for abf2c46e"), "{corrupt}");
+        assert!(!corrupt.contains(hash), "{corrupt}");
+
+        /// Reads from any row and refuses to be written back.
+        struct ReadOnly;
+        impl<'de> serde::Deserialize<'de> for ReadOnly {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                serde::de::IgnoredAny::deserialize(d).map(|_| ReadOnly)
+            }
+        }
+        impl serde::Serialize for ReadOnly {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("refused"))
+            }
+        }
+        st.put_raw_owned_row(hash, b"{}");
+        let unwritable =
+            Store::update_json::<ReadOnly>(&st.db, TORRENTS_TABLE, hash, "test", |_| true)
+                .expect_err("a record that does not encode again is an error")
+                .to_string();
+        assert!(
+            unwritable.contains("re-serialise failed for abf2c46e"),
+            "{unwritable}"
+        );
+        assert!(unwritable.contains("refused"), "{unwritable}");
+        assert!(!unwritable.contains(hash), "{unwritable}");
     }
 
     #[tokio::test]
