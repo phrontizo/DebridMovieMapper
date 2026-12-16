@@ -76,3 +76,5 @@ A torrent that holds a title waiting for the designated user, on no list and wit
 `observe` checks a torrent added directly by the largest copy of the first title it holds that is on a list (decision 5), which a mirror copy never was, and a release it rejects is deleted in the new account and given up.
 One whose files are read and that has no such copy, such as a season pack whose files name no episode, is brought over unchecked: once the new account holds all of it, `observe` marks it `Verified` with the quality of its copy unchecked.
 While it is `Pending`, dedup never removes it (`tasks::plan_dedup` judges only `Verified` copies), and the absent-record reaper never forgets it (`tasks::absent_mirror_records_to_reap` reaps only `Verified` records), however long the new account's listing lags the add.
+The mirror does not read the releases an admin turned away, and takes such a torrent in as any other.
+The move reads them per title and episode, and gives up a release turned away for every slot it would fill only when another checked copy that the new account lists fills each of those slots (rule 30 of the releases design, `docs/modules/account_move.md`).

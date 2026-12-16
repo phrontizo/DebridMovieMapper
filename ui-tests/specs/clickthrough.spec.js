@@ -14,10 +14,10 @@
 // starts from a scenario nothing else has touched, the page shown in it as the survey shows it,
 // signed in as the survey is there, and is made once every image of the page has loaded or failed,
 // so that it stops no poster part-way; the scenario is ended once the press is kept. A form is
-// sent as the page draws it, but for the text boxes `typed` names, and a select that must have a
-// choice and has none gets its first. The walk is in light: a theme changes nothing a press does,
-// and the surveys look at every page in both. What each press sent, its answers, where the browser
-// ended up and what the page there shows are kept in
+// sent as the page draws it, but for the text boxes `typed` names, and a select or a group of
+// radio buttons that must have a choice and has none gets its first. The walk is in light: a theme
+// changes nothing a press does, and the surveys look at every page in both. What each press sent,
+// its answers, where the browser ended up and what the page there shows are kept in
 // target/ui-tests/measure/clickthrough-<project>.json, and lib/record.js writes the page for people,
 // docs/clickthrough.md, from them.
 //
@@ -223,6 +223,15 @@ const LEADS_TO = [
     when: post(/^\/ui\/copy\/[0-9a-f]{16}\/undo$/),
     holds: (a, c, w) => (a.noticeGood && fresh(a, w) && /^Correction removed: .+ again\.$/.test(a.notice)) || `no notice says it: ${a.notice ?? 'none'}`,
   },
+  {
+    // A mark as bad leads back to the copy's page, which says in the good colour what was marked
+    // and what DMM does next.
+    says: 'says the copy is marked as bad and what DMM does next',
+    when: post(/^\/ui\/copy\/[0-9a-f]{16}\/bad$/),
+    holds: (a, c, w) =>
+      (a.noticeGood && fresh(a, w) && /^(S\d{2}E\d{2}(?: to S\d{2}E\d{2})? marked|Marked) as bad\. (DMM fetches a replacement|Nothing is fetched)/.test(a.notice)) ||
+      `no notice says it: ${a.notice ?? 'none'}`,
+  },
   { says: 'signs in', when: post('/ui/signin'), holds: (a) => a.signedIn || 'nobody is signed in' },
   { says: 'signs out', when: post('/ui/signout'), holds: (a) => (!a.signedIn && a.path.startsWith('/ui/signin')) || 'someone is still signed in' },
   { says: 'says the title is on the list', when: post('/ui/list/add'), holds: listNotice(/ is (back )?on (your|.+'s) list\.$/) },
@@ -309,6 +318,38 @@ const LEADS_TO = [
     when: post(/^\/ui\/title\/[ms]\/\d+\/change$/),
     holds: (a, c, w) =>
       (a.noticeGood && fresh(a, w) && /^Changed: what DMM showed as .+ is now .+\.$/.test(a.notice)) || `no notice says it: ${a.notice ?? 'none'}`,
+  },
+  {
+    // An admin's "Show the releases" lists what the search found, best first. Where it could not
+    // search, as for the household's titles TMDB gives no details, the box says why, and the press
+    // is kept as refused.
+    says: 'shows the releases found',
+    when: (c) => c.kind === 'submit' && c.method === 'GET' && /^\/ui\/title\/[ms]\/\d+$/.test(c.action),
+    holds: (a) => /^(\d+ releases found, best first|1 release found|The search found no release)\.$/.test(a.releases ?? '') || `the box says ${a.releases ?? 'nothing'}`,
+  },
+  {
+    // A pick leads back to the title, which says in the good colour that DMM fetches it. One the
+    // page refuses says why, and is kept as refused.
+    says: 'says DMM fetches the release picked',
+    when: post(/^\/ui\/title\/[ms]\/\d+\/pick$/),
+    holds: (a, c, w) =>
+      (a.noticeGood && fresh(a, w) && a.notice === 'DMM fetches the release you picked. This page says how far it has got.') ||
+      `no notice says it: ${a.notice ?? 'none'}`,
+  },
+  {
+    // A set says "that set", and a release the library holds goes on to say what DMM does next, in
+    // the copy page's words.
+    says: 'says DMM never fetches the release again',
+    when: post(/^\/ui\/title\/[ms]\/\d+\/never$/),
+    holds: (a, c, w) =>
+      (a.noticeGood && fresh(a, w) &&
+        /^DMM never fetches that (release again\.|set again, for any of its titles\.)( DMM fetches a replacement and keeps this copy until one passes its checks\.| Nothing is fetched, since nobody lists it\.| Nothing is fetched until setup is finished\.)?$/.test(a.notice ?? '')) ||
+      `no notice says it: ${a.notice ?? 'none'}`,
+  },
+  {
+    says: 'says DMM may fetch the release again',
+    when: post(/^\/ui\/title\/[ms]\/\d+\/allow$/),
+    holds: (a, c, w) => (a.noticeGood && fresh(a, w) && a.notice === 'DMM may fetch that release again.') || `no notice says it: ${a.notice ?? 'none'}`,
   },
 ];
 

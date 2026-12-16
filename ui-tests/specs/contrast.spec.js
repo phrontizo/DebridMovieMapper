@@ -1,7 +1,7 @@
 // Findings 1 and 2 of the audit, which it could only work out from the stylesheet: the contrast
 // of text, and of the edges of the controls, on every page of both scenarios, in light and in dark.
 // Finding 2's spec also reads each checkbox's edge, unticked and ticked, from a screenshot of the
-// box (finding 35 of the follow-up).
+// box (finding 35 of the follow-up), and each radio button's, unchosen and chosen, the same way.
 // A text axe could not check fails finding 1's spec as a text that fails the contrast does, and so
 // does a kind of ribbon axe did not check in either theme.
 // Then finding 13: no page has more than one filled button. Each spec keeps what it measured and
@@ -50,6 +50,11 @@ const RIBBONS = [
   'Not in the library',
 ];
 
+// The start of the markup of two parts of a title's releases drawn in the dim colour: the line
+// that names the filter a greyed release was dropped by, and a mark. Axe must have checked each of
+// them in each theme.
+const RELEASE_PARTS = ['<p class="filter">', '<span class="mark">'];
+
 /** The words of the ribbon a node of axe's is, "Leaving" without its date, or undefined. */
 const ribbonWords = (html) => {
   const words = /class="ribbon ribbon-[a-z]+"[^>]*>([^<]+)</.exec(html)?.[1];
@@ -65,6 +70,9 @@ test('finding 1: axe finds no colour contrast violation on any page, in light an
   const counts = { light: { checked: 0, incomplete: {} }, dark: { checked: 0, incomplete: {} } };
   // The kinds of ribbon axe checked, by their words, in each theme.
   const ribbons = { light: new Set(), dark: new Set() };
+  // The greyed line of a release a filter dropped, and the marks of a release, which axe checked,
+  // in each theme.
+  const releaseParts = { light: new Set(), dark: new Set() };
   const visited = await surveyEveryPage(page, context, s, async (name) => {
     await loadImages(page);
     for (const scheme of ['light', 'dark']) {
@@ -78,6 +86,8 @@ test('finding 1: axe finds no colour contrast violation on any page, in light an
       for (const node of checkedNodes) {
         const words = ribbonWords(node.html);
         if (words) ribbons[scheme].add(words);
+        const part = RELEASE_PARTS.find((p) => node.html.startsWith(p));
+        if (part) releaseParts[scheme].add(part);
       }
       for (const node of nodes(results.incomplete)) {
         const why = node.any[0]?.data?.messageKey ?? 'no reason given';
@@ -121,6 +131,7 @@ test('finding 1: axe finds no colour contrast violation on any page, in light an
     counts,
     checked,
     ribbons: { light: [...ribbons.light].sort(), dark: [...ribbons.dark].sort() },
+    releaseParts: { light: [...releaseParts.light].sort(), dark: [...releaseParts.dark].sort() },
     violations,
   });
   // Every page, in each theme, had text for axe to check.
@@ -128,6 +139,8 @@ test('finding 1: axe finds no colour contrast violation on any page, in light an
   for (const [where, count] of Object.entries(checked)) expect(count, where).toBeGreaterThan(0);
   // Every kind of ribbon was checked in each theme.
   for (const scheme of ['light', 'dark']) expect([...ribbons[scheme]].sort(), scheme).toEqual([...RIBBONS].sort());
+  // The greyed lines and the marks of a title's releases were checked in each theme.
+  for (const scheme of ['light', 'dark']) expect([...releaseParts[scheme]].sort(), scheme).toEqual([...RELEASE_PARTS].sort());
   expect(violations).toEqual([]);
   const notChecked = grouped(
     incomplete.filter((node) => !Object.hasOwn(LET_THROUGH, node.why)),
@@ -137,7 +150,8 @@ test('finding 1: axe finds no colour contrast violation on any page, in light an
 });
 
 /**
- * The edge of each checkbox drawn on the page, unticked and ticked, against the colour behind it,
+ * The edge of each checkbox drawn on the page, unticked and ticked, and of each radio button,
+ * unchosen and chosen, against the colour behind it,
  * read from a screenshot of the box: the pixel that stands out most, its edge when unticked and its
  * fill when ticked (finding 35 of the follow-up). A box in the browser's own look is drawn by the
  * engine, whose edge no computed style gives, so the screenshot is what is measured, in every
@@ -145,37 +159,49 @@ test('finding 1: axe finds no colour contrast violation on any page, in light an
  */
 async function tickEdges(page) {
   const edges = [];
-  const boxes = page.locator('input[type="checkbox"]');
-  for (const box of (await page.evaluate(tickBoxes)).filter((b) => b.drawn)) {
-    const el = boxes.nth(box.index);
-    for (const ticked of [false, true]) {
-      await el.evaluate((input, on) => {
-        input.checked = on;
-      }, ticked);
-      const img = readPng(await el.screenshot());
-      const most = mostAgainst(img, box.behind);
-      edges.push({
-        kind: ticked ? 'ticked box' : 'unticked box',
-        name: box.name,
-        border: hexOf(most.colour),
-        fill: '',
-        behind: hexOf(box.behind),
-        ratio: most.ratio,
-        shown: Math.round(most.ratio * 100) / 100,
-        appearance: box.appearance,
-        size: `${box.width}x${box.height}`,
-        // How much of a ticked box's middle stands out from its fill: the tick.
-        tick: ticked ? Math.round(markInside(img, most.colour) * 100) / 100 : null,
-      });
+  for (const type of ['checkbox', 'radio']) {
+    const boxes = page.locator(`input[type="${type}"]`);
+    for (const box of (await page.evaluate(tickBoxes, type)).filter((b) => b.drawn)) {
+      const el = boxes.nth(box.index);
+      // Choosing a radio button clears the others of its group, so every box of this type is put
+      // back as it was, not only the one measured.
+      const before = await page.evaluate((t) => [...document.querySelectorAll(`input[type="${t}"]`)].map((input) => input.checked), type);
+      for (const ticked of [false, true]) {
+        await el.evaluate((input, on) => {
+          input.checked = on;
+        }, ticked);
+        const img = readPng(await el.screenshot());
+        const most = mostAgainst(img, box.behind);
+        const kind = type === 'checkbox' ? (ticked ? 'ticked box' : 'unticked box') : ticked ? 'chosen radio button' : 'unchosen radio button';
+        edges.push({
+          kind,
+          name: box.name,
+          border: hexOf(most.colour),
+          fill: '',
+          behind: hexOf(box.behind),
+          ratio: most.ratio,
+          shown: Math.round(most.ratio * 100) / 100,
+          appearance: box.appearance,
+          size: `${box.width}x${box.height}`,
+          // How much of a ticked box's middle stands out from its fill: the tick. A radio button
+          // has no fill: how much of its middle stands out from the page's colour, its dot.
+          tick: ticked ? Math.round(markInside(img, type === 'checkbox' ? most.colour : box.behind) * 100) / 100 : null,
+        });
+      }
+      await page.evaluate(
+        ([t, states]) => {
+          document.querySelectorAll(`input[type="${t}"]`).forEach((input, i) => {
+            input.checked = states[i];
+          });
+        },
+        [type, before],
+      );
     }
-    await el.evaluate((input, on) => {
-      input.checked = on;
-    }, box.checked);
   }
   return edges;
 }
 
-test('finding 2: the edge of every text box, select, plain button, "Menu" and checkbox, ticked and unticked, has 3 to 1 against what is behind it, in light and in dark', async ({ page, context, isMobile }, testInfo) => {
+test('finding 2: the edge of every text box, select, plain button, "Menu", checkbox, ticked and unticked, and radio button, chosen and unchosen, has 3 to 1 against what is behind it, in light and in dark', async ({ page, context, isMobile }, testInfo) => {
   test.setTimeout(SURVEY_TIMEOUT);
   const edges = [];
   await surveyEveryPage(page, context, s, async (name) => {
@@ -206,15 +232,15 @@ test('finding 2: the edge of every text box, select, plain button, "Menu" and ch
     lowest: Object.fromEntries(Object.entries(lowest).map(([key, { unrounded, ...rest }]) => [key, rest])),
     faint,
   });
-  for (const kind of ['text box', 'select', 'plain button', 'filled button', 'unticked box', 'ticked box']) {
+  for (const kind of ['text box', 'select', 'plain button', 'filled button', 'unticked box', 'ticked box', 'unchosen radio button', 'chosen radio button']) {
     expect(measured[kind] ?? 0, kind).toBeGreaterThan(0);
   }
   // The phones draw "Menu", the one edge of their bar while it is closed (fix round 1 of task 11,
   // F-M4); the desktops' windows are wider than 48 rem and draw none.
   if (isMobile) expect(measured.menu ?? 0, 'menu').toBeGreaterThan(0);
   expect(faint).toEqual([]);
-  // Every ticked box shows its tick over its fill.
-  expect(edges.filter((e) => e.kind === 'ticked box' && !(e.tick > 0))).toEqual([]);
+  // Every ticked box shows its tick over its fill, and every chosen radio button its dot.
+  expect(edges.filter((e) => ['ticked box', 'chosen radio button'].includes(e.kind) && !(e.tick > 0))).toEqual([]);
 });
 
 test('finding 13: no page has more than one filled button, in light and in dark', async ({ page, context }, testInfo) => {
@@ -235,8 +261,8 @@ test('finding 13: no page has more than one filled button, in light and in dark'
   // The screens whose main action is filled: sign-in, Search, a title the admin does not list,
   // every setup screen that takes setup forward, the two confirmations, the one that deletes in the
   // problem colour, and the search for a copy's right title, the season and episode of a show
-  // chosen for a copy's file, a copy's two confirming screens, and the screen that confirms a
-  // member's change of a title on her own list.
+  // chosen for a copy's file, a copy's two confirming screens, the form that marks a copy as bad,
+  // and the screen that confirms a member's change of a title on her own list.
   for (const [where, names] of [
     ['signin light', ['Sign in']],
     ['search dark', ['Search']],
@@ -250,6 +276,8 @@ test('finding 13: no page has more than one filled button, in light and in dark'
     ['copy-change-confirm dark', ['Change it']],
     ['copy-undo-confirm light', ['Remove the correction']],
     ['copy-undo-confirm dark', ['Remove the correction']],
+    ['copy-bad-form light', ['Mark as bad']],
+    ['copy-bad-form dark', ['Mark as bad']],
     ['title-change-confirm-member light', ['Change it']],
     ['title-change-confirm-member dark', ['Change it']],
   ]) {

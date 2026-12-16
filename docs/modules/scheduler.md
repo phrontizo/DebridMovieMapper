@@ -22,7 +22,9 @@ Several such runs during one look fold into one more look, as `periodic_or_nudge
 A permanent failure (a 4xx other than 401, 403 and 429) skips that title, and the first transient failure ends the look in progress; the pass then ends unless a run has asked for another look.
 The titles TMDB refused permanently, or answered without a name, are remembered for as long as the process runs and left to the daily pass, so they cost no request on every run.
 A pass waits for first-start setup, does nothing when the lists cannot be read, and stops when the scheduler's shutdown signal fires; after it fires no pass starts.
+Each reconcile run ends by nudging the pick job (`AppState::pick_nudge`), a run that ends early included (`a_reconcile_run_that_ends_early_still_nudges_the_pick_job`).
 Both watchlist jobs run on `periodic_or_nudged`, each with its own receiver of `AppState::reconcile_nudge`, so one nudge runs both.
+The pick job (`pick_task`, `picking::run_once`) runs on `periodic_or_nudged` too, every `WATCHLIST_SYNC_INTERVAL_SECS` and at once on `AppState::pick_nudge` (`a_pick_nudge_runs_the_pick_job_at_once_and_each_reconcile_run_sends_one`).
 Each of their runs is given `FETCH_BUDGET_PER_RUN` and the time from `now_unix_secs`, and the reconcile job also gets `REMOVAL_DELAY_SECS` and `UPGRADE_IDLE_SECS`, all from the one snapshot of the configuration the run takes when it starts (`ConfigHandle::get`).
 The run carries that snapshot to every fetch it starts (`WatchlistRun::config`, which both jobs are given), and the engine fetches under it (`AcquisitionEngine::acquire_under`, `tasks.md`).
 A nudge that arrives while a job runs starts its next run as soon as the current one ends, and any number of such nudges make one run.

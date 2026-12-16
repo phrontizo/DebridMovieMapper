@@ -6,6 +6,7 @@
 //! while, one check runs at a time, and a title the library holds is never checked.
 
 use super::copy;
+use super::releases;
 use super::{form_error, message, not_found};
 use crate::app_state::AppState;
 use crate::config::Config;
@@ -18,6 +19,7 @@ use crate::tasks::{build_acquire_request, group_owned, RecordCoverage};
 use crate::titles::{ensure_title_for_page, TitleRecord};
 use crate::tmdb_client::{is_youtube_key, ShowStatus};
 use crate::torrents::{HeldTitle, Origin, Placement, TitleCopy, TitleRef, TorrentRecord};
+use crate::turned_away::{Reason, Scope, TurnedAwayRow};
 use crate::ui::html::{layout, list_form, ribbon_mark, title_path, Nav, Notice, ADDING};
 use crate::ui::http::{media_code, page, read_form, redirect, safe_back, Form, MAX_FORM_BYTES};
 use crate::ui::model::{
@@ -323,6 +325,10 @@ async fn check(
             debug!("The check of {media_type:?} {tmdb_id} could not read the corrections: {e}");
             Availability::Unknown
         }
+        Err(crate::acquire::RankError::TurnedAway(e)) => {
+            debug!("The check of {media_type:?} {tmdb_id} could not read the turned-away releases: {e}");
+            Availability::Unknown
+        }
         Err(crate::acquire::RankError::Search(e)) => {
             debug!("The check of {media_type:?} {tmdb_id} could not scrape: {e}");
             Availability::Unknown
@@ -353,6 +359,13 @@ enum Target {
     /// `/ui/title/s/{id}/started`: the episodes of the show the viewer started, each a link to its
     /// change.
     Started,
+    /// `/ui/title/{m|s}/{id}/pick`: an admin's pick of a release, POST (rule 10 of the releases
+    /// design).
+    Pick,
+    /// `/ui/title/{m|s}/{id}/never`: an admin's "Never fetch this", POST (rule 27).
+    Never,
+    /// `/ui/title/{m|s}/{id}/allow`: an admin's "Allow again", POST (rule 31).
+    Allow,
 }
 
 /// The title and the target a path names, read as `Form::title` reads a title: `m` or `s`, and
@@ -374,14 +387,19 @@ fn target(path: &str) -> Option<((MediaType, u64), Target)> {
         (Some("availability"), None) => Target::Availability,
         (Some("change"), None) => Target::Change,
         (Some("started"), None) => Target::Started,
+        (Some("pick"), None) => Target::Pick,
+        (Some("never"), None) => Target::Never,
+        (Some("allow"), None) => Target::Allow,
         _ => return None,
     };
     Some(((media_type, id), target))
 }
 
 /// Answer `GET /ui/title/{m|s}/{id}`, which checks what is available when the query carries
-/// `check=1` (the way to check without the script), `GET /ui/title/{m|s}/{id}/availability`, and
-/// a member's change of the title: `GET` and `POST …/change` and `GET /ui/title/s/{id}/started`.
+/// `check=1` (the way to check without the script) and lists the releases on an admin's page when
+/// it carries `releases=1`, `GET /ui/title/{m|s}/{id}/availability`, a member's change of the
+/// title: `GET` and `POST …/change` and `GET /ui/title/s/{id}/started`, and an admin's `POST
+/// …/pick`, `…/never` and `…/allow`, which anyone else is refused before the form is read.
 pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body>
 where
     B: hyper::body::Body,
@@ -427,6 +445,27 @@ where
                 make_my_change(&mine, &form).await
             } else {
                 my_change_screen(&mine, &form).await
+            }
+        }
+        (Method::POST, target @ (Target::Pick | Target::Never | Target::Allow)) => {
+            if let Some(refused) = releases::refuse_member(&ctx) {
+                return refused;
+            }
+            let form = match read_form(req.into_body(), MAX_FORM_BYTES).await {
+                Ok(form) => form,
+                Err(e) => {
+                    return form_error(
+                        e,
+                        Some(&ctx.user),
+                        &title_path(&title),
+                        "Back to the title.",
+                    )
+                }
+            };
+            match target {
+                Target::Pick => releases::pick(&ctx, title, &form).await,
+                Target::Never => releases::never(&ctx, title, &form).await,
+                _ => releases::allow(&ctx, title, &form).await,
             }
         }
         _ => not_found(Some(&ctx.user)),
@@ -1061,23 +1100,25 @@ fn episodes_text(episodes: &[(u32, u32)]) -> String {
     }
 }
 
-/// One copy of `title` as "What the library holds" says it, from `torrent`, the record of the
-/// torrent that holds it: what it holds and its quality; then "part of a set of 24 films" when the
-/// torrent holds more than one title (ruling 10 of the plan); then, once it is in (`Verified`),
-/// how the torrent came to hold it (rule 58), or, while it is on its way, that it is being
-/// fetched. A copy is on its way while its record is `Pending`, or when `unfinished`, the last
-/// listing the scan noted having shown its torrent not complete (rule 8 of the
+/// One copy of `title` as "What the library holds" says it, in parts, from `torrent`, the record
+/// of the torrent that holds it: what it holds and its quality; then "part of a set of 24 films"
+/// when the torrent holds more than one title (ruling 10 of the plan); then, once it is in
+/// (`Verified`), how the torrent came to hold it (rule 58), or, while it is on its way, that it is
+/// being fetched. A copy is on its way while its record is `Pending`, or when `unfinished`, the
+/// last listing the scan noted having shown its torrent not complete (rule 8 of the
 /// watchlist-fetch-states design). `progress` is the percentage the fetch engine's last scan saw
 /// it downloading at (`AcquisitionEngine::download_progress`), shown rounded down in brackets
-/// while it is below 100: "being fetched (42%)". `name_of` names a title as its card does.
-fn copy_line(
+/// while it is below 100: "being fetched (42%)". `name_of` names a title as its card does. How the
+/// copy came, or that it is being fetched, is the last part, so that an admin's page can say in
+/// its place how far a pick of the copy has got ([`HeldLine::text`]); the parts are joined by " · ".
+fn copy_parts(
     title: &TitleKey,
     episodes: &[(u32, u32)],
     torrent: &TorrentRecord,
     unfinished: bool,
     progress: Option<f64>,
     name_of: impl Fn(&TitleKey) -> Option<String>,
-) -> String {
+) -> Vec<String> {
     let holds = match title.0 {
         MediaType::Movie => "Film".to_string(),
         MediaType::Show => episodes_text(episodes),
@@ -1105,7 +1146,7 @@ fn copy_line(
         _ if on_its_way => "being fetched".to_string(),
         _ => arrival(title, torrent, name_of),
     });
-    parts.join(" · ")
+    parts
 }
 
 /// How `torrent` came to hold its copy of `title` (rule 58): "fetched for a list" when DMM fetched
@@ -1145,7 +1186,8 @@ fn arrival(
 /// the stored details: a copy whose torrent has left the account ([`CopyStanding::Gone`]) is not
 /// one the library holds, as its card counts it. `progress` gives a copy's download progress by
 /// its hash, and `name_of` names a title as its card does. Each line comes with its copy's hash,
-/// which only an admin's page turns into the address of the copy's page.
+/// which only an admin's page turns into the address of the copy's page, and the episodes it
+/// supplies, and is given in its parts ([`copy_parts`]).
 fn holds_lines(
     records: &[(String, TorrentRecord)],
     title: &TitleKey,
@@ -1153,7 +1195,7 @@ fn holds_lines(
     in_details: impl Fn(&str) -> bool,
     progress: impl Fn(&str) -> Option<f64>,
     name_of: impl Fn(&TitleKey) -> Option<String>,
-) -> Option<Vec<(String, String)>> {
+) -> Option<Vec<HeldLine>> {
     let kind = MediaKind::from(&title.0);
     let owned = held_copies(records, title, &unfinished, in_details);
     let groups = group_owned(&owned);
@@ -1177,18 +1219,74 @@ fn holds_lines(
         copies
             .into_iter()
             .map(|(c, rec)| {
-                let line = copy_line(
-                    title,
-                    &c.episodes,
-                    rec,
-                    unfinished(&c.hash),
-                    progress(&c.hash),
-                    &name_of,
-                );
-                (c.hash.clone(), line)
+                let progress = progress(&c.hash);
+                let unfinished = unfinished(&c.hash);
+                HeldLine {
+                    parts: copy_parts(title, &c.episodes, rec, unfinished, progress, &name_of),
+                    hash: c.hash.clone(),
+                    episodes: c.episodes.clone(),
+                    progress,
+                    settled: !is_on_its_way(rec.status, unfinished),
+                }
             })
             .collect(),
     )
+}
+
+/// One copy's line of "What the library holds" ([`holds_lines`]).
+struct HeldLine {
+    /// The copy's lowercased hash.
+    hash: String,
+    /// The episodes a show's copy supplies.
+    episodes: Vec<(u32, u32)>,
+    /// Its line, in parts.
+    parts: Vec<String>,
+    /// Its download progress.
+    progress: Option<f64>,
+    /// Whether the copy is in the library and no longer on its way.
+    settled: bool,
+}
+
+impl HeldLine {
+    /// The line as `picks` has an admin's page say it: how far a pick of the copy has got in place
+    /// of how it came while one is open, and "Picked" at its end once a pick of it is swapped in
+    /// (rule 21 of the releases design); then, from the title's turned-away rows `turned`, whether
+    /// the copy was marked as bad. Without `picks`, as everyone else's page says it.
+    fn text(&self, picks: Option<&releases::Picks>, turned: &[&TurnedAwayRow]) -> String {
+        let mut parts = self.parts.clone();
+        if let Some(picks) = picks {
+            if let Some(words) = picks.on_its_way(&self.hash, self.progress, self.settled) {
+                parts.pop();
+                parts.push(words);
+            } else if picks.is_live(&self.hash) {
+                parts.push("Picked".to_string());
+            }
+            parts.extend(marked_as_bad(turned, &self.hash));
+        }
+        parts.join(" · ")
+    }
+}
+
+/// What of the copy `hash` its rows in `turned` mark as bad: "marked as bad" for the whole copy,
+/// "S02E03 marked as bad" for episodes of it. A row "Never fetch this" wrote is no mark as bad.
+fn marked_as_bad(turned: &[&TurnedAwayRow], hash: &str) -> Option<String> {
+    let marks: Vec<&&TurnedAwayRow> = turned
+        .iter()
+        .filter(|row| row.hash.eq_ignore_ascii_case(hash) && row.reason != Reason::TurnedAway)
+        .collect();
+    if marks.iter().any(|row| row.scope == Scope::Everything) {
+        return Some("marked as bad".to_string());
+    }
+    let episodes: Vec<(u32, u32)> = marks
+        .iter()
+        .filter_map(|row| match row.scope {
+            Scope::Episode {
+                season, episode, ..
+            } => Some((season, episode)),
+            Scope::Everything => None,
+        })
+        .collect();
+    (!episodes.is_empty()).then(|| format!("{} marked as bad", copy::codes(&episodes)))
 }
 
 /// Answer the page: 404 when TMDB gives no details and the library neither holds nor lists the
@@ -1237,11 +1335,39 @@ async fn show(
             );
         }
     };
-    let notice = match my_change_notice(ctx, &title, query).await {
+    // An admin's page shows the title's picks and the releases DMM never fetches for it; a
+    // member's shows neither (rule 33 of the releases design).
+    let admin = ctx.user.role == Role::Admin;
+    let picks = match admin {
+        true => Some(releases::Picks::read(ctx, &title).await),
+        false => None,
+    };
+    let turned = match admin {
+        true => match store.try_turned_away().await {
+            Ok(turned) => Some(turned),
+            Err(e) => {
+                warn!("A title's page could not read the turned-away releases: {e}");
+                None
+            }
+        },
+        false => None,
+    };
+    let turned_rows = turned
+        .as_ref()
+        .map(|t| t.for_title(MediaKind::from(&title.0), title.1))
+        .unwrap_or_default();
+    let release_notice = match &picks {
+        Some(picks) => releases::notice(ctx, query, picks, &title, turned.as_ref()).await,
+        None => None,
+    };
+    let notice = match release_notice {
         Some(notice) => Some(notice),
-        None => super::watchlist::list_notice(ctx, query, &library)
-            .await
-            .map(|n| n.notice),
+        None => match my_change_notice(ctx, &title, query).await {
+            Some(notice) => Some(notice),
+            None => super::watchlist::list_notice(ctx, query, &library)
+                .await
+                .map(|n| n.notice),
+        },
     };
     let card = library.card(title.clone());
     if record.is_none() && card.is_none() {
@@ -1249,8 +1375,9 @@ async fn show(
     }
     // What the fetch engine's last scan saw, and the stored details the library was read with:
     // the page asks the debrid service nothing.
+    let records = store.all_torrents().await;
     let holds = holds_lines(
-        &store.all_torrents().await,
+        &records,
         &title,
         |hash| ctx.app.engine.unfinished().is_unfinished(hash),
         |hash| library.in_details(hash),
@@ -1316,7 +1443,6 @@ async fn show(
         (card, _) => fate_of(card.as_ref()).0,
     });
     // An admin reaches each copy's page from its line (rule 34 of the re-match design).
-    let admin = ctx.user.role == Role::Admin;
     // Anyone else who lists the title and has started it may say it is something else (rule 36),
     // as `correcting::may_correct` answers; an admin has the copies' pages for that.
     let correctable = if admin || holds.is_none() {
@@ -1404,6 +1530,39 @@ async fn show(
         .and_then(|r| r.trailer_key.as_deref())
         .filter(|key| is_youtube_key(key));
     let back = safe_back(Some(path.as_str()), "/ui/library");
+    // Each copy's line, as the viewer's page says it, and on an admin's page the lines of the
+    // title's picks that no copy carries.
+    let copy_lines: Vec<(String, String)> = holds
+        .iter()
+        .flatten()
+        .map(|line| (line.hash.clone(), line.text(picks.as_ref(), &turned_rows)))
+        .collect();
+    let pick_lines = picks.as_ref().map_or_else(Vec::new, |picks| {
+        let copies: HashSet<String> = copy_lines.iter().map(|(hash, _)| hash.clone()).collect();
+        picks.own_lines(&copies, holds.is_some(), ctx.now)
+    });
+    // An admin's page lists the title's releases on asking (rules 1 to 9 of the releases design),
+    // and the releases DMM never fetches for it (rule 31).
+    let releases_box = match &picks {
+        Some(picks) => {
+            let coverage: Vec<(String, Vec<(u32, u32)>)> = holds
+                .iter()
+                .flatten()
+                .map(|line| (line.hash.clone(), line.episodes.clone()))
+                .collect();
+            let held = releases::Held {
+                title: &title,
+                coverage: &coverage,
+                records: &records,
+                lists: library.lists(),
+                turned: turned.as_ref(),
+                picks,
+            };
+            Some(releases::releases_box(ctx, &held, query).await)
+        }
+        None => None,
+    };
+    let turned_away_box = releases::turned_away_box(&title, &turned_rows);
 
     page(
         StatusCode::OK,
@@ -1508,11 +1667,11 @@ async fn show(
                         }
                     }
                 }
-                @if let Some(lines) = &holds {
+                @if holds.is_some() || !pick_lines.is_empty() {
                     section.box.holds {
                         h2 { "What the library holds" }
                         ul {
-                            @for (hash, line) in lines {
+                            @for (hash, line) in &copy_lines {
                                 li {
                                     @if admin {
                                         a href=(super::copy::copy_path(hash)) { (line) }
@@ -1520,6 +1679,9 @@ async fn show(
                                         (line)
                                     }
                                 }
+                            }
+                            @for line in &pick_lines {
+                                li { (line) }
                             }
                         }
                         @if correctable {
@@ -1531,7 +1693,8 @@ async fn show(
                             }
                         }
                     }
-                } @else if !cannot_fetch {
+                }
+                @if holds.is_none() && !cannot_fetch {
                     section.box.available
                         data-availability=[answer.is_none().then(|| format!("{path}/availability"))] {
                         h2 { "What can be fetched" }
@@ -1551,6 +1714,10 @@ async fn show(
                         }
                     }
                 }
+                @if let Some(releases_box) = &releases_box {
+                    (releases_box)
+                }
+                (turned_away_box)
             },
         ),
     )
@@ -1579,11 +1746,20 @@ mod tests {
     /// How long the tests' checks wait for TMDB: as long as a page's do.
     const WAIT: Duration = crate::ui::pages::TMDB_WAIT;
 
-    /// TMDB on loopback. It knows the details of movies 1 and 12 and show 2, the title card of show
-    /// 108545 (season 1 of 8 aired, season 2 of 6 still to come), and has no IMDB id for movies 3
-    /// and 7; anything else answers 404.
+    /// TMDB on loopback. It knows the details of movies 1 and 12 and show 2, the ten episodes of
+    /// show 2's season 2, the title card of show 108545 (season 1 of 8 aired, season 2 of 6 still
+    /// to come), and has no IMDB id for movies 3 and 7; anything else answers 404.
     async fn fake_tmdb() -> Server {
         spawn(vec![
+            (
+                "/tv/2/season/2?api_key=k",
+                Reply::json(
+                    r#"{"episodes":[{"episode_number":1},{"episode_number":2},{"episode_number":3},
+                        {"episode_number":4},{"episode_number":5},{"episode_number":6},
+                        {"episode_number":7},{"episode_number":8},{"episode_number":9},
+                        {"episode_number":10}]}"#,
+                ),
+            ),
             (
                 "/tv/108545?api_key=k&append_to_response=external_ids%2Cvideos",
                 Reply::json(
@@ -1611,6 +1787,13 @@ mod tests {
                 "/movie/12?api_key=k",
                 Reply::json(
                     r#"{"title":"Lima","release_date":"2010-01-01","original_language":"en",
+                        "spoken_languages":[{"iso_639_1":"en"}]}"#,
+                ),
+            ),
+            (
+                "/movie/13?api_key=k",
+                Reply::json(
+                    r#"{"title":"Mike","release_date":"2010-01-01","original_language":"en",
                         "spoken_languages":[{"iso_639_1":"en"}]}"#,
                 ),
             ),
@@ -3914,7 +4097,7 @@ mod tests {
                 vec![],
             );
             let torrent = TorrentRecord::single_title(&rec);
-            copy_line(
+            copy_parts(
                 &(MediaType::Movie, 1),
                 &[],
                 &torrent,
@@ -3922,6 +4105,7 @@ mod tests {
                 progress,
                 |_| None,
             )
+            .join(" · ")
         };
         let fetching = "Film · 1080p WEB · being fetched";
         assert_eq!(
@@ -3949,7 +4133,7 @@ mod tests {
                 vec![],
             );
             let torrent = TorrentRecord::single_title(&rec);
-            copy_line(
+            copy_parts(
                 &(MediaType::Movie, 1),
                 &[],
                 &torrent,
@@ -3957,6 +4141,7 @@ mod tests {
                 progress,
                 |_| None,
             )
+            .join(" · ")
         };
         let fetching = "Film · 1080p WEB · being fetched";
         assert_eq!(line(Some(42.9)), format!("{fetching} (42%)"));
@@ -3985,13 +4170,14 @@ mod tests {
 
     /// The line of a copy of the film `id` in `torrent`, with the names the set's films have.
     fn line_of(id: u64, torrent: &TorrentRecord) -> String {
-        let line = copy_line(&(MediaType::Movie, id), &[], torrent, false, None, |key| {
+        let line = copy_parts(&(MediaType::Movie, id), &[], torrent, false, None, |key| {
             torrent
                 .titles
                 .iter()
                 .find(|t| t.tmdb_id == key.1)
                 .map(|t| t.title.clone())
-        });
+        })
+        .join(" · ");
         crate::ui::html::wording::assert_wording(&format!("<li>{line}</li>"));
         line
     }
@@ -4097,14 +4283,15 @@ mod tests {
             "Film · 1080p BluRay · part of a set of 3 titles · added directly"
         );
         assert_eq!(
-            copy_line(
+            copy_parts(
                 &(MediaType::Show, 3),
                 &[(1, 1)],
                 &torrent,
                 false,
                 None,
                 |_| None
-            ),
+            )
+            .join(" · "),
             "1 episode, season 1 · Unknown quality · part of a set of 3 titles · added directly"
         );
     }
@@ -5338,7 +5525,8 @@ mod tests {
         assert!(body.contains(">Add to my list</button>"), "{body}");
         assert_eq!(filled_buttons(&body), ["Add to my list"], "{body}");
         // Finding 6: both adds ask TMDB for the title first, so their forms carry the words their
-        // buttons show while they wait; the forms that keep or remove wait on nothing.
+        // buttons show while they wait; the forms that keep or remove wait on nothing. The admin's
+        // "Show the releases", which reads TMDB and searches, waits too.
         let words = busy_words(&body);
         assert_eq!(
             words.iter().filter(|(a, _)| a == "/ui/list/add").count(),
@@ -5346,7 +5534,11 @@ mod tests {
             "{words:?}"
         );
         for (action, said) in words {
-            let want = (action == "/ui/list/add").then(|| "Adding…".to_string());
+            let want = match action.as_str() {
+                "/ui/list/add" => Some("Adding…".to_string()),
+                "/ui/title/m/1#releases" => Some("Searching…".to_string()),
+                _ => None,
+            };
             assert_eq!(said, want, "{action}");
         }
 
@@ -6562,5 +6754,1577 @@ mod tests {
             imdb: Some("tt0000002"),
         };
         assert_eq!(text_for(case).await, "Available now");
+    }
+
+    // ── the releases of a title (rules 1 to 9, 21 and 31 to 34 of the releases design) ──
+
+    mod releases_box {
+        use super::*;
+        use crate::config::MaxResolution;
+        use crate::picking::{PickRequest, PickScope, PickState, SlotPick};
+        use crate::release::Holds;
+        use crate::store::{movie_slot, SelectionEntry};
+        use crate::torrents::TitleRef;
+        use crate::turned_away::{Reason, Scope, TurnedAwayRow};
+        use crate::ui::html::wording::readable;
+
+        const FILM: (MediaType, u64) = (MediaType::Movie, 1);
+        const SHOW: (MediaType, u64) = (MediaType::Show, 2);
+
+        /// A search result named `name`, with Torrentio's line of sources and size `rest`, under
+        /// the hash `hash(n)`.
+        fn result(n: u64, name: &str, rest: &str) -> RawCandidate {
+            RawCandidate {
+                name: "Torrentio".into(),
+                description: format!("{name}\n{rest}"),
+                info_hash: hash(n),
+                file_idx: Some(0),
+                file_name: Some(format!("{name}.mkv")),
+            }
+        }
+
+        /// What a search for the film finds, under a ceiling of 1080p: three releases it ranks
+        /// (51, 53 and 52, in that order) and two a hard filter drops (54 above the ceiling, 55
+        /// a camera recording), then one more (56) the marks test turns away.
+        fn film_results() -> Vec<RawCandidate> {
+            vec![
+                result(
+                    51,
+                    "Alpha.2010.1080p.BluRay.HDR.x265.MULTi",
+                    "👤 30 💾 12 GB\nRD+",
+                ),
+                result(52, "Alpha.2010.1080p.BluRay.x265", "👤 14 💾 10 GB"),
+                result(53, "Alpha.2010.720p.WEB.x264.RUS", "👤 5 💾 4 GB\nRD+"),
+                result(54, "Alpha.2010.2160p.REMUX.x265", "👤 9 💾 60 GB\nRD+"),
+                result(55, "Alpha.2010.1080p.HDCAM.x264", "👤 50 💾 1 GB"),
+            ]
+        }
+
+        /// The rig with `results` to find, a ceiling of 1080p that prefers HEVC and HDR, the
+        /// film and the show known, and an admin, Ada, with her session.
+        async fn setup(results: Vec<RawCandidate>) -> (Rig, Arc<MockScraper>, UserRecord, String) {
+            let scraper = Arc::new(MockScraper {
+                candidates: results,
+                ..Default::default()
+            });
+            let r = rig(scraper.clone()).await;
+            let mut config = (*r.app.config.get()).clone();
+            config.acquisition.prefs.max_resolution = MaxResolution::P1080;
+            config.acquisition.prefs.prefer_hevc = true;
+            config.acquisition.prefs.prefer_hdr = true;
+            r.app.config.set(config);
+            known(&r.store, MediaType::Movie, 1, "Alpha", Some("tt0000001")).await;
+            known(&r.store, MediaType::Show, 2, "Bravo", Some("tt0000002")).await;
+            known(&r.store, MediaType::Movie, 12, "Lima", Some("tt0000012")).await;
+            let ada = person(&r.store, "Ada", Role::Admin).await;
+            let token = session(&r.store, &ada).await;
+            (r, scraper, ada, token)
+        }
+
+        impl Rig {
+            async fn send(&self, token: &str, path: &str, form: &str) -> Response<Body> {
+                self.ui.handle(signed(post(path, form), token)).await
+            }
+        }
+
+        async fn page_as(r: &Rig, token: &str, path: &str) -> String {
+            let resp = r.get_as(token, path).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+            body_text(resp).await
+        }
+
+        /// Each line of the release list, from its opening tag to its closing one.
+        fn release_lines(body: &str) -> Vec<&str> {
+            body.split(r#"<li class="release"#)
+                .skip(1)
+                .map(|li| li.split("</li>").next().unwrap())
+                .collect()
+        }
+
+        /// What a person reads of `markup`, its spaces made one.
+        fn text(markup: &str) -> String {
+            readable(markup)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+
+        /// The name of a line.
+        fn name_of(line: &str) -> String {
+            line.split(r#"<p class="name""#)
+                .nth(1)
+                .and_then(|s| s.split_once('>'))
+                .and_then(|(_, s)| s.split("</p>").next())
+                .unwrap_or_else(|| panic!("no name in {line}"))
+                .to_string()
+        }
+
+        /// The rows of a line's "How it scored", each its label and its points.
+        fn parts_of(line: &str) -> Vec<String> {
+            line.split("<dt>")
+                .skip(1)
+                .map(|row| {
+                    let label = row.split("</dt>").next().unwrap();
+                    let points = row
+                        .split("<dd>")
+                        .nth(1)
+                        .and_then(|s| s.split("</dd>").next())
+                        .unwrap();
+                    format!("{label} {points}")
+                })
+                .collect()
+        }
+
+        /// The words of each mark of a line.
+        fn marks_of(line: &str) -> Vec<String> {
+            line.split(r#"<span class="mark">"#)
+                .skip(1)
+                .map(|s| s.split("</span>").next().unwrap().to_string())
+                .collect()
+        }
+
+        /// The words of each button of a line.
+        fn buttons_of(line: &str) -> Vec<String> {
+            line.split("<button")
+                .skip(1)
+                .map(|s| {
+                    s.split_once('>')
+                        .unwrap()
+                        .1
+                        .split("</button>")
+                        .next()
+                        .unwrap()
+                        .to_string()
+                })
+                .collect()
+        }
+
+        fn film_scope() -> PickScope {
+            PickScope {
+                title: TitleRef {
+                    kind: MediaKind::Movie,
+                    tmdb_id: 1,
+                },
+                episode: None,
+            }
+        }
+
+        fn pick_of(scope: PickScope, h: &str, state: PickState) -> PickRequest {
+            PickRequest {
+                scope,
+                hash: h.to_string(),
+                holds: if scope.episode.is_some() {
+                    Holds::ThisEpisode
+                } else {
+                    Holds::Film
+                },
+                passed_over: vec![],
+                by: "ada".into(),
+                by_name: "Ada".into(),
+                at: crate::now_unix_secs() - 60,
+                state,
+                fetch_retakes: 0,
+                check_put_off_at: None,
+            }
+        }
+
+        /// A settled copy of the film under `hash(n)`, in the account.
+        async fn hold_film(store: &Store, n: u64) {
+            let rec = copy(
+                FILM,
+                OwnedStatus::Verified,
+                Origin::Fetched,
+                Some((1080, 6_000)),
+                vec![],
+            );
+            store.put_owned(hash(n), rec).await.unwrap();
+            let listed = crate::ui::model::test_support::info(&hash(n), "film");
+            store
+                .put_infos(vec![(listed.id.clone(), listed)])
+                .await
+                .unwrap();
+        }
+
+        fn row(n: u64, name: Option<&str>, scope: Scope, reason: Reason, at: u64) -> TurnedAwayRow {
+            TurnedAwayRow {
+                hash: hash(n),
+                name: name.map(str::to_string),
+                scope,
+                titles: vec![TitleRef {
+                    kind: MediaKind::Movie,
+                    tmdb_id: 1,
+                }],
+                reason,
+                by: "ada".into(),
+                by_name: "Ada".into(),
+                at,
+            }
+        }
+
+        // ── step 1: the list ──────────────────────────────────────────────────
+
+        /// Rule 1: opening a title's page searches nothing, for an admin or a member, whether the
+        /// library holds the title or not.
+        #[tokio::test]
+        async fn opening_the_page_searches_nothing() {
+            let (r, scraper, _, token) = setup(film_results()).await;
+            hold_film(&r.store, 51).await;
+            for path in ["/ui/title/m/1", "/ui/title/s/2", "/ui/title/m/12"] {
+                for who in [token.as_str(), r.token.as_str()] {
+                    page_as(&r, who, path).await;
+                }
+            }
+            assert_eq!(scraper.call_count(), 0);
+        }
+
+        /// Rules 1, 2 and 33: an admin's page has the box with "Show the releases", a form that
+        /// asks the page again with `releases=1` and says "Searching…" while it waits; a show's
+        /// asks for a season and an episode, filled with the first episode of the latest season
+        /// the library holds, or with those the address names. The form leads to the box itself,
+        /// `#releases`, so the page lands on the list. A member's page has no box.
+        #[tokio::test]
+        async fn an_admins_page_offers_the_releases_and_a_members_does_not() {
+            let (r, scraper, _, token) = setup(film_results()).await;
+            let body = page_as(&r, &token, "/ui/title/m/1").await;
+            assert!(
+                body.contains(r#"<section class="box releases" id="releases">"#),
+                "{body}"
+            );
+            assert!(
+                body.contains(
+                    r#"<form class="inline ask" method="get" action="/ui/title/m/1#releases" data-busy="Searching…"><input type="hidden" name="releases" value="1">"#
+                ),
+                "{body}"
+            );
+            assert!(body.contains(">Show the releases</button>"), "{body}");
+            assert!(!body.contains(r#"name="season""#), "{body}");
+            reads_as_a_page_should(&body);
+
+            let pack = copy(
+                SHOW,
+                OwnedStatus::Verified,
+                Origin::Fetched,
+                Some((1080, 6_000)),
+                (1..=10).map(|e| (1, e)).chain([(2, 4), (2, 5)]).collect(),
+            );
+            r.store.put_owned(hash(60), pack).await.unwrap();
+            let listed = crate::ui::model::test_support::info(&hash(60), "pack");
+            r.store
+                .put_infos(vec![(listed.id.clone(), listed)])
+                .await
+                .unwrap();
+            let body = page_as(&r, &token, "/ui/title/s/2").await;
+            assert!(
+                body.contains(r#"<label for="season">Season</label> <input id="season" type="number" name="season" min="0" value="2" required>"#),
+                "{body}"
+            );
+            assert!(
+                body.contains(r#"<label for="episode">Episode</label> <input id="episode" type="number" name="episode" min="1" value="4" required>"#),
+                "{body}"
+            );
+            let body = page_as(&r, &token, "/ui/title/s/2?season=2&episode=3").await;
+            assert!(
+                body.contains(r#"name="season" min="0" value="2""#),
+                "{body}"
+            );
+            assert!(
+                body.contains(r#"name="episode" min="1" value="3""#),
+                "{body}"
+            );
+            // A film the library holds nothing of and nobody lists has the box too.
+            let body = page_as(&r, &token, "/ui/title/m/12").await;
+            assert!(body.contains(">Show the releases</button>"), "{body}");
+
+            for path in ["/ui/title/m/1", "/ui/title/s/2", "/ui/title/m/1?releases=1"] {
+                let (status, body) = r.page(path).await;
+                assert_eq!(status, StatusCode::OK);
+                assert!(!body.contains("Show the releases"), "{body}");
+                assert!(!body.contains("box releases"), "{body}");
+                assert!(!body.contains(&hash(51)), "{body}");
+            }
+            // A member's `releases=1` searches nothing.
+            assert_eq!(scraper.call_count(), 0);
+        }
+
+        /// A page that shows the list asks for it again with the other of `releases=1` and
+        /// `releases=2`, so its address differs by more than `#releases`: a browser only scrolls
+        /// to a fragment of the address it is on, and the press would then search nothing. Both
+        /// values list the releases.
+        #[tokio::test]
+        async fn a_list_shown_asks_again_with_another_address() {
+            let (r, scraper, _, token) = setup(film_results()).await;
+            listed(&r.store, &r.sam, FILM, EntryOrigin::Ui, 10).await;
+            let hidden =
+                |value: &str| format!(r#"<input type="hidden" name="releases" value="{value}">"#);
+            for (asked, sends) in [("1", "2"), ("2", "1")] {
+                let body = page_as(&r, &token, &format!("/ui/title/m/1?releases={asked}")).await;
+                assert!(!release_lines(&body).is_empty(), "{asked}: {body}");
+                assert!(body.contains(&hidden(sends)), "{asked}: {body}");
+            }
+            assert_eq!(scraper.call_count(), 2);
+            let body = page_as(&r, &token, "/ui/title/m/1").await;
+            assert!(body.contains(&hidden("1")), "{body}");
+        }
+
+        /// Rules 2 to 5: `releases=1` searches once and draws every release, in rank order, then
+        /// those a hard filter drops, greyed, each with its filter and no button. A line gives
+        /// the release's name, its resolution, source, codec and HDR, its size, its audio
+        /// languages, whether it is ready, its score, and how it scored in `release::score`'s
+        /// order. The page names no hash and keeps to the pages' words.
+        #[tokio::test]
+        async fn the_list_is_searched_once_and_drawn_best_first() {
+            let (r, scraper, _, token) = setup(film_results()).await;
+            listed(&r.store, &r.sam, FILM, EntryOrigin::Ui, 10).await;
+            let body = page_as(&r, &token, "/ui/title/m/1?releases=1").await;
+            assert_eq!(scraper.call_count(), 1);
+            let lines = release_lines(&body);
+            assert_eq!(
+                lines.iter().map(|l| name_of(l)).collect::<Vec<_>>(),
+                vec![
+                    "Alpha.2010.1080p.BluRay.HDR.x265.MULTi",
+                    "Alpha.2010.720p.WEB.x264.RUS",
+                    "Alpha.2010.1080p.BluRay.x265",
+                    "Alpha.2010.2160p.REMUX.x265",
+                    "Alpha.2010.1080p.HDCAM.x264",
+                ]
+            );
+            assert!(
+                body.contains("<p class=\"dim\">5 releases found, best first.</p>"),
+                "{body}"
+            );
+            let best = text(lines[0]);
+            assert!(
+                best.contains("1080p · BluRay · HEVC · HDR · 12 GB · Audio: several languages"),
+                "{best}"
+            );
+            assert!(best.contains("Ready now · Score 1,126,460"), "{best}");
+            assert_eq!(
+                parts_of(lines[0]),
+                vec![
+                    "Ready now +1,000,000",
+                    "1080p +108,000",
+                    "Source: BluRay +6,000",
+                    "HEVC +5,000",
+                    "HDR +3,000",
+                    "A container DMM can check +2,000",
+                    "Shared by 30 +60",
+                    "Size: 12 GB +2,400",
+                    "Score 1,126,460",
+                ]
+            );
+            assert!(
+                lines[0].contains("<summary>How it scored</summary>"),
+                "{}",
+                lines[0]
+            );
+            let russian = text(lines[1]);
+            assert!(
+                russian.contains("720p · WEB · H.264 · 4 GB · Audio: Russian"),
+                "{russian}"
+            );
+            assert!(
+                parts_of(lines[1]).contains(&"Audio in another language −50,000".to_string()),
+                "{russian}"
+            );
+            let not_ready = text(lines[2]);
+            assert!(
+                not_ready.contains("Not ready: 14 sources · Score 123,028"),
+                "{not_ready}"
+            );
+            for line in &lines[..3] {
+                assert!(line.starts_with("\">"), "{line}");
+                assert_eq!(
+                    buttons_of(line),
+                    vec!["Pick this release", "Never fetch this"]
+                );
+            }
+            // The filtered lines are greyed, name their filter and offer nothing.
+            for (line, filter) in lines[3..]
+                .iter()
+                .zip(["Above the highest resolution (2160p)", "A camera recording"])
+            {
+                assert!(line.starts_with(" filtered\">"), "{line}");
+                assert!(
+                    line.contains(&format!("<p class=\"filter\">{filter}</p>")),
+                    "{line}"
+                );
+                assert!(buttons_of(line).is_empty(), "{line}");
+                assert!(!line.contains("<details"), "{line}");
+                assert!(!line.contains("Score"), "{line}");
+            }
+            // No hash is read on the page, and its words are the pages' own.
+            for n in 51..=55 {
+                assert!(!readable(&body).contains(&hash(n)), "{body}");
+            }
+            // The list adds no filled button: the page's one is still "Add to my list".
+            assert_eq!(filled_buttons(&body), vec!["Add to my list"], "{body}");
+            reads_as_a_page_should(&body);
+        }
+
+        /// Ruling 1: a release whose name is empty reads "A release with no name".
+        #[tokio::test]
+        async fn a_release_with_no_name_says_so() {
+            let nameless = RawCandidate {
+                name: "Torrentio".into(),
+                description: String::new(),
+                info_hash: hash(59),
+                file_idx: Some(0),
+                file_name: None,
+            };
+            let (r, _, _, token) = setup(vec![nameless]).await;
+            let body = page_as(&r, &token, "/ui/title/m/1?releases=1").await;
+            let lines = release_lines(&body);
+            assert_eq!(name_of(lines[0]), "A release with no name");
+        }
+
+        /// Rules 2 and 6, and decision 16: a show's list is of the episode chosen, and each line
+        /// says what the release holds; a pack of one season counts the episodes TMDB lists for
+        /// it, or says "every episode" when TMDB gives none, and a release of several seasons
+        /// says it cannot be picked and has no pick.
+        #[tokio::test]
+        async fn a_shows_lines_say_what_each_release_holds() {
+            let results = vec![
+                result(61, "Bravo.S02E03.1080p.WEB.x265", "👤 20 💾 2 GB\nRD+"),
+                result(62, "Bravo.S02.1080p.BluRay.x265", "👤 40 💾 30 GB\nRD+"),
+                result(63, "Bravo.S01-S04.1080p.BluRay.x265", "👤 40 💾 70 GB\nRD+"),
+                result(64, "Bravo.S03.1080p.BluRay.x265", "👤 40 💾 30 GB\nRD+"),
+            ];
+            let (r, scraper, _, token) = setup(results).await;
+            let body = page_as(&r, &token, "/ui/title/s/2?releases=1&season=2&episode=3").await;
+            assert_eq!(scraper.call_count(), 1);
+            let said: Vec<(String, String)> = release_lines(&body)
+                .into_iter()
+                .map(|l| (name_of(l), text(l)))
+                .collect();
+            let line = |name: &str| {
+                said.iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, t)| t.clone())
+                    .unwrap_or_else(|| panic!("no {name} in {body}"))
+            };
+            assert!(line("Bravo.S02E03.1080p.WEB.x265").contains("This episode · 1080p"));
+            assert!(
+                line("Bravo.S02.1080p.BluRay.x265").contains("Season 2, all 10 episodes · 1080p"),
+                "{body}"
+            );
+            assert!(line("Bravo.S03.1080p.BluRay.x265").contains("Season 3, every episode · 1080p"));
+            let several = line("Bravo.S01-S04.1080p.BluRay.x265");
+            assert!(several.contains("Seasons 1 to 4 · 1080p"), "{several}");
+            assert!(
+                several.contains("This release holds several seasons, so it cannot be picked."),
+                "{several}"
+            );
+            let lines = release_lines(&body);
+            let several = lines
+                .iter()
+                .find(|l| name_of(l) == "Bravo.S01-S04.1080p.BluRay.x265")
+                .unwrap();
+            assert_eq!(buttons_of(several), vec!["Never fetch this"]);
+            reads_as_a_page_should(&body);
+        }
+
+        /// Rule 7, decision 8 and ruling 2: each mark in its words, the date with "Never fetched"
+        /// and with a failed check; a release turned away offers "Allow again" in place of a pick,
+        /// and one a correction moved away offers neither a pick nor "Never fetch this". A row
+        /// with no time shows no date.
+        #[tokio::test]
+        async fn each_mark_is_drawn_in_its_words() {
+            let mut results = film_results();
+            results.push(result(56, "Alpha.2010.1080p.WEB.x265", "👤 8 💾 3 GB\nRD+"));
+            results.push(result(
+                57,
+                "Alpha.2010.1080p.WEB.x265.GRP",
+                "👤 8 💾 3 GB\nRD+",
+            ));
+            let (r, _, _, token) = setup(results).await;
+            let store = &r.store;
+            listed(store, &r.sam, FILM, EntryOrigin::Ui, 10).await;
+            hold_film(store, 51).await;
+            let now = crate::now_unix_secs();
+            store
+                .blacklist_add(MediaKind::Movie, 1, hash(53), "BadAudio", now - 1000)
+                .await
+                .unwrap();
+            store
+                .put_pick_request(pick_of(film_scope(), &hash(52), PickState::Waiting))
+                .await
+                .unwrap();
+            store
+                .turn_away(vec![row(
+                    56,
+                    None,
+                    Scope::Everything,
+                    Reason::PoorSound,
+                    now - 2000,
+                )])
+                .await
+                .unwrap();
+            store
+                .put_corrections(
+                    hash(57),
+                    vec![crate::corrections::fixtures::correction(
+                        "Alpha.mkv",
+                        10,
+                        crate::torrents::Placement::Film { tmdb_id: 1 },
+                        crate::torrents::Placement::Film { tmdb_id: 12 },
+                    )],
+                )
+                .await
+                .unwrap();
+            let body = page_as(&r, &token, "/ui/title/m/1?releases=1").await;
+            let lines = release_lines(&body);
+            let of = |name: &str| {
+                *lines
+                    .iter()
+                    .find(|l| name_of(l) == name)
+                    .unwrap_or_else(|| panic!("no {name} in {body}"))
+            };
+            let held = of("Alpha.2010.1080p.BluRay.HDR.x265.MULTi");
+            assert_eq!(marks_of(held), vec!["In the library", "DMM's choice"]);
+            let failed = of("Alpha.2010.720p.WEB.x264.RUS");
+            assert_eq!(
+                marks_of(failed),
+                vec![format!(
+                    "Failed a check on {}: its sound is not in the language set",
+                    short_date(now - 1000)
+                )]
+            );
+            // Rule 8: a release that failed a check can be picked.
+            assert_eq!(
+                buttons_of(failed),
+                vec!["Pick this release", "Never fetch this"]
+            );
+            assert_eq!(marks_of(of("Alpha.2010.1080p.BluRay.x265")), vec!["Picked"]);
+            let turned = of("Alpha.2010.1080p.WEB.x265");
+            assert_eq!(
+                marks_of(turned),
+                vec![format!(
+                    "Never fetched since {}: Poor sound",
+                    short_date(now - 2000)
+                )]
+            );
+            assert_eq!(buttons_of(turned), vec!["Allow again"]);
+            let corrected = of("Alpha.2010.1080p.WEB.x265.GRP");
+            assert_eq!(marks_of(corrected), vec!["Corrected to another title"]);
+            assert!(buttons_of(corrected).is_empty(), "{corrected}");
+            reads_as_a_page_should(&body);
+        }
+
+        /// Rule 7: a line a hard filter dropped keeps its marks and offers no button. The
+        /// library's copy above the highest resolution reads "In the library", a live pick of it
+        /// "Picked", and a camera recording turned away "Never fetched".
+        #[tokio::test]
+        async fn a_filtered_line_keeps_its_marks() {
+            let (r, _, _, token) = setup(film_results()).await;
+            let store = &r.store;
+            listed(store, &r.sam, FILM, EntryOrigin::Ui, 10).await;
+            hold_film(store, 54).await;
+            store
+                .put_selection(
+                    movie_slot(1),
+                    SelectionEntry {
+                        hash: hash(54),
+                        file_path: "Alpha.mkv".into(),
+                    },
+                )
+                .await
+                .unwrap();
+            store
+                .put_slot_picks(vec![(
+                    movie_slot(1),
+                    SlotPick {
+                        hash: hash(54),
+                        passed_over: vec![],
+                        by: "ada".into(),
+                        at: 1,
+                    },
+                )])
+                .await
+                .unwrap();
+            let now = crate::now_unix_secs();
+            store
+                .turn_away(vec![row(
+                    55,
+                    None,
+                    Scope::Everything,
+                    Reason::PoorPicture,
+                    now - 2000,
+                )])
+                .await
+                .unwrap();
+            let body = page_as(&r, &token, "/ui/title/m/1?releases=1").await;
+            let lines = release_lines(&body);
+            let of = |name: &str| {
+                *lines
+                    .iter()
+                    .find(|l| name_of(l) == name)
+                    .unwrap_or_else(|| panic!("no {name} in {body}"))
+            };
+            let held = of("Alpha.2010.2160p.REMUX.x265");
+            assert!(held.starts_with(" filtered\">"), "{held}");
+            assert_eq!(marks_of(held), vec!["In the library", "Picked"]);
+            assert!(buttons_of(held).is_empty(), "{held}");
+            let cam = of("Alpha.2010.1080p.HDCAM.x264");
+            assert_eq!(
+                marks_of(cam),
+                vec![format!(
+                    "Never fetched since {}: Poor picture",
+                    short_date(now - 2000)
+                )]
+            );
+            assert!(buttons_of(cam).is_empty(), "{cam}");
+            reads_as_a_page_should(&body);
+        }
+
+        /// The wording rules: a title TMDB gives no IMDB id cannot be searched, and its box says
+        /// so as the pages word such a title, searching nothing.
+        #[tokio::test]
+        async fn a_title_with_incomplete_details_cannot_be_searched() {
+            let (r, scraper, _, token) = setup(film_results()).await;
+            known(&r.store, MediaType::Movie, 3, "Charlie", None).await;
+            let body = page_as(&r, &token, "/ui/title/m/3?releases=1").await;
+            assert!(
+                body.contains(
+                    r#"<p class="problem" role="alert">This title cannot be searched: its details are incomplete.</p>"#
+                ),
+                "{body}"
+            );
+            assert_eq!(scraper.call_count(), 0);
+            reads_as_a_page_should(&body);
+        }
+
+        /// A search that never answers.
+        struct Stalls;
+
+        #[async_trait::async_trait]
+        impl Scraper for Stalls {
+            async fn find(
+                &self,
+                _imdb_id: &str,
+                _kind: MediaKind,
+                _season: Option<u32>,
+                _episode: Option<u32>,
+            ) -> Result<Vec<RawCandidate>, crate::error::AppError> {
+                std::future::pending().await
+            }
+        }
+
+        /// The list is bounded as a whole: a search that does not answer by then says so in place
+        /// of the list. With the page's read of its title from TMDB before it, the request ends
+        /// inside the minute after which `app.js` puts a waiting button back, so the button comes
+        /// back only once the page has answered.
+        #[tokio::test]
+        async fn a_search_that_does_not_answer_in_time_says_so() {
+            assert!(include_str!("../static/app.js").contains("var GIVE_UP = 60000;"));
+            assert!(
+                crate::ui::pages::TMDB_WAIT + crate::ui::pages::LIST_WAIT < Duration::from_secs(60)
+            );
+            let r = rig(Arc::new(Stalls)).await;
+            known(&r.store, MediaType::Movie, 1, "Alpha", Some("tt0000001")).await;
+            let ada = person(&r.store, "Ada", Role::Admin).await;
+            let token = session(&r.store, &ada).await;
+            let ui = UiService::new(r.app.clone()).with_list_wait(Duration::from_millis(200));
+            let page = ui.handle(signed(get("/ui/title/m/1?releases=1"), &token));
+            let resp = tokio::time::timeout(Duration::from_secs(5), page)
+                .await
+                .expect("the page came within its bound");
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = body_text(resp).await;
+            assert!(
+                body.contains(
+                    r#"<p class="problem" role="alert">The search took too long. Try again.</p>"#
+                ),
+                "{body}"
+            );
+            reads_as_a_page_should(&body);
+        }
+
+        /// "Allow again" on a film's line sends only the scope a film's page reads: "all" for its
+        /// row of everything, and nothing for a row of an episode of a show that has the film's
+        /// number. A row that does not decode refuses its release for everything (decision 11);
+        /// its line offers "Allow again", which deletes it.
+        #[tokio::test]
+        async fn allow_again_on_a_line_sends_only_what_the_page_reads() {
+            let (r, _, _, token) = setup(film_results()).await;
+            let store = &r.store;
+            listed(store, &r.sam, FILM, EntryOrigin::Ui, 10).await;
+            store
+                .turn_away(vec![
+                    row(52, None, Scope::Everything, Reason::PoorSound, 100),
+                    row(
+                        52,
+                        None,
+                        Scope::Episode {
+                            show: 1,
+                            season: 1,
+                            episode: 3,
+                        },
+                        Reason::PoorSound,
+                        100,
+                    ),
+                ])
+                .await
+                .unwrap();
+            store.put_raw_row("turned_away", &hash(53), b"not a row");
+            let body = page_as(&r, &token, "/ui/title/m/1?releases=1").await;
+            let lines = release_lines(&body);
+            let of = |name: &str| {
+                *lines
+                    .iter()
+                    .find(|l| name_of(l) == name)
+                    .unwrap_or_else(|| panic!("no {name} in {body}"))
+            };
+            let turned = of("Alpha.2010.1080p.BluRay.x265");
+            assert_eq!(buttons_of(turned), vec!["Allow again"]);
+            assert!(
+                turned.contains(r#"<input type="hidden" name="scope" value="all">"#),
+                "{turned}"
+            );
+            assert!(!turned.contains("S01E03"), "{turned}");
+            let unreadable = of("Alpha.2010.720p.WEB.x264.RUS");
+            assert_eq!(marks_of(unreadable), vec!["Never fetched"]);
+            assert_eq!(buttons_of(unreadable), vec!["Allow again"]);
+            for n in [52, 53] {
+                let form = format!("hash={}&scope=all", hash(n));
+                let resp = r.send(&token, "/ui/title/m/1/allow", &form).await;
+                assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{n}");
+            }
+            let turned = store.try_turned_away().await.unwrap();
+            assert!(turned.unreadable.is_empty(), "{turned:?}");
+            // The row of the show's episode is no row of this film's, and stays.
+            assert_eq!(turned.of(&hash(52)).len(), 1);
+        }
+
+        /// The id of the name of `line`, which its buttons are described by.
+        fn name_id(line: &str) -> String {
+            let tag = line
+                .split(r#"<p class="name""#)
+                .nth(1)
+                .and_then(|s| s.split('>').next())
+                .unwrap_or_else(|| panic!("no name in {line}"));
+            tag.split(r#"id=""#)
+                .nth(1)
+                .and_then(|s| s.split('"').next())
+                .unwrap_or_else(|| panic!("no id in {tag}"))
+                .to_string()
+        }
+
+        /// Each button of a line, and of a row of the releases turned away, is described by the
+        /// release's name, so a screen reader that moves from button to button names the release.
+        #[tokio::test]
+        async fn each_button_is_described_by_its_releases_name() {
+            let (r, _, _, token) = setup(film_results()).await;
+            listed(&r.store, &r.sam, FILM, EntryOrigin::Ui, 10).await;
+            r.store
+                .turn_away(vec![row(
+                    52,
+                    Some("Alpha.2010.1080p.BluRay.x265"),
+                    Scope::Everything,
+                    Reason::PoorSound,
+                    100,
+                )])
+                .await
+                .unwrap();
+            let body = page_as(&r, &token, "/ui/title/m/1?releases=1").await;
+            let mut ids = HashSet::new();
+            let lines: Vec<&str> = release_lines(&body)
+                .into_iter()
+                .chain(items(&body, "turned-away"))
+                .collect();
+            assert_eq!(lines.len(), 6, "{body}");
+            for line in lines {
+                let id = name_id(line);
+                assert!(ids.insert(id.clone()), "{id} twice: {body}");
+                let buttons = line.matches("<button").count();
+                let described = line.matches(&format!(r#"aria-describedby="{id}""#)).count();
+                assert_eq!(buttons, described, "{line}");
+            }
+            reads_as_a_page_should(&body);
+        }
+
+        // ── step 2: the changes ───────────────────────────────────────────────
+
+        /// Rule 10: a pick records a request with the releases passed over, and leads back to the
+        /// title's page, which says so.
+        #[tokio::test]
+        async fn a_pick_records_a_request_and_leads_back_to_the_title() {
+            let (r, scraper, ada, token) = setup(film_results()).await;
+            listed(&r.store, &r.sam, FILM, EntryOrigin::Ui, 10).await;
+            listed(&r.store, &r.sam, SHOW, EntryOrigin::Ui, 10).await;
+            let form = format!(
+                "hash={}&holds=film&passed={},{}",
+                hash(52),
+                hash(51),
+                hash(53)
+            );
+            let resp = r.send(&token, "/ui/title/m/1/pick", &form).await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+            assert_eq!(location(&resp), "/ui/title/m/1?did=picked");
+            let requests = r.store.try_pick_requests().await.unwrap();
+            assert_eq!(requests.len(), 1);
+            let req = &requests[0];
+            assert_eq!(req.scope, film_scope());
+            assert_eq!(req.hash, hash(52));
+            assert_eq!(req.holds, Holds::Film);
+            assert_eq!(req.passed_over, vec![hash(51), hash(53)]);
+            assert_eq!(
+                (req.by.as_str(), req.by_name.as_str()),
+                (ada.id.as_str(), "Ada")
+            );
+            assert_eq!(req.state, PickState::Waiting);
+            // It searches nothing itself: the pick job takes it up.
+            assert_eq!(scraper.call_count(), 0);
+            let body = page_as(&r, &token, "/ui/title/m/1?did=picked").await;
+            assert!(
+                body.contains(
+                    r#"<p class="notice good" role="status">DMM fetches the release you picked. This page says how far it has got.</p>"#
+                ),
+                "{body}"
+            );
+            // A show's pick names its episode and leads back to it.
+            let form = format!(
+                "hash={}&holds=season-2&season=2&episode=3&passed=",
+                hash(62)
+            );
+            let resp = r.send(&token, "/ui/title/s/2/pick", &form).await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+            assert_eq!(
+                location(&resp),
+                "/ui/title/s/2?did=picked&season=2&episode=3"
+            );
+            let requests = r.store.try_pick_requests().await.unwrap();
+            let show = requests.iter().find(|q| q.hash == hash(62)).unwrap();
+            assert_eq!(show.scope.episode, Some((2, 3)));
+            assert_eq!(show.holds, Holds::Season(2));
+            assert!(show.passed_over.is_empty());
+        }
+
+        /// Decisions 7, 8 and 14, rules 6, 8 and 32: a pick of a release turned away, moved away
+        /// by a correction or of several seasons is refused with 409; one with a malformed hash or
+        /// more than 200 releases passed over with 400; one while a pick of the scope is on its
+        /// way with decision 7's sentence. None records anything.
+        #[tokio::test]
+        async fn a_pick_that_cannot_be_is_refused_and_records_nothing() {
+            let (r, _, _, token) = setup(film_results()).await;
+            let store = &r.store;
+            listed(store, &r.sam, FILM, EntryOrigin::Ui, 10).await;
+            store
+                .turn_away(vec![row(
+                    56,
+                    None,
+                    Scope::Everything,
+                    Reason::PoorSound,
+                    100,
+                )])
+                .await
+                .unwrap();
+            store
+                .put_corrections(
+                    hash(57),
+                    vec![crate::corrections::fixtures::correction(
+                        "Alpha.mkv",
+                        10,
+                        crate::torrents::Placement::Film { tmdb_id: 1 },
+                        crate::torrents::Placement::Film { tmdb_id: 12 },
+                    )],
+                )
+                .await
+                .unwrap();
+            let many = (0..201).map(hash).collect::<Vec<_>>().join(",");
+            for (path, form, status) in [
+                (
+                    "/ui/title/m/1/pick",
+                    format!("hash={}&holds=film", hash(56)),
+                    StatusCode::CONFLICT,
+                ),
+                (
+                    "/ui/title/m/1/pick",
+                    format!("hash={}&holds=film", hash(57)),
+                    StatusCode::CONFLICT,
+                ),
+                (
+                    "/ui/title/s/2/pick",
+                    format!("hash={}&holds=seasons-1-4&season=2&episode=3", hash(63)),
+                    StatusCode::CONFLICT,
+                ),
+                (
+                    "/ui/title/m/1/pick",
+                    "hash=xyz&holds=film".to_string(),
+                    StatusCode::BAD_REQUEST,
+                ),
+                (
+                    "/ui/title/m/1/pick",
+                    format!("hash={}", hash(52)),
+                    StatusCode::BAD_REQUEST,
+                ),
+                (
+                    "/ui/title/m/1/pick",
+                    format!("hash={}&holds=film&passed={many}", hash(52)),
+                    StatusCode::BAD_REQUEST,
+                ),
+                (
+                    "/ui/title/m/1/pick",
+                    format!("hash={}&holds=film&passed=abc", hash(52)),
+                    StatusCode::BAD_REQUEST,
+                ),
+                (
+                    "/ui/title/s/2/pick",
+                    format!("hash={}&holds=episode", hash(61)),
+                    StatusCode::BAD_REQUEST,
+                ),
+            ] {
+                let resp = r.send(&token, path, &form).await;
+                assert_eq!(resp.status(), status, "{path} {form}");
+                reads_as_a_page_should(&body_text(resp).await);
+            }
+            assert!(store.try_pick_requests().await.unwrap().is_empty());
+
+            store
+                .put_pick_request(pick_of(film_scope(), &hash(51), PickState::Checking))
+                .await
+                .unwrap();
+            let resp = r
+                .send(
+                    &token,
+                    "/ui/title/m/1/pick",
+                    &format!("hash={}&holds=film", hash(52)),
+                )
+                .await;
+            assert_eq!(resp.status(), StatusCode::CONFLICT);
+            let body = body_text(resp).await;
+            assert!(
+                body.contains("A pick of this is still on its way. Pick again once it is done."),
+                "{body}"
+            );
+            let requests = store.try_pick_requests().await.unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].hash, hash(51));
+        }
+
+        /// Rule 33: every change of the box is an admin's; a member is refused with 403 and
+        /// nothing changes.
+        #[tokio::test]
+        async fn a_member_is_refused_every_change() {
+            let (r, scraper, _, _) = setup(film_results()).await;
+            listed(&r.store, &r.sam, FILM, EntryOrigin::Ui, 10).await;
+            r.store
+                .turn_away(vec![row(
+                    56,
+                    None,
+                    Scope::Everything,
+                    Reason::PoorSound,
+                    100,
+                )])
+                .await
+                .unwrap();
+            for (path, form) in [
+                (
+                    "/ui/title/m/1/pick",
+                    format!("hash={}&holds=film", hash(52)),
+                ),
+                ("/ui/title/m/1/never", format!("hash={}", hash(52))),
+                (
+                    "/ui/title/m/1/allow",
+                    format!("hash={}&scope=all", hash(56)),
+                ),
+            ] {
+                let resp = r.send(&r.token, path, &form).await;
+                assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{path}");
+                let body = body_text(resp).await;
+                assert!(!body.contains(&hash(52)), "{body}");
+            }
+            assert!(r.store.try_pick_requests().await.unwrap().is_empty());
+            let turned = r.store.try_turned_away().await.unwrap();
+            assert_eq!(turned.rows.len(), 1);
+            assert_eq!(turned.of(&hash(56)).len(), 1);
+            assert_eq!(scraper.call_count(), 0);
+        }
+
+        /// A change asked for by a visitor who is not signed in is refused, and writes nothing.
+        #[tokio::test]
+        async fn a_signed_out_change_is_refused_and_writes_nothing() {
+            let (r, scraper, _, _) = setup(film_results()).await;
+            listed(&r.store, &r.sam, FILM, EntryOrigin::Ui, 10).await;
+            r.store
+                .turn_away(vec![row(
+                    56,
+                    None,
+                    Scope::Everything,
+                    Reason::PoorSound,
+                    100,
+                )])
+                .await
+                .unwrap();
+            let before = r.store.try_turned_away().await.unwrap();
+            for (path, form) in [
+                (
+                    "/ui/title/m/1/pick",
+                    format!("hash={}&holds=film", hash(52)),
+                ),
+                ("/ui/title/m/1/never", format!("hash={}", hash(52))),
+                (
+                    "/ui/title/m/1/allow",
+                    format!("hash={}&scope=all", hash(56)),
+                ),
+            ] {
+                let resp = r.ui.handle(post(path, &form)).await;
+                assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{path}");
+                let body = body_text(resp).await;
+                assert!(body.contains("You are not signed in."), "{body}");
+            }
+            assert!(r.store.try_pick_requests().await.unwrap().is_empty());
+            assert_eq!(r.store.try_turned_away().await.unwrap(), before);
+            assert_eq!(scraper.call_count(), 0);
+        }
+
+        /// Each notice of a change is shown only while what it says holds, so an address typed
+        /// by hand says nothing false: "allowed" needs the release no longer turned away for the
+        /// scopes allowed, and "never" the release turned away.
+        #[tokio::test]
+        async fn a_notice_typed_by_hand_says_nothing_false() {
+            let (r, _, _, token) = setup(film_results()).await;
+            r.store
+                .turn_away(vec![row(
+                    52,
+                    None,
+                    Scope::Everything,
+                    Reason::TurnedAway,
+                    100,
+                )])
+                .await
+                .unwrap();
+            for query in [
+                "did=allowed".to_string(),
+                format!("did=allowed&hash={}&scope=all", hash(52)),
+                "did=never".to_string(),
+                format!("did=never&hash={}", hash(53)),
+            ] {
+                let body = page_as(&r, &token, &format!("/ui/title/m/1?{query}")).await;
+                assert!(!body.contains(r#"class="notice"#), "{query}: {body}");
+            }
+            // A release of one title that the library does not hold says only that.
+            let body = page_as(
+                &r,
+                &token,
+                &format!("/ui/title/m/1?did=never&hash={}", hash(52)),
+            )
+            .await;
+            assert!(
+                body.contains(r#"<p class="notice good" role="status">DMM never fetches that release again.</p>"#),
+                "{body}"
+            );
+            let form = format!("hash={}&scope=all", hash(52));
+            let resp = r.send(&token, "/ui/title/m/1/allow", &form).await;
+            let back = location(&resp);
+            assert_eq!(
+                back,
+                format!("/ui/title/m/1?did=allowed&hash={}&scope=all", hash(52))
+            );
+            let body = page_as(&r, &token, back).await;
+            assert!(
+                body.contains(
+                    r#"<p class="notice good" role="status">DMM may fetch that release again.</p>"#
+                ),
+                "{body}"
+            );
+        }
+
+        /// Rule 27 and decision 10: "Never fetch this" turns the release away for everything, as
+        /// "Turned away", under this title and the titles its record holds, with its name, and
+        /// fetches nothing; "Allow again" deletes the row and fetches nothing (rule 31).
+        #[tokio::test]
+        async fn never_fetch_this_turns_a_release_away_and_allow_again_undoes_it() {
+            use crate::torrents::fixtures::{fetched, film, film_file};
+            let (r, scraper, ada, token) = setup(film_results()).await;
+            listed(&r.store, &r.sam, FILM, EntryOrigin::Ui, 10).await;
+            let set = fetched(
+                &film(1, "Alpha", "2010"),
+                vec![film(1, "Alpha", "2010"), film(12, "Lima", "2010")],
+                vec![
+                    film_file("Alpha.mkv", 8_000_000_000, 1),
+                    film_file("Lima.mkv", 8_000_000_000, 12),
+                ],
+            );
+            crate::ui::model::test_support::hold_torrent(&r.store, &hash(52), set).await;
+            let form = format!("hash={}&name=Alpha.2010.1080p.BluRay.x265", hash(52));
+            let resp = r.send(&token, "/ui/title/m/1/never", &form).await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+            assert_eq!(
+                location(&resp),
+                format!("/ui/title/m/1?did=never&hash={}", hash(52))
+            );
+            let turned = r.store.try_turned_away().await.unwrap();
+            let rows = turned.of(&hash(52));
+            assert_eq!(rows.len(), 1);
+            let stored = &rows[0];
+            assert_eq!(stored.scope, Scope::Everything);
+            assert_eq!(stored.reason, Reason::TurnedAway);
+            assert_eq!(stored.name.as_deref(), Some("Alpha.2010.1080p.BluRay.x265"));
+            assert_eq!(
+                (stored.by.as_str(), stored.by_name.as_str()),
+                (ada.id.as_str(), "Ada")
+            );
+            let mut titles = stored.titles.clone();
+            titles.sort_by_key(|t| t.tmdb_id);
+            assert_eq!(
+                titles,
+                vec![
+                    TitleRef {
+                        kind: MediaKind::Movie,
+                        tmdb_id: 1
+                    },
+                    TitleRef {
+                        kind: MediaKind::Movie,
+                        tmdb_id: 12
+                    },
+                ]
+            );
+            // The release is a set the library holds, so the notice says so, and that a replacement
+            // is fetched, in the copy page's words.
+            let body = page_as(&r, &token, location(&resp)).await;
+            assert!(
+                body.contains(r#"<p class="notice good" role="status">DMM never fetches that set again, for any of its titles. DMM fetches a replacement and keeps this copy until one passes its checks.</p>"#),
+                "{body}"
+            );
+
+            let form = format!("hash={}&scope=all", hash(52));
+            let resp = r.send(&token, "/ui/title/m/1/allow", &form).await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+            assert_eq!(
+                location(&resp),
+                format!("/ui/title/m/1?did=allowed&hash={}&scope=all", hash(52))
+            );
+            assert!(r
+                .store
+                .try_turned_away()
+                .await
+                .unwrap()
+                .of(&hash(52))
+                .is_empty());
+            let body = page_as(&r, &token, location(&resp)).await;
+            assert!(
+                body.contains(
+                    r#"<p class="notice good" role="status">DMM may fetch that release again.</p>"#
+                ),
+                "{body}"
+            );
+            assert_eq!(scraper.call_count(), 0);
+            assert!(r.store.try_pick_requests().await.unwrap().is_empty());
+            // A malformed hash or scope is refused.
+            for form in [
+                "hash=xyz&scope=all".to_string(),
+                format!("hash={}&scope=x", hash(52)),
+            ] {
+                let resp = r.send(&token, "/ui/title/m/1/allow", &form).await;
+                assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{form}");
+            }
+        }
+
+        /// Rule 32 and ruling 25: a title that is leaving, that only came along inside a set, or
+        /// that nobody lists and the library does not hold as its own offers no pick and refuses
+        /// one. A title the library holds as its own, on no list, still offers one.
+        #[tokio::test]
+        async fn a_title_leaving_only_come_along_or_unlisted_offers_no_pick() {
+            use crate::torrents::fixtures::{fetched, film, film_file};
+            let (r, _, _, token) = setup(film_results()).await;
+            known(&r.store, MediaType::Movie, 13, "Mike", Some("tt0000013")).await;
+            listed(&r.store, &r.sam, FILM, EntryOrigin::Ui, 10).await;
+            r.store
+                .apply_list_changes(
+                    vec![ListChange::Remove {
+                        user_id: r.sam.id.clone(),
+                        media_type: MediaType::Movie,
+                        tmdb_id: 1,
+                        reason: LeftReason::Removed,
+                    }],
+                    crate::now_unix_secs(),
+                )
+                .await
+                .unwrap();
+            hold_film(&r.store, 51).await;
+            let set = fetched(
+                &film(3, "Charlie", "2010"),
+                vec![film(3, "Charlie", "2010"), film(12, "Lima", "2010")],
+                vec![
+                    film_file("Charlie.mkv", 8_000_000_000, 3),
+                    film_file("Lima.mkv", 8_000_000_000, 12),
+                ],
+            );
+            crate::ui::model::test_support::hold_torrent(&r.store, &hash(70), set).await;
+            for (id, why) in [
+                (1, "Nothing can be picked for a title that is leaving."),
+                (
+                    12,
+                    "Nothing can be picked for a title that only came with another one.",
+                ),
+                (13, "Nothing can be picked for a title nobody lists."),
+            ] {
+                let body = page_as(&r, &token, &format!("/ui/title/m/{id}?releases=1")).await;
+                let lines = release_lines(&body);
+                assert!(!lines.is_empty(), "{body}");
+                assert!(!body.contains("Pick this release"), "{body}");
+                assert!(body.contains(why), "{body}");
+                let resp = r
+                    .send(
+                        &token,
+                        &format!("/ui/title/m/{id}/pick"),
+                        &format!("hash={}&holds=film", hash(52)),
+                    )
+                    .await;
+                assert_eq!(resp.status(), StatusCode::CONFLICT, "{id}");
+                assert!(body_text(resp).await.contains(why), "{id}");
+            }
+            assert!(r.store.try_pick_requests().await.unwrap().is_empty());
+            // Once the library holds Mike as its own, still on no list, it waits for the designated
+            // user and offers a pick.
+            let own = fetched(
+                &film(13, "Mike", "2010"),
+                vec![film(13, "Mike", "2010")],
+                vec![film_file("Mike.mkv", 8_000_000_000, 13)],
+            );
+            crate::ui::model::test_support::hold_torrent(&r.store, &hash(71), own).await;
+            let body = page_as(&r, &token, "/ui/title/m/13?releases=1").await;
+            assert!(body.contains("Pick this release"), "{body}");
+        }
+
+        /// Rule 32 needs the records to tell a title that only came along inside a set: a pick
+        /// whose records cannot be read answers 503 and records nothing, rather than taking an
+        /// unread library for an empty one.
+        #[tokio::test]
+        async fn a_pick_whose_records_cannot_be_read_answers_503_and_records_nothing() {
+            use crate::torrents::fixtures::{fetched, film, film_file};
+            let (r, _, _, token) = setup(film_results()).await;
+            let set = fetched(
+                &film(3, "Charlie", "2010"),
+                vec![film(3, "Charlie", "2010"), film(12, "Lima", "2010")],
+                vec![
+                    film_file("Charlie.mkv", 8_000_000_000, 3),
+                    film_file("Lima.mkv", 8_000_000_000, 12),
+                ],
+            );
+            crate::ui::model::test_support::hold_torrent(&r.store, &hash(70), set).await;
+            r.store.fail_torrent_reads_after(0);
+            let resp = r
+                .send(
+                    &token,
+                    "/ui/title/m/12/pick",
+                    &format!("hash={}&holds=film", hash(52)),
+                )
+                .await;
+            r.store.fail_torrent_reads_after(usize::MAX);
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let body = body_text(resp).await;
+            assert!(
+                body.contains("DMM could not read or save what it needed, so nothing was changed."),
+                "{body}"
+            );
+            assert!(r.store.try_pick_requests().await.unwrap().is_empty());
+        }
+
+        /// Rule 34: before setup is finished, a pick is recorded and waits, and the title's page
+        /// says so. The pages lead to setup until then, so the handlers are called as a request
+        /// after setup would call them.
+        #[tokio::test]
+        async fn before_setup_a_pick_is_recorded_and_the_page_says_it_waits() {
+            let f = before_setup(None).await;
+            known(&f.store, MediaType::Movie, 1, "Alpha", Some("tt0000001")).await;
+            // Before setup no title is on a list: the library's own copy makes it one to pick for.
+            hold_film(&f.store, 51).await;
+            let ada = person(&f.store, "Ada", Role::Admin).await;
+            let ctx = || Ctx {
+                app: f.app.clone(),
+                config: f.app.config.get(),
+                user: ada.clone(),
+                now: crate::now_unix_secs(),
+                origin: None,
+                posters: Arc::new(crate::ui::pages::library::PosterCache::new(1024)),
+                checks: Arc::new(AvailabilityChecks::new(Duration::from_millis(10))),
+                moves: Arc::new(crate::ui::pages::settings::PendingMoves::new()),
+                tmdb_wait: Duration::from_millis(10),
+                list_wait: Duration::from_millis(10),
+            };
+            let form = Form::parse(format!("hash={}&holds=film", hash(52)).as_bytes()).unwrap();
+            let resp = crate::ui::pages::releases::pick(&ctx(), FILM, &form).await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+            assert_eq!(location(&resp), "/ui/title/m/1?did=pick-waits");
+            assert_eq!(f.store.try_pick_requests().await.unwrap().len(), 1);
+            let resp = show(&ctx(), FILM, false, Some("did=pick-waits")).await;
+            let body = body_text(resp).await;
+            assert!(
+                body.contains(
+                    r#"<p class="notice" role="status">Picks wait until setup is finished.</p>"#
+                ),
+                "{body}"
+            );
+        }
+
+        // ── step 3: how far a pick has got ────────────────────────────────────
+
+        /// Rule 21: the pick's line under "What the library holds", in the words of a fetch, and
+        /// the card's ribbon "Fetching" while the pick is on its way and the title is held
+        /// (decision 22).
+        #[tokio::test]
+        async fn a_picks_progress_is_said_on_its_line() {
+            for (state, record, said) in [
+                (PickState::Waiting, false, "Picked: waiting to be fetched"),
+                (
+                    PickState::Fetching { since: 1 },
+                    true,
+                    "Film · 1080p WEB · Picked: being fetched (42%)",
+                ),
+                (
+                    PickState::Checking,
+                    true,
+                    "Film · 1080p WEB · Picked: being checked",
+                ),
+                (
+                    PickState::Passed { slot_files: vec![] },
+                    true,
+                    "Film · 1080p WEB · Picked: being checked",
+                ),
+            ] {
+                let (r, _, _, token) = setup(film_results()).await;
+                listed(&r.store, &r.sam, FILM, EntryOrigin::Ui, 10).await;
+                hold_film(&r.store, 51).await;
+                if record {
+                    let rec = copy(
+                        FILM,
+                        OwnedStatus::Pending,
+                        Origin::Fetched,
+                        Some((1080, 3_000)),
+                        vec![],
+                    );
+                    r.store.put_owned(hash(52), rec).await.unwrap();
+                    r.app.engine.note_download_progress(&hash(52), 42.7);
+                }
+                r.store
+                    .put_pick_request(pick_of(film_scope(), &hash(52), state.clone()))
+                    .await
+                    .unwrap();
+                let body = page_as(&r, &token, "/ui/title/m/1").await;
+                let lines: Vec<String> = items(&body, "holds").into_iter().map(text).collect();
+                assert!(lines.contains(&said.to_string()), "{state:?}: {lines:?}");
+                assert!(
+                    body.contains(
+                        r#"<span class="ribbon ribbon-fetch" aria-hidden="true">Fetching</span>"#
+                    ),
+                    "{state:?}: {body}"
+                );
+                reads_as_a_page_should(&body);
+                // A member reads no pick.
+                let (_, body) = r.page("/ui/title/m/1").await;
+                assert!(!body.contains("Picked"), "{body}");
+            }
+        }
+
+        /// Rule 21, ruling 26: a pick of the copy the library already holds is checked where it
+        /// is, so its line says it is being checked from the start, not fetched, and so does one
+        /// that passed and waits to be swapped in.
+        #[tokio::test]
+        async fn a_pick_of_the_copy_held_waits_to_be_checked() {
+            for state in [PickState::Waiting, PickState::Passed { slot_files: vec![] }] {
+                let (r, _, _, token) = setup(film_results()).await;
+                listed(&r.store, &r.sam, FILM, EntryOrigin::Ui, 10).await;
+                hold_film(&r.store, 51).await;
+                r.store
+                    .put_pick_request(pick_of(film_scope(), &hash(51), state.clone()))
+                    .await
+                    .unwrap();
+                let body = page_as(&r, &token, "/ui/title/m/1").await;
+                let lines: Vec<String> = items(&body, "holds").into_iter().map(text).collect();
+                assert_eq!(
+                    lines,
+                    vec!["Film · 1080p BluRay · Picked: being checked".to_string()],
+                    "{state:?}"
+                );
+                reads_as_a_page_should(&body);
+            }
+        }
+
+        /// Rule 21: once the pick is swapped in, its copy's line ends "Picked"; a pick that failed
+        /// says why, and that the library keeps the copy it had.
+        #[tokio::test]
+        async fn a_live_pick_is_marked_and_a_failed_one_says_why() {
+            let (r, _, _, token) = setup(film_results()).await;
+            listed(&r.store, &r.sam, FILM, EntryOrigin::Ui, 10).await;
+            hold_film(&r.store, 51).await;
+            r.store
+                .put_selection(
+                    movie_slot(1),
+                    SelectionEntry {
+                        hash: hash(51),
+                        file_path: "Alpha.mkv".into(),
+                    },
+                )
+                .await
+                .unwrap();
+            r.store
+                .put_slot_picks(vec![(
+                    movie_slot(1),
+                    SlotPick {
+                        hash: hash(51),
+                        passed_over: vec![],
+                        by: "ada".into(),
+                        at: 1,
+                    },
+                )])
+                .await
+                .unwrap();
+            r.store
+                .put_pick_request(pick_of(
+                    film_scope(),
+                    &hash(52),
+                    PickState::Failed {
+                        reason: "BadAudio".into(),
+                        at: crate::now_unix_secs() - 60,
+                    },
+                ))
+                .await
+                .unwrap();
+            let body = page_as(&r, &token, "/ui/title/m/1").await;
+            let lines: Vec<String> = items(&body, "holds").into_iter().map(text).collect();
+            assert_eq!(
+                lines,
+                vec![
+                    "Film · 1080p BluRay · fetched for a list · Picked".to_string(),
+                    "The pick failed: its sound is not in the language set. The library keeps the copy it had.".to_string(),
+                ]
+            );
+            // A failed pick is no pick on its way.
+            assert!(!body.contains("ribbon-fetch"), "{body}");
+            let (_, body) = r.page("/ui/title/m/1").await;
+            assert!(!body.contains("Picked"), "{body}");
+            assert!(!body.contains("The pick failed"), "{body}");
+        }
+
+        /// A copy marked as bad says so at the end of its line on an admin's page, as a pick does;
+        /// a release turned away with "Never fetch this" was not marked, and a member's page says
+        /// neither.
+        #[tokio::test]
+        async fn a_copy_marked_as_bad_says_so_on_its_line() {
+            for (reason, said) in [
+                (
+                    Reason::PoorSound,
+                    "Film · 1080p BluRay · fetched for a list · marked as bad",
+                ),
+                (
+                    Reason::TurnedAway,
+                    "Film · 1080p BluRay · fetched for a list",
+                ),
+            ] {
+                let (r, _, _, token) = setup(film_results()).await;
+                listed(&r.store, &r.sam, FILM, EntryOrigin::Ui, 10).await;
+                hold_film(&r.store, 51).await;
+                r.store
+                    .turn_away(vec![row(51, None, Scope::Everything, reason, 5)])
+                    .await
+                    .unwrap();
+                let body = page_as(&r, &token, "/ui/title/m/1").await;
+                let lines: Vec<String> = items(&body, "holds").into_iter().map(text).collect();
+                assert_eq!(lines, vec![said.to_string()], "{reason:?}");
+                let (_, body) = r.page("/ui/title/m/1").await;
+                assert!(!body.contains("marked as bad"), "{body}");
+            }
+        }
+
+        // ── step 4: the releases turned away ──────────────────────────────────
+
+        /// Rule 31: under the list box, the releases DMM never fetches for the title, each with its
+        /// name, or the day it was turned away, never its hash; its reason, who and when, its
+        /// episode for an episode's row, and "Allow again". A member sees none of it.
+        #[tokio::test]
+        async fn the_releases_turned_away_are_listed_with_allow_again() {
+            let (r, _, _, token) = setup(film_results()).await;
+            let now = crate::now_unix_secs();
+            r.store
+                .turn_away(vec![
+                    row(
+                        52,
+                        Some("Alpha.2010.1080p.BluRay.x265"),
+                        Scope::Everything,
+                        Reason::PoorPicture,
+                        now - 100,
+                    ),
+                    row(56, None, Scope::Everything, Reason::TurnedAway, now - 200),
+                    TurnedAwayRow {
+                        titles: vec![],
+                        ..row(
+                            61,
+                            Some("Bravo.S01E03.1080p.WEB.x265"),
+                            Scope::Episode {
+                                show: 2,
+                                season: 1,
+                                episode: 3,
+                            },
+                            Reason::WrongLanguage,
+                            now - 300,
+                        )
+                    },
+                ])
+                .await
+                .unwrap();
+            let body = page_as(&r, &token, "/ui/title/m/1").await;
+            assert!(
+                body.contains(r#"<section class="box turned-away"><h2>Releases DMM never fetches for this title</h2>"#),
+                "{body}"
+            );
+            let rows: Vec<String> = items(&body, "turned-away").into_iter().map(text).collect();
+            assert_eq!(
+                rows,
+                vec![
+                    format!(
+                        "Alpha.2010.1080p.BluRay.x265 Poor picture, by Ada on {} Allow again",
+                        short_date(now - 100)
+                    ),
+                    format!(
+                        "A release turned away on {} Turned away, by Ada Allow again",
+                        short_date(now - 200)
+                    ),
+                ]
+            );
+            assert!(!readable(&body).contains(&hash(56)), "{body}");
+            let rows = items(&body, "turned-away");
+            assert!(
+                rows[0].contains(r#"<input type="hidden" name="scope" value="all">"#),
+                "{}",
+                rows[0]
+            );
+            reads_as_a_page_should(&body);
+            let body = page_as(&r, &token, "/ui/title/s/2").await;
+            let rows: Vec<String> = items(&body, "turned-away").into_iter().map(text).collect();
+            assert_eq!(
+                rows,
+                vec![format!(
+                    "Bravo.S01E03.1080p.WEB.x265 S01E03: Wrong language, by Ada on {} Allow again",
+                    short_date(now - 300)
+                )]
+            );
+            assert!(
+                items(&body, "turned-away")[0]
+                    .contains(r#"<input type="hidden" name="scope" value="S01E03">"#),
+                "{body}"
+            );
+            // Allowed again from an episode's row, the row goes.
+            let resp = r
+                .send(
+                    &token,
+                    "/ui/title/s/2/allow",
+                    &format!("hash={}&scope=S01E03", hash(61)),
+                )
+                .await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+            assert!(r
+                .store
+                .try_turned_away()
+                .await
+                .unwrap()
+                .of(&hash(61))
+                .is_empty());
+
+            let (_, body) = r.page("/ui/title/m/1").await;
+            assert!(!body.contains("turned-away"), "{body}");
+            assert!(!body.contains("Alpha.2010.1080p.BluRay.x265"), "{body}");
+            assert!(!body.contains(&hash(52)), "{body}");
+        }
     }
 }

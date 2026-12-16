@@ -214,13 +214,14 @@ export function frameLook() {
 }
 
 /**
- * Every checkbox of the page, in the order `input[type="checkbox"]` finds them: its place in that
- * order, whether it is drawn, its name, whether it is ticked, the colour behind it, worked out as
- * `controlEdges` works it out, and the look the stylesheet gives it (`appearance`). Its edge is not
- * read here: a box in the browser's own look is drawn by the engine and its edge is in no property,
- * so finding 2's spec reads it from a screenshot (finding 35 of the follow-up).
+ * Every checkbox of the page, or with `type` "radio" every radio button, in the order
+ * `input[type="…"]` finds them: its place in that order, whether it is drawn, its name, the colour
+ * behind it, worked out as `controlEdges` works it out, and the look the stylesheet gives it
+ * (`appearance`). Its edge is not read here: a box in the browser's own look
+ * is drawn by the engine and its edge is in no property, so finding 2's spec reads it from a
+ * screenshot (finding 35 of the follow-up).
  */
-export function tickBoxes() {
+export function tickBoxes(type = 'checkbox') {
   const parse = (text) => {
     const m = /^rgba?\(([^)]+)\)$/.exec((text ?? '').trim());
     if (!m) throw new Error(`a colour this measurement does not read: ${text}`);
@@ -245,14 +246,13 @@ export function tickBoxes() {
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility === 'visible';
   };
-  return [...document.querySelectorAll('input[type="checkbox"]')].map((el, index) => {
+  return [...document.querySelectorAll(`input[type="${type}"]`)].map((el, index) => {
     const label = el.closest('label') ?? (el.id ? document.querySelector(`label[for="${CSS.escape(el.id)}"]`) : null);
     const r = el.getBoundingClientRect();
     return {
       index,
       drawn: visible(el),
       name: (el.getAttribute('aria-label') || label?.textContent || el.name || '').replace(/\s+/g, ' ').trim().slice(0, 60),
-      checked: el.checked,
       behind: behind(el),
       appearance: getComputedStyle(el).appearance,
       width: Math.round(r.width * 10) / 10,
@@ -346,7 +346,8 @@ export function buttonLook(target) {
  * changed while it waited: the table's row it stands in, or else the form's parent block. A button
  * in a cell laid out as a table's cell also has its form's box at rest and while it waits, and the
  * cells of its table that start elsewhere while it waits. A field the form requires is filled for
- * the press and emptied again; a form that still would not be sent is reported, not pressed.
+ * the press and emptied again, and a group of radio buttons it requires has its first chosen for
+ * the press and none after; a form that still would not be sent is reported, not pressed.
  */
 export function waitingGrowth() {
   const boxOf = (el) => {
@@ -378,15 +379,26 @@ export function waitingGrowth() {
           labels: [...form.querySelectorAll('button')].map((b) => wordsOf(b)),
         };
         const filled = [];
+        const chosen = [];
         for (const field of form.querySelectorAll('input[required], select[required]')) {
-          if (!field.value) {
+          if (field.type === 'radio') {
+            // A group of radio buttons gets its first chosen, as a person sending it chooses one.
+            if (!form.querySelector(`input[type="radio"][name="${CSS.escape(field.name)}"]:checked`)) {
+              field.checked = true;
+              chosen.push(field);
+            }
+          } else if (!field.value) {
             field.value = field.type === 'password' ? 'password1' : 'x';
             filled.push(field);
           }
         }
+        const empty = () => {
+          for (const field of filled) field.value = '';
+          for (const field of chosen) field.checked = false;
+        };
         if (!form.checkValidity()) {
           found.push({ action, kind, own: wordsOf(button), skipped: 'the form would not be sent' });
-          for (const field of filled) field.value = '';
+          empty();
           continue;
         }
         // The lines of what lies around the button: each control and each element that holds words
@@ -451,7 +463,7 @@ export function waitingGrowth() {
           disabledAfter: button.getAttribute('aria-disabled'),
           moved,
         });
-        for (const field of filled) field.value = '';
+        empty();
       }
     }
   } finally {
@@ -463,10 +475,10 @@ export function waitingGrowth() {
 /**
  * The size of every control finding 3 of the audit is about: buttons (the view switch's apart),
  * the main navigation's links, the bar's "Menu", the filter pills, selects, text boxes, the label of
- * each checkbox (or the checkbox itself when it has none), and every other link that stands alone,
- * outside a sentence. Also the gap between each two buttons next to each other on one card, and in
- * one line of a title page's box, and between each two controls of the bar drawn one after the
- * other.
+ * each checkbox and radio button (or the control itself when it has none), and every other link
+ * that stands alone, outside a sentence. Also the gap between each two buttons next to each other
+ * on one card, and in one line of a title page's box, and between each two controls of the bar
+ * drawn one after the other.
  */
 export function targetSizes() {
   const visible = (el) => {
@@ -503,6 +515,11 @@ export function targetSizes() {
     const label = box.closest('label') ?? (box.id ? document.querySelector(`label[for="${CSS.escape(box.id)}"]`) : null);
     if (label) add('checkbox label', label);
     else add('checkbox with no label', box);
+  });
+  document.querySelectorAll('input[type="radio"]').forEach((radio) => {
+    const label = radio.closest('label') ?? (radio.id ? document.querySelector(`label[for="${CSS.escape(radio.id)}"]`) : null);
+    if (label) add('radio button label', label);
+    else add('radio button with no label', radio);
   });
   // A link stands alone when nothing else in its block is a word: the footer's About, a table's
   // Remove, "Check what can be fetched". A link in a sentence is not measured. A card's name is

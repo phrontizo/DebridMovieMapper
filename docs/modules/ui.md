@@ -37,7 +37,7 @@ The check behind that answer ranks the releases (`AcquisitionEngine::rank_candid
 8. `GET /ui` and `GET /ui/` redirect to the signed-in user's own watchlist, `/ui/watchlist` (`pages::HOME`), `GET /ui/library` and `GET /ui/posters/...` go to the library page and the poster route (below), `/ui/users` and every path under it go to the users page, `/ui/finished` goes to the finished titles page, `/ui/settings` and every path under it go to the Settings page, and `GET /ui/about` goes to the About page.
    `GET /ui/watchlist` goes to the watchlist page, and `POST /ui/list/add`, `/ui/list/remove` and `/ui/list/keep` go to the list routes (below).
    `GET /ui/title/{m|s}/{id}` and `GET /ui/title/{m|s}/{id}/availability` go to a title's page (below), and `GET` and `POST /ui/title/{m|s}/{id}/change` and `GET /ui/title/s/{id}/started` to the change of a title on one's own list (below).
-   `/ui/copy/{id}`, `/ui/copy/{id}/change` and `/ui/copy/{id}/undo` go to a copy's page (below).
+   `/ui/copy/{id}`, `/ui/copy/{id}/change`, `/ui/copy/{id}/undo` and `/ui/copy/{id}/bad` go to a copy's page (below).
    Any other path answers 404, with the navigation for the signed-in user and the words "There is no page at this address. Go to your watchlist.", whose second sentence links to the watchlist (`pages::home_link`).
    The same page drawn with no signed-in user, as the webhook's address read with a GET and an unknown setup form are, ends "Go to the start page." instead, linking to `/ui`, which sends a person to sign-in or to setup, or, if they are signed in, to their watchlist (`pages::not_found`).
    The refusals of the users page, the Settings page and the finished titles page to someone who is not an admin, and the Settings page's answer when its record cannot be read, end with the same link.
@@ -995,7 +995,7 @@ Dates are written with `short_date`.
 
 ## A title's page
 
-`pages/title.rs` serves `GET /ui/title/{m|s}/{id}` and `GET /ui/title/{m|s}/{id}/availability`.
+`pages/title.rs` serves `GET /ui/title/{m|s}/{id}` and `GET /ui/title/{m|s}/{id}/availability`, and hands an admin's `POST …/pick`, `…/never` and `…/allow` to `pages/releases.rs` (below).
 The type and the id are read as `Form::title` reads them, and any path under `/ui/title/` other than these and a member's change (`…/change`, `…/started`) answers 404.
 The page answers 404 when `titles::ensure_title_for_page` returns nothing and the library neither holds nor lists the title.
 `ensure_title_for_page` waits for TMDB no longer than the page's bound, `pages::TMDB_WAIT` (15 seconds, finding 47 of the follow-up), and then returns what a failed read returns, the stored record or nothing.
@@ -1109,11 +1109,59 @@ A title the library holds is never checked, by either route: `availability` retu
 The fragment route needs a session and carries the same headers as every other response.
 A check logs its failures at debug; TMDB and scraper errors carry no URL.
 
+### The releases of a title
+
+`pages/releases.rs` draws, on an admin's title page only, the box "Releases", the releases an admin turned away for the title, and how far a pick has got.
+A member's page carries none of it: no release's name, hash or copy address, and none of its controls, whatever its address asks for; each of the three POSTs answers a member 403 "Only an admin can pick a release or turn one away." (`a_member_is_refused_every_change`).
+The box searches nothing when the page opens (`opening_the_page_searches_nothing`).
+The box is `section#releases`, and its form is a GET to the page's own address with `releases=1` and the fragment `#releases`, so the page lands on the list, which sits at its end; on a show's page the form also sends the season and the episode, as number boxes filled in with the asked episode, else the first episode of the latest season the library holds, else S01E01; it waits with "Searching…", since the search reads TMDB and the release search.
+A page that shows the list sends `releases=2` instead, or `releases=1` again when it was asked with 2, because a browser only scrolls to a fragment of the address it is on and the press would search nothing (`a_list_shown_asks_again_with_another_address`).
+With `releases=1` or `releases=2` the page calls `releases::search` once and draws every release it found, best first, the ones a hard filter dropped last (`the_list_is_searched_once_and_drawn_best_first`).
+A count above the list says "6 releases found, best first.", "1 release found." or "The search found no release."; a search that cannot run says why in the problem colour (`role="alert"`): "This title cannot be searched: its details are incomplete." for a title TMDB gives no IMDB id (`a_title_with_incomplete_details_cannot_be_searched`), TMDB gave no answer, the search got no answer, or the turned-away releases or the corrections could not be read.
+The list as a whole, its reads of TMDB, the search and the season counts, is bounded by `pages::LIST_WAIT` (40 s).
+The page reads its title from TMDB within `pages::TMDB_WAIT` (15 s) before the list starts, so the request ends inside the minute after which `app.js` puts a waiting button back.
+A search dropped at the bound keeps its place in the scraper's limiter, so a second search, sent once the button is back, waits behind it there.
+A list that runs out says "The search took too long. Try again." (`a_search_that_does_not_answer_in_time_says_so`).
+Each release is a `li.release`: its name ("A release with no name" when it has none), what it holds and its facts ("Season 1, all 6 episodes · 1080p · BluRay · HEVC · 14 GB", the count of episodes from TMDB's season, else "every episode"), whether it is ready now or how many share it, with its score, its marks (`span.mark`), "How it scored" (`details.scored`, a row per `release::ScorePart` and the score last, the sharers' row reading "Shared by 30" so that "source" means only where the release came from), and its buttons.
+Each button is described by the line's name (`aria-describedby`), so a screen reader that moves from button to button names the release (`each_button_is_described_by_its_releases_name`).
+The marks are "In the library", "DMM's choice", "Picked", "Never fetched since 3 Dec: Poor sound", "Failed a check on 2 Dec: …" in `picking::failure_words`, and "Corrected to another title" (`each_mark_is_drawn_in_its_words`); a row turned away with no time recorded gives no date.
+A release a hard filter dropped is `li.release.filtered`, drawn in the dim colour with its filter's words in place of its score and no button: "A camera recording", "Above the highest resolution (2160p)", the release's own resolution, and "Not ready and no one shares it".
+It keeps its marks, so the library's copy above `MAX_RESOLUTION` still reads "In the library", a pick of it "Picked", and a filtered release turned away "Never fetched" (`a_filtered_line_keeps_its_marks`).
+"Pick this release" posts to `…/pick` with the release's hash, what it holds, the episode, and the hashes ranked above it, which the pick passes over; it waits with "Picking…".
+A release that holds several seasons says "This release holds several seasons, so it cannot be picked." and offers no pick.
+A title a pick may not be made for (`picking::may_pick`: leaving, only come along with another title, or on no list and not held as the library's own) offers none either, with a line that says why: "Nothing can be picked for a title that is leaving.", "Nothing can be picked for a title that only came with another one." or "Nothing can be picked for a title nobody lists." (ruling 25, `a_title_leaving_only_come_along_or_unlisted_offers_no_pick`).
+"Never fetch this" posts to `…/never`; a release turned away offers "Allow again" in its place, which posts every scope that applies on this page, and a release a correction moved to another title offers neither.
+On a film's page a scope is only "all": a row of an episode of a show that shares the film's number is not one of the film's (`allow_again_on_a_line_sends_only_what_the_page_reads`).
+A release with a row that does not decode is turned away for everything, and its line's "Allow again" posts "all", which also deletes that row (`Store::allow_again`).
+The turned-away box below cannot list such a row, since its titles cannot be read.
+
+`POST …/pick` checks its fields only for form: a 40-character hex hash, what the release holds as the page sent it, an episode on a show's page and none on a film's, and at most 200 passed-over hashes, each 40 hex; anything else answers 400, and nothing is searched again.
+It refuses with 409 a release of several seasons, a title a pick may not be made for, a release turned away or corrected away from the title, and a second pick while the first is on its way, whether it waits, is being fetched or is being checked ("A pick of this is still on its way. Pick again once it is done."), and records nothing then (`a_pick_that_cannot_be_is_refused_and_records_nothing`, `a_title_leaving_only_come_along_or_unlisted_offers_no_pick`).
+It needs the lists, the records, the turned-away releases and the corrections to tell those apart, so a read of any of them that fails answers 503 and records nothing; the records are read with `Store::try_all_torrents`, since an unread library taken for an empty one would let a title that only came along be picked (`a_pick_whose_records_cannot_be_read_answers_503_and_records_nothing`).
+Otherwise `picking::request` records it and wakes the pick job, and the page leads back with "DMM fetches the release you picked. This page says how far it has got." (`a_pick_records_a_request_and_leads_back_to_the_title`).
+Before setup is finished the pick is recorded and the page says "Picks wait until setup is finished." (`before_setup_a_pick_is_recorded_and_the_page_says_it_waits`).
+The log line of a pick names the release by the first eight characters of its hash.
+`POST …/never` turns the release away for the title and every other title its record holds, with "Turned away" as its reason, and leads back to `?did=never&hash=…` with "DMM never fetches that release again.", or "DMM never fetches that set again, for any of its titles." for a release of several titles.
+For a release the library holds, the notice goes on to say what DMM does next, in the words a copy's page gives a mark of the whole copy (`copy::next_after_never`), such as "DMM fetches a replacement and keeps this copy until one passes its checks."; `POST …/allow` takes the scopes it was sent off the table and leads back to `?did=allowed&hash=…&scope=…` with "DMM may fetch that release again." (`never_fetch_this_turns_a_release_away_and_allow_again_undoes_it`).
+Each notice is drawn only while it holds, so an address typed by hand says nothing false: "never" while the release is turned away, "allowed" while it is turned away for none of the scopes named, "picked" while the title has an open pick, and "pick-waits" while setup is not finished (`a_notice_typed_by_hand_says_nothing_false`).
+On a show's page all three lead back to the episode they were sent from.
+A POST from someone signed out answers 401 and writes nothing (`a_signed_out_change_is_refused_and_writes_nothing`).
+
+While a pick is on its way, the line under "What the library holds" of the picked release's own record, or a line of its own when the library holds no record of it, says how far it has got: "Picked: waiting to be fetched", "Picked: being fetched (42%)", "Picked: being checked", and on a show "Picked for S01E03: …" (`a_picks_progress_is_said_on_its_line`).
+The copy it replaces keeps its own line until the swap.
+A pick of the copy the library already holds is checked where it is, so its line reads "Picked: being checked" from the start, and a pick that passed reads the same until it is swapped in (ruling 26, `a_pick_of_the_copy_held_waits_to_be_checked`).
+A copy whose slot a pick marks ends "Picked".
+A copy marked as bad ends "marked as bad", or "S02E03 marked as bad" for episodes of it; a row "Never fetch this" wrote is no mark as bad, and a member's page says neither (`a_copy_marked_as_bad_says_so_on_its_line`).
+A pick that failed in the last seven days says "The pick failed: DMM could not check it. The library keeps the copy it had.", the last sentence only when the title holds a copy (`a_live_pick_is_marked_and_a_failed_one_says_why`).
+While a pick of a title the library holds and someone lists is on its way, the title's card and ribbon read "Fetching" (`model::TitleFacts::pick_on_its_way`, `a_held_title_whose_pick_is_on_its_way_is_fetching`).
+Below the box, "Releases DMM never fetches for this title" lists each row of the turned-away table for the title: its name, or "A release turned away on 3 Dec", its episode on a show, its reason, who turned it away and when (the day only once, for a row with no name), and "Allow again", described by the row's name (`the_releases_turned_away_are_listed_with_allow_again`).
+
 ## A copy's page
 
-`pages/copy.rs` serves `/ui/copy/{id}` and its two steps, `/ui/copy/{id}/change` and `/ui/copy/{id}/undo` (rules 31 to 39 of the re-match design).
+`pages/copy.rs` serves `/ui/copy/{id}` and its three steps, `/ui/copy/{id}/change` and `/ui/copy/{id}/undo` (rules 31 to 39 of the re-match design), and `/ui/copy/{id}/bad` (rules 22 to 26 and 32 to 34 of the releases design, below).
 The id is the first 16 characters of the copy's hash, in lower case (`copy::copy_path`), so the address names no title; an id that no record has, or that two records share, answers 404 with the page every unknown address gets.
-The page and both steps, GET and POST, are for admins: anyone else gets 403, "Admins only", with "Only an admin can change what a copy is." and the link to the watchlist, whether or not a copy has the id.
+The page and every step, GET and POST, are for admins: anyone else gets 403, "Admins only", with "Only an admin can change what a copy is." and the link to the watchlist, whether or not a copy has the id.
+The mark as bad answers a member with the same page and "Only an admin can change a copy or mark it as bad." (`a_member_or_a_visitor_signed_out_cannot_mark_a_copy_as_bad`).
 A store read that fails answers 503, "Copy unavailable".
 
 The page's heading is the copy's name at the debrid service, from the cached listing, or the name of its largest file when the listing is gone, and "A copy" when its files are not read either.
@@ -1150,6 +1198,30 @@ When TMDB gave no answer, the screen has its sentence, 503, and no sentences of 
 A correction made with a whole title's goes with the others of that act (decision 3), so a removal that puts back more than one file answers 303 to `?did=undone&files={indexes}`, whose page says "Correction removed: the 2 files it covered are as DMM read them again.", drawn only while none of those files has a correction.
 A file with no correction gets "This file has no correction to remove.", and after a removal sent "This file has no correction to remove, so nothing was changed.".
 The confirming forms and the search say while they wait "Changing…", "Removing…", "Searching…" and "Checking…" (under "Forms that wait" below).
+
+### Mark as bad
+
+Under the line of how the copy arrived, the page offers "Mark as bad", a link to `…/bad`, and each video file the record places on episodes offers "Mark this episode as bad", a link to `…/bad?file={index}`, while any of its episodes has no row; a film's file has none (`the_copy_page_offers_mark_as_bad_for_the_copy_and_each_episode_file`).
+The links read the `turned_away` table (`Store::try_turned_away`): a copy with a row for everything shows "Marked as bad by Alex on 3 Dec: Poor sound." in place of its link, and each episode with a row shows "S02E03 marked as bad by Alex on 3 Dec: Wrong language." in its file's block.
+A row that "Never fetch this" wrote was no mark as bad, and reads as the title page's mark words it: "Never fetched since 3 Dec, by Alex.", or "S02E03 never fetched since 3 Dec, by Alex." (`a_release_never_fetched_reads_as_the_title_page_words_it`).
+A table that cannot be read draws "Whether this copy is marked as bad could not be read." in the problem colour, and a row of the copy's hash that does not decode draws "DMM never fetches this release again: why could not be read."; neither offers a mark (`a_mark_that_cannot_be_read_offers_no_mark`).
+A line ends " Nothing else was found." when a slot the copy still fills in `selection`, and that its row turns it away from, has a fetch miss (`Store::all_fetch_misses`) last recorded at or after the row's time (decision 13; `nothing_else_was_found_is_said_once_a_search_missed_after_the_mark`).
+
+`GET …/bad` draws the form for the whole copy, headed "Mark as bad", under the release's name, and `GET …/bad?file={index}` the form for that file, headed "Mark this episode as bad", under the file's name, size and what it is shown as; an index that is no video file placed on episodes answers 404.
+A list of sentences says what the mark does, "DMM never fetches this release again.", "DMM never fetches this set again, for any of its titles." for a record of several titles, or "DMM never fetches this release again for S02E03 to S02E04.", and what DMM does next (`copy::next_after_mark`): "Nothing is fetched until setup is finished." before setup (rule 34), "DMM fetches a replacement and keeps this copy until one passes its checks." when any title the mark covers is fetched for, and "Nothing is fetched, since nobody lists it." when each is leaving or only came along (rule 32; `releases::is_fetched_for`, the test a pick uses), with no sentence when the lists or the records cannot be read (`a_form_whose_records_cannot_be_read_says_nothing_of_what_is_fetched`).
+For an episode file the replacement is promised only where the episode monitor would fetch one, by its own rule (`wanted::reconcile_title`, through `copy::episodes_fetched_again`).
+The episode monitor never fetches a special, so the sentence is then "Nothing is fetched, since DMM does not fetch specials." (`a_mark_of_a_special_says_nothing_is_fetched_for_it`).
+It does not fetch an episode every lister has watched unless one of them keeps the show forever, so the sentence is then "Nothing is fetched, since everyone who lists the show has watched it.", and there is no sentence when their plays cannot be read (`a_mark_of_an_episode_every_lister_watched_says_nothing_is_fetched_for_it`).
+A show nobody lists yet, and that is not leaving, counts as fetched for, since it goes on the designated user's list.
+A copy that holds no title, such as an item DMM could not identify, is offered the mark too, and its form says that nothing is fetched.
+The form posts `reason` as one of five radio buttons, "Wrong language", "Poor picture", "Poor sound", "Wrong version or cut" and "Something else" (`turned_away::FORM_REASONS`), and `file` when it marks a file, with one filled button, "Mark as bad", and "Back to the copy" (`the_form_asks_why_with_five_reasons_and_one_filled_button`).
+
+`POST …/bad` writes rows through `Store::turn_away_unless_there`, at the request's time, by the admin, with the listing's name: for the whole copy one row of scope everything with the record's titles, and for a file one row of scope episode for each episode the file is placed on (rules 23 and 29).
+A row of the same scope already there is left as it is, so a mark sent again from a stale form or a second tab keeps the first one's reason, admin and date (`a_mark_sent_again_leaves_the_first_one_as_it_is`).
+It changes no slot, fetches nothing and deletes nothing: the copy keeps serving, and the jobs that read the table refill its slots (`marking_the_whole_copy_turns_it_away_for_everything_and_keeps_its_slots`, `marking_one_episode_file_of_a_pack_turns_it_away_for_those_episodes_only`).
+It answers 303 to `?did=bad`, or `?did=bad&file={index}`, whose page says in the good colour "Marked as bad." or "S02E03 marked as bad.", followed by what DMM does next, drawn only while the rows exist; for a file a link under the notice, "Pick another release for S02E03", leads to the show's page with `season` and `episode` set and the fragment `#releases`, which lands on the box of releases, unless nobody lists the show; it is there for a special or a watched episode too, since another release can still be picked for it.
+A post with no reason, or one the form does not offer, draws the form again with 422 and "Choose why it is bad." and writes nothing (`a_mark_with_no_reason_is_asked_again_and_writes_nothing`); a write that fails answers 503, "Not marked", logged at warn with the first 8 characters of the hash (`a_mark_that_cannot_be_saved_says_so_and_marks_nothing`).
+A member gets 403 for the form and the post, and a visitor signed out 401 for the post, and neither writes a row (`a_member_or_a_visitor_signed_out_cannot_mark_a_copy_as_bad`).
 
 ## A change of a title on one's own list
 
@@ -1351,6 +1423,7 @@ These forms carry them:
 | A copy's season and episode form (`GET /ui/copy/{id}/change`) | TMDB, for the show's details and the season's episodes | "Checking…" |
 | A copy's "Change it" (`POST /ui/copy/{id}/change`) | TMDB, and the library's records | "Changing…" |
 | A copy's "Remove the correction" (`POST /ui/copy/{id}/undo`) | The library's records | "Removing…" |
+| A copy's "Mark as bad" (`POST /ui/copy/{id}/bad`) | The lists and the library's records, to say what DMM does next | "Marking…" |
 | The search for what a title on one's own list really is (`GET /ui/title/{m|s}/{id}/change`) | TMDB | "Searching…" |
 | Its season and episode form (`GET /ui/title/{m|s}/{id}/change`) | TMDB, for the show's details and the season's episodes | "Checking…" |
 | Its "Change it" (`POST /ui/title/{m|s}/{id}/change`) | TMDB, and the library's records | "Changing…" |

@@ -121,11 +121,15 @@ pub(crate) struct TitleFacts {
     /// run has tried it, none of its slots holds a miss or a mark, and its record says TMDB gives
     /// it no IMDB id (`titles::says_no_imdb_id`).
     pub cannot_fetch: bool,
+    /// An admin's pick of the title, or of one of a show's episodes, is on its way: recorded and
+    /// neither swapped in nor failed (decision 22 of the releases design).
+    pub pick_on_its_way: bool,
 }
 
 /// The status of a title, the first rule that matches: a set DMM could not split keeps an unlisted
 /// title (ruling 23), then a set that holds a kept title keeps one (rule 57), then a leaving time,
-/// then a title not in the library, then a listed title with no available copy (one with no copy
+/// then a title not in the library, then a title held whose pick is on its way, which is fetching,
+/// then a listed title with no available copy (one with no copy
 /// that DMM cannot fetch, then one a search missed, then one with no copy, then one whose copy is
 /// coming in), then a kept or an ordinary listed title. The set DMM could not split comes first
 /// because it keeps the title for good, and the other set only while a title of it is kept.
@@ -145,6 +149,11 @@ pub(crate) fn status_of(f: &TitleFacts, removal_delay_secs: u64) -> CardStatus {
         if !f.in_library {
             return CardStatus::NotInLibrary;
         }
+    }
+    // An admin's pick on its way is DMM at work on a title the library holds, as a copy coming in
+    // is (decision 22 of the releases design).
+    if f.pick_on_its_way && f.in_library {
+        return CardStatus::Fetching;
     }
     if f.listed && (!f.in_library || !f.available) {
         return if !f.in_library && f.cannot_fetch {
@@ -1262,6 +1271,20 @@ async fn read_library(
             *next_try = Some(next_try.map_or(at, |earlier| earlier.min(at)));
         }
     }
+    // The titles with a pick on its way (decision 22 of the releases design): recorded, and
+    // neither swapped in nor failed. A read that fails marks none, and the title's page says
+    // nothing of a pick then either.
+    let picking: HashSet<TitleKey> = match store.try_pick_requests().await {
+        Ok(requests) => requests
+            .into_iter()
+            .filter(|r| !matches!(r.state, crate::picking::PickState::Failed { .. }))
+            .map(|r| (media_type_of(r.scope.title.kind), r.scope.title.tmdb_id))
+            .collect(),
+        Err(e) => {
+            warn!("The library could not read the pick requests: {e}");
+            HashSet::new()
+        }
+    };
     // The episodes the episode monitor last planned to fetch for each show.
     let plans = store.all_episode_plans().await;
     let infos = store.load_all_infos().await;
@@ -1386,6 +1409,7 @@ async fn read_library(
             looks_again_on: next_try
                 .filter(|at| key.0 == MediaType::Movie && on_a_later_day(*at, now)),
             cannot_fetch,
+            pick_on_its_way: picking.contains(&key),
         };
         // A listed show's episodes in a state, from its stored plan, the misses on its episodes'
         // slots and the episodes each copy supplies, as the library's tree places its files. A
@@ -1887,6 +1911,41 @@ mod tests {
         })
     }
 
+    /// Decision 22 of the releases design: a title the library holds whose pick is on its way
+    /// reads "Fetching", listed or not, where it would read "Listed" or "Kept"; a title it holds no
+    /// copy of keeps its own state, and a leaving title stays "Leaving".
+    #[test]
+    fn a_held_title_whose_pick_is_on_its_way_is_fetching() {
+        let facts = |listed: bool, in_library: bool, leaving_since: Option<u64>| TitleFacts {
+            listed,
+            kept: listed,
+            in_library,
+            available: in_library,
+            leaving_since,
+            stays_with: None,
+            in_an_unsplit_set: false,
+            missed: false,
+            looks_again_on: None,
+            cannot_fetch: false,
+            pick_on_its_way: true,
+        };
+        let with = |f: TitleFacts| status_of(&f, 604_800);
+        assert_eq!(with(facts(true, true, None)), CardStatus::Fetching);
+        assert_eq!(with(facts(false, true, None)), CardStatus::Fetching);
+        assert_eq!(with(facts(true, false, None)), CardStatus::Waiting);
+        assert_eq!(
+            with(facts(false, true, Some(100))),
+            CardStatus::Leaving { on: 100 + 604_800 }
+        );
+        assert_eq!(
+            with(TitleFacts {
+                pick_on_its_way: false,
+                ..facts(true, true, None)
+            }),
+            CardStatus::Kept
+        );
+    }
+
     #[test]
     fn status_precedence() {
         let base = || TitleFacts {
@@ -1900,6 +1959,7 @@ mod tests {
             missed: false,
             looks_again_on: None,
             cannot_fetch: false,
+            pick_on_its_way: false,
         };
         let with = |f: TitleFacts| status_of(&f, 604_800);
         // Rule 57: a set that keeps a title on no list says so in place of "Leaving".

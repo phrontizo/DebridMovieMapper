@@ -1562,6 +1562,52 @@ mod tests {
         assert!(!crate::ui::APP_CSS.contains("accent-color"));
     }
 
+    /// A radio button, which the form of a mark as bad draws for each reason, is drawn by the
+    /// stylesheet as a tick's box is: unchosen, a control's edge on the page's colour; chosen, an
+    /// edge of ink round a dot of ink; a circle as large as a tick's box; and under forced colours
+    /// the browser's own comes back.
+    #[test]
+    fn a_chosen_radio_button_is_ink() {
+        let rules = css_rules(crate::ui::APP_CSS);
+        let radio = css_rule(&rules, r#"input[type="radio"]"#);
+        for part in [
+            ("appearance", "none"),
+            ("width", "0.8125rem"),
+            ("height", "0.8125rem"),
+            ("border", "1px solid var(--border-control)"),
+            ("border-radius", "50%"),
+            ("background", "var(--bg)"),
+            ("flex-shrink", "0"),
+        ] {
+            assert!(
+                radio.declarations().contains(&part),
+                "{part:?}: {}",
+                radio.body
+            );
+        }
+        assert_eq!(
+            css_rule(&rules, r#"input[type="radio"]:checked"#).declarations(),
+            [("border-color", "var(--text)")]
+        );
+        let dot = css_rule(&rules, r#"input[type="radio"]:checked::before"#);
+        for part in [
+            ("content", r#""""#),
+            ("border-radius", "50%"),
+            ("background", "var(--text)"),
+        ] {
+            assert!(dot.declarations().contains(&part), "{part:?}: {}", dot.body);
+        }
+        let forced: Vec<&CssRule> = rules
+            .iter()
+            .filter(|r| {
+                r.at == "@media (forced-colors: active)"
+                    && r.selector_list() == r#"input[type="radio"]"#
+            })
+            .collect();
+        assert_eq!(forced.len(), 1);
+        assert_eq!(forced[0].declarations(), [("appearance", "auto")]);
+    }
+
     /// Finding 41 of the follow-up: on the Settings page after a move has finished, the form of
     /// "Dismiss" keeps from the box below it the space a section keeps from what follows it.
     #[test]
@@ -1769,14 +1815,18 @@ mod tests {
     #[test]
     fn a_controls_edge_has_a_token_of_its_own() {
         // Finding 35 and 36 of the follow-up: a tick's box, which the stylesheet draws, and the
-        // bar's "Menu" take a control's edge too.
+        // bar's "Menu" take a control's edge too, and so do the box of a number, the season and
+        // episode of a show's releases, the "How it scored" that opens under a release, and the
+        // radio buttons of a mark as bad.
         assert_eq!(
             using("--border-control"),
             set(&[
-                r#"input[type="text"], input[type="password"], input[type="search"], select"#,
+                r#"input[type="text"], input[type="password"], input[type="search"], input[type="number"], select"#,
                 r#"input[type="checkbox"]"#,
+                r#"input[type="radio"]"#,
                 "button",
                 ".bar summary",
+                ".releases summary",
                 ".view-switch button",
                 ".pill",
             ])
@@ -1838,7 +1888,8 @@ mod tests {
     }
 
     /// Finding 20: three corner radii, 4 pixels for a mark, 6 for a control and 8 for a box, a
-    /// card and a poster; a full pill only for a filter, and a circle only for a person's initial.
+    /// card and a poster; a full pill only for a filter, and a circle only for a person's initial
+    /// and for a radio button and its dot, which every device draws round.
     #[test]
     fn the_stylesheet_has_three_radii_a_pill_and_a_circle() {
         let light = tokens(false);
@@ -1872,7 +1923,16 @@ mod tests {
                     assert_eq!(rule.selectors, ".pill");
                 }
                 if value.contains("50%") {
-                    assert_eq!(rule.selectors, ".initial");
+                    assert!(
+                        [
+                            ".initial",
+                            r#"input[type="radio"]"#,
+                            r#"input[type="radio"]:checked::before"#,
+                        ]
+                        .contains(&rule.selectors.as_str()),
+                        "{}",
+                        rule.selectors
+                    );
                 }
             }
         }
@@ -1996,14 +2056,16 @@ mod tests {
 
     /// What can be pressed, as the stylesheet lists it for its least height: a button, a text box,
     /// a select, a navigation link, a filter, the label of a tick in a table or among a setting's
-    /// fields, and each link that stands alone, outside a sentence.
+    /// fields, the label of a radio button, each link that stands alone, outside a sentence, and
+    /// the "How it scored" that opens under a release.
     /// A card's name is not among them: its poster, a link to the same page and far larger, is the
     /// target that opens the title (round 1 of task 10, C-M1).
     const PRESSED: &str = "button, input[type=\"text\"], input[type=\"password\"], \
-        input[type=\"search\"], select, .bar nav a, .bar summary, .pill, label.cell, \
-        .setting-fields label.check, footer a, table.list td > a, .actions > a, \
+        input[type=\"search\"], input[type=\"number\"], select, .bar nav a, .bar summary, .pill, \
+        label.cell, label.choice, .setting-fields label.check, footer a, table.list td > a, \
+        .actions > a, \
         p.alone > a, .picks li > a, .holds li > a, .availability > a, .trailer > a, \
-        .about-page section > a";
+        .about-page section > a, .releases summary";
 
     /// The screens that take the larger targets: a narrow one, or one pressed with a finger.
     const THUMB: &str = "@media (pointer: coarse), (max-width: 40rem)";

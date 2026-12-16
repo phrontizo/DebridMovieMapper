@@ -4,6 +4,7 @@ pub(crate) mod about;
 pub(crate) mod copy;
 pub(crate) mod finished;
 pub(crate) mod library;
+mod releases;
 pub(crate) mod search;
 pub(crate) mod settings;
 pub(crate) mod setup;
@@ -36,6 +37,13 @@ pub(crate) const HOME: &str = "/ui/watchlist";
 /// place it reserved in the client's pacing, and the client's own tries and the background jobs
 /// are not bounded.
 pub(crate) const TMDB_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// The longest a title's release list may take as a whole: its reads of TMDB, the search and the
+/// season counts. The page reads its title from TMDB within [`TMDB_WAIT`] before the list starts,
+/// so the two together stay inside the minute after which `app.js` puts a waiting button back. A
+/// search dropped at the bound keeps the place it reserved in the scraper's limiter, so a second
+/// search, sent once the button is back, waits behind it there.
+pub(crate) const LIST_WAIT: std::time::Duration = std::time::Duration::from_secs(40);
 
 /// The link to [`HOME`] that a page which leads nowhere else ends with.
 pub(crate) fn home_link() -> Markup {

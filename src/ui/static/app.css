@@ -336,6 +336,7 @@ select {
 input[type="text"],
 input[type="password"],
 input[type="search"],
+input[type="number"],
 select {
   width: 100%;
   padding: var(--space-2) var(--space-2);
@@ -355,18 +356,21 @@ a:focus-visible {
 
 /* What can be pressed is at least 32 pixels high with a mouse, and 44 on a narrow screen or under
    a finger: a button, a text box, a select, a navigation link, the bar's "Menu", a filter, the
-   label of a tick, and a link that stands alone, outside a sentence. The size comes from this least
-   height and from padding, never from larger text. A card's name is the one link left out: its
-   poster, a link to the same page and far larger, is the target that opens the title. */
+   label of a tick or of a radio button, and a link that stands alone, outside a sentence. The size
+   comes from this least height and from padding, never from larger text. A card's name is the one
+   link left out: its poster, a link to the same page and far larger, is the target that opens the
+   title. */
 button,
 input[type="text"],
 input[type="password"],
 input[type="search"],
+input[type="number"],
 select,
 .bar nav a,
 .bar summary,
 .pill,
 label.cell,
+label.choice,
 .setting-fields label.check,
 footer a,
 table.list td > a,
@@ -376,7 +380,8 @@ p.alone > a,
 .holds li > a,
 .availability > a,
 .trailer > a,
-.about-page section > a {
+.about-page section > a,
+.releases summary {
   min-height: var(--target-mouse);
 }
 
@@ -385,11 +390,13 @@ p.alone > a,
   input[type="text"],
   input[type="password"],
   input[type="search"],
+  input[type="number"],
   select,
   .bar nav a,
   .bar summary,
   .pill,
   label.cell,
+  label.choice,
   .setting-fields label.check,
   footer a,
   table.list td > a,
@@ -399,7 +406,8 @@ p.alone > a,
   .holds li > a,
   .availability > a,
   .trailer > a,
-  .about-page section > a {
+  .about-page section > a,
+  .releases summary {
     min-height: var(--target-thumb);
   }
 }
@@ -467,6 +475,36 @@ input[type="checkbox"]:disabled:checked {
   background: var(--text-dim);
 }
 
+/* A radio button is drawn here too, so that its edge is the control's edge in every engine, as a
+   tick's box is: unchosen, a control's edge on the page's colour; chosen, an edge of ink round a
+   dot of ink. It is a circle, the shape every device gives a choice of one of several, and as
+   large as a tick's box. */
+input[type="radio"] {
+  appearance: none;
+  display: inline-grid;
+  place-content: center;
+  flex-shrink: 0;
+  width: 0.8125rem;
+  height: 0.8125rem;
+  margin: 0;
+  border: 1px solid var(--border-control);
+  border-radius: 50%;
+  background: var(--bg);
+  cursor: pointer;
+}
+
+input[type="radio"]:checked {
+  border-color: var(--text);
+}
+
+input[type="radio"]:checked::before {
+  content: "";
+  width: 0.4375rem;
+  height: 0.4375rem;
+  border-radius: 50%;
+  background: var(--text);
+}
+
 /* Under forced colours, as Windows' high contrast sets them, the browser's own box comes back in
    the system's colours. */
 @media (forced-colors: active) {
@@ -475,6 +513,17 @@ input[type="checkbox"]:disabled:checked {
   }
 
   input[type="checkbox"]:checked::before {
+    content: none;
+  }
+}
+
+/* And so does its own radio button. */
+@media (forced-colors: active) {
+  input[type="radio"] {
+    appearance: auto;
+  }
+
+  input[type="radio"]:checked::before {
     content: none;
   }
 }
@@ -1562,6 +1611,27 @@ code {
   color: var(--text-dim);
 }
 
+/* The reasons of a mark as bad: a radio button and its words on a line of their own, the whole
+   line the target. The group draws no frame: its question stands above it as its label. */
+fieldset.reasons {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+fieldset.reasons legend {
+  margin: 0 0 var(--space-1);
+  padding: 0;
+  font-size: var(--size-small);
+}
+
+label.choice {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
 /* The titles a search for the right one found, one link a line. */
 ul.picks {
   margin: var(--space-3) 0;
@@ -1611,4 +1681,96 @@ ul.picks {
   margin: var(--space-1) 0 0;
   color: var(--text-dim);
   font-size: var(--size-small);
+}
+
+/* An admin's box of a title's releases: the form that asks for the list, a show's two number
+   boxes narrow beside their labels, then the releases one block each, the name first and the
+   rest in smaller text under it, a rule between two. A release's name has no spaces to break at. */
+.releases form.ask {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.releases input[type="number"] {
+  width: 5rem;
+}
+
+ol.releases {
+  margin: var(--space-3) 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.box li.release,
+.turned-away li {
+  display: block;
+  padding: var(--space-2) 0;
+}
+
+.box li.release + li.release {
+  border-top: 1px solid var(--border);
+}
+
+.release p,
+.turned-away li p {
+  margin: 0;
+}
+
+.release .name,
+.turned-away .name {
+  overflow-wrap: anywhere;
+  font-size: var(--size-body);
+}
+
+/* A release a hard filter dropped is greyed: it can be read, and nothing on it can be pressed. */
+.release.filtered {
+  color: var(--text-dim);
+}
+
+/* A mark on a release states a fact, so it is drawn as a ribbon that states one is: the secondary
+   ink, a thin edge, the mark's corner. */
+.mark {
+  display: inline-block;
+  padding: 0 var(--space-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-mark);
+  color: var(--text-dim);
+  font-size: var(--size-mark);
+}
+
+.release .marks {
+  margin-top: var(--space-1);
+}
+
+/* "How it scored" opens under its release; it takes a plain button's edge, as the bar's "Menu"
+   does, so it reads as something to press and its edge reaches 3 to 1. */
+.releases summary {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-control);
+  background: var(--bg);
+  cursor: pointer;
+}
+
+/* How a release scored: each term's name and its points, the points right-aligned in one column. */
+.releases dl {
+  display: grid;
+  grid-template-columns: auto auto;
+  justify-content: start;
+  gap: 0 var(--space-4);
+  margin: 0 0 var(--space-2);
+}
+
+.releases dd {
+  margin: 0;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.release .actions {
+  margin: var(--space-1) 0 0;
 }

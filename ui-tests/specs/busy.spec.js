@@ -911,10 +911,17 @@ const WAITS = [
   ['GET', /^\/ui\/copy\/[0-9a-f]{16}\/change$/, (f) => f.labels.includes('Next'), 'Checking…'],
   ['POST', /^\/ui\/copy\/[0-9a-f]{16}\/change$/, null, 'Changing…'],
   ['POST', /^\/ui\/copy\/[0-9a-f]{16}\/undo$/, null, 'Removing…'],
+  // A mark of a copy as bad, which reads the lists and the records to say what DMM does next, and
+  // writes the mark.
+  ['POST', /^\/ui\/copy\/[0-9a-f]{16}\/bad$/, null, 'Marking…'],
   // A member's change of a title on her own list, the same three steps as a copy's change.
   ['GET', /^\/ui\/title\/[ms]\/\d+\/change$/, (f) => f.labels.includes('Search'), 'Searching…'],
   ['GET', /^\/ui\/title\/[ms]\/\d+\/change$/, (f) => f.labels.includes('Next'), 'Checking…'],
   ['POST', /^\/ui\/title\/[ms]\/\d+\/change$/, null, 'Changing…'],
+  // An admin's list of a title's releases, which reads TMDB and searches, and a pick, which reads
+  // the lists, the records and the corrections before it records anything.
+  ['GET', /^\/ui\/title\/[ms]\/\d+$/, null, 'Searching…'],
+  ['POST', /^\/ui\/title\/[ms]\/\d+\/pick$/, null, 'Picking…'],
   // Setup's watch-reading forms can rightly take minutes, and carry the mark (`data-busy-long`)
   // that keeps app.js from putting them back after its minute (the small fault under finding 6
   // of the follow-up).
@@ -933,13 +940,19 @@ const WAITS_ON_NOTHING = [
   ['POST', /^\/ui\/setup\/admin$/, (f) => !f.jellyfin, 'no Jellyfin account to read'],
   ['POST', /^\/ui\/setup\/users\/add$/, (f) => !f.jellyfin, 'no Jellyfin account to read'],
   ['POST', /^\/ui\/setup\/(back|users\/remove|users\/done|settings)$/, null, 'a change of the draft'],
+  ['POST', /^\/ui\/title\/[ms]\/\d+\/(never|allow)$/, null, 'a change of the releases turned away, in the store'],
 ];
 
 const listed = (list, form) =>
   list.filter(([method, path, when]) => method === form.method && path.test(form.action) && (!when || when(form)));
 
-/** A kind of form that waits: its method, its address with a user's id as `{id}`, and its words. */
-const waitingKind = (method, path, words) => `${method} ${path.replace(/[0-9a-f]{16}/, '{id}')}: ${words}`;
+/**
+ * A kind of form that waits: its method, its address with a user's id as `{id}`, and with a title's
+ * as `{id}` in the list of its releases and its pick, which every admin's title page draws, and its
+ * words.
+ */
+const waitingKind = (method, path, words) =>
+  `${method} ${path.replace(/[0-9a-f]{16}/, '{id}').replace(/^(\/ui\/title\/[ms]\/)\d+(\/pick)?$/, '$1{id}$2')}: ${words}`;
 
 /**
  * Every form of the page as the two lists know it: its method, its address, the words it carries,
@@ -959,7 +972,7 @@ function formKinds() {
 }
 
 /**
- * The twenty-one kinds of form that wait which the survey draws, by address: every one of [`WAITS`],
+ * The twenty-six kinds of form that wait which the survey draws, by address: every one of [`WAITS`],
  * setup's two that wait only with Jellyfin included, since the setup scenario has Jellyfin, but a
  * member's search and season and episode forms, since the survey shows only her confirming screen,
  * that of her film, the household's film 120.
@@ -982,7 +995,12 @@ const WAITING_SEEN = [
   'GET /ui/copy/{id}/change: Checking…',
   'POST /ui/copy/{id}/change: Changing…',
   'POST /ui/copy/{id}/undo: Removing…',
+  'POST /ui/copy/{id}/bad: Marking…',
   'POST /ui/title/m/120/change: Changing…',
+  'GET /ui/title/m/{id}: Searching…',
+  'GET /ui/title/s/{id}: Searching…',
+  'POST /ui/title/m/{id}/pick: Picking…',
+  'POST /ui/title/s/{id}/pick: Picking…',
   'POST /ui/setup/library: Saving…, long',
   'POST /ui/setup/finished: Saving…, long',
   'POST /ui/setup/confirm: Finishing setup…, long',

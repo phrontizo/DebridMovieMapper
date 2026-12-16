@@ -3,10 +3,12 @@
 // audit, and the small fault the follow-up files under it), an admin's
 // "Add to the list of" sits in one line with its button, and a poster whose address fails becomes
 // the plain block with the title's name. Finding 7's specs keep what the line said and carried.
+// An admin's page lists a title's releases on asking, and a pick says how far it has got; a
+// member's page has none of it.
 import { test, expect } from '@playwright/test';
 import { keep } from '../lib/measure.js';
 import { BROKEN_POSTER } from '../lib/pages.js';
-import { at, scenario, signIn } from '../lib/scenario.js';
+import { at, end, scenario, signIn, start } from '../lib/scenario.js';
 
 /** What the line of the availability box says and carries now. */
 const lineState = (line) =>
@@ -286,4 +288,100 @@ test('a film in a set DMM could not split says it stays, and why', async ({ page
   ]);
   const holds = page.locator('section').filter({ has: page.getByRole('heading', { name: 'What the library holds' }) });
   await expect(holds.getByRole('listitem')).toHaveText(['Film · 1080p BluRay · added directly']);
+});
+
+// Rules 1 to 9 of the releases design. James lists Zwart Hall, which the library holds in one of
+// the six releases the search finds; one of the others failed a check, and the admin turned
+// another away. Opening the page lists nothing; "Show the releases" lists them all, best
+// first, with the copy the library holds marked, the one that failed a check and the one turned
+// away saying so, and the camera recording and the release above the highest resolution greyed at
+// the end with the filter that dropped each and nothing to press. The page lands on the list,
+// which sits at its end, so the press shows what it did.
+test("an admin's page lists a film's releases on asking, with their marks, the filtered ones greyed", async ({ page, context }) => {
+  await signIn(context, s, 'admin');
+  const film = s.releases.film;
+  await page.goto(at(s, film.path));
+  await expect(page.locator('li.release')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Show the releases' }).click();
+  await expect(page).toHaveURL(/[?&]releases=1/);
+  await expect(page).toHaveURL(/#releases$/);
+  await expect(page.locator('section#releases h2')).toBeInViewport();
+  const lines = page.locator('li.release');
+  await expect(lines).toHaveCount(6);
+  await expect(page.locator('section.releases p.dim')).toHaveText('6 releases found, best first.');
+  const line = (name) => lines.filter({ has: page.locator('p.name', { hasText: new RegExp(`^${name.replaceAll('.', '\\.')}$`) }) });
+  await expect(line('Zwart.Hall.2015.1080p.BluRay.x264').locator('.mark')).toContainText(['In the library']);
+  await expect(line('Zwart.Hall.2015.1080p.BluRay.x265.HDR').locator('.mark')).toHaveText([/^Failed a check on .+: its sound is not in the language set$/]);
+  const turned = line('Zwart.Hall.2015.1080p.WEB.x264');
+  await expect(turned.locator('.mark')).toHaveText([/^Never fetched since .+: Poor picture$/]);
+  await expect(turned.getByRole('button')).toHaveText(['Allow again']);
+  await expect(line('Zwart.Hall.2015.1080p.WEB-DL.x265').getByRole('button')).toHaveText(['Pick this release', 'Never fetch this']);
+  // The filtered lines come last, greyed, each naming its filter, with no score and no button.
+  const filtered = page.locator('li.release.filtered');
+  await expect(filtered.locator('p.filter')).toHaveText(['A camera recording', 'Above the highest resolution (2160p)']);
+  await expect(filtered.getByRole('button')).toHaveCount(0);
+  await expect(lines.last()).toHaveClass(/filtered/);
+  // How a line scored opens under it, its rows ending with the score.
+  const held = line('Zwart.Hall.2015.1080p.BluRay.x264');
+  await held.getByText('How it scored').click();
+  await expect(held.locator('dl dt').first()).toHaveText('Ready now');
+  await expect(held.locator('dl dt').last()).toHaveText('Score');
+  // The releases DMM never fetches for the film, under the list.
+  const never = page.locator('section.turned-away');
+  await expect(never.getByRole('heading')).toHaveText('Releases DMM never fetches for this title');
+  await expect(never.getByRole('listitem')).toHaveCount(1);
+});
+
+// Rule 33 of the releases design: a member's page of the same film has no box of releases, even
+// when its address asks for the list, and no release's name.
+test("a member's page has no releases, even when its address asks for them", async ({ page, context }) => {
+  await signIn(context, s, 'member');
+  await page.goto(at(s, `${s.releases.film.path}?releases=1`));
+  await expect(page.getByRole('heading', { level: 1 })).toContainText(s.releases.film.name);
+  await expect(page.locator('section.releases')).toHaveCount(0);
+  await expect(page.locator('section.turned-away')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Show the releases' })).toHaveCount(0);
+  await expect(page.locator('body')).not.toContainText('Zwart.Hall');
+});
+
+// Decision 16 of the releases design: the list of an episode of Zwin Estuary says what each release
+// holds, the pack of its first season counting the six episodes TMDB lists, and the release of
+// several seasons says it cannot be picked and offers no pick.
+test("an episode's list says what each release holds", async ({ page, context }) => {
+  await signIn(context, s, 'admin');
+  await page.goto(at(s, s.releases.show.path));
+  await expect(page.getByLabel('Season')).toHaveValue('1');
+  await expect(page.getByLabel('Episode')).toHaveValue('1');
+  await page.getByLabel('Episode').fill('2');
+  await page.getByRole('button', { name: 'Show the releases' }).click();
+  await expect(page).toHaveURL(/[?&]episode=2/);
+  const facts = page.locator('li.release p.facts');
+  await expect(facts).toHaveCount(3);
+  const said = await facts.allTextContents();
+  expect(said.some((t) => t.startsWith('This episode · 1080p'))).toBe(true);
+  expect(said.some((t) => t.startsWith('Season 1, all 6 episodes · 1080p'))).toBe(true);
+  const several = page.locator('li.release').filter({ hasText: 'Seasons 1 to 3' });
+  await expect(several.locator('p.hint')).toHaveText('This release holds several seasons, so it cannot be picked.');
+  await expect(several.getByRole('button')).toHaveText(['Never fetch this']);
+});
+
+// Rules 10 and 21 and decision 22 of the releases design: a pick leads back to the title, which
+// says DMM fetches it and how far it has got; the household's Zwolle Point, whose pick is being
+// fetched, says so on its copy's line, and the ribbon of each page reads "Fetching".
+test("a pick leads back to the title, which says how far it has got", async ({ page, context }) => {
+  const h = await start('household');
+  await signIn(context, h, 'admin');
+  await page.goto(at(h, `${h.releases.film.path}?releases=1`));
+  const line = page.locator('li.release').filter({ has: page.locator('p.name', { hasText: /^Zwart\.Hall\.2015\.1080p\.WEB-DL\.x265$/ }) });
+  await line.getByRole('button', { name: 'Pick this release' }).click();
+  await expect(page).toHaveURL(/[?&]did=picked/);
+  await expect(page.getByRole('status')).toHaveText('DMM fetches the release you picked. This page says how far it has got.');
+  const holds = page.locator('section.holds');
+  await expect(holds.getByRole('listitem')).toContainText(['Picked: waiting to be fetched']);
+  await expect(page.locator('.title-page .poster .ribbon')).toHaveText('Fetching');
+
+  await page.goto(at(h, h.releases.picked.path));
+  await expect(page.locator('section.holds').getByRole('listitem')).toContainText(['Film · 1080p BluRay · Picked: being fetched (42%)']);
+  await expect(page.locator('.title-page .poster .ribbon')).toHaveText('Fetching');
+  await end(h);
 });

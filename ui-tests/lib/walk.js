@@ -80,9 +80,10 @@ export function controlsOf(selector) {
 
 /**
  * Fill the form of `button` as a person sending it would: each empty text box that `plan` names
- * gets the words the plan gives it, and each select that must have a choice and has none gets its
- * first. Returns the names of the fields typed in and chosen, the names of the empty fields the
- * form requires that the plan does not name, and whether the form would be sent.
+ * gets the words the plan gives it, and each select, and each group of radio buttons, that must
+ * have a choice and has none gets its first. Returns the names of the fields typed in and chosen,
+ * the names of the empty fields the form requires that the plan does not name, and whether the
+ * form would be sent.
  */
 export function fillForm(button, plan) {
   const form = button.form;
@@ -92,6 +93,14 @@ export function fillForm(button, plan) {
   const notText = ['hidden', 'checkbox', 'radio', 'submit', 'image', 'button', 'reset', 'file'];
   for (const field of form.elements) {
     if (field.disabled || !field.name) continue;
+    if (field.type === 'radio') {
+      const group = [...form.elements].filter((f) => f.type === 'radio' && f.name === field.name && !f.disabled);
+      if (field.required && group[0] === field && !group.some((f) => f.checked)) {
+        field.checked = true;
+        chose.push(field.name);
+      }
+      continue;
+    }
     if (field.tagName === 'SELECT') {
       if (!field.value && field.required) {
         const option = [...field.options].find((o) => o.value);
@@ -122,8 +131,9 @@ export function fillForm(button, plan) {
  * titles setup's library step leaves on no list, the view of each title list and the view switch's
  * pressed button, the lines of the availability box, how many cards there are and their ids, how
  * many titles a search for a copy's right title found, the
- * card the address's fragment lands on and the card after it, a dim line, and whether the bar's
- * "Menu" is open and how many of the controls it holds cannot be seen.
+ * card the address's fragment lands on and the card after it, a dim line, whether the bar's
+ * "Menu" is open and how many of the controls it holds cannot be seen, and what the box of a
+ * title's releases says of its search.
  */
 export function pageSays() {
   const text = (el) => (el ? el.textContent.replace(/\s+/g, ' ').trim() : null);
@@ -178,6 +188,9 @@ export function pageSays() {
       };
     })(),
     dim: text(document.querySelector('main p.dim')),
+    // What the box of a title's releases says of its search: how many it found, or why it could
+    // not search.
+    releases: text(document.querySelector('section.releases p.dim, section.releases p.problem')),
   };
 }
 

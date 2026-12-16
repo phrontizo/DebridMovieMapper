@@ -9,18 +9,26 @@
 //! does and confirms it, which posts to the same address; `…/undo` confirms and makes the removal
 //! of a correction. Each confirming form carries the fingerprint of the plan it was drawn from
 //! (`correcting::Plan::fingerprint`), and a change answers 303 to the copy's page with a notice.
+//!
+//! `…/bad` marks the copy as bad, or with `file` one file of it placed on episodes (rules 22 to 26
+//! of the releases design, `docs/superpowers/specs/2026-12-15-releases-behind-a-title-design.md`):
+//! it asks why, then turns the release away for everything it holds, or for those episodes, and
+//! leaves the rest to the jobs that read the `turned_away` table. The copy keeps every slot it
+//! fills until a replacement passes (rule 25).
 
 use super::steps::{Confirm, Steps, Words};
 use super::{form_error, home_link, message, not_found};
 use crate::correcting::{self, Plan, Refused, Subject, Target};
 use crate::corrections::{by_listed_path, Correction};
+use crate::fetch_pacing::FetchMiss;
 use crate::rd_client::TorrentInfo;
 use crate::scraper::MediaKind;
-use crate::store::Store;
+use crate::store::{episode_slot, Store};
 use crate::tasks::media_type_of;
 use crate::titles::TitleRecord;
 use crate::torrents::{FileRecord, Files, HeldTitle, Origin, Placement, TitleRef, TorrentRecord};
-use crate::ui::html::{layout, Nav, Notice};
+use crate::turned_away::{Reason, Scope, TurnedAwayRow, FORM_REASONS};
+use crate::ui::html::{layout, title_path, Nav, Notice};
 use crate::ui::http::{
     page, read_form, redirect, title_of_value, title_value, Form, MAX_FORM_BYTES,
 };
@@ -32,8 +40,8 @@ use crate::watchlist::ListChange;
 use dav_server::body::Body;
 use hyper::{Method, Request, Response, StatusCode};
 use maud::{html, Markup};
-use std::collections::{BTreeMap, HashMap};
-use tracing::warn;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use tracing::{info, warn};
 
 const COPY: &str = "/ui/copy/";
 
@@ -47,8 +55,29 @@ const REMOVING: &str = "Removing…";
 /// The way back from every screen of a change, which changes nothing.
 const BACK: &str = "Back to the copy";
 
+/// What the button of a mark as bad says while the mark is saved (decision 23).
+const MARKING: &str = "Marking…";
+
+/// What DMM does once a copy, or a file of it, is marked as bad (decision 23): it fetches a
+/// replacement for what the mark leaves without one (rule 24), and nothing for a title nobody
+/// lists (rule 32), or before setup is finished (rule 34). For an episode it fetches only what the
+/// episode monitor fetches: never a special, and not an episode every lister has watched unless
+/// one of them keeps the show forever.
+const FETCHES_A_REPLACEMENT: &str =
+    "DMM fetches a replacement and keeps this copy until one passes its checks.";
+const NOBODY_LISTS_IT: &str = "Nothing is fetched, since nobody lists it.";
+const NOT_UNTIL_SETUP: &str = "Nothing is fetched until setup is finished.";
+const NO_SPECIALS: &str = "Nothing is fetched, since DMM does not fetch specials.";
+const ALL_WATCHED: &str = "Nothing is fetched, since everyone who lists the show has watched it.";
+
+/// What a mark says once a search for what it left without a copy missed (rule 26, decision 13).
+const NOTHING_ELSE_FOUND: &str = "Nothing else was found.";
+
+/// The `did` of the page a mark as bad leads back to.
+const DID_BAD: &str = "bad";
+
 /// Whether `path` is a copy's page or one of its addresses: `/ui/copy/` and one more segment,
-/// alone or followed by `/change` or `/undo`. Whether a copy has that id is for [`handle`].
+/// alone or followed by `/change`, `/undo` or `/bad`. Whether a copy has that id is for [`handle`].
 pub(crate) fn is_copy_path(path: &str) -> bool {
     route(path).is_some()
 }
@@ -69,6 +98,7 @@ enum Step {
     Page,
     Change,
     Undo,
+    Bad,
 }
 
 /// The id and the screen `path` names.
@@ -78,6 +108,7 @@ fn route(path: &str) -> Option<(&str, Step)> {
         None => (rest, Step::Page),
         Some((id, "change")) => (id, Step::Change),
         Some((id, "undo")) => (id, Step::Undo),
+        Some((id, "bad")) => (id, Step::Bad),
         Some(_) => return None,
     };
     (!id.is_empty()).then_some((id, step))
@@ -132,11 +163,16 @@ where
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     if ctx.user.role != Role::Admin {
+        // A mark as bad changes nothing about what a copy is, so its address says so.
+        let why = match route(req.uri().path()) {
+            Some((_, Step::Bad)) => "Only an admin can change a copy or mark it as bad. ",
+            _ => "Only an admin can change what a copy is. ",
+        };
         return message(
             StatusCode::FORBIDDEN,
             Some(&ctx.user),
             "Admins only",
-            html! { "Only an admin can change what a copy is. " (home_link()) },
+            html! { (why) (home_link()) },
         );
     }
     let path = req.uri().path().to_string();
@@ -168,6 +204,8 @@ where
         (Method::POST, Step::Change) => make_change(&ctx, &copy, &form).await,
         (Method::GET, Step::Undo) => undo_screen(&ctx, &copy, &form).await,
         (Method::POST, Step::Undo) => remove_correction(&ctx, &copy, &form).await,
+        (Method::GET, Step::Bad) => bad_screen(&ctx, &copy, &form).await,
+        (Method::POST, Step::Bad) => mark_bad(&ctx, &copy, &form).await,
         _ => not_found(Some(&ctx.user)),
     }
 }
@@ -255,7 +293,7 @@ pub(super) fn code((season, episode): (u32, u32)) -> String {
 }
 
 /// Episodes as a phrase: "S01E02", "S01E02 to S01E04" for a run of one season, else each code.
-fn codes(episodes: &[(u32, u32)]) -> String {
+pub(super) fn codes(episodes: &[(u32, u32)]) -> String {
     let mut sorted = episodes.to_vec();
     sorted.sort_unstable();
     sorted.dedup();
@@ -430,7 +468,7 @@ fn becoming(placements: &[&Placement], name: &dyn Fn(TitleRef) -> String) -> Str
 }
 
 /// A size as the pages write one: "8 GB", "2.5 GB", "50 MB", "4 KB".
-fn size_text(bytes: u64) -> String {
+pub(super) fn size_text(bytes: u64) -> String {
     const UNITS: [(u64, &str); 3] = [(1_000_000_000, "GB"), (1_000_000, "MB"), (1_000, "KB")];
     for (unit, name) in UNITS {
         if bytes >= unit {
@@ -1056,6 +1094,16 @@ async fn copy_page(ctx: &Ctx, copy: &Held, form: &Form) -> Response<Body> {
         })
         .collect();
     let release = release_name(copy);
+    let marks = Marks::read(&ctx.app.store, &copy.hash).await;
+    let (notice, onward) = match notice {
+        Some(notice) => (Some(notice), None),
+        None => match bad_notice(ctx, copy, form, &marks).await {
+            Some((notice, onward)) => (Some(notice), onward),
+            None => (None, None),
+        },
+    };
+    let bad = format!("{}/bad", copy_path(&copy.hash));
+    let whole_mark = marks.whole();
     page(
         StatusCode::OK,
         layout(
@@ -1068,9 +1116,21 @@ async fn copy_page(ctx: &Ctx, copy: &Held, form: &Form) -> Response<Body> {
                     @if let Some(notice) = &notice {
                         (notice)
                     }
+                    @if let Some((href, words)) = &onward {
+                        p.alone { a href=(href) { (words) } }
+                    }
                     p.facts { (arrival(&copy.record, &names)) " " (count) }
                     @if let Err(refused) = state {
                         p.problem { (refusal_unsent(refused)) }
+                    }
+                    @if marks.rows.is_none() {
+                        p.problem { "Whether this copy is marked as bad could not be read." }
+                    } @else if marks.unreadable {
+                        p.marked { "DMM never fetches this release again: why could not be read." }
+                    } @else if let Some(row) = whole_mark {
+                        p.marked { (marks.line(row)) }
+                    } @else {
+                        div.actions { a href=(bad) { "Mark as bad" } }
                     }
                     @if !titles.is_empty() {
                         section.box.held {
@@ -1112,16 +1172,29 @@ async fn copy_page(ctx: &Ctx, copy: &Held, form: &Form) -> Response<Body> {
                                                 "Before: " (what(&c.was, &name)) "."
                                             }
                                         }
-                                        @if can_change && is_video_file(&file.path) {
+                                        @let episodes = episode_marks(&marks, file);
+                                        @for row in episodes.iter().filter_map(|(_, row)| *row) {
+                                            p.marked { (marks.line(row)) }
+                                        }
+                                        // An episode file offers its own mark while one of its
+                                        // episodes is not turned away yet, and the copy is not.
+                                        @let markable = marks.markable() && is_video_file(&file.path)
+                                            && episodes.iter().any(|(_, row)| row.is_none());
+                                        @if (can_change && is_video_file(&file.path)) || markable {
                                             div.actions {
-                                                a href=(format!("{base}?file={index}")) { "Change" }
-                                                // A file shown as nothing already has nothing to
-                                                // become.
-                                                @if file.placement != (Placement::Nothing { beside: None }) {
-                                                    a href=(format!("{base}?file={index}&to=none")) { "Not a film or an episode" }
+                                                @if can_change && is_video_file(&file.path) {
+                                                    a href=(format!("{base}?file={index}")) { "Change" }
+                                                    // A file shown as nothing already has nothing
+                                                    // to become.
+                                                    @if file.placement != (Placement::Nothing { beside: None }) {
+                                                        a href=(format!("{base}?file={index}&to=none")) { "Not a film or an episode" }
+                                                    }
+                                                    @if row.correction.is_some() {
+                                                        a href=(format!("{undo}?file={index}")) { "Remove this correction" }
+                                                    }
                                                 }
-                                                @if row.correction.is_some() {
-                                                    a href=(format!("{undo}?file={index}")) { "Remove this correction" }
+                                                @if markable {
+                                                    a href=(format!("{bad}?file={index}")) { "Mark this episode as bad" }
                                                 }
                                             }
                                         }
@@ -1139,6 +1212,574 @@ async fn copy_page(ctx: &Ctx, copy: &Held, form: &Form) -> Response<Body> {
             },
         ),
     )
+}
+
+// ── mark as bad ──────────────────────────────────────────────────────────────
+
+/// The marks as bad of one copy, as its page reads them (rules 22, 26 and 31).
+struct Marks {
+    /// The copy's rows in `turned_away`; `None` when the table could not be read.
+    rows: Option<Vec<TurnedAwayRow>>,
+    /// Whether a row of the copy does not decode, which turns it away for everything.
+    unreadable: bool,
+    /// The `selection` slots the copy fills.
+    filled: HashSet<String>,
+    /// The fetch misses, by slot.
+    misses: HashMap<String, FetchMiss>,
+}
+
+impl Marks {
+    /// The marks of the copy `hash`. A read of the slots that fails is logged and reads as none
+    /// filled, so no mark says that nothing else was found.
+    async fn read(store: &Store, hash: &str) -> Marks {
+        let (rows, unreadable) = match store.try_turned_away().await {
+            Ok(turned) => (
+                Some(turned.of(hash).to_vec()),
+                turned.unreadable.contains(hash),
+            ),
+            Err(e) => {
+                warn!(
+                    "A copy's page could not read the turned-away releases for {}: {e}",
+                    short(hash)
+                );
+                (None, false)
+            }
+        };
+        let filled = match store.try_all_selection().await {
+            Ok(selection) => selection
+                .into_iter()
+                .filter(|(_, entry)| entry.hash.eq_ignore_ascii_case(hash))
+                .map(|(slot, _)| slot)
+                .collect(),
+            Err(e) => {
+                warn!(
+                    "A copy's page could not read the slots of {}: {e}",
+                    short(hash)
+                );
+                HashSet::new()
+            }
+        };
+        Marks {
+            rows,
+            unreadable,
+            filled,
+            misses: store.all_fetch_misses().await,
+        }
+    }
+
+    /// Whether the copy may be marked as bad, whole or a file of it: its marks were read and it is
+    /// not turned away for everything.
+    fn markable(&self) -> bool {
+        self.rows.is_some() && !self.unreadable && self.whole().is_none()
+    }
+
+    /// The row that turns the copy away for everything.
+    fn whole(&self) -> Option<&TurnedAwayRow> {
+        self.rows
+            .as_deref()?
+            .iter()
+            .find(|row| row.scope == Scope::Everything)
+    }
+
+    /// The row that turns the copy away for the episode `(season, episode)` of the show `show`.
+    fn of_episode(&self, show: u64, (season, episode): (u32, u32)) -> Option<&TurnedAwayRow> {
+        let scope = Scope::Episode {
+            show,
+            season,
+            episode,
+        };
+        self.rows.as_deref()?.iter().find(|row| row.scope == scope)
+    }
+
+    /// Whether a search for a slot the copy still fills, and that `row` turns it away from, missed
+    /// at or after the mark (decision 13): nothing else was found.
+    fn nothing_else_found(&self, row: &TurnedAwayRow) -> bool {
+        let missed_since = |slot: &String| {
+            self.misses
+                .get(slot)
+                .is_some_and(|miss| !miss.no_imdb_id && miss.last_at >= row.at)
+        };
+        match row.scope {
+            Scope::Everything => self.filled.iter().any(missed_since),
+            Scope::Episode {
+                show,
+                season,
+                episode,
+            } => {
+                let slot = episode_slot(show, season, episode);
+                self.filled.contains(&slot) && missed_since(&slot)
+            }
+        }
+    }
+
+    /// The line of `row`: who marked what as bad, when and why, and that nothing else was found
+    /// when that is so. "Marked as bad by Ada on 3 Dec: Poor sound.", or for an episode "S02E03
+    /// marked as bad by Ada on 3 Dec: Wrong language.". A release turned away with "Never fetch
+    /// this" was not marked as bad, and reads as the title page's mark words it: "Never fetched
+    /// since 3 Dec, by Ada.", or "S02E03 never fetched since 3 Dec, by Ada.".
+    fn line(&self, row: &TurnedAwayRow) -> String {
+        let episode = match row.scope {
+            Scope::Everything => None,
+            Scope::Episode {
+                season, episode, ..
+            } => Some(code((season, episode))),
+        };
+        let mut line = if row.reason == Reason::TurnedAway {
+            let what = match episode {
+                None => "Never fetched".to_string(),
+                Some(code) => format!("{code} never fetched"),
+            };
+            format!("{what} since {}, by {}.", short_date(row.at), row.by_name)
+        } else {
+            let what = match episode {
+                None => "Marked as bad".to_string(),
+                Some(code) => format!("{code} marked as bad"),
+            };
+            format!(
+                "{what} by {} on {}: {}.",
+                row.by_name,
+                short_date(row.at),
+                row.reason.words()
+            )
+        };
+        if self.nothing_else_found(row) {
+            line.push(' ');
+            line.push_str(NOTHING_ELSE_FOUND);
+        }
+        line
+    }
+}
+
+/// Each episode `file` is placed on, with the row that turns the copy away for it; none for a file
+/// placed on no episode.
+fn episode_marks<'a>(
+    marks: &'a Marks,
+    file: &FileRecord,
+) -> Vec<((u32, u32), Option<&'a TurnedAwayRow>)> {
+    match &file.placement {
+        Placement::Episodes { tmdb_id, episodes } => episodes
+            .iter()
+            .map(|&episode| (episode, marks.of_episode(*tmdb_id, episode)))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// What a mark as bad is of: the whole copy, or the file at `index` among the record's files, a
+/// video file placed on `episodes` of the show `show`.
+enum Marked {
+    Whole,
+    Episodes {
+        index: usize,
+        show: u64,
+        episodes: Vec<(u32, u32)>,
+    },
+}
+
+impl Marked {
+    /// What the address or the form names: with no `file`, the whole copy; with one, the copy's
+    /// video file at that index when it is placed on episodes. `None` for any other `file`.
+    fn of(copy: &Held, form: &Form) -> Option<Marked> {
+        let Some(index) = form.get("file") else {
+            return Some(Marked::Whole);
+        };
+        let index: usize = index.parse().ok()?;
+        let Files::Read(files) = &copy.record.files else {
+            return None;
+        };
+        let file = files.get(index).filter(|f| is_video_file(&f.path))?;
+        match &file.placement {
+            Placement::Episodes { tmdb_id, episodes } => Some(Marked::Episodes {
+                index,
+                show: *tmdb_id,
+                episodes: episodes.clone(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// The titles a mark of this leaves without the copy: every title the copy holds, or the show.
+    fn titles(&self, copy: &Held) -> Vec<(MediaType, u64)> {
+        match self {
+            Marked::Whole => copy.record.title_keys(),
+            Marked::Episodes { show, .. } => vec![(MediaType::Show, *show)],
+        }
+    }
+
+    /// The address of the copy's page after this was marked.
+    fn back(&self, copy: &Held) -> String {
+        match self {
+            Marked::Whole => format!("{}?did={DID_BAD}", copy_path(&copy.hash)),
+            Marked::Episodes { index, .. } => {
+                format!("{}?did={DID_BAD}&file={index}", copy_path(&copy.hash))
+            }
+        }
+    }
+}
+
+/// What DMM does once `marked` is marked as bad (rules 24, 32 and 34): nothing before setup is
+/// finished, nothing when DMM fetches for none of the titles the mark leaves without the copy, and
+/// otherwise a replacement. `None` when the lists or the records could not be read, and the page
+/// then says nothing of it.
+async fn next_after_mark(ctx: &Ctx, copy: &Held, marked: &Marked) -> Option<&'static str> {
+    let episodes = match marked {
+        Marked::Whole => None,
+        Marked::Episodes { show, episodes, .. } => Some((*show, episodes.as_slice())),
+    };
+    next_after_turning_away(ctx, &copy.hash, &marked.titles(copy), episodes).await
+}
+
+/// What DMM does once the release `hash` the library holds is turned away for everything, for
+/// the titles `titles` it holds: the words [`next_after_mark`] gives a mark of the whole copy, so a
+/// title's page says what the copy's page says (minor 6 of the releases plan's pages review).
+pub(super) async fn next_after_never(
+    ctx: &Ctx,
+    hash: &str,
+    titles: &[(MediaType, u64)],
+) -> Option<&'static str> {
+    next_after_turning_away(ctx, hash, titles, None).await
+}
+
+/// What DMM does once the release `hash` is turned away from `titles`, or from `episodes` of a
+/// show when they are given ([`next_after_mark`]).
+async fn next_after_turning_away(
+    ctx: &Ctx,
+    hash: &str,
+    titles: &[(MediaType, u64)],
+    episodes: Option<(u64, &[(u32, u32)])>,
+) -> Option<&'static str> {
+    let store = &ctx.app.store;
+    if store.setup_finished_at().await.is_none() {
+        return Some(NOT_UNTIL_SETUP);
+    }
+    let lists = match store.list_snapshot().await {
+        Ok(lists) => lists,
+        Err(e) => {
+            warn!(
+                "A copy's mark as bad could not read the lists for {}: {e}",
+                short(hash)
+            );
+            return None;
+        }
+    };
+    let records = match store.try_all_torrents().await {
+        Ok(records) => records,
+        Err(e) => {
+            warn!(
+                "A copy's mark as bad could not read the records for {}: {e}",
+                short(hash)
+            );
+            return None;
+        }
+    };
+    let fetched = titles
+        .iter()
+        .any(|title| super::releases::is_fetched_for(title, &lists, &records));
+    if !fetched {
+        return Some(NOBODY_LISTS_IT);
+    }
+    let Some((show, episodes)) = episodes else {
+        return Some(FETCHES_A_REPLACEMENT);
+    };
+    match episodes_fetched_again(store, &lists.entries, show, episodes).await {
+        Ok(true) => Some(FETCHES_A_REPLACEMENT),
+        Ok(false)
+            if episodes
+                .iter()
+                .all(|e| !crate::wanted::is_regular_episode(e)) =>
+        {
+            Some(NO_SPECIALS)
+        }
+        Ok(false) => Some(ALL_WATCHED),
+        Err(e) => {
+            warn!(
+                "A copy's mark as bad could not read the plays for {}: {e}",
+                short(hash)
+            );
+            None
+        }
+    }
+}
+
+/// Whether the episode monitor would fetch any of `episodes` of `show` once a mark leaves them
+/// without a copy, by the rule it fetches by (`wanted::reconcile_title`): never a special, and not
+/// an episode every lister has watched unless one of them keeps the show forever, since the
+/// library owned it. A show nobody lists yet is fetched for once it goes on the designated user's
+/// list, so its episodes count as fetched. A read of the plays that fails is an `Err`.
+async fn episodes_fetched_again(
+    store: &Store,
+    entries: &[crate::watchlist::ListEntry],
+    show: u64,
+    episodes: &[(u32, u32)],
+) -> Result<bool, crate::error::AppError> {
+    let mut listers = Vec::new();
+    for entry in entries
+        .iter()
+        .filter(|e| e.media_type == MediaType::Show && e.tmdb_id == show)
+    {
+        let watched = store
+            .try_watch_of_titles(entry.user_id.clone(), vec![(MediaType::Show, show)])
+            .await?
+            .get(&(MediaType::Show, show))
+            .map(|w| w.watched(entry.counts_from))
+            .unwrap_or_default();
+        listers.push(crate::wanted::Lister {
+            user_id: entry.user_id.clone(),
+            watched_episodes: watched,
+            keep_forever: entry.keep_forever,
+            ui_added_at: None,
+        });
+    }
+    if listers.is_empty() {
+        return Ok(episodes.iter().any(crate::wanted::is_regular_episode));
+    }
+    let view = crate::wanted::TitleView {
+        tmdb_id: show,
+        media_type: MediaType::Show,
+        listers,
+        owned: Some(crate::wanted::Owned {
+            available: true,
+            owned_episodes: episodes.to_vec(),
+            covered_episodes: Vec::new(),
+        }),
+        aired_episodes: episodes.to_vec(),
+    };
+    Ok(!crate::wanted::reconcile_title(&view).is_empty())
+}
+
+/// The notice after a mark as bad, from the address's `did` and `file`, drawn only while the store
+/// agrees: the copy, or each episode of the file, is turned away. It says what DMM does next, and
+/// for an episode file it comes with the link to the first of its episodes on the show's page,
+/// where another release can be picked, unless nobody lists the show.
+async fn bad_notice(
+    ctx: &Ctx,
+    copy: &Held,
+    form: &Form,
+    marks: &Marks,
+) -> Option<(Notice, Option<(String, String)>)> {
+    if form.get("did")? != DID_BAD {
+        return None;
+    }
+    let marked = Marked::of(copy, form)?;
+    let (done, onward) = match &marked {
+        Marked::Whole => {
+            marks.whole()?;
+            ("Marked as bad.".to_string(), None)
+        }
+        Marked::Episodes { show, episodes, .. } => {
+            if episodes
+                .iter()
+                .any(|&episode| marks.of_episode(*show, episode).is_none())
+            {
+                return None;
+            }
+            let first = *episodes.iter().min()?;
+            let href = format!(
+                "{}?season={}&episode={}#{}",
+                title_path(&(MediaType::Show, *show)),
+                first.0,
+                first.1,
+                super::releases::RELEASES_ID
+            );
+            (
+                format!("{} marked as bad.", codes(episodes)),
+                Some((href, format!("Pick another release for {}", code(first)))),
+            )
+        }
+    };
+    let next = next_after_mark(ctx, copy, &marked).await;
+    let text = match next {
+        Some(next) => format!("{done} {next}"),
+        None => done,
+    };
+    let onward = onward.filter(|_| next != Some(NOBODY_LISTS_IT));
+    Some((Notice::worked(text), onward))
+}
+
+/// `GET …/bad`: the form that marks the copy, or with `file` one episode file of it, as bad.
+async fn bad_screen(ctx: &Ctx, copy: &Held, form: &Form) -> Response<Body> {
+    match Marked::of(copy, form) {
+        Some(marked) => bad_form(ctx, copy, &marked, false).await,
+        None => not_found(Some(&ctx.user)),
+    }
+}
+
+/// The form that marks `marked` as bad (rule 22): what is marked, what the mark does, the five
+/// reasons, and one filled button beside the way back. `refused` when a mark was sent with no
+/// reason the form offers, which answers 422 with the refusal above the reasons.
+async fn bad_form(ctx: &Ctx, copy: &Held, marked: &Marked, refused: bool) -> Response<Body> {
+    let here = copy_path(&copy.hash);
+    let names = names_of(&ctx.app.store, copy).await;
+    let name = |title: TitleRef| names.of(title, &|_| None);
+    let beside = served_beside(&copy.record, copy.listing.as_ref());
+    let (heading, subject, effect) = match marked {
+        Marked::Whole => {
+            let effect = if copy.record.titles.len() > 1 {
+                "DMM never fetches this set again, for any of its titles.".to_string()
+            } else {
+                "DMM never fetches this release again.".to_string()
+            };
+            let subject = html! { p.subject { span.name { (release_name(copy)) } } };
+            ("Mark as bad", subject, effect)
+        }
+        Marked::Episodes {
+            index, episodes, ..
+        } => {
+            let Files::Read(files) = &copy.record.files else {
+                return not_found(Some(&ctx.user));
+            };
+            let Some(file) = files.get(*index) else {
+                return not_found(Some(&ctx.user));
+            };
+            let subject = html! {
+                p.subject {
+                    span.name { (file.path) }
+                    " "
+                    span.size { (size_text(file.bytes)) }
+                }
+                p.shown { "Shown as: " (what(&as_served(&file.placement, beside), &name)) }
+            };
+            let effect = format!(
+                "DMM never fetches this release again for {}.",
+                codes(episodes)
+            );
+            ("Mark this episode as bad", subject, effect)
+        }
+    };
+    let next = next_after_mark(ctx, copy, marked).await;
+    let status = if refused {
+        StatusCode::UNPROCESSABLE_ENTITY
+    } else {
+        StatusCode::OK
+    };
+    page(
+        status,
+        layout(
+            heading,
+            Some(&ctx.user),
+            Nav::None,
+            html! {
+                article.copy-page {
+                    h1 { (heading) }
+                    (subject)
+                    ul.effects {
+                        li { (effect) }
+                        @if let Some(next) = next {
+                            li { (next) }
+                        }
+                    }
+                    @if refused {
+                        p.problem role="alert" { "Choose why it is bad." }
+                    }
+                    form.fields method="post" action=(format!("{here}/bad")) data-busy=(MARKING) {
+                        @if let Marked::Episodes { index, .. } = marked {
+                            input type="hidden" name="file" value=(index);
+                        }
+                        fieldset.reasons {
+                            legend { "Why is it bad?" }
+                            @for reason in FORM_REASONS {
+                                label.choice {
+                                    input type="radio" name="reason" value=(reason.form_value()) required;
+                                    " " (reason.words())
+                                }
+                            }
+                        }
+                        div.actions {
+                            button.primary type="submit" { "Mark as bad" }
+                            a href=(here) { (BACK) }
+                        }
+                    }
+                }
+            },
+        ),
+    )
+}
+
+/// `POST …/bad` (rules 23 and 25): turn the release away for everything the copy holds, with the
+/// titles its record holds, or with `file` for each episode of that file, for the reason the form
+/// sends, and lead back to the copy. Nothing is fetched or removed here, and no slot is changed:
+/// the jobs that read the `turned_away` table do the rest, and the copy keeps serving meanwhile.
+async fn mark_bad(ctx: &Ctx, copy: &Held, form: &Form) -> Response<Body> {
+    let Some(marked) = Marked::of(copy, form) else {
+        return not_found(Some(&ctx.user));
+    };
+    let Some(reason) = form.get("reason").and_then(Reason::from_form) else {
+        return bad_form(ctx, copy, &marked, true).await;
+    };
+    let name = copy
+        .listing
+        .as_ref()
+        .map(|info| info.filename.trim())
+        .filter(|name| !name.is_empty())
+        .map(str::to_string);
+    let row = |scope: Scope, titles: Vec<TitleRef>| TurnedAwayRow {
+        hash: copy.hash.clone(),
+        name: name.clone(),
+        scope,
+        titles,
+        reason,
+        by: ctx.user.id.clone(),
+        by_name: ctx.user.name.clone(),
+        at: ctx.now,
+    };
+    let rows = match &marked {
+        Marked::Whole => vec![row(
+            Scope::Everything,
+            copy.record
+                .titles
+                .iter()
+                .map(|t| TitleRef {
+                    kind: t.kind,
+                    tmdb_id: t.tmdb_id,
+                })
+                .collect(),
+        )],
+        Marked::Episodes { show, episodes, .. } => episodes
+            .iter()
+            .map(|&(season, episode)| {
+                row(
+                    Scope::Episode {
+                        show: *show,
+                        season,
+                        episode,
+                    },
+                    Vec::new(),
+                )
+            })
+            .collect(),
+    };
+    // A mark sent again, from a stale form or a second tab, keeps the first one.
+    if let Err(e) = ctx.app.store.turn_away_unless_there(rows).await {
+        warn!(
+            "The mark as bad of {} could not be saved: {e}",
+            short(&copy.hash)
+        );
+        return message(
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some(&ctx.user),
+            "Not marked",
+            html! {
+                "The mark could not be saved, so nothing was changed. Try again. "
+                a href=(copy_path(&copy.hash)) { "Back to the copy." }
+            },
+        );
+    }
+    match &marked {
+        Marked::Whole => info!(
+            "{} marked the release {} as bad: {}",
+            ctx.user.name,
+            short(&copy.hash),
+            reason.words()
+        ),
+        Marked::Episodes { show, episodes, .. } => info!(
+            "{} marked the release {} as bad for {} of show {show}: {}",
+            ctx.user.name,
+            short(&copy.hash),
+            codes(episodes),
+            reason.words()
+        ),
+    }
+    redirect(&marked.back(copy))
 }
 
 // ── the screens of a change ──────────────────────────────────────────────────
@@ -1765,7 +2406,11 @@ mod tests {
     /// A UI after setup over a TMDB that answers as [`tmdb_answer`] says, with an admin, Ada, and a
     /// member, Sam, each signed in.
     async fn rig() -> Rig {
-        let f = before_setup(None).await;
+        rig_with(before_setup(None).await).await
+    }
+
+    /// The [`rig`] over the UI `f`, such as one on a store whose writes can be made to fail.
+    async fn rig_with(f: BeforeSetup) -> Rig {
         crate::tasks::test_support::finish_setup(&f.store).await;
         let down = Arc::new(AtomicBool::new(false));
         let asked = Arc::new(AtomicUsize::new(0));
@@ -3393,6 +4038,910 @@ mod tests {
         assert_eq!(
             said[0],
             "The file shown beside Skyfall (2012) becomes the film Spectre (2015)."
+        );
+    }
+
+    // ── mark as bad ────────────────────────────────────────────────────────
+
+    const PACK: &str = "facade0123456789facade0123456789facade01";
+    const PACK_ID: &str = "facade0123456789";
+    const PACK_FOLDER: &str = "Breaking.Bad.S02.1080p.BluRay";
+
+    /// A season pack of Breaking Bad's second season, added at the debrid service: a file for each
+    /// of S02E01 and S02E02, an extra shown beside the show, one file of S02E03 and S02E04, and one
+    /// of S02E05.
+    fn pack_copy() -> TorrentRecord {
+        let path = |name: &str| format!("{PACK_FOLDER}/Breaking.Bad.{name}.mkv");
+        added_directly(
+            vec![show(1396, "Breaking Bad", "2008")],
+            vec![
+                episode_file(&path("S02E01"), 2 * GB, 1396, &[(2, 1)]),
+                episode_file(&path("S02E02"), 2 * GB, 1396, &[(2, 2)]),
+                beside(
+                    &path("S02.Extras"),
+                    GB / 2,
+                    crate::scraper::MediaKind::Series,
+                    1396,
+                ),
+                episode_file(&path("S02E03E04"), 3 * GB, 1396, &[(2, 3), (2, 4)]),
+                episode_file(&path("S02E05"), 2 * GB, 1396, &[(2, 5)]),
+            ],
+        )
+    }
+
+    /// The pack in the library, serving each of its five episodes.
+    async fn pack_held(store: &Store) {
+        hold(store, PACK, pack_copy(), None).await;
+        for e in 1..=5 {
+            store
+                .put_selection(
+                    crate::store::episode_slot(1396, 2, e),
+                    crate::store::SelectionEntry {
+                        hash: PACK.into(),
+                        file_path: format!("{PACK_FOLDER}/Breaking.Bad.S02E0{e}.mkv"),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+    }
+
+    /// Skyfall's copy in the library, serving the film.
+    async fn skyfall_served(store: &Store) {
+        skyfall_held(store).await;
+        store
+            .put_selection(
+                crate::store::movie_slot(37724),
+                crate::store::SelectionEntry {
+                    hash: HASH.into(),
+                    file_path: MAIN.into(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    /// The links of the page to the form that marks something as bad, as `(href, words)`.
+    fn mark_links(body: &str) -> Vec<(String, String)> {
+        let link = regex::Regex::new(r#"<a href="([^"]*/bad[^"]*)">([^<]*)</a>"#).unwrap();
+        link.captures_iter(main_of(body))
+            .map(|c| (c[1].replace("&amp;", "&"), c[2].to_string()))
+            .collect()
+    }
+
+    /// The turned-away rows of the release `hash`.
+    async fn rows_of(store: &Store, hash: &str) -> Vec<crate::turned_away::TurnedAwayRow> {
+        let mut rows = store.try_turned_away().await.unwrap().of(hash).to_vec();
+        rows.sort_by_key(|r| format!("{:?}", r.scope));
+        rows
+    }
+
+    /// Rule 22: the copy page has "Mark as bad" for the copy, and "Mark this episode as bad" on
+    /// each file placed on an episode; a film's file and a file beside a show have none of their
+    /// own.
+    #[tokio::test]
+    async fn the_copy_page_offers_mark_as_bad_for_the_copy_and_each_episode_file() {
+        let r = rig().await;
+        skyfall_held(&r.store).await;
+        pack_held(&r.store).await;
+        let (_, film) = r.page(&format!("/ui/copy/{ID}")).await;
+        assert_eq!(
+            mark_links(&film),
+            vec![(format!("/ui/copy/{ID}/bad"), "Mark as bad".to_string())]
+        );
+        reads_as_a_copy_page_should(&film);
+        let (_, pack) = r.page(&format!("/ui/copy/{PACK_ID}")).await;
+        let base = format!("/ui/copy/{PACK_ID}/bad");
+        let mut wanted = vec![(base.clone(), "Mark as bad".to_string())];
+        for file in [0, 1, 3, 4] {
+            wanted.push((
+                format!("{base}?file={file}"),
+                "Mark this episode as bad".to_string(),
+            ));
+        }
+        assert_eq!(mark_links(&pack), wanted);
+        assert_wording(&pack);
+    }
+
+    /// A form whose records cannot be read says what the mark does and nothing of what DMM does
+    /// next, since a guess could say a replacement is fetched when none is.
+    #[tokio::test]
+    async fn a_form_whose_records_cannot_be_read_says_nothing_of_what_is_fetched() {
+        let r = rig().await;
+        skyfall_held(&r.store).await;
+        // The page's own read of the copy succeeds, and every later read of the records fails.
+        r.store.fail_torrent_reads_after(1);
+        let (status, body) = r.page(&format!("/ui/copy/{ID}/bad")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            body.contains("DMM never fetches this release again."),
+            "{body}"
+        );
+        for said in [FETCHES_A_REPLACEMENT, NOBODY_LISTS_IT, NOT_UNTIL_SETUP] {
+            assert!(!body.contains(said), "{said}: {body}");
+        }
+    }
+
+    /// Rule 22: the form asks why, with the five reasons as radio buttons, one filled button that
+    /// waits as "Marking…", and the way back to the copy. A file that is not an episode's, or no
+    /// file of the copy, is not found.
+    #[tokio::test]
+    async fn the_form_asks_why_with_five_reasons_and_one_filled_button() {
+        let r = rig().await;
+        skyfall_held(&r.store).await;
+        pack_held(&r.store).await;
+        let radios = regex::Regex::new(
+            r#"<input type="radio" name="reason" value="([a-z-]+)" required>\s*([^<]+)</label>"#,
+        )
+        .unwrap();
+        for (path, heading, file) in [
+            (format!("/ui/copy/{ID}/bad"), "Mark as bad", None),
+            (format!("/ui/copy/{PACK_ID}/bad"), "Mark as bad", None),
+            (
+                format!("/ui/copy/{PACK_ID}/bad?file=3"),
+                "Mark this episode as bad",
+                Some("3"),
+            ),
+        ] {
+            let (status, body) = r.page(&path).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert!(body.contains(&format!("<h1>{heading}</h1>")), "{body}");
+            let reasons: Vec<(String, String)> = radios
+                .captures_iter(&body)
+                .map(|c| (c[1].to_string(), c[2].trim().to_string()))
+                .collect();
+            assert_eq!(
+                reasons,
+                [
+                    ("wrong-language", "Wrong language"),
+                    ("poor-picture", "Poor picture"),
+                    ("poor-sound", "Poor sound"),
+                    ("wrong-version", "Wrong version or cut"),
+                    ("something-else", "Something else"),
+                ]
+                .map(|(v, w)| (v.to_string(), w.to_string()))
+                .to_vec(),
+                "{body}"
+            );
+            assert_eq!(
+                crate::ui::test_support::filled_buttons(&body),
+                ["Mark as bad"],
+                "{body}"
+            );
+            let copy = path.split("/bad").next().unwrap();
+            assert!(
+                body.contains(&format!(
+                    r#"<form class="fields" method="post" action="{copy}/bad" data-busy="Marking…">"#
+                )),
+                "{body}"
+            );
+            assert!(
+                body.contains(&format!(r#"<a href="{copy}">Back to the copy</a>"#)),
+                "{body}"
+            );
+            assert_eq!(
+                body.contains(r#"<input type="hidden" name="file" value="3">"#),
+                file.is_some(),
+                "{body}"
+            );
+            reads_as_a_copy_page_should(&body);
+        }
+        let (_, body) = r.page(&format!("/ui/copy/{PACK_ID}/bad?file=3")).await;
+        let text = readable(&body);
+        assert!(text.contains("Breaking.Bad.S02E03E04.mkv"), "{text}");
+        assert!(
+            text.contains("DMM never fetches this release again for S02E03 to S02E04."),
+            "{text}"
+        );
+        let (_, body) = r.page(&format!("/ui/copy/{ID}/bad")).await;
+        assert!(
+            readable(&body).contains("DMM never fetches this release again."),
+            "{body}"
+        );
+        for path in [
+            format!("/ui/copy/{PACK_ID}/bad?file=2"),
+            format!("/ui/copy/{PACK_ID}/bad?file=9"),
+            format!("/ui/copy/{PACK_ID}/bad?file=x"),
+            format!("/ui/copy/{ID}/bad?file=0"),
+        ] {
+            let (status, _) = r.page(&path).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        }
+    }
+
+    /// Rules 23 and 25: marking the whole copy writes one row of everything with the titles its
+    /// record holds, and leads back to the copy, whose page says what DMM does next. The copy keeps
+    /// every slot it fills, and its record is as it was.
+    #[tokio::test]
+    async fn marking_the_whole_copy_turns_it_away_for_everything_and_keeps_its_slots() {
+        let r = rig().await;
+        skyfall_served(&r.store).await;
+        let selection = r.store.all_selection().await;
+        let resp = r
+            .post_as(
+                &r.admin_token,
+                &format!("/ui/copy/{ID}/bad"),
+                "reason=poor-sound",
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let back = location(&resp).to_string();
+        assert_eq!(back, format!("/ui/copy/{ID}?did=bad"));
+        let rows = rows_of(&r.store, HASH).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let row = &rows[0];
+        assert_eq!(row.hash, HASH);
+        assert_eq!(row.scope, crate::turned_away::Scope::Everything);
+        assert_eq!(
+            row.titles,
+            vec![TitleRef {
+                kind: MediaKind::Movie,
+                tmdb_id: 37724
+            }]
+        );
+        assert_eq!(row.reason, crate::turned_away::Reason::PoorSound);
+        assert_eq!(row.by, r.admin.id);
+        assert_eq!(row.by_name, "Ada");
+        assert_eq!(row.name.as_deref(), Some(FOLDER));
+        assert_eq!(r.store.all_selection().await, selection);
+        assert_eq!(
+            r.store.get_torrent(HASH.into()).await.unwrap(),
+            skyfall_copy()
+        );
+        let (_, body) = r.page(&back).await;
+        assert!(
+            body.contains(
+                r#"<p class="notice good" role="status">Marked as bad. DMM fetches a replacement and keeps this copy until one passes its checks.</p>"#
+            ),
+            "{body}"
+        );
+        let text = readable(&body);
+        assert!(
+            text.contains(&format!(
+                "Marked as bad by Ada on {}: Poor sound.",
+                short_date(row.at)
+            )),
+            "{text}"
+        );
+        // Marked for everything, it offers no mark of its own any more.
+        assert!(mark_links(&body).is_empty(), "{body}");
+        reads_as_a_copy_page_should(&body);
+        // A notice the store does not agree with is not drawn.
+        let (_, body) = r.page(&format!("/ui/copy/{ID}?did=bad&file=0")).await;
+        assert!(!body.contains("notice"), "{body}");
+    }
+
+    /// Rules 23, 25 and 29: marking one file of a pack turns the release away for its episodes
+    /// only, one row each, and the notice leads to the first of them on the show's page; marking
+    /// the whole pack turns it away for every episode. The pack keeps every slot it fills.
+    #[tokio::test]
+    async fn marking_one_episode_file_of_a_pack_turns_it_away_for_those_episodes_only() {
+        use crate::turned_away::Scope;
+        let r = rig().await;
+        pack_held(&r.store).await;
+        let selection = r.store.all_selection().await;
+        let resp = r
+            .post_as(
+                &r.admin_token,
+                &format!("/ui/copy/{PACK_ID}/bad"),
+                "file=3&reason=wrong-language",
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let back = location(&resp).to_string();
+        assert_eq!(back, format!("/ui/copy/{PACK_ID}?did=bad&file=3"));
+        let rows = rows_of(&r.store, PACK).await;
+        let scopes: Vec<Scope> = rows.iter().map(|row| row.scope).collect();
+        let episode = |e| Scope::Episode {
+            show: 1396,
+            season: 2,
+            episode: e,
+        };
+        assert_eq!(scopes, vec![episode(3), episode(4)]);
+        assert!(rows
+            .iter()
+            .all(|row| row.reason == crate::turned_away::Reason::WrongLanguage));
+        let turned = r.store.try_turned_away().await.unwrap();
+        assert!(turned.refuses(PACK, MediaKind::Series, 1396, &[(2, 3)]));
+        assert!(!turned.refuses(PACK, MediaKind::Series, 1396, &[(2, 1)]));
+        assert!(!turned.refuses(PACK, MediaKind::Series, 1396, &[(2, 5)]));
+        assert_eq!(r.store.all_selection().await, selection);
+        let (_, body) = r.page(&back).await;
+        assert!(
+            body.contains(
+                r#"<p class="notice good" role="status">S02E03 to S02E04 marked as bad. DMM fetches a replacement and keeps this copy until one passes its checks.</p>"#
+            ),
+            "{body}"
+        );
+        assert!(
+            body.contains(
+                r#"<a href="/ui/title/s/1396?season=2&amp;episode=3#releases">Pick another release for S02E03</a>"#
+            ),
+            "{body}"
+        );
+        let text = readable(&body);
+        let on = short_date(rows[0].at);
+        for e in [3, 4] {
+            let line = format!("S02E0{e} marked as bad by Ada on {on}: Wrong language.");
+            assert!(text.contains(&line), "{line}: {text}");
+        }
+        // The file marked offers no mark of its own; the others and the whole copy still do.
+        let links: Vec<String> = mark_links(&body)
+            .into_iter()
+            .map(|(href, _)| href)
+            .collect();
+        let base = format!("/ui/copy/{PACK_ID}/bad");
+        assert_eq!(
+            links,
+            vec![
+                base.clone(),
+                format!("{base}?file=0"),
+                format!("{base}?file=1"),
+                format!("{base}?file=4"),
+            ]
+        );
+        reads_as_a_copy_page_should(&body);
+
+        // The whole pack, marked, is turned away for every episode it holds.
+        let resp = r
+            .post_as(
+                &r.admin_token,
+                &format!("/ui/copy/{PACK_ID}/bad"),
+                "reason=poor-picture",
+            )
+            .await;
+        assert_eq!(location(&resp), format!("/ui/copy/{PACK_ID}?did=bad"));
+        let rows = rows_of(&r.store, PACK).await;
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert!(rows.iter().any(|row| row.scope == Scope::Everything));
+        let turned = r.store.try_turned_away().await.unwrap();
+        for e in 1..=5 {
+            assert!(turned.refuses(PACK, MediaKind::Series, 1396, &[(2, e)]));
+        }
+        assert_eq!(r.store.all_selection().await, selection);
+    }
+
+    /// The episode monitor never fetches a special, so a mark of a special's file says nothing is
+    /// fetched for it, on the form and in the notice, and still leads to the show's page.
+    #[tokio::test]
+    async fn a_mark_of_a_special_says_nothing_is_fetched_for_it() {
+        let r = rig().await;
+        let special = "5bec1a15bec1a15bec1a15bec1a15bec1a15bec1";
+        let special_id = &special[..16];
+        hold(
+            &r.store,
+            special,
+            added_directly(
+                vec![show(1396, "Breaking Bad", "2008")],
+                vec![episode_file(
+                    "Breaking.Bad.S00E01.Pilot.Extended.mkv",
+                    2 * GB,
+                    1396,
+                    &[(0, 1)],
+                )],
+            ),
+            None,
+        )
+        .await;
+        let path = format!("/ui/copy/{special_id}/bad");
+        let (status, body) = r.page(&format!("{path}?file=0")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains(NO_SPECIALS), "{body}");
+        assert!(!body.contains(FETCHES_A_REPLACEMENT), "{body}");
+        let resp = r
+            .post_as(&r.admin_token, &path, "file=0&reason=poor-sound")
+            .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let (_, body) = r.page(location(&resp)).await;
+        assert!(
+            body.contains(&format!(
+                r#"<p class="notice good" role="status">S00E01 marked as bad. {NO_SPECIALS}</p>"#
+            )),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#"<a href="/ui/title/s/1396?season=0&amp;episode=1#releases">"#),
+            "{body}"
+        );
+    }
+
+    /// The episode monitor never fetches an episode every lister has watched, unless one of them
+    /// keeps the show forever: a mark of such an episode says so, and once a lister keeps the
+    /// show forever it promises the replacement again.
+    #[tokio::test]
+    async fn a_mark_of_an_episode_every_lister_watched_says_nothing_is_fetched_for_it() {
+        let r = rig().await;
+        pack_held(&r.store).await;
+        let jo = person(&r.store, "Jo", Role::User).await;
+        for user in [&r.admin.id, &jo.id] {
+            let entry = new_entry(user, MediaType::Show, 1396, EntryOrigin::Ui, 10, false);
+            r.store
+                .apply_list_changes(vec![ListChange::Add(entry)], 10)
+                .await
+                .unwrap();
+        }
+        let watched = |episode| crate::watch_state::WatchUpdate {
+            media_type: MediaType::Show,
+            tmdb_id: 1396,
+            item: crate::watch_state::ItemWatch {
+                season: 2,
+                episode,
+                played: true,
+                position_secs: 0,
+                last_played_at: Some(1_700_000_100),
+            },
+        };
+        // Both listers watched S02E05; only Ada watched S02E02.
+        r.store
+            .merge_watch(r.admin.id.clone(), vec![watched(5), watched(2)])
+            .await
+            .unwrap();
+        r.store
+            .merge_watch(jo.id.clone(), vec![watched(5)])
+            .await
+            .unwrap();
+        let path = format!("/ui/copy/{PACK_ID}/bad");
+        let (_, body) = r.page(&format!("{path}?file=4")).await;
+        assert!(body.contains(ALL_WATCHED), "{body}");
+        assert!(!body.contains(FETCHES_A_REPLACEMENT), "{body}");
+        let (_, body) = r.page(&format!("{path}?file=1")).await;
+        assert!(body.contains(FETCHES_A_REPLACEMENT), "{body}");
+        assert!(!body.contains(ALL_WATCHED), "{body}");
+
+        let resp = r
+            .post_as(&r.admin_token, &path, "file=4&reason=poor-sound")
+            .await;
+        let (_, body) = r.page(location(&resp)).await;
+        assert!(
+            body.contains(&format!(
+                r#"<p class="notice good" role="status">S02E05 marked as bad. {ALL_WATCHED}</p>"#
+            )),
+            "{body}"
+        );
+
+        // Plays that cannot be read give no sentence of what is fetched.
+        r.store.fail_watch_reads(usize::MAX);
+        let (_, body) = r.page(&format!("{path}?file=4")).await;
+        r.store.fail_watch_reads(0);
+        assert!(!body.contains(ALL_WATCHED), "{body}");
+        assert!(!body.contains(FETCHES_A_REPLACEMENT), "{body}");
+
+        // Jo keeps the show forever: an episode the library owned is fetched again.
+        let kept = ListChange::SetKeep {
+            user_id: jo.id.clone(),
+            media_type: MediaType::Show,
+            tmdb_id: 1396,
+            keep: true,
+        };
+        r.store.apply_list_changes(vec![kept], 30).await.unwrap();
+        let (_, body) = r.page(&format!("/ui/copy/{PACK_ID}?did=bad&file=4")).await;
+        assert!(
+            body.contains(&format!(
+                r#"<p class="notice good" role="status">S02E05 marked as bad. {FETCHES_A_REPLACEMENT}</p>"#
+            )),
+            "{body}"
+        );
+    }
+
+    /// A mark sent again, from a stale form or a second tab, of what is already marked leaves the
+    /// first mark as it is: its reason, its admin and its date.
+    #[tokio::test]
+    async fn a_mark_sent_again_leaves_the_first_one_as_it_is() {
+        use crate::turned_away::{Reason, Scope, TurnedAwayRow};
+        let r = rig().await;
+        pack_held(&r.store).await;
+        // Alex marked S02E05 and then the whole pack, long ago.
+        let row = |scope, reason| TurnedAwayRow {
+            hash: PACK.into(),
+            name: Some("Breaking.Bad.S02.1080p.BluRay.x264".into()),
+            scope,
+            titles: Vec::new(),
+            reason,
+            by: "alex-id".into(),
+            by_name: "Alex".into(),
+            at: 1_000,
+        };
+        let episode = Scope::Episode {
+            show: 1396,
+            season: 2,
+            episode: 5,
+        };
+        r.store
+            .turn_away(vec![
+                row(episode, Reason::PoorSound),
+                row(Scope::Everything, Reason::PoorPicture),
+            ])
+            .await
+            .unwrap();
+        let first = rows_of(&r.store, PACK).await;
+        let path = format!("/ui/copy/{PACK_ID}/bad");
+        for form in ["file=4&reason=wrong-language", "reason=something-else"] {
+            let resp = r.post_as(&r.admin_token, &path, form).await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{form}");
+        }
+        assert_eq!(rows_of(&r.store, PACK).await, first);
+    }
+
+    /// Rule 22: a mark sent with no reason, or one the form does not offer, is drawn again with the
+    /// refusal, and nothing is written.
+    #[tokio::test]
+    async fn a_mark_with_no_reason_is_asked_again_and_writes_nothing() {
+        let r = rig().await;
+        pack_held(&r.store).await;
+        for form in ["file=3", "file=3&reason=turned-away", "reason="] {
+            let resp = r
+                .post_as(&r.admin_token, &format!("/ui/copy/{PACK_ID}/bad"), form)
+                .await;
+            assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY, "{form}");
+            let body = body_text(resp).await;
+            assert!(
+                body.contains(r#"<p class="problem" role="alert">Choose why it is bad.</p>"#),
+                "{form}: {body}"
+            );
+            assert_eq!(
+                crate::ui::test_support::filled_buttons(&body),
+                ["Mark as bad"]
+            );
+        }
+        let resp = r
+            .post_as(
+                &r.admin_token,
+                &format!("/ui/copy/{PACK_ID}/bad"),
+                "file=2&reason=poor-sound",
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert!(rows_of(&r.store, PACK).await.is_empty());
+    }
+
+    /// A mark whose write fails says so with 503, "Not marked", and leads back to the copy; once
+    /// the store writes again, the copy is as it was, unmarked and offering its mark.
+    #[tokio::test]
+    async fn a_mark_that_cannot_be_saved_says_so_and_marks_nothing() {
+        let (store, switch) = crate::store::fail_writes::fail_after_arm_store();
+        let r = rig_with(before_setup_on(store, None).await).await;
+        pack_held(&r.store).await;
+        let path = format!("/ui/copy/{PACK_ID}/bad");
+        switch.arm_after(0, 1);
+        let resp = r
+            .post_as(&r.admin_token, &path, "file=3&reason=poor-sound")
+            .await;
+        switch.disarm();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = body_text(resp).await;
+        assert!(body.contains("Not marked"), "{body}");
+        assert!(
+            body.contains(&format!(
+                r#"<a href="/ui/copy/{PACK_ID}">Back to the copy.</a>"#
+            )),
+            "{body}"
+        );
+        assert!(rows_of(&r.store, PACK).await.is_empty());
+        let (_, page) = r.page(&format!("/ui/copy/{PACK_ID}")).await;
+        assert!(
+            page.contains(&format!(r#"<a href="{path}">Mark as bad</a>"#)),
+            "{page}"
+        );
+    }
+
+    /// Rule 33: a member is refused each address of a mark, GET and POST, with 403, and who is
+    /// signed out is sent to sign in, or answered 401 for a form; nothing is written.
+    #[tokio::test]
+    async fn a_member_or_a_visitor_signed_out_cannot_mark_a_copy_as_bad() {
+        let r = rig().await;
+        pack_held(&r.store).await;
+        for path in [
+            format!("/ui/copy/{PACK_ID}/bad"),
+            format!("/ui/copy/{PACK_ID}/bad?file=3"),
+        ] {
+            let (status, body) = r.get_as(&r.member_token, &path).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+            assert!(!body.contains("Mark as bad"), "{body}");
+            assert!(
+                body.contains("Only an admin can change a copy or mark it as bad."),
+                "{body}"
+            );
+            let resp = r.ui.handle(get(&path)).await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{path}");
+            assert!(location(&resp).starts_with("/ui/signin?next="), "{path}");
+        }
+        let path = format!("/ui/copy/{PACK_ID}/bad");
+        for form in ["reason=poor-sound", "file=3&reason=poor-sound"] {
+            let resp = r.post_as(&r.member_token, &path, form).await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{form}");
+            let body = body_text(resp).await;
+            assert!(
+                body.contains("Only an admin can change a copy or mark it as bad."),
+                "{body}"
+            );
+            let resp = r.ui.handle(post(&path, form)).await;
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{form}");
+        }
+        assert!(r.store.try_turned_away().await.unwrap().rows.is_empty());
+    }
+
+    /// Rule 32: a mark of a copy of a title that is leaving, or that only came along inside a set,
+    /// turns the release away and says that nothing is fetched; and a show's page gets no link to
+    /// pick another release.
+    #[tokio::test]
+    async fn a_mark_of_a_title_nobody_lists_says_nothing_is_fetched() {
+        use crate::torrents::fixtures::fetched;
+        use crate::vfs::MediaType;
+        let r = rig().await;
+        pack_held(&r.store).await;
+        // Breaking Bad and Spectre left the admin's list, and are leaving.
+        for (media_type, id) in [(MediaType::Show, 1396), (MediaType::Movie, 206647)] {
+            let entry = new_entry(
+                &r.admin.id,
+                media_type.clone(),
+                id,
+                EntryOrigin::Ui,
+                10,
+                false,
+            );
+            r.store
+                .apply_list_changes(vec![ListChange::Add(entry)], 10)
+                .await
+                .unwrap();
+            r.store
+                .apply_list_changes(
+                    vec![ListChange::Remove {
+                        user_id: r.admin.id.clone(),
+                        media_type: media_type.clone(),
+                        tmdb_id: id,
+                        reason: crate::watchlist::LeftReason::Removed,
+                    }],
+                    20,
+                )
+                .await
+                .unwrap();
+            assert!(r
+                .store
+                .try_leaving_since(media_type, id)
+                .await
+                .unwrap()
+                .is_some());
+        }
+        // Skyfall is held only inside a set DMM fetched for Spectre.
+        let spectre = film(206647, "Spectre", "2015");
+        let set = fetched(
+            &spectre,
+            vec![spectre.clone(), skyfall()],
+            vec![
+                film_file("Spectre.mkv", 8 * GB, 206647),
+                film_file("Skyfall.mkv", 8 * GB, 37724),
+            ],
+        );
+        let set_hash = "5e7005e7005e7005e7005e7005e7005e7005e700";
+        hold(&r.store, set_hash, set, None).await;
+        for (path, form, back, notice) in [
+            (
+                format!("/ui/copy/{PACK_ID}/bad"),
+                "file=0&reason=poor-sound",
+                format!("/ui/copy/{PACK_ID}?did=bad&file=0"),
+                "S02E01 marked as bad. Nothing is fetched, since nobody lists it.",
+            ),
+            (
+                "/ui/copy/5e7005e7005e7005/bad".to_string(),
+                "reason=wrong-version",
+                "/ui/copy/5e7005e7005e7005?did=bad".to_string(),
+                "Marked as bad. Nothing is fetched, since nobody lists it.",
+            ),
+        ] {
+            let (_, form_page) = r.page(&path).await;
+            assert!(
+                readable(&form_page).contains("Nothing is fetched, since nobody lists it."),
+                "{form_page}"
+            );
+            let resp = r.post_as(&r.admin_token, &path, form).await;
+            assert_eq!(location(&resp), back);
+            let (_, body) = r.page(&back).await;
+            assert!(
+                body.contains(&format!(
+                    r#"<p class="notice good" role="status">{notice}</p>"#
+                )),
+                "{body}"
+            );
+            assert!(!body.contains("Pick another release"), "{body}");
+        }
+        // A copy of several titles is a set.
+        let (_, body) = r.page("/ui/copy/5e7005e7005e7005/bad").await;
+        assert!(
+            readable(&body).contains("DMM never fetches this set again, for any of its titles."),
+            "{body}"
+        );
+        assert_eq!(rows_of(&r.store, set_hash).await.len(), 1);
+    }
+
+    /// Rule 34: before setup is finished a mark turns the release away and says that nothing is
+    /// fetched until then. The pages lead to setup until then, so the request is handed to the
+    /// copy's handler as one after setup would be.
+    #[tokio::test]
+    async fn before_setup_a_mark_says_nothing_is_fetched_until_setup_is_finished() {
+        let f = before_setup(None).await;
+        let ada = person(&f.store, "Ada", Role::Admin).await;
+        hold(&f.store, PACK, pack_copy(), None).await;
+        let ctx = || crate::ui::Ctx {
+            app: f.app.clone(),
+            config: f.app.config.get(),
+            user: ada.clone(),
+            now: crate::now_unix_secs(),
+            origin: None,
+            posters: Arc::new(crate::ui::pages::library::PosterCache::new(1024)),
+            checks: Arc::new(crate::ui::pages::title::AvailabilityChecks::new(
+                Duration::from_millis(10),
+            )),
+            moves: Arc::new(crate::ui::pages::settings::PendingMoves::new()),
+            tmdb_wait: Duration::from_millis(10),
+            list_wait: Duration::from_millis(10),
+        };
+        let path = format!("/ui/copy/{PACK_ID}/bad");
+        let resp = handle(ctx(), post(&path, "file=1&reason=poor-sound")).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let back = location(&resp).to_string();
+        assert_eq!(back, format!("/ui/copy/{PACK_ID}?did=bad&file=1"));
+        assert_eq!(rows_of(&f.store, PACK).await.len(), 1);
+        let body = body_text(handle(ctx(), get(&back)).await).await;
+        assert!(
+            body.contains(
+                r#"<p class="notice good" role="status">S02E02 marked as bad. Nothing is fetched until setup is finished.</p>"#
+            ),
+            "{body}"
+        );
+        let body = body_text(handle(ctx(), get(&path)).await).await;
+        assert!(
+            readable(&body).contains("Nothing is fetched until setup is finished."),
+            "{body}"
+        );
+    }
+
+    /// Decision 13, rule 26: "Nothing else was found." is said of a mark once a search of a slot the
+    /// copy still fills, and that the mark turns it away from, missed at or after the mark; not for
+    /// a miss before it, nor for a miss of a slot the mark leaves alone.
+    #[tokio::test]
+    async fn nothing_else_was_found_is_said_once_a_search_missed_after_the_mark() {
+        use crate::turned_away::fixtures::{episode, row};
+        use crate::turned_away::Scope;
+        let r = rig().await;
+        skyfall_served(&r.store).await;
+        pack_held(&r.store).await;
+        const AT: u64 = 1_800_000_000;
+        r.store
+            .turn_away(vec![
+                row(HASH, Scope::Everything, vec![], AT),
+                row(PACK, episode(1396, 2, 3), vec![], AT),
+            ])
+            .await
+            .unwrap();
+        let said = |body: &str| readable(body).matches("Nothing else was found.").count();
+        // Misses before the marks, and of an episode the pack is not turned away for.
+        r.store
+            .record_fetch_miss(crate::store::movie_slot(37724), AT - 1)
+            .await
+            .unwrap();
+        r.store
+            .record_fetch_miss(crate::store::episode_slot(1396, 2, 3), AT - 1)
+            .await
+            .unwrap();
+        r.store
+            .record_fetch_miss(crate::store::episode_slot(1396, 2, 1), AT + 5)
+            .await
+            .unwrap();
+        let (_, film) = r.page(&format!("/ui/copy/{ID}")).await;
+        assert_eq!(said(&film), 0, "{film}");
+        let (_, pack) = r.page(&format!("/ui/copy/{PACK_ID}")).await;
+        assert_eq!(said(&pack), 0, "{pack}");
+        // Misses at and after the marks.
+        r.store
+            .record_fetch_miss(crate::store::movie_slot(37724), AT)
+            .await
+            .unwrap();
+        r.store
+            .record_fetch_miss(crate::store::episode_slot(1396, 2, 3), AT + 5)
+            .await
+            .unwrap();
+        let (_, film) = r.page(&format!("/ui/copy/{ID}")).await;
+        assert_eq!(said(&film), 1, "{film}");
+        assert!(
+            readable(&film).contains(&format!(
+                "Marked as bad by Admin on {}: Poor sound. Nothing else was found.",
+                short_date(AT)
+            )),
+            "{film}"
+        );
+        let (_, pack) = r.page(&format!("/ui/copy/{PACK_ID}")).await;
+        assert_eq!(said(&pack), 1, "{pack}");
+        assert!(
+            readable(&pack).contains(&format!(
+                "S02E03 marked as bad by Admin on {}: Poor sound. Nothing else was found.",
+                short_date(AT)
+            )),
+            "{pack}"
+        );
+        // A slot the copy no longer fills says nothing of the miss: its replacement filled it.
+        r.store
+            .put_selection(
+                crate::store::movie_slot(37724),
+                crate::store::SelectionEntry {
+                    hash: "0000000000000000000000000000000000000001".into(),
+                    file_path: "Other.mkv".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let (_, film) = r.page(&format!("/ui/copy/{ID}")).await;
+        assert_eq!(said(&film), 0, "{film}");
+        reads_as_a_copy_page_should(&film);
+    }
+
+    /// A release turned away with "Never fetch this" was not marked as bad, and its copy's page
+    /// words it as the title page does, for the whole copy and for an episode, and offers no mark
+    /// where it applies.
+    #[tokio::test]
+    async fn a_release_never_fetched_reads_as_the_title_page_words_it() {
+        use crate::turned_away::fixtures::{episode, row};
+        use crate::turned_away::{Reason, Scope};
+        let r = rig().await;
+        skyfall_served(&r.store).await;
+        pack_held(&r.store).await;
+        const AT: u64 = 1_800_000_000;
+        let never = |hash, scope| TurnedAwayRow {
+            reason: Reason::TurnedAway,
+            ..row(hash, scope, vec![], AT)
+        };
+        r.store
+            .turn_away(vec![
+                never(HASH, Scope::Everything),
+                never(PACK, episode(1396, 2, 3)),
+            ])
+            .await
+            .unwrap();
+        let (_, film) = r.page(&format!("/ui/copy/{ID}")).await;
+        let film = readable(&film);
+        assert!(
+            film.contains(&format!(
+                "Never fetched since {}, by Admin.",
+                short_date(AT)
+            )),
+            "{film}"
+        );
+        assert!(!film.contains("Marked as bad"), "{film}");
+        assert!(!film.contains("Turned away"), "{film}");
+        let (_, pack) = r.page(&format!("/ui/copy/{PACK_ID}")).await;
+        assert!(
+            readable(&pack).contains(&format!(
+                "S02E03 never fetched since {}, by Admin.",
+                short_date(AT)
+            )),
+            "{pack}"
+        );
+        assert!(!readable(&pack).contains("marked as bad by"), "{pack}");
+        reads_as_a_copy_page_should(&pack);
+    }
+
+    /// A release whose row does not decode is turned away for everything, and the page says so
+    /// and offers no mark; when the rows cannot be read at all it says that and offers none.
+    #[tokio::test]
+    async fn a_mark_that_cannot_be_read_offers_no_mark() {
+        let r = rig().await;
+        pack_held(&r.store).await;
+        r.store.put_raw_row("turned_away", PACK, b"not a row");
+        let (_, body) = r.page(&format!("/ui/copy/{PACK_ID}")).await;
+        assert!(mark_links(&body).is_empty(), "{body}");
+        assert!(
+            readable(&body)
+                .contains("DMM never fetches this release again: why could not be read."),
+            "{body}"
+        );
+        r.store.make_json_table_unreadable("turned_away");
+        let (status, body) = r.page(&format!("/ui/copy/{PACK_ID}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(mark_links(&body).is_empty(), "{body}");
+        assert!(
+            body.contains(
+                r#"<p class="problem">Whether this copy is marked as bad could not be read.</p>"#
+            ),
+            "{body}"
         );
     }
 }

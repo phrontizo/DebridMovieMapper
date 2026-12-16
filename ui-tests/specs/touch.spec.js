@@ -93,6 +93,8 @@ test('finding 3: on a phone every control is 44 pixels high and two buttons side
     'select',
     'text box',
     'checkbox label',
+    // The reasons of a mark as bad.
+    'radio button label',
     'standalone link',
     'card name',
   ]) {
@@ -141,7 +143,7 @@ test('finding 3: with a fine pointer at a desktop width nothing that can be pres
     }
   });
   await keep(testInfo, 'finding-3-desktop', { measured, gapsMeasured, lowest, closest, short, close, excused });
-  for (const kind of ['button', 'navigation link', 'filter pill', 'view switch', 'select', 'text box', 'checkbox label', 'standalone link', 'card name']) {
+  for (const kind of ['button', 'navigation link', 'filter pill', 'view switch', 'select', 'text box', 'checkbox label', 'radio button label', 'standalone link', 'card name']) {
     expect(measured[kind] ?? 0, kind).toBeGreaterThan(0);
   }
   for (const where of ['card', 'box', 'bar']) expect(gapsMeasured[where] ?? 0, `gaps on a ${where}`).toBeGreaterThan(0);
