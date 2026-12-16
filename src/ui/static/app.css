@@ -336,6 +336,7 @@ select {
 input[type="text"],
 input[type="password"],
 input[type="search"],
+input[type="number"],
 select {
   width: 100%;
   padding: var(--space-2) var(--space-2);
@@ -362,6 +363,7 @@ button,
 input[type="text"],
 input[type="password"],
 input[type="search"],
+input[type="number"],
 select,
 .bar nav a,
 .bar summary,
@@ -376,7 +378,8 @@ p.alone > a,
 .holds li > a,
 .availability > a,
 .trailer > a,
-.about-page section > a {
+.about-page section > a,
+.releases summary {
   min-height: var(--target-mouse);
 }
 
@@ -385,6 +388,7 @@ p.alone > a,
   input[type="text"],
   input[type="password"],
   input[type="search"],
+  input[type="number"],
   select,
   .bar nav a,
   .bar summary,
@@ -399,7 +403,8 @@ p.alone > a,
   .holds li > a,
   .availability > a,
   .trailer > a,
-  .about-page section > a {
+  .about-page section > a,
+  .releases summary {
     min-height: var(--target-thumb);
   }
 }
@@ -1611,4 +1616,96 @@ ul.picks {
   margin: var(--space-1) 0 0;
   color: var(--text-dim);
   font-size: var(--size-small);
+}
+
+/* An admin's box of a title's releases: the form that asks for the list, a show's two number
+   boxes narrow beside their labels, then the releases one block each, the name first and the
+   rest in smaller text under it, a rule between two. A release's name has no spaces to break at. */
+.releases form.ask {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.releases input[type="number"] {
+  width: 5rem;
+}
+
+ol.releases {
+  margin: var(--space-3) 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.box li.release,
+.turned-away li {
+  display: block;
+  padding: var(--space-2) 0;
+}
+
+.box li.release + li.release {
+  border-top: 1px solid var(--border);
+}
+
+.release p,
+.turned-away li p {
+  margin: 0;
+}
+
+.release .name,
+.turned-away .name {
+  overflow-wrap: anywhere;
+  font-size: var(--size-body);
+}
+
+/* A release a hard filter dropped is greyed: it can be read, and nothing on it can be pressed. */
+.release.filtered {
+  color: var(--text-dim);
+}
+
+/* A mark on a release states a fact, so it is drawn as a ribbon that states one is: the secondary
+   ink, a thin edge, the mark's corner. */
+.mark {
+  display: inline-block;
+  padding: 0 var(--space-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-mark);
+  color: var(--text-dim);
+  font-size: var(--size-mark);
+}
+
+.release .marks {
+  margin-top: var(--space-1);
+}
+
+/* "How it scored" opens under its release; it takes a plain button's edge, as the bar's "Menu"
+   does, so it reads as something to press and its edge reaches 3 to 1. */
+.releases summary {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-control);
+  background: var(--bg);
+  cursor: pointer;
+}
+
+/* How a release scored: each term's name and its points, the points right-aligned in one column. */
+.releases dl {
+  display: grid;
+  grid-template-columns: auto auto;
+  justify-content: start;
+  gap: 0 var(--space-4);
+  margin: 0 0 var(--space-2);
+}
+
+.releases dd {
+  margin: 0;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.release .actions {
+  margin: var(--space-1) 0 0;
 }

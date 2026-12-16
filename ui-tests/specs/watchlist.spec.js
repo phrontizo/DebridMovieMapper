@@ -194,7 +194,7 @@ test("each filter of My watchlist shows the titles its count says, in the whole 
   expect(await namesOf(page)).toEqual(whole);
 });
 
-// James's "Fetching" holds three cards, the most any filter of the household holds, so the order
+// James's "Fetching" holds four cards, the most any filter of the household holds, so the order
 // is checked on more than two. He has a password and no session of the scenario's, so he signs in
 // through the form.
 test("a filter reached with Tab and followed with Enter keeps the whole list's order", async ({ page }) => {

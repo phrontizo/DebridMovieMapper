@@ -819,7 +819,7 @@ pub fn score(r: &ReleaseInfo, prefs: &QualityPrefs) -> Option<i64> {
 
 /// The hard filter that keeps a release out of [`score`], in the order `score` applies them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HardFilter {
+pub(crate) enum HardFilter {
     Cam,
     AboveMaxResolution(u16),
     NotReadyNoSeeders,
@@ -827,7 +827,7 @@ pub enum HardFilter {
 
 /// One term of [`score`], in the order it adds them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Part {
+pub(crate) enum Part {
     Ready,
     Resolution(u16),
     WrongAudio,
@@ -841,14 +841,17 @@ pub enum Part {
 
 /// A term of [`score`] and the points it adds, negative for a penalty.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ScorePart {
+pub(crate) struct ScorePart {
     pub part: Part,
     pub points: i64,
 }
 
 /// [`score`] taken apart for the release list's "How it scored": each term that applies to `r`, in
 /// the order `score` adds them, whose points sum to `score`; or the hard filter that drops it.
-pub fn score_parts(r: &ReleaseInfo, prefs: &QualityPrefs) -> Result<Vec<ScorePart>, HardFilter> {
+pub(crate) fn score_parts(
+    r: &ReleaseInfo,
+    prefs: &QualityPrefs,
+) -> Result<Vec<ScorePart>, HardFilter> {
     if r.source == Source::Cam {
         return Err(HardFilter::Cam);
     }
@@ -901,7 +904,7 @@ pub fn score_parts(r: &ReleaseInfo, prefs: &QualityPrefs) -> Result<Vec<ScorePar
 /// for the episode `searched`, `Seasons` when its name names several seasons, `ThisEpisode` for
 /// a single episode, `Season` for a pack of one season whose name carries no episode code, and
 /// `Unknown` otherwise, a range or a handful of episodes (`S01E01-E05`, `S01E01E02`) among them.
-pub fn holds_of(c: &RawCandidate, searched: Option<(u32, u32)>) -> Holds {
+pub(crate) fn holds_of(c: &RawCandidate, searched: Option<(u32, u32)>) -> Holds {
     if searched.is_none() {
         return Holds::Film;
     }

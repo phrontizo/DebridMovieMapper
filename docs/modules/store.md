@@ -183,6 +183,7 @@ None of them expires.
 `turned_away` maps `<hash>` (a release turned away for everything) or `<hash>|<show>|<season>|<episode>` (one episode) to a JSON `turned_away::TurnedAwayRow`, the hash in lower case (`turned_away.md`).
 `turn_away(rows)` writes rows in one transaction, each in place of a row of the same release and scope.
 `allow_again(hash, scope)` deletes the row of that scope alone and answers whether there was one.
+For the scope of everything it also deletes each row of the release that does not decode, since such a row refuses the release for everything; another release's rows stay (`allowing_a_release_again_for_everything_deletes_its_rows_that_do_not_decode`).
 `try_turned_away` reads every row into a `turned_away::TurnedAway`; a row that does not decode puts its hash among the unreadable, which are refused for everything, and the other rows read (`a_turned_away_row_that_does_not_decode_is_unreadable_and_the_others_read`).
 It fails only when the read fails as a whole.
 `pick_requests` maps `picking::PickScope::key` to a JSON `picking::PickRequest` (`picking.md`).

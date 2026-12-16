@@ -995,7 +995,7 @@ Dates are written with `short_date`.
 
 ## A title's page
 
-`pages/title.rs` serves `GET /ui/title/{m|s}/{id}` and `GET /ui/title/{m|s}/{id}/availability`.
+`pages/title.rs` serves `GET /ui/title/{m|s}/{id}` and `GET /ui/title/{m|s}/{id}/availability`, and hands an admin's `POST …/pick`, `…/never` and `…/allow` to `pages/releases.rs` (below).
 The type and the id are read as `Form::title` reads them, and any path under `/ui/title/` other than these and a member's change (`…/change`, `…/started`) answers 404.
 The page answers 404 when `titles::ensure_title_for_page` returns nothing and the library neither holds nor lists the title.
 `ensure_title_for_page` waits for TMDB no longer than the page's bound, `pages::TMDB_WAIT` (15 seconds, finding 47 of the follow-up), and then returns what a failed read returns, the stored record or nothing.
@@ -1108,6 +1108,46 @@ A request that finds one running waits up to 10 seconds (`CHECK_WAIT`), then ans
 A title the library holds is never checked, by either route: `availability` returns `None` for it, judged before and after the wait, and the fragment route answers 404.
 The fragment route needs a session and carries the same headers as every other response.
 A check logs its failures at debug; TMDB and scraper errors carry no URL.
+
+### The releases of a title
+
+`pages/releases.rs` draws, on an admin's title page only, the box "Releases", the releases an admin turned away for the title, and how far a pick has got.
+A member's page carries none of it: no release's name, hash or copy address, and none of its controls, whatever its address asks for; each of the three POSTs answers a member 403 "Only an admin can pick a release or turn one away." (`a_member_is_refused_every_change`).
+The box searches nothing when the page opens (`opening_the_page_searches_nothing`).
+Its form is a GET to the page's own address with `releases=1`, and on a show's page the season and the episode, as number boxes filled in with the asked episode, else the first episode of the latest season the library holds, else S01E01; it waits with "Searching…", since the search reads TMDB and the release search.
+With `releases=1` the page calls `releases::search` once and draws every release it found, best first, the ones a hard filter dropped last (`the_list_is_searched_once_and_drawn_best_first`).
+A count above the list says "6 releases found, best first.", "1 release found." or "The search found no release."; a search that cannot run says why in the problem colour (`role="alert"`): "This title cannot be searched: its details are incomplete." for a title TMDB gives no IMDB id (`a_title_with_incomplete_details_cannot_be_searched`), TMDB gave no answer, the search got no answer, or the turned-away releases or the corrections could not be read.
+The list as a whole, its reads of TMDB, the search and the season counts, is bounded by `pages::LIST_WAIT` (50 s), inside the minute after which `app.js` puts a waiting button back, so a second press never searches while the first search still runs.
+A list that runs out says "The search took too long. Try again." (`a_search_that_does_not_answer_in_time_says_so`).
+Each release is a `li.release`: its name ("A release with no name" when it has none), what it holds and its facts ("Season 1, all 6 episodes · 1080p · BluRay · HEVC · 14 GB", the count of episodes from TMDB's season, else "every episode"), whether it is ready now or how many share it, with its score, its marks (`span.mark`), "How it scored" (`details.scored`, a row per `release::ScorePart` and the score last, the sharers' row reading "Shared by 30" so that "source" means only where the release came from), and its buttons.
+Each button is described by the line's name (`aria-describedby`), so a screen reader that moves from button to button names the release (`each_button_is_described_by_its_releases_name`).
+The marks are "In the library", "DMM's choice", "Picked", "Never fetched since 3 Dec: Poor sound", "Failed a check on 2 Dec: …" in `picking::failure_words`, and "Corrected to another title" (`each_mark_is_drawn_in_its_words`); a row turned away with no time recorded gives no date.
+A release a hard filter dropped is `li.release.filtered`, drawn in the dim colour with its filter's words in place of its score and no button: "A camera recording", "Above the highest resolution (2160p)", the release's own resolution, and "Not ready and no one shares it".
+It keeps its marks, so the library's copy above `MAX_RESOLUTION` still reads "In the library", a pick of it "Picked", and a filtered release turned away "Never fetched" (`a_filtered_line_keeps_its_marks`).
+"Pick this release" posts to `…/pick` with the release's hash, what it holds, the episode, and the hashes ranked above it, which the pick passes over; it waits with "Picking…".
+A release that holds several seasons says "This release holds several seasons, so it cannot be picked." and offers no pick, and a title that is leaving, or that only came with another title, offers none either, with a line that says why.
+"Never fetch this" posts to `…/never`; a release turned away offers "Allow again" in its place, which posts every scope that applies on this page, and a release a correction moved to another title offers neither.
+On a film's page a scope is only "all": a row of an episode of a show that shares the film's number is not one of the film's (`allow_again_on_a_line_sends_only_what_the_page_reads`).
+A release with a row that does not decode is turned away for everything, and its line's "Allow again" posts "all", which also deletes that row (`Store::allow_again`).
+The turned-away box below cannot list such a row, since its titles cannot be read.
+
+`POST …/pick` checks its fields only for form: a 40-character hex hash, what the release holds as the page sent it, an episode on a show's page and none on a film's, and at most 200 passed-over hashes, each 40 hex; anything else answers 400, and nothing is searched again.
+It refuses with 409 a release of several seasons, a title that is leaving or only came along, a release turned away or corrected away from the title, and a second pick while the first is on its way ("A pick of this is still being fetched. Pick again once it is done."), and records nothing then (`a_pick_that_cannot_be_is_refused_and_records_nothing`).
+Otherwise `picking::request` records it and wakes the pick job, and the page leads back with "DMM fetches the release you picked. This page says how far it has got." (`a_pick_records_a_request_and_leads_back_to_the_title`).
+Before setup is finished the pick is recorded and the page says "Picks wait until setup is finished." (`before_setup_a_pick_is_recorded_and_the_page_says_it_waits`).
+The log line of a pick names the release by the first eight characters of its hash.
+`POST …/never` turns the release away for the title and every other title its record holds, with "Turned away" as its reason, and leads back to `?did=never&hash=…` with "DMM never fetches that release again."; `POST …/allow` takes the scopes it was sent off the table and leads back to `?did=allowed&hash=…&scope=…` with "DMM may fetch that release again." (`never_fetch_this_turns_a_release_away_and_allow_again_undoes_it`).
+Each notice is drawn only while it holds, so an address typed by hand says nothing false: "never" while the release is turned away, "allowed" while it is turned away for none of the scopes named, "picked" while the title has an open pick, and "pick-waits" while setup is not finished (`a_notice_typed_by_hand_says_nothing_false`).
+On a show's page all three lead back to the episode they were sent from.
+A POST from someone signed out answers 401 and writes nothing (`a_signed_out_change_is_refused_and_writes_nothing`).
+
+While a pick is on its way, the line under "What the library holds" of the picked release's own record, or a line of its own when the library holds no record of it, says how far it has got: "Picked: waiting to be fetched", "Picked: being fetched (42%)", "Picked: being checked", and on a show "Picked for S01E03: …" (`a_picks_progress_is_said_on_its_line`).
+The copy it replaces keeps its own line until the swap.
+A pick of the copy the library already holds is checked where it is, so its line reads "Picked: waiting to be checked", then "Picked: being checked" (`a_pick_of_the_copy_held_waits_to_be_checked`).
+A copy whose slot a pick marks ends "Picked".
+A pick that failed in the last seven days says "The pick failed: DMM could not check it. The library keeps the copy it had.", the last sentence only when the title holds a copy (`a_live_pick_is_marked_and_a_failed_one_says_why`).
+While a pick of a title the library holds and someone lists is on its way, the title's card and ribbon read "Fetching" (`model::TitleFacts::pick_on_its_way`, `a_held_title_whose_pick_is_on_its_way_is_fetching`).
+Below the box, "Releases DMM never fetches for this title" lists each row of the turned-away table for the title: its name, or "A release turned away on 3 Dec", its episode on a show, its reason, who turned it away and when (the day only once, for a row with no name), and "Allow again", described by the row's name (`the_releases_turned_away_are_listed_with_allow_again`).
 
 ## A copy's page
 

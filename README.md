@@ -544,6 +544,27 @@ On the title's page, under "What the library holds", "This is not Skyfall?" lead
 These screens never show the name of a file or a release.
 When DMM cannot tell which file in the library they watched, it says so and leaves the change to an admin.
 
+### Picking a release, and turning one away
+
+An admin can see every release the search finds for a title and choose the one DMM fetches.
+At the end of a title's page, "Show the releases" searches once and lists them best first; on a show's page, choose the season and episode first.
+Each release says what it holds, its quality, its size and the language of its sound, whether the debrid service has it ready, and its score, and "How it scored" shows where the points came from.
+Marks say which release the library holds, which one DMM would choose, and which ones failed a check or were turned away.
+A release DMM would never fetch, such as a camera recording or one above `MAX_RESOLUTION`, is greyed at the end of the list with the reason.
+
+"Pick this release" asks DMM to fetch that release and swap it in for the copy the library holds.
+The page answers at once, and the picked release's line under "What the library holds" says how far the pick has got: waiting to be fetched, being fetched, or being checked.
+A pick of the copy the library already holds is checked where it is, so its line says it is waiting to be checked.
+DMM checks a picked release as it checks any other, and swaps it in only when it passes; after that, the upgrade engine never replaces it with one of the releases that ranked above it when you picked.
+If the pick fails, the title's page says why for seven days, and the library keeps the copy it had.
+A release that holds several seasons cannot be picked.
+Nothing can be picked for a title that is leaving, or for one that is in the library only because it came inside a release fetched for another title.
+Picks made before setup is finished wait until it is.
+
+"Never fetch this" turns a release away for every title it holds: DMM never fetches it again for any title, from a list, an upgrade or a move.
+The releases turned away for a title are listed at the end of its page, with who turned each away and when, and "Allow again" undoes it.
+Members do not see any of this.
+
 ### Linking Jellyfin
 
 With `JELLYFIN_URL`, `JELLYFIN_API_KEY` and `JELLYFIN_RCLONE_MOUNT_PATH` set, an admin can link a user to a Jellyfin account on the users page.

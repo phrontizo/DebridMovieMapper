@@ -190,6 +190,21 @@ test("a member's change of a title on her own list posts and redirects", async (
   );
 });
 
+test("an admin's list of a title's releases is asked for, and a pick posts and redirects", async ({ page, context }) => {
+  const h = await start('household');
+  await signIn(context, h, 'admin');
+  const film = h.releases.film.path;
+  await page.goto(at(h, film));
+  const listed = await answer(page, 'GET', film, () => page.getByRole('button', { name: 'Show the releases' }).click());
+  expect(listed.status).toBe(200);
+  expect(new URL(page.url()).searchParams.get('releases')).toBe('1');
+  await expect(page.locator('li.release')).toHaveCount(6);
+  const line = page.locator('li.release').filter({ has: page.locator('p.name', { hasText: /^Zwart\.Hall\.2015\.1080p\.WEB-DL\.x265$/ }) });
+  const picked = await answer(page, 'POST', `${film}/pick`, () => line.getByRole('button', { name: 'Pick this release' }).click());
+  expect(picked).toEqual({ status: 303, location: `${film}?did=picked` });
+  await expect(page.getByRole('status')).toHaveText('DMM fetches the release you picked. This page says how far it has got.');
+});
+
 test('every setup form that waits on another service posts and redirects', async ({ page }) => {
   const setup = await start('setup');
   const posts = [];

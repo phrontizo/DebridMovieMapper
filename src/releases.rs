@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 
 /// One release the search found.
 #[derive(Debug, Clone)]
-pub struct Line {
+pub(crate) struct Line {
     pub info: ReleaseInfo,
     pub holds: Holds,
     /// How it scored, or the hard filter that dropped it.
@@ -27,7 +27,7 @@ pub struct Line {
 
 /// What one search found.
 #[derive(Debug, Clone, Default)]
-pub struct ReleaseList {
+pub(crate) struct ReleaseList {
     /// The releases `release::rank` keeps, in its order.
     pub ranked: Vec<Line>,
     /// The releases a hard filter dropped, in the order the search gave them.
@@ -36,7 +36,7 @@ pub struct ReleaseList {
 
 /// A mark on a line (rule 7).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Mark {
+pub(crate) enum Mark {
     /// The library holds this release for what was searched.
     InTheLibrary,
     /// The release DMM would fetch now ([`dmms_choice`]).
@@ -54,7 +54,7 @@ pub enum Mark {
 
 /// Why a line cannot be picked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Unpickable {
+pub(crate) enum Unpickable {
     Filtered,
     SeveralSeasons,
     CorrectedAway,
@@ -65,7 +65,7 @@ pub enum Unpickable {
 /// what was searched, the releases a pick names, the turned-away releases, the title's blacklist
 /// (`Store::blacklist_entries_for`) and what corrections moved away from it
 /// (`Store::corrected_away_from`).
-pub struct Facts<'a> {
+pub(crate) struct Facts<'a> {
     pub held: &'a HashSet<String>,
     pub picked: &'a HashSet<String>,
     pub turned_away: &'a TurnedAway,
@@ -81,7 +81,7 @@ pub struct Facts<'a> {
 /// correction or a turned-away row: [`marks`] shows those. A show request that names no episode
 /// is refused with [`AppError::NoEpisode`] and searches nothing: the search would answer for the
 /// first episode, and every line would read as a film.
-pub async fn search(
+pub(crate) async fn search(
     scraper: &dyn Scraper,
     prefs: &QualityPrefs,
     req: &AcquireRequest,
@@ -181,7 +181,12 @@ fn turned_away_for(
 
 /// The marks of `line` on the list of `req`, in [`Mark`]'s order; `dmms_choice` says whether it is
 /// [`dmms_choice`]'s.
-pub fn marks(line: &Line, req: &AcquireRequest, facts: &Facts<'_>, dmms_choice: bool) -> Vec<Mark> {
+pub(crate) fn marks(
+    line: &Line,
+    req: &AcquireRequest,
+    facts: &Facts<'_>,
+    dmms_choice: bool,
+) -> Vec<Mark> {
     let hash = line.info.info_hash.to_ascii_lowercase();
     let wanted = wanted(req);
     let mut marks = Vec::new();
@@ -213,7 +218,11 @@ pub fn marks(line: &Line, req: &AcquireRequest, facts: &Facts<'_>, dmms_choice: 
 /// blacklisted for the title, corrected away from it, turned away for it or of several seasons,
 /// and, for a film, not one the search shows as a set while a release of the film alone is left.
 /// This is `acquire`'s order without the steps it can only take once a release is added.
-pub fn dmms_choice(list: &ReleaseList, req: &AcquireRequest, facts: &Facts<'_>) -> Option<usize> {
+pub(crate) fn dmms_choice(
+    list: &ReleaseList,
+    req: &AcquireRequest,
+    facts: &Facts<'_>,
+) -> Option<usize> {
     let wanted = wanted(req);
     let eligible: Vec<usize> = list
         .ranked
@@ -241,7 +250,7 @@ pub fn dmms_choice(list: &ReleaseList, req: &AcquireRequest, facts: &Facts<'_>) 
 /// Whether `line`, with its `marks`, can be picked: not when a hard filter dropped it, it holds
 /// several seasons, a correction moved it away, or it is turned away. A release that failed one of
 /// DMM's checks can be (rule 8).
-pub fn pickable(line: &Line, marks: &[Mark]) -> Result<(), Unpickable> {
+pub(crate) fn pickable(line: &Line, marks: &[Mark]) -> Result<(), Unpickable> {
     if line.parts.is_err() || line.score.is_none() {
         return Err(Unpickable::Filtered);
     }
@@ -262,7 +271,7 @@ pub fn pickable(line: &Line, marks: &[Mark]) -> Result<(), Unpickable> {
 
 /// The hashes ranked above `hash` in `list`, lowercased, best first: the releases a pick of it
 /// passes over (rule 10). None when `list.ranked` does not hold it.
-pub fn passed_over(list: &ReleaseList, hash: &str) -> Vec<String> {
+pub(crate) fn passed_over(list: &ReleaseList, hash: &str) -> Vec<String> {
     let Some(at) = list
         .ranked
         .iter()

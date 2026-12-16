@@ -99,6 +99,7 @@ A pick puts nothing on a list (rule 20, `a_pick_does_not_put_the_title_on_a_list
 `failure_words(reason)` gives the title page's words for a failed pick's reason (decision 23), under the wording rules of `DESIGN.md`: none says "download", "torrent" or "cached" (`the_failure_words_name_no_download_torrent_or_cache`).
 `WrongTitle` is "it is another title", `BadAudio` "its sound is not in the language set", `EpisodeMissing` "it lacks the episode" and `FilmMissing` "it lacks the film".
 `Dead`, `Stalled`, `NeverResolved`, `InfoUnfetchable`, `SelectStuck` and `AddFailed` are "the debrid service could not fetch it".
-`ProbeUnfetchable` and `Unverifiable` are "DMM could not check its sound".
+`Unverifiable` is "DMM could not check its sound".
+`ProbeUnfetchable` is "DMM could not check it", since it covers a check put off for a day as well as a file the probe could not fetch.
 The job's own reasons are worded too: `NotOffered` is "the search no longer offers this release", `SeveralSeasons` "it holds several seasons", `TurnedAway` "it is turned away for this title" and `CorrectedAway` "a correction moved it to another title".
 Any other reason is "something went wrong", among them `NotACopy`, and `Gone`, which a pick's copy that `observe` removed for no check's reason fails with.

@@ -430,7 +430,7 @@ fn becoming(placements: &[&Placement], name: &dyn Fn(TitleRef) -> String) -> Str
 }
 
 /// A size as the pages write one: "8 GB", "2.5 GB", "50 MB", "4 KB".
-fn size_text(bytes: u64) -> String {
+pub(super) fn size_text(bytes: u64) -> String {
     const UNITS: [(u64, &str); 3] = [(1_000_000_000, "GB"), (1_000_000, "MB"), (1_000, "KB")];
     for (unit, name) in UNITS {
         if bytes >= unit {

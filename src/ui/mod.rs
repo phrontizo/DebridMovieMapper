@@ -77,6 +77,8 @@ pub struct UiService {
     moves: Arc<pages::settings::PendingMoves>,
     /// How long a page waits for TMDB: [`pages::TMDB_WAIT`], or less in a test.
     tmdb_wait: std::time::Duration,
+    /// How long a title's release list may take: [`pages::LIST_WAIT`], or less in a test.
+    list_wait: std::time::Duration,
 }
 
 /// A signed-in request, handed to every page.
@@ -100,6 +102,8 @@ pub(crate) struct Ctx {
     pub(crate) moves: Arc<pages::settings::PendingMoves>,
     /// How long the page waits for TMDB at most ([`pages::TMDB_WAIT`]).
     pub(crate) tmdb_wait: std::time::Duration,
+    /// How long a title's release list may take at most ([`pages::LIST_WAIT`]).
+    pub(crate) list_wait: std::time::Duration,
 }
 
 impl UiService {
@@ -117,6 +121,7 @@ impl UiService {
             )),
             moves: Arc::new(pages::settings::PendingMoves::new()),
             tmdb_wait: pages::TMDB_WAIT,
+            list_wait: pages::LIST_WAIT,
         }
     }
 
@@ -125,6 +130,14 @@ impl UiService {
     #[cfg(test)]
     pub(crate) fn with_tmdb_wait(mut self, wait: std::time::Duration) -> Self {
         self.tmdb_wait = wait;
+        self
+    }
+
+    /// This service with a title's release list bounded by `wait`, so a test of the bound need
+    /// not wait [`pages::LIST_WAIT`].
+    #[cfg(test)]
+    pub(crate) fn with_list_wait(mut self, wait: std::time::Duration) -> Self {
+        self.list_wait = wait;
         self
     }
 
@@ -291,6 +304,7 @@ impl UiService {
                 checks: self.checks.clone(),
                 moves: self.moves.clone(),
                 tmdb_wait: self.tmdb_wait,
+                list_wait: self.list_wait,
             },
             req,
         )

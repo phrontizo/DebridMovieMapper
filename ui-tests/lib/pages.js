@@ -64,6 +64,13 @@ export const householdPages = [
   page('copy-change-episode', (s) => `${s.copies.corrected}/change?file=0&to=s.302`, false),
   page('copy-change-confirm', (s) => `${s.copies.corrected}/change?file=0&to=m.301`, false),
   page('copy-undo-confirm', (s) => `${s.copies.corrected}/undo?file=1`, false),
+  // The releases of a title, which only an admin's page lists: those of a film the library holds,
+  // with a line of each mark and the greyed lines of a hard filter; those of an episode of a show,
+  // with a pack of its season and a release of several seasons; and a film whose pick is being
+  // fetched.
+  page('title-releases', (s) => `${s.releases.film.path}?releases=1`, false),
+  page('title-releases-show', (s) => `${s.releases.show.path}?releases=1&season=1&episode=2`, false),
+  page('title-picked', (s) => s.releases.picked.path, false),
   page('users', () => '/ui/users', false),
   page('finished', () => '/ui/finished', false),
   page('settings', () => '/ui/settings', false),

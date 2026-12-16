@@ -50,6 +50,11 @@ const RIBBONS = [
   'Not in the library',
 ];
 
+// The start of the markup of two parts of a title's releases drawn in the dim colour: the line
+// that names the filter a greyed release was dropped by, and a mark. Axe must have checked each of
+// them in each theme.
+const RELEASE_PARTS = ['<p class="filter">', '<span class="mark">'];
+
 /** The words of the ribbon a node of axe's is, "Leaving" without its date, or undefined. */
 const ribbonWords = (html) => {
   const words = /class="ribbon ribbon-[a-z]+"[^>]*>([^<]+)</.exec(html)?.[1];
@@ -65,6 +70,9 @@ test('finding 1: axe finds no colour contrast violation on any page, in light an
   const counts = { light: { checked: 0, incomplete: {} }, dark: { checked: 0, incomplete: {} } };
   // The kinds of ribbon axe checked, by their words, in each theme.
   const ribbons = { light: new Set(), dark: new Set() };
+  // The greyed line of a release a filter dropped, and the marks of a release, which axe checked,
+  // in each theme.
+  const releaseParts = { light: new Set(), dark: new Set() };
   const visited = await surveyEveryPage(page, context, s, async (name) => {
     await loadImages(page);
     for (const scheme of ['light', 'dark']) {
@@ -78,6 +86,8 @@ test('finding 1: axe finds no colour contrast violation on any page, in light an
       for (const node of checkedNodes) {
         const words = ribbonWords(node.html);
         if (words) ribbons[scheme].add(words);
+        const part = RELEASE_PARTS.find((p) => node.html.startsWith(p));
+        if (part) releaseParts[scheme].add(part);
       }
       for (const node of nodes(results.incomplete)) {
         const why = node.any[0]?.data?.messageKey ?? 'no reason given';
@@ -121,6 +131,7 @@ test('finding 1: axe finds no colour contrast violation on any page, in light an
     counts,
     checked,
     ribbons: { light: [...ribbons.light].sort(), dark: [...ribbons.dark].sort() },
+    releaseParts: { light: [...releaseParts.light].sort(), dark: [...releaseParts.dark].sort() },
     violations,
   });
   // Every page, in each theme, had text for axe to check.
@@ -128,6 +139,8 @@ test('finding 1: axe finds no colour contrast violation on any page, in light an
   for (const [where, count] of Object.entries(checked)) expect(count, where).toBeGreaterThan(0);
   // Every kind of ribbon was checked in each theme.
   for (const scheme of ['light', 'dark']) expect([...ribbons[scheme]].sort(), scheme).toEqual([...RIBBONS].sort());
+  // The greyed lines and the marks of a title's releases were checked in each theme.
+  for (const scheme of ['light', 'dark']) expect([...releaseParts[scheme]].sort(), scheme).toEqual([...RELEASE_PARTS].sort());
   expect(violations).toEqual([]);
   const notChecked = grouped(
     incomplete.filter((node) => !Object.hasOwn(LET_THROUGH, node.why)),

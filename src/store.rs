@@ -6747,21 +6747,43 @@ impl Store {
         Self::flatten_join(result)
     }
 
-    /// "Allow again" (rule 31): delete the row of the release `hash` for `scope`. Answers whether
-    /// there was one.
+    /// "Allow again" (rule 31): delete the row of the release `hash` for `scope`, and, for
+    /// [`Scope::Everything`](crate::turned_away::Scope::Everything), each row of the release that
+    /// does not decode, since such a row refuses the release for everything (decision 11). Answers
+    /// whether there was one.
     pub async fn allow_again(
         &self,
         hash: String,
         scope: crate::turned_away::Scope,
     ) -> Result<bool, AppError> {
         let key = turned_away_key(&hash, scope);
+        let whole = scope == crate::turned_away::Scope::Everything;
+        let hash = hash.to_ascii_lowercase();
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<bool, redb::Error> {
             let txn = db.begin_write()?;
-            let removed = txn
-                .open_table(TURNED_AWAY_TABLE)?
-                .remove(key.as_str())?
-                .is_some();
+            let removed = {
+                let mut table = txn.open_table(TURNED_AWAY_TABLE)?;
+                let mut keys = vec![key];
+                if whole {
+                    let ours = |k: &str| k == hash || k.starts_with(&format!("{hash}|"));
+                    for row in table.iter()? {
+                        let (k, v) = row?;
+                        let undecodable =
+                            serde_json::from_slice::<crate::turned_away::TurnedAwayRow>(v.value())
+                                .is_err();
+                        let theirs = ours(&k.value().to_ascii_lowercase());
+                        if undecodable && theirs && !keys.iter().any(|x| x == k.value()) {
+                            keys.push(k.value().to_string());
+                        }
+                    }
+                }
+                let mut removed = false;
+                for k in &keys {
+                    removed |= table.remove(k.as_str())?.is_some();
+                }
+                removed
+            };
             txn.commit()?;
             Ok(removed)
         })
@@ -16416,6 +16438,32 @@ mod tests {
 
         st.make_json_table_unreadable("turned_away");
         assert!(st.try_turned_away().await.is_err());
+    }
+
+    /// A row that does not decode refuses its release for everything (decision 11), so allowing
+    /// the release again for everything deletes it too; its rows that decode keep their scopes,
+    /// and another release's row that does not decode stays.
+    #[tokio::test]
+    async fn allowing_a_release_again_for_everything_deletes_its_rows_that_do_not_decode() {
+        let st = Store::in_memory();
+        st.turn_away(vec![row("aaaa", episode(9, 2, 3), vec![], 1)])
+            .await
+            .unwrap();
+        st.put_raw_row("turned_away", "aaaa", b"not a row");
+        st.put_raw_row("turned_away", "aaaa|9|1|1", b"not a row");
+        st.put_raw_row("turned_away", "aaaab|9|1|1", b"not a row");
+        st.put_raw_row("turned_away", "cccc", b"not a row");
+        assert!(st
+            .allow_again("AAAA".into(), Scope::Everything)
+            .await
+            .unwrap());
+        let all = st.try_turned_away().await.unwrap();
+        assert_eq!(
+            all.unreadable,
+            std::collections::HashSet::from(["aaaab".to_string(), "cccc".to_string()])
+        );
+        assert_eq!(all.of("aaaa").len(), 1);
+        assert_eq!(all.of("aaaa")[0].scope, episode(9, 2, 3));
     }
 
     #[tokio::test]

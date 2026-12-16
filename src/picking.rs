@@ -106,9 +106,9 @@ pub struct SlotPick {
     pub at: u64,
 }
 
-/// What [`request`] did with a pick. `pub`, with [`request`], until the title page's pick calls it.
+/// What [`request`] did with a pick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Requested {
+pub(crate) enum Requested {
     /// Recorded; the pick job takes it up at once.
     Recorded,
     /// Refused: a pick of the same scope is on its way (decision 7).
@@ -119,7 +119,7 @@ pub enum Requested {
 
 /// Record the pick `req` and wake the pick job, answering at once (rule 10): the job fetches,
 /// checks and swaps it in on its own.
-pub async fn request(app: &AppState, req: PickRequest) -> Result<Requested, AppError> {
+pub(crate) async fn request(app: &AppState, req: PickRequest) -> Result<Requested, AppError> {
     if !app.store.put_pick_request(req).await? {
         return Ok(Requested::InFlight);
     }
@@ -160,7 +160,9 @@ pub(crate) fn failure_words(reason: &str) -> &'static str {
         "Dead" | "Stalled" | "NeverResolved" | "InfoUnfetchable" | "SelectStuck" | ADD_FAILED => {
             "the debrid service could not fetch it"
         }
-        PROBE_UNFETCHABLE | UNVERIFIABLE => "DMM could not check its sound",
+        UNVERIFIABLE => "DMM could not check its sound",
+        // The reason of a check put off for a day as well as of a file the probe could not fetch.
+        PROBE_UNFETCHABLE => "DMM could not check it",
         NOT_OFFERED => "the search no longer offers this release",
         crate::upgrade::SEVERAL_SEASONS => "it holds several seasons",
         TURNED_AWAY => "it is turned away for this title",
@@ -3022,6 +3024,9 @@ mod job_tests {
             failure_words("Unverifiable"),
             "DMM could not check its sound"
         );
+        // A check put off for a day fails as one whose file the probe could not fetch, so the
+        // words cover both.
+        assert_eq!(failure_words("ProbeUnfetchable"), "DMM could not check it");
         assert_eq!(failure_words("BadSubtitle"), "something went wrong");
     }
 }

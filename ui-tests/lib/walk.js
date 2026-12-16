@@ -122,8 +122,9 @@ export function fillForm(button, plan) {
  * titles setup's library step leaves on no list, the view of each title list and the view switch's
  * pressed button, the lines of the availability box, how many cards there are and their ids, how
  * many titles a search for a copy's right title found, the
- * card the address's fragment lands on and the card after it, a dim line, and whether the bar's
- * "Menu" is open and how many of the controls it holds cannot be seen.
+ * card the address's fragment lands on and the card after it, a dim line, whether the bar's
+ * "Menu" is open and how many of the controls it holds cannot be seen, and what the box of a
+ * title's releases says of its search.
  */
 export function pageSays() {
   const text = (el) => (el ? el.textContent.replace(/\s+/g, ' ').trim() : null);
@@ -178,6 +179,9 @@ export function pageSays() {
       };
     })(),
     dim: text(document.querySelector('main p.dim')),
+    // What the box of a title's releases says of its search: how many it found, or why it could
+    // not search.
+    releases: text(document.querySelector('section.releases p.dim, section.releases p.problem')),
   };
 }
 

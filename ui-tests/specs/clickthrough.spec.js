@@ -310,6 +310,33 @@ const LEADS_TO = [
     holds: (a, c, w) =>
       (a.noticeGood && fresh(a, w) && /^Changed: what DMM showed as .+ is now .+\.$/.test(a.notice)) || `no notice says it: ${a.notice ?? 'none'}`,
   },
+  {
+    // An admin's "Show the releases" lists what the search found, best first. Where it could not
+    // search, as for the household's titles TMDB gives no details, the box says why, and the press
+    // is kept as refused.
+    says: 'shows the releases found',
+    when: (c) => c.kind === 'submit' && c.method === 'GET' && /^\/ui\/title\/[ms]\/\d+$/.test(c.action),
+    holds: (a) => /^(\d+ releases found, best first|1 release found|The search found no release)\.$/.test(a.releases ?? '') || `the box says ${a.releases ?? 'nothing'}`,
+  },
+  {
+    // A pick leads back to the title, which says in the good colour that DMM fetches it. One the
+    // page refuses says why, and is kept as refused.
+    says: 'says DMM fetches the release picked',
+    when: post(/^\/ui\/title\/[ms]\/\d+\/pick$/),
+    holds: (a, c, w) =>
+      (a.noticeGood && fresh(a, w) && a.notice === 'DMM fetches the release you picked. This page says how far it has got.') ||
+      `no notice says it: ${a.notice ?? 'none'}`,
+  },
+  {
+    says: 'says DMM never fetches the release again',
+    when: post(/^\/ui\/title\/[ms]\/\d+\/never$/),
+    holds: (a, c, w) => (a.noticeGood && fresh(a, w) && a.notice === 'DMM never fetches that release again.') || `no notice says it: ${a.notice ?? 'none'}`,
+  },
+  {
+    says: 'says DMM may fetch the release again',
+    when: post(/^\/ui\/title\/[ms]\/\d+\/allow$/),
+    holds: (a, c, w) => (a.noticeGood && fresh(a, w) && a.notice === 'DMM may fetch that release again.') || `no notice says it: ${a.notice ?? 'none'}`,
+  },
 ];
 
 /** Whether `address` is on loopback, or is no address a request goes to. */

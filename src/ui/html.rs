@@ -1769,14 +1769,16 @@ mod tests {
     #[test]
     fn a_controls_edge_has_a_token_of_its_own() {
         // Finding 35 and 36 of the follow-up: a tick's box, which the stylesheet draws, and the
-        // bar's "Menu" take a control's edge too.
+        // bar's "Menu" take a control's edge too, and so do the box of a number, the season and
+        // episode of a show's releases, and the "How it scored" that opens under a release.
         assert_eq!(
             using("--border-control"),
             set(&[
-                r#"input[type="text"], input[type="password"], input[type="search"], select"#,
+                r#"input[type="text"], input[type="password"], input[type="search"], input[type="number"], select"#,
                 r#"input[type="checkbox"]"#,
                 "button",
                 ".bar summary",
+                ".releases summary",
                 ".view-switch button",
                 ".pill",
             ])
@@ -1996,14 +1998,15 @@ mod tests {
 
     /// What can be pressed, as the stylesheet lists it for its least height: a button, a text box,
     /// a select, a navigation link, a filter, the label of a tick in a table or among a setting's
-    /// fields, and each link that stands alone, outside a sentence.
+    /// fields, each link that stands alone, outside a sentence, and the "How it scored" that opens
+    /// under a release.
     /// A card's name is not among them: its poster, a link to the same page and far larger, is the
     /// target that opens the title (round 1 of task 10, C-M1).
     const PRESSED: &str = "button, input[type=\"text\"], input[type=\"password\"], \
-        input[type=\"search\"], select, .bar nav a, .bar summary, .pill, label.cell, \
-        .setting-fields label.check, footer a, table.list td > a, .actions > a, \
+        input[type=\"search\"], input[type=\"number\"], select, .bar nav a, .bar summary, .pill, \
+        label.cell, .setting-fields label.check, footer a, table.list td > a, .actions > a, \
         p.alone > a, .picks li > a, .holds li > a, .availability > a, .trailer > a, \
-        .about-page section > a";
+        .about-page section > a, .releases summary";
 
     /// The screens that take the larger targets: a narrow one, or one pressed with a finger.
     const THUMB: &str = "@media (pointer: coarse), (max-width: 40rem)";
