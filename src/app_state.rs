@@ -120,6 +120,11 @@ pub struct AppState {
     /// takes it from the engine (`AcquisitionEngine::reconcile_nudge`), so the nudge `observe`
     /// sends reaches the jobs; a test `AppState` built by hand has a channel of its own.
     pub reconcile_nudge: tokio::sync::watch::Sender<u64>,
+    /// Runs the pick job early (`picking::run_once`, on `scheduler::periodic_or_nudged`): a pick
+    /// request sends it, `observe` once a pick it checked has passed, and the reconcile job at the
+    /// end of each run. [`Self::build`] takes it from the engine
+    /// (`AcquisitionEngine::pick_nudge`), as `reconcile_nudge`.
+    pub pick_nudge: tokio::sync::watch::Sender<u64>,
     /// Runs the scan loop's next tick at once, and the account move's next run, as
     /// `reconcile_nudge` runs the watchlist jobs. A switch to another debrid account nudges it.
     pub scan_nudge: tokio::sync::watch::Sender<u64>,
@@ -209,6 +214,7 @@ impl AppState {
         let run_gate = Arc::new(crate::account_move::RunGate::default());
         // The engine's own sender, so the reconcile job `observe` wakes is the one the scheduler runs.
         let reconcile_nudge = engine.reconcile_nudge().clone();
+        let pick_nudge = engine.pick_nudge().clone();
         Ok(AppState {
             provider: provider.clone(),
             tmdb_client: connections.tmdb.clone(),
@@ -224,6 +230,7 @@ impl AppState {
             engine,
             read_activity: Arc::new(crate::read_activity::ReadActivity::new()),
             reconcile_nudge,
+            pick_nudge,
             scan_nudge: tokio::sync::watch::channel(0).0,
             run_gate,
             jellyfin_gate: Arc::new(crate::account_move::RunGate::default()),

@@ -550,6 +550,14 @@ pub(crate) fn upgrade_first_run_delay(app: &AppState) -> Duration {
 /// kept a title from removal. All three do nothing until first-start setup is finished, and the run
 /// does nothing while no provider or no TMDB key is set (`Connections::ready_to_run`).
 pub(crate) async fn reconcile_job(app: &AppState, namer: &TitleNamer, now: u64) {
+    reconcile_run(app, namer, now).await;
+    // The pick job takes up what this run left it, however the run ended (decision 19 of the
+    // releases plan).
+    app.pick_nudge.send_modify(|n| *n = n.wrapping_add(1));
+}
+
+/// One run of [`reconcile_job`], up to its nudge of the pick job.
+async fn reconcile_run(app: &AppState, namer: &TitleNamer, now: u64) {
     if !app.connections.ready_to_run() {
         return;
     }
@@ -909,6 +917,26 @@ async fn announce_upgrade_engine(app: &AppState, secs: u64, first: Duration) {
     }
 }
 
+/// The pick job (`picking::run_once`, decision 19 of the releases plan): every
+/// `WATCHLIST_SYNC_INTERVAL_SECS`, and at once on `AppState::pick_nudge`, which a pick, `observe`
+/// once a pick's copy passed, and the end of each reconcile run send. Until `shutdown` fires.
+async fn pick_task(app: AppState, shutdown: watch::Receiver<bool>) {
+    let config = app.config.clone();
+    let changed = app.config.changed();
+    let nudge = app.pick_nudge.subscribe();
+    periodic_or_nudged(
+        move || Duration::from_secs(config.get().watchlist.sync_interval_secs),
+        changed,
+        nudge,
+        shutdown,
+        move || {
+            let app = app.clone();
+            async move { crate::picking::run_once(&app).await }
+        },
+    )
+    .await;
+}
+
 /// Spawn all background jobs over `app`, returning when all have stopped (after shutdown).
 pub async fn run(app: AppState, shutdown: watch::Receiver<bool>) {
     let mut handles = Vec::new();
@@ -971,6 +999,8 @@ pub async fn run(app: AppState, shutdown: watch::Receiver<bool>) {
             async move { episode_job(&app, &assumed).await }
         },
     )));
+
+    handles.push(tokio::spawn(pick_task(app.clone(), shutdown.clone())));
 
     // The Jellyfin job runs whether Jellyfin is set or not, and reads only while it is.
     handles.push(tokio::spawn(jellyfin_task(app.clone(), shutdown.clone())));
@@ -1098,6 +1128,7 @@ fn make_test_app() -> crate::app_state::AppState {
         engine,
         read_activity: Arc::new(crate::read_activity::ReadActivity::without_startup_grace()),
         reconcile_nudge: tokio::sync::watch::channel(0).0,
+        pick_nudge: tokio::sync::watch::channel(0).0,
         scan_nudge: tokio::sync::watch::channel(0).0,
         run_gate: Arc::new(crate::account_move::RunGate::default()),
         jellyfin_gate: Arc::new(crate::account_move::RunGate::default()),
@@ -1787,6 +1818,99 @@ mod tests {
             assert!(off[0].contains(words), "{words}: {}", off[0]);
         }
         assert!(!logs.contains("JELLYFIN_"), "{logs}");
+    }
+
+    /// Decision 19 of the releases plan: the pick job runs at once on a `pick_nudge`, though its
+    /// interval is an hour, and each reconcile run ends by sending one.
+    #[tokio::test]
+    async fn a_pick_nudge_runs_the_pick_job_at_once_and_each_reconcile_run_sends_one() {
+        let store = crate::store::Store::in_memory();
+        let app = crate::tasks::test_support::test_app(
+            store.clone(),
+            Arc::new(crate::provider::MockProvider::default()),
+            None,
+            false,
+        )
+        .await;
+        let mut config = (*app.config.get()).clone();
+        config.watchlist.sync_interval_secs = 3600;
+        app.config.set(config);
+
+        let mut woken = app.pick_nudge.subscribe();
+        woken.borrow_and_update();
+        let (_tx, namer) = namer();
+        reconcile_job(&app, &namer, crate::now_unix_secs()).await;
+        namer.finished().await;
+        assert!(
+            woken.has_changed().unwrap(),
+            "the reconcile run nudged the pick job"
+        );
+
+        // A failed pick past its seven days, which a run of the job drops.
+        let stale = || crate::picking::PickRequest {
+            scope: crate::picking::PickScope {
+                title: crate::torrents::TitleRef {
+                    kind: crate::scraper::MediaKind::Movie,
+                    tmdb_id: 7,
+                },
+                episode: None,
+            },
+            hash: "hstale".into(),
+            holds: crate::release::Holds::Film,
+            passed_over: vec![],
+            by: "u1".into(),
+            by_name: "Admin".into(),
+            at: 1,
+            state: crate::picking::PickState::Failed {
+                reason: "BadAudio".into(),
+                at: 1,
+            },
+            fetch_retakes: 0,
+            check_put_off_at: None,
+        };
+        let gone = || async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !store.try_pick_requests().await.unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .is_ok()
+        };
+        store.put_pick_request(stale()).await.unwrap();
+        let (stop, stopped) = watch::channel(false);
+        let task = tokio::spawn(pick_task(app.clone(), stopped));
+        assert!(gone().await, "the first run is at once");
+        store.put_pick_request(stale()).await.unwrap();
+        app.pick_nudge.send_modify(|n| *n = n.wrapping_add(1));
+        assert!(gone().await, "a nudge runs it again within the hour");
+        stop.send(true).unwrap();
+        task.await.unwrap();
+    }
+
+    /// Decision 19 of the releases plan: a reconcile run that ends early, here for want of a
+    /// provider, still nudges the pick job at its end.
+    #[tokio::test]
+    async fn a_reconcile_run_that_ends_early_still_nudges_the_pick_job() {
+        let store = crate::store::Store::in_memory();
+        let app = crate::tasks::test_support::test_app(
+            store,
+            Arc::new(crate::provider::MockProvider::default()),
+            None,
+            false,
+        )
+        .await;
+        app.connections.provider.set(None);
+        let mut woken = app.pick_nudge.subscribe();
+        woken.borrow_and_update();
+        let (_tx, namer) = namer();
+
+        reconcile_job(&app, &namer, crate::now_unix_secs()).await;
+
+        assert!(
+            woken.has_changed().unwrap(),
+            "the run nudged the pick job though it ended early"
+        );
     }
 
     /// Rule 23: while no provider is set, a run of the reconcile job, of the episode monitor and

@@ -39,6 +39,7 @@ What an admin decided comes before rank (rules 18, 25 and 29 of the releases des
 Both planners take a `Decided`: the turned-away releases, the live pick marks by slot and the hashes of the open picks.
 The executor reads them once per tick through `DecidedTables::read`, and dedup reads them the same way.
 A slot whose live mark names the copy it serves is never moved, however much better another copy is (`a_picked_slot_is_never_moved`, `the_executor_keeps_a_picked_slot`).
+The executor writes each repoint with `Store::repoint_selection_unless_picked`, so a pick swapped in on the very copy a repoint was planned from, after the tick read the marks, still holds its slot; a pick the plan saw on a copy turned away for the slot is named as one the write may replace (`a_repoint_planned_before_a_pick_leaves_the_slot_to_it`).
 The planner checks that the mark names the slot's own hash, so a mark left on another hash holds nothing (`a_slot_whose_mark_is_dead_moves_as_today`).
 A copy turned away for a slot ranks below every other copy of it.
 No slot moves onto such a copy and none is made on one, and a copy turned away for one episode is still a copy of the others (`no_slot_moves_onto_a_turned_away_copy`).

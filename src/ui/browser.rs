@@ -931,6 +931,7 @@ async fn fixture_app(store: Store, settings: &Settings, stubs: &Stubs) -> AppSta
         engine,
         read_activity: Arc::new(crate::read_activity::ReadActivity::without_startup_grace()),
         reconcile_nudge: tokio::sync::watch::channel(0).0,
+        pick_nudge: tokio::sync::watch::channel(0).0,
         scan_nudge: tokio::sync::watch::channel(0).0,
         run_gate: Arc::new(crate::account_move::RunGate::default()),
         jellyfin_gate: Arc::new(crate::account_move::RunGate::default()),

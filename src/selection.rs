@@ -924,9 +924,23 @@ pub async fn repoint_to_better_copies(
             Err(e) => warn!("selection: creating {} failed: {}", c.slot, e),
         }
     }
-    for r in &plan {
+    moved + write_repoints(store, &plan, decided.decided()).await
+}
+
+/// Write each repoint of `plan`, planned under `decided`, as a compare-and-set that also gives way
+/// to a live pick ([`Store::repoint_selection_unless_picked`]): a pick swapped in on the entry a
+/// repoint was planned from, after `decided` was read, holds its slot (rule 18 of the releases
+/// design). A pick the plan saw on that entry, which it moves off only because the copy is turned
+/// away for the slot, is named as one it may replace. Returns how many slots moved.
+async fn write_repoints(store: &Store, plan: &[SlotRepoint], decided: Decided<'_>) -> usize {
+    let short = |h: &str| h.chars().take(8).collect::<String>();
+    let mut moved = 0usize;
+    for r in plan {
+        let seen = decided
+            .picked(&r.slot, &r.from.hash)
+            .then(|| r.from.hash.clone());
         match store
-            .repoint_selection_if(r.slot.clone(), r.from.clone(), r.to.clone())
+            .repoint_selection_unless_picked(r.slot.clone(), r.from.clone(), r.to.clone(), seen)
             .await
         {
             Ok(true) => {
@@ -939,7 +953,10 @@ pub async fn repoint_to_better_copies(
                     short(&r.from.hash)
                 );
             }
-            Ok(false) => debug!("selection: {} changed since planning — left alone", r.slot),
+            Ok(false) => debug!(
+                "selection: {} changed since planning, or a pick holds it — left alone",
+                r.slot
+            ),
             Err(e) => warn!("selection: repointing {} failed: {}", r.slot, e),
         }
     }
@@ -3592,6 +3609,39 @@ mod tests {
             store.get_selection(episode_slot(7, 1, 1)).await,
             Some(sel("pack", "Show.S01E01.BluRay.mkv"))
         );
+    }
+
+    /// Carried item 4 of the releases plan: a pick swapped in on the very entry a repoint was
+    /// planned from, after the repoint read the marks, holds its slot; a pick the plan saw on a copy
+    /// turned away for the slot does not.
+    #[tokio::test]
+    async fn a_repoint_planned_before_a_pick_leaves_the_slot_to_it() {
+        let slot = episode_slot(7, 1, 1);
+        let plan = vec![SlotRepoint {
+            slot: slot.clone(),
+            from: sel("pack", "Show.S01E01.BluRay.mkv"),
+            to: sel("remux", "Show.S01E01.REMUX.mkv"),
+        }];
+        let (store, _) = better_copy_fixture().await;
+        // The plan read no mark; the pick job then marked the slot on the copy it already names.
+        let read_before = DecidedTables::default();
+        store
+            .put_slot_picks(vec![(slot.clone(), mark("pack"))])
+            .await
+            .unwrap();
+        assert_eq!(
+            write_repoints(&store, &plan, read_before.decided()).await,
+            0
+        );
+        assert_eq!(
+            store.get_selection(slot.clone()).await.unwrap().hash,
+            "pack"
+        );
+
+        // A plan that saw the pick, on a copy turned away for the slot, moves the slot off it.
+        let seen = decided(vec![whole("pack")], vec![(slot.clone(), "pack")], &[]);
+        assert_eq!(write_repoints(&store, &plan, seen.decided()).await, 1);
+        assert_eq!(store.get_selection(slot).await.unwrap().hash, "remux");
     }
 
     /// Decision 11: a pass that cannot read the turned-away releases, the marks or the pick

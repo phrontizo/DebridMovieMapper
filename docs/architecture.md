@@ -71,7 +71,7 @@ Each module has a page under `docs/modules/`, named after it.
 | `corrections.rs` | `Correction`: what a person said a file of a release is, found again in either debrid service's listing; what a release's corrections moved away from a title (`away_from`) |
 | `correcting.rs` | Making and removing a correction: `plan` works out what it changes (the copy's record, its corrections row and its slots, the lists' entries, the plays, and the Jellyfin marks to clear), and `apply` writes that in one transaction (`Store::apply_correction`) |
 | `turned_away.rs` | `TurnedAwayRow`: a release an admin turned away, for everything or for one episode, with the reason; `TurnedAway` answers whether a release is refused for a title or an episode, and strips the turned-away copies and episodes from a list of copies |
-| `picking.rs` | A pick of a release: `PickRequest`, its `PickScope` and how far it has got (`PickState`), and `SlotPick`, the mark of a pick on a slot it filled |
+| `picking.rs` | A pick of a release: `PickRequest`, its `PickScope` and how far it has got (`PickState`), `SlotPick`, the mark of a pick on a slot it filled, and the pick job, which fetches, checks and swaps in a release an admin picked |
 | `schema_v10.rs` | The rows of a version 9 database read as torrent records, list entries and an account move of version 10, for the schema step |
 | `store.rs` | `Store`: redb tables, schema v10 and migrations, the records of torrents and the copies they give (`all_copies`), typed accessors |
 | `error.rs` | `AppError` (`thiserror`) |
@@ -83,7 +83,9 @@ Each module has a page under `docs/modules/`, named after it.
 
 `main.rs` spawns `scheduler::run`, which spins up cooperating independent jobs over the shared `AppState`.
 The periodic jobs are driven by the `scheduler::periodic` primitive (run immediately, then `interval` after each tick completes, a fixed-delay cadence, until shutdown).
-The reconcile job and the episode monitor use `periodic_or_nudged`, which also runs the job at once when `AppState::reconcile_nudge` changes, and the upgrade job uses `scheduler::upgrade_schedule`, which passes only while the engine is on and whose first pass waits out the read-activity start-up grace.
+The reconcile job and the episode monitor use `periodic_or_nudged`, which also runs the job at once when `AppState::reconcile_nudge` changes.
+The pick job (`picking::run_once`) uses it too, every `WATCHLIST_SYNC_INTERVAL_SECS` and at once on `AppState::pick_nudge`, which a pick, `observe` once a pick's copy passed, and the end of each reconcile run send; it fetches, checks and swaps in a release an admin picked (`docs/modules/picking.md`).
+The upgrade job uses `scheduler::upgrade_schedule`, which passes only while the engine is on and whose first pass waits out the read-activity start-up grace.
 The scan loop instead runs under `supervise` with its own internal cadence and shutdown-aware awaits.
 
 The jobs get their settings from `AppState::config`, a `config::ConfigHandle` over the running `Config`.

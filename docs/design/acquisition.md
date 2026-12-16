@@ -95,6 +95,21 @@ A pick made while the pass runs holds its slot: before a swap writes a slot, it 
 A pick above `MAX_RESOLUTION` stays while `ALLOW_RESOLUTION_DOWNGRADE` is off, since replacing it is a corrective downgrade.
 An upgrade swap's prune compares copies as dedup does, so it keeps a torrent that holds another title's live pick while that title is kept.
 When the marks or the pick requests cannot be read, the repoint and dedup move and remove nothing that tick, the upgrade pass defers the title, and a swap prunes nothing.
+An upgrade swap's prune reads the open picks again under `redundant_removal`, so a pick opened while the pass ran keeps its copy.
+`observe` and the repoint write a slot only while no live pick of another release holds it, in the write's own transaction.
+
+**The pick job** (`picking::run_once`, rules 10 to 16 and decisions 3 to 7 and 18 to 23 of the releases design) fetches, checks and swaps in a release an admin picked.
+It runs every `WATCHLIST_SYNC_INTERVAL_SECS` and at once when a pick is made, when `observe` passes a pick's copy, and after each reconcile run.
+It searches what was picked for again first, and fails a pick the search no longer offers.
+A release that is ready is staged and checked as the upgrade stages a candidate, the title check and then the probe, without asking whether it is better than the copy it replaces.
+One that is not ready is fetched as any fetch is, recorded `Pending` for `observe` to check; `observe` writes no slot for it, but notes on the request the slots it fills.
+A pick is served only on a probe `Pass`: `observe` fails a pick's copy whose tracks it cannot read, and deletes it without blacklisting it, as staging does.
+A release the account holds already is never added again, and its copy is checked where it is before it is swapped in, whoever added it and whatever its record says; only the pick's own check, at staging or in `observe`, lets a copy pass unprobed.
+Every run takes a request being fetched on from its copy's record, so no request waits on `observe` for good, and a check put off leaves the request for the next run to take up from its copy without searching again, until a day after it was first put off, when the pick fails as `ProbeUnfetchable`.
+A request whose copy keeps going is fetched again at most twice, and then fails.
+The swap writes the slots and their marks in one transaction, under `redundant_removal`, and prunes what the pick replaced as an upgrade swap does: a film's other copies, or the copies behind the episodes a pack fills, through rule 40.
+A read in progress puts the swap off with nothing rolled back.
+A pick that fails says why on its request for seven days, with its release blacklisted when a check failed, and nothing is fetched in its place.
 
 **Selection inversion:** "which release represents this title/episode" is a persisted `selection` table (slot → `{hash, file_path}`) that `vfs::build` consults on every scan; a slot with no managed selection keeps the pre-SP3 behaviour (for a movie, the streamable torrent that holds the most bytes of it, where a torrent of several titles counts with the film's file and a torrent of one title with its whole size; every distinct file name of an unmanaged show episode, which under canonical episode names is one file per episode).
 

@@ -5727,6 +5727,7 @@ pub(crate) mod test_support {
             engine,
             read_activity: Arc::new(crate::read_activity::ReadActivity::without_startup_grace()),
             reconcile_nudge: tokio::sync::watch::channel(0).0,
+            pick_nudge: tokio::sync::watch::channel(0).0,
             scan_nudge: tokio::sync::watch::channel(0).0,
             run_gate: Arc::new(crate::account_move::RunGate::default()),
             jellyfin_gate: Arc::new(crate::account_move::RunGate::default()),
@@ -8459,6 +8460,63 @@ mod tests {
         );
         assert!(store.get_owned("here".into()).await.is_some());
         assert!(store.get_owned("eng".into()).await.is_some());
+    }
+
+    /// Carried item 2 of the releases plan (rule 20): the reap of a copy added directly forgets a
+    /// picked copy, its slot and its mark only once two trusted listings lack it, never while the
+    /// account lists it.
+    #[tokio::test]
+    async fn a_picked_copy_added_directly_is_forgotten_only_once_it_is_gone() {
+        use crate::store::{SelectionEntry, Store};
+        let store = Store::in_memory();
+        let slot = crate::store::movie_slot(10);
+        store
+            .put_torrent("picked".into(), reaper_record(10, Origin::AddedDirectly))
+            .await
+            .unwrap();
+        store
+            .put_selection(
+                slot.clone(),
+                SelectionEntry {
+                    hash: "picked".into(),
+                    file_path: "Movie.mkv".into(),
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .put_slot_picks(vec![(
+                slot.clone(),
+                crate::selection::fixtures::mark("picked"),
+            )])
+            .await
+            .unwrap();
+        let listed: std::collections::HashSet<String> =
+            ["picked".to_string()].into_iter().collect();
+        let confirmed = absent_mirror_hashes(&store, &listed, false).await;
+        assert_eq!(
+            reap_absent_mirror_owned(&store, &listed, false, &confirmed).await,
+            0
+        );
+        assert!(store.get_torrent("picked".into()).await.is_some());
+        assert_eq!(
+            store.try_live_slot_picks().await.unwrap().len(),
+            1,
+            "the pick stands"
+        );
+
+        let gone = std::collections::HashSet::new();
+        let confirmed = absent_mirror_hashes(&store, &gone, false).await;
+        assert_eq!(
+            reap_absent_mirror_owned(&store, &gone, false, &confirmed).await,
+            1
+        );
+        assert!(store.get_torrent("picked".into()).await.is_none());
+        assert!(store.get_selection(slot).await.is_none());
+        assert!(
+            store.stored_slot_picks().await.is_empty(),
+            "the pick ended with its copy"
+        );
     }
 
     /// Bond's two films as a set added directly, each film's file placed.

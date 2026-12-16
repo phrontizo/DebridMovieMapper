@@ -404,6 +404,9 @@ pub struct AcquisitionEngine {
     /// Wakes the reconcile job and the episode monitor (`scheduler::periodic_or_nudged`), which
     /// `AppState::reconcile_nudge` shares ([`Self::reconcile_nudge`]).
     reconcile_nudge: tokio::sync::watch::Sender<u64>,
+    /// Wakes the pick job (`picking::run_once`), which `AppState::pick_nudge` shares
+    /// ([`Self::pick_nudge`]): `observe` sends it once a pick it checked has passed.
+    pick_nudge: tokio::sync::watch::Sender<u64>,
     /// Test only: run once right after [`Self::fail_and_reacquire`] forgets a reaped record, so a
     /// test can land another job's store write at that point (see [`Self::run_after_forget`]).
     #[cfg(test)]
@@ -512,7 +515,10 @@ fn checked_request(rec: &TorrentRecord) -> Option<(AcquireRequest, bool)> {
 /// them the woken jobs alone fetch what is listed (rule 38).
 fn fetched_again_at_once(settling: &Settling<'_>) -> bool {
     let rec = settling.rec;
-    settling.holds_title
+    // A pick that fails says so on its request, and nothing is fetched in its place: the admin
+    // picks again, and the copy the library holds stays meanwhile.
+    settling.pick.is_none()
+        && settling.holds_title
         && !re_added_unchecked(rec)
         && (rec.status == OwnedStatus::Pending || rec.origin == Origin::Fetched)
 }
@@ -537,6 +543,42 @@ struct Settling<'a> {
     rec: &'a TorrentRecord,
     req: AcquireRequest,
     holds_title: bool,
+    /// The pick this torrent is the copy of, while the pick job waits for `observe` to settle it
+    /// (state `Fetching`, decision 3 of the releases plan).
+    pick: Option<&'a crate::picking::PickRequest>,
+}
+
+/// The slots a pick's copy fills once its checks passed, each with its file's path: the slot of
+/// the film the pick was searched for with `film_path`, or the slots of the episodes `episodes`
+/// supplies in the season it was searched in, leaving out each episode the release is turned away
+/// for (rule 29 of the releases design), whose slot stays with what serves it.
+pub(crate) fn pick_slot_files(
+    pick: &crate::picking::PickRequest,
+    film_path: &str,
+    episodes: &[(u32, u32, String)],
+    turned_away: &crate::turned_away::TurnedAway,
+) -> Vec<(String, String)> {
+    let hash = pick.hash.as_str();
+    let tmdb_id = pick.scope.title.tmdb_id;
+    match pick.scope.title.kind {
+        MediaKind::Movie => {
+            if turned_away.refuses(hash, MediaKind::Movie, tmdb_id, &[]) {
+                return Vec::new();
+            }
+            vec![(crate::store::movie_slot(tmdb_id), film_path.to_string())]
+        }
+        MediaKind::Series => {
+            let season = pick.scope.episode.map(|(s, _)| s);
+            episodes
+                .iter()
+                .filter(|(s, _, _)| season.is_none_or(|season| *s == season))
+                .filter(|(s, e, _)| {
+                    !turned_away.refuses(hash, MediaKind::Series, tmdb_id, &[(*s, *e)])
+                })
+                .map(|(s, e, path)| (crate::store::episode_slot(tmdb_id, *s, *e), path.clone()))
+                .collect()
+        }
+    }
 }
 
 /// What people said of the releases that `observe` reads as it settles a copy: the corrections of
@@ -857,6 +899,7 @@ impl AcquisitionEngine {
             known_sets: std::sync::Mutex::new(HashSet::new()),
             sets_lacking_films: std::sync::Mutex::new(HashSet::new()),
             reconcile_nudge: tokio::sync::watch::channel(0).0,
+            pick_nudge: tokio::sync::watch::channel(0).0,
             #[cfg(test)]
             after_forget: std::sync::Mutex::new(None),
         }
@@ -866,6 +909,12 @@ impl AcquisitionEngine {
     /// is a clone of it, so a nudge the engine sends reaches the jobs the scheduler runs.
     pub fn reconcile_nudge(&self) -> &tokio::sync::watch::Sender<u64> {
         &self.reconcile_nudge
+    }
+
+    /// The sender that wakes the pick job. `AppState::pick_nudge` is a clone of it, so a nudge the
+    /// engine sends reaches the job the scheduler runs.
+    pub fn pick_nudge(&self) -> &tokio::sync::watch::Sender<u64> {
+        &self.pick_nudge
     }
 
     /// The torrents the last listing the scan noted showed unfinished, and since when each has
@@ -2060,17 +2109,26 @@ impl AcquisitionEngine {
         let Some(id) = crate::vfs::tmdb_id_of(&req.metadata) else {
             return true;
         };
+        // A pick's copy writes no slot (decision 4 of the releases plan): the slots it fills go to
+        // its request, and the pick job swaps it in.
+        if let Some(pick) = settling.pick {
+            let slot_files = pick_slot_files(pick, selected_path, &eps, turned_away);
+            self.pass_pick(pick, slot_files).await;
+            return true;
+        }
         // A copy turned away for a slot (rule 29 of the releases design) takes it only when the
         // slot is empty or already names this copy: it serves until a replacement passes (rule 25)
         // and never writes over another copy (ruling 9).
+        // A slot a live pick of another release holds stays with it (rule 18 of the releases
+        // design): each write gives way to one, unless the picked copy is turned away for the slot,
+        // which then holds nothing.
         match req.kind {
             MediaKind::Movie => {
                 let slot = crate::store::movie_slot(id);
+                let existing = self.store.get_selection(slot.clone()).await;
                 if turned_away.refuses(hash, MediaKind::Movie, id, &[])
-                    && self
-                        .store
-                        .get_selection(slot.clone())
-                        .await
+                    && existing
+                        .as_ref()
                         .is_some_and(|existing| !existing.hash.eq_ignore_ascii_case(hash))
                 {
                     debug!(
@@ -2080,23 +2138,32 @@ impl AcquisitionEngine {
                     );
                     return true;
                 }
-                let _ = self
-                    .store
-                    .put_selection(
-                        slot,
-                        crate::store::SelectionEntry {
-                            hash: hash.to_string(),
-                            file_path: selected_path.to_string(),
-                        },
-                    )
-                    .await;
+                let unless = existing
+                    .map(|existing| existing.hash)
+                    .filter(|held| turned_away.refuses(held, MediaKind::Movie, id, &[]));
+                self.write_slot_unless_picked(
+                    slot,
+                    crate::store::SelectionEntry {
+                        hash: hash.to_string(),
+                        file_path: selected_path.to_string(),
+                    },
+                    unless,
+                )
+                .await;
             }
             MediaKind::Series => {
                 for (s, e, path) in &eps {
                     let slot = crate::store::episode_slot(id, *s, *e);
                     let turned_away_for_it =
                         turned_away.refuses(hash, MediaKind::Series, id, &[(*s, *e)]);
-                    let overwrite = match self.store.get_selection(slot.clone()).await {
+                    let existing = self.store.get_selection(slot.clone()).await;
+                    let unless = existing
+                        .as_ref()
+                        .map(|existing| existing.hash.clone())
+                        .filter(|held| {
+                            turned_away.refuses(held, MediaKind::Series, id, &[(*s, *e)])
+                        });
+                    let overwrite = match existing {
                         // Empty slot → take it.
                         None => true,
                         // Already ours → idempotent re-point (e.g. file_path refresh).
@@ -2163,21 +2230,88 @@ impl AcquisitionEngine {
                         },
                     };
                     if overwrite {
-                        let _ = self
-                            .store
-                            .put_selection(
-                                slot,
-                                crate::store::SelectionEntry {
-                                    hash: hash.to_string(),
-                                    file_path: path.clone(),
-                                },
-                            )
-                            .await;
+                        self.write_slot_unless_picked(
+                            slot,
+                            crate::store::SelectionEntry {
+                                hash: hash.to_string(),
+                                file_path: path.clone(),
+                            },
+                            unless,
+                        )
+                        .await;
                     }
                 }
             }
         }
         true
+    }
+
+    /// Write `entry` to `slot` as `record_verified` writes the slots of a copy it settled, unless a
+    /// live pick of another release holds the slot ([`Store::put_selection_unless_picked`]; the
+    /// pick of `unless` does not).
+    async fn write_slot_unless_picked(
+        &self,
+        slot: String,
+        entry: crate::store::SelectionEntry,
+        unless: Option<String>,
+    ) {
+        let hash = entry.hash.clone();
+        match self
+            .store
+            .put_selection_unless_picked(slot.clone(), entry, unless)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => debug!(
+                "observe: {} holds a pick of another release; {} does not take it",
+                slot,
+                hash.get(..8).unwrap_or(&hash)
+            ),
+            Err(e) => warn!("observe: writing {slot} failed: {e}"),
+        }
+    }
+
+    /// Note on the request `pick` that its copy passed, with the slots it fills, and wake the pick
+    /// job to swap it in (decision 4 of the releases plan). A pick that fills no slot fails. A
+    /// request a new pick replaced meanwhile is left as it is. A note that could not be written
+    /// leaves the request `Fetching` beside its settled copy, which the pick job takes on from the
+    /// copy's record on its next run (ruling 16).
+    async fn pass_pick(
+        &self,
+        pick: &crate::picking::PickRequest,
+        slot_files: Vec<(String, String)>,
+    ) {
+        let short = pick.hash.get(..8).unwrap_or(&pick.hash);
+        let to = if slot_files.is_empty() {
+            crate::picking::PickState::Failed {
+                reason: crate::picking::TURNED_AWAY.into(),
+                at: now_secs(),
+            }
+        } else {
+            crate::picking::PickState::Passed { slot_files }
+        };
+        match self.store.set_pick_state(pick, to).await {
+            Ok(true) => {
+                info!("observe: the pick {short} passed its checks; waking the pick job");
+                self.pick_nudge.send_modify(|n| *n = n.wrapping_add(1));
+            }
+            Ok(false) => debug!("observe: the pick {short} changed since it was read; left as it is"),
+            Err(e) => warn!("observe: the pick {short} could not be noted as passed ({e}); the pick job takes it on from its copy's record on its next run"),
+        }
+    }
+
+    /// Note on the request `pick` that its copy failed for `reason`, after `observe` removed it.
+    async fn fail_pick(&self, pick: &crate::picking::PickRequest, reason: &str) {
+        let to = crate::picking::PickState::Failed {
+            reason: reason.to_string(),
+            at: now_secs(),
+        };
+        if let Err(e) = self.store.set_pick_state(pick, to).await {
+            warn!(
+                "observe: the pick {} could not be noted as failed ({e})",
+                pick.hash.get(..8).unwrap_or(&pick.hash)
+            );
+        }
     }
 
     /// Called each scan tick with the current torrent list. Works from the torrents' records
@@ -2339,6 +2473,33 @@ impl AcquisitionEngine {
         } else {
             Some(Default::default())
         };
+        // The picks whose copies are coming in, by lowercased hash (decision 3 of the releases
+        // plan), read when a copy is still being checked: a pick's copy writes no slot, its slot
+        // files go to its request for the pick job to swap in (decision 4), and a pick that fails
+        // says why on its request. When the read fails, the copies being checked wait for the next
+        // tick.
+        let picks: Option<HashMap<String, crate::picking::PickRequest>> = if records
+            .iter()
+            .any(|(_, r)| r.counts() && r.status == OwnedStatus::Pending)
+        {
+            match self.store.try_pick_requests().await {
+                Ok(requests) => Some(
+                    requests
+                        .into_iter()
+                        .filter(|req| {
+                            matches!(req.state, crate::picking::PickState::Fetching { .. })
+                        })
+                        .map(|req| (req.hash.to_ascii_lowercase(), req))
+                        .collect(),
+                ),
+                Err(e) => {
+                    warn!("observe: the pick requests could not be read ({e}); the copies being checked wait for the next tick");
+                    None
+                }
+            }
+        } else {
+            Some(HashMap::new())
+        };
         // Set once a title check this tick finds TMDB unreachable (see the validation step).
         let mut tmdb_down = false;
         for (hash, rec) in &records {
@@ -2391,6 +2552,9 @@ impl AcquisitionEngine {
                 rec,
                 req,
                 holds_title,
+                pick: picks
+                    .as_ref()
+                    .and_then(|picks| picks.get(&hash.to_ascii_lowercase())),
             };
             let req = &settling.req;
             let Some(t) = by_hash.get(hash.as_str()).copied() else {
@@ -2519,6 +2683,9 @@ impl AcquisitionEngine {
             let Some(turned_away) = &turned_away else {
                 continue;
             };
+            if picks.is_none() {
+                continue;
+            }
             let corrected: &[Correction] = corrections
                 .by_hash
                 .get(&hash.to_ascii_lowercase())
@@ -2610,7 +2777,9 @@ impl AcquisitionEngine {
             // torrent, and TorBox answers the add of a hash it holds with that torrent. Nor is a
             // release a person corrected, which its file names do not judge (decision 8 of the
             // re-match plan).
+            // Nor is a pick: an admin chose the release, and its checks pass or fail it.
             if rec.origin == Origin::Fetched
+                && settling.pick.is_none()
                 && !brought_by_a_move
                 && rec.re_added.is_none()
                 && corrected.is_empty()
@@ -2796,6 +2965,27 @@ impl AcquisitionEngine {
                 );
                 continue;
             }
+            // A pick of a pack whose files span seasons fails here as it fails at staging
+            // (`upgrade::stage_pick`, decision 8 of the releases plan): deleted, not blacklisted.
+            if settling.pick.is_some() && req.kind == MediaKind::Series {
+                let seasons: std::collections::BTreeSet<u32> =
+                    episode_files_as_corrected(&info, corrected, req.tmdb_id)
+                        .iter()
+                        .map(|(s, _, _)| *s)
+                        .collect();
+                if seasons.len() > 1 {
+                    self.remove_pick(
+                        config,
+                        hash,
+                        ids,
+                        &settling,
+                        crate::upgrade::SEVERAL_SEASONS,
+                        &mut deleted,
+                    )
+                    .await;
+                    continue;
+                }
+            }
             // Deferred-probe back-off. A downloaded torrent whose probe keeps coming back Transient
             // (CDN momentarily unavailable) is re-probed every tick for the first
             // MAX_VERIFY_ATTEMPTS (to catch a quick blip), then only on a back-off (so we don't
@@ -2906,6 +3096,25 @@ impl AcquisitionEngine {
                 {
                     self.reject(config, hash, ids, &settling, "BadAudio", &mut deleted)
                         .await;
+                }
+                // Ruling 18 of the releases plan: a pick is served only on a probe `Pass`. Tracks
+                // that could not be checked fail it as `upgrade::stage_pick`'s staging probe fails
+                // it, a `Pass` with no audio language to check included: the copy is deleted, not
+                // blacklisted, and nothing is fetched in its place.
+                verdict @ (VerifyResult::Pass | VerifyResult::Accept)
+                    if settling.pick.is_some()
+                        && (matches!(verdict, VerifyResult::Accept)
+                            || self.audio_unchecked(&config.acquisition.prefs, req)) =>
+                {
+                    self.remove_pick(
+                        config,
+                        hash,
+                        ids,
+                        &settling,
+                        crate::picking::UNVERIFIABLE,
+                        &mut deleted,
+                    )
+                    .await;
                 }
                 verdict @ (VerifyResult::Pass | VerifyResult::Accept) => {
                     // Acquisition policy is unchanged — an unverifiable release (`Accept`: unreadable
@@ -3097,12 +3306,56 @@ impl AcquisitionEngine {
         blacklist: Option<&str>,
         deleted: &mut std::collections::HashSet<String>,
     ) -> bool {
+        // A pick removed for no check's reason fails with the pick job's generic one.
+        let pick_reason = blacklist.unwrap_or(crate::picking::GONE);
+        self.remove_as(
+            config,
+            hash,
+            torrent_ids,
+            settling,
+            (blacklist, pick_reason),
+            deleted,
+        )
+        .await
+    }
+
+    /// The pick's copy `hash`, settled as `settling`, removed unblacklisted for `reason` as
+    /// `upgrade::stage_pick` discards a staged pick it turns down (rule 13 and decision 8 of the
+    /// releases plan): its files span seasons, or its tracks could not be read (ruling 18). The pick
+    /// fails for `reason`, and nothing is fetched in its place.
+    async fn remove_pick(
+        &self,
+        config: &crate::config::Config,
+        hash: &str,
+        torrent_ids: &[&str],
+        settling: &Settling<'_>,
+        reason: &str,
+        deleted: &mut std::collections::HashSet<String>,
+    ) -> bool {
+        self.remove_as(config, hash, torrent_ids, settling, (None, reason), deleted)
+            .await
+    }
+
+    /// [`Self::remove`] with `(blacklist, pick_reason)`: the reason the hash is blacklisted for,
+    /// if any, and the reason a pick the torrent is the copy of fails for.
+    async fn remove_as(
+        &self,
+        config: &crate::config::Config,
+        hash: &str,
+        torrent_ids: &[&str],
+        settling: &Settling<'_>,
+        (blacklist, pick_reason): (Option<&str>, &str),
+        deleted: &mut std::collections::HashSet<String>,
+    ) -> bool {
         self.forget_downloading(hash);
         let removed = self
             .fail_and_reacquire(config, hash, torrent_ids, settling, blacklist)
             .await;
         if removed && !torrent_ids.is_empty() {
             deleted.insert(hash.to_ascii_lowercase());
+        }
+        if let Some(pick) = settling.pick.filter(|_| removed) {
+            self.fail_pick(pick, pick_reason).await;
         }
         let req = &settling.req;
         let fetched_again = fetched_again_at_once(settling).then_some((req.kind, req.tmdb_id));
@@ -3144,6 +3397,10 @@ impl AcquisitionEngine {
             Some(reason) => warn!(
                 "owned torrent {} failed ({}) — blacklist + re-acquire",
                 hash, reason
+            ),
+            None if settling.pick.is_some() => info!(
+                "observe: the pick {} was turned down by its checks; deleting it, not blacklisted",
+                hash.get(..8).unwrap_or(hash)
             ),
             None => info!(
                 "owned torrent {} holds several films — set aside for tmdb {}, not blacklisted",
@@ -8915,6 +9172,70 @@ mod tests {
                 .hash,
             "h1"
         );
+    }
+
+    /// Carried item 4 of the releases plan (rule 18 of the releases design): a copy `observe`
+    /// settles takes no film slot a live pick of another release holds, though `put_selection`
+    /// would have taken it and dropped the mark; with no pick on the slot it takes the slot as
+    /// before.
+    #[tokio::test]
+    async fn observe_leaves_a_film_slot_a_pick_holds() {
+        for picked in [true, false] {
+            let st = store();
+            st.put_owned(
+                "h1".into(),
+                TitleCopy {
+                    request: req(),
+                    origin: Origin::Fetched,
+                    added_at: now_secs(),
+                    status: OwnedStatus::Pending,
+                    provides: vec![],
+                    quality: None,
+                },
+            )
+            .await
+            .unwrap();
+            let slot = crate::store::movie_slot(27205);
+            st.put_selection(
+                slot.clone(),
+                crate::store::SelectionEntry {
+                    hash: "hpick".into(),
+                    file_path: "Picked.mkv".into(),
+                },
+            )
+            .await
+            .unwrap();
+            if picked {
+                st.put_slot_picks(vec![(
+                    slot.clone(),
+                    crate::selection::fixtures::mark("hpick"),
+                )])
+                .await
+                .unwrap();
+            }
+            let eng = engine(
+                provider_returning("downloaded", "h1"),
+                Arc::new(MockScraper::default()),
+                Arc::new(OkValidator(true)),
+                Arc::new(CannedProber(Ok(vec![Track {
+                    kind: crate::probe::TrackKind::Audio,
+                    language: Some("eng".into()),
+                }]))),
+                st.clone(),
+            );
+            eng.observe(&[torrent("tid_h1", "h1", "downloaded", 100.0)])
+                .await;
+            assert_eq!(
+                st.get_owned("h1".into()).await.unwrap().status,
+                OwnedStatus::Verified
+            );
+            let held = if picked { "hpick" } else { "h1" };
+            assert_eq!(st.get_selection(slot).await.unwrap().hash, held, "{picked}");
+            assert_eq!(
+                st.try_live_slot_picks().await.unwrap().len(),
+                usize::from(picked)
+            );
+        }
     }
 
     #[tokio::test]
@@ -16055,6 +16376,7 @@ mod tests {
             rec: &rec,
             req: req(),
             holds_title: true,
+            pick: None,
         };
         let eng = engine(
             Arc::new(MockProvider::default()),
@@ -16100,5 +16422,50 @@ mod tests {
             .await;
         switch.disarm();
         assert_forgotten(&switch.reopen(), "hold").await;
+    }
+
+    /// Carried item 2 of the releases plan (rule 20) at `acquire`'s reap of a lapsed copy: a picked
+    /// copy the listing shows stays with its slot and its mark; one the listing lacks is forgotten
+    /// with its slot, and its pick ends with it. One listing decides, as for any copy (the
+    /// whole-branch review weighs that rule).
+    #[tokio::test]
+    async fn reap_lapsed_superseded_ends_a_pick_only_with_its_lapsed_copy() {
+        let st = store();
+        seed_owned_with_slot(&st, "hold", OwnedStatus::Verified).await;
+        let slot = crate::store::movie_slot(27205);
+        st.put_slot_picks(vec![(
+            slot.clone(),
+            crate::selection::fixtures::mark("hold"),
+        )])
+        .await
+        .unwrap();
+        let eng = engine(
+            Arc::new(MockProvider::default()),
+            Arc::new(MockScraper::default()),
+            Arc::new(OkValidator(true)),
+            Arc::new(CannedProber(Ok(vec![]))),
+            st.clone(),
+        );
+
+        let listed: std::collections::HashSet<String> =
+            ["hnew".to_string(), "hold".to_string()].into();
+        eng.reap_lapsed_superseded(&req(), "hnew", &listed, Duration::from_secs(600))
+            .await;
+        assert!(st.get_torrent("hold".into()).await.is_some());
+        assert_eq!(
+            st.try_live_slot_picks().await.unwrap().len(),
+            1,
+            "the pick stands"
+        );
+
+        let lapsed: std::collections::HashSet<String> = ["hnew".to_string()].into();
+        eng.reap_lapsed_superseded(&req(), "hnew", &lapsed, Duration::from_secs(600))
+            .await;
+        assert!(st.get_torrent("hold".into()).await.is_none());
+        assert!(st.get_selection(slot).await.is_none());
+        assert!(
+            st.stored_slot_picks().await.is_empty(),
+            "the pick ended with its copy"
+        );
     }
 }

@@ -209,6 +209,44 @@ fn lower_hashes(hashes: &mut [String]) {
     }
 }
 
+/// Whether a slot write gives way to a live pick of another release
+/// ([`Store::put_selection_unless_picked`]).
+enum OverPick {
+    /// The write goes in whatever pick the slot holds.
+    Allowed,
+    /// The write is refused while the slot holds a live pick of a release other than the one
+    /// written, unless that release is `unless`, a pick the caller found it may replace.
+    Refused { unless: Option<String> },
+}
+
+/// Whether `slot`, whose entry is `current`, holds a live pick of a release other than `new_hash`
+/// and `unless`, read in `txn`: its entry names that release and its mark, which decodes, names it
+/// too.
+fn held_by_another_pick(
+    txn: &redb::WriteTransaction,
+    slot: &str,
+    current: Option<&SelectionEntry>,
+    new_hash: &str,
+    unless: &Option<String>,
+) -> Result<bool, redb::Error> {
+    let Some(current) = current else {
+        return Ok(false);
+    };
+    if current.hash.eq_ignore_ascii_case(new_hash)
+        || unless
+            .as_deref()
+            .is_some_and(|u| u.eq_ignore_ascii_case(&current.hash))
+    {
+        return Ok(false);
+    }
+    let marks = txn.open_table(SLOT_PICKS_TABLE)?;
+    let mark = marks.get(slot)?;
+    Ok(mark.is_some_and(|raw| {
+        serde_json::from_slice::<crate::picking::SlotPick>(raw.value())
+            .is_ok_and(|mark| mark.hash.eq_ignore_ascii_case(&current.hash))
+    }))
+}
+
 /// Remove the mark of `slot` in `txn` unless it decodes and names `hash`: the slot is written with
 /// `hash`, or removed (`None`). So a pick ends when its slot is given another release or goes
 /// (rule 20 of the releases design), and the mark does not come back with its hash.
@@ -1013,6 +1051,16 @@ pub struct StagingIntent {
 pub struct SelectionEntry {
     pub hash: String,
     pub file_path: String,
+}
+
+/// One slot a pick is swapped into ([`Store::swap_in_pick_slots`]): the entry the slot is expected
+/// to hold (`None`: no entry), the picked copy's entry it takes, and the pick's mark on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickSlotWrite {
+    pub slot: String,
+    pub expected: Option<SelectionEntry>,
+    pub new: SelectionEntry,
+    pub mark: crate::picking::SlotPick,
 }
 
 /// Slot key for a movie's selection entry.
@@ -6564,6 +6612,43 @@ impl Store {
         self.write_selection_if(slot, None, new).await
     }
 
+    /// Write `entry` to `slot` unless the slot holds a live pick of another release (rule 18 of the
+    /// releases design): its entry names a hash other than `entry`'s, and the slot's mark names
+    /// that hash. A pick of the release `unless`, which the caller found it may replace (a copy
+    /// turned away for the slot), does not hold the slot. Returns whether it wrote; a write removes
+    /// the slot's mark unless it names `entry`'s hash ([`keep_mark_only_for`]). `observe` writes the
+    /// slots of a copy it has checked with it, so a pick swapped in while the copy was checked keeps
+    /// its slot.
+    pub async fn put_selection_unless_picked(
+        &self,
+        slot: String,
+        entry: SelectionEntry,
+        unless: Option<String>,
+    ) -> Result<bool, AppError> {
+        self.write_selection_guarded(slot, None, entry, OverPick::Refused { unless })
+            .await
+    }
+
+    /// [`Store::repoint_selection_if`] that also gives way to a live pick of another release, as
+    /// [`Store::put_selection_unless_picked`] does: the selection repoint plans from a read of the
+    /// marks, and a pick swapped in on the very entry it planned from since then holds the slot.
+    /// `unless` names the pick the plan saw and found it may replace.
+    pub async fn repoint_selection_unless_picked(
+        &self,
+        slot: String,
+        expected: SelectionEntry,
+        new: SelectionEntry,
+        unless: Option<String>,
+    ) -> Result<bool, AppError> {
+        self.write_selection_guarded(
+            slot,
+            Some(Some(expected)),
+            new,
+            OverPick::Refused { unless },
+        )
+        .await
+    }
+
     /// The compare-and-set behind [`Store::repoint_selection_if`] and
     /// [`Store::create_selection_if_absent`]: write `new` to `slot` only while its current entry is
     /// `expected` (`None`: no entry). A write removes the slot's pick mark unless it names `new`'s
@@ -6573,6 +6658,20 @@ impl Store {
         slot: String,
         expected: Option<SelectionEntry>,
         new: SelectionEntry,
+    ) -> Result<bool, AppError> {
+        self.write_selection_guarded(slot, Some(expected), new, OverPick::Allowed)
+            .await
+    }
+
+    /// Write `new` to `slot` in one write transaction, only while its current entry is `expected`
+    /// (`None`: whatever it is; `Some(None)`: no entry) and `over` lets the write past a live pick
+    /// the slot holds. Returns whether it wrote.
+    async fn write_selection_guarded(
+        &self,
+        slot: String,
+        expected: Option<Option<SelectionEntry>>,
+        new: SelectionEntry,
+        over: OverPick,
     ) -> Result<bool, AppError> {
         let bytes = serde_json::to_vec(&new)
             .map_err(|e| AppError::Task(format!("serialise SelectionEntry for {slot}: {e}")))?;
@@ -6587,7 +6686,15 @@ impl Store {
                     .get(slot.as_str())
                     .map_err(|e| AppError::Db(e.into()))?
                     .and_then(|v| serde_json::from_slice(v.value()).ok());
-                if current == expected {
+                let as_expected = expected.as_ref().is_none_or(|e| current == *e);
+                let held = match &over {
+                    OverPick::Allowed => false,
+                    OverPick::Refused { unless } => {
+                        held_by_another_pick(&txn, &slot, current.as_ref(), &new.hash, unless)
+                            .map_err(AppError::Db)?
+                    }
+                };
+                if as_expected && !held {
                     table
                         .insert(slot.as_str(), bytes.as_slice())
                         .map_err(|e| AppError::Db(e.into()))?;
@@ -6758,6 +6865,47 @@ impl Store {
         expected: &crate::picking::PickRequest,
         to: crate::picking::PickState,
     ) -> Result<bool, AppError> {
+        self.change_pick(expected, move |req| req.state = to).await
+    }
+
+    /// Put the request `expected` back to `Waiting` and count the time in its `fetch_retakes`
+    /// (ruling 21), under the same compare-and-set as [`Self::set_pick_state`]. Answers whether
+    /// it wrote.
+    pub async fn put_pick_back(
+        &self,
+        expected: &crate::picking::PickRequest,
+    ) -> Result<bool, AppError> {
+        self.change_pick(expected, |req| {
+            req.state = crate::picking::PickState::Waiting;
+            req.fetch_retakes = req.fetch_retakes.saturating_add(1);
+        })
+        .await
+    }
+
+    /// Move the request `expected`, whose check was put off at `now`, back to `Fetching { since:
+    /// now }`, and note `now` as when its check was first put off unless that is noted already
+    /// (ruling 22), under the same compare-and-set as [`Self::set_pick_state`]. Answers whether it
+    /// wrote.
+    pub async fn put_pick_off(
+        &self,
+        expected: &crate::picking::PickRequest,
+        now: u64,
+    ) -> Result<bool, AppError> {
+        self.change_pick(expected, move |req| {
+            req.state = crate::picking::PickState::Fetching { since: now };
+            req.check_put_off_at.get_or_insert(now);
+        })
+        .await
+    }
+
+    /// Apply `change` to the stored request of `expected`'s scope in one write transaction, only
+    /// while it is still `expected`: the same release and time ([`same_pick`]), in `expected`'s
+    /// state. Answers whether it wrote.
+    async fn change_pick(
+        &self,
+        expected: &crate::picking::PickRequest,
+        change: impl FnOnce(&mut crate::picking::PickRequest) + Send + 'static,
+    ) -> Result<bool, AppError> {
         let key = expected.scope.key();
         let expected = expected.clone();
         let db = self.db.clone();
@@ -6770,7 +6918,7 @@ impl Store {
                 });
                 match stored {
                     Some(mut req) if same_pick(&req, &expected) && req.state == expected.state => {
-                        req.state = to;
+                        change(&mut req);
                         let bytes = serde_json::to_vec(&req).map_err(|_| {
                             AppError::Task("a pick request does not encode".to_string())
                         })?;
@@ -6847,6 +6995,57 @@ impl Store {
             }
             txn.commit()?;
             Ok(())
+        })
+        .await;
+        Self::flatten_join(result)
+    }
+
+    /// Swap a pick into its slots (rules 13 and 16 of the releases design), in one write
+    /// transaction: each slot of `writes` takes its `new` entry and its mark, only while every slot
+    /// still holds the entry it is `expected` to (`None`: no entry). When any slot changed since the
+    /// caller read it, nothing is written and the answer is `false`, so a repoint that does not land
+    /// leaves no mark behind. The marks' hashes are stored in lower case.
+    pub async fn swap_in_pick_slots(&self, writes: Vec<PickSlotWrite>) -> Result<bool, AppError> {
+        let rows = writes
+            .into_iter()
+            .map(|w| {
+                let mut mark = w.mark;
+                mark.hash = mark.hash.to_ascii_lowercase();
+                lower_hashes(&mut mark.passed_over);
+                let entry = serde_json::to_vec(&w.new).map_err(|e| {
+                    AppError::Task(format!("serialise SelectionEntry for {}: {e}", w.slot))
+                })?;
+                let mark = serde_json::to_vec(&mark)
+                    .map_err(|_| AppError::Task("a slot's pick does not encode".to_string()))?;
+                Ok((w.slot, w.expected, entry, mark))
+            })
+            .collect::<Result<Vec<_>, AppError>>()?;
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<bool, redb::Error> {
+            let txn = db.begin_write()?;
+            let wrote = {
+                let mut selection = txn.open_table(SELECTION_TABLE)?;
+                let mut unchanged = true;
+                for (slot, expected, _, _) in &rows {
+                    let current: Option<SelectionEntry> = selection
+                        .get(slot.as_str())?
+                        .and_then(|v| serde_json::from_slice(v.value()).ok());
+                    if current != *expected {
+                        unchanged = false;
+                        break;
+                    }
+                }
+                if unchanged {
+                    let mut marks = txn.open_table(SLOT_PICKS_TABLE)?;
+                    for (slot, _, entry, mark) in &rows {
+                        selection.insert(slot.as_str(), entry.as_slice())?;
+                        marks.insert(slot.as_str(), mark.as_slice())?;
+                    }
+                }
+                unchanged
+            };
+            txn.commit()?;
+            Ok(wrote)
         })
         .await;
         Self::flatten_join(result)
@@ -16136,6 +16335,8 @@ mod tests {
             by_name: "Admin".into(),
             at: 10,
             state,
+            fetch_retakes: 0,
+            check_put_off_at: None,
         }
     }
 
@@ -16331,6 +16532,96 @@ mod tests {
         assert_eq!(
             st.try_pick_requests().await.unwrap(),
             vec![pick_of(scope, "aaaa", PickState::Fetching { since: 3 })]
+        );
+    }
+
+    /// Ruling 21: putting a request back to waiting counts the time, under the same
+    /// compare-and-set as any other move, and a move to another state keeps the count.
+    #[tokio::test]
+    async fn putting_a_pick_back_to_waiting_counts_and_writes_only_the_expected_request() {
+        let st = Store::in_memory();
+        let scope = film_scope(7);
+        let fetching = pick_of(scope, "aaaa", PickState::Fetching { since: 3 });
+        assert!(!st.put_pick_back(&fetching).await.unwrap());
+        st.put_pick_request(pick_of(scope, "aaaa", PickState::Waiting))
+            .await
+            .unwrap();
+        let waiting = pick_of(scope, "aaaa", PickState::Waiting);
+        assert!(st
+            .set_pick_state(&waiting, PickState::Fetching { since: 3 })
+            .await
+            .unwrap());
+        assert!(!st
+            .put_pick_back(&pick_of(scope, "aaaa", PickState::Checking))
+            .await
+            .unwrap());
+        assert!(st.put_pick_back(&fetching).await.unwrap());
+        assert!(!st.put_pick_back(&fetching).await.unwrap(), "now waiting");
+        let once = PickRequest {
+            fetch_retakes: 1,
+            ..waiting.clone()
+        };
+        assert_eq!(st.try_pick_requests().await.unwrap(), vec![once.clone()]);
+        assert!(st
+            .set_pick_state(&once, PickState::Fetching { since: 4 })
+            .await
+            .unwrap());
+        assert!(st
+            .put_pick_back(&PickRequest {
+                state: PickState::Fetching { since: 4 },
+                ..once.clone()
+            })
+            .await
+            .unwrap());
+        assert_eq!(st.try_pick_requests().await.unwrap()[0].fetch_retakes, 2);
+    }
+
+    /// Ruling 22: putting a request's check off moves it back to `Fetching` and keeps the time
+    /// the check was first put off, under the same compare-and-set as any other move.
+    #[tokio::test]
+    async fn putting_a_check_off_keeps_the_time_it_was_first_put_off() {
+        let st = Store::in_memory();
+        let scope = film_scope(7);
+        let checking = pick_of(scope, "aaaa", PickState::Checking);
+        assert!(!st.put_pick_off(&checking, 100).await.unwrap());
+        st.put_pick_request(pick_of(scope, "aaaa", PickState::Waiting))
+            .await
+            .unwrap();
+        assert!(st
+            .set_pick_state(
+                &pick_of(scope, "aaaa", PickState::Waiting),
+                PickState::Checking
+            )
+            .await
+            .unwrap());
+        assert!(!st
+            .put_pick_off(&pick_of(scope, "aaaa", PickState::Waiting), 100)
+            .await
+            .unwrap());
+        assert!(st.put_pick_off(&checking, 100).await.unwrap());
+        let once = PickRequest {
+            check_put_off_at: Some(100),
+            ..pick_of(scope, "aaaa", PickState::Fetching { since: 100 })
+        };
+        assert_eq!(st.try_pick_requests().await.unwrap(), vec![once.clone()]);
+
+        assert!(st.set_pick_state(&once, PickState::Checking).await.unwrap());
+        assert!(st
+            .put_pick_off(
+                &PickRequest {
+                    state: PickState::Checking,
+                    ..once.clone()
+                },
+                250
+            )
+            .await
+            .unwrap());
+        assert_eq!(
+            st.try_pick_requests().await.unwrap(),
+            vec![PickRequest {
+                state: PickState::Fetching { since: 250 },
+                ..once
+            }]
         );
     }
 
@@ -16625,6 +16916,108 @@ mod tests {
             assert!(tables.contains(&name.to_string()), "{name} {tables:?}");
         }
         assert_eq!(version, 10);
+    }
+
+    /// The write of `slot`'s pick: `expected` to `new`, marked by a pick of `new`'s hash.
+    fn pick_write(slot: &str, expected: Option<&str>, new: &str) -> PickSlotWrite {
+        PickSlotWrite {
+            slot: slot.to_string(),
+            expected: expected.map(serving),
+            new: serving(new),
+            mark: SlotPick {
+                passed_over: vec!["BEST".into()],
+                ..mark(&new.to_ascii_uppercase())
+            },
+        }
+    }
+
+    /// Carried item 1 of the releases plan: a pick's slots and their marks are written in one
+    /// transaction, each slot only while it holds what the swap read. When any slot changed, no
+    /// slot moves and no mark is left behind.
+    #[tokio::test]
+    async fn a_pick_is_swapped_into_its_slots_with_its_marks_or_not_at_all() {
+        let st = Store::in_memory();
+        st.put_selection("s|1|1|1".into(), serving("old"))
+            .await
+            .unwrap();
+        // The second slot names another copy than the swap read: nothing is written.
+        st.put_selection("s|1|1|2".into(), serving("moved"))
+            .await
+            .unwrap();
+        let writes = vec![
+            pick_write("s|1|1|1", Some("old"), "pick"),
+            pick_write("s|1|1|2", Some("old"), "pick"),
+            pick_write("s|1|1|3", None, "pick"),
+        ];
+        assert!(!st.swap_in_pick_slots(writes.clone()).await.unwrap());
+        assert_eq!(
+            st.get_selection("s|1|1|1".into()).await.unwrap().hash,
+            "old"
+        );
+        assert!(st.get_selection("s|1|1|3".into()).await.is_none());
+        assert!(stored_marks(&st).await.is_empty(), "no mark left behind");
+
+        // Once every slot holds what the swap read, all of them move and carry the mark.
+        st.put_selection("s|1|1|2".into(), serving("old"))
+            .await
+            .unwrap();
+        assert!(st.swap_in_pick_slots(writes).await.unwrap());
+        for slot in ["s|1|1|1", "s|1|1|2", "s|1|1|3"] {
+            assert_eq!(st.get_selection(slot.into()).await.unwrap().hash, "pick");
+        }
+        let live = st.try_live_slot_picks().await.unwrap();
+        assert_eq!(live.len(), 3, "{live:?}");
+        assert_eq!(live["s|1|1|1"].hash, "pick", "stored in lower case");
+        assert_eq!(live["s|1|1|1"].passed_over, vec!["best".to_string()]);
+    }
+
+    /// Carried item 4 of the releases plan: a guarded slot write gives way to a live pick of
+    /// another release, unless the caller names that pick as one it may replace, and a write of
+    /// the picked release itself, or over a slot whose mark is not live, goes in.
+    #[tokio::test]
+    async fn a_guarded_slot_write_gives_way_to_a_live_pick() {
+        let st = Store::in_memory();
+        st.put_selection(movie_slot(7), serving("pick"))
+            .await
+            .unwrap();
+        st.put_slot_picks(vec![(movie_slot(7), mark("pick"))])
+            .await
+            .unwrap();
+        assert!(!st
+            .put_selection_unless_picked(movie_slot(7), serving("other"), None)
+            .await
+            .unwrap());
+        assert!(!st
+            .repoint_selection_unless_picked(movie_slot(7), serving("pick"), serving("other"), None)
+            .await
+            .unwrap());
+        assert_eq!(stored_marks(&st).await.len(), 1, "the pick holds");
+        assert!(st
+            .put_selection_unless_picked(movie_slot(7), serving("pick"), None)
+            .await
+            .unwrap());
+        assert!(st
+            .repoint_selection_unless_picked(
+                movie_slot(7),
+                serving("pick"),
+                serving("other"),
+                Some("PICK".into())
+            )
+            .await
+            .unwrap());
+        assert!(
+            stored_marks(&st).await.is_empty(),
+            "the pick it replaced ended"
+        );
+        // A slot with no live mark takes the write; the compare-and-set still holds.
+        assert!(!st
+            .repoint_selection_unless_picked(movie_slot(7), serving("pick"), serving("third"), None)
+            .await
+            .unwrap());
+        assert!(st
+            .put_selection_unless_picked(movie_slot(7), serving("third"), None)
+            .await
+            .unwrap());
     }
 }
 
@@ -17303,6 +17696,8 @@ mod account_move_tests {
             by_name: "Admin".into(),
             at: 1,
             state: PickState::Waiting,
+            fetch_retakes: 0,
+            check_put_off_at: None,
         };
         store.put_pick_request(request.clone()).await.unwrap();
         let mark = SlotPick {

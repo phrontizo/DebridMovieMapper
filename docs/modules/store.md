@@ -189,6 +189,8 @@ It fails only when the read fails as a whole.
 `put_pick_request(req)` writes a request in place of one of its scope that is waiting, failed or does not decode, and answers `false` with nothing written while the scope's request is fetching, checking or has passed (`a_new_pick_replaces_a_waiting_or_failed_request_and_is_refused_while_one_is_on_its_way`).
 It stores the request's hash and its `passed_over` hashes in lower case, and `put_slot_picks` does the same for a mark (`a_pick_and_its_marks_store_their_hashes_in_lower_case`).
 `set_pick_state(expected, to)` is a compare-and-set: it writes only while the scope's stored request is `expected`, the same hash and `at` (`same_pick`) in `expected`'s state.
+`put_pick_back(expected)` is the same compare-and-set, and moves the request to `Waiting` and adds one to its `fetch_retakes` (`putting_a_pick_back_to_waiting_counts_and_writes_only_the_expected_request`).
+`put_pick_off(expected, now)` is the same compare-and-set, and moves the request to `Fetching { since: now }` and sets its `check_put_off_at` to `now` unless it is set already (`putting_a_check_off_keeps_the_time_it_was_first_put_off`).
 `remove_pick_request(expected)` removes the scope's request only while it is the same hash and `at`, whatever its state, and answers whether it removed one.
 So a job that read a request, and then finds that a new pick replaced it, neither moves nor removes the new one (`a_state_change_aimed_at_a_replaced_request_writes_nothing`, `a_remove_aimed_at_a_replaced_request_removes_nothing`).
 `try_pick_requests` reads every request, leaving out a row that does not decode and failing only when the read fails as a whole.
@@ -200,6 +202,9 @@ Every write that puts another hash in a slot or removes the slot removes the slo
 A write of the mark's own hash keeps it.
 `forget_torrent` and `mark_removed_and_forget` also remove every mark that names the forgotten hash, whatever its slot holds, so a mark a swap wrote for a slot it never repointed cannot come alive later (`forgetting_a_release_drops_every_mark_that_names_it`).
 So a pick ends when its slot is given another release or its copy goes, and the mark does not come back with the hash (`a_slot_written_with_another_hash_drops_its_mark`).
+`put_selection_unless_picked(slot, entry, unless)` and `repoint_selection_unless_picked(slot, expected, new, unless)` are the guarded writes: in the write's own transaction they give way to a live mark on the slot of a release other than the one written, unless that release is `unless`, and answer whether they wrote (`a_guarded_slot_write_gives_way_to_a_live_pick`).
+`observe` and the selection repoint write through them, so neither puts `put_selection`'s silent drop of a mark on a pick.
+`swap_in_pick_slots(writes)` is the pick job's swap: one transaction that writes every `PickSlotWrite` (a slot, the entry it held when read, the new entry and the mark), and writes nothing, answering `false`, when any slot no longer holds what was read, so a swap that does not land leaves no mark behind (`a_pick_is_swapped_into_its_slots_with_its_marks_or_not_at_all`).
 `stored_slot_picks` and `make_json_table_unreadable` are `#[cfg(test)]` helpers; `make_corrections_table_unreadable` and `make_selection_table_unreadable` call the second.
 `blacklist_entries_for(kind, tmdb_id)` reads one title's blacklist as `blacklisted_hashes_for` does, giving each hash its reason as the blacklist stores it and its `at`.
 `blacklist_remove(kind, tmdb_id, hash)` removes that title's entry for the hash and leaves the hash's entries for other titles.
