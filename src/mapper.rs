@@ -7,6 +7,13 @@ pub fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// A release's info hash as a log line names it: its first eight characters, which tell releases
+/// apart in a log. A hash shorter than eight characters, or one cut inside a multi-byte character,
+/// is returned whole.
+pub fn short_hash(hash: &str) -> &str {
+    hash.get(..8).unwrap_or(hash)
+}
+
 pub mod account_move;
 pub mod acquire;
 pub mod app_state;
@@ -72,5 +79,131 @@ mod tests {
         assert!(a > 1_700_000_000, "epoch seconds look wrong: {a}");
         let b = now_unix_secs();
         assert!(b >= a, "monotonic within a call sequence: {a} then {b}");
+    }
+
+    #[test]
+    fn short_hash_keeps_the_first_eight_characters() {
+        assert_eq!(
+            short_hash("abf2c46e0bce83ab23895c1c3a8def560931419f"),
+            "abf2c46e"
+        );
+        assert_eq!(short_hash("abc"), "abc");
+        assert_eq!(short_hash(""), "");
+        // Byte 8 falls inside "é": the hash is returned whole, not cut mid-character.
+        assert_eq!(short_hash("abcdefgé"), "abcdefgé");
+    }
+
+    /// A log line names a release by the first eight characters of its info hash, cut by
+    /// `short_hash`. The scan reads every logging macro under `src/` and fails on a placeholder
+    /// named after a hash (`{hash}`, `{info_hash:?}`) or an argument that mentions a hash and does
+    /// not pass through `short_hash`. A hash held under a name without "hash" in it escapes the
+    /// scan, so name such a value after what it holds.
+    #[test]
+    fn log_lines_cut_every_hash_to_eight_characters() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let mut dirs = vec![std::path::Path::new(root).join("src")];
+        let (mut calls, mut found) = (0, Vec::new());
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|e| e != "rs") {
+                    continue;
+                }
+                let src = std::fs::read_to_string(&path).unwrap();
+                for (line, args) in log_calls(&src) {
+                    calls += 1;
+                    for arg in args.into_iter().filter(|a| carries_a_full_hash(a)) {
+                        let file = path.strip_prefix(root).unwrap().display();
+                        found.push(format!("{file}:{line}: {}", arg.trim()));
+                    }
+                }
+            }
+        }
+        assert!(
+            calls > 500,
+            "the scan should find the logging macros: {calls}"
+        );
+        assert!(
+            found.is_empty(),
+            "{} log arguments carry a full hash; cut each with short_hash:\n{}",
+            found.len(),
+            found.join("\n")
+        );
+    }
+
+    /// Every `trace!`, `debug!`, `info!`, `warn!` and `error!` call in `src`, with or without a
+    /// `tracing::` path, as its line and its top-level arguments.
+    fn log_calls(src: &str) -> Vec<(usize, Vec<&str>)> {
+        let mut calls = Vec::new();
+        for level in ["trace", "debug", "info", "warn", "error"] {
+            for (at, name) in src.match_indices(&format!("{level}!(")) {
+                let before = src[..at].chars().next_back();
+                if before.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                    continue;
+                }
+                let line = src[..at].matches('\n').count() + 1;
+                calls.push((line, arguments(src, at + name.len() - 1)));
+            }
+        }
+        calls
+    }
+
+    /// The top-level arguments of the call whose `(` is at `open`. String and character literals
+    /// are stepped over, so a comma or bracket inside one neither splits nor closes the call.
+    fn arguments(src: &str, open: usize) -> Vec<&str> {
+        let bytes = src.as_bytes();
+        let (mut depth, mut start, mut i) = (0, open + 1, open);
+        let mut args = Vec::new();
+        while i < bytes.len() {
+            match bytes[i] {
+                b'"' => {
+                    i += 1;
+                    while bytes[i] != b'"' {
+                        i += if bytes[i] == b'\\' { 2 } else { 1 };
+                    }
+                }
+                b'\'' if bytes[i + 1] == b'\\' => {
+                    i += 2;
+                    while bytes[i] != b'\'' {
+                        i += 1;
+                    }
+                }
+                b'\'' if bytes[i + 2] == b'\'' => i += 2,
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        args.push(&src[start..i]);
+                        break;
+                    }
+                }
+                b',' if depth == 1 => {
+                    args.push(&src[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        args
+    }
+
+    /// Whether a logging macro's argument puts a whole info hash in the line: a format string
+    /// with a placeholder named after a hash, or an expression that mentions a hash and does not
+    /// cut it with `short_hash`.
+    fn carries_a_full_hash(arg: &str) -> bool {
+        let arg = arg.trim();
+        if arg.starts_with('"') {
+            arg.replace("{{", "").split('{').skip(1).any(|placeholder| {
+                let name = placeholder.split(['}', ':']).next().unwrap_or_default();
+                name.to_ascii_lowercase().contains("hash")
+            })
+        } else {
+            arg.to_ascii_lowercase().contains("hash") && !arg.contains("short_hash(")
+        }
     }
 }

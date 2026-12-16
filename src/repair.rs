@@ -1,5 +1,6 @@
 use crate::provider::DebridProvider;
 use crate::rd_client::TorrentInfo;
+use crate::short_hash;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -757,7 +758,10 @@ impl RepairManager {
             }
         };
 
-        info!("Instant repair: adding magnet for hash {}", old_info.hash);
+        info!(
+            "Instant repair: adding magnet for hash {}",
+            short_hash(&old_info.hash)
+        );
         let (new_torrent_id, _new_info) = match self
             .add_and_select_files(torrent_id, &old_info, Duration::from_millis(500), added)
             .await

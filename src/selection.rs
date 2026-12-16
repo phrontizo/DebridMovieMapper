@@ -14,6 +14,7 @@
 
 use crate::rd_client::TorrentInfo;
 use crate::read_activity::ReadActivity;
+use crate::short_hash;
 use crate::store::{OwnedStatus, SelectionEntry, Store};
 use crate::torrents::{FileRecord, Placement, TitleCopy, TorrentRecord};
 use std::cell::OnceCell;
@@ -901,7 +902,6 @@ pub async fn repoint_to_better_copies(
         );
         return 0;
     }
-    let short = |h: &str| h.chars().take(8).collect::<String>();
     let mut moved = 0usize;
     for c in &creations {
         match store
@@ -913,7 +913,7 @@ pub async fn repoint_to_better_copies(
                 info!(
                     "selection: {} now served from {} ({}) — several copies hold it and it had no slot",
                     c.slot,
-                    short(&c.to.hash),
+                    short_hash(&c.to.hash),
                     c.to.file_path.rsplit('/').next().unwrap_or(&c.to.file_path)
                 );
             }
@@ -933,7 +933,6 @@ pub async fn repoint_to_better_copies(
 /// design). A pick the plan saw on that entry, which it moves off only because the copy is turned
 /// away for the slot, is named as one it may replace. Returns how many slots moved.
 async fn write_repoints(store: &Store, plan: &[SlotRepoint], decided: Decided<'_>) -> usize {
-    let short = |h: &str| h.chars().take(8).collect::<String>();
     let mut moved = 0usize;
     for r in plan {
         let seen = decided
@@ -948,9 +947,9 @@ async fn write_repoints(store: &Store, plan: &[SlotRepoint], decided: Decided<'_
                 info!(
                     "selection: {} now served from {} ({}) instead of {} — a better copy is present",
                     r.slot,
-                    short(&r.to.hash),
+                    short_hash(&r.to.hash),
                     r.to.file_path.rsplit('/').next().unwrap_or(&r.to.file_path),
-                    short(&r.from.hash)
+                    short_hash(&r.from.hash)
                 );
             }
             Ok(false) => debug!(

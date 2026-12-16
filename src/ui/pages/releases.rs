@@ -15,6 +15,7 @@ use crate::picking::{self, NotPickable, PickRequest, PickScope, PickState, Reque
 use crate::release::{Codec, HardFilter, Holds, Part, ScorePart, Source};
 use crate::releases::{self, Facts, Line, Mark, ReleaseList, Unpickable};
 use crate::scraper::MediaKind;
+use crate::short_hash;
 use crate::store::{episode_of_slot, episode_slot, movie_slot, AcquireRequest, ListSnapshot};
 use crate::tasks::build_acquire_request;
 use crate::torrents::{TitleRef, TorrentRecord};
@@ -1232,7 +1233,7 @@ pub(super) async fn pick(ctx: &Ctx, title: (MediaType, u64), form: &Form) -> Res
             info!(
                 "{} picked the release {} for {:?} {}",
                 ctx.user.name,
-                &hash[..8],
+                short_hash(&hash),
                 title.0,
                 title.1
             );
@@ -1299,7 +1300,7 @@ pub(super) async fn never(ctx: &Ctx, title: (MediaType, u64), form: &Form) -> Re
             info!(
                 "{} turned the release {} away from the page of {:?} {}",
                 ctx.user.name,
-                &hash[..8],
+                short_hash(&hash),
                 title.0,
                 title.1
             );
@@ -1351,7 +1352,7 @@ pub(super) async fn allow(ctx: &Ctx, title: (MediaType, u64), form: &Form) -> Re
     info!(
         "{} allowed the release {} again from the page of {:?} {}",
         ctx.user.name,
-        &hash[..8],
+        short_hash(&hash),
         title.0,
         title.1
     );

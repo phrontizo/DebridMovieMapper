@@ -9,6 +9,7 @@ use crate::app_state::AppState;
 use crate::now_unix_secs as now_secs;
 use crate::release::{self, QualitySummary};
 use crate::scraper::MediaKind;
+use crate::short_hash;
 use crate::store::{movie_slot, OwnedStatus};
 use crate::tmdb_client::TitleDetails;
 use crate::torrents::{Files, Origin, TitleCopy, TorrentRecord};
@@ -985,7 +986,7 @@ async fn staging_corrections(
         .map_err(|e| {
             warn!(
                 "upgrade: tmdb {tmdb_id} — the corrections of {} could not be read ({e}); not staging it",
-                hash.get(..8).unwrap_or(hash)
+                short_hash(hash)
             );
             UpgradeSkip::Deferred("the corrections could not be read".into())
         })
@@ -1199,7 +1200,8 @@ async fn persist_title_languages(
         {
             debug!(
                 "upgrade: persisting TMDB languages for {} failed ({}); retrying next visit",
-                h, e
+                short_hash(h),
+                e
             );
         }
     }
@@ -1716,10 +1718,12 @@ async fn prunable_after_swap(
             };
             match (why, asked) {
                 (Some(why), Asked::AtTheSwap) => debug!(
-                    "upgrade: {media_type:?} tmdb {tmdb_id} {h} kept: {why}; only the slot moves"
+                    "upgrade: {media_type:?} tmdb {tmdb_id} {} kept: {why}; only the slot moves",
+                    short_hash(h)
                 ),
                 (Some(why), Asked::BeforeStaging) => debug!(
-                    "upgrade: {media_type:?} tmdb {tmdb_id} {h} would stay after a swap: {why}"
+                    "upgrade: {media_type:?} tmdb {tmdb_id} {} would stay after a swap: {why}",
+                    short_hash(h)
                 ),
                 (None, _) => {}
             }
@@ -1878,7 +1882,7 @@ impl KeptAfterSwap {
         if undone {
             debug!(
                 "upgrade: tmdb {tmdb_id} {} not staged: a torrent the swap would replace stays (rule 40) with a copy dedup ranks at least as high, so dedup would remove the new one",
-                cand.info_hash
+                short_hash(&cand.info_hash)
             );
         }
         !undone
@@ -1933,13 +1937,16 @@ impl PackPrune {
         ) {
             debug!(
                 "upgrade: tmdb {} pack {} fully superseded by s{}e{}'s repoint; pruning it",
-                self.tmdb_id, self.hash, s, e
+                self.tmdb_id,
+                short_hash(&self.hash),
+                s,
+                e
             );
             vec![self.hash.clone()]
         } else {
             debug!(
                 "upgrade: tmdb {} pack {} kept after s{}e{}'s repoint (still serves an episode, or is the only present holder of one)",
-                self.tmdb_id, self.hash, s, e
+                self.tmdb_id, short_hash(&self.hash), s, e
             );
             Vec::new()
         }
@@ -1994,7 +2001,7 @@ async fn apply_upgrade(
         roll_back_recorded(app, &staged).await;
         return Err(SwapSkip::Gone(format!(
             "the copy {} replaces left the provider account; rolled it back",
-            staged.hash
+            short_hash(&staged.hash)
         )));
     }
     // Ruling 27: a swap's prune and dedup never judge at the same time. The lock is held from here,
@@ -2052,7 +2059,7 @@ async fn apply_upgrade(
     if !staged_copy_stands(app, &staged.hash).await {
         return Err(SwapSkip::Deferred(format!(
             "the record of staged {} no longer stands as it was staged; not repointing or pruning",
-            staged.hash
+            short_hash(&staged.hash)
         )));
     }
     for (slot, file_path) in &staged.slot_files {
@@ -2078,7 +2085,7 @@ async fn apply_upgrade(
     if !prune_behind_staged(app, &staged.hash, &pruned, &listing, &[]).await {
         return Err(SwapSkip::Deferred(format!(
             "the record of staged {} no longer stands as it was staged; not pruning what it supersedes",
-            staged.hash
+            short_hash(&staged.hash)
         )));
     }
     Ok(())
@@ -2097,7 +2104,7 @@ async fn decided_since_the_pass_read(
     staged: &str,
     slots: &[String],
 ) -> Option<String> {
-    let short = staged.get(..8).unwrap_or(staged);
+    let short = short_hash(staged);
     let read_now = async {
         Ok::<_, crate::error::AppError>(crate::selection::DecidedTables {
             turned_away: app.store.try_turned_away().await?,
@@ -2175,7 +2182,10 @@ async fn forget_deleted_copy(app: &AppState, hash: &str) {
         .mark_removed_and_forget(hash.to_string(), now_secs())
         .await
     {
-        warn!("upgrade: dropping the records of deleted {hash} failed: {e}");
+        warn!(
+            "upgrade: dropping the records of deleted {} failed: {e}",
+            short_hash(hash)
+        );
     }
 }
 
@@ -2232,14 +2242,14 @@ async fn prune_claimed(
             Ok(None) => {
                 info!(
                     "upgrade: {} changed since the swap judged it; not pruning it",
-                    old.get(..8).unwrap_or(old)
+                    short_hash(old)
                 );
                 continue;
             }
             Err(e) => {
                 warn!(
                     "upgrade: {} could not be checked again before its prune ({e}); not pruning it",
-                    old.get(..8).unwrap_or(old)
+                    short_hash(old)
                 );
                 continue;
             }
@@ -2694,7 +2704,7 @@ pub(crate) async fn swap_in_pick(
     }
     info!(
         "picking: {media_type:?} {tmdb_id} now served from the pick {}",
-        hash.get(..8).unwrap_or(&hash)
+        short_hash(&hash)
     );
     let pruned = prunable_after_swap(
         app,
@@ -3000,9 +3010,9 @@ fn downgrade_allowed_or_log(
             info!(
                 "upgrade: tmdb {} would downgrade {}({}p) -> {}({}p) [turn on Replace copies above the highest resolution on the Settings page to enable]",
                 tmdb_id,
-                old_hash,
+                short_hash(old_hash),
                 current.resolution,
-                cand.info_hash,
+                short_hash(&cand.info_hash),
                 cand.resolution.unwrap_or(0)
             );
             false
@@ -3240,7 +3250,11 @@ async fn try_upgrade_movie(
                     idle_window,
                 )
                 .await?;
-                info!("upgrade: tmdb {} swapped to {}", tmdb_id, staged.0);
+                info!(
+                    "upgrade: tmdb {} swapped to {}",
+                    tmdb_id,
+                    short_hash(&staged.0)
+                );
                 return Ok(());
             }
             // Candidate-specific reject (already blacklisted where warranted) → try the next best.
@@ -3473,7 +3487,7 @@ async fn add_staging_candidate(
     if listing.iter().any(|t| t.hash.eq_ignore_ascii_case(hash)) {
         debug!(
             "upgrade: candidate {} is already in the provider account; not staging it",
-            hash
+            short_hash(hash)
         );
         return Err(UpgradeSkip::NoChange(
             "candidate already in the provider account".into(),
@@ -3491,7 +3505,7 @@ async fn add_staging_candidate(
     if !claimed {
         debug!(
             "upgrade: candidate {} is being staged or acquired elsewhere; not staging it",
-            hash
+            short_hash(hash)
         );
         return Err(UpgradeSkip::NoChange(
             "candidate being staged or acquired elsewhere".into(),
@@ -3504,7 +3518,7 @@ async fn add_staging_candidate(
         let _ = app.store.clear_staging_intent(hash.to_string()).await;
         debug!(
             "upgrade: candidate {} has a record since it was ranked; not staging it",
-            hash
+            short_hash(hash)
         );
         return Err(UpgradeSkip::NoChange("candidate already recorded".into()));
     }
@@ -3522,7 +3536,10 @@ async fn add_staging_candidate(
         Err(e) => {
             let _ = app.store.clear_staging_intent(hash.to_string()).await;
             if crate::provider::is_provider_busy(&e) {
-                return Err(UpgradeSkip::Busy(format!("add of {hash} failed: {e}")));
+                return Err(UpgradeSkip::Busy(format!(
+                    "add of {} failed: {e}",
+                    short_hash(hash)
+                )));
             }
             return Err(UpgradeSkip::Deferred(format!("add failed: {e}")));
         }
@@ -3535,7 +3552,9 @@ async fn add_staging_candidate(
         // The sweep still finds the torrent by its hash in the listing.
         warn!(
             "upgrade: failed to record staged torrent id {} for {}: {}",
-            added.id, hash, e
+            added.id,
+            short_hash(hash),
+            e
         );
     }
     Ok(added)
@@ -3551,7 +3570,9 @@ async fn discard_staged(app: &AppState, hash: &str, torrent_id: &str) {
     if let Err(e) = app.provider.delete_torrent(torrent_id).await {
         warn!(
             "upgrade: deleting staged candidate {} ({}) failed: {}; the staging sweep retries it",
-            hash, torrent_id, e
+            short_hash(hash),
+            torrent_id,
+            e
         );
         return;
     }
@@ -3564,7 +3585,8 @@ async fn discard_staged(app: &AppState, hash: &str, torrent_id: &str) {
             let _ = app.store.clear_staging_intent(hash.to_string()).await;
         }
         Err(e) => warn!(
-            "upgrade: the removal mark of discarded candidate {hash} failed: {e}; its staging intent stays for the sweep"
+            "upgrade: the removal mark of discarded candidate {} failed: {e}; its staging intent stays for the sweep",
+            short_hash(hash)
         ),
     }
 }
@@ -3648,7 +3670,7 @@ pub(crate) async fn sweep_staging_intents(
                 if let Err(e) = provider.delete_torrent(&t.id).await {
                     warn!(
                         "upgrade: failed to delete abandoned staging candidate {} ({}): {}; retrying on a later sweep",
-                        hash, t.id, e
+                        short_hash(&hash), t.id, e
                     );
                     gone = false;
                 }
@@ -3658,7 +3680,7 @@ pub(crate) async fn sweep_staging_intents(
             if !listed.is_empty() {
                 info!(
                     "upgrade: deleted abandoned staging candidate {} (staging was cut off before it was checked)",
-                    hash
+                    short_hash(&hash)
                 );
                 deleted.insert(hash.clone());
             }
@@ -3668,7 +3690,8 @@ pub(crate) async fn sweep_staging_intents(
             if !listed.is_empty() || deleted_by_id {
                 if let Err(e) = store.mark_removed_and_forget(hash.clone(), now).await {
                     warn!(
-                        "upgrade: the removal mark of abandoned staging candidate {hash} failed: {e}; its staging intent stays for the next sweep"
+                        "upgrade: the removal mark of abandoned staging candidate {} failed: {e}; its staging intent stays for the next sweep",
+                        short_hash(&hash)
                     );
                     open.insert(hash);
                     continue;
@@ -4120,7 +4143,8 @@ async fn stage_and_await_cached(
         {
             warn!(
                 "upgrade: select_files for staged candidate {} failed: {}",
-                hash, e
+                short_hash(hash),
+                e
             );
         }
     }
@@ -4506,7 +4530,7 @@ async fn upgrade_episode_slot(
         {
             debug!(
                 "upgrade: tmdb {} s{}e{} skipping {} (found to be no single, or adopted, earlier this tick)",
-                tmdb_id, season, episode, cand.info_hash
+                tmdb_id, season, episode, short_hash(&cand.info_hash)
             );
             continue;
         }
@@ -4552,7 +4576,10 @@ async fn upgrade_episode_slot(
                     Ok(()) => {
                         info!(
                             "upgrade: tmdb {} s{}e{} swapped to {}",
-                            tmdb_id, season, episode, new_hash
+                            tmdb_id,
+                            season,
+                            episode,
+                            short_hash(&new_hash)
                         );
                         tick.adopted.push((new_hash, tid));
                         return EpisodeUpgrade::Swapped; // → the next episode
@@ -4696,7 +4723,7 @@ async fn correct_over_ceiling_packs(
         {
             debug!(
                 "upgrade: tmdb {} over-ceiling pack {} kept as it is: a correction could not prune it",
-                tmdb_id, pack_hash
+                tmdb_id, short_hash(pack_hash)
             );
             continue;
         }
@@ -4815,7 +4842,10 @@ async fn correct_over_ceiling_packs(
                 Err(StagedReject::NextCandidate { why: reason, .. }) => {
                     debug!(
                         "upgrade: tmdb {} s{} pack candidate {} not adopted: {}",
-                        tmdb_id, season, cand.info_hash, reason
+                        tmdb_id,
+                        season,
+                        short_hash(&cand.info_hash),
+                        reason
                     );
                     continue;
                 }
@@ -4889,7 +4919,9 @@ async fn correct_over_ceiling_packs(
                 Ok(()) => {
                     info!(
                         "upgrade: tmdb {} s{} pack corrected to within-ceiling {}",
-                        tmdb_id, season, cand.info_hash
+                        tmdb_id,
+                        season,
+                        short_hash(&cand.info_hash)
                     );
                     adopted.push((cand.info_hash.clone(), torrent_id));
                     break; // one correction per pack per tick
@@ -4899,7 +4931,10 @@ async fn correct_over_ceiling_packs(
                 Err(SwapSkip::Gone(reason)) => {
                     debug!(
                         "upgrade: tmdb {} s{} pack {}: {}",
-                        tmdb_id, season, pack_hash, reason
+                        tmdb_id,
+                        season,
+                        short_hash(pack_hash),
+                        reason
                     );
                     break;
                 }
@@ -5244,7 +5279,7 @@ async fn upgrade_show_episodes_and_packs(
             if away.refuses(pack_hash, MediaKind::Series, tmdb_id, &[(season, episode)]) {
                 debug!(
                     "upgrade: tmdb {} pack {} s{}e{} is turned away for the episode it serves; the episode monitor fetches it",
-                    tmdb_id, pack_hash, season, episode
+                    tmdb_id, short_hash(pack_hash), season, episode
                 );
                 continue;
             }
@@ -5253,7 +5288,7 @@ async fn upgrade_show_episodes_and_packs(
             if q.resolution > ceiling {
                 debug!(
                     "upgrade: tmdb {} pack {} s{}e{} file is above the ceiling; no single may replace it here",
-                    tmdb_id, pack_hash, season, episode
+                    tmdb_id, short_hash(pack_hash), season, episode
                 );
                 continue;
             }
@@ -5350,7 +5385,7 @@ async fn upgrade_show_episodes_and_packs(
                     if worth.is_empty() {
                         debug!(
                             "upgrade: tmdb {} pack {} s{}e{} (sample) has no improving candidate, nor one for another file of the pack; skipping the rest of the pack this visit",
-                            tmdb_id, pack_hash, season, episode
+                            tmdb_id, short_hash(pack_hash), season, episode
                         );
                         break;
                     }
@@ -5358,7 +5393,7 @@ async fn upgrade_show_episodes_and_packs(
                     promised.sort_unstable();
                     debug!(
                         "upgrade: tmdb {} pack {} s{}e{} (sample) has no improving candidate; searching only the episodes its results would improve: {:?}",
-                        tmdb_id, pack_hash, season, episode, promised
+                        tmdb_id, short_hash(pack_hash), season, episode, promised
                     );
                     worth_searching = Some(worth);
                 }
@@ -5409,7 +5444,7 @@ async fn upgrade_show_episodes_and_packs(
                 {
                     debug!(
                         "upgrade: tmdb {} pack {} s{}e{} (sample) improves only on packs; skipping the rest of the pack this visit",
-                        tmdb_id, pack_hash, season, episode
+                        tmdb_id, short_hash(pack_hash), season, episode
                     );
                     break;
                 }
@@ -5989,7 +6024,7 @@ async fn consolidate_show_seasons(
             if file_regresses {
                 debug!(
                     "consolidate: tmdb {} s{} pack {}: a file reads below an owned copy of its episode; not adopted",
-                    tmdb_id, season, r.info_hash
+                    tmdb_id, season, short_hash(&r.info_hash)
                 );
                 discard_staged(app, &r.info_hash, &torrent_id).await;
                 remember_not_a_season_pack(app, tmdb_id, season, &r.info_hash);
@@ -6029,7 +6064,10 @@ async fn consolidate_show_seasons(
                 Err(StagedReject::NextCandidate { why: reason, .. }) => {
                     debug!(
                         "consolidate: tmdb {} s{} pack {} not adopted: {}",
-                        tmdb_id, season, r.info_hash, reason
+                        tmdb_id,
+                        season,
+                        short_hash(&r.info_hash),
+                        reason
                     );
                     continue;
                 }
@@ -6108,7 +6146,7 @@ async fn consolidate_show_seasons(
                 discard_staged(app, &r.info_hash, &torrent_id).await;
                 debug!(
                     "consolidate: tmdb {} s{} copies left the provider account; dropped staged pack {}",
-                    tmdb_id, season, r.info_hash
+                    tmdb_id, season, short_hash(&r.info_hash)
                 );
                 break;
             }
@@ -6224,12 +6262,14 @@ async fn consolidate_show_seasons(
             if !prune_behind_staged(app, &r.info_hash, &pruned, &listing, adopted).await {
                 return Err(UpgradeSkip::Deferred(format!(
                     "s{season} the record of pack {} no longer stands as it was staged; not pruning what it supersedes",
-                    r.info_hash
+                    short_hash(&r.info_hash)
                 )));
             }
             info!(
                 "consolidate: tmdb {} season {} -> pack {}",
-                tmdb_id, season, r.info_hash
+                tmdb_id,
+                season,
+                short_hash(&r.info_hash)
             );
             break; // one pack per season per tick
         }

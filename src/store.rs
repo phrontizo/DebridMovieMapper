@@ -2,6 +2,7 @@ use crate::corrections::{AllCorrections, Away, Correction};
 use crate::error::AppError;
 use crate::fetch_pacing::FetchMiss;
 use crate::rd_client::TorrentInfo;
+use crate::short_hash;
 use crate::titles::TitleRecord;
 #[cfg(test)]
 use crate::torrents::Origin;
@@ -418,7 +419,7 @@ fn owned_title_keys(
             Ok(_) => {}
             Err(_) => error!(
                 "{label}: torrents row {} does not decode (skipped)",
-                k.value()
+                short_hash(k.value())
             ),
         }
     }
@@ -587,8 +588,10 @@ fn decoded_rows<T: serde::de::DeserializeOwned>(
 /// first eight characters of its hash, and nothing of the row.
 fn decode_corrections(key: &str, raw: &[u8]) -> Result<Vec<Correction>, AppError> {
     serde_json::from_slice(raw).map_err(|_| {
-        let release: String = key.chars().take(8).collect();
-        AppError::Task(format!("the corrections of {release} do not decode"))
+        AppError::Task(format!(
+            "the corrections of {} do not decode",
+            short_hash(key)
+        ))
     })
 }
 
@@ -2212,7 +2215,7 @@ impl Store {
                 } else {
                     warn!(
                         "store: authoritative_ids row {} does not decode (read as no row)",
-                        k.value()
+                        short_hash(k.value())
                     );
                 }
             }
@@ -2238,7 +2241,7 @@ impl Store {
                     }
                     None => warn!(
                         "store: owned_hashes row {} does not decode (left out)",
-                        k.value()
+                        short_hash(k.value())
                     ),
                 }
             }
@@ -2681,7 +2684,10 @@ impl Store {
             Ok(bytes) => {
                 torrents.insert(hash.as_str(), bytes.as_slice())?;
             }
-            Err(e) => error!("Failed to serialise the record of {hash}: {e}"),
+            Err(e) => error!(
+                "Failed to serialise the record of {}: {e}",
+                short_hash(&hash)
+            ),
         }
         Ok(())
     }
@@ -2985,9 +2991,14 @@ impl Store {
             Err(e) => {
                 // Return Err rather than Ok(false): `false` means "already present → left intact" to
                 // the caller, which is semantically WRONG for "serialise failed, nothing happened".
-                error!("Failed to serialise TorrentRecord for {}: {}", hash, e);
+                error!(
+                    "Failed to serialise TorrentRecord for {}: {}",
+                    short_hash(&hash),
+                    e
+                );
                 return Err(AppError::Task(format!(
-                    "serialise TorrentRecord for {hash}: {e}"
+                    "serialise TorrentRecord for {}: {e}",
+                    short_hash(&hash)
                 )));
             }
         };
@@ -3039,7 +3050,7 @@ impl Store {
             serde_json::from_slice::<TorrentRecord>(raw.value())
                 .map(Some)
                 .map_err(|_| {
-                    let short = hash.get(..8).unwrap_or(&hash);
+                    let short = short_hash(&hash);
                     AppError::Task(format!("torrents row {short} does not decode"))
                 })
         })
@@ -3873,7 +3884,7 @@ impl Store {
                     Err(_) => {
                         error!(
                             "torrents row {} does not decode (counted as not held)",
-                            k.value()
+                            short_hash(k.value())
                         );
                         unreadable += 1;
                     }
@@ -4930,7 +4941,10 @@ impl Store {
             .map(|change| match change {
                 StuckChange::Put(hash, since) => {
                     let bytes = serde_json::to_vec(&since).map_err(|e| {
-                        AppError::Task(format!("stuck_since row {hash} did not serialise: {e}"))
+                        AppError::Task(format!(
+                            "stuck_since row {} did not serialise: {e}",
+                            short_hash(&hash)
+                        ))
                     })?;
                     Ok((hash, Some(bytes)))
                 }
@@ -6828,7 +6842,7 @@ impl Store {
                         out.rows.entry(hash).or_default().push(row);
                     }
                     Err(_) => {
-                        let release: String = hash.chars().take(8).collect();
+                        let release = short_hash(&hash);
                         error!("a turned_away row of {release} does not decode; the release is refused for everything");
                         out.unreadable.insert(hash);
                     }

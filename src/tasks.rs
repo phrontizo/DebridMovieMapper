@@ -6,6 +6,7 @@ use crate::provider::DebridProvider;
 use crate::rd_client::Torrent;
 use crate::repair::RepairManager;
 use crate::scraper::MediaKind;
+use crate::short_hash;
 use crate::store::{AcquireRequest, OwnedStatus, Store};
 use crate::tmdb_client::TmdbClient;
 use crate::torrents::{Files, HeldTitle, Origin, Placed, TitleCopy, TorrentRecord};
@@ -217,7 +218,11 @@ async fn place_listed(
             .await
     };
     if let Err(e) = written {
-        warn!("scan: recording the placed files of {} failed: {}", hash, e);
+        warn!(
+            "scan: recording the placed files of {} failed: {}",
+            short_hash(&hash),
+            e
+        );
     }
     Ok(placed)
 }
@@ -578,7 +583,7 @@ fn note_unreadable_corrections(
     for hash in found {
         warn!(
             "scan: the corrections of release {} cannot be read; none of its files is placed or served, and nothing fetches it, until its row is repaired",
-            hash.get(..8).unwrap_or(hash)
+            short_hash(hash)
         );
     }
     state
@@ -795,7 +800,7 @@ async fn refresh_fileless_infos(
                     Err(Unplaced::SizesUnknown) => {
                         warn!(
                             "scan: corrected release {} is still waiting for its sizes: a correction of it finds no file while the debrid service lists one it may name with no size; reading its files again in {}s",
-                            hash.get(..8).unwrap_or(&hash),
+                            short_hash(&hash),
                             INFO_REFRESH_AFTER.as_secs()
                         );
                         next.insert(id, now + INFO_REFRESH_AFTER);
@@ -1463,7 +1468,7 @@ async fn scan_tick(
             {
                 debug!(
                     "scan: corrected release {} waits for its sizes",
-                    hash.get(..8).unwrap_or(&hash)
+                    short_hash(&hash)
                 );
                 let shown = ShownTorrent {
                     fallback: fallback_of(&info, records.get(&hash)),
@@ -1630,7 +1635,7 @@ async fn scan_tick(
                     let hash = shown.info.hash.to_ascii_lowercase();
                     info!(
                         "scan: corrected release {} is waiting for its sizes: a correction of it finds no file while the debrid service lists one it may name with no size; placing its files once the size is listed",
-                        hash.get(..8).unwrap_or(&hash)
+                        short_hash(&hash)
                     );
                     state.tmdb_retry.remove(&id);
                     pending_db_writes.push((id.clone(), shown.info.clone()));
@@ -1923,7 +1928,11 @@ fn dedup_torrents_by_hash(torrents: &[Torrent]) -> (Vec<&Torrent>, Vec<String>) 
             // Planning only: the deletion itself is idle-gated by the caller and may be deferred.
             debug!(
                 "duplicate hash {}: keeping torrent {} ({}), {} ({}) marked for deletion",
-                torrent.hash, kept.id, kept.filename, torrent.id, torrent.filename
+                short_hash(&torrent.hash),
+                kept.id,
+                kept.filename,
+                torrent.id,
+                torrent.filename
             );
             duplicate_ids.push(torrent.id.clone());
         } else {
@@ -2326,7 +2335,7 @@ pub(crate) async fn backfill_owned_quality(
             match written {
                 Ok(true) => filled += 1,
                 Ok(false) => {}
-                Err(e) => warn!("quality backfill for {} failed: {}", hash, e),
+                Err(e) => warn!("quality backfill for {} failed: {}", short_hash(hash), e),
             }
         }
     }
@@ -2446,7 +2455,7 @@ async fn reap_absent_mirror_owned(
             Ok(_) => reaped += 1,
             Err(e) => warn!(
                 "reap: failed to remove absent-mirror owned record {} ({}); retried after the next daily prune tick",
-                h, e
+                short_hash(h), e
             ),
         }
     }
@@ -2715,7 +2724,8 @@ pub(crate) async fn record_mirror_owned(
                 Ok(_) => reaped += 1,
                 Err(e) => warn!(
                     "mirror: failed to reap phantom owned record {} ({}); will retry",
-                    h, e
+                    short_hash(h),
+                    e
                 ),
             }
         }
@@ -2753,11 +2763,11 @@ pub(crate) async fn record_mirror_owned(
             match store.forget_torrent(h.clone()).await {
                 Ok(_) => info!(
                     "mirror: dropped the record of {}: its torrent lists no video file",
-                    h
+                    short_hash(h)
                 ),
                 Err(e) => warn!(
                     "mirror: failed to drop the record of {}, whose torrent lists no video file ({}); will retry",
-                    h, e
+                    short_hash(h), e
                 ),
             }
         }
@@ -2793,7 +2803,7 @@ pub(crate) async fn record_mirror_owned(
         if removed_since_listing.contains(&hash) {
             debug!(
                 "mirror: {} ({}) was removed after this listing was fetched or within its lag; not recording it from it",
-                hash, info.filename
+                short_hash(&hash), info.filename
             );
             continue;
         }
@@ -2812,7 +2822,8 @@ pub(crate) async fn record_mirror_owned(
         if fileless.contains(&hash) {
             debug!(
                 "mirror: {} ({}) lists no video file; not recording it until its files are back",
-                hash, info.filename
+                short_hash(&hash),
+                info.filename
             );
             continue;
         }
@@ -2917,7 +2928,7 @@ pub(crate) async fn record_mirror_owned(
                 }
             }
             Ok(false) => {} // a record that counts exists for this hash — leave it intact
-            Err(e) => warn!("mirror: failed to record {}: {}", hash, e),
+            Err(e) => warn!("mirror: failed to record {}: {}", short_hash(&hash), e),
         }
     }
     if recorded > 0 {
@@ -3935,7 +3946,7 @@ pub(crate) async fn dedup_owned(
         if keep_it {
             warn!(
                 "dedup: {} still holds a needed copy once the plan's other removals are gone; keeping it",
-                h.get(..8).unwrap_or(h)
+                short_hash(h)
             );
         }
         !keep_it
@@ -3956,11 +3967,10 @@ pub(crate) async fn dedup_owned(
             "DRY RUN (turn on Remove duplicates on the Settings page to remove)"
         }
     );
-    let short = |h: &str| h.get(..8).unwrap_or(h).to_string();
     for h in &plan.remove {
         debug!(
             "dedup: remove {} (holds {:?})",
-            short(h),
+            short_hash(h),
             titles_of.get(h).map(Vec::as_slice).unwrap_or_default()
         );
     }
@@ -3984,14 +3994,14 @@ pub(crate) async fn dedup_owned(
             Ok(None) => {
                 info!(
                     "dedup: {} changed since it was judged redundant; keeping it this pass",
-                    short(h)
+                    short_hash(h)
                 );
                 continue;
             }
             Err(e) => {
                 warn!(
                     "dedup: {} could not be checked again before its delete ({e}); keeping it this pass",
-                    short(h)
+                    short_hash(h)
                 );
                 continue;
             }
@@ -4003,7 +4013,7 @@ pub(crate) async fn dedup_owned(
                 warn!(
                     "dedup: delete torrent {} for {} failed: {} — skipping",
                     id,
-                    short(h),
+                    short_hash(h),
                     e
                 );
                 delete_failed = true;
@@ -4027,7 +4037,7 @@ pub(crate) async fn dedup_owned(
         {
             warn!(
                 "dedup: dropping the record of {} failed after delete: {} — record left stale",
-                short(h),
+                short_hash(h),
                 e
             );
             continue;
@@ -4265,7 +4275,7 @@ async fn still_due_for_removal(
         Err(e) => {
             warn!(
                 "reconcile: the lists could not be read again before removing {} ({}); not removing it this run",
-                hash, e
+                short_hash(hash), e
             );
             return None;
         }
@@ -4275,7 +4285,7 @@ async fn still_due_for_removal(
         Err(e) => {
             warn!(
                 "reconcile: the torrent records could not be read again before removing {} ({}); not removing it this run",
-                hash, e
+                short_hash(hash), e
             );
             return None;
         }
@@ -4320,7 +4330,7 @@ async fn execute_remove(
     if !read_activity.all_idle(idle_window).await {
         debug!(
             "reconcile: library not idle — deferring the removal of {} to a later tick",
-            hash
+            short_hash(hash)
         );
         return;
     }
@@ -4335,7 +4345,9 @@ async fn execute_remove(
         if let Err(e) = provider.delete_torrent(&t.id).await {
             warn!(
                 "reconcile: delete_torrent {} ({}) failed: {}; will retry next tick",
-                t.id, hash, e
+                t.id,
+                short_hash(hash),
+                e
             );
             delete_failed = true;
         }
@@ -4354,13 +4366,14 @@ async fn execute_remove(
     {
         warn!(
             "reconcile: recording the removal of {} and dropping its record failed: {}; left for retry",
-            hash, e
+            short_hash(hash), e
         );
         return;
     }
     info!(
         "reconcile: removed {}, which held {:?} on no list past the removal delay",
-        hash, due
+        short_hash(hash),
+        due
     );
 }
 
@@ -4415,7 +4428,7 @@ async fn execute_acquire(
     match build_acquire_request(tmdb, tmdb_id, kind, season, episode, imdb_hint).await {
         Ok(Some(req)) => {
             let outcome = engine.acquire_under(config, req).await;
-            info!("reconcile: acquire tmdb {} -> {:?}", tmdb_id, outcome);
+            info!("reconcile: acquire tmdb {} -> {}", tmdb_id, outcome);
             Fetched::Searched(outcome)
         }
         Ok(None) => Fetched::NoImdbId,
@@ -4608,7 +4621,7 @@ pub async fn reconcile_wanted(
         else {
             debug!(
                 "reconcile: {} is no longer due for removal; skipping it this run",
-                hash
+                short_hash(&hash)
             );
             continue;
         };
@@ -4619,21 +4632,21 @@ pub async fn reconcile_wanted(
             Ok(None) => {
                 debug!(
                     "reconcile: {} changed since it was found due; skipping it this run",
-                    hash.get(..8).unwrap_or(&hash)
+                    short_hash(&hash)
                 );
                 continue;
             }
             Err(e) => {
                 warn!(
                     "reconcile: {} could not be checked again before its removal ({e}); skipping it this run",
-                    hash.get(..8).unwrap_or(&hash)
+                    short_hash(&hash)
                 );
                 continue;
             }
         };
         debug!(
             "reconcile: {} holds {:?}, on no list past the removal delay, and no title that is kept; removing it",
-            hash, due
+            short_hash(&hash), due
         );
         execute_remove(
             provider,
@@ -4656,7 +4669,7 @@ pub async fn reconcile_wanted(
             Ok(_) => {}
             Err(e) => warn!(
                 "reconcile: clearing the leaving times after the removal of {} failed ({}); the next run clears them",
-                hash, e
+                short_hash(&hash), e
             ),
         }
     }
@@ -5437,7 +5450,7 @@ pub async fn monitor_episodes(
                     if show_copy_of_unknown_coverage(store, hash, tmdb_id).await {
                         debug!(
                             "monitor_episodes: tmdb {} S{:02}E{:02} counted as supplied by {} (its episodes are unknown)",
-                            tmdb_id, season, episode, hash
+                            tmdb_id, season, episode, short_hash(hash)
                         );
                         assumed.note(hash, tmdb_id, (season, episode));
                     }

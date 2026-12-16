@@ -1,5 +1,6 @@
 use crate::provider::DebridProvider;
 use crate::repair::RepairManager;
+use crate::short_hash;
 use crate::vfs::{DebridVfs, VfsNode};
 use bytes::Bytes;
 use dav_server::davpath::DavPath;
@@ -409,7 +410,7 @@ impl ProxiedMediaFile {
                 tracing::trace!(
                     "dav: resolved {} (hash {}) → CDN url",
                     self.name,
-                    self.locator.hash
+                    short_hash(&self.locator.hash)
                 );
                 self.cdn_url = Some(url.clone());
                 Ok(url)

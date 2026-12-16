@@ -197,10 +197,10 @@ The page's line and its button are `ui.md`'s.
 
 ## Logging
 
-The module logs counts, release hashes and TMDB ids, never a token, an address or an account id.
+The module logs counts, the first eight characters of release hashes and TMDB ids, never a token, an address or an account id.
 A switch logs at info how many releases wait, and each run that handled something how many were brought over, given up and still wait.
 `AcquisitionEngine::add_release` already logs at warn every add that fails, refused or not (`acquire.md`).
-Besides that, a 401 or a 403 logs a line at debug here, and one counted against its release a line at info with the release's hash, the status and its count of failed adds out of `MAX_FAILED_ADDS`, adding "given up" at the last.
+Besides that, a 401 or a 403 logs a line at debug here, and one counted against its release a line at info with the first eight characters of the release's hash, the status and its count of failed adds out of `MAX_FAILED_ADDS`, adding "given up" at the last.
 When a second add is refused with a 401 or a 403 since the run's last add taken or refused for its own release, one warning says that the new account refused two adds in this run since it last took an add or refused one for its release ("and took none" when the run had neither), that this points to the token or the account, and that no more adds are sent this run.
 
 ## Tests

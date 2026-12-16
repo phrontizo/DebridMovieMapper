@@ -23,6 +23,7 @@ use crate::corrections::{by_listed_path, Correction};
 use crate::fetch_pacing::FetchMiss;
 use crate::rd_client::TorrentInfo;
 use crate::scraper::MediaKind;
+use crate::short_hash;
 use crate::store::{episode_slot, Store};
 use crate::tasks::media_type_of;
 use crate::titles::TitleRecord;
@@ -786,15 +787,10 @@ async fn changeable(store: &Store, copy: &Held) -> Result<Vec<Correction>, Refus
     store.corrections_of(copy.hash.clone()).await.map_err(|e| {
         warn!(
             "A copy's page could not read the corrections of {}: {e}",
-            short(&copy.hash)
+            short_hash(&copy.hash)
         );
         Refused::Unreadable
     })
-}
-
-/// The first eight characters of a hash, which a log names a release by.
-fn short(hash: &str) -> &str {
-    hash.get(..8).unwrap_or(hash)
 }
 
 /// The sentence a refusal is drawn with. `Unreadable` is said of a copy whose corrections cannot
@@ -1240,7 +1236,7 @@ impl Marks {
             Err(e) => {
                 warn!(
                     "A copy's page could not read the turned-away releases for {}: {e}",
-                    short(hash)
+                    short_hash(hash)
                 );
                 (None, false)
             }
@@ -1254,7 +1250,7 @@ impl Marks {
             Err(e) => {
                 warn!(
                     "A copy's page could not read the slots of {}: {e}",
-                    short(hash)
+                    short_hash(hash)
                 );
                 HashSet::new()
             }
@@ -1457,7 +1453,7 @@ async fn next_after_turning_away(
         Err(e) => {
             warn!(
                 "A copy's mark as bad could not read the lists for {}: {e}",
-                short(hash)
+                short_hash(hash)
             );
             return None;
         }
@@ -1467,7 +1463,7 @@ async fn next_after_turning_away(
         Err(e) => {
             warn!(
                 "A copy's mark as bad could not read the records for {}: {e}",
-                short(hash)
+                short_hash(hash)
             );
             return None;
         }
@@ -1494,7 +1490,7 @@ async fn next_after_turning_away(
         Err(e) => {
             warn!(
                 "A copy's mark as bad could not read the plays for {}: {e}",
-                short(hash)
+                short_hash(hash)
             );
             None
         }
@@ -1752,7 +1748,7 @@ async fn mark_bad(ctx: &Ctx, copy: &Held, form: &Form) -> Response<Body> {
     if let Err(e) = ctx.app.store.turn_away_unless_there(rows).await {
         warn!(
             "The mark as bad of {} could not be saved: {e}",
-            short(&copy.hash)
+            short_hash(&copy.hash)
         );
         return message(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1768,13 +1764,13 @@ async fn mark_bad(ctx: &Ctx, copy: &Held, form: &Form) -> Response<Body> {
         Marked::Whole => info!(
             "{} marked the release {} as bad: {}",
             ctx.user.name,
-            short(&copy.hash),
+            short_hash(&copy.hash),
             reason.words()
         ),
         Marked::Episodes { show, episodes, .. } => info!(
             "{} marked the release {} as bad for {} of show {show}: {}",
             ctx.user.name,
-            short(&copy.hash),
+            short_hash(&copy.hash),
             codes(episodes),
             reason.words()
         ),

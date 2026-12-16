@@ -11,6 +11,7 @@ use crate::now_unix_secs as now_secs;
 use crate::rd_client::Torrent;
 use crate::release::Holds;
 use crate::scraper::MediaKind;
+use crate::short_hash;
 use crate::store::{AcquireRequest, OwnedStatus};
 use crate::torrents::{Origin, TitleCopy, TitleRef, TorrentRecord};
 use crate::vfs::MediaType;
@@ -346,7 +347,7 @@ async fn settle_fetching(
 /// The debrid service's listing for the pick `req`, under the run gate, or `None` when it failed or
 /// is suspect, and the pick waits.
 async fn trusted_listing(app: &AppState, req: &PickRequest) -> Option<Vec<Torrent>> {
-    let short = short(&req.hash);
+    let short = short_hash(&req.hash);
     let listing = match app.provider.get_torrents().await {
         Ok(listing) => listing,
         Err(e) => {
@@ -451,7 +452,7 @@ const CHECK_PUT_OFF_LIMIT_SECS: u64 = 24 * 3600;
 /// pick `ProbeUnfetchable` with nothing deleted, so no request stays in flight, and no staged
 /// release is added again and again, for good.
 async fn put_off(app: &AppState, req: &PickRequest, why: &str, to: PickState) {
-    let short = short(&req.hash);
+    let short = short_hash(&req.hash);
     let now = now_secs();
     let first = req.check_put_off_at.unwrap_or(now);
     if now.saturating_sub(first) >= CHECK_PUT_OFF_LIMIT_SECS {
@@ -492,7 +493,7 @@ async fn fetch_again(app: &AppState, req: &PickRequest) -> Option<PickRequest> {
         Err(e) => {
             warn!(
                 "picking: the pick {} could not be put back to waiting ({e})",
-                short(&req.hash)
+                short_hash(&req.hash)
             );
             None
         }
@@ -526,7 +527,7 @@ enum Step {
 /// title ([`still_pickable`]), search what it was picked for again (decision 5), then, under the
 /// run gate, find it in the account, stage it when it is ready, or fetch it.
 async fn take_up(app: &AppState, config: &Arc<Config>, req: &PickRequest) -> Step {
-    let short = short(&req.hash);
+    let short = short_hash(&req.hash);
     if !still_pickable(app, req).await {
         return Step::Done;
     }
@@ -653,7 +654,7 @@ async fn take_up(app: &AppState, config: &Arc<Config>, req: &PickRequest) -> Ste
 /// keeping. The lists and the records are read whole, and a read that fails leaves the pick
 /// waiting: an unread library is not taken for an empty one.
 async fn still_pickable(app: &AppState, req: &PickRequest) -> bool {
-    let short = short(&req.hash);
+    let short = short_hash(&req.hash);
     let lists = match app.store.list_snapshot().await {
         Ok(lists) => lists,
         Err(e) => {
@@ -730,7 +731,7 @@ async fn request_of(app: &AppState, req: &PickRequest) -> Option<AcquireRequest>
         Err(e) => {
             debug!(
                 "picking: TMDB could not be read for the pick {} ({e}); it waits",
-                short(&req.hash)
+                short_hash(&req.hash)
             );
             None
         }
@@ -759,7 +760,7 @@ async fn in_the_account(
         if staged {
             debug!(
                 "picking: the release of the pick {} is being staged; it waits",
-                short(&req.hash)
+                short_hash(&req.hash)
             );
         } else {
             fail(app, req, NOT_A_COPY).await;
@@ -806,7 +807,7 @@ async fn fetch(
     });
     match app.engine.add_release(areq, &req.hash, record).await {
         Added::Pending => {
-            info!("picking: fetching the pick {}", short(&req.hash));
+            info!("picking: fetching the pick {}", short_hash(&req.hash));
             Step::Done
         }
         Added::Failed { busy: true, .. } => {
@@ -849,7 +850,7 @@ async fn swap_held(
     slot_files: &[(String, String)],
     staged_now: bool,
 ) {
-    let short = short(&req.hash);
+    let short = short_hash(&req.hash);
     let kind = req.scope.title.kind;
     let tmdb_id = req.scope.title.tmdb_id;
     let stands = app
@@ -931,7 +932,7 @@ async fn move_to(app: &AppState, req: &PickRequest, to: PickState) -> Option<Pic
         Err(e) => {
             warn!(
                 "picking: the pick {} could not be moved on ({e})",
-                short(&req.hash)
+                short_hash(&req.hash)
             );
             None
         }
@@ -942,7 +943,7 @@ async fn move_to(app: &AppState, req: &PickRequest, to: PickState) -> Option<Pic
 async fn fail(app: &AppState, req: &PickRequest, reason: &str) {
     info!(
         "picking: the pick {} failed: {}",
-        short(&req.hash),
+        short_hash(&req.hash),
         failure_words(reason)
     );
     move_to(
@@ -954,11 +955,6 @@ async fn fail(app: &AppState, req: &PickRequest, reason: &str) {
         },
     )
     .await;
-}
-
-/// The first 8 characters of `hash`, as logs name a release.
-fn short(hash: &str) -> &str {
-    hash.get(..8).unwrap_or(hash)
 }
 
 #[cfg(test)]

@@ -7,6 +7,7 @@ use crate::provider::{DebridProvider, FileLocator};
 use crate::rd_client::TorrentInfo;
 use crate::release::{self, ReleaseInfo};
 use crate::scraper::{MediaKind, Scraper};
+use crate::short_hash;
 use crate::store::{AcquireRequest, OwnedStatus, Store};
 use crate::torrents::{listed_file, Files, Origin, TitleCopy, TorrentRecord};
 use async_trait::async_trait;
@@ -46,6 +47,18 @@ pub enum AcquireOutcome {
     /// outlasted the client's retries). Any other title's add would fare no better, so the
     /// reconciler and the episode monitor stop acquiring for the rest of their run.
     ProviderBusy,
+}
+
+/// An outcome as a log line shows it: its `Debug` form, with the release it names cut to the first
+/// eight characters of its hash.
+impl std::fmt::Display for AcquireOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AcquireOutcome::Acquired(hash) => write!(f, "Acquired({})", short_hash(hash)),
+            AcquireOutcome::Pending(hash) => write!(f, "Pending({})", short_hash(hash)),
+            other => write!(f, "{other:?}"),
+        }
+    }
 }
 
 /// How [`AcquisitionEngine::add_release`] ended.
@@ -288,7 +301,7 @@ use crate::now_unix_secs as now_secs;
 /// One-line summary of a ranked candidate for debug logs (short hash + the ranking-relevant
 /// signals). Contains no token/URL — safe to log.
 fn release_summary(r: &ReleaseInfo) -> String {
-    let short = r.info_hash.get(..8).unwrap_or(r.info_hash.as_str());
+    let short = short_hash(&r.info_hash);
     format!(
         "{short}({} {} {:?} s={})",
         if r.cached { "cached" } else { "uncached" },
@@ -1250,7 +1263,8 @@ impl AcquisitionEngine {
                 if here {
                     debug!(
                         "acquire: tmdb {} — {} already holds it (no fetch)",
-                        req.tmdb_id, hash
+                        req.tmdb_id,
+                        short_hash(hash)
                     );
                     return AcquireOutcome::Acquired(hash.clone());
                 }
@@ -1310,7 +1324,8 @@ impl AcquisitionEngine {
             {
                 debug!(
                     "acquire: tmdb {} — {} is still coming in and holds it (no fetch)",
-                    req.tmdb_id, cand.info_hash
+                    req.tmdb_id,
+                    short_hash(&cand.info_hash)
                 );
                 return AcquireOutcome::Acquired(cand.info_hash.clone());
             }
@@ -1356,7 +1371,8 @@ impl AcquisitionEngine {
             if film && self.lacks_the_film(&hash, req.tmdb_id) {
                 debug!(
                     "acquire: tmdb {} — {} names no file after it; not trying it",
-                    req.tmdb_id, cand.info_hash
+                    req.tmdb_id,
+                    short_hash(&cand.info_hash)
                 );
             } else if film && (shown_sets.contains(&hash) || self.is_known_set(&hash)) {
                 sets.push((rank, cand));
@@ -1384,14 +1400,15 @@ impl AcquisitionEngine {
             if listed(&cand) {
                 debug!(
                     "acquire: tmdb {} — {} is already in the provider account; not adding it",
-                    req.tmdb_id, cand.info_hash
+                    req.tmdb_id,
+                    short_hash(&cand.info_hash)
                 );
                 continue;
             }
             if recorded_otherwise(&cand) {
                 debug!(
                     "acquire: tmdb {} — {} has a record that is no copy of this title; not adding it",
-                    req.tmdb_id, cand.info_hash
+                    req.tmdb_id, short_hash(&cand.info_hash)
                 );
                 continue;
             }
@@ -1409,7 +1426,8 @@ impl AcquisitionEngine {
                 Some(lapsed) => {
                     debug!(
                         "acquire: tmdb {} — {} is recorded but absent (lapsed) — re-adding",
-                        req.tmdb_id, cand.info_hash
+                        req.tmdb_id,
+                        short_hash(&cand.info_hash)
                     );
                     Seen::Lapsed(lapsed)
                 }
@@ -1425,7 +1443,7 @@ impl AcquisitionEngine {
                         warn!(
                             "acquire: tmdb {} — the corrections of {} could not be read ({e}); not adding it, retrying later",
                             req.tmdb_id,
-                            cand.info_hash.get(..8).unwrap_or(&cand.info_hash)
+                            short_hash(&cand.info_hash)
                         );
                         return AcquireOutcome::TemporarilyUnavailable;
                     }
@@ -1449,7 +1467,7 @@ impl AcquisitionEngine {
                 Err(NotAdded::OwnedMeanwhile(_)) if lapsed.is_some() => {
                     debug!(
                         "acquire: tmdb {} — the record of {} changed while it was looked at; retrying later",
-                        req.tmdb_id, cand.info_hash
+                        req.tmdb_id, short_hash(&cand.info_hash)
                     );
                     return AcquireOutcome::TemporarilyUnavailable;
                 }
@@ -1460,13 +1478,13 @@ impl AcquisitionEngine {
                     {
                         debug!(
                             "acquire: tmdb {} — {} was recorded since the scan; not adding it again",
-                            req.tmdb_id, cand.info_hash
+                            req.tmdb_id, short_hash(&cand.info_hash)
                         );
                         return AcquireOutcome::Acquired(cand.info_hash.clone());
                     }
                     debug!(
                         "acquire: tmdb {} — {} was recorded since the scan for another request; skipping it",
-                        req.tmdb_id, cand.info_hash
+                        req.tmdb_id, short_hash(&cand.info_hash)
                     );
                     continue;
                 }
@@ -1500,13 +1518,13 @@ impl AcquisitionEngine {
                 if adding.replace {
                     debug!(
                         "acquire: tmdb {} — {} holds several films, and re-added a lapsed copy; keeping it",
-                        req.tmdb_id, cand.info_hash
+                        req.tmdb_id, short_hash(&cand.info_hash)
                     );
                 } else if !holds_the_film || singles_left {
                     debug!(
                         "acquire: tmdb {} — {} holds several films{}; deleting it again",
                         req.tmdb_id,
-                        cand.info_hash,
+                        short_hash(&cand.info_hash),
                         if holds_the_film {
                             ", and single-film releases are untried"
                         } else {
@@ -1644,14 +1662,15 @@ impl AcquisitionEngine {
             Ok(false) => {
                 debug!(
                     "acquire: tmdb {} — {} is being staged or acquired elsewhere; retrying later",
-                    req.tmdb_id, hash
+                    req.tmdb_id,
+                    short_hash(hash)
                 );
                 return Err(NotAdded::NotClaimed);
             }
             Err(e) => {
                 warn!(
                     "acquire: tmdb {} — staging intent write failed for {} ({}); not adding, retrying later",
-                    req.tmdb_id, hash, e
+                    req.tmdb_id, short_hash(hash), e
                 );
                 return Err(NotAdded::NotClaimed);
             }
@@ -1666,7 +1685,11 @@ impl AcquisitionEngine {
             let _ = self.store.clear_staging_intent(hash.to_string()).await;
             return Err(NotAdded::OwnedMeanwhile(Box::new(rec)));
         }
-        debug!("acquire: tmdb {} — adding {}", req.tmdb_id, hash);
+        debug!(
+            "acquire: tmdb {} — adding {}",
+            req.tmdb_id,
+            short_hash(hash)
+        );
         let magnet = format!("magnet:?xt=urn:btih:{hash}");
         let added = match self.provider.add_magnet(&magnet).await {
             Ok(a) => a,
@@ -1686,7 +1709,7 @@ impl AcquisitionEngine {
                         status: e.status(),
                     });
                 }
-                warn!("add_magnet failed for {}: {}", hash, e);
+                warn!("add_magnet failed for {}: {}", short_hash(hash), e);
                 return Err(NotAdded::Failed {
                     busy: false,
                     status: e.status(),
@@ -1701,7 +1724,9 @@ impl AcquisitionEngine {
             // The sweep still finds the torrent by its hash in the listing.
             warn!(
                 "acquire: failed to record added torrent id {} for {}: {}",
-                added.id, hash, e
+                added.id,
+                short_hash(hash),
+                e
             );
         }
         // The whole file list, before anything is selected (rule 36): a cached add lists it at
@@ -1756,7 +1781,7 @@ impl AcquisitionEngine {
                     warn!(
                         "acquire: tmdb {} — the corrections of {} could not be read ({e}); selecting its files later",
                         req.tmdb_id,
-                        hash.get(..8).unwrap_or(hash)
+                        short_hash(hash)
                     );
                     None
                 }
@@ -1825,7 +1850,7 @@ impl AcquisitionEngine {
             Ok(false) => {
                 warn!(
                     "acquire: tmdb {} — {} was recorded while it was added; leaving it to its record",
-                    req.tmdb_id, hash
+                    req.tmdb_id, short_hash(hash)
                 );
                 let _ = self.store.clear_staging_intent(hash.to_string()).await;
                 return false;
@@ -1835,7 +1860,7 @@ impl AcquisitionEngine {
             Err(e) if adding.replace => {
                 warn!(
                     "acquire: tmdb {} — re-added lapsed {} but its record write failed ({}); leaving it to its record, retrying later",
-                    req.tmdb_id, hash, e
+                    req.tmdb_id, short_hash(hash), e
                 );
                 let _ = self.store.clear_staging_intent(hash.to_string()).await;
                 return false;
@@ -1843,7 +1868,7 @@ impl AcquisitionEngine {
             Err(e) => {
                 warn!(
                     "acquire: tmdb {} — added {} but its record write failed ({}); deleting the add, retrying later",
-                    req.tmdb_id, hash, e
+                    req.tmdb_id, short_hash(hash), e
                 );
                 self.discard_added(req, hash, &adding.torrent_id).await;
                 return false;
@@ -1884,7 +1909,7 @@ impl AcquisitionEngine {
         if let Err(e) = self.provider.delete_torrent(torrent_id).await {
             warn!(
                 "acquire: tmdb {} — deleting the add {} ({}) again failed: {}; the staging sweep retries it",
-                req.tmdb_id, hash, torrent_id, e
+                req.tmdb_id, short_hash(hash), torrent_id, e
             );
             return;
         }
@@ -1898,7 +1923,7 @@ impl AcquisitionEngine {
             }
             Err(e) => warn!(
                 "acquire: tmdb {} — the removal mark of {} failed: {}; its staging intent stays for the sweep",
-                req.tmdb_id, hash, e
+                req.tmdb_id, short_hash(hash), e
             ),
         }
     }
@@ -1951,7 +1976,7 @@ impl AcquisitionEngine {
                 // both defer, but only this branch means we never even got a CDN url.
                 debug!(
                     "verify: resolve_url failed for tmdb {} hash {} (torrent_id={} file_id={}): {} — defer",
-                    req.tmdb_id, locator.hash, locator.torrent_id, locator.file_id, e
+                    req.tmdb_id, short_hash(&locator.hash), locator.torrent_id, locator.file_id, e
                 );
                 return VerifyResult::Defer;
             }
@@ -1974,7 +1999,7 @@ impl AcquisitionEngine {
             Err(ProbeError::Transient) => {
                 debug!(
                     "verify: probe transient for tmdb {} hash {} (file_id={}) — fetched url ok but the probe window read failed; defer",
-                    req.tmdb_id, locator.hash, locator.file_id
+                    req.tmdb_id, short_hash(&locator.hash), locator.file_id
                 );
                 // The URL may be the bad part (stale, or a 403/404/410): drop the provider's cached
                 // resolution so the next attempt resolves a fresh one instead of re-fetching the same
@@ -2078,7 +2103,7 @@ impl AcquisitionEngine {
                 // write no slot of that title on it either, since the next tick rejects it.
                 debug!(
                     "observe: tmdb {} hash {} record vanished or no longer holds the title before it was verified; not writing selection",
-                    req.tmdb_id, hash
+                    req.tmdb_id, short_hash(hash)
                 );
                 return false;
             }
@@ -2086,7 +2111,7 @@ impl AcquisitionEngine {
                 // Still Pending: the next tick verifies it again.
                 warn!(
                     "observe: tmdb {} hash {} could not be marked verified ({}); retrying next tick",
-                    req.tmdb_id, hash, e
+                    req.tmdb_id, short_hash(hash), e
                 );
                 return false;
             }
@@ -2134,7 +2159,7 @@ impl AcquisitionEngine {
                     debug!(
                         "observe: tmdb {} hash {} is turned away for the film; its slot stays with another copy",
                         id,
-                        hash.get(..8).unwrap_or(hash)
+                        short_hash(hash)
                     );
                     return true;
                 }
@@ -2173,10 +2198,10 @@ impl AcquisitionEngine {
                             debug!(
                                 "observe: tmdb {} hash {} is turned away for S{:02}E{:02}; its slot stays with {}",
                                 id,
-                                hash.get(..8).unwrap_or(hash),
+                                short_hash(hash),
                                 s,
                                 e,
-                                existing.hash.get(..8).unwrap_or(&existing.hash)
+                                short_hash(&existing.hash)
                             );
                             false
                         }
@@ -2265,7 +2290,7 @@ impl AcquisitionEngine {
             Ok(false) => debug!(
                 "observe: {} holds a pick of another release; {} does not take it",
                 slot,
-                hash.get(..8).unwrap_or(&hash)
+                short_hash(&hash)
             ),
             Err(e) => warn!("observe: writing {slot} failed: {e}"),
         }
@@ -2281,7 +2306,7 @@ impl AcquisitionEngine {
         pick: &crate::picking::PickRequest,
         slot_files: Vec<(String, String)>,
     ) {
-        let short = pick.hash.get(..8).unwrap_or(&pick.hash);
+        let short = short_hash(&pick.hash);
         let to = if slot_files.is_empty() {
             crate::picking::PickState::Failed {
                 reason: crate::picking::TURNED_AWAY.into(),
@@ -2309,7 +2334,7 @@ impl AcquisitionEngine {
         if let Err(e) = self.store.set_pick_state(pick, to).await {
             warn!(
                 "observe: the pick {} could not be noted as failed ({e})",
-                pick.hash.get(..8).unwrap_or(&pick.hash)
+                short_hash(&pick.hash)
             );
         }
     }
@@ -2571,7 +2596,7 @@ impl AcquisitionEngine {
                     } else {
                         debug!(
                             "observe: tmdb {} hash {} absent from listing ({}s/{}s before reap, listing_empty={}) — waiting",
-                            req.tmdb_id, hash, age, dead_timeout.as_secs(), listing_empty
+                            req.tmdb_id, short_hash(hash), age, dead_timeout.as_secs(), listing_empty
                         );
                     }
                 }
@@ -2617,7 +2642,7 @@ impl AcquisitionEngine {
                 if !self.fetching_enabled() && rec.status == OwnedStatus::Verified {
                     debug!(
                         "observe: tmdb {} hash {} {state} — left in place until first-start setup is finished",
-                        req.tmdb_id, hash
+                        req.tmdb_id, short_hash(hash)
                     );
                     continue;
                 }
@@ -2627,13 +2652,14 @@ impl AcquisitionEngine {
                 if kept_for_want_of_an_imdb_id(&settling) {
                     debug!(
                         "observe: tmdb {} hash {} {state} but no IMDB id to re-scrape — leaving in place",
-                        req.tmdb_id, hash
+                        req.tmdb_id, short_hash(hash)
                     );
                     continue;
                 }
                 debug!(
                     "observe: tmdb {} hash {} {state} — {reason}",
-                    req.tmdb_id, hash
+                    req.tmdb_id,
+                    short_hash(hash)
                 );
                 self.reject(config, hash, ids, &settling, reason, &mut deleted)
                     .await;
@@ -2652,7 +2678,7 @@ impl AcquisitionEngine {
                 debug!(
                     "observe: tmdb {} — the corrections of {} cannot be read; leaving it as it is",
                     req.tmdb_id,
-                    hash.get(..8).unwrap_or(hash)
+                    short_hash(hash)
                 );
                 continue;
             }
@@ -2720,7 +2746,7 @@ impl AcquisitionEngine {
                     } else {
                         debug!(
                             "observe: hash {} get_torrent_info({}) failed: {} — retry next tick ({}s unfetchable)",
-                            hash, t.id, e, first.elapsed().as_secs()
+                            short_hash(hash), t.id, e, first.elapsed().as_secs()
                         );
                     }
                     continue;
@@ -2738,7 +2764,7 @@ impl AcquisitionEngine {
                 } else {
                     debug!(
                         "observe: hash {} no video files yet ({}s/{}s before reap) — waiting",
-                        hash,
+                        short_hash(hash),
                         age,
                         dead_timeout.as_secs()
                     );
@@ -2757,7 +2783,10 @@ impl AcquisitionEngine {
                         .name_files_as_listed(hash.clone(), info.clone())
                         .await
                     {
-                        warn!("observe: hash {hash}: its files could not be named as the new account lists them ({e}); trying again next tick");
+                        warn!(
+                            "observe: hash {}: its files could not be named as the new account lists them ({e}); trying again next tick",
+                            short_hash(hash)
+                        );
                         continue;
                     }
                 }
@@ -2812,7 +2841,7 @@ impl AcquisitionEngine {
                     debug!(
                         "observe: tmdb {} hash {} holds several films{}; setting it aside",
                         req.tmdb_id,
-                        hash,
+                        short_hash(hash),
                         if names_the_film {
                             ", and single-film releases are untried"
                         } else {
@@ -2845,7 +2874,7 @@ impl AcquisitionEngine {
                 let ids = select_ids_for_record(&info, rec, req, corrected);
                 debug!(
                     "observe: hash {} nothing selected yet — selecting {} file(s)",
-                    hash,
+                    short_hash(hash),
                     ids.len()
                 );
                 if !ids.is_empty() {
@@ -2909,7 +2938,7 @@ impl AcquisitionEngine {
                 }
                 debug!(
                     "observe: hash {} its corrected file is not selected — selecting {} file(s)",
-                    hash.get(..8).unwrap_or(hash),
+                    short_hash(hash),
                     select.len()
                 );
                 let csv = select
@@ -2949,7 +2978,7 @@ impl AcquisitionEngine {
                 } else {
                     debug!(
                         "observe: tmdb {} hash {} target file (s={:?} e={:?}) not present yet — waiting",
-                        req.tmdb_id, hash, req.season, req.episode
+                        req.tmdb_id, short_hash(hash), req.season, req.episode
                     );
                 }
                 continue;
@@ -2961,7 +2990,10 @@ impl AcquisitionEngine {
                 // still caught — just once it finishes.
                 debug!(
                     "observe: tmdb {} hash {} downloading (status={:?}, progress={:.0}%) — waiting",
-                    req.tmdb_id, hash, t.status, t.progress
+                    req.tmdb_id,
+                    short_hash(hash),
+                    t.status,
+                    t.progress
                 );
                 continue;
             }
@@ -2997,7 +3029,7 @@ impl AcquisitionEngine {
                 if now_secs().saturating_sub(st.last_probe_at) < VERIFY_BACKOFF.as_secs() {
                     debug!(
                         "observe: tmdb {} hash {} probe still deferring (attempts={}) — backing off",
-                        req.tmdb_id, hash, st.attempts
+                        req.tmdb_id, short_hash(hash), st.attempts
                     );
                     continue; // within the back-off window — wait before re-probing
                 }
@@ -3045,7 +3077,7 @@ impl AcquisitionEngine {
                     tmdb_down = true;
                     debug!(
                         "observe: tmdb {} hash {} title check unavailable (TMDB unreachable) — re-checking next tick",
-                        req.tmdb_id, hash
+                        req.tmdb_id, short_hash(hash)
                     );
                     continue;
                 } else {
@@ -3071,7 +3103,7 @@ impl AcquisitionEngine {
                     } else {
                         debug!(
                             "observe: tmdb {} hash {} title-validation mismatch ({}/2) — re-checking next tick",
-                            req.tmdb_id, hash, fails
+                            req.tmdb_id, short_hash(hash), fails
                         );
                     }
                     continue;
@@ -3141,7 +3173,7 @@ impl AcquisitionEngine {
                         info!(
                             "observe: tmdb {} hash {} verified ({}{})",
                             req.tmdb_id,
-                            hash,
+                            short_hash(hash),
                             file_name,
                             if unverified { ", tracks unchecked" } else { "" }
                         );
@@ -3186,7 +3218,7 @@ impl AcquisitionEngine {
                     } else {
                         debug!(
                             "observe: tmdb {} hash {} probe deferred (attempt {}) — CDN transient, will re-probe",
-                            req.tmdb_id, hash, attempts
+                            req.tmdb_id, short_hash(hash), attempts
                         );
                     }
                 }
@@ -3245,29 +3277,47 @@ impl AcquisitionEngine {
         if t.status != "downloaded" {
             debug!(
                 "observe: hash {} downloading (status={:?}, progress={:.0}%), nothing to check — waiting",
-                hash, t.status, t.progress
+                short_hash(hash), t.status, t.progress
             );
             return;
         }
         if re_added_unchecked(settling.rec) {
             match self.store.settle_re_added(hash.to_string()).await {
                 Ok(true) => {
-                    info!("observe: hash {hash} verified again unchecked (added directly, and added back while it was settled)")
+                    info!(
+                        "observe: hash {} verified again unchecked (added directly, and added back while it was settled)",
+                        short_hash(hash)
+                    )
                 }
-                Ok(false) => debug!("observe: hash {hash} vanished before it was verified"),
+                Ok(false) => debug!(
+                    "observe: hash {} vanished before it was verified",
+                    short_hash(hash)
+                ),
                 Err(e) => {
-                    warn!("observe: hash {hash} could not be marked verified ({e}); retrying next tick")
+                    warn!(
+                        "observe: hash {} could not be marked verified ({e}); retrying next tick",
+                        short_hash(hash)
+                    )
                 }
             }
             return;
         }
         match self.store.settle_unchecked(hash.to_string()).await {
             Ok(true) => {
-                info!("observe: hash {hash} verified unchecked (DMM did not fetch it for a title, and no copy of a listed title in it could be checked)")
+                info!(
+                    "observe: hash {} verified unchecked (DMM did not fetch it for a title, and no copy of a listed title in it could be checked)",
+                    short_hash(hash)
+                )
             }
-            Ok(false) => debug!("observe: hash {hash} vanished before it was verified"),
+            Ok(false) => debug!(
+                "observe: hash {} vanished before it was verified",
+                short_hash(hash)
+            ),
             Err(e) => {
-                warn!("observe: hash {hash} could not be marked verified ({e}); retrying next tick")
+                warn!(
+                    "observe: hash {} could not be marked verified ({e}); retrying next tick",
+                    short_hash(hash)
+                )
             }
         }
     }
@@ -3366,7 +3416,10 @@ impl AcquisitionEngine {
                 .iter()
                 .any(|t| Some((t.kind, t.tmdb_id)) != fetched_again);
         if removed && leaves_a_title && self.fetching_enabled() {
-            debug!("observe: {hash} leaves titles to the reconcile job; waking it");
+            debug!(
+                "observe: {} leaves titles to the reconcile job; waking it",
+                short_hash(hash)
+            );
             self.reconcile_nudge.send_modify(|n| *n = n.wrapping_add(1));
         }
         removed
@@ -3396,15 +3449,17 @@ impl AcquisitionEngine {
         match blacklist {
             Some(reason) => warn!(
                 "owned torrent {} failed ({}) — blacklist + re-acquire",
-                hash, reason
+                short_hash(hash),
+                reason
             ),
             None if settling.pick.is_some() => info!(
                 "observe: the pick {} was turned down by its checks; deleting it, not blacklisted",
-                hash.get(..8).unwrap_or(hash)
+                short_hash(hash)
             ),
             None => info!(
                 "owned torrent {} holds several films — set aside for tmdb {}, not blacklisted",
-                hash, req.tmdb_id
+                short_hash(hash),
+                req.tmdb_id
             ),
         }
         // Delete the provider torrent BEFORE dropping the store records (the `execute_remove`
@@ -3417,7 +3472,7 @@ impl AcquisitionEngine {
             if let Err(e) = self.provider.delete_torrent(id).await {
                 warn!(
                     "observe: delete_torrent {} ({}) failed: {}; the delete is retried on a later tick",
-                    id, hash, e
+                    id, short_hash(hash), e
                 );
                 removed = false;
             }
@@ -3467,7 +3522,10 @@ impl AcquisitionEngine {
             .mark_removed_and_forget(hash.to_string(), now_secs())
             .await
         {
-            warn!("observe: dropping the records of reaped {hash} failed: {e}");
+            warn!(
+                "observe: dropping the records of reaped {} failed: {e}",
+                short_hash(hash)
+            );
         }
         #[cfg(test)]
         {
@@ -3482,7 +3540,7 @@ impl AcquisitionEngine {
         let Some(leaving) = leaving else {
             debug!(
                 "observe: reaped {} is fetched again for nothing at once; the woken jobs fetch what is listed",
-                hash
+                short_hash(hash)
             );
             return true;
         };
@@ -3505,14 +3563,14 @@ impl AcquisitionEngine {
         if requests_no_episode(req) {
             debug!(
                 "observe: tmdb {} reaped {} names no episode; leaving re-acquisition to monitor_episodes",
-                req.tmdb_id, hash
+                req.tmdb_id, short_hash(hash)
             );
             return true;
         }
         if !self.fetching_enabled() {
             debug!(
                 "observe: tmdb {} reaped {}; no replacement is fetched until first-start setup is finished",
-                req.tmdb_id, hash
+                req.tmdb_id, short_hash(hash)
             );
             return true;
         }
@@ -3523,27 +3581,27 @@ impl AcquisitionEngine {
             LeavingVerdict::Listed(e) => {
                 debug!(
                     "observe: tmdb {} reaped {}; its leaving time could not be read ({e}), but a user lists it, so it is not leaving and is replaced",
-                    req.tmdb_id, hash
+                    req.tmdb_id, short_hash(hash)
                 );
             }
             LeavingVerdict::Leaving => {
                 debug!(
                     "observe: tmdb {} reaped {}; the title is on no list and leaving, so no replacement is fetched",
-                    req.tmdb_id, hash
+                    req.tmdb_id, short_hash(hash)
                 );
                 return true;
             }
             LeavingVerdict::MayBeLeaving(e) => {
                 warn!(
                     "observe: tmdb {} reaped {}; its leaving time could not be read ({e}) and no user lists it, so it may be leaving and no replacement is fetched",
-                    req.tmdb_id, hash
+                    req.tmdb_id, short_hash(hash)
                 );
                 return true;
             }
             LeavingVerdict::Unknown { leaving, lists } => {
                 warn!(
                     "observe: tmdb {} reaped {}; neither its leaving time ({leaving}) nor the lists ({lists}) could be read, so no replacement is fetched now",
-                    req.tmdb_id, hash
+                    req.tmdb_id, short_hash(hash)
                 );
                 return true;
             }
@@ -3762,13 +3820,17 @@ impl AcquisitionEngine {
             }
             debug!(
                 "acquire: tmdb {} — reaping lapsed superseded owned {} (replaced by {})",
-                req.tmdb_id, hash, new_hash
+                req.tmdb_id,
+                short_hash(&hash),
+                short_hash(new_hash)
             );
             // One transaction for the record and its slots (`forget_torrent`).
             if let Err(e) = self.store.forget_torrent(hash.clone()).await {
                 warn!(
                     "acquire: tmdb {} — dropping the records of lapsed {} failed: {}",
-                    req.tmdb_id, hash, e
+                    req.tmdb_id,
+                    short_hash(&hash),
+                    e
                 );
             }
         }
@@ -3785,6 +3847,23 @@ mod tests {
     use crate::scraper::MockScraper;
     use crate::torrents::Origin;
     use crate::vfs::{MediaMetadata, MediaType};
+
+    #[test]
+    fn an_outcome_names_its_release_by_eight_characters_in_a_log_line() {
+        let hash = "abf2c46e0bce83ab23895c1c3a8def560931419f";
+        assert_eq!(
+            AcquireOutcome::Acquired(hash.into()).to_string(),
+            "Acquired(abf2c46e)"
+        );
+        assert_eq!(
+            AcquireOutcome::Pending(hash.into()).to_string(),
+            "Pending(abf2c46e)"
+        );
+        assert_eq!(
+            AcquireOutcome::ProviderBusy.to_string(),
+            format!("{:?}", AcquireOutcome::ProviderBusy)
+        );
+    }
 
     #[test]
     fn a_film_fetch_selects_the_largest_video_so_acquire_and_observe_agree() {

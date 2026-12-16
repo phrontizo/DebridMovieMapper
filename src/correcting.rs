@@ -18,6 +18,7 @@ use crate::placing::titles_placed_on;
 use crate::rd_client::{TorrentFile, TorrentInfo};
 use crate::schema_v10::{film_placements, show_placements};
 use crate::scraper::MediaKind;
+use crate::short_hash;
 use crate::store::{CorrectionWrite, ListSnapshot, OwnedStatus, PlayMove, SelectionEntry, Store};
 use crate::tasks::media_type_of;
 use crate::tmdb_client::{error_is_permanent, TmdbClient};
@@ -691,7 +692,7 @@ async fn apply_within(
     let _server = app.jellyfin_gate.run().await;
     let plan = plan(app, by, subject, target, now, waits.tmdb).await?;
     let releases = || {
-        let short: Vec<&str> = plan.copies.iter().map(|c| short(&c.hash)).collect();
+        let short: Vec<&str> = plan.copies.iter().map(|c| short_hash(&c.hash)).collect();
         short.join(", ")
     };
     match plan.try_fingerprint() {
@@ -739,7 +740,7 @@ async fn apply_within(
             .map_or_else(|| "nothing".to_string(), named),
     );
     for copy in &plan.copies {
-        let release = short(&copy.hash);
+        let release = short_hash(&copy.hash);
         match subject {
             Subject::Undo { .. } => info!(
                 "correction: {} removed a correction of {release}: {from} is {to} again",
@@ -832,11 +833,6 @@ async fn clear_old_marks(app: &AppState, plays: &[PlayMove], wait: Duration) {
             wait.as_secs()
         );
     }
-}
-
-/// The first eight characters of a hash, which a log names a release by.
-fn short(hash: &str) -> &str {
-    hash.get(..8).unwrap_or(hash)
 }
 
 /// A title as a log names it: its name, and its year when known.

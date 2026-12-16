@@ -17,6 +17,7 @@ use crate::app_state::AppState;
 use crate::error::AppError;
 use crate::keeping::TitleKey;
 use crate::settings::{DebridSettings, Settings};
+use crate::short_hash;
 use crate::store::{AcquireRequest, OwnedStatus, Store};
 use crate::torrents::{Origin, TitleCopy, TorrentRecord};
 use crate::vfs::MediaType;
@@ -799,8 +800,9 @@ async fn handle(app: &AppState, item: &MoveItem, reads: &RunReads, may_ask: bool
             .await;
         if rejected.contains(&hash) {
             debug!(
-                "move: tmdb {}: {hash} failed a check; given up",
-                held.tmdb_id
+                "move: tmdb {}: {} failed a check; given up",
+                held.tmdb_id,
+                short_hash(&hash)
             );
             return Handled::GivenUp;
         }
@@ -811,8 +813,9 @@ async fn handle(app: &AppState, item: &MoveItem, reads: &RunReads, may_ask: bool
         // move, since a failed check would delete what may be the only copy.
         if record.origin == Origin::AddedDirectly {
             debug!(
-                "move: tmdb {}: {hash}, added directly, is in the new account already",
-                title.1
+                "move: tmdb {}: {}, added directly, is in the new account already",
+                title.1,
+                short_hash(&hash)
             );
             return Handled::BroughtOver;
         }
@@ -827,11 +830,13 @@ async fn handle(app: &AppState, item: &MoveItem, reads: &RunReads, may_ask: bool
         record.written_again(crate::now_unix_secs());
         match app.store.put_torrent_if_absent(hash.clone(), record).await {
             Ok(_) => debug!(
-                "move: tmdb {}: {hash} is in the new account already; recorded for its check",
-                title.1
+                "move: tmdb {}: {} is in the new account already; recorded for its check",
+                title.1,
+                short_hash(&hash)
             ),
             Err(e) => warn!(
-                "move: recording {hash}, which the new account holds already, failed ({e}); trying again at the next run"
+                "move: recording {}, which the new account holds already, failed ({e}); trying again at the next run",
+                short_hash(&hash)
             ),
         }
         return Handled::NotYet;
@@ -845,8 +850,9 @@ async fn handle(app: &AppState, item: &MoveItem, reads: &RunReads, may_ask: bool
     }
     if !still_asked_for(item, &record, &reads.listed, &reads.waits) {
         debug!(
-            "move: tmdb {} has left every list; {hash} is given up",
-            title.1
+            "move: tmdb {} has left every list; {} is given up",
+            title.1,
+            short_hash(&hash)
         );
         return Handled::GivenUp;
     }
@@ -856,7 +862,7 @@ async fn handle(app: &AppState, item: &MoveItem, reads: &RunReads, may_ask: bool
         debug!(
             "move: tmdb {}: {} is turned away for every slot it would fill, and other copies fill them; given up",
             title.1,
-            hash.get(..8).unwrap_or(&hash)
+            short_hash(&hash)
         );
         return Handled::GivenUp;
     }
@@ -881,7 +887,10 @@ async fn handle(app: &AppState, item: &MoveItem, reads: &RunReads, may_ask: bool
                     .set_leaving_if_unlisted(were_listed, crate::now_unix_secs())
                     .await
                 {
-                    warn!("move: starting the leaving time of the titles {hash} holds failed: {e}");
+                    warn!(
+                        "move: starting the leaving time of the titles {} holds failed: {e}",
+                        short_hash(&hash)
+                    );
                 }
             }
             Handled::Asked
@@ -896,8 +905,9 @@ async fn handle(app: &AppState, item: &MoveItem, reads: &RunReads, may_ask: bool
             ..
         } => {
             debug!(
-                "move: the new account refused the add of {hash} ({status}); the run's other \
-                 adds decide whether it counts against the release"
+                "move: the new account refused the add of {} ({status}); the run's other \
+                 adds decide whether it counts against the release",
+                short_hash(&hash)
             );
             Handled::AuthRefused(status)
         }
@@ -906,7 +916,8 @@ async fn handle(app: &AppState, item: &MoveItem, reads: &RunReads, may_ask: bool
                 == crate::error::ConnectionFailure::Refused =>
         {
             info!(
-                "move: the new account refused {hash} (tmdb {}); given up",
+                "move: the new account refused {} (tmdb {}); given up",
+                short_hash(&hash),
                 title.1
             );
             Handled::Refused
@@ -934,7 +945,7 @@ fn count_refused(refused: &mut Vec<RefusedHere>, state: &mut MoveState) {
         info!(
             "move: the new account refused the add of {} ({}), and the refusal counts against \
              the release: {} of {MAX_FAILED_ADDS} failed adds{}",
-            r.item.hash,
+            short_hash(&r.item.hash),
             r.status,
             r.item.failed_adds,
             if given_up { "; given up" } else { "" }
@@ -1092,7 +1103,7 @@ pub async fn run_once(app: &AppState) -> usize {
                 if item.failed_adds >= MAX_FAILED_ADDS {
                     info!(
                         "move: the add of {} failed {MAX_FAILED_ADDS} times; given up",
-                        item.hash
+                        short_hash(&item.hash)
                     );
                     state.given_up += 1;
                 } else {
