@@ -70,7 +70,8 @@ Until the replacement passes, the copy may still serve the slot: `observe` write
 A copy turned away for a slot ranks below every copy that is not, whatever their quality.
 So `observe` writes a replacement it passes over an episode slot such a copy holds, the selection repoint moves a slot off it to any other copy and never onto it, and dedup counts it as serving its film or episode worse than any other copy.
 Dedup removes it only once no slot names it and no kept title or episode needs it, so a pack turned away for one episode stays while it holds the only copy of another (rule 25).
-The upgrade engine's single-episode phase takes no bar from a copy turned away for the episode, and leaves an episode served only by such a copy to the episode monitor.
+The upgrade engine's per-episode phases take no bar from a copy turned away for the episode, and leave an episode served only by such a copy to the episode monitor.
+When an upgrade swap judges what to prune, and when it asks before staging what dedup would weigh the new copy against, a turned-away copy covers nothing, as in dedup.
 A row that does not decode refuses its hash for everything.
 A read that fails as a whole fetches and stages nothing: `acquire` answers `TemporarilyUnavailable`, the upgrade pass defers the title, the planners plan no fetch, `observe` leaves its copies waiting and the move handles nothing that run.
 The selection repoint and dedup move and remove nothing that tick.
@@ -81,11 +82,19 @@ So a corrected copy that comes back for a check, after a lapse and a re-add or a
 The upgrade engine chooses files the same way (ruling 8): the film it stages is checked on the file the corrections place on it, else on the file a fetch checks by its name, and a staged pack's episodes come from the corrections before the names, at the per-episode phases, pack correction and consolidation, so its slots name the files as corrected.
 Consolidation's check that no file of the pack plays below an owned copy reads the files as corrected too, and a staged film release with any correction is not set aside as a set by its files' names, as at the fetch.
 
-**Picks** (rules 18 and 20 of the releases design): a pick's mark on a slot is live while the slot names the picked hash (`Store::try_live_slot_picks`).
+**Picks** (rules 17 to 20 of the releases design): a pick's mark on a slot is live while the slot names the picked hash (`Store::try_live_slot_picks`).
 The selection repoint never moves a slot a live mark holds, and dedup counts the marked copy as serving its film or episode better than any other, so it never removes it and removes a better copy that only duplicates it.
 A mark on a copy since turned away for its slot holds nothing.
 A copy of a pick still open, requested and not failed, is left alone: the repoint gives it no slot and keeps a slot it serves, and dedup neither removes it nor lets it make another copy redundant, until the pick job swaps it in.
-When the marks or the pick requests cannot be read, the repoint and dedup move and remove nothing that tick.
+The upgrade engine defers a title with such a copy, as it defers a film with a `Pending` copy.
+The upgrade engine still upgrades a pick, judged against the picked copy's own quality, and never moves a slot to a release the admin passed over for it while the mark is live: the film path, the per-episode phases, pack correction and consolidation all leave such a release out.
+A release that is new, or that was ranked below the pick and is better now, replaces it, and the swap's write to the slot ends the pick.
+It is not staged when a copy above the pick stays beside it and dedup would rank that copy at least as high once the pick ended, since the new copy would then be removed and the film would end on a copy nobody picked.
+Consolidation takes a pack over a season with a picked episode only when the pack beats each pick.
+A pick made while the pass runs holds its slot: before a swap writes a slot, it reads the marks afresh and defers when the slot holds one the pass did not read or one that passes over the staged release.
+A pick above `MAX_RESOLUTION` stays while `ALLOW_RESOLUTION_DOWNGRADE` is off, since replacing it is a corrective downgrade.
+An upgrade swap's prune compares copies as dedup does, so it keeps a torrent that holds another title's live pick while that title is kept.
+When the marks or the pick requests cannot be read, the repoint and dedup move and remove nothing that tick, the upgrade pass defers the title, and a swap prunes nothing.
 
 **Selection inversion:** "which release represents this title/episode" is a persisted `selection` table (slot → `{hash, file_path}`) that `vfs::build` consults on every scan; a slot with no managed selection keeps the pre-SP3 behaviour (for a movie, the streamable torrent that holds the most bytes of it, where a torrent of several titles counts with the film's file and a torrent of one title with its whole size; every distinct file name of an unmanaged show episode, which under canonical episode names is one file per episode).
 

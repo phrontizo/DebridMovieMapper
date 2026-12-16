@@ -6911,6 +6911,18 @@ impl Store {
         txn.commit().unwrap();
     }
 
+    /// Test helper: undo [`Self::make_json_table_unreadable`], leaving the JSON table `name` empty
+    /// and readable again.
+    #[cfg(test)]
+    pub(crate) fn make_json_table_readable(&self, name: &str) {
+        let txn = self.db.begin_write().unwrap();
+        let other: TableDefinition<&str, u64> = TableDefinition::new(name);
+        txn.delete_table(other).unwrap();
+        let json: TableDefinition<&str, &[u8]> = TableDefinition::new(name);
+        txn.open_table(json).unwrap();
+        txn.commit().unwrap();
+    }
+
     /// Test-only: production removes a slot only with the record its entry names
     /// ([`Store::forget_torrent`], which matches the slot inside its transaction), never by key from a
     /// snapshot that a concurrent repoint may have outdated.

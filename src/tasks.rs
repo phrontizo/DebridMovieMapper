@@ -3315,21 +3315,11 @@ pub(crate) fn plan_dedup(
 /// nothing can be compared with (rule 25): it serves nothing, and it is needed while it holds a
 /// kept title. So is a torrent that holds a kept title it has no copy of, such as a show whose files
 /// all sit beside it with no episode read (rule 42). The hashes are lowercased.
-pub(crate) fn needed_torrents(
-    records: &[(String, crate::torrents::TorrentRecord)],
-    kept: &std::collections::HashSet<crate::keeping::TitleKey>,
-    without: &std::collections::HashSet<String>,
-    files: &HashMap<String, &crate::rd_client::TorrentInfo>,
-    prefs: &crate::config::QualityPrefs,
-) -> std::collections::HashSet<String> {
-    let nothing = crate::selection::DecidedTables::default();
-    needed_under(records, kept, without, files, prefs, nothing.decided())
-}
-
-/// [`needed_torrents`] with copies compared as [`plan_dedup`] compares them under `decided`: a
+///
+/// Copies are compared as [`plan_dedup`] compares them under `decided`, what an admin decided: a
 /// copy turned away for what it holds serves it worse than any other copy, a live mark's copy
 /// serves its slot better than any other, and an open pick's copy serves nothing.
-fn needed_under(
+pub(crate) fn needed_torrents(
     records: &[(String, crate::torrents::TorrentRecord)],
     kept: &std::collections::HashSet<crate::keeping::TitleKey>,
     without: &std::collections::HashSet<String>,
@@ -3932,7 +3922,7 @@ pub(crate) async fn dedup_owned(
     // keeps a fault in the order of the marking from deleting the only copy of a kept title. It
     // judges with the planner's own table, so it cannot catch a fault in how copies are compared.
     let planned: std::collections::HashSet<String> = plan.remove.iter().cloned().collect();
-    let needed = needed_under(
+    let needed = needed_torrents(
         &records,
         &kept,
         &planned,
@@ -8908,6 +8898,7 @@ mod tests {
             &hset(without),
             &files_of(&listing),
             &default_prefs(),
+            undecided(),
         )
         .into_iter()
         .collect();
