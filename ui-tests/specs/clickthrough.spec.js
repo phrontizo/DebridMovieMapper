@@ -14,10 +14,10 @@
 // starts from a scenario nothing else has touched, the page shown in it as the survey shows it,
 // signed in as the survey is there, and is made once every image of the page has loaded or failed,
 // so that it stops no poster part-way; the scenario is ended once the press is kept. A form is
-// sent as the page draws it, but for the text boxes `typed` names, and a select that must have a
-// choice and has none gets its first. The walk is in light: a theme changes nothing a press does,
-// and the surveys look at every page in both. What each press sent, its answers, where the browser
-// ended up and what the page there shows are kept in
+// sent as the page draws it, but for the text boxes `typed` names, and a select or a group of
+// radio buttons that must have a choice and has none gets its first. The walk is in light: a theme
+// changes nothing a press does, and the surveys look at every page in both. What each press sent,
+// its answers, where the browser ended up and what the page there shows are kept in
 // target/ui-tests/measure/clickthrough-<project>.json, and lib/record.js writes the page for people,
 // docs/clickthrough.md, from them.
 //
@@ -222,6 +222,15 @@ const LEADS_TO = [
     says: 'says what the file is again',
     when: post(/^\/ui\/copy\/[0-9a-f]{16}\/undo$/),
     holds: (a, c, w) => (a.noticeGood && fresh(a, w) && /^Correction removed: .+ again\.$/.test(a.notice)) || `no notice says it: ${a.notice ?? 'none'}`,
+  },
+  {
+    // A mark as bad leads back to the copy's page, which says in the good colour what was marked
+    // and what DMM does next.
+    says: 'says the copy is marked as bad and what DMM does next',
+    when: post(/^\/ui\/copy\/[0-9a-f]{16}\/bad$/),
+    holds: (a, c, w) =>
+      (a.noticeGood && fresh(a, w) && /^(S\d{2}E\d{2}(?: to S\d{2}E\d{2})? marked|Marked) as bad\. (DMM fetches a replacement|Nothing is fetched)/.test(a.notice)) ||
+      `no notice says it: ${a.notice ?? 'none'}`,
   },
   { says: 'signs in', when: post('/ui/signin'), holds: (a) => a.signedIn || 'nobody is signed in' },
   { says: 'signs out', when: post('/ui/signout'), holds: (a) => (!a.signedIn && a.path.startsWith('/ui/signin')) || 'someone is still signed in' },

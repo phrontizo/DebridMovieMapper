@@ -565,6 +565,20 @@ Picks made before setup is finished wait until it is.
 The releases turned away for a title are listed at the end of its page, with who turned each away and when, and "Allow again" undoes it.
 Members do not see any of this.
 
+### Marking a copy as bad
+
+When a copy in the library plays badly, such as the wrong language, poor picture or sound, or the wrong cut, an admin can mark it as bad from its page.
+"Mark as bad" under the copy's facts marks the whole copy, and "Mark this episode as bad" beside an episode's file marks that episode alone, so the rest of a season pack stays as it is.
+The form asks why, from five reasons, and says what DMM will do before anything is written.
+DMM never fetches that release again: for anything it holds when the whole copy is marked, or for that episode when one file is.
+It then fetches a replacement as it fetches anything missing, on the next run of the reconcile job for a film or of the episode monitor for an episode.
+The marked copy keeps playing until a replacement passes DMM's checks, and is removed only once it fills nothing any more.
+When the search finds nothing, the copy stays, and its page says "Nothing else was found."
+Nothing is fetched for a title nobody lists, for a special, for an episode everyone who lists the show has watched, or before setup is finished, and the page says so.
+After marking an episode, a link on the copy's page leads to that episode's releases on the show's page, where you can pick another one.
+The mark is listed with the title's releases turned away, and "Allow again" there undoes it.
+Members do not see any of this.
+
 ### Linking Jellyfin
 
 With `JELLYFIN_URL`, `JELLYFIN_API_KEY` and `JELLYFIN_RCLONE_MOUNT_PATH` set, an admin can link a user to a Jellyfin account on the users page.

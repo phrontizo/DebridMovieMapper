@@ -356,9 +356,10 @@ a:focus-visible {
 
 /* What can be pressed is at least 32 pixels high with a mouse, and 44 on a narrow screen or under
    a finger: a button, a text box, a select, a navigation link, the bar's "Menu", a filter, the
-   label of a tick, and a link that stands alone, outside a sentence. The size comes from this least
-   height and from padding, never from larger text. A card's name is the one link left out: its
-   poster, a link to the same page and far larger, is the target that opens the title. */
+   label of a tick or of a radio button, and a link that stands alone, outside a sentence. The size
+   comes from this least height and from padding, never from larger text. A card's name is the one
+   link left out: its poster, a link to the same page and far larger, is the target that opens the
+   title. */
 button,
 input[type="text"],
 input[type="password"],
@@ -369,6 +370,7 @@ select,
 .bar summary,
 .pill,
 label.cell,
+label.choice,
 .setting-fields label.check,
 footer a,
 table.list td > a,
@@ -394,6 +396,7 @@ p.alone > a,
   .bar summary,
   .pill,
   label.cell,
+  label.choice,
   .setting-fields label.check,
   footer a,
   table.list td > a,
@@ -472,6 +475,36 @@ input[type="checkbox"]:disabled:checked {
   background: var(--text-dim);
 }
 
+/* A radio button is drawn here too, so that its edge is the control's edge in every engine, as a
+   tick's box is: unchosen, a control's edge on the page's colour; chosen, an edge of ink round a
+   dot of ink. It is a circle, the shape every device gives a choice of one of several, and as
+   large as a tick's box. */
+input[type="radio"] {
+  appearance: none;
+  display: inline-grid;
+  place-content: center;
+  flex-shrink: 0;
+  width: 0.8125rem;
+  height: 0.8125rem;
+  margin: 0;
+  border: 1px solid var(--border-control);
+  border-radius: 50%;
+  background: var(--bg);
+  cursor: pointer;
+}
+
+input[type="radio"]:checked {
+  border-color: var(--text);
+}
+
+input[type="radio"]:checked::before {
+  content: "";
+  width: 0.4375rem;
+  height: 0.4375rem;
+  border-radius: 50%;
+  background: var(--text);
+}
+
 /* Under forced colours, as Windows' high contrast sets them, the browser's own box comes back in
    the system's colours. */
 @media (forced-colors: active) {
@@ -480,6 +513,17 @@ input[type="checkbox"]:disabled:checked {
   }
 
   input[type="checkbox"]:checked::before {
+    content: none;
+  }
+}
+
+/* And so does its own radio button. */
+@media (forced-colors: active) {
+  input[type="radio"] {
+    appearance: auto;
+  }
+
+  input[type="radio"]:checked::before {
     content: none;
   }
 }
@@ -1565,6 +1609,27 @@ code {
 
 .copy-page .size {
   color: var(--text-dim);
+}
+
+/* The reasons of a mark as bad: a radio button and its words on a line of their own, the whole
+   line the target. The group draws no frame: its question stands above it as its label. */
+fieldset.reasons {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+fieldset.reasons legend {
+  margin: 0 0 var(--space-1);
+  padding: 0;
+  font-size: var(--size-small);
+}
+
+label.choice {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
 }
 
 /* The titles a search for the right one found, one link a line. */

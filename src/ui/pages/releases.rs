@@ -302,6 +302,17 @@ fn may_pick(
     Ok(())
 }
 
+/// Whether DMM fetches for `title` (rule 32): the title a pick may be made for, and not one that
+/// is leaving or only came along inside releases DMM fetched for other titles, for which a mark as
+/// bad fetches nothing.
+pub(super) fn is_fetched_for(
+    title: &(MediaType, u64),
+    lists: &ListSnapshot,
+    records: &[(String, TorrentRecord)],
+) -> bool {
+    may_pick(title, lists, records).is_ok()
+}
+
 /// The episode a show's list asks for: the one `query` names, else the first episode of the
 /// latest season the library holds, else the first of the first season (decision 15).
 fn episode_asked(query: Option<&Form>, coverage: &[(String, Vec<(u32, u32)>)]) -> (u32, u32) {
@@ -1128,7 +1139,16 @@ pub(super) async fn pick(ctx: &Ctx, title: (MediaType, u64), form: &Form) -> Res
             return unavailable(ctx, &back);
         }
     };
-    if let Err(why) = may_pick(&title, &lists, &store.all_torrents().await) {
+    // Rule 32 reads the records to tell a title that only came along inside a set, so an
+    // unread library is not taken for an empty one.
+    let records = match store.try_all_torrents().await {
+        Ok(records) => records,
+        Err(e) => {
+            warn!("A pick could not read the records: {e}");
+            return unavailable(ctx, &back);
+        }
+    };
+    if let Err(why) = may_pick(&title, &lists, &records) {
         return not_picked(why);
     }
     let kind = MediaKind::from(&title.0);

@@ -171,6 +171,24 @@ test("a copy's change and the removal of a correction post and redirect", async 
   await expect(page.getByRole('status')).toHaveText(/^Correction removed: .+ again\.$/);
 });
 
+test("a copy's mark as bad of one episode posts and redirects", async ({ page, context }) => {
+  const h = await start('household');
+  await signIn(context, h, 'admin');
+  const pack = h.copies.pack;
+  // The pack's page leads to the form of its third episode's file.
+  await page.goto(at(h, pack));
+  await page.locator(`a[href="${pack}/bad?file=2"]`).click();
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Mark this episode as bad');
+  await page.getByLabel('Poor picture').check();
+  const marked = await answer(page, 'POST', `${pack}/bad`, () => page.getByRole('button', { name: 'Mark as bad' }).click());
+  expect(marked).toEqual({ status: 303, location: `${pack}?did=bad&file=2` });
+  await expect(page.getByRole('status')).toHaveText('S01E03 marked as bad. DMM fetches a replacement and keeps this copy until one passes its checks.');
+  await expect(page.getByRole('link', { name: 'Pick another release for S01E03' })).toHaveAttribute(
+    'href',
+    `${h.titles.marked_show.path}?season=1&episode=3`,
+  );
+});
+
 test("a member's change of a title on her own list posts and redirects", async ({ page, context }) => {
   const h = await start('household');
   await signIn(context, h, 'member');

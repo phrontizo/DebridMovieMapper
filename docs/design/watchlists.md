@@ -194,6 +194,13 @@ An entry with a `counts_from` ignores older watch marks, so a re-watch fetches t
 The service knows an episode is watched only if a watch source reported it, so an episode that was never in the library counts as unwatched and is fetched.
 Specials are never fetched.
 
+A copy an admin marked as bad on its page, whole or for one episode file, leaves each film or episode the mark covers missing (rule 24 of the releases design).
+The reconcile job fetches a replacement for a listed film, and the episode monitor for an episode of a listed show, on their next run and paced as below, with the marked release left out of the ranking.
+The episode monitor fetches by the rule above, so a marked special gets no replacement, and neither does an episode every lister has watched unless one of them keeps the show forever; the copy's page says so.
+The marked copy keeps serving until a replacement passes its checks (rule 25), and is removed only once no slot names it and no kept title or episode needs it (`docs/design/acquisition.md`), so a pack marked for one episode stays while it holds other episodes a list keeps.
+A search for the replacement that finds nothing waits as any miss does, and the marked copy stays and keeps serving (rule 26).
+The mark itself fetches nothing, and neither planner fetches for a title that is leaving or only came along inside a set, so such a title gets no replacement (rule 32); before setup is finished nothing is fetched at all (rule 34).
+
 ### Pacing the fetches
 
 Setup, or a direct add of one season, can make thousands of episodes wanted at once.

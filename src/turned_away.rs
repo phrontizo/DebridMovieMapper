@@ -22,7 +22,7 @@ pub enum Reason {
 }
 
 /// The reasons the "Mark as bad" form offers, in its order (rule 22).
-const FORM_REASONS: [Reason; 5] = [
+pub(crate) const FORM_REASONS: [Reason; 5] = [
     Reason::WrongLanguage,
     Reason::PoorPicture,
     Reason::PoorSound,

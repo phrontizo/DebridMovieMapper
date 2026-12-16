@@ -15,7 +15,7 @@ Each table is a page and each row a control.
 "Result" says whether the press did what its words promise, by the check the walk makes for it, whether it was refused for a reason the page gives, or whether it failed.
 A link that leaves the pages is listed with where it leads, and not followed.
 
-64 pages, 1121 controls on them, 677 presses.
+66 pages, 1159 controls on them, 697 presses.
 
 ## signin
 
@@ -27,7 +27,7 @@ In the `household` scenario, with nobody signed in: 1 control, 1 control pressed
 
 ## library
 
-In the `household` scenario, signed in as the admin: 125 controls, 125 controls pressed here.
+In the `household` scenario, signed in as the admin: 131 controls, 131 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is pressed here for every page of this scenario and person, which draw the same 9 controls.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
@@ -156,6 +156,12 @@ Its frame, the navigation with "Sign out" and the footer, is pressed here for ev
 | Link "Zwolle Point Fetching" (Zwolle Point (2013), hidden from a screen reader) | GET /ui/title/m/122 | 200 | /ui/title/m/122 | "Zwolle Point (2013)" | Done: shows the page it names |
 | Link "Zwolle Point (2013)" (Zwolle Point (2013)) | GET /ui/title/m/122 | 200 | /ui/title/m/122 | "Zwolle Point (2013)" | Done: shows the page it names |
 | Button "Add to my list" (Zwolle Point (2013)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.122#card-m-122 | "Library"; notice: "Zwolle Point is on your list." | Done: says the title is on the list |
+| Link "Zyl Moor" (Zyl Moor (2017), hidden from a screen reader) | GET /ui/title/m/123 | 200 | /ui/title/m/123 | "Zyl Moor (2017)" | Done: shows the page it names |
+| Link "Zyl Moor (2017)" (Zyl Moor (2017)) | GET /ui/title/m/123 | 200 | /ui/title/m/123 | "Zyl Moor (2017)" | Done: shows the page it names |
+| Button "Add to my list" (Zyl Moor (2017)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.123#card-m-123 | "Library"; notice: "Zyl Moor is on your list." | Done: says the title is on the list |
+| Link "Zynd Valley" (Zynd Valley (2019), hidden from a screen reader) | GET /ui/title/s/212 | 200 | /ui/title/s/212 | "Zynd Valley (2019)" | Done: shows the page it names |
+| Link "Zynd Valley (2019)" (Zynd Valley (2019)) | GET /ui/title/s/212 | 200 | /ui/title/s/212 | "Zynd Valley (2019)" | Done: shows the page it names |
+| Button "Add to my list" (Zynd Valley (2019)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=s.212#card-s-212 | "Library"; notice: "Zynd Valley is on your list." | Done: says the title is on the list |
 | Link "About" (footer) | GET /ui/about | 200 | /ui/about | "About" | Done: shows the page it names |
 
 ## library-leaving
@@ -633,20 +639,22 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 
 ## copy-unmatched
 
-In the `household` scenario, signed in as the admin: 10 controls, 1 control pressed here.
+In the `household` scenario, signed in as the admin: 11 controls, 2 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
+| Link "Mark as bad" | GET /ui/copy/{id}/bad | 200 | /ui/copy/{id}/bad | "Mark as bad" | Done: shows the page it names |
 | Link "Change" (/Holiday.Video.2019.mkv 900 MB Shown as: not a film or an…) | GET /ui/copy/{id}/change?file=0 | 200 | /ui/copy/{id}/change?file=0 | "Change what this file is" | Done: shows the page it names |
 
 ## copy-corrected
 
-In the `household` scenario, signed in as the admin: 15 controls, 6 controls pressed here.
+In the `household` scenario, signed in as the admin: 16 controls, 7 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
+| Link "Mark as bad" | GET /ui/copy/{id}/bad | 200 | /ui/copy/{id}/bad | "Mark as bad" | Done: shows the page it names |
 | Link "Change" (The Quiet Harbour (2019), a film) | GET /ui/copy/{id}/change?title=m.101 | 200 | /ui/copy/{id}/change?title=m.101 | "Change The Quiet Harbour (2019)" | Done: shows the page it names |
 | Link "Not a film or an episode" (The Quiet Harbour (2019), a film) | GET /ui/copy/{id}/change?title=m.101&to=none | 200 | /ui/copy/{id}/change?title=m.101&to=none | "Change The Quiet Harbour (2019)" | Done: shows the page it names |
 | Link "Change" (/The.Quiet.Harbour.1080p.BluRay.x264.mkv 8 GB Shown as: the…) | GET /ui/copy/{id}/change?file=0 | 200 | /ui/copy/{id}/change?file=0 | "Change what this file is" | Done: shows the page it names |
@@ -697,6 +705,28 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 |---|---|---|---|---|---|
 | Button "Remove the correction" | POST /ui/copy/{id}/undo (file, drawn) | 303, 200 | /ui/copy/{id}?did=undone&file=1 | "The.Quiet.Harbour.1080p.BluRay.x264"; notice: "Correction removed: The.Quiet.Harbour.Director.Commentary.mkv is a file beside The Quiet Harbour (2019) again." | Done: says what the file is again |
 | Link "Back to the copy" | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "The.Quiet.Harbour.1080p.BluRay.x264" | Done: shows the page it names |
+
+## copy-bad-form
+
+In the `household` scenario, signed in as the admin: 11 controls, 2 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
+
+| Control | Sent | Answer | Ended on | The page there | Result |
+|---|---|---|---|---|---|
+| Button "Mark as bad" | POST /ui/copy/{id}/bad (file, reason); chose: reason | 303, 200 | /ui/copy/{id}?did=bad&file=2 | "Zynd.Valley.S01.1080p.BluRay.x264"; notice: "S01E03 marked as bad. DMM fetches a replacement and keeps this copy until one passes its checks." | Done: says the copy is marked as bad and what DMM does next |
+| Link "Back to the copy" | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "Zynd.Valley.S01.1080p.BluRay.x264" | Done: shows the page it names |
+
+## copy-marked-bad
+
+In the `household` scenario, signed in as the admin: 13 controls, 4 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
+
+| Control | Sent | Answer | Ended on | The page there | Result |
+|---|---|---|---|---|---|
+| Link "Change" (Zyl Moor (2017), a film) | GET /ui/copy/{id}/change?title=m.123 | 200 | /ui/copy/{id}/change?title=m.123 | "Change Zyl Moor (2017)" | Done: shows the page it names |
+| Link "Not a film or an episode" (Zyl Moor (2017), a film) | GET /ui/copy/{id}/change?title=m.123&to=none | 200 | /ui/copy/{id}/change?title=m.123&to=none | "Change Zyl Moor (2017)" | Done: shows the page it names |
+| Link "Change" (/Zyl.Moor.2017.1080p.WEB-DL.x264.mkv 6 GB Shown as: the film…) | GET /ui/copy/{id}/change?file=0 | 200 | /ui/copy/{id}/change?file=0 | "Change what this file is" | Done: shows the page it names |
+| Link "Not a film or an episode" (/Zyl.Moor.2017.1080p.WEB-DL.x264.mkv 6 GB Shown as: the film…) | GET /ui/copy/{id}/change?file=0&to=none | 200 | /ui/copy/{id}/change?file=0&to=none | "Change what this file is" | Done: shows the page it names |
 
 ## title-releases
 
@@ -960,7 +990,7 @@ Its frame, the navigation with "Sign out" and the footer, is pressed here for ev
 
 ## library-member
 
-In the `household` scenario, signed in as the member: 119 controls, 113 controls pressed here.
+In the `household` scenario, signed in as the member: 125 controls, 119 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is the same 6 controls as on `watchlist-member`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
@@ -1078,6 +1108,12 @@ Its frame, the navigation with "Sign out" and the footer, is the same 6 controls
 | Link "Zwolle Point Fetching" (Zwolle Point (2013), hidden from a screen reader) | GET /ui/title/m/122 | 200 | /ui/title/m/122 | "Zwolle Point (2013)" | Done: shows the page it names |
 | Link "Zwolle Point (2013)" (Zwolle Point (2013)) | GET /ui/title/m/122 | 200 | /ui/title/m/122 | "Zwolle Point (2013)" | Done: shows the page it names |
 | Button "Add to my list" (Zwolle Point (2013)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.122#card-m-122 | "Library"; notice: "Zwolle Point is on your list." | Done: says the title is on the list |
+| Link "Zyl Moor" (Zyl Moor (2017), hidden from a screen reader) | GET /ui/title/m/123 | 200 | /ui/title/m/123 | "Zyl Moor (2017)" | Done: shows the page it names |
+| Link "Zyl Moor (2017)" (Zyl Moor (2017)) | GET /ui/title/m/123 | 200 | /ui/title/m/123 | "Zyl Moor (2017)" | Done: shows the page it names |
+| Button "Add to my list" (Zyl Moor (2017)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.123#card-m-123 | "Library"; notice: "Zyl Moor is on your list." | Done: says the title is on the list |
+| Link "Zynd Valley" (Zynd Valley (2019), hidden from a screen reader) | GET /ui/title/s/212 | 200 | /ui/title/s/212 | "Zynd Valley (2019)" | Done: shows the page it names |
+| Link "Zynd Valley (2019)" (Zynd Valley (2019)) | GET /ui/title/s/212 | 200 | /ui/title/s/212 | "Zynd Valley (2019)" | Done: shows the page it names |
+| Button "Add to my list" (Zynd Valley (2019)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=s.212#card-s-212 | "Library"; notice: "Zynd Valley is on your list." | Done: says the title is on the list |
 
 ## title-listed-member
 

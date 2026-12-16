@@ -7900,6 +7900,40 @@ mod tests {
             assert!(r.store.try_pick_requests().await.unwrap().is_empty());
         }
 
+        /// Rule 32 needs the records to tell a title that only came along inside a set: a pick
+        /// whose records cannot be read answers 503 and records nothing, rather than taking an
+        /// unread library for an empty one.
+        #[tokio::test]
+        async fn a_pick_whose_records_cannot_be_read_answers_503_and_records_nothing() {
+            use crate::torrents::fixtures::{fetched, film, film_file};
+            let (r, _, _, token) = setup(film_results()).await;
+            let set = fetched(
+                &film(3, "Charlie", "2010"),
+                vec![film(3, "Charlie", "2010"), film(12, "Lima", "2010")],
+                vec![
+                    film_file("Charlie.mkv", 8_000_000_000, 3),
+                    film_file("Lima.mkv", 8_000_000_000, 12),
+                ],
+            );
+            crate::ui::model::test_support::hold_torrent(&r.store, &hash(70), set).await;
+            r.store.fail_torrent_reads_after(0);
+            let resp = r
+                .send(
+                    &token,
+                    "/ui/title/m/12/pick",
+                    &format!("hash={}&holds=film", hash(52)),
+                )
+                .await;
+            r.store.fail_torrent_reads_after(usize::MAX);
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let body = body_text(resp).await;
+            assert!(
+                body.contains("DMM could not read or save what it needed, so nothing was changed."),
+                "{body}"
+            );
+            assert!(r.store.try_pick_requests().await.unwrap().is_empty());
+        }
+
         /// Rule 34: before setup is finished, a pick is recorded and waits, and the title's page
         /// says so. The pages lead to setup until then, so the handlers are called as a request
         /// after setup would call them.

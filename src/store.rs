@@ -6721,6 +6721,25 @@ impl Store {
         &self,
         rows: Vec<crate::turned_away::TurnedAwayRow>,
     ) -> Result<(), AppError> {
+        self.write_turned_away(rows, true).await
+    }
+
+    /// [`Store::turn_away`], except that a row of the same release and scope already there, read
+    /// or not, is left as it is: a mark sent again keeps the first one's reason, admin and date.
+    pub async fn turn_away_unless_there(
+        &self,
+        rows: Vec<crate::turned_away::TurnedAwayRow>,
+    ) -> Result<(), AppError> {
+        self.write_turned_away(rows, false).await
+    }
+
+    /// Write `rows` in one transaction, each in place of a row of the same key when `replace`, or
+    /// only where there is none.
+    async fn write_turned_away(
+        &self,
+        rows: Vec<crate::turned_away::TurnedAwayRow>,
+        replace: bool,
+    ) -> Result<(), AppError> {
         let rows = rows
             .into_iter()
             .map(|mut row| {
@@ -6737,7 +6756,9 @@ impl Store {
             {
                 let mut table = txn.open_table(TURNED_AWAY_TABLE)?;
                 for (key, bytes) in &rows {
-                    table.insert(key.as_str(), bytes.as_slice())?;
+                    if replace || table.get(key.as_str())?.is_none() {
+                        table.insert(key.as_str(), bytes.as_slice())?;
+                    }
                 }
             }
             txn.commit()?;

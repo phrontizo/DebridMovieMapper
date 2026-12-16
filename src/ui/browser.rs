@@ -1742,6 +1742,192 @@ async fn hold_releases(app: &AppState, alex: &UserRecord, james: &UserRecord, no
     })
 }
 
+/// The film and the show whose copies an admin marked as bad ([`hold_marked_bad`]).
+const MARKED_FILM: (MediaType, u64) = (MediaType::Movie, 123);
+const MARKED_SHOW: (MediaType, u64) = (MediaType::Show, 212);
+
+/// The copies of the household an admin marked as bad, which James lists, so that the admin's and
+/// Jo's lists stay as they were, named to come after Zwolle Point, so that the cards above stay
+/// where they were. Each copy is added at the debrid service, its files read, and serves every slot
+/// it holds:
+/// - [`MARKED_FILM`], Zyl Moor, whose copy Alex marked as bad four days ago for its sound, and
+///   whose search for a replacement found nothing yesterday.
+/// - [`MARKED_SHOW`], Zynd Valley, whose first season is one pack of a file for each of its three
+///   episodes, whose S01E02 Alex marked as bad two days ago for its language.
+///
+/// The titles, each with its page's address and its name, and the pages of the two copies.
+async fn hold_marked_bad(app: &AppState, alex: &UserRecord, james: &UserRecord, now: u64) -> Value {
+    use crate::store::{episode_slot, SelectionEntry};
+    use crate::torrents::fixtures::{added_directly, episode_file, film, film_file, show};
+    use crate::torrents::{FileRecord, Files, TitleRef, TorrentRecord};
+    use crate::turned_away::{Reason, Scope, TurnedAwayRow};
+    let store = &app.store;
+    let ago = |days: u64| now.saturating_sub(days * DAY);
+    store
+        .put_title(
+            MARKED_FILM.0.clone(),
+            MARKED_FILM.1,
+            record(
+                "Zyl Moor",
+                "2017",
+                Some("/zyl-moor.png"),
+                Some(imdb_of(MARKED_FILM.1)),
+                now,
+            ),
+        )
+        .await
+        .unwrap();
+    store
+        .put_title(
+            MARKED_SHOW.0.clone(),
+            MARKED_SHOW.1,
+            TitleRecord {
+                status: Some(ShowStatus::Ended),
+                episode_count: Some(3),
+                aired_episode_count: Some(3),
+                ..record(
+                    "Zynd Valley",
+                    "2019",
+                    Some("/zynd-valley.png"),
+                    Some(imdb_of(MARKED_SHOW.1)),
+                    now,
+                )
+            },
+        )
+        .await
+        .unwrap();
+    let hd_file = |file: FileRecord| FileRecord {
+        quality: Some(hd()),
+        ..file
+    };
+    let film_name = "Zyl.Moor.2017.1080p.WEB-DL.x264";
+    let film_copy = added_directly(
+        vec![film(MARKED_FILM.1, "Zyl Moor", "2017")],
+        vec![hd_file(film_file(
+            &format!("/{film_name}.mkv"),
+            6_000_000_000,
+            MARKED_FILM.1,
+        ))],
+    );
+    let pack_name = "Zynd.Valley.S01.1080p.BluRay.x264";
+    let pack_copy = added_directly(
+        vec![show(MARKED_SHOW.1, "Zynd Valley", "2019")],
+        (1..=3)
+            .map(|e| {
+                hd_file(episode_file(
+                    &format!("/{pack_name}/Zynd.Valley.S01E0{e}.1080p.BluRay.x264.mkv"),
+                    1_500_000_000,
+                    MARKED_SHOW.1,
+                    &[(1, e)],
+                ))
+            })
+            .collect(),
+    );
+    let (film_hash, pack_hash) = (hash_of(&MARKED_FILM), hash_of(&MARKED_SHOW));
+    for (hash, rec, name) in [
+        (&film_hash, film_copy, film_name),
+        (&pack_hash, pack_copy, pack_name),
+    ] {
+        let rec = TorrentRecord {
+            added_at: ago(30),
+            ..rec
+        };
+        let Files::Read(files) = rec.files.clone() else {
+            unreachable!("the copy's files are read");
+        };
+        let info = crate::rd_client::TorrentInfo {
+            id: format!("id-{hash}"),
+            hash: hash.clone(),
+            filename: name.to_string(),
+            bytes: files.iter().map(|f| f.bytes).sum(),
+            status: "downloaded".into(),
+            progress: 100.0,
+            files: (1..)
+                .zip(&files)
+                .map(|(id, f)| video(id, f.path.clone(), f.bytes))
+                .collect(),
+            ..Default::default()
+        };
+        store.put_torrent(hash.clone(), rec).await.unwrap();
+        store
+            .put_infos(vec![(info.id.clone(), info)])
+            .await
+            .unwrap();
+        for file in &files {
+            let slots: Vec<String> = match &file.placement {
+                crate::torrents::Placement::Film { tmdb_id } => vec![movie_slot(*tmdb_id)],
+                crate::torrents::Placement::Episodes { tmdb_id, episodes } => episodes
+                    .iter()
+                    .map(|&(s, e)| episode_slot(*tmdb_id, s, e))
+                    .collect(),
+                crate::torrents::Placement::Nothing { .. } => Vec::new(),
+            };
+            for slot in slots {
+                store
+                    .put_selection(
+                        slot,
+                        SelectionEntry {
+                            hash: hash.clone(),
+                            file_path: file.path.clone(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+    let mark = |hash: &str, name: &str, scope, titles, reason, at| TurnedAwayRow {
+        hash: hash.to_string(),
+        name: Some(name.to_string()),
+        scope,
+        titles,
+        reason,
+        by: alex.id.clone(),
+        by_name: alex.name.clone(),
+        at,
+    };
+    store
+        .turn_away(vec![
+            mark(
+                &film_hash,
+                film_name,
+                Scope::Everything,
+                vec![TitleRef {
+                    kind: MediaKind::Movie,
+                    tmdb_id: MARKED_FILM.1,
+                }],
+                Reason::PoorSound,
+                ago(4),
+            ),
+            mark(
+                &pack_hash,
+                pack_name,
+                Scope::Episode {
+                    show: MARKED_SHOW.1,
+                    season: 1,
+                    episode: 2,
+                },
+                Vec::new(),
+                Reason::WrongLanguage,
+                ago(2),
+            ),
+        ])
+        .await
+        .unwrap();
+    store
+        .record_fetch_miss(movie_slot(MARKED_FILM.1), ago(1))
+        .await
+        .unwrap();
+    list(store, james, &MARKED_FILM, EntryOrigin::Ui, false, ago(15)).await;
+    list(store, james, &MARKED_SHOW, EntryOrigin::Ui, false, ago(14)).await;
+    json!({
+        "film": title_json(&MARKED_FILM, "Zyl Moor"),
+        "show": title_json(&MARKED_SHOW, "Zynd Valley"),
+        "film_copy": crate::ui::pages::copy::copy_path(&film_hash),
+        "pack": crate::ui::pages::copy::copy_path(&pack_hash),
+    })
+}
+
 /// The household: setup is finished, and three users, the admin Alex and the members Jo and
 /// James, whose names start with the same letter (finding 4 of the audit), share a library that
 /// holds every state a card or a title's page can be in. A search for "harbour" finds several
@@ -2517,6 +2703,10 @@ async fn household_of(jellyfin: bool) -> Scenario {
     // The two James lists, whose listers `listers.spec.js` matches too.
     titles.insert("releases_film".into(), releases["film"].clone());
     titles.insert("releases_picked".into(), releases["picked"].clone());
+    // The film and the show whose copies Alex marked as bad, which James lists too.
+    let marked = hold_marked_bad(&app, &alex, &james, now).await;
+    titles.insert("marked_film".into(), marked["film"].clone());
+    titles.insert("marked_show".into(), marked["show"].clone());
 
     // Who lists each title, by name, so that a spec knows whom a card must name without reading
     // the page it checks.
@@ -2545,11 +2735,14 @@ async fn household_of(jellyfin: bool) -> Scenario {
         },
         "titles": titles,
         "unmatched": "Holiday Video 2019",
-        // The pages of the item DMM could not identify and of the copy with a corrected file,
-        // which only the admin is given.
+        // The pages of the item DMM could not identify, of the copy with a corrected file, of the
+        // film's copy marked as bad whose search found nothing else, and of the pack with an
+        // episode marked as bad, which only the admin is given.
         "copies": {
             "unmatched": crate::ui::pages::copy::copy_path(UNMATCHED_HASH),
             "corrected": crate::ui::pages::copy::copy_path(CORRECTED_HASH),
+            "marked_bad": marked["film_copy"].clone(),
+            "pack": marked["pack"].clone(),
         },
         "searches": {
             "several": SEARCH_SEVERAL,
@@ -3085,7 +3278,7 @@ mod tests {
         let resp = s.ui.handle(signed(get("/ui/watchlist"), &token)).await;
         assert_eq!(
             filters(&body_text(resp).await),
-            ["All 13", "Fetching 4", "Waiting 1", "Not found yet 1"]
+            ["All 15", "Fetching 4", "Waiting 1", "Not found yet 1"]
         );
     }
 
@@ -3371,6 +3564,58 @@ mod tests {
         let member = page_of(&s, "member", &format!("{}?releases=1", path("film"))).await;
         assert!(!member.contains("Zwart.Hall"), "{member}");
         assert!(!member.contains(r#"class="box releases""#), "{member}");
+    }
+
+    /// The admin's stops of a mark as bad draw what the specs check: the film's copy marked as
+    /// bad, whose search found nothing else since, offers no mark of its own; the pack with S01E02
+    /// marked offers a mark of the whole copy and of each of its two other episodes, and the form
+    /// of the third asks why with five radio buttons and one filled button. Each title's page lists
+    /// what was turned away for it.
+    #[tokio::test]
+    async fn the_households_marked_bad_copies_draw_what_the_specs_check() {
+        let s = household().await;
+        let film = s.json["copies"]["marked_bad"].as_str().unwrap();
+        let pack = s.json["copies"]["pack"].as_str().unwrap();
+        let page = page_of(&s, "admin", film).await;
+        assert!(
+            page.contains("Poor sound. Nothing else was found.</p>"),
+            "{page}"
+        );
+        assert!(!page.contains("/bad"), "{page}");
+
+        let page = page_of(&s, "admin", pack).await;
+        assert!(page.contains("S01E02 marked as bad by Alex on "), "{page}");
+        for href in [
+            format!(r#"<a href="{pack}/bad">Mark as bad</a>"#),
+            format!(r#"<a href="{pack}/bad?file=0">Mark this episode as bad</a>"#),
+            format!(r#"<a href="{pack}/bad?file=2">Mark this episode as bad</a>"#),
+        ] {
+            assert!(page.contains(&href), "{href}: {page}");
+        }
+        assert!(!page.contains(&format!("{pack}/bad?file=1")), "{page}");
+
+        let form = page_of(&s, "admin", &format!("{pack}/bad?file=2")).await;
+        assert_eq!(form.matches(r#"type="radio""#).count(), 5, "{form}");
+        assert_eq!(
+            crate::ui::test_support::filled_buttons(&form),
+            ["Mark as bad"]
+        );
+        assert!(form.contains("S01E03 of Zynd Valley (2019)"), "{form}");
+
+        for (key, said) in [
+            ("marked_film", "Zyl.Moor.2017.1080p.WEB-DL.x264"),
+            ("marked_show", "S01E02: Wrong language"),
+        ] {
+            let page = page_of(&s, "admin", &path_of(&s, key)).await;
+            assert!(
+                page.contains("Releases DMM never fetches for this title"),
+                "{page}"
+            );
+            assert!(page.contains(said), "{said}: {page}");
+            // The copy marked as bad still serves the title, which is listed and has no ribbon,
+            // the film's search that found nothing included.
+            assert_eq!(ribbon_in(&page), None, "{page}");
+        }
     }
 
     /// The member's stops of the change of a title on her own list draw what the specs press: her

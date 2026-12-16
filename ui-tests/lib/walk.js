@@ -80,9 +80,10 @@ export function controlsOf(selector) {
 
 /**
  * Fill the form of `button` as a person sending it would: each empty text box that `plan` names
- * gets the words the plan gives it, and each select that must have a choice and has none gets its
- * first. Returns the names of the fields typed in and chosen, the names of the empty fields the
- * form requires that the plan does not name, and whether the form would be sent.
+ * gets the words the plan gives it, and each select, and each group of radio buttons, that must
+ * have a choice and has none gets its first. Returns the names of the fields typed in and chosen,
+ * the names of the empty fields the form requires that the plan does not name, and whether the
+ * form would be sent.
  */
 export function fillForm(button, plan) {
   const form = button.form;
@@ -92,6 +93,14 @@ export function fillForm(button, plan) {
   const notText = ['hidden', 'checkbox', 'radio', 'submit', 'image', 'button', 'reset', 'file'];
   for (const field of form.elements) {
     if (field.disabled || !field.name) continue;
+    if (field.type === 'radio') {
+      const group = [...form.elements].filter((f) => f.type === 'radio' && f.name === field.name && !f.disabled);
+      if (field.required && group[0] === field && !group.some((f) => f.checked)) {
+        field.checked = true;
+        chose.push(field.name);
+      }
+      continue;
+    }
     if (field.tagName === 'SELECT') {
       if (!field.value && field.required) {
         const option = [...field.options].find((o) => o.value);
