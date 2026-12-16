@@ -44,7 +44,7 @@ A variable the service reads must also be passed through `compose.yml`: the test
 The crate is a binary (`main.rs`) and a library (`mapper.rs` is the lib root). `main.rs` spawns `scheduler::run`, which runs these jobs over the shared `AppState`:
 
 - Scan loop (`tasks::run_scan_loop`, every `SCAN_INTERVAL_SECS`). One tick fetches one provider listing, then runs `engine.observe`, the staging sweep, the same-hash duplicate deletion, identification of new torrents and the VFS update, the account mirror, dedup, the selection repoint and the daily maintenance.
-- Reconcile job (`watchlist::maintain_lists`, then `reconcile_wanted`, every `WATCHLIST_SYNC_INTERVAL_SECS`) and episode monitor (`monitor_episodes`, every `EPISODE_CHECK_INTERVAL_SECS`); a UI add runs both at once.
+- Reconcile job (`renumber::Refresher`, which keeps the `numbering` table's episode translations fresh, `watchlist::maintain_lists`, then `reconcile_wanted`, every `WATCHLIST_SYNC_INTERVAL_SECS`) and episode monitor (`monitor_episodes`, every `EPISODE_CHECK_INTERVAL_SECS`); a UI add runs both at once.
 - Jellyfin watch sync (`scheduler::jellyfin_job`, every `JELLYFIN_SYNC_INTERVAL_SECS`), only when Jellyfin is configured.
 - Upgrade job (`upgrade::run_upgrade_once`, every `UPGRADE_INTERVAL_SECS`). It re-scores owned titles, stages better cached releases, swaps the `selection` and prunes the copies they replace, and consolidates per-episode torrents into full-season packs.
 - Account move job (`account_move::run_once`, every 15 minutes): brings a move's releases into the new debrid account.
@@ -58,7 +58,7 @@ The modules, by area (`docs/architecture.md` has a table of what each holds):
 
 - Start-up and jobs: `main.rs`, `config.rs`, `settings.rs`, `app_state.rs`, `connections.rs`, `scheduler.rs`, `tasks.rs`
 - Providers: `provider.rs`, `rd_client.rs`, `torbox_client.rs`, `ratelimit.rs`
-- Identification and serving: `identification.rs`, `placing.rs`, `corrections.rs`, `correcting.rs`, `turned_away.rs`, `tmdb_client.rs`, `cinemeta.rs`, `numbering.rs`, `vfs.rs`, `dav_fs.rs`, `read_activity.rs`, `repair.rs`, `reacquire.rs`
+- Identification and serving: `identification.rs`, `placing.rs`, `corrections.rs`, `correcting.rs`, `turned_away.rs`, `tmdb_client.rs`, `cinemeta.rs`, `numbering.rs`, `renumber.rs`, `vfs.rs`, `dav_fs.rs`, `read_activity.rs`, `repair.rs`, `reacquire.rs`
 - Acquisition and upgrades: `scraper.rs`, `release.rs`, `releases.rs`, `probe.rs`, `acquire.rs`, `selection.rs`, `upgrade.rs`, `fetch_pacing.rs`, `account_move.rs`, `unfinished.rs`, `picking.rs`
 - Watchlists, users and the UI: `wanted.rs`, `keeping.rs`, `watchlist.rs`, `watch_state.rs`, `titles.rs`, `users.rs`, `auth.rs`, `setup.rs`, `ui/`
 - Jellyfin: `jellyfin_client.rs`, `jellyfin_sync.rs`, `jellyfin_move.rs`

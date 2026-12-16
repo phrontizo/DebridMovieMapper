@@ -35,7 +35,8 @@ pub enum Drawn {
     /// No episode has another number at TMDB, so nothing is to be translated.
     Alike,
     Differs(Numbering),
-    /// The lists do not fit together, so the show's numbers are used as they are.
+    /// The lists do not fit together, so they give no translation. One read before them stays in
+    /// use (`crate::renumber`).
     Unusable(Problem),
 }
 
@@ -49,6 +50,71 @@ pub enum Problem {
     NothingMatches,
     /// The record says it is of the show with this TMDB id.
     AnotherShow(u64),
+}
+
+/// What is stored of a show's translation, under the show's TMDB id. A show numbered alike has a
+/// row with no translation, so that it is not read again at every run.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct NumberingRow {
+    /// The IMDb id the translation was read under.
+    pub imdb_id: String,
+    /// When it was read, in unix seconds.
+    pub fetched_at: u64,
+    /// What the last read gave: `None` for a show numbered alike. A bad answer, such as lists that
+    /// do not fit together, leaves what a read before it gave under the same IMDb id.
+    pub read: Option<Numbering>,
+    /// The translation in use. It differs from `read` while the show's copies are still placed by
+    /// the one before.
+    pub in_force: Option<Numbering>,
+    /// Why the last answer gave no translation, when its lists do not fit together.
+    pub problem: Option<Problem>,
+}
+
+/// The translations in force, of every show. A show numbered alike has none here, and neither has
+/// one whose copies are not placed by its translation yet.
+#[derive(Default, Clone, Debug)]
+pub struct Numberings {
+    /// The show's TMDB id -> its IMDb id and its translation. Few shows have one, so a lookup by
+    /// IMDb id goes through them all.
+    shows: BTreeMap<u64, (String, Numbering)>,
+}
+
+impl Numberings {
+    /// What `rows`, each with its show's TMDB id, have in force.
+    pub(crate) fn from_rows(rows: &[(u64, NumberingRow)]) -> Self {
+        let mut all = Self::default();
+        for (show, row) in rows {
+            all.set(*show, row);
+        }
+        all
+    }
+
+    /// Take over what the show's new `row` has in force.
+    pub(crate) fn set(&mut self, show: u64, row: &NumberingRow) {
+        match &row.in_force {
+            Some(numbering) => {
+                let translation = (row.imdb_id.clone(), numbering.clone());
+                self.shows.insert(show, translation);
+            }
+            None => {
+                self.shows.remove(&show);
+            }
+        }
+    }
+
+    /// The translation of the show with this TMDB id.
+    pub fn of(&self, show: u64) -> Option<&Numbering> {
+        self.shows.get(&show).map(|(_, numbering)| numbering)
+    }
+
+    /// The translation of the show with this IMDb id. Were two shows to have one id and a
+    /// translation each, it is that of the lower TMDB id.
+    pub fn by_imdb(&self, imdb_id: &str) -> Option<&Numbering> {
+        self.shows
+            .values()
+            .find(|(id, _)| id == imdb_id)
+            .map(|(_, numbering)| numbering)
+    }
 }
 
 /// The TMDB seasons a release holds by the seasons its name gives ([`Numbering::named_seasons`]).
@@ -104,11 +170,19 @@ fn is_regular(ep: &Ep) -> bool {
     ep.0 > 0
 }
 
+/// The [`Problem::AnotherShow`] of a record `show` that names another TMDB id than `tmdb_id`. One
+/// that names none has none.
+pub(crate) fn another_show(show: &CinemetaShow, tmdb_id: u64) -> Option<Problem> {
+    show.tmdb_id
+        .filter(|id| *id != tmdb_id)
+        .map(Problem::AnotherShow)
+}
+
 /// The translation between the search's numbering of the show `tmdb_id`, which Cinemeta's `show`
 /// gives, and TMDB's, whose every episode `tmdb` lists, specials included.
 pub fn draw(show: &CinemetaShow, tmdb_id: u64, tmdb: &[SeasonEpisode]) -> Drawn {
-    if let Some(other) = show.tmdb_id.filter(|id| *id != tmdb_id) {
-        return Drawn::Unusable(Problem::AnotherShow(other));
+    if let Some(problem) = another_show(show, tmdb_id) {
+        return Drawn::Unusable(problem);
     }
     let by_id: HashMap<u64, Ep> = tmdb.iter().map(|e| (e.id, (e.season, e.episode))).collect();
     let mut search: BTreeMap<Ep, Option<Ep>> = BTreeMap::new();

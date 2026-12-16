@@ -44,6 +44,8 @@ Authoritative tables hold what exists nowhere else:
 The rest can be rebuilt.
 `sessions` only costs a re-login, and `fetch_misses` only lets a search that found nothing run again.
 `episode_plans` holds what the episode monitor last planned to fetch for each listed show, and its next run writes it again.
+`numbering` holds each show's translation between the search's episode numbers and TMDB's, and the reconcile job reads a show with no row again.
+It was added without a schema bump too.
 `titles` is fetched again from TMDB, except an IMDB id an earlier build's setup imported from a Trakt row: a refresh keeps a stored IMDB id when TMDB returns none (`titles::fetch_record`), the daily prune keeps a record that holds one, and losing the table loses such an id.
 `removed_hashes` keeps a day of removals so the account mirror does not adopt a deleted copy from an older listing.
 `stuck_since` keeps since when each unfinished torrent has been stuck, so a restart does not start the time again; losing it starts every stuck torrent's time again from the next listing.
@@ -59,6 +61,7 @@ A **transient/incompatible** open failure — another instance holding the lock 
 The newer-schema case is treated like `UpgradeRequired` — intact-but-unusable, never moved aside.
 A failure of the v9 to v10 step also fails startup, whatever redb calls the error, even `Corrupted` (ruling 20): the step's error is kept apart from every other (`SchemaError::Step`), so the file is never moved aside for it and no empty database is made (`an_error_inside_the_step_is_never_taken_for_a_damaged_file`).
 Once the database is open, a settings record that cannot be read (a read error, or a row that does not decode as settings) also fails startup and is left as it is, since seeding a new record from the environment would replace the settings it holds (`settings::load_or_seed`).
+A `numbering` table that cannot be read fails startup in the same way, while a row of it that does not decode is logged and its show read again.
 A database with no settings record gets one from the environment at that start.
 The test-only constructor `Store::from_database` (`#[cfg(test)]`, behind `Store::in_memory` and the `fail_writes` helpers) refuses it too.
 
@@ -112,7 +115,7 @@ A `selection` row that does not decode is left as it is and logged the same way.
 
 ## Stored types and the schema version
 
-The rule below covers the rows stored as JSON records: the torrent's record of `torrents.rs`, those of the record types in `store.rs`, `watchlist.rs`, `users.rs`, `watch_state.rs` and `titles.rs`, the setup draft (`setup.rs`, under a `ui_settings` key), the settings record (`settings.rs`, under another), the state of an account move (`account_move.rs`, under a third), the `torrent_infos` rows, each a `TorrentInfo` (`rd_client.rs`), the `stuck_since` rows, each an `unfinished::StuckSince`, the `corrections` rows, each a list of `corrections::Correction`, the `turned_away` rows, each a `turned_away::TurnedAwayRow`, and the `pick_requests` and `slot_picks` rows, each a `picking::PickRequest` or a `picking::SlotPick`.
+The rule below covers the rows stored as JSON records: the torrent's record of `torrents.rs`, those of the record types in `store.rs`, `watchlist.rs`, `users.rs`, `watch_state.rs` and `titles.rs`, the setup draft (`setup.rs`, under a `ui_settings` key), the settings record (`settings.rs`, under another), the state of an account move (`account_move.rs`, under a third), the `torrent_infos` rows, each a `TorrentInfo` (`rd_client.rs`), the `stuck_since` rows, each an `unfinished::StuckSince`, the `corrections` rows, each a list of `corrections::Correction`, the `turned_away` rows, each a `turned_away::TurnedAwayRow`, the `pick_requests` and `slot_picks` rows, each a `picking::PickRequest` or a `picking::SlotPick`, and the `numbering` rows, each a `numbering::NumberingRow`.
 Every field of the settings record has a default and it holds no enum, so a new setting is a new field and needs no version step.
 `leaving`, `removed_hashes`, `upgrade_checks` and `meta` hold integers, and the other `ui_settings` values are plain strings, so it does not reach them.
 A new enum variant, or a new field without `#[serde(default)]`, in a stored type raises the schema version, as the comment above the stored types in `store.rs` says.

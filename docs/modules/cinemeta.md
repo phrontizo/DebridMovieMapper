@@ -6,7 +6,7 @@ Its catalogue can be searched by name, which gives IMDb ids (rule 14).
 
 `AppState::build` makes one `CinemetaClient` for the life of the process (`AppState::cinemeta`).
 It is not one of the connections in `connections.rs`: Cinemeta needs no key and its two addresses are constants, so a save of the settings has nothing to replace.
-Nothing in the service calls the client yet.
+The reconcile job calls `show` for each show whose numbering is due (`renumber.md`), and nothing calls `search` and `tmdb_id` yet.
 
 ## The requests
 

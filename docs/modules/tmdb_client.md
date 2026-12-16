@@ -48,7 +48,7 @@ A show with nothing aired gives season 0 with none more to air, and the season a
 `show_season_counts(id)` gives (season, episode count) for every season TMDB lists, in order, with season 0, which `show_season_numbers` leaves out (`show_season_counts_keeps_the_specials`).
 A season listed with no count counts 0.
 For both, an answer with no list in it is an error that `error_is_permanent` counts as transient, so it never passes for a season or a show with nothing in it, and an empty list is an empty answer (`an_answer_with_no_list_is_an_error_and_an_empty_list_is_not`).
-Cinemeta names episodes by these ids, and nothing in the service calls either function yet.
+Cinemeta names episodes by these ids, and `renumber.rs` calls both functions to draw a show's translation (`renumber.md`).
 `poster(size, file)` fetches an image from the image host (`image_base`, default `https://image.tmdb.org/t/p`) with a plain GET.
 It does not use the API's pacing or retry budget, and any non-2xx status is an error.
 It returns an error without a request when `size` or `file` is empty or contains `/`, `\`, `..`, `?`, `#` or `%`.

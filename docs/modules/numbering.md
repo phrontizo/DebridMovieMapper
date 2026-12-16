@@ -5,7 +5,11 @@ DMM numbers episodes as TMDB does.
 The release search and most release names follow IMDb's numbering, called "the search's" here and in the code.
 The rules are 3 to 8 of `docs/superpowers/specs/2026-12-16-episode-numbering-design.md`, as corrected by the plan `docs/superpowers/plans/2026-12-16-episode-numbering.md`.
 
-The module does no I/O, and nothing in the service calls it yet.
+The module does no I/O.
+`renumber.rs` draws the translations and stores them (`renumber.md`), and nothing in the service asks the search or reads a release by them yet.
+
+`NumberingRow` is what is stored of a show, and `Numberings` holds the translations in force, by a show's TMDB id (`of`) or IMDb id (`by_imdb`).
+A show with no translation in force is in neither.
 
 ## Drawing a translation
 
@@ -17,7 +21,8 @@ Specials, seasons with no episode yet and an episode listed twice do not make a 
 - `Alike`: no episode has a different number at TMDB, even if some match nothing (`a_stale_id_in_a_show_numbered_alike_changes_nothing`).
 - `Differs(Numbering)`: the translation.
   An episode whose id TMDB does not list, or that has no id, is in it with no counterpart.
-- `Unusable(Problem)`: the lists do not fit together, and the show's numbers are to be used as they are.
+- `Unusable(Problem)`: the lists do not fit together and give no translation.
+  One read before them stays in use (`renumber.md`); without one, the show's numbers are used as they are.
 
 | `Problem` | When |
 |---|---|

@@ -7,7 +7,8 @@
 //!   duplicate deletion (`tasks::dedup_torrents_by_hash`, idle-gated). `observe` deletes rejected
 //!   acquisitions and, once setup is finished, dead torrents, and `dedup_owned` deletes redundant
 //!   copies only with `DEDUP_REMOVE_DUPLICATES` and setup finished.
-//! - **Reconcile task** = [`reconcile_job`]: applies the list rules (`watchlist::maintain_lists`),
+//! - **Reconcile task** = [`reconcile_job`]: reads the episode numberings that are due
+//!   ([`Refresher`]), applies the list rules (`watchlist::maintain_lists`),
 //!   then `reconcile_wanted` fetches listed movies and removes each torrent that holds a title
 //!   nobody has listed for `REMOVAL_DELAY_SECS` and no title that is kept (`crate::keeping`), then
 //!   a pass that fetches the listed titles' records that have
@@ -34,7 +35,8 @@
 //!
 //! The scan, reconcile, episode monitor, upgrade and account move runs each hold
 //! `AppState::run_gate` for reading from start to end, so no switch to another debrid account
-//! comes between a run's listing and what it writes or deletes (`account_move::RunGate`).
+//! comes between a run's listing and what it writes or deletes (`account_move::RunGate`). The
+//! reconcile run reads the episode numberings before its hold.
 //!
 //! Every task is always spawned: the upgrade task passes only while `UPGRADE_INTERVAL_SECS` is not
 //! 0, and the Jellyfin task runs only while a Jellyfin client is set. The scan, reconcile, episode
@@ -51,6 +53,7 @@
 
 use crate::app_state::AppState;
 use crate::jellyfin_sync::{full_read_due, sync_and_maintain_lists};
+use crate::renumber::Refresher;
 use crate::tasks::{monitor_episodes, reconcile_wanted, run_scan_loop, WatchlistRun};
 use crate::titles;
 use crate::upgrade::run_upgrade_once;
@@ -548,19 +551,29 @@ pub(crate) fn upgrade_first_run_delay(app: &AppState) -> Duration {
 /// waiting for it. When the list rules fail (an unreadable list or a failed write), the run ends
 /// there and is logged at warn: an entry the rules could not write may be the one that would have
 /// kept a title from removal. All three do nothing until first-start setup is finished, and the run
-/// does nothing while no provider or no TMDB key is set (`Connections::ready_to_run`).
-pub(crate) async fn reconcile_job(app: &AppState, namer: &TitleNamer, now: u64) {
-    reconcile_run(app, namer, now).await;
+/// does nothing while no provider or no TMDB key is set (`Connections::ready_to_run`). Before all of
+/// these, `refresher` reads the episode numberings that are due ([`Refresher::run`]); a Cinemeta or
+/// a TMDB that gives no answer ends that read and not the run.
+pub(crate) async fn reconcile_job(
+    app: &AppState,
+    refresher: &Refresher,
+    namer: &TitleNamer,
+    now: u64,
+) {
+    reconcile_run(app, refresher, namer, now).await;
     // The pick job takes up what this run left it, however the run ended (decision 19 of the
     // releases plan).
     app.pick_nudge.send_modify(|n| *n = n.wrapping_add(1));
 }
 
 /// One run of [`reconcile_job`], up to its nudge of the pick job.
-async fn reconcile_run(app: &AppState, namer: &TitleNamer, now: u64) {
+async fn reconcile_run(app: &AppState, refresher: &Refresher, namer: &TitleNamer, now: u64) {
     if !app.connections.ready_to_run() {
         return;
     }
+    // Before the run takes the gate: it lists and deletes nothing, and a switch to another account
+    // is not to wait for Cinemeta.
+    refresher.run(app, now).await;
     // The run's configuration: a change made while it runs applies from the next run.
     let config = app.config.get();
     // Held to the end of `reconcile_wanted`, so no switch to another account comes between its
@@ -970,6 +983,7 @@ pub async fn run(app: AppState, shutdown: watch::Receiver<bool>) {
     // other's wake-up.
     let reconcile_app = app.clone();
     let namer = Arc::new(TitleNamer::new(shutdown.clone()));
+    let refresher = Arc::new(Refresher::default());
     let config = app.config.clone();
     handles.push(tokio::spawn(periodic_or_nudged(
         move || Duration::from_secs(config.get().watchlist.sync_interval_secs),
@@ -979,7 +993,8 @@ pub async fn run(app: AppState, shutdown: watch::Receiver<bool>) {
         move || {
             let app = reconcile_app.clone();
             let namer = namer.clone();
-            async move { reconcile_job(&app, &namer, crate::now_unix_secs()).await }
+            let refresher = refresher.clone();
+            async move { reconcile_job(&app, &refresher, &namer, crate::now_unix_secs()).await }
         },
     )));
 
@@ -1842,7 +1857,7 @@ mod tests {
         let mut woken = app.pick_nudge.subscribe();
         woken.borrow_and_update();
         let (_tx, namer) = namer();
-        reconcile_job(&app, &namer, crate::now_unix_secs()).await;
+        reconcile_job(&app, &Refresher::default(), &namer, crate::now_unix_secs()).await;
         namer.finished().await;
         assert!(
             woken.has_changed().unwrap(),
@@ -1908,7 +1923,7 @@ mod tests {
         woken.borrow_and_update();
         let (_tx, namer) = namer();
 
-        reconcile_job(&app, &namer, crate::now_unix_secs()).await;
+        reconcile_job(&app, &Refresher::default(), &namer, crate::now_unix_secs()).await;
 
         assert!(
             woken.has_changed().unwrap(),
@@ -1943,7 +1958,7 @@ mod tests {
         let (_tx, namer) = namer();
         let assumed = crate::tasks::AssumedCoverage::default();
 
-        reconcile_job(&app, &namer, crate::now_unix_secs()).await;
+        reconcile_job(&app, &Refresher::default(), &namer, crate::now_unix_secs()).await;
         namer.finished().await;
         episode_job(&app, &assumed).await;
         run_upgrade_once(&app).await;
@@ -1953,7 +1968,7 @@ mod tests {
         assert_eq!(app.tmdb_client.refused_requests(), 0);
 
         app.connections.provider.set(Some(client));
-        reconcile_job(&app, &namer, crate::now_unix_secs()).await;
+        reconcile_job(&app, &Refresher::default(), &namer, crate::now_unix_secs()).await;
         let after_reconcile = calls.load(Ordering::SeqCst);
         assert!(after_reconcile > 0, "the reconcile job lists the account");
         episode_job(&app, &assumed).await;
@@ -2617,6 +2632,88 @@ mod tests {
         }
     }
 
+    // ── the episode numberings ────────────────────────────────────────────
+
+    /// `app` with show 9 on a list, under the IMDb id `tt0000009`, and a Cinemeta that answers for it
+    /// with `reply`.
+    async fn with_a_listed_show(
+        app: &mut AppState,
+        reply: crate::test_loopback::routes::Reply,
+    ) -> crate::test_loopback::routes::Server {
+        use crate::vfs::MediaType;
+        let target = "/meta/series/tt0000009.json";
+        let cinemeta = crate::test_loopback::routes::spawn(vec![(target, reply)]).await;
+        let base = &cinemeta.base_url;
+        app.cinemeta = Arc::new(crate::cinemeta::CinemetaClient::with_base_urls(base, base));
+        let ui = crate::watchlist::EntryOrigin::Ui;
+        crate::tasks::test_support::list(&app.store, "u1", MediaType::Show, 9, ui, 1).await;
+        let record = crate::titles::TitleRecord {
+            title: "Nine".into(),
+            imdb_id: Some("tt0000009".into()),
+            ..Default::default()
+        };
+        app.store
+            .put_title(MediaType::Show, 9, record)
+            .await
+            .unwrap();
+        cinemeta
+    }
+
+    /// The numberings are read before the run takes the run gate, so a switch to another debrid
+    /// account never waits for Cinemeta: here a switch holds the gate, and the read is made.
+    #[tokio::test]
+    async fn a_reconcile_run_refreshes_the_numberings_first() {
+        use crate::test_loopback::routes::{spawn, Reply};
+        let (mut app, store, deleted) = leaving_movie_app(false).await;
+        let video = |s, e, id| serde_json::json!({"season": s, "episode": e, "moviedb_id": id});
+        let record = serde_json::json!({"meta": {"videos": [video(1, 1, 101), video(2, 1, 102)]}});
+        let _cinemeta = with_a_listed_show(&mut app, Reply::json(&record.to_string())).await;
+        let tmdb = spawn(vec![
+            (
+                "/tv/9?api_key=k",
+                Reply::json(r#"{"seasons": [{"season_number": 1, "episode_count": 2}]}"#),
+            ),
+            (
+                "/tv/9/season/1?api_key=k",
+                Reply::json(
+                    r#"{"episodes": [{"id": 101, "episode_number": 1}, {"id": 102, "episode_number": 2}]}"#,
+                ),
+            ),
+        ])
+        .await;
+        app.tmdb_client = Arc::new(
+            crate::tmdb_client::TmdbClient::with_base_url("k".into(), tmdb.base_url.clone())
+                .unwrap(),
+        );
+
+        let switch = app.run_gate.switch(Duration::from_secs(5)).await.unwrap();
+        let running = app.clone();
+        let run = tokio::spawn(async move { run_and_name(&running, 10_000_000).await });
+        let refreshed = async {
+            while store.numberings().of(9).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), refreshed)
+            .await
+            .expect("the numbering was read while the gate was held");
+        assert!(!run.is_finished(), "the rest of the run waits for the gate");
+        assert!(deleted.lock().unwrap().is_empty());
+        drop(switch);
+        run.await.unwrap();
+        assert_eq!(*deleted.lock().unwrap(), vec!["t1".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_cinemeta_outage_does_not_stop_the_reconcile_run() {
+        let (mut app, _store, deleted) = leaving_movie_app(false).await;
+        let down = crate::test_loopback::routes::Reply::status(403);
+        let cinemeta = with_a_listed_show(&mut app, down).await;
+        run_and_name(&app, 10_000_000).await;
+        assert_eq!(cinemeta.requests().len(), 1);
+        assert_eq!(*deleted.lock().unwrap(), vec!["t1".to_string()]);
+    }
+
     // ── listed titles get their records ───────────────────────────────────
 
     /// The TMDB request for movie `id`'s record (`TmdbClient::title_card`).
@@ -2695,7 +2792,7 @@ mod tests {
     /// One reconcile run at `now`, then its naming pass to its end.
     async fn run_and_name(app: &AppState, now: u64) {
         let (_tx, namer) = namer();
-        reconcile_job(app, &namer, now).await;
+        reconcile_job(app, &Refresher::default(), &namer, now).await;
         namer.finished().await;
     }
 
@@ -2926,9 +3023,9 @@ mod tests {
         let now = crate::now_unix_secs();
         let (_tx, namer) = namer();
 
-        reconcile_job(&app, &namer, now).await;
+        reconcile_job(&app, &Refresher::default(), &namer, now).await;
         namer.finished().await;
-        reconcile_job(&app, &namer, now + 60).await;
+        reconcile_job(&app, &Refresher::default(), &namer, now + 60).await;
         namer.finished().await;
 
         assert_eq!(
@@ -2950,8 +3047,11 @@ mod tests {
         list_named_movie(&app.store, 88).await;
         let (_tx, namer) = namer();
         let now = crate::now_unix_secs();
-        let one_run =
-            |at: u64| tokio::time::timeout(Duration::from_secs(5), reconcile_job(&app, &namer, at));
+        let refresher = Refresher::default();
+        let one_run = |at: u64| {
+            let run = reconcile_job(&app, &refresher, &namer, at);
+            tokio::time::timeout(Duration::from_secs(5), run)
+        };
 
         assert!(
             one_run(now).await.is_ok(),
@@ -3022,7 +3122,7 @@ mod tests {
             })
         };
 
-        reconcile_job(&app, &namer, now).await;
+        reconcile_job(&app, &Refresher::default(), &namer, now).await;
         record_requests_reach(1)
             .await
             .expect("the naming pass asked for movie 77's record");
@@ -3052,7 +3152,7 @@ mod tests {
             .unwrap();
         tokio::time::timeout(
             Duration::from_secs(5),
-            reconcile_job(&app, &namer, now + 60),
+            reconcile_job(&app, &Refresher::default(), &namer, now + 60),
         )
         .await
         .expect("the wake-up run returned");
@@ -3094,7 +3194,7 @@ mod tests {
         let (app, _admin) = app_listing_an_unnamed_title(&base).await;
         let (tx, namer) = namer();
 
-        reconcile_job(&app, &namer, crate::now_unix_secs()).await;
+        reconcile_job(&app, &Refresher::default(), &namer, crate::now_unix_secs()).await;
         tokio::time::timeout(Duration::from_secs(5), async {
             while record_requests(&seen.lock().unwrap()) == 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;

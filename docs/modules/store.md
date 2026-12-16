@@ -94,6 +94,7 @@ It keeps `episode_plans` too: a plan names the episodes of a listed show the mon
 It keeps `corrections` too: what a person said a release's files are holds in any account (`a_move_keeps_the_corrections`).
 It keeps `turned_away`, `pick_requests` and `slot_picks` as well: a release an admin turned away or picked is the same release in any account (`a_move_keeps_the_turned_away_releases_the_pick_requests_and_the_marks`).
 A mark is not live while the move has emptied its slot, and is live again once the slot names its release in the new account.
+It keeps `numbering`: how a show's episodes are numbered does not depend on the account (`a_move_keeps_the_numberings`).
 It keeps `blacklist` and `upgrade_checks` too: a release a check rejected for a title is the same release in any account, and the cursor only orders the upgrade pass, whose rows for titles no longer owned the scan loop's daily prune drops.
 `meta` is kept as well, since it names no copy.
 A transaction that fails changes nothing (`a_move_forgets_the_old_accounts_records_and_keeps_the_users`, `a_move_that_fails_to_commit_changes_nothing`).
@@ -259,4 +260,11 @@ The `episode_plans` table holds an `EpisodePlan` per show as JSON, keyed by the 
 `ensure_schema` creates it when the database is opened, with no schema bump.
 `put_episode_plan` writes a show's plan over the one it had, `remove_episode_plan` drops a show's plan and is `Ok` when there is none, and `keep_episode_plans` drops, in one transaction, the plan of every show not in the set it is given.
 `all_episode_plans` returns the plans as a map, and logs and skips a row that does not decode or whose key is not a TMDB id.
+The `numbering` table holds a `numbering::NumberingRow` per show as JSON, keyed by the show's TMDB id in decimal: the translation between the search's episode numbers and TMDB's (`renumber.md`).
+`ensure_schema` creates it when the database is opened, with no schema bump.
+`numberings()` gives the translations in force, by a show's TMDB id or IMDb id, from memory, so it never fails and waits for no read of the file.
+It returns a snapshot, which a later write does not change.
+The memory is filled when the database is opened; a table that cannot be read then stops start-up and leaves the file as it is.
+`put_numbering(show, row)` writes a row and replaces the snapshot once the write has committed, one write at a time, so the memory never holds what the file does not (`a_numbering_that_cannot_be_written_is_not_served`).
+`numbering_rows` reads every row, and logs and leaves out one that does not decode or whose key is no TMDB id, so its show is read again (`a_row_that_does_not_decode_is_absent`).
 `remove_user` also deletes the user's `watch_state` rows in the same transaction.

@@ -64,9 +64,13 @@ For the pick above the cap the owner chose between keeping the copy until an adm
    Cinemeta is read for every show with an IMDb id when its record is made and when it is refreshed (`titles.rs`, every 7 days and by the daily refresh): one read per show.
    TMDB's seasons are read for their episode ids only when Cinemeta's episode counts per season differ from TMDB's; when they match, the show is stored as numbered alike (rule 4) without those reads (the builder's check found the cost of reading every season of every show not worth it; my call).
    A failed Cinemeta read keeps the stored translation and is retried at the next refresh; a Cinemeta answer that does not decode is treated as a failed read.
+   A show Cinemeta answers 404 for keeps a translation stored under the same IMDb id and is read again in a day (changed while building: a show does not vanish from Cinemeta, and dropping the translation would move its files).
+   The IMDb id is the one a fetch searches by, an owned copy's before the title record's (settled while building: with two orders, the search and the reading of file names could follow different records).
 3. A translation is used only if it is consistent: no two IMDb episodes name the same TMDB episode, and at least one names an episode TMDB has.
    An id TMDB does not list means the IMDb episode has no TMDB counterpart: Cinemeta gives Money Heist's 22 Netflix-cut episodes such ids (corrected while planning; the first wording would have refused Money Heist's own translation).
    An inconsistent translation is logged once at warn and not used.
+   One stored before it under the same IMDb id stays in use, and the show is read again in a day (changed while building: one bad answer, such as an episode listed twice, would otherwise move the show's files back to the wrong slots).
+   A record that names another show's TMDB id is refused before the season counts are compared, since two shows can have the same counts.
 4. A show whose translation maps no IMDb episode to a different TMDB (season, episode) is the common case and changes nothing.
 
 ### Searching

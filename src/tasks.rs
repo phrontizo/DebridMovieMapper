@@ -3040,7 +3040,9 @@ pub(crate) enum ReconcileOp {
 /// The IMDB id to fetch a title with: the first non-empty `request.imdb_id` of its owned group,
 /// else its `titles` record's. `None` leaves it to TMDB's `external_ids`
 /// ([`build_acquire_request`]), which are incomplete for some titles (e.g. a TVDB-only show).
-async fn stored_imdb_id(
+/// `crate::renumber` reads a show's episode numbers under this id too, since a translation is found
+/// by the id a search is made with.
+pub(crate) async fn stored_imdb_id(
     store: &Store,
     media_type: MediaType,
     tmdb_id: u64,
@@ -14404,7 +14406,8 @@ mod reconcile_wanted_tests {
         let namer = crate::scheduler::TitleNamer::new(rx);
 
         // The real job, in this state, fetches nothing.
-        crate::scheduler::reconcile_job(&app, &namer, 1000).await;
+        let refresher = crate::renumber::Refresher::default();
+        crate::scheduler::reconcile_job(&app, &refresher, &namer, 1000).await;
         assert_eq!(scraper.call_count(), 0, "the job ended at its list rules");
 
         // The reap replaces the copy.

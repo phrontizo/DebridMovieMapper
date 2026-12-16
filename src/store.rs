@@ -1,6 +1,7 @@
 use crate::corrections::{AllCorrections, Away, Correction};
 use crate::error::AppError;
 use crate::fetch_pacing::FetchMiss;
+use crate::numbering::{NumberingRow, Numberings};
 use crate::rd_client::TorrentInfo;
 use crate::short_hash;
 use crate::titles::TitleRecord;
@@ -182,6 +183,12 @@ const PICK_REQUESTS_TABLE: BytesTable = TableDefinition::new("pick_requests");
 /// transaction ([`keep_mark_only_for`]). Kept by a move to another debrid account. Added without a
 /// schema bump, as `turned_away` is.
 const SLOT_PICKS_TABLE: BytesTable = TableDefinition::new("slot_picks");
+/// Each show's translation between the search's episode numbers and TMDB's ([`crate::numbering`]):
+/// the show's TMDB id in decimal -> serde_json(`NumberingRow`). Rebuildable: the reconcile job reads
+/// a show with no row again. Kept by a move to another debrid account, since it says nothing of
+/// one. Added without a schema bump: `ensure_schema` creates it on every open, and an older build
+/// never opens it.
+const NUMBERING_TABLE: BytesTable = TableDefinition::new("numbering");
 
 /// The key of a `turned_away` row.
 fn turned_away_key(hash: &str, scope: crate::turned_away::Scope) -> String {
@@ -1678,6 +1685,14 @@ pub struct Store {
     /// every clone; [`Store::apply_correction`] raises it inside the `deleting` section, after its
     /// commit.
     corrections_written: Arc<std::sync::atomic::AtomicU64>,
+    /// The translations in force, as the `numbering` table has them ([`Store::numberings`]). Shared
+    /// by every clone.
+    numberings: Arc<std::sync::RwLock<Arc<Numberings>>>,
+    /// Held by a write of the `numbering` table until `numberings` shows it, so two writes are never
+    /// shown in the other order. It is taken before `begin_write` and never inside a write
+    /// transaction: a writer that took it second would wait for this one, which waits for the
+    /// transaction to end. Readers do not take it, and so wait for no commit.
+    numbering_writes: Arc<std::sync::Mutex<()>>,
     /// How many more reads of the setup mark succeed before every later one fails, `usize::MAX`
     /// for no end ([`Store::fail_setup_mark_reads_after`]). Shared by every clone.
     #[cfg(test)]
@@ -1792,11 +1807,16 @@ impl Store {
             }
             Err(OpenFailure::Step(message)) => return Err(AppError::Config(message)),
         };
+        // The file is sound and its tables are there, so a read that fails here stops start-up and
+        // leaves the file as it is.
+        let numberings = Self::numberings_in(&db)?;
         Ok(Store {
             db: Arc::new(db),
             local_staging: LocalStaging::default(),
             deleting: Deleting::default(),
             corrections_written: Arc::default(),
+            numberings,
+            numbering_writes: Arc::default(),
             #[cfg(test)]
             setup_mark_reads_left: Arc::new(usize::MAX.into()),
             #[cfg(test)]
@@ -1824,11 +1844,14 @@ impl Store {
             )));
         }
         Self::ensure_schema(&db, version).map_err(|e| AppError::Db(e.into_redb()))?;
+        let numberings = Self::numberings_in(&db)?;
         Ok(Store {
             db,
             local_staging: LocalStaging::default(),
             deleting: Deleting::default(),
             corrections_written: Arc::default(),
+            numberings,
+            numbering_writes: Arc::default(),
             setup_mark_reads_left: Arc::new(usize::MAX.into()),
             stuck_writes_to_fail: Arc::default(),
             failing_ui_setting_row: Arc::default(),
@@ -2009,6 +2032,7 @@ impl Store {
             write_txn.open_table(TURNED_AWAY_TABLE)?; // create if absent
             write_txn.open_table(PICK_REQUESTS_TABLE)?; // create if absent
             write_txn.open_table(SLOT_PICKS_TABLE)?; // create if absent
+            write_txn.open_table(NUMBERING_TABLE)?; // create if absent
             let mut meta = write_txn.open_table(META_TABLE)?; // create if absent
 
             // Only (re)stamp when the version actually advanced (fresh DB reads version 0, or a
@@ -5908,6 +5932,71 @@ impl Store {
             .collect()
     }
 
+    /// Every show's translation in force, from memory: the file is read when the database is
+    /// opened, and [`Self::put_numbering`] keeps the copy in step.
+    pub fn numberings(&self) -> Arc<Numberings> {
+        self.numberings
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Every stored `numbering` row with its show's TMDB id. A row that does not decode, or whose
+    /// key is no TMDB id, is logged and left out, so its show is read again.
+    pub async fn numbering_rows(&self) -> Result<Vec<(u64, NumberingRow)>, AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || Self::numbering_rows_in(&db)).await;
+        Self::flatten_join_app(result)
+    }
+
+    fn numbering_rows_in(db: &Database) -> Result<Vec<(u64, NumberingRow)>, AppError> {
+        let txn = db.begin_read().map_err(db_err)?;
+        let rows = decoded_rows::<NumberingRow>(&txn, NUMBERING_TABLE, "numbering")?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(key, row)| match key.parse::<u64>() {
+                Ok(show) => Some((show, row)),
+                Err(_) => {
+                    error!("numbering row {key} has an unreadable key (skipped)");
+                    None
+                }
+            })
+            .collect())
+    }
+
+    /// Write `row` as the `numbering` row of the show `show`, and once it is committed have
+    /// [`Self::numberings`] give what it has in force. On `Err` neither has changed.
+    pub async fn put_numbering(&self, show: u64, row: NumberingRow) -> Result<(), AppError> {
+        let db = self.db.clone();
+        let numberings = self.numberings.clone();
+        let writes = self.numbering_writes.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<(), AppError> {
+            let bytes = serde_json::to_vec(&row).map_err(|e| {
+                AppError::Task(format!("numbering row {show} did not serialise: {e}"))
+            })?;
+            let _turn = writes.lock().unwrap_or_else(|e| e.into_inner());
+            let txn = db.begin_write().map_err(db_err)?;
+            txn.open_table(NUMBERING_TABLE)
+                .map_err(db_err)?
+                .insert(show.to_string().as_str(), bytes.as_slice())
+                .map_err(db_err)?;
+            txn.commit().map_err(db_err)?;
+            let mut held = numberings.write().unwrap_or_else(|e| e.into_inner());
+            let mut next = Numberings::clone(&held);
+            next.set(show, &row);
+            *held = Arc::new(next);
+            Ok(())
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
+    /// What the `numbering` table of `db` has in force, to serve from memory.
+    fn numberings_in(db: &Database) -> Result<Arc<std::sync::RwLock<Arc<Numberings>>>, AppError> {
+        let in_force = Numberings::from_rows(&Self::numbering_rows_in(db)?);
+        Ok(Arc::new(std::sync::RwLock::new(Arc::new(in_force))))
+    }
+
     /// Remove a user, their sessions, their entries, their `list_left` rows and their watch state in one write
     /// transaction. Every title only they listed goes on no list and gets a leaving row at `now`.
     /// Returns those titles split as [`RemovalPreview`] splits them: the ones in the library, which
@@ -7635,8 +7724,8 @@ impl Store {
     /// the old account's ids), the searches that found nothing and the stuck times its listings
     /// counted (`stuck_since`). The users and their sessions,
     /// lists and watch state, the leaving times, the title records, the blacklist, the upgrade
-    /// cursor, the corrections, the turned-away releases, the pick requests and the picks' slot
-    /// marks are kept. On `Err` nothing changed.
+    /// cursor, the corrections, the turned-away releases, the pick requests, the picks' slot marks
+    /// and the episode numberings are kept. On `Err` nothing changed.
     pub async fn begin_account_move(
         &self,
         state: crate::account_move::MoveState,
@@ -14245,6 +14334,108 @@ mod tests {
         assert_eq!(version, 10);
     }
 
+    /// The row of a show read as `read`, with `in_force` in use.
+    fn numbering_row(
+        imdb_id: &str,
+        read: Option<crate::numbering::Numbering>,
+        in_force: Option<crate::numbering::Numbering>,
+    ) -> NumberingRow {
+        NumberingRow {
+            imdb_id: imdb_id.into(),
+            fetched_at: 5,
+            read,
+            in_force,
+            problem: None,
+        }
+    }
+
+    /// A translation is served at once after its row is written, to every clone of the store, and
+    /// again by a store opened on the same file.
+    #[tokio::test]
+    async fn a_numbering_is_served_from_memory_and_after_a_reopen() {
+        use crate::numbering::fixtures::money_heist;
+        let tmp = TempDb::new("numbering");
+        let row = numbering_row("tt6468322", Some(money_heist()), Some(money_heist()));
+        {
+            let store = Store::open(&tmp.path).unwrap();
+            let clone = store.clone();
+            let before = store.numberings();
+            assert!(before.of(71446).is_none());
+            store.put_numbering(71446, row.clone()).await.unwrap();
+            assert_eq!(clone.numberings().of(71446), Some(&money_heist()));
+            assert_eq!(
+                clone.numberings().by_imdb("tt6468322"),
+                Some(&money_heist())
+            );
+            assert!(before.of(71446).is_none(), "a snapshot does not change");
+        }
+        let store = Store::open(&tmp.path).unwrap();
+        assert_eq!(store.numberings().of(71446), Some(&money_heist()));
+        assert!(store.numberings().of(7).is_none());
+        assert!(store.numberings().by_imdb("tt0000007").is_none());
+        assert_eq!(store.numbering_rows().await.unwrap(), vec![(71446, row)]);
+    }
+
+    /// What a show's last read gave is not served until its row has it in force, and a row whose
+    /// translation goes out of force takes it out of memory.
+    #[tokio::test]
+    async fn only_what_is_in_force_is_served() {
+        use crate::numbering::fixtures::money_heist;
+        let tmp = TempDb::new("numbering_in_force");
+        let store = Store::open(&tmp.path).unwrap();
+        for (in_force, served) in [(None, false), (Some(money_heist()), true), (None, false)] {
+            let row = numbering_row("tt6468322", Some(money_heist()), in_force);
+            store.put_numbering(71446, row).await.unwrap();
+            assert_eq!(store.numberings().of(71446).is_some(), served);
+            assert_eq!(store.numberings().by_imdb("tt6468322").is_some(), served);
+        }
+        drop(store);
+        let store = Store::open(&tmp.path).unwrap();
+        assert!(store.numberings().of(71446).is_none());
+    }
+
+    /// Such a row stops neither the start nor the other rows, and its show's next read writes over
+    /// it.
+    #[tokio::test]
+    async fn a_row_that_does_not_decode_is_absent() {
+        use crate::numbering::fixtures::money_heist;
+        let tmp = TempDb::new("numbering_undecodable");
+        let good = numbering_row("tt6468322", Some(money_heist()), Some(money_heist()));
+        {
+            let store = Store::open(&tmp.path).unwrap();
+            store.put_numbering(71446, good.clone()).await.unwrap();
+            store.put_raw_row("numbering", "8", b"not a row");
+            let raw = serde_json::to_vec(&good).unwrap();
+            store.put_raw_row("numbering", "a show", &raw);
+        }
+        let store = Store::open(&tmp.path).unwrap();
+        assert!(store.numberings().of(71446).is_some());
+        assert!(store.numberings().of(8).is_none());
+        assert_eq!(
+            store.numbering_rows().await.unwrap(),
+            vec![(71446, good.clone())]
+        );
+        let read_again = numbering_row("tt0000008", None, None);
+        store.put_numbering(8, read_again.clone()).await.unwrap();
+        let mut rows = store.numbering_rows().await.unwrap();
+        rows.sort_by_key(|(show, _)| *show);
+        assert_eq!(rows, vec![(8, read_again), (71446, good)]);
+    }
+
+    /// The memory never holds what the file does not.
+    #[tokio::test]
+    async fn a_numbering_that_cannot_be_written_is_not_served() {
+        use crate::numbering::fixtures::money_heist;
+        let (store, switch) = crate::store::fail_writes::fail_after_arm_store();
+        let per_commit = crate::store::fail_writes::syncs_per_commit(&store, &switch).await;
+        switch.arm_after(0, per_commit);
+        let row = numbering_row("tt6468322", Some(money_heist()), Some(money_heist()));
+        assert!(store.put_numbering(71446, row).await.is_err());
+        assert!(store.numberings().of(71446).is_none());
+        switch.disarm();
+        assert!(switch.reopen().numbering_rows().await.unwrap().is_empty());
+    }
+
     /// Skyfall's file corrected to Spectre, and a show's file corrected to nothing.
     fn two_corrections() -> (Vec<Correction>, Vec<Correction>) {
         use crate::corrections::fixtures::correction;
@@ -17896,6 +18087,27 @@ mod account_move_tests {
             store.try_all_corrections().await.unwrap().by_hash,
             HashMap::from([("aaaa".to_string(), corrections)])
         );
+    }
+
+    /// A show's numbering says nothing of the account it is in.
+    #[tokio::test]
+    async fn a_move_keeps_the_numberings() {
+        use crate::numbering::fixtures::money_heist;
+        let store = Store::in_memory();
+        let row = NumberingRow {
+            imdb_id: "tt6468322".into(),
+            fetched_at: 5,
+            read: Some(money_heist()),
+            in_force: Some(money_heist()),
+            problem: None,
+        };
+        store.put_numbering(71446, row.clone()).await.unwrap();
+        store
+            .begin_account_move(one_waiting(), &new_account())
+            .await
+            .unwrap();
+        assert_eq!(store.numbering_rows().await.unwrap(), vec![(71446, row)]);
+        assert!(store.numberings().of(71446).is_some());
     }
 
     /// Decision 1: the move keeps the turned-away releases, the pick requests and the marks. A
