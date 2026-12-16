@@ -39,7 +39,8 @@ Each module has a page under `docs/modules/`, named after it.
 | `ratelimit.rs` | `AdaptiveRateLimiter` |
 | `identification.rs` | File-name cleaning and TMDB scoring that identify a torrent |
 | `placing.rs` | Placing each video file of a torrent on a film, on episodes or on nothing, one TMDB search per group of names; `fetch_target`, the file a fetch checks |
-| `tmdb_client.rs` | TMDB search, details, show status, air dates |
+| `tmdb_client.rs` | TMDB search, details, show status, air dates, episode ids; `PacedRequests`, the pacing and retries Cinemeta's client shares |
+| `cinemeta.rs` | Cinemeta client: a show's episodes in IMDb's numbering with TMDB's id of each, and IMDb ids found by a title's name |
 | `vfs.rs` | In-memory `Movies/` and `Shows/` tree, built from each video file's placement; episode names, `parse_se_all` |
 | `dav_fs.rs` | WebDAV view of the VFS; proxies CDN bytes; triggers repair |
 | `repair.rs` | Repair state machine and instant repair |

@@ -996,7 +996,8 @@ fn no_environment() -> EnvOnly {
 /// image host and the release search are the stubs. A connection's test, every provider client and
 /// every release search client a save builds go to the stubs too (`Connections::send_to`,
 /// `Connections::send_search_to`), so no save made without typing an address, whatever it keeps or
-/// clears, gives the scenario a client that reaches past loopback. A save that types an address,
+/// clears, gives the scenario a client that reaches past loopback. Cinemeta is a loopback server
+/// that knows no title (`CinemetaClient::offline`). A save that types an address,
 /// Jellyfin's or the release search's proxy, reaches what was typed. The Jellyfin client is the
 /// one `settings` names, as the service builds it, or none. Setup is left as `settings` and the
 /// store say, and the first read of the library is done.
@@ -1053,6 +1054,7 @@ async fn fixture_app(store: Store, settings: &Settings, stubs: &Stubs) -> AppSta
     AppState {
         provider: provider.clone(),
         tmdb_client: tmdb,
+        cinemeta: Arc::new(crate::cinemeta::CinemetaClient::offline().await),
         vfs: Arc::new(tokio::sync::RwLock::new(crate::vfs::DebridVfs::new())),
         store,
         repair_manager: Arc::new(crate::repair::RepairManager::new(provider)),
@@ -4381,12 +4383,12 @@ mod tests {
 
     /// Every client of a scenario sends its requests to a stub on loopback, and so does every
     /// client each save the pages can make without an address typed builds: TMDB and its image
-    /// host, the tests of a token and of a key, the provider client a new token builds, for TorBox
-    /// or for Real-Debrid, the release search, as stored, rebuilt, or with its address, its proxy
-    /// or both cleared, and, in the household with Jellyfin and in setup, the Jellyfin client and
-    /// the test of the Jellyfin connection as stored. Where each would send is read before any
-    /// request is sent, so a scenario that has lost a redirect fails before it sends made-up
-    /// credentials to a real service. A failure names the client, never its address.
+    /// host, Cinemeta, the tests of a token and of a key, the provider client a new token builds,
+    /// for TorBox or for Real-Debrid, the release search, as stored, rebuilt, or with its address,
+    /// its proxy or both cleared, and, in the household with Jellyfin and in setup, the Jellyfin
+    /// client and the test of the Jellyfin connection as stored. Where each would send is read
+    /// before any request is sent, so a scenario that has lost a redirect fails before it sends
+    /// made-up credentials to a real service. A failure names the client, never its address.
     #[tokio::test]
     async fn every_client_of_a_scenario_sends_to_loopback_only() {
         for s in [
@@ -4410,6 +4412,9 @@ mod tests {
             assert!(Arc::ptr_eq(&app.tmdb_client, &app.connections.tmdb));
             for address in app.tmdb_client.addresses() {
                 assert!(on_loopback(address), "TMDB's client is not on loopback");
+            }
+            for address in app.cinemeta.addresses() {
+                assert!(on_loopback(address), "Cinemeta's client is not on loopback");
             }
             // Jellyfin is the one the settings record names, and only the household with Jellyfin
             // and setup name one.

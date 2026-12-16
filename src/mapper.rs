@@ -18,6 +18,7 @@ pub mod account_move;
 pub mod acquire;
 pub mod app_state;
 pub mod auth;
+pub mod cinemeta;
 pub mod config;
 pub mod connections;
 pub mod correcting;

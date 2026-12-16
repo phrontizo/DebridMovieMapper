@@ -1,4 +1,5 @@
 use crate::acquire::AcquisitionEngine;
+use crate::cinemeta::CinemetaClient;
 use crate::config::{ConfigHandle, EnvOnly};
 use crate::connections::{Connections, JellyfinHolder, SavesGuard};
 use crate::error::AppError;
@@ -93,6 +94,9 @@ pub struct AppState {
     pub provider: Arc<dyn DebridProvider>,
     /// TMDB: the connections' client (`Connections::tmdb`), whose key can be replaced in place.
     pub tmdb_client: Arc<TmdbClient>,
+    /// Cinemeta: one client for the life of the process. No setting names it, so a save replaces
+    /// nothing here.
+    pub cinemeta: Arc<CinemetaClient>,
     pub vfs: Arc<RwLock<DebridVfs>>,
     pub store: Store,
     pub repair_manager: Arc<RepairManager>,
@@ -168,7 +172,7 @@ impl AppState {
     /// from counts as missing, with a warning that names it and never its value
     /// (`Connections::new`). A password reset in `env` is dropped, so the values kept never hold
     /// the password; `main` takes it out first and applies it itself. Only a client no stored value
-    /// can break (the TMDB client, the CDN client) failing to build is the error.
+    /// can break (the TMDB, Cinemeta and CDN clients) failing to build is the error.
     pub fn build(store: Store, stored: &Settings, env: EnvOnly) -> Result<Self, AppError> {
         let (_, env) = env.take_password_reset();
         let config = stored.to_config(&env);
@@ -189,6 +193,15 @@ impl AppState {
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .map_err(|e| AppError::Config(format!("Failed to build CDN HTTP client: {e}")))?;
+        #[cfg(not(test))]
+        let cinemeta = CinemetaClient::new()?;
+        // Cinemeta asks for no key, so a unit test's state is kept off it here: every request goes
+        // to a port nothing listens on.
+        #[cfg(test)]
+        let cinemeta = {
+            let nothing = crate::test_loopback::closed_port().base;
+            CinemetaClient::with_base_urls(&nothing, &nothing)
+        };
         let provider: Arc<dyn DebridProvider> = connections.provider.clone();
         let scraper: Arc<dyn Scraper> = connections.scraper.clone();
         let validator: Arc<dyn crate::acquire::TitleValidator> =
@@ -218,6 +231,7 @@ impl AppState {
         Ok(AppState {
             provider: provider.clone(),
             tmdb_client: connections.tmdb.clone(),
+            cinemeta: Arc::new(cinemeta),
             vfs: Arc::new(RwLock::new(DebridVfs::new())),
             store,
             repair_manager: Arc::new(RepairManager::new(provider).with_run_gate(run_gate.clone())),
@@ -918,6 +932,16 @@ mod tests {
         assert!(matches!(failed, Err(SettingsNotChanged::Failed(_))));
         assert_eq!(crate::settings::load(&bare.store).await.unwrap(), None);
         assert!(Arc::ptr_eq(&bare.config.get(), &config));
+    }
+
+    /// A state a test builds as start-up does cannot reach Cinemeta, which needs no key and so,
+    /// unlike TMDB, would answer it.
+    #[tokio::test]
+    async fn a_state_built_in_a_test_sends_cinemeta_to_loopback() {
+        let app = AppState::build(Store::in_memory(), &settings("tok1", None), env()).unwrap();
+        for address in app.cinemeta.addresses() {
+            assert!(address.starts_with("http://127.0.0.1:9/"), "{address}");
+        }
     }
 
     /// Decision 3 of Task 10: a change of debrid account starts the first read of the library

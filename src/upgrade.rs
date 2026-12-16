@@ -6507,11 +6507,16 @@ mod tests {
         app_with_validator(scraper, provider, store, prober, Arc::new(PassValidator))
     }
 
-    /// A TMDB client whose requests go to a loopback server answering every request `404` at once
-    /// (a client error, so nothing is retried or slept on), so an upgrade test that reaches TMDB stays
-    /// offline and fails fast. A plain thread serves it, so the synchronous harness can build one
-    /// (`TmdbClient::offline` needs a runtime).
+    /// A TMDB client whose requests go to [`offline_server`], so an upgrade test that reaches TMDB
+    /// stays offline and fails fast.
     fn offline_tmdb() -> TmdbClient {
+        TmdbClient::with_base_url("k".into(), offline_server()).unwrap()
+    }
+
+    /// The address of a loopback server answering every request `404` at once (a client error, so
+    /// nothing is retried or slept on). A plain thread serves it, so the synchronous harness can
+    /// start one (`TmdbClient::offline` and `CinemetaClient::offline` need a runtime).
+    fn offline_server() -> String {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -6531,7 +6536,7 @@ mod tests {
                 );
             }
         });
-        TmdbClient::with_base_url("k".into(), format!("http://{addr}")).unwrap()
+        format!("http://{addr}")
     }
 
     #[tokio::test]
@@ -6575,9 +6580,13 @@ mod tests {
             store.clone(),
             config.clone(),
         ));
+        let cinemeta = offline_server();
         AppState {
             provider: provider.clone(),
             tmdb_client: connections.tmdb.clone(),
+            cinemeta: Arc::new(crate::cinemeta::CinemetaClient::with_base_urls(
+                &cinemeta, &cinemeta,
+            )),
             vfs: Arc::new(RwLock::new(DebridVfs::new())),
             store,
             repair_manager: Arc::new(RepairManager::new(provider)),

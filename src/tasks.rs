@@ -5695,9 +5695,10 @@ pub(crate) mod test_support {
         app_before_setup(store, provider, validator, remove_dupes).await
     }
 
-    /// An `AppState` over `provider` and `store` with offline stand-ins for TMDB and the scraper (no
-    /// test built on it reaches a live service), an already-idle read tracker, `validator` checking
-    /// titles for `observe` (by default the real check against the offline TMDB), and
+    /// An `AppState` over `provider` and `store` with offline stand-ins for TMDB, Cinemeta and the
+    /// scraper (no test built on it reaches a live service), an already-idle read tracker,
+    /// `validator` checking titles for `observe` (by default the real check against the offline
+    /// TMDB), and
     /// `DEDUP_REMOVE_DUPLICATES` set to `remove_dupes`. It leaves `store`'s setup as it is.
     pub(crate) async fn app_before_setup(
         store: Store,
@@ -5726,6 +5727,7 @@ pub(crate) mod test_support {
         AppState {
             provider: provider.clone(),
             tmdb_client: connections.tmdb.clone(),
+            cinemeta: Arc::new(crate::cinemeta::CinemetaClient::offline().await),
             vfs: Arc::new(tokio::sync::RwLock::new(crate::vfs::DebridVfs::new())),
             store,
             repair_manager: Arc::new(crate::repair::RepairManager::new(provider)),

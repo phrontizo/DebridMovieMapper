@@ -1080,6 +1080,7 @@ mod job_tests {
         AppState {
             provider: provider.clone(),
             tmdb_client: connections.tmdb.clone(),
+            cinemeta: Arc::new(crate::cinemeta::CinemetaClient::offline().await),
             vfs: Arc::new(tokio::sync::RwLock::new(crate::vfs::DebridVfs::new())),
             store,
             repair_manager: Arc::new(crate::repair::RepairManager::new(provider)),

@@ -2,6 +2,13 @@
 
 TMDB search for movies and TV shows; `details` → `TitleDetails { title, year, original_language, spoken_languages }` (`spoken_languages[].iso_639_1`, lowercased, empties dropped) feeds `build_acquire_request` and the upgrade pass's spoken-language backfill; also exposes `show_status` (Ended/Returning/Other), per-season episode air dates, and season enumeration — feeding the SP2 episode monitor + finish lifecycle.
 Requests are built on `base_url` (default `https://api.themoviedb.org/3`; tests use `with_base_url` / `offline()`, a loopback 404 server, so unit tests never reach TMDB) and paced by a fixed 100 ms interval (`MIN_REQUEST_INTERVAL`).
+`PacedRequests` holds the pacing and the retries and knows no key, so the Cinemeta client holds one of its own (`cinemeta.md`).
+It is built with a budget (`Retries`): the number of attempts, and the longest `Retry-After` it accepts.
+In `send`, a 429, 502, 503 or 504 waits as `Retry-After` says (1 s without one), and another 5xx or a request that fails waits longer each time.
+A `Retry-After` longer than the budget accepts ends the request at once, with that status as its error.
+TMDB's budget is ten attempts and any `Retry-After`, of which it waits out 300 s at most (`a_long_retry_after_waits_five_minutes_and_a_refusal_is_logged_with_its_attempt`); Cinemeta's is smaller.
+`send` hands any other answer back at once, a 4xx included, with the number of the attempt, and `fetch_with_retry`, which adds the key and decodes the answer, logs that 4xx and makes it the error.
+`read_up_to(response, limit)` reads a body up to a limit in bytes, for a poster and for a Cinemeta answer.
 `addresses`, in a test, reads the API root and the image host a client sends to, so a test can check both before it sends anything.
 The key sits behind a lock, and `set_api_key(Option<String>)` replaces it in place, keeping the client and its pacing; a `None` or blank key leaves the client with none, and nothing about the key is logged.
 `new` with a blank key gives a client with none, and `has_api_key` says whether one is set.
@@ -37,6 +44,11 @@ From the same reading, `last_season` (a `LastSeason`) holds the season of the la
 The episodes aired in that season are the last one's number, or, for a show numbered straight through, that number less the episodes of the seasons before it.
 A show with nothing aired gives season 0 with none more to air, and the season after it is season 1.
 `last_season` is `None` when the aired count is, when the last episode was a special, and when the last episode's season is not in the response's `seasons` or is listed there with no episode count (`parse_title_card_reads_the_season_of_the_last_episode_to_air`).
+`season_episodes(id, season)` gives each episode of a season as a `SeasonEpisode`: TMDB's id of the episode, its season and its number, skipping an entry with no id or no number (`season_episodes_reads_the_ids`).
+`show_season_counts(id)` gives (season, episode count) for every season TMDB lists, in order, with season 0, which `show_season_numbers` leaves out (`show_season_counts_keeps_the_specials`).
+A season listed with no count counts 0.
+For both, an answer with no list in it is an error that `error_is_permanent` counts as transient, so it never passes for a season or a show with nothing in it, and an empty list is an empty answer (`an_answer_with_no_list_is_an_error_and_an_empty_list_is_not`).
+Cinemeta names episodes by these ids, and nothing in the service calls either function yet.
 `poster(size, file)` fetches an image from the image host (`image_base`, default `https://image.tmdb.org/t/p`) with a plain GET.
 It does not use the API's pacing or retry budget, and any non-2xx status is an error.
 It returns an error without a request when `size` or `file` is empty or contains `/`, `\`, `..`, `?`, `#` or `%`.

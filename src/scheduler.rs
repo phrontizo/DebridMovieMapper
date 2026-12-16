@@ -1114,6 +1114,9 @@ fn make_test_app() -> crate::app_state::AppState {
     AppState {
         provider: provider.clone(),
         tmdb_client: connections.tmdb.clone(),
+        cinemeta: Arc::new(crate::cinemeta::CinemetaClient::with_base_urls(
+            OFFLINE, OFFLINE,
+        )),
         vfs: Arc::new(RwLock::new(DebridVfs::new())),
         store,
         repair_manager: Arc::new(RepairManager::new(provider)),
