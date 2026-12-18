@@ -3175,6 +3175,66 @@ mod job_tests {
         assert!(store.get_torrent("hpack".into()).await.is_none());
     }
 
+    /// Rule 8 of the numbering design: a picked pack of the search's season 3, which is TMDB's
+    /// season 2, is read in the search's numbering for the episode picked, and fills the slots of
+    /// TMDB's episodes with the files that hold them.
+    #[tokio::test]
+    async fn a_picked_pack_in_the_searchs_numbering_fills_tmdbs_slots() {
+        const E1: &str = "Show.S03/Show.S03E01.mkv";
+        const E2: &str = "Show.S03/Show.S03E02.mkv";
+        use crate::torrents::fixtures::{episode_file, fetched, show};
+        let store = mem_store().await;
+        let row = crate::numbering::fixtures::row_in_force(
+            "tt0000077",
+            crate::numbering::fixtures::money_heist(),
+        );
+        store.put_numbering(SHOW, row).await.unwrap();
+        let held = show(SHOW, "Show", "2019");
+        let s9 = episode_file("Show.S04E01.mkv", 1_000_000_000, SHOW, &[(2, 9)]);
+        store
+            .put_torrent("s9".into(), fetched(&held, vec![held.clone()], vec![s9]))
+            .await
+            .unwrap();
+        // As TorBox lists a torrent: with no links, so every file is one the library serves.
+        let info = TorrentInfo {
+            hash: "hpack".into(),
+            links: Vec::new(),
+            ..pick_info("downloaded", &[E1, E2])
+        };
+        let app = app_with(
+            scraper(vec![pack_release("Show.S03.1080p.WEB-DL.x264", true)]),
+            service(
+                vec![listed("t-s9", "s9")],
+                info,
+                &Arc::default(),
+                &Arc::default(),
+            ),
+            store.clone(),
+            audio("eng"),
+        )
+        .await;
+        store.put_pick_request(show_pick()).await.unwrap();
+
+        run_once(&app).await;
+
+        assert!(
+            requests(&store).await.is_empty(),
+            "{:?}",
+            requests(&store).await
+        );
+        for (e, file) in [(1, E1), (2, E2)] {
+            let slot = store.get_selection(episode_slot(SHOW, 2, e)).await.unwrap();
+            assert_eq!(
+                (slot.hash.as_str(), slot.file_path.as_str()),
+                ("hpack", file)
+            );
+        }
+        assert_eq!(
+            store.get_owned("hpack".into()).await.unwrap().provides,
+            vec![(2, 1), (2, 2)]
+        );
+    }
+
     /// Ruling 19: a ready release of the film with no file for it fails with a film's reason, worded
     /// as a film's.
     #[tokio::test]

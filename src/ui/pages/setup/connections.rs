@@ -2215,6 +2215,7 @@ mod tests {
                     bytes: 4_000_000_000,
                     placement: crate::torrents::Placement::Film { tmdb_id: 1 },
                     quality: rec.quality.clone(),
+                    numbering: Default::default(),
                 }]),
                 ..crate::torrents::TorrentRecord::single_title(&rec)
             };

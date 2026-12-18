@@ -66,6 +66,9 @@ It refuses, with nothing changed:
 The target's title is read from TMDB with its name, year, original and spoken languages, and IMDB id, which is empty when TMDB knows none (rule 4, decision 18).
 A file corrected to a film is placed as the film, and to episodes on those episodes, season 0 included.
 A file corrected to a show is placed as `schema_v10::show_placements` places it, by the episode codes of its name.
+When the show has a translation in force (`Store::numberings`, read once per change), the names are read in it as the scan reads them (rule 8 of the episode numbering design): the moving files together with the record's uncorrected video files on or beside the show, for the episode the copy was fetched for when it names the show (`a_show_becomes_a_show_with_a_translation_read_in_it`, `a_file_becomes_a_file_of_a_show_with_a_translation_read_in_it`).
+Each such correction keeps how its file's name was read (`Correction::numbering`), so the tree serves a translated file under its TMDB episode and does not serve one TMDB has no episode for.
+A file a person gives a film, episodes or nothing is read as named.
 A file corrected to nothing is placed on nothing beside no title (rule 11); the tree still shows it beside the largest title its copy holds.
 A correction to a whole title moves every video file shown as the title or beside it (rule 9): to a film, the largest is the film's copy and the others sit beside it (`schema_v10::film_placements`); to a show, each file is placed by `show_placements` over the listing, so a file with no code is placed as that function places one; to episodes, the largest carries them and the others sit beside the show; to nothing, every file is placed on nothing.
 The files of the copy's other titles stay as they are.
@@ -77,6 +80,7 @@ Every file of the record is paired with the row's corrections at once (`correcti
 
 An undo (rule 13) takes the file's correction off the row, and with it, for a correction of scope `Title`, every correction of that act: scope `Title`, the same user and the same time (decision 3).
 Each of their files is placed as its correction's `was`, and `was_title` comes back among the titles.
+Files put back on or beside a show with a translation in force are read again together as that show's files, since their `was` does not say how their names were read and the translation may have changed since (`an_undo_reads_the_files_put_back_on_a_show_in_its_translation`).
 The row is removed with its last correction.
 
 The record afterwards is the record with those placements.

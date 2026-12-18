@@ -144,6 +144,14 @@ pub enum FileNumbering {
     NotInTmdb,
 }
 
+impl FileNumbering {
+    /// Whether the file's episodes are the ones its name gives, as a stored file says by leaving
+    /// the field out.
+    pub fn is_as_named(&self) -> bool {
+        *self == FileNumbering::AsNamed
+    }
+}
+
 /// Whether Cinemeta's `show` has as many episodes in each season as TMDB, whose seasons `tmdb`
 /// gives as `(season, episodes)`. Specials are left out, and so is a season with no episode yet.
 pub fn same_counts(show: &CinemetaShow, tmdb: &[(u32, u32)]) -> bool {
@@ -349,7 +357,8 @@ impl Numbering {
     }
 }
 
-/// The episodes of a show's files, read in one numbering for the whole release ([`read`]).
+/// The episodes of a show's files, read in one numbering for all of them ([`read`]), or of the
+/// name groups of a release's files read apart ([`read_by_name_group`]).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Reading {
     files: Vec<FileReading>,
@@ -438,7 +447,50 @@ pub fn read(
     Reading { files }
 }
 
+/// Reads `videos`, the files of one show in the release `info`, as [`read`] does, but each part of
+/// them in a name group of its own ([`crate::placing::name_groups`]) apart from the rest: another
+/// title's file, or one whose name gives no title, does not choose the numbering of the show's
+/// titled files, nor they its. A file in no group is read with the others in none. With no
+/// translation every file is read on its own anyway, so this is [`read`].
+pub(crate) fn read_by_name_group(
+    info: &TorrentInfo,
+    videos: &[&TorrentFile],
+    numbering: Option<&Numbering>,
+    searched: Option<Ep>,
+) -> Reading {
+    if numbering.is_none() {
+        return read(info, videos, None, searched);
+    }
+    let groups = crate::placing::name_groups(info);
+    let group_of = |file: &TorrentFile| {
+        groups
+            .iter()
+            .position(|group| group.iter().any(|&i| info.files[i].path == file.path))
+    };
+    let mut parts: Vec<(Option<usize>, Vec<&TorrentFile>)> = Vec::new();
+    for &file in videos {
+        let group = group_of(file);
+        match parts.iter_mut().find(|(g, _)| *g == group) {
+            Some((_, part)) => part.push(file),
+            None => parts.push((group, vec![file])),
+        }
+    }
+    let readings = parts
+        .into_iter()
+        .map(|(_, part)| read(info, &part, numbering, searched))
+        .collect();
+    Reading::joined(readings, videos)
+}
+
 impl Reading {
+    /// One reading of the files the `parts` read apart, in the order of `listing`: a release whose
+    /// names point to several titles, each group read in a numbering of its own.
+    fn joined(parts: Vec<Reading>, listing: &[&TorrentFile]) -> Reading {
+        let mut files: Vec<FileReading> = parts.into_iter().flat_map(|r| r.files).collect();
+        files.sort_by_key(|f| listing.iter().position(|l| l.path == f.path));
+        Reading { files }
+    }
+
     /// The TMDB episodes of the file at `path`, in its name's order: none for a file that names
     /// none TMDB lists, or that was not read.
     pub fn episodes_of(&self, path: &str) -> &[Ep] {

@@ -4,6 +4,7 @@
 //! a debrid service's listing, and answers what the fetch and the check ask of a release's
 //! corrections.
 
+use crate::numbering::FileNumbering;
 use crate::rd_client::{TorrentFile, TorrentInfo};
 use crate::scraper::MediaKind;
 use crate::store::AcquireRequest;
@@ -28,6 +29,11 @@ pub struct Correction {
     pub bytes: u64,
     /// The placement the file gets, so placing it again computes nothing.
     pub to: Placement,
+    /// How the file's name was read for `to` when a whole show was corrected and its name gave the
+    /// episodes (`numbering::read`). A file given its episodes or film by a person is as named, as
+    /// is a row written before translations.
+    #[serde(default, skip_serializing_if = "FileNumbering::is_as_named")]
+    pub numbering: FileNumbering,
     /// The title `to` names or sits beside, read from TMDB when the correction was made (rule 4).
     pub title: Option<HeldTitle>,
     /// What DMM showed the file as before it was first corrected (decision 4).
@@ -205,6 +211,7 @@ pub(crate) mod fixtures {
             path: path.to_string(),
             bytes,
             to,
+            numbering: FileNumbering::AsNamed,
             title: None,
             was,
             was_title: None,
@@ -560,6 +567,27 @@ mod tests {
             serde_json::from_str::<Correction>(&json).unwrap(),
             c,
             "{json}"
+        );
+    }
+
+    /// A correction stored before a whole-show correction kept how it read a name reads as named,
+    /// and one that read a name as named is stored without the field. One read in the show's
+    /// translation keeps how.
+    #[test]
+    fn a_correction_without_the_numbering_reads_as_named() {
+        let named = correction("S02E05.mkv", GB, film_of(1), episodes_of(1396, &[(2, 5)]));
+        let mut json: serde_json::Value = serde_json::to_value(&named).unwrap();
+        assert!(json.get("numbering").is_none(), "{json}");
+        json.as_object_mut().unwrap().remove("numbering");
+        assert_eq!(serde_json::from_value::<Correction>(json).unwrap(), named);
+        let translated = Correction {
+            numbering: FileNumbering::Translated,
+            ..named
+        };
+        let json = serde_json::to_string(&translated).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Correction>(&json).unwrap(),
+            translated
         );
     }
 }

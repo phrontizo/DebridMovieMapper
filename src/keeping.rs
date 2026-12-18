@@ -10,6 +10,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::acquire::FEATURE_MIN_BYTES;
 use crate::corrections::{by_listed_path, AllCorrections, Correction};
+use crate::numbering::FileNumbering;
 use crate::placing::names_the_film;
 use crate::scraper::MediaKind;
 use crate::store::ListSnapshot;
@@ -194,10 +195,44 @@ pub fn list_rule_removals(
 /// release's corrections) is not one DMM could not place, wherever they placed it, so a corrected
 /// copy takes part in the removals like any other (rule 19 of the re-match design). With no
 /// corrections, as for a release whose row does not decode, every file counts (ruling 9).
+///
+/// A torrent that holds a file whose name gives only episodes TMDB does not list
+/// ([`FileNumbering::NotInTmdb`]) is protected too, however it arrived, while it places no episode
+/// of that file's show (rule 12 of `docs/superpowers/specs/2026-12-16-episode-numbering-design.md`
+/// and ruling 21): such a file fills no slot, so a copy left with no episode would otherwise be
+/// judged by nothing. A copy DMM fetched that places episodes of the show is weighed on them like
+/// any other; one added directly keeps rule 31, since such a file is one DMM could not place.
 pub fn protected(rec: &TorrentRecord, corrections: &[Correction]) -> bool {
     (rec.origin == Origin::AddedDirectly
         && rec.holds_unplaced_file(&placed_by_a_person(rec, corrections)))
         || is_unsplit_set(rec, corrections)
+        || holds_a_file_tmdb_lacks(rec)
+}
+
+/// Whether a file of the record has a name that gives only episodes TMDB does not list, beside a
+/// show the record places no episode of (ruling 21). A copy that places episodes of the show is
+/// weighed on them like any other.
+fn holds_a_file_tmdb_lacks(rec: &TorrentRecord) -> bool {
+    let Files::Read(files) = &rec.files else {
+        return false;
+    };
+    let places_episodes_of = |show: Option<u64>| {
+        files.iter().any(|f| match f.placement {
+            Placement::Episodes { tmdb_id, .. } => show.is_none_or(|id| id == tmdb_id),
+            Placement::Nothing { .. } | Placement::Film { .. } => false,
+        })
+    };
+    files
+        .iter()
+        .filter(|f| f.numbering == FileNumbering::NotInTmdb)
+        .any(|f| {
+            let show = match f.placement {
+                Placement::Nothing { beside } => beside.map(|t| t.tmdb_id),
+                Placement::Episodes { tmdb_id, .. } => Some(tmdb_id),
+                Placement::Film { .. } => None,
+            };
+            !places_episodes_of(show)
+        })
 }
 
 /// The paths of the record's files a person placed: those its release's `corrections` name,
@@ -1162,6 +1197,81 @@ mod tests {
             vec![skyfall_file(), home_video()]
         )));
         assert!(!protected(&fetched(&bb, vec![bb.clone()], pack_files())));
+    }
+
+    /// A file of Money Heist whose name gives an episode TMDB does not list: Netflix's cut.
+    fn netflix_cut() -> crate::torrents::FileRecord {
+        crate::torrents::FileRecord {
+            numbering: crate::numbering::FileNumbering::NotInTmdb,
+            ..crate::torrents::fixtures::beside(
+                "MH/S01E05.mkv",
+                GB,
+                crate::scraper::MediaKind::Series,
+                71446,
+            )
+        }
+    }
+
+    /// A file of Money Heist's Part 5, placed on TMDB's S03E01.
+    fn part_5() -> crate::torrents::FileRecord {
+        crate::torrents::FileRecord {
+            numbering: crate::numbering::FileNumbering::Translated,
+            ..crate::torrents::fixtures::episode_file("MH/S05E01.mkv", GB, 71446, &[(3, 1)])
+        }
+    }
+
+    /// Rule 12 of the episode numbering design and ruling 21: a torrent holding a file whose name
+    /// gives only episodes TMDB does not list is protected while it places no episode of that
+    /// show, however it arrived, so that neither dedup nor an upgrade's prune removes a copy left
+    /// with no episode. Another show's episodes in the torrent do not count.
+    #[test]
+    fn a_torrent_holding_only_files_tmdb_has_no_episode_for_is_protected() {
+        let heist = show(71446, "Money Heist", "2017");
+        let bb = show(BREAKING_BAD, "Breaking Bad", "2008");
+        assert!(protected(&fetched(
+            &heist,
+            vec![heist.clone()],
+            vec![netflix_cut()]
+        )));
+        assert!(protected(&fetched(
+            &heist,
+            vec![heist.clone(), bb],
+            vec![
+                netflix_cut(),
+                crate::torrents::fixtures::episode_file(
+                    "BB/S01E01.mkv",
+                    GB,
+                    BREAKING_BAD,
+                    &[(1, 1)]
+                ),
+            ]
+        )));
+    }
+
+    /// Ruling 21: a torrent that places episodes of the show is weighed on them like any other
+    /// copy, whatever files of that show TMDB has no episode for it also holds. One added directly
+    /// is still protected by rule 31, as it holds a file DMM could not place.
+    #[test]
+    fn a_torrent_placing_episodes_of_the_show_is_weighed_on_them() {
+        let heist = show(71446, "Money Heist", "2017");
+        assert!(!protected(&fetched(
+            &heist,
+            vec![heist.clone()],
+            vec![netflix_cut(), part_5()]
+        )));
+        assert!(!protected(&fetched(
+            &heist,
+            vec![heist.clone()],
+            vec![part_5()]
+        )));
+        assert!(protected(&added_directly(
+            vec![heist.clone()],
+            vec![netflix_cut(), part_5()]
+        )));
+        assert!(!protected(&added_directly(
+            vec![heist.clone()],
+            vec![part_5()]
+        )));
     }
 
     /// Ruling 14: whether DMM fetched a torrent is read from `origin` alone. A pack added directly

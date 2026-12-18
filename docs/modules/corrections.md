@@ -9,6 +9,8 @@ The store keeps a release's corrections in its `corrections` table, as a JSON li
 
 A `Correction` names its file by the path it had when the correction was made and by its size (rule 3).
 `to` is the `Placement` the file gets, so placing it again computes nothing, and `title` is the `HeldTitle` that placement names or sits beside, read from TMDB when the correction was made (rule 4).
+`numbering` says how the file's name was read for `to` when a whole show's correction read it in the show's translation (`numbering::FileNumbering`); a file a person gave its episodes, film or nothing is as named, and a row stored without the field reads so (`a_correction_without_the_numbering_reads_as_named`).
+The placing gives a corrected file this numbering with its placement, so the tree serves it as the reading said.
 `was` and `was_title` are what DMM showed the file as before it was first corrected, and `origin` and `fetched_for` are how the torrent had arrived and what it was fetched for then, so removing the correction goes back to DMM's own reading.
 `by` is the id of the user who made it, `by_name` their name then, and `at` when.
 `scope` is `File` for a correction of one file, and `Title` for one of the corrections a correction to a whole title makes, one per file, all with the same user and time.

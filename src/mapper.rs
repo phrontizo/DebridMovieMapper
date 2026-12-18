@@ -195,6 +195,137 @@ mod tests {
         args
     }
 
+    /// Rule 7 of the episode numbering design: every place where a release's file names become
+    /// episodes goes through `numbering::read`, so that a check and a placing read one release in
+    /// one numbering. The scan reads the code under `src/` outside `vfs.rs`, `numbering.rs` and
+    /// the items marked `#[cfg(test)]`, and fails on a call of a reading that bypasses it. The
+    /// title check alone reads a name's own codes, to match the number the name gives, and fills
+    /// no slot.
+    #[test]
+    fn every_reading_of_file_names_goes_through_numbering() {
+        const READINGS: [&str; 2] = ["show_episode_files(", "codeless_episode("];
+        const ALLOWED: [(&str, &str); 1] = [("src/acquire.rs", "title_check")];
+        let root = env!("CARGO_MANIFEST_DIR");
+        let mut dirs = vec![std::path::Path::new(root).join("src")];
+        let (mut files, mut allowed, mut found) = (0, 0, Vec::new());
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                let file = path.strip_prefix(root).unwrap().display().to_string();
+                if path.extension().is_none_or(|e| e != "rs")
+                    || file == "src/vfs.rs"
+                    || file == "src/numbering.rs"
+                {
+                    continue;
+                }
+                files += 1;
+                let code = without_test_items(&std::fs::read_to_string(&path).unwrap());
+                for reading in READINGS {
+                    for (at, _) in code.match_indices(reading) {
+                        let before = code[..at].chars().next_back();
+                        let line_start = code[..at].rfind('\n').map_or(0, |i| i + 1);
+                        if before.is_some_and(|c| c.is_alphanumeric() || c == '_')
+                            || code[line_start..at].contains("//")
+                        {
+                            continue;
+                        }
+                        let caller = enclosing_fn(&code[..at]);
+                        if ALLOWED.contains(&(file.as_str(), caller)) {
+                            allowed += 1;
+                        } else {
+                            found.push(format!("{file}: {caller} calls {reading}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(files > 50, "the scan should find the sources: {files}");
+        assert!(
+            allowed > 0,
+            "the scan should find the title check's reading"
+        );
+        assert!(
+            found.is_empty(),
+            "read these names through numbering::read:\n{}",
+            found.join("\n")
+        );
+    }
+
+    /// The name of the last `fn` that `code` declares.
+    fn enclosing_fn(code: &str) -> &str {
+        code.rmatch_indices("fn ")
+            .find(|(at, _)| {
+                code[..*at]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !c.is_alphanumeric() && c != '_')
+            })
+            .map(|(at, _)| {
+                let name = &code[at + 3..];
+                let end = name
+                    .find(|c: char| !c.is_alphanumeric() && c != '_')
+                    .unwrap_or(name.len());
+                &name[..end]
+            })
+            .unwrap_or_default()
+    }
+
+    /// `src` without the items marked `#[cfg(test)]`: each from its attribute to the `;` or the
+    /// closing brace that ends it. String, raw string and character literals and line comments are
+    /// stepped over, so a brace in one does not count.
+    fn without_test_items(src: &str) -> String {
+        const MARK: &str = "#[cfg(test)]";
+        let bytes = src.as_bytes();
+        let mut out = String::new();
+        let mut rest = 0;
+        while let Some(found) = src[rest..].find(MARK) {
+            let start = rest + found;
+            out.push_str(&src[rest..start]);
+            let mut i = start + MARK.len();
+            let mut depth = 0;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                        i += src[i..].find('\n').unwrap_or(src.len() - i);
+                    }
+                    b'r' if bytes.get(i + 1) == Some(&b'#') && bytes.get(i + 2) == Some(&b'"') => {
+                        i += 3 + src[i + 3..].find("\"#").unwrap() + 1;
+                    }
+                    b'"' => {
+                        i += 1;
+                        while bytes[i] != b'"' {
+                            i += if bytes[i] == b'\\' { 2 } else { 1 };
+                        }
+                    }
+                    b'\'' if bytes.get(i + 1) == Some(&b'\\') => {
+                        i += 2;
+                        while bytes[i] != b'\'' {
+                            i += 1;
+                        }
+                    }
+                    b'\'' if bytes.get(i + 2) == Some(&b'\'') => i += 2,
+                    b';' if depth == 0 => break,
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            rest = (i + 1).min(src.len());
+        }
+        out.push_str(&src[rest..]);
+        out
+    }
+
     /// Whether a logging macro's argument puts a whole info hash in the line: a format string
     /// with a placeholder named after a hash, or an expression that mentions a hash and does not
     /// cut it with `short_hash`.

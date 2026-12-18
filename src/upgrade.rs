@@ -656,35 +656,58 @@ fn episode_quality(
 
 /// Each episode of the show `title` that the staged torrent `info` supplies, at the quality
 /// [`episode_quality`] will read it at once the scan has placed the torrent: the record the scan
-/// writes for a torrent DMM fetched for the show places each file on its episodes
-/// ([`crate::schema_v10::place_by_v9_reading`], rule 12), every such file at the recorded release
+/// writes for a torrent DMM fetched for the show places each file on its episodes, read in one
+/// numbering for each name group, as the check reads them, under the show's translation
+/// `numbering` for the episode `searched` it was fetched for
+/// ([`crate::schema_v10::show_placements`], rule 12), every such file at the recorded release
 /// `quality` (`Store::place_unread`), and the episode is read at its file as
 /// [`crate::tasks::episode_copy_files`] picks it, the largest placed on it. That is the scan's
 /// record for a torrent whose file names make one name group ([`crate::placing::name_groups`]), as
 /// a season pack's do. The scan places a torrent whose names make two by a TMDB search for the
 /// other group, and leaves out of the show a group TMDB does not match to it. A file the release's
 /// `corrections` place is placed as its correction says, whatever its name gives (rule 6 of the
-/// re-match design, ruling 8), as [`crate::acquire::episode_files_as_corrected`] maps it.
+/// re-match design, ruling 8), as [`crate::acquire::episode_files_as_corrected`] maps it, and takes
+/// no part in choosing the numbering of the others.
 fn staged_episode_quality(
     info: &crate::rd_client::TorrentInfo,
     title: crate::torrents::HeldTitle,
     quality: &QualitySummary,
     corrections: &[crate::corrections::Correction],
+    numbering: Option<&crate::numbering::Numbering>,
+    searched: Option<crate::numbering::Ep>,
 ) -> std::collections::BTreeMap<(u32, u32), QualitySummary> {
+    use crate::torrents::{FileRecord, Placement};
     let tmdb_id = title.tmdb_id;
     let corrected = crate::corrections::by_listed_path(corrections, info);
-    let files = crate::schema_v10::place_by_v9_reading(info, &title, Some(quality))
-        .into_iter()
-        .map(|file| match corrected.get(&file.path) {
-            Some(c) => crate::torrents::FileRecord {
-                quality: match &c.to {
-                    crate::torrents::Placement::Nothing { .. } => None,
+    let videos = crate::vfs::emittable_video_files(info);
+    let uncorrected: Vec<&crate::rd_client::TorrentFile> = videos
+        .iter()
+        .copied()
+        .filter(|f| !corrected.contains_key(&f.path))
+        .collect();
+    let mut by_name =
+        crate::schema_v10::show_placements(info, &uncorrected, tmdb_id, numbering, searched)
+            .into_iter();
+    let files = videos
+        .iter()
+        .map(|f| {
+            let (placement, numbering) = match corrected.get(&f.path) {
+                Some(c) => (c.to.clone(), c.numbering),
+                None => by_name.next().unwrap_or((
+                    Placement::Nothing { beside: None },
+                    crate::numbering::FileNumbering::AsNamed,
+                )),
+            };
+            FileRecord {
+                path: f.path.clone(),
+                bytes: f.bytes,
+                quality: match placement {
+                    Placement::Nothing { .. } => None,
                     _ => Some(quality.clone()),
                 },
-                placement: c.to.clone(),
-                ..file
-            },
-            None => file,
+                placement,
+                numbering,
+            }
         })
         .collect();
     let placed = TorrentRecord {
@@ -968,6 +991,12 @@ struct StagedCandidate<'a> {
     torrent_id: &'a str,
     fresh: &'a crate::rd_client::TorrentInfo,
     corrections: &'a [crate::corrections::Correction],
+    /// The show's translation, which the site read once and read the release's episodes in, and
+    /// the TMDB episode the release was searched for: the title check looks for the number the
+    /// release's numbering gives the episode checked ([`crate::acquire::number_as_named`]). `None`
+    /// for a film and for a show numbered alike.
+    numbering: Option<&'a crate::numbering::Numbering>,
+    searched: Option<crate::numbering::Ep>,
 }
 
 /// The corrections of the release `hash`, read before a staging site adds it, so the files it
@@ -1106,6 +1135,8 @@ async fn check_file(
         hash,
         fresh,
         corrections,
+        numbering,
+        searched,
         ..
     } = *staged;
     // A file the release's corrections place on the title and episode checked passes the title
@@ -1122,6 +1153,14 @@ async fn check_file(
     let check = if corrected {
         TitleCheck::Match
     } else {
+        let (season, episode) = crate::acquire::number_as_named(
+            fresh,
+            corrections,
+            path,
+            (season, episode),
+            numbering,
+            searched,
+        );
         app.engine
             .validate_title(
                 path,
@@ -1569,7 +1608,8 @@ struct ReplacedPrune {
 ///   read, rule 42), or a kept title while its files are unread. A set, or a pack that also holds
 ///   another show, therefore stays while another kept title needs it;
 /// - it is protected ([`crate::keeping::protected`]: by rule 31, added directly with a file DMM
-///   could not place, or by ruling 23, a set DMM could not split);
+///   could not place, by ruling 23, a set DMM could not split, or holding a file whose name gives
+///   only episodes TMDB does not list while placing no episode of its show);
 /// - or it was added directly and its files are unread, unless a cached file list of it shows a
 ///   single feature-length video ([`crate::acquire::count_feature_videos`]), since the scan has not
 ///   yet said what it holds (rule 50): a list that shows more than one (a set the schema step
@@ -1706,7 +1746,7 @@ async fn prunable_after_swap(
                 // requests counts: the pick job swaps this copy in.
                 Some("a pick still open names it")
             } else if rec.is_some_and(|rec| crate::keeping::protected(rec, corrections.of(&lc))) {
-                Some("added directly with a file DMM could not place, or a set DMM could not split")
+                Some("added directly with a file DMM could not place, a set DMM could not split, or holding only files of a show TMDB has no episode for")
             } else if rec.is_some_and(|rec| {
                 rec.origin == Origin::AddedDirectly
                     && !rec.files_read()
@@ -2326,21 +2366,29 @@ type EpisodeFiles = Vec<(u32, u32, String)>;
 /// The file of what `req` searched in the release `info`, with the episodes its files supply, as a
 /// pick takes them: a film's file as a fetch chooses it (the file the release's `corrections`
 /// place on the film, else the file named after it), with no episodes; for a show, the file of the
-/// episode searched, with every episode its files supply as corrected. `Err` is the pick's reason
-/// for a release with no such file, or whose episodes span seasons (decision 8 of the releases
-/// plan).
+/// episode searched, with every episode its files supply as corrected, read under the show's
+/// translation `numbering` for a release searched for `searched`. `Err` is the pick's reason for a
+/// release with no such file, or whose episodes span seasons (decision 8 of the releases plan).
 fn pick_files(
     req: &crate::store::AcquireRequest,
     info: &crate::rd_client::TorrentInfo,
     corrections: &[crate::corrections::Correction],
+    numbering: Option<&crate::numbering::Numbering>,
+    searched: Option<crate::numbering::Ep>,
 ) -> Result<(String, EpisodeFiles), &'static str> {
     match req.kind {
         MediaKind::Movie => crate::corrections::checked_file(corrections, info, req)
-            .or_else(|| crate::acquire::named_target(info, req, corrections))
+            .or_else(|| crate::acquire::named_target(info, req, corrections, None))
             .map(|file| (file.path.clone(), Vec::new()))
             .ok_or(crate::picking::FILM_MISSING),
         MediaKind::Series => {
-            let eps = crate::acquire::episode_files_as_corrected(info, corrections, req.tmdb_id);
+            let eps = crate::acquire::episode_files_as_corrected(
+                info,
+                corrections,
+                req.tmdb_id,
+                numbering,
+                searched,
+            );
             let seasons: std::collections::BTreeSet<u32> = eps.iter().map(|(s, _, _)| *s).collect();
             if seasons.len() > 1 {
                 return Err(SEVERAL_SEASONS);
@@ -2353,6 +2401,17 @@ fn pick_files(
                 .ok_or("EpisodeMissing")?;
             Ok((path, eps))
         }
+    }
+}
+
+/// The translation in `numberings` of the show `req` names; `None` for a film.
+fn numbering_of<'a>(
+    numberings: &'a crate::numbering::Numberings,
+    req: &crate::store::AcquireRequest,
+) -> Option<&'a crate::numbering::Numbering> {
+    match req.kind {
+        MediaKind::Series => numberings.of(req.tmdb_id),
+        MediaKind::Movie => None,
     }
 }
 
@@ -2391,13 +2450,19 @@ pub(crate) async fn stage_pick(
     let StagedTorrent {
         torrent_id, fresh, ..
     } = stage_and_await_cached(app, &hash, selection).await?;
+    // The release is recorded fetched for `req`, which the scan reads its names against too.
+    let numberings = app.store.numberings();
+    let numbering = numbering_of(&numberings, req);
+    let searched = crate::acquire::searched_episode(req);
     let staged = StagedCandidate {
         hash: &hash,
         torrent_id: &torrent_id,
         fresh: &fresh,
         corrections: &corrections,
+        numbering,
+        searched,
     };
-    let (path, provides) = match pick_files(req, &fresh, &corrections) {
+    let (path, provides) = match pick_files(req, &fresh, &corrections, numbering, searched) {
         Ok(files) => files,
         Err(reason) => {
             discard_staged(app, &hash, &torrent_id).await;
@@ -2475,13 +2540,25 @@ pub(crate) async fn pick_in_the_account(
         .get_torrent_info(torrent_id)
         .await
         .map_err(|e| PickStaging::Deferred(format!("info failed: {e}")))?;
-    let (path, provides) = pick_files(req, &info, &corrections)
+    // The copy's names are read against the episode its record was fetched for, as the scan
+    // placed them, so the slots it fills are the episodes its files are placed on.
+    let numberings = app.store.numberings();
+    let numbering = numbering_of(&numberings, req);
+    let searched = app
+        .store
+        .get_torrent(hash.clone())
+        .await
+        .and_then(|rec| rec.fetched_for)
+        .and_then(|fetched| fetched.episode_of(req.tmdb_id));
+    let (path, provides) = pick_files(req, &info, &corrections, numbering, searched)
         .map_err(|reason| PickStaging::Failed(reason.into()))?;
     let staged = StagedCandidate {
         hash: &hash,
         torrent_id,
         fresh: &info,
         corrections: &corrections,
+        numbering,
+        searched,
     };
     let checked = check_file(
         &pass,
@@ -3378,6 +3455,8 @@ async fn stage_and_verify(
             torrent_id: &torrent_id,
             fresh: &fresh,
             corrections: &corrections,
+            numbering: None,
+            searched: None,
         },
         &selected_path,
         MediaKind::Movie,
@@ -4107,7 +4186,7 @@ async fn stage_and_await_cached(
                 videos.max_by_key(|f| f.bytes)
             } else {
                 crate::corrections::checked_file(corrections, &info, req)
-                    .or_else(|| crate::acquire::named_target(&info, req, corrections))
+                    .or_else(|| crate::acquire::named_target(&info, req, corrections, None))
             };
             match film {
                 Some(file) => (vec![file.id], Some(file.path.clone())),
@@ -4125,7 +4204,7 @@ async fn stage_and_await_cached(
         }
         FileSelection::FilmAsFetched { corrections, req } => {
             match crate::corrections::checked_file(corrections, &info, req)
-                .or_else(|| crate::acquire::named_target(&info, req, corrections))
+                .or_else(|| crate::acquire::named_target(&info, req, corrections, None))
             {
                 Some(file) => (vec![file.id], Some(file.path.clone())),
                 None => {
@@ -4178,8 +4257,9 @@ async fn stage_and_await_cached(
 /// On success records the torrent as fetched for the episode ([`record_staged`]: `Verified`,
 /// `Fetched`) and returns `(hash, torrent_id, file_path)`. On any failure the staged torrent is cleaned up and the
 /// current release is left untouched (non-destructive). Episodes are read as acquisition reads them
-/// ([`crate::acquire::episode_files_as_corrected`]: the release's corrections first, then
-/// [`crate::vfs::show_episode_files`]), so a single-file release that names its episode by an
+/// ([`crate::acquire::episode_files_as_corrected`]: the release's corrections first, then the
+/// names, read in the numbering of the search for the target episode), so a single-file release
+/// that names its episode by an
 /// absolute number and no code (`[Group] Show - 05 (1080p).mkv`) is a single. A candidate that is
 /// no single for ANY episode — its files carry more than one distinct episode, or none that maps to
 /// one — is added to `not_singles` ([`EpisodeTick::not_singles`]): it is rejected here for every
@@ -4197,7 +4277,18 @@ async fn stage_episode_candidate(
     let StagedTorrent {
         torrent_id, fresh, ..
     } = stage_and_await_cached(app, &hash, FileSelection::AllVideos).await?;
-    let eps = crate::acquire::episode_files_as_corrected(&fresh, &corrections, tmdb_id);
+    // The release was found by a search for the target episode, and its names are read in the
+    // numbering that search gives them, here and by the scan once it is recorded so.
+    let numberings = app.store.numberings();
+    let numbering = numberings.of(tmdb_id);
+    let searched = Some((season, episode));
+    let eps = crate::acquire::episode_files_as_corrected(
+        &fresh,
+        &corrections,
+        tmdb_id,
+        numbering,
+        searched,
+    );
     // Adopt a per-episode release ONLY when it is a TRUE singleton for the target (season, episode):
     // every parsed episode file must be exactly that episode. A multi-episode (or multi-season) pack
     // is left to the consolidation / pack-correction paths — adopting it here would record it with
@@ -4245,6 +4336,8 @@ async fn stage_episode_candidate(
             torrent_id: &torrent_id,
             fresh: &fresh,
             corrections: &corrections,
+            numbering,
+            searched,
         },
         &file_path,
         MediaKind::Series,
@@ -4254,12 +4347,18 @@ async fn stage_episode_candidate(
     )
     .await
     .map_err(StagedReject::into_skip)?;
+    // A show with a translation records the episode searched, which the scan reads the names
+    // against: another episode's number could read them in another numbering.
+    let request = match numbering {
+        Some(_) => probe_req.clone(),
+        None => base_req.clone(),
+    };
     record_staged(
         app,
         &hash,
         &torrent_id,
         TitleCopy {
-            request: base_req.clone(),
+            request,
             origin: Origin::Fetched,
             added_at: now_secs(),
             status: OwnedStatus::Verified,
@@ -4463,7 +4562,7 @@ struct EpisodeTick {
     adopted: Vec<(String, String)>,
     /// Lowercased infohashes that staged this tick as a torrent that is no single for ANY episode:
     /// its files carry more than one distinct episode, or none that maps to one
-    /// ([`crate::vfs::show_episode_files`]: a multi-file pack of absolutely numbered
+    /// ([`crate::acquire::episode_files_as_corrected`]: a multi-file pack of absolutely numbered
     /// `Show - 05.mkv` files with no explicit season). A single-file absolute-numbered release is a
     /// single and is adopted. The per-episode path adopts only a TRUE singleton, so such a torrent
     /// is rejected for EVERY target episode: skip it for the rest of the tick instead of re-staging
@@ -4819,8 +4918,18 @@ async fn correct_over_ceiling_packs(
             };
             // Episodes as `observe` records them for the same torrent: the release's corrections
             // first, then the names, code-less pack files under an explicit season included
-            // ([`crate::acquire::episode_files_as_corrected`]).
-            let eps = crate::acquire::episode_files_as_corrected(&fresh, &corrections, tmdb_id);
+            // ([`crate::acquire::episode_files_as_corrected`]), in the numbering of the search for
+            // the season's first episode that found the pack.
+            let numberings = app.store.numberings();
+            let numbering = numberings.of(tmdb_id);
+            let searched = Some((season, 1));
+            let eps = crate::acquire::episode_files_as_corrected(
+                &fresh,
+                &corrections,
+                tmdb_id,
+                numbering,
+                searched,
+            );
             if eps.iter().any(|(s, _, _)| *s != season) {
                 discard_staged(app, &cand.info_hash, &torrent_id).await;
                 continue; // multi-season pack; not a clean single-season replacement
@@ -4846,6 +4955,8 @@ async fn correct_over_ceiling_packs(
                     torrent_id: &torrent_id,
                     fresh: &fresh,
                     corrections: &corrections,
+                    numbering,
+                    searched,
                 },
                 rpath,
                 MediaKind::Series,
@@ -4874,10 +4985,15 @@ async fn correct_over_ceiling_packs(
                 // title instead, and the per-episode path moves on to the next episode).
                 Err(StagedReject::ProbeDeferred) => continue,
             }
-            let base_req = crate::store::AcquireRequest {
+            let mut base_req = crate::store::AcquireRequest {
                 imdb_id: imdb_id.to_string(),
                 ..rec.request.clone()
             };
+            // A show with a translation records the episode searched, which the scan reads the
+            // pack's names against, as it was read here.
+            if numbering.is_some() {
+                (base_req.season, base_req.episode) = (Some(season), Some(1));
+            }
             // `provides` is every episode the replacement holds (it is single-season, checked
             // above), extras included: `provides` never moves a slot, and leaving an extra out would
             // make `monitor_episodes` treat it as unowned and acquire a duplicate single.
@@ -5973,7 +6089,18 @@ async fn consolidate_show_seasons(
             // (season, episode, path) of each selected video, as `observe` records them for the
             // same torrent: the release's corrections first, then the names, code-less pack files
             // under an explicit season included ([`crate::acquire::episode_files_as_corrected`]).
-            let eps = crate::acquire::episode_files_as_corrected(&fresh, &corrections, tmdb_id);
+            // In the numbering of the search for the season's first episode that found the pack,
+            // the episode its record names.
+            let numberings = app.store.numberings();
+            let numbering = numberings.of(tmdb_id);
+            let searched = Some((season, 1));
+            let eps = crate::acquire::episode_files_as_corrected(
+                &fresh,
+                &corrections,
+                tmdb_id,
+                numbering,
+                searched,
+            );
             // Consolidation adopts a single-season pack only. A multi-season ("complete series") pack
             // would leave its other seasons recorded-as-owned but un-repointed/un-pruned — reject it
             // so provides/selection/prune stay consistent for the target season.
@@ -6032,11 +6159,17 @@ async fn consolidate_show_seasons(
                         .unwrap_or_else(QualitySummary::unknown);
                     (*e, served)
                 });
-            let read_files =
-                staged_episode_quality(&fresh, title, &input.pack_quality, &corrections)
-                    .into_iter()
-                    .filter(|((s, _), _)| *s == season)
-                    .map(|((_, e), served)| (e, served));
+            let read_files = staged_episode_quality(
+                &fresh,
+                title,
+                &input.pack_quality,
+                &corrections,
+                numbering,
+                searched,
+            )
+            .into_iter()
+            .filter(|((s, _), _)| *s == season)
+            .map(|((_, e), served)| (e, served));
             let file_regresses = slot_files.chain(read_files).any(|(e, served)| {
                 let owned_episode: Vec<(u32, QualitySummary)> = season_owned_q
                     .iter()
@@ -6075,6 +6208,8 @@ async fn consolidate_show_seasons(
                     torrent_id: &torrent_id,
                     fresh: &fresh,
                     corrections: &corrections,
+                    numbering,
+                    searched,
                 },
                 path,
                 MediaKind::Series,
@@ -9827,6 +9962,7 @@ mod tests {
                     tmdb_id: rec.request.tmdb_id,
                 },
                 quality: rec.quality.clone(),
+                numbering: Default::default(),
             }]),
             ..crate::torrents::TorrentRecord::single_title(rec)
         }
@@ -14911,6 +15047,45 @@ mod tests {
             assert_eq!(scraper.call_count(), usize::from(!split), "split={split}");
             assert_eq!(h.added.lock().unwrap().is_empty(), split, "split={split}");
         }
+    }
+
+    /// Under a translation, the pack that corrects another is recorded for the season's first
+    /// episode, which it was searched and read for, not for the episode the old pack's record names.
+    #[tokio::test]
+    async fn a_corrected_pack_under_a_translation_records_the_episode_searched() {
+        let mut h = show_harness_pack_2160_with_1080_candidate().await;
+        h.set_allow_downgrade(true);
+        let row = crate::numbering::fixtures::row_in_force("tt9", season_one_at_the_search(false));
+        h.app.store.put_numbering(h.tmdb, row).await.unwrap();
+        let mut old = h.app.store.get_owned(h.pack_hash.clone()).await.unwrap();
+        old.request.episode = Some(2);
+        h.app
+            .store
+            .put_owned(h.pack_hash.clone(), old.clone())
+            .await
+            .unwrap();
+        let owned = vec![(h.pack_hash.clone(), old)];
+        let corrected = correct_over_ceiling_packs(
+            &UpgradePass::new(&h.app),
+            h.tmdb,
+            &owned,
+            &h.group_hashes,
+            "tt9",
+            Duration::from_secs(0),
+            &mut Vec::new(),
+        )
+        .await;
+        assert_eq!(corrected, PackCorrection::Done);
+        let rec = h
+            .app
+            .store
+            .get_owned("hpack1080".into())
+            .await
+            .expect("the pack is recorded");
+        assert_eq!(
+            (rec.request.season, rec.request.episode),
+            (Some(1), Some(1))
+        );
     }
 
     #[tokio::test]
@@ -26818,5 +26993,304 @@ mod tests {
             "{:?}",
             deleted.lock().unwrap()
         );
+    }
+
+    /// Puts Money Heist's translation in force for the show [`SHOW_TMDB`], whose IMDb id is `tt9`.
+    async fn translate_like_money_heist(store: &Store) {
+        let row = crate::numbering::fixtures::row_in_force(
+            "tt9",
+            crate::numbering::fixtures::money_heist(),
+        );
+        store.put_numbering(SHOW_TMDB, row).await.unwrap();
+    }
+
+    /// Matches every title and records the season and episode each check asked for.
+    #[derive(Default)]
+    struct AskedValidator(std::sync::Mutex<Vec<(Option<u32>, Option<u32>)>>);
+    #[async_trait]
+    impl crate::acquire::TitleValidator for AskedValidator {
+        async fn validate(
+            &self,
+            _f: &str,
+            _n: &str,
+            _t: u64,
+            _k: MediaKind,
+            season: Option<u32>,
+            episode: Option<u32>,
+        ) -> TitleCheck {
+            self.0.lock().unwrap().push((season, episode));
+            TitleCheck::Match
+        }
+    }
+
+    /// An app whose debrid service lists `listing` and adds any release as `tid`, holding `files`,
+    /// with the search offering `candidates` and `validator` checking titles.
+    fn translated_app(
+        store: &Store,
+        listing: Vec<Torrent>,
+        tid: &str,
+        hash: &str,
+        files: &[&str],
+        candidates: Vec<RawCandidate>,
+        validator: Arc<AskedValidator>,
+    ) -> AppState {
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            torrents: listing,
+            add_magnet: Some(AddMagnetResponse {
+                id: tid.into(),
+                uri: String::new(),
+            }),
+            torrent_info: Some(TorrentInfo {
+                id: tid.into(),
+                hash: hash.into(),
+                status: "downloaded".into(),
+                files: files
+                    .iter()
+                    .enumerate()
+                    .map(|(id, path)| TorrentFile {
+                        id: id as u32,
+                        path: (*path).into(),
+                        bytes: 2_000_000_000,
+                        selected: 1,
+                    })
+                    .collect(),
+                links: (0..files.len())
+                    .map(|i| format!("https://cdn/f{i}"))
+                    .collect(),
+                ..Default::default()
+            }),
+            resolved_url: Some("https://cdn/f0".into()),
+            ..Default::default()
+        });
+        let scraper = Arc::new(MockScraper {
+            candidates,
+            ..Default::default()
+        });
+        app_with_validator(
+            scraper,
+            provider,
+            store.clone(),
+            passing_prober(),
+            validator,
+        )
+    }
+
+    /// Rule 8 of the numbering design: a single found by a search for TMDB's S03E09 under the
+    /// search's number is read in the search's numbering, checked under the number its name gives,
+    /// and recorded for the episode searched.
+    #[tokio::test]
+    async fn an_episode_staged_under_the_searchs_number_is_checked_and_recorded() {
+        const FILE: &str = "S.S05E09.1080p.WEB-DL.mkv";
+        let store = mem_store().await;
+        translate_like_money_heist(&store).await;
+        let validator = Arc::new(AskedValidator::default());
+        let app = translated_app(
+            &store,
+            Vec::new(),
+            "tep",
+            "hep",
+            &[FILE],
+            Vec::new(),
+            validator.clone(),
+        );
+        let cand = RawCandidate {
+            name: "Torrentio\n1080p".into(),
+            description: "S.S05E09.1080p.WEB-DL.x265\nRD+".into(),
+            info_hash: "hep".into(),
+            file_idx: Some(0),
+            file_name: Some(FILE.into()),
+        };
+        // The base request names another episode, as a show's request for its first missing
+        // episode can, so recording it again would name the wrong one.
+        let res = stage_episode_candidate(
+            &UpgradePass::new(&app),
+            SHOW_TMDB,
+            &ep_record(3, 1, q720_web()).request,
+            &release::parse(&cand),
+            (3, 9),
+            &mut std::collections::HashSet::new(),
+        )
+        .await;
+        assert_eq!(
+            res.unwrap(),
+            ("hep".to_string(), "tep".to_string(), FILE.to_string())
+        );
+        assert_eq!(
+            validator.0.lock().unwrap().clone(),
+            vec![(Some(5), Some(9))]
+        );
+        let rec = store.get_owned("hep".into()).await.unwrap();
+        assert_eq!(rec.provides, vec![(3, 9)]);
+        assert_eq!(
+            (rec.request.season, rec.request.episode),
+            (Some(3), Some(9)),
+            "the record names the episode searched, which the scan reads the names against"
+        );
+        assert!(
+            !store
+                .is_blacklisted(MediaKind::Series, SHOW_TMDB, "hep".into())
+                .await
+        );
+    }
+
+    /// Rule 8: a pack of the search's season 5 found for TMDB's season 3 consolidates that season,
+    /// its files slotted on TMDB's episodes.
+    #[tokio::test]
+    async fn a_pack_of_the_searchs_season_consolidates_tmdbs() {
+        const E1: &str = "S.S05/S.S05E01.1080p.BluRay.mkv";
+        const E2: &str = "S.S05/S.S05E02.1080p.BluRay.mkv";
+        let store = mem_store().await;
+        translate_like_money_heist(&store).await;
+        for (hash, e) in [("e1", 1), ("e2", 2)] {
+            store
+                .put_owned(hash.into(), ep_record(3, e, q1080_web()))
+                .await
+                .unwrap();
+            store
+                .put_selection(
+                    crate::store::episode_slot(SHOW_TMDB, 3, e),
+                    SelectionEntry {
+                        hash: hash.into(),
+                        file_path: format!("{hash}.mkv"),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let owned = vec![
+            ("e1".to_string(), ep_record(3, 1, q1080_web())),
+            ("e2".to_string(), ep_record(3, 2, q1080_web())),
+        ];
+        let pack = RawCandidate {
+            name: "Torrentio\n1080p".into(),
+            description: "S.2019.S05.1080p.BluRay.x265\nRD+".into(),
+            info_hash: "hpack".into(),
+            file_idx: None,
+            file_name: None,
+        };
+        let validator = Arc::new(AskedValidator::default());
+        let app = translated_app(
+            &store,
+            show_listing(),
+            "tpack",
+            "hpack",
+            &[E1, E2],
+            vec![pack],
+            validator.clone(),
+        );
+        let res = consolidate_show_seasons(
+            &UpgradePass::new(&app),
+            SHOW_TMDB,
+            &group_two(),
+            &copies_of(&app, &owned).await,
+            &[(3, 1), (3, 2)],
+            &[],
+            Duration::from_secs(300),
+        )
+        .await;
+        assert!(res.is_ok(), "{res:?}");
+        let rec = store
+            .get_owned("hpack".into())
+            .await
+            .expect("the pack is recorded");
+        assert_eq!(rec.provides, vec![(3, 1), (3, 2)]);
+        for (e, file) in [(1, E1), (2, E2)] {
+            let slot = store
+                .get_selection(crate::store::episode_slot(SHOW_TMDB, 3, e))
+                .await
+                .unwrap();
+            assert_eq!(
+                (slot.hash.as_str(), slot.file_path.as_str()),
+                ("hpack", file)
+            );
+        }
+        assert_eq!(
+            validator.0.lock().unwrap().clone(),
+            vec![(Some(5), Some(1))]
+        );
+    }
+
+    /// Rule 8: consolidation weighs a pack's files against the copies of the TMDB episodes its
+    /// names translate to, as the scan will place them.
+    #[test]
+    fn a_translated_pack_is_weighed_against_the_episodes_it_replaces() {
+        let info = TorrentInfo {
+            files: ["S.S05/S.S05E01.1080p.mkv", "S.S05/S.S05E02.1080p.mkv"]
+                .iter()
+                .zip(1u32..)
+                .map(|(path, id)| TorrentFile {
+                    id,
+                    path: (*path).into(),
+                    bytes: 2_000_000_000,
+                    selected: 1,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let title = crate::torrents::HeldTitle::from_request(&ep_record(3, 1, q1080_web()).request);
+        let numbering = crate::numbering::fixtures::money_heist();
+        let weighed = |numbering, searched| {
+            staged_episode_quality(
+                &info,
+                title.clone(),
+                &q1080_bluray(),
+                &[],
+                numbering,
+                searched,
+            )
+            .into_keys()
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            weighed(Some(&numbering), Some((3, 1))),
+            vec![(3, 1), (3, 2)]
+        );
+        assert_eq!(weighed(None, Some((3, 1))), vec![(5, 1), (5, 2)]);
+    }
+
+    /// A pack whose names make several groups is weighed on the episodes the check reads in it,
+    /// each group read apart: the file named by its code alone is TMDB's S03E02, though the
+    /// titled file's `S10E01`, which the search lacks, would read it as TMDB's S05E02.
+    #[test]
+    fn a_pack_of_several_name_groups_is_weighed_as_the_check_reads_it() {
+        let info = TorrentInfo {
+            filename: "Mixed.Pack".into(),
+            files: [
+                "Money.Heist.S10E01.1080p.mkv",
+                "Other.Show.S01E01.1080p.mkv",
+                "S05E02.1080p.mkv",
+            ]
+            .iter()
+            .zip(1u32..)
+            .map(|(path, id)| TorrentFile {
+                id,
+                path: (*path).into(),
+                bytes: 2_000_000_000,
+                selected: 1,
+            })
+            .collect(),
+            ..Default::default()
+        };
+        let title = crate::torrents::HeldTitle::from_request(&ep_record(3, 2, q1080_web()).request);
+        let numbering = crate::numbering::fixtures::money_heist();
+        let mut checked: Vec<(u32, u32)> =
+            crate::acquire::read_release(&info, &[], Some(&numbering), Some((3, 2)))
+                .episode_files()
+                .into_iter()
+                .map(|(s, e, _)| (s, e))
+                .collect();
+        checked.sort_unstable();
+        assert_eq!(checked, vec![(3, 2), (10, 1)]);
+        let weighed: Vec<(u32, u32)> = staged_episode_quality(
+            &info,
+            title,
+            &q1080_bluray(),
+            &[],
+            Some(&numbering),
+            Some((3, 2)),
+        )
+        .into_keys()
+        .collect();
+        assert_eq!(weighed, checked);
     }
 }

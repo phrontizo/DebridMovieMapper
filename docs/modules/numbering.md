@@ -8,7 +8,8 @@ The rules are 3 to 8 of `docs/superpowers/specs/2026-12-16-episode-numbering-des
 The module does no I/O.
 `renumber.rs` draws the translations and stores them (`renumber.md`).
 Every search asks by them (`scraper::NumberedScraper`), and the release list and a pick read releases' names by them (`release::holds_of`).
-Nothing in the service reads a release's files by them yet.
+Every place where a release's file names become episodes reads them through `read`: the placing (`schema_v10::show_placements`), the title check and `observe`'s slots (`acquire::read_release`), the upgrade's staging and pack checks, a pick's files and a correction to a whole show.
+The `mapper` test `every_reading_of_file_names_goes_through_numbering` fails on a call of `vfs`'s own readers outside `vfs.rs`, this module and the tests, the title check's aside.
 
 `NumberingRow` is what is stored of a show, and `Numberings` holds the translations in force, by a show's TMDB id (`of`) or IMDb id (`by_imdb`).
 A show with no translation in force is in neither.
@@ -68,6 +69,10 @@ The first of these that applies says whose numbers they are:
 5. Otherwise: the search's.
 
 In the search's numbering each number is translated.
+
+`read_by_name_group` reads a release whose names point to several titles one name group at a time (`placing::name_groups`) and joins the readings in the order of the files it was given.
+The check (`acquire::read_release`) and `schema_v10::show_placements`, which the placing, a correction and the upgrade's pack weighing use, both read through it, so they give each file the same episodes.
+With no translation it is `read`, since each file is then read on its own.
 
 Step 3 comes before step 4 because of complete sets.
 One of Money Heist fetched for S01E01, which the search has no counterpart of, holds seasons 4 and 5, which TMDB does not have.

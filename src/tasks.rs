@@ -106,7 +106,8 @@ fn give_new_copies_quality(
 /// quality preferences a new copy's quality is read under, the tick's TMDB circuit breaker
 /// (`tmdb_down`, which [`crate::placing::place_torrent`] reads and sets), the hashes DMM removed
 /// within the listing's lag ([`removed_since`]) and every release's corrections, by its lowercased
-/// hash, read once for the tick ([`Store::try_all_corrections`]).
+/// hash, read once for the tick ([`Store::try_all_corrections`]), and the shows' translations in
+/// force, also read once for the tick ([`Store::numberings`]).
 struct Placer<'a> {
     store: &'a Store,
     tmdb: &'a TmdbClient,
@@ -114,6 +115,7 @@ struct Placer<'a> {
     tmdb_down: &'a std::sync::atomic::AtomicBool,
     removed_lately: &'a std::collections::HashSet<String>,
     corrections: &'a crate::corrections::AllCorrections,
+    numberings: &'a crate::numbering::Numberings,
 }
 
 impl Placer<'_> {
@@ -180,6 +182,7 @@ async fn place_listed(
         request.as_ref(),
         &known,
         placer.corrections_of(&hash),
+        placer.numberings,
         placer.tmdb,
         placer.tmdb_down,
     )
@@ -1299,6 +1302,7 @@ async fn scan_tick(
     };
     let can_place = corrections.is_some();
     let no_corrections = crate::corrections::AllCorrections::default();
+    let numberings = store.numberings();
     let placer = Placer {
         store,
         tmdb: tmdb_client,
@@ -1306,6 +1310,7 @@ async fn scan_tick(
         tmdb_down: &tmdb_down,
         removed_lately: &removed_lately,
         corrections: corrections.as_ref().unwrap_or(&no_corrections),
+        numberings: &numberings,
     };
     let mut current_data: Vec<ShownTorrent> = Vec::new();
     // The torrents whose files are to be placed, each with its listing when the tick holds it.
@@ -7121,16 +7126,32 @@ mod tests {
         let nothing = nothing_placed();
 
         let first = info("t1", "First.Film.2010.1080p");
-        let placing =
-            crate::placing::place_torrent(&first, None, &nothing, &[], &tmdb, &down).await;
+        let placing = crate::placing::place_torrent(
+            &first,
+            None,
+            &nothing,
+            &[],
+            &Default::default(),
+            &tmdb,
+            &down,
+        )
+        .await;
         assert_eq!(placing, Placing::TmdbUnavailable);
         assert!(down.load(Ordering::Relaxed), "the breaker trips");
         let asked = server.requests().len();
         assert!(asked > 0, "the first torrent did ask TMDB");
 
         let second = info("t2", "Second.Film.2012.1080p");
-        let placing =
-            crate::placing::place_torrent(&second, None, &nothing, &[], &tmdb, &down).await;
+        let placing = crate::placing::place_torrent(
+            &second,
+            None,
+            &nothing,
+            &[],
+            &Default::default(),
+            &tmdb,
+            &down,
+        )
+        .await;
         assert_eq!(
             placing,
             Placing::TmdbUnavailable,
@@ -7138,9 +7159,16 @@ mod tests {
         );
 
         let fetched = info("t4", "Fourth.Film.2016.1080p");
-        let Placing::Done(placed) =
-            crate::placing::place_torrent(&fetched, Some(&fourth), &nothing, &[], &tmdb, &down)
-                .await
+        let Placing::Done(placed) = crate::placing::place_torrent(
+            &fetched,
+            Some(&fourth),
+            &nothing,
+            &[],
+            &Default::default(),
+            &tmdb,
+            &down,
+        )
+        .await
         else {
             panic!("a fetched torrent's checked file needs no TMDB");
         };
@@ -7191,8 +7219,16 @@ mod tests {
             ..Default::default()
         };
         let down = AtomicBool::new(true); // TMDB already found down this tick
-        let placing =
-            crate::placing::place_torrent(&info, None, &nothing_placed(), &[], &tmdb, &down).await;
+        let placing = crate::placing::place_torrent(
+            &info,
+            None,
+            &nothing_placed(),
+            &[],
+            &Default::default(),
+            &tmdb,
+            &down,
+        )
+        .await;
         assert_eq!(placing, Placing::TmdbUnavailable);
         assert!(server.requests().is_empty(), "TMDB was not asked");
         let shown = fallback_of(&info, None);
@@ -11768,6 +11804,7 @@ mod reconcile_wanted_tests {
                                 },
                             },
                             quality: quality.clone(),
+                            numbering: Default::default(),
                         })
                         .collect();
                     rec.files = Files::Read(files);
@@ -17639,6 +17676,7 @@ mod dedup_owned_tests {
                     tmdb_id: owned.request.tmdb_id,
                 },
                 quality: owned.quality.clone(),
+                numbering: Default::default(),
             }]),
             ..TorrentRecord::single_title(&owned)
         }
@@ -19063,6 +19101,7 @@ mod scan_tick_tests {
                         bytes: crate::acquire::FEATURE_MIN_BYTES,
                         placement: Placement::Film { tmdb_id: tmdb },
                         quality: view.quality.clone(),
+                        numbering: Default::default(),
                     })
                     .collect(),
             ),
@@ -20609,6 +20648,7 @@ mod scan_tick_tests {
                 tmdb_down: &down,
                 removed_lately: &removed_lately,
                 corrections: &Default::default(),
+                numberings: &Default::default(),
             };
             refresh_fileless_infos(
                 &provider,
@@ -20667,6 +20707,7 @@ mod scan_tick_tests {
             tmdb_down: &down,
             removed_lately: &removed_lately,
             corrections: &Default::default(),
+            numberings: &Default::default(),
         };
 
         // Added directly, its files unread: placing them searches.
@@ -20785,6 +20826,7 @@ mod scan_tick_tests {
                 bytes: 300_000_000,
                 placement: Placement::Nothing { beside: None },
                 quality: None,
+                numbering: Default::default(),
             })
         );
         assert_eq!(record("hextra").await.unwrap().placed(), Some(placed));
@@ -20831,6 +20873,7 @@ mod scan_tick_tests {
             tmdb_down: &down,
             removed_lately: &removed_lately,
             corrections: &Default::default(),
+            numberings: &Default::default(),
         };
         // A fetched torrent is asked again an hour on; one not fetched keeps its due time.
         let backed_off = |state: &ScanState, since: tokio::time::Instant| {

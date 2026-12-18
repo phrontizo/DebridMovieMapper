@@ -67,7 +67,9 @@ A release is read in IMDb's numbering when IMDb has every episode its files name
 The exception is a release found by TMDB's own number, for an episode IMDb does not have: it is read in TMDB's numbering, unless TMDB does not have one of its files' numbers and one of them, the same or another, has a different number there.
 A release that names an episode IMDb does not have is read in TMDB's numbering, as is every release of a show with no translation.
 The reconcile job keeps each show's translation stored and fresh (`docs/modules/renumber.md`).
-The placing does not use it yet: it takes every number as TMDB's.
+The placing, the checks of a fetched or staged release and the tree all read a file's episodes by it.
+A file whose name was translated is served under the name DMM writes for its TMDB episode, in either naming, and a file whose name gives only episodes TMDB does not list is not served, though its torrent stays in the account.
+A release is read for the episode it was fetched for, so the check and the placing read it alike.
 
 A translation cannot turn one cut of a season into another.
 Netflix cut Money Heist's first two parts into 22 episodes where TMDB lists the 15 of the Spanish broadcast, so those 22 have no TMDB episode, and a file of one read in IMDb's numbering has no episode.

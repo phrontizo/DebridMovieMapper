@@ -36,6 +36,9 @@ Its files are `Files::Unread` until they are read.
 That variant holds the episodes and the quality the torrent is taken to supply of its one title meanwhile (rules 6 and 50).
 `Files::Read` lists the video files in the order the debrid service lists them.
 Each is a `FileRecord` with its path, its size, its own quality (rule 4) and a `Placement` (rule 3): a copy of a film, a copy of one or more episodes of a show, or a copy of nothing.
+A show's file also says how its name was read (`numbering`, a `numbering::FileNumbering`): as named, translated to TMDB's numbers, or naming only episodes TMDB does not list, which places it beside the show.
+A file read as named is stored without the field, so a record written before translations reads the same (`a_file_record_without_the_field_reads_as_named`).
+`FetchedFor::episode_of` gives the episode a record was fetched for when it names the show, the one its names are read against.
 A copy of nothing can name the title it is shown beside: a smaller file of a film (rule 11) or a show's file that maps to no episode (rule 12).
 
 A record that lacks `first_written`, `fetched_for`, `shown_only`, `titles` or `re_added` reads with none, none, `false`, no title and none.

@@ -21,6 +21,7 @@ use super::{form_error, home_link, message, not_found};
 use crate::correcting::{self, Plan, Refused, Subject, Target};
 use crate::corrections::{by_listed_path, Correction};
 use crate::fetch_pacing::FetchMiss;
+use crate::numbering::FileNumbering;
 use crate::rd_client::TorrentInfo;
 use crate::scraper::MediaKind;
 use crate::short_hash;
@@ -2065,9 +2066,15 @@ async fn search_screen(d: &Drawing<'_>, asked: Asked, form: &Form) -> Response<B
 
 /// The season and episode of the show `to` chosen for one file (rule 35), filled in from the
 /// file's name, with what was not a season and episode said in the problem colour when `given`.
+/// A file whose name was not read as it is, in a show's translation, is filled in with the TMDB
+/// episodes it is placed on, none when it has none.
 async fn episode_screen(d: &Drawing<'_>, asked: Asked, to: To, given: bool) -> Response<Body> {
     let codes = asked_file(d.copy, asked)
-        .map(|f| parse_se_all(file_name(&f.path)))
+        .map(|f| match (&f.numbering, &f.placement) {
+            (FileNumbering::AsNamed, _) => parse_se_all(file_name(&f.path)),
+            (_, Placement::Episodes { episodes, .. }) => episodes.clone(),
+            _ => Vec::new(),
+        })
         .unwrap_or_default();
     let filled = match codes.as_slice() {
         [] => [String::new(), String::new(), String::new()],
@@ -2955,6 +2962,42 @@ mod tests {
             "{body}"
         );
         assert_eq!(count(&body, "<button"), 0, "{body}");
+    }
+
+    /// Rule 8 of the episode numbering design: a file whose name was read in the show's translation
+    /// is filled in with the TMDB episode it is placed on, and one whose name gives no episode TMDB
+    /// lists is filled in with nothing, as its name's numbers are not TMDB's.
+    #[tokio::test]
+    async fn a_translated_file_is_filled_in_with_its_tmdb_episode() {
+        use crate::numbering::FileNumbering;
+        let r = rig().await;
+        let translated = crate::torrents::FileRecord {
+            numbering: FileNumbering::Translated,
+            ..episode_file("Money.Heist.S05E09.1080p.mkv", GB, 71446, &[(3, 9)])
+        };
+        let cut = crate::torrents::FileRecord {
+            numbering: FileNumbering::NotInTmdb,
+            ..crate::torrents::fixtures::beside(
+                "Money.Heist.S01E05.1080p.mkv",
+                GB,
+                MediaKind::Series,
+                71446,
+            )
+        };
+        let record = added_directly(
+            vec![show(71446, "Money Heist", "2017")],
+            vec![translated, cut],
+        );
+        hold(&r.store, HASH, record, None).await;
+        let base = format!("/ui/copy/{ID}/change");
+        let (status, body) = r.page(&format!("{base}?file=0&to=s.71446")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains(r#"name="season" value="3""#), "{body}");
+        assert!(body.contains(r#"name="episode" value="9""#), "{body}");
+        let (status, body) = r.page(&format!("{base}?file=1&to=s.71446")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains(r#"name="season" value="""#), "{body}");
+        assert!(body.contains(r#"name="episode" value="""#), "{body}");
     }
 
     /// Rule 37: before anything changes, one screen says in sentences what the change does: what

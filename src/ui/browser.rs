@@ -1360,6 +1360,7 @@ async fn hold_corrected(
         path: extra,
         bytes: extra_bytes,
         to: Placement::Nothing { beside: None },
+        numbering: Default::default(),
         title: None,
         was: Placement::Nothing {
             beside: Some(TitleRef {

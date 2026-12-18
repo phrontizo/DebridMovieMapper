@@ -101,7 +101,17 @@ async fn placed_as_the_scan_places(identified: Identified, tmdb: &TmdbClient) ->
     let tmdb_down = AtomicBool::new(false);
     let mut shown = Vec::with_capacity(identified.len());
     for (info, _) in identified {
-        match place_torrent(&info, None, &nothing, &[], tmdb, &tmdb_down).await {
+        match place_torrent(
+            &info,
+            None,
+            &nothing,
+            &[],
+            &Default::default(),
+            tmdb,
+            &tmdb_down,
+        )
+        .await
+        {
             Placing::Done(placed) => shown.push(ShownTorrent {
                 fallback: fallback_metadata(&info),
                 info,

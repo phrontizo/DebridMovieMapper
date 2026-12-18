@@ -1,6 +1,7 @@
 //! The record of a torrent: how it arrived, the titles it holds and what each of its video files
 //! is a copy of, with the view of a torrent as one title's copy (`TorrentRecord::copy_of`).
 
+use crate::numbering::{Ep, FileNumbering};
 use crate::rd_client::{TorrentFile, TorrentInfo};
 use crate::release::QualitySummary;
 use crate::scraper::MediaKind;
@@ -55,6 +56,16 @@ pub struct FetchedFor {
     pub episode: Option<u32>,
 }
 
+impl FetchedFor {
+    /// The episode of the show `tmdb_id` it names: the one the release was searched by, which its
+    /// file names are read against (`numbering::read`). `None` for another title, or no episode.
+    pub fn episode_of(&self, tmdb_id: u64) -> Option<Ep> {
+        (self.kind == MediaKind::Series && self.tmdb_id == tmdb_id)
+            .then(|| self.season.zip(self.episode))
+            .flatten()
+    }
+}
+
 /// What one video file of a torrent is a copy of (rule 3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Placement {
@@ -83,6 +94,10 @@ pub struct FileRecord {
     /// The quality of this file as a copy (rule 4); `None` when not known.
     #[serde(default)]
     pub quality: Option<QualitySummary>,
+    /// How the numbers in the file's name were read: as they are, or in a show's translation
+    /// (`numbering::read`). A row written before translations has none, and reads as named.
+    #[serde(default, skip_serializing_if = "FileNumbering::is_as_named")]
+    pub numbering: FileNumbering,
 }
 
 /// The video files of a torrent.
@@ -709,6 +724,7 @@ pub(crate) mod fixtures {
             bytes,
             placement,
             quality: None,
+            numbering: FileNumbering::AsNamed,
         }
     }
 
@@ -848,6 +864,33 @@ mod tests {
                 quality: None
             }
         );
+    }
+
+    /// A file stored before names were read in a show's translation reads as named, and a file
+    /// read as named is stored as before, without the field. One read otherwise keeps how.
+    #[test]
+    fn a_file_record_without_the_field_reads_as_named() {
+        let stored: FileRecord = serde_json::from_str(
+            r#"{"path": "BB/S01E01.mkv", "bytes": 2000, "quality": null,
+                "placement": {"Episodes": {"tmdb_id": 1396, "episodes": [[1, 1]]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(stored.numbering, FileNumbering::AsNamed);
+        assert_eq!(
+            stored,
+            episode_file("BB/S01E01.mkv", 2_000, 1396, &[(1, 1)])
+        );
+        assert!(!serde_json::to_string(&stored)
+            .unwrap()
+            .contains("numbering"));
+        for numbering in [FileNumbering::Translated, FileNumbering::NotInTmdb] {
+            let read = FileRecord {
+                numbering,
+                ..stored.clone()
+            };
+            let json = serde_json::to_string(&read).unwrap();
+            assert_eq!(serde_json::from_str::<FileRecord>(&json).unwrap(), read);
+        }
     }
 
     /// Rule 25's guard: a record written again takes a new `added_at` and keeps since when the
