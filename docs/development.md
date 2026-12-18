@@ -208,6 +208,8 @@ Do not commit, and do not merge, if any test of its gate fails.
   An identified torrent whose cached file list holds no streamable video file (a TorBox torrent cached while it listed `files: null`, or while its cache had lapsed) has its files looked up again on each run.
   A fresh list that holds one replaces the cached list, and the identification is kept.
   A lookup that fails or still lists none keeps the cached entry, so the completeness check never covers such a torrent with no files for good.
+  `cinemeta_live_money_heist` reads no account and needs `TMDB_API_KEY` alone.
+  It reads Money Heist's episodes from Cinemeta and TMDB, and checks that the translation drawn from them asks TMDB's S03E09 as the search's S05E09 and finds 26 episodes in both.
   A torrent lookup that answers 404 is retried after 1, 2 and 4 s (TorBox's spurious `mylist?id=` 404s).
   The checks then read each torrent as the scan shows one it has no record of: its files placed by `placing::place_torrent`, which searches TMDB afresh on every run, and the trees built by `DebridVfs::build_placed` (`placed_as_the_scan_places`); a TMDB search that fails while placing fails the run too.
   A torrent counts as identified when a file of it is placed on a title or beside one.

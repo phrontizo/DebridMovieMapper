@@ -2,6 +2,7 @@
 //! Real-Debrid when `RD_API_TOKEN` is set and TorBox when `TORBOX_API_KEY` is set (a blank token
 //! counts as unset). They need `TMDB_API_KEY` too, skip when neither provider token is set, and only
 //! read the account: every provider call goes through `common::ReadOnlyProvider`.
+//! `cinemeta_live_money_heist` reads no account: it asks Cinemeta and TMDB, and needs `TMDB_API_KEY` alone.
 //! `INTEGRATION_TEST_LIMIT=N` identifies only the first N downloaded torrents of each account.
 //!
 //! Each provider's identifications are cached between runs in its own `Store` under Cargo's scratch
@@ -17,8 +18,10 @@
 mod common;
 
 use common::{label, token_var, INFO_NOT_FOUND_BACKOFF};
+use debridmoviemapper::cinemeta::CinemetaClient;
 use debridmoviemapper::error::AppError;
 use debridmoviemapper::identification::{fallback_metadata, identify_torrent};
+use debridmoviemapper::numbering::{draw, Drawn};
 use debridmoviemapper::placing::{place_torrent, Placing};
 use debridmoviemapper::provider::{
     torrent_info_retrying_not_found, DebridProvider, FileLocator, ProviderKind,
@@ -1579,4 +1582,36 @@ fn collect_locators(name: &str, node: &VfsNode, files: &mut HashMap<(String, Str
             VfsNode::VirtualFile { .. } => {}
         }
     }
+}
+
+/// Money Heist (TMDB 71446, IMDb tt6468322) is numbered in five parts by the search (Cinemeta, as
+/// Torrentio has it) and in three seasons by TMDB. Parts 3 to 5 are TMDB episodes by id, and the
+/// 22 episodes of parts 1 and 2 are a cut TMDB does not list. The translation `numbering::draw`
+/// makes of the two lists asks TMDB's S03E09 as the search's S05E09, and finds 26 episodes in
+/// both. Read-only: it asks Cinemeta and TMDB, and needs `TMDB_API_KEY` alone.
+#[tokio::test]
+#[ignore]
+async fn cinemeta_live_money_heist() {
+    const SHOW: u64 = 71446;
+    let cinemeta = CinemetaClient::new().expect("a Cinemeta client");
+    let search = cinemeta
+        .show("tt6468322")
+        .await
+        .expect("Cinemeta answered")
+        .expect("Cinemeta has the show");
+    let tmdb = common::tmdb_client();
+    let mut episodes = Vec::new();
+    for (season, _) in tmdb.show_season_counts(SHOW).await.expect("TMDB's seasons") {
+        let listed = tmdb.season_episodes(SHOW, season).await;
+        episodes.extend(listed.expect("TMDB's episodes of a season"));
+    }
+    let Drawn::Differs(numbering) = draw(&search, SHOW, &episodes) else {
+        panic!("the two lists gave no translation");
+    };
+    assert_eq!(numbering.asked_as((3, 9)), (5, 9));
+    let in_both = episodes
+        .iter()
+        .filter(|e| e.season > 0 && numbering.has_counterpart((e.season, e.episode)))
+        .count();
+    assert_eq!(in_both, 26);
 }
