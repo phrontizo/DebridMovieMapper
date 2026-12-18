@@ -1612,6 +1612,99 @@ mod job_tests {
         assert!(requests(&store).await.is_empty());
     }
 
+    /// Rule 12 of the episode numbering design: a pick's swap prunes the single that served the
+    /// slot it filled, and keeps a copy of the show that lost its episodes, its one file named by
+    /// an episode TMDB does not list.
+    #[tokio::test]
+    async fn a_picks_swap_keeps_a_copy_that_lost_its_episodes() {
+        use crate::torrents::fixtures::{beside, episode_file, fetched, show};
+        let store = mem_store().await;
+        let held_show = show(SHOW, "Show", "2019");
+        let single = fetched(
+            &held_show,
+            vec![held_show.clone()],
+            vec![episode_file(
+                "Show.S02E01.mkv",
+                1_000_000_000,
+                SHOW,
+                &[(2, 1)],
+            )],
+        );
+        store.put_torrent("s1".into(), single).await.unwrap();
+        store
+            .put_selection(
+                episode_slot(SHOW, 2, 1),
+                SelectionEntry {
+                    hash: "s1".into(),
+                    file_path: "Show.S02E01.mkv".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let lost = fetched(
+            &held_show,
+            vec![held_show.clone()],
+            vec![crate::torrents::FileRecord {
+                numbering: crate::numbering::FileNumbering::NotInTmdb,
+                ..beside("Show.S04E01.mkv", 1_000_000_000, MediaKind::Series, SHOW)
+            }],
+        );
+        assert!(lost.lost_its_episodes(SHOW));
+        store
+            .put_torrent("hlost".into(), lost.clone())
+            .await
+            .unwrap();
+        let listing = vec![listed("t-s1", "s1"), listed("t-lost", "hlost")];
+        let files: Vec<String> = (1..=8)
+            .map(|e| format!("Show.S02/Show.S02E{e:02}.mkv"))
+            .collect();
+        let files: Vec<&str> = files.iter().map(String::as_str).collect();
+        let info = TorrentInfo {
+            hash: "hpack".into(),
+            ..pick_info("downloaded", &files)
+        };
+        let deleted = Arc::new(Mutex::new(Vec::new()));
+        let release = RawCandidate {
+            name: "Torrentio\n1080p".into(),
+            description: "Show.S02.1080p.WEB-DL.x264\n👤 50 RD+".into(),
+            info_hash: "hpack".into(),
+            file_idx: None,
+            file_name: None,
+        };
+        let app = app_with(
+            scraper(vec![release]),
+            service(listing, info, &deleted, &Arc::default()),
+            store.clone(),
+            audio("eng"),
+        )
+        .await;
+        let scope = PickScope {
+            title: TitleRef {
+                kind: MediaKind::Series,
+                tmdb_id: SHOW,
+            },
+            episode: Some((2, 1)),
+        };
+        store
+            .put_pick_request(pick(scope, "hpack", Holds::Season(2), PickState::Waiting))
+            .await
+            .unwrap();
+
+        run_once(&app).await;
+
+        assert_eq!(
+            served(&store, episode_slot(SHOW, 2, 1)).await.as_deref(),
+            Some("hpack")
+        );
+        assert!(
+            store.get_torrent("s1".into()).await.is_none(),
+            "s1 is pruned"
+        );
+        assert!(deleted.lock().unwrap().contains(&"t-s1".to_string()));
+        assert_eq!(store.get_torrent("hlost".into()).await, Some(lost));
+        assert!(!deleted.lock().unwrap().contains(&"t-lost".to_string()));
+    }
+
     /// Rule 15: a pick whose probe fails is blacklisted for the title and says why; the copy the
     /// library holds and its slot are as they were.
     #[tokio::test]

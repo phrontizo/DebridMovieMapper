@@ -141,6 +141,10 @@ enum Unplaced {
     /// The release's corrections could not be read: its row does not decode, so none of its files
     /// is placed until it reads again.
     CorrectionsUnread,
+    /// The numbering of a show the placing concerns came into force after the tick read the
+    /// numberings, so nothing is written and the next tick places the files by it (ruling 23 of the
+    /// episode numbering plan).
+    NumberingChanged,
 }
 
 /// Rule 9 for one listed torrent whose files are to be placed, with rules 13 and 16. Its files are
@@ -192,7 +196,34 @@ async fn place_listed(
         Placing::TmdbUnavailable => return Err(Unplaced::TmdbUnavailable),
         Placing::SizesUnknown => return Err(Unplaced::SizesUnknown),
     };
+    // Each show the placing concerns, with the numbering in force it read the files by.
+    let shows: std::collections::BTreeSet<u64> = placed
+        .titles
+        .iter()
+        .chain(record.iter().flat_map(|rec| rec.titles.iter()))
+        .filter(|title| title.kind == MediaKind::Series)
+        .map(|title| title.tmdb_id)
+        .chain(
+            record
+                .and_then(|rec| rec.fetched_for)
+                .filter(|f| f.kind == MediaKind::Series)
+                .map(|f| f.tmdb_id),
+        )
+        .collect();
+    let read_by: Vec<(u64, Option<crate::numbering::Numbering>)> = shows
+        .into_iter()
+        .map(|show| (show, placer.numberings.of(show).cloned()))
+        .collect();
     let Some(rec) = record else {
+        // The account mirror records it from what is shown, so it is shown with nothing placed
+        // and placed afresh by the next tick.
+        let in_force = placer.store.numberings();
+        if read_by
+            .iter()
+            .any(|(show, read)| in_force.of(*show) != read.as_ref())
+        {
+            return Err(Unplaced::NumberingChanged);
+        }
         return Ok(placed);
     };
     // The record as it holds the placing, so its copies are read as the store will read them.
@@ -209,17 +240,17 @@ async fn place_listed(
     };
     give_new_copies_quality(info, &mut placed_record, &known, placer.prefs);
     let placed = placed_record.placed().unwrap_or(placed);
-    let written = if rec.files_read() {
-        placer
-            .store
-            .replace_files(hash.clone(), placed.clone())
-            .await
-    } else {
-        placer
-            .store
-            .place_unread(hash.clone(), placed.clone())
-            .await
-    };
+    let written = placer
+        .store
+        .write_placing(hash.clone(), placed.clone(), rec.files_read(), read_by)
+        .await;
+    if let Ok(None) = written {
+        debug!(
+            "scan: the episode numbers of a show of {} changed while its files were placed; placing them at the next tick",
+            short_hash(&hash)
+        );
+        return Err(Unplaced::NumberingChanged);
+    }
     if let Err(e) = written {
         warn!(
             "scan: recording the placed files of {} failed: {}",
@@ -286,6 +317,10 @@ enum Read {
     /// and placed by the next tick that can read them. The tree serves none of it
     /// ([`served_torrents`]).
     CorrectionsUnread(ShownTorrent),
+    /// Not placed, as a show's episode numbers came into force after the tick read them
+    /// ([`Unplaced::NumberingChanged`]): kept with nothing placed, with its listing kept, and
+    /// placed by the next tick by the numbers in force.
+    NumberingChanged(ShownTorrent),
     /// Not placed, as a correction of it waits for a file's size ([`Unplaced::SizesUnknown`]):
     /// shown with nothing placed, under its fallback, with its listing kept, and read again on the
     /// backoff of [`refresh_fileless_infos`].
@@ -496,6 +531,9 @@ struct ScanState {
     /// files are placed on (the cached listings and the records' placements are loaded at
     /// start-up).
     seen_torrents: HashMap<String, (crate::rd_client::TorrentInfo, Placed)>,
+    /// The episode numberings in force when the last tick read them, by which every placing in
+    /// `seen_torrents` was read ([`forget_placings_by_old_numbers`]). `None` before the first tick.
+    placed_by: Option<Arc<crate::numbering::Numberings>>,
     /// Torrents whose files a TMDB outage left unplaced, of which nothing is recorded or cached
     /// (rule 15): their listing and when to place their files again.
     tmdb_retry: HashMap<String, (tokio::time::Instant, crate::rd_client::TorrentInfo)>,
@@ -553,6 +591,7 @@ impl ScanState {
     fn new(seen_torrents: HashMap<String, (crate::rd_client::TorrentInfo, Placed)>) -> Self {
         Self {
             seen_torrents,
+            placed_by: None,
             tmdb_retry: HashMap::new(),
             last_prune_at: None,
             consecutive_empty: 0,
@@ -567,6 +606,40 @@ impl ScanState {
             unreadable_corrections: std::collections::HashSet::new(),
             #[cfg(test)]
             failing_builds: 0,
+        }
+    }
+}
+
+/// Ruling 24 of the episode numbering plan, across ticks: forget each placing `state` remembers
+/// that holds a show whose translation in force, `numberings`, is not the one the last tick read,
+/// so the tick places the torrent afresh by it. Every placing the tick then shows was read by
+/// `numberings`, which the account mirror checks before it records one
+/// ([`Store::put_torrent_if_absent_by`]). The listing is kept. A torrent with a record is shown by
+/// its record, which `renumber` places again, so forgetting what the scan remembers of it changes
+/// nothing.
+fn forget_placings_by_old_numbers(
+    state: &mut ScanState,
+    numberings: &Arc<crate::numbering::Numberings>,
+) {
+    let changed = match &state.placed_by {
+        Some(earlier) => numberings.changed_since(earlier),
+        None => Default::default(),
+    };
+    state.placed_by = Some(numberings.clone());
+    if changed.is_empty() {
+        return;
+    }
+    for (info, placed) in state.seen_torrents.values_mut() {
+        let holds_a_changed_show = placed
+            .titles
+            .iter()
+            .any(|t| t.kind == MediaKind::Series && changed.contains(&t.tmdb_id));
+        if holds_a_changed_show {
+            debug!(
+                "scan: the episode numbers of a show of {} changed; placing its files afresh",
+                short_hash(&info.hash)
+            );
+            *placed = nothing_placed();
         }
     }
 }
@@ -724,7 +797,9 @@ const PRUNE_EVERY: Duration = Duration::from_secs(86_400);
 
 /// Fetch again the files of the listed `downloaded` torrents in `fileless` (index into
 /// `current_data`, torrent id), whose cached listing shows no emittable video file or one with no
-/// size yet that a correction of the release waits for ([`crate::placing::waits_for_sizes`]), once
+/// size yet that a correction of the release waits for ([`crate::placing::waits_for_sizes`]), or
+/// that the last tick put on the refresh to be read again (a repair replacement whose placing a
+/// change of episode numbers refused, due at once), once
 /// each is due ([`FIRST_INFO_REFRESH_AFTER`] after it is first noticed, then [`INFO_REFRESH_AFTER`]
 /// after every fetch that fails or still finds none; at most [`MAX_INFO_REFRESHES_PER_TICK`] per
 /// tick).
@@ -817,6 +892,12 @@ async fn refresh_fileless_infos(
                             id
                         );
                         nothing_placed()
+                    }
+                    // A show's episode numbers came into force meanwhile: the next tick fetches
+                    // its files again and places them by those.
+                    Err(Unplaced::NumberingChanged) => {
+                        next.insert(id, now);
+                        continue;
                     }
                 };
                 if let Err(e) = placer
@@ -1303,6 +1384,7 @@ async fn scan_tick(
     let can_place = corrections.is_some();
     let no_corrections = crate::corrections::AllCorrections::default();
     let numberings = store.numberings();
+    forget_placings_by_old_numbers(state, &numberings);
     let placer = Placer {
         store,
         tmdb: tmdb_client,
@@ -1319,8 +1401,12 @@ async fn scan_tick(
     // until its new result replaces it — so the checkpoint VFS builds below never drop it (which
     // would tell Jellyfin it was deleted, then re-added).
     let mut retry_slots: HashMap<String, usize> = HashMap::new();
-    // Listings that show no emittable video file, with their index in `current_data`.
+    // Listings that show no emittable video file, with their index in `current_data`, and those
+    // whose files the last tick put on the refresh to be read again.
     let mut fileless: Vec<(usize, String)> = Vec::new();
+    // Repair replacements whose placing a change of episode numbers refused, to be read again by
+    // the next tick's refresh.
+    let mut read_again: Vec<String> = Vec::new();
     for torrent in &deduped_torrents {
         if torrent.status != "downloaded" {
             continue;
@@ -1390,6 +1476,14 @@ async fn scan_tick(
                 Err(Unplaced::CorrectionsUnread) => record
                     .and_then(TorrentRecord::placed)
                     .unwrap_or_else(|| old_placed.clone()),
+                // A show's episode numbers came into force meanwhile: it is shown as it was, and
+                // the next tick reads its files again, so a file new to it is placed by those.
+                Err(Unplaced::NumberingChanged) => {
+                    read_again.push(torrent.id.clone());
+                    record
+                        .and_then(TorrentRecord::placed)
+                        .unwrap_or_else(|| old_placed.clone())
+                }
                 // The batch shows it with the listing read here, and it waits for the sizes there.
                 Err(Unplaced::SizesUnknown) => {
                     to_place.push(((*torrent).clone(), Some(new_info)));
@@ -1447,7 +1541,9 @@ async fn scan_tick(
             removed_lately.contains(&hash),
         ) {
             Listed::Shown(shown) => {
-                if crate::vfs::emittable_video_files(&shown.info).is_empty() {
+                if crate::vfs::emittable_video_files(&shown.info).is_empty()
+                    || state.info_refresh.contains_key(&torrent.id)
+                {
                     fileless.push((current_data.len(), torrent.id.clone()));
                 }
                 state.seen_torrents.insert(
@@ -1514,6 +1610,11 @@ async fn scan_tick(
         )
         .await;
     }
+    // Due at once: the next tick fetches their files again and places them.
+    let now = tokio::time::Instant::now();
+    for id in read_again {
+        state.info_refresh.insert(id, now);
+    }
 
     if !to_place.is_empty() {
         let new_total = to_place.len();
@@ -1556,6 +1657,9 @@ async fn scan_tick(
                             Some(Err(Unplaced::SizesUnknown)) => Read::SizesUnknown(unplaced),
                             Some(Err(Unplaced::CorrectionsUnread)) | None => {
                                 Read::CorrectionsUnread(unplaced)
+                            }
+                            Some(Err(Unplaced::NumberingChanged)) => {
+                                Read::NumberingChanged(unplaced)
                             }
                         }
                     }
@@ -1630,7 +1734,7 @@ async fn scan_tick(
                 // Its listing is kept, so the next tick places it without asking for it again. A
                 // TMDB retry it waited on ends: the next tick keeps it from that listing, and the
                 // first tick that reads its corrections places it.
-                Ok((id, Read::CorrectionsUnread(shown))) => {
+                Ok((id, Read::CorrectionsUnread(shown) | Read::NumberingChanged(shown))) => {
                     state.tmdb_retry.remove(&id);
                     pending_db_writes.push((id.clone(), shown.info.clone()));
                     Some((id, shown))
@@ -1713,10 +1817,22 @@ async fn scan_tick(
         tmdb_client,
         &config.acquisition.prefs,
         &current_data,
+        &numberings,
         listing_at,
         &move || gate.switch_waiting(),
     )
     .await;
+    // Placed by numbers no longer in force: the next tick places them afresh.
+    if !mirror.placed_by_old_numbers.is_empty() {
+        let old: std::collections::HashSet<&str> = mirror
+            .placed_by_old_numbers
+            .iter()
+            .map(String::as_str)
+            .collect();
+        state
+            .seen_torrents
+            .retain(|_, (info, _)| !old.contains(info.hash.to_ascii_lowercase().as_str()));
+    }
     let new_titles = mirror.new_titles;
     if !new_titles.is_empty() {
         if let Err(e) =
@@ -2605,16 +2721,24 @@ pub(crate) async fn backfill_missing_imdb_ids(
 /// had no copy in the pass's snapshot (rule 26). A title held by several new torrents is reported
 /// once, a title already owned is not reported, and neither is a title of a fetched torrent's
 /// record that starts to count (rule 27).
+///
+/// Each placing of `current_data` was read by `numberings`, the episode numberings in force when
+/// the tick read them. A torrent with no record is recorded only while each show it holds has that
+/// numbering in force, checked as it is written ([`Store::put_torrent_if_absent_by`], ruling 24 of
+/// the episode numbering plan); one whose show has come into force with other numbers since is not
+/// recorded, and is reported ([`MirrorPass::placed_by_old_numbers`]).
 pub(crate) async fn record_mirror_owned(
     store: &Store,
     tmdb: &TmdbClient,
     prefs: &crate::config::QualityPrefs,
     current_data: &[ShownTorrent],
+    numberings: &crate::numbering::Numberings,
     listing_at: u64,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> MirrorPass {
     let mut stopped = false;
     let mut new_titles = Vec::new();
+    let mut placed_by_old_numbers = Vec::new();
     let now = crate::now_unix_secs();
     // Resolve each title's IMDB id at most once per pass (many torrents can share a tmdb_id).
     let mut imdb_cache: HashMap<(MediaType, u64), String> = HashMap::new();
@@ -2904,16 +3028,35 @@ pub(crate) async fn record_mirror_owned(
                     re_added: None,
                 };
                 give_new_copies_quality(info, &mut rec, &nothing_placed(), prefs);
+                // The numbering of each show it holds that its files were placed by.
+                let read_by = rec
+                    .titles
+                    .iter()
+                    .filter(|title| title.kind == MediaKind::Series)
+                    .map(|title| (title.tmdb_id, numberings.of(title.tmdb_id).cloned()))
+                    .collect();
                 // Write ONLY if no record that counts exists, ATOMICALLY: the per-title TMDB lookup
                 // above is an await point, so a concurrent `engine.acquire` (separate scheduler task)
                 // could have written a fetched record for this hash since the snapshot was taken. A
                 // check-then-blind write leaves a race window between the two transactions;
-                // `put_torrent_if_absent` does the check-and-insert in one transaction, so the
+                // `put_torrent_if_absent_by` does the check-and-insert in one transaction, so the
                 // mirror can never relabel a fetched copy as one added directly.
-                (
-                    Origin::AddedDirectly,
-                    store.put_torrent_if_absent(hash.clone(), rec).await,
-                )
+                let written = match store
+                    .put_torrent_if_absent_by(hash.clone(), rec, read_by)
+                    .await
+                {
+                    Ok(Some(wrote)) => Ok(wrote),
+                    Ok(None) => {
+                        debug!(
+                            "mirror: the episode numbers of a show of {} changed after its files were placed; placing them afresh at the next tick",
+                            short_hash(&hash)
+                        );
+                        placed_by_old_numbers.push(hash);
+                        continue;
+                    }
+                    Err(e) => Err(e),
+                };
+                (Origin::AddedDirectly, written)
             }
         };
         match written {
@@ -2954,6 +3097,7 @@ pub(crate) async fn record_mirror_owned(
     MirrorPass {
         new_titles,
         stopped,
+        placed_by_old_numbers,
     }
 }
 
@@ -3016,6 +3160,11 @@ pub(crate) struct MirrorPass {
     pub(crate) new_titles: Vec<(MediaType, u64)>,
     /// Whether the pass stopped before its end because `stop` said so.
     pub(crate) stopped: bool,
+    /// The lowercased hashes of the torrents with no record it did not record because a show they
+    /// hold has come into force with other numbers than they were placed by (ruling 24 of the
+    /// episode numbering plan). The scan tick forgets their placings, so the next tick places
+    /// them afresh.
+    pub(crate) placed_by_old_numbers: Vec<String>,
 }
 
 /// One reconcile decision, derived from the store and the provider listing. Executed by
@@ -5010,7 +5159,7 @@ impl AssumedCoverage {
 /// nothing covered). `listing_suspect` (a wholesale-empty listing the scan loop hasn't accepted,
 /// see [`listing_is_suspect`]) instead counts every owned episode as covered. An incomplete aired
 /// set (a TMDB lookup failed) only ever fetches the episodes it holds.
-fn plan_episode_actions(
+pub(crate) fn plan_episode_actions(
     tmdb_id: u64,
     listers: &[Lister],
     owned_group: Option<&OwnedGroup>,
@@ -5305,9 +5454,18 @@ pub(crate) async fn monitor_episodes(
     // a translation is found by the id the search is made with.
     let all_copies_by = group_owned(&copies);
     let mut owned_by = group_owned(&turned_away.strip(copies));
-    // Read before the refresher is asked: a show it reads meanwhile counts as tried there.
-    let numbered: HashSet<u64> = match store.numbering_rows().await {
-        Ok(rows) => rows.into_iter().map(|(show, _)| show).collect(),
+    // Read before the refresher is asked: a show it reads meanwhile counts as tried there. A show
+    // whose read is not in force yet is searched for by neither numbering until it is, since its
+    // copies are being placed by the new one (`Refresher::place_again`, which wakes this job).
+    let (numbered, not_in_force): (HashSet<u64>, HashSet<u64>) = match store.numbering_rows().await
+    {
+        Ok(rows) => (
+            rows.iter().map(|(show, _)| *show).collect(),
+            rows.iter()
+                .filter(|(_, row)| row.read != row.in_force)
+                .map(|(show, _)| *show)
+                .collect(),
+        ),
         Err(e) => {
             warn!("monitor_episodes: the episode numberings could not be read ({e}); skipping this run");
             return;
@@ -5410,6 +5568,10 @@ pub(crate) async fn monitor_episodes(
         let has_row = numbered.contains(&tmdb_id);
         if refresher.holds_back(tmdb_id, imdb_hint.as_deref(), has_row, now) {
             debug!("monitor_episodes: tmdb {tmdb_id} waits until its episode numbers were read; not fetching it");
+            continue;
+        }
+        if not_in_force.contains(&tmdb_id) {
+            debug!("monitor_episodes: tmdb {tmdb_id} waits until its new episode numbers are in force; not fetching it");
             continue;
         }
         for action in actions {
@@ -5960,9 +6122,12 @@ mod tests {
         listing_at: u64,
     ) -> Vec<(MediaType, u64)> {
         let shown = super::test_support::shown_as_identified(current_data.to_vec());
-        super::record_mirror_owned(store, tmdb, prefs, &shown, listing_at, &|| false)
-            .await
-            .new_titles
+        let numberings = store.numberings();
+        super::record_mirror_owned(store, tmdb, prefs, &shown, &numberings, listing_at, &|| {
+            false
+        })
+        .await
+        .new_titles
     }
 
     fn torrent(id: &str, hash: &str, status: &str) -> Torrent {
@@ -6777,6 +6942,7 @@ mod tests {
             &tmdb,
             &prefs,
             &shown,
+            &store.numberings(),
             crate::now_unix_secs(),
             &|| false,
         )
@@ -7448,6 +7614,7 @@ mod tests {
             &tmdb,
             &prefs,
             &current,
+            &store.numberings(),
             crate::now_unix_secs(),
             &waits,
         )
@@ -7465,6 +7632,7 @@ mod tests {
             &tmdb,
             &prefs,
             &current,
+            &store.numberings(),
             crate::now_unix_secs(),
             &|| false,
         )
@@ -8308,6 +8476,7 @@ mod tests {
             &tmdb,
             &prefs,
             std::slice::from_ref(shown),
+            &store.numberings(),
             listing_at,
             &|| false,
         )
@@ -9899,6 +10068,68 @@ mod tests {
                     &[]
                 ),
                 vec!["set"],
+                "control, kept: {kept:?}"
+            );
+        }
+    }
+
+    /// Rule 12 of the episode numbering design and ruling 21: dedup keeps a copy that lost its
+    /// episodes. DMM fetched this one for Money Heist, and the file of Netflix's cut it holds has
+    /// no episode at TMDB; it also holds another show's episode, of which a better copy is in the
+    /// library, so only its protection keeps it. Read as named, its Money Heist file is one of
+    /// unknown coverage, and the copy goes while Money Heist is not kept. A copy holding nothing
+    /// but such a file stays too.
+    #[test]
+    fn dedup_keeps_a_copy_that_lost_its_episodes() {
+        use crate::numbering::FileNumbering;
+        use crate::scraper::MediaKind;
+        use crate::torrents::fixtures::{beside, episode_file, fetched, show};
+        let heist = show(71446, "Money Heist", "2017");
+        let other = show(1396, "Other", "2008");
+        let netflix_cut = |numbering| crate::torrents::FileRecord {
+            numbering,
+            ..beside("MH/S01E05.mkv", GB, MediaKind::Series, 71446)
+        };
+        let mixed = |numbering| {
+            fetched(
+                &heist,
+                vec![heist.clone(), other.clone()],
+                vec![
+                    netflix_cut(numbering),
+                    with_quality(
+                        episode_file("O/S01E01.720p.mkv", GB, 1396, &[(1, 1)]),
+                        qs(720, 3_000, 1),
+                    ),
+                ],
+            )
+        };
+        let better = fetched(
+            &other,
+            vec![other.clone()],
+            vec![with_quality(
+                episode_file("O/S01E01.2160p.mkv", 4 * GB, 1396, &[(1, 1)]),
+                qs(2160, 8_000, 1),
+            )],
+        );
+        let alone = fetched(
+            &heist,
+            vec![heist.clone()],
+            vec![netflix_cut(FileNumbering::NotInTmdb)],
+        );
+        for kept in [&[(MediaType::Show, 1396)][..], &[][..]] {
+            let records = recs(vec![
+                ("lost", mixed(FileNumbering::NotInTmdb)),
+                ("better", better.clone()),
+                ("alone", alone.clone()),
+            ]);
+            assert!(dedup(&records, kept, &[]).is_empty(), "kept: {kept:?}");
+            let records = recs(vec![
+                ("lost", mixed(FileNumbering::AsNamed)),
+                ("better", better.clone()),
+            ]);
+            assert_eq!(
+                dedup(&records, kept, &[]),
+                vec!["lost"],
                 "control, kept: {kept:?}"
             );
         }
@@ -20834,6 +21065,81 @@ mod scan_tick_tests {
         assert!(server.requests().is_empty(), "TMDB was not asked");
     }
 
+    /// Ruling 23: a placing writes nothing when the numbering of a show it concerns came into force
+    /// after the tick read the numberings, since the record would hold the old numbers after the
+    /// show's copies were placed again. Its files stay unread, so the next tick places them by
+    /// the numbering in force.
+    #[tokio::test]
+    async fn a_placing_by_numbers_no_longer_in_force_waits_for_the_next_tick() {
+        use crate::torrents::fixtures::{fetched, show};
+        use crate::torrents::{FetchedFor, Files};
+        let store = Store::in_memory();
+        let tmdb = TmdbClient::offline().await;
+        let prefs = crate::config::AcquisitionConfig::default().prefs;
+        let down = std::sync::atomic::AtomicBool::new(false);
+        let removed_lately = std::collections::HashSet::new();
+        let heist = show(71446, "Money Heist", "2017");
+        let mut single = fetched(&heist, vec![heist.clone()], Vec::new());
+        single.status = OwnedStatus::Pending;
+        single.files = Files::Unread {
+            episodes: vec![(3, 2)],
+            quality: None,
+        };
+        single.fetched_for = Some(FetchedFor {
+            kind: crate::scraper::MediaKind::Series,
+            tmdb_id: 71446,
+            season: Some(3),
+            episode: Some(2),
+        });
+        store
+            .put_torrent("h0".into(), single.clone())
+            .await
+            .unwrap();
+        store
+            .put_torrent("h1".into(), single.clone())
+            .await
+            .unwrap();
+        let name = "Money.Heist.S03E02.1080p.WEB.mkv";
+        let read_by_the_tick = store.numberings();
+        let corrections = Default::default();
+        let placer = Placer {
+            store: &store,
+            tmdb: &tmdb,
+            prefs: &prefs,
+            tmdb_down: &down,
+            removed_lately: &removed_lately,
+            corrections: &corrections,
+            numberings: &read_by_the_tick,
+        };
+
+        let listed = info("t0", "h0", &[(name, GB)]);
+        let placing = place_listed(&placer, &listed, Some(&single), None).await;
+        assert!(placing.is_ok(), "{placing:?}");
+        let written = store.get_torrent("h0".into()).await.unwrap();
+        assert_eq!(written.episodes_of(71446), [(3, 2)]);
+
+        let row = crate::numbering::NumberingRow {
+            imdb_id: "tt6468322".into(),
+            fetched_at: 1,
+            read: Some(crate::numbering::fixtures::money_heist()),
+            in_force: Some(crate::numbering::fixtures::money_heist()),
+            problem: None,
+        };
+        store.put_numbering(71446, row).await.unwrap();
+        let listed = info("t1", "h1", &[(name, GB)]);
+        let placing = place_listed(&placer, &listed, Some(&single), None).await;
+        assert_eq!(placing, Err(Unplaced::NumberingChanged));
+        let left = store.get_torrent("h1".into()).await.unwrap();
+        assert_eq!(left, single);
+        assert!(
+            matches!(
+                listed_torrent(listed, Some(&left), None, false),
+                Listed::ToPlace
+            ),
+            "the next tick places its files"
+        );
+    }
+
     /// The refresh schedule: a torrent first noticed is asked about after
     /// `FIRST_INFO_REFRESH_AFTER`; at most `MAX_INFO_REFRESHES_PER_TICK` due ones are fetched a tick
     /// (the rest wait, still due, for the next); and a fetch that fails or still lists no video file
@@ -22477,6 +22783,15 @@ mod scan_tick_tests {
 
     impl LoopbackTmdb {
         async fn knowing(known: &[Known]) -> LoopbackTmdb {
+            Self::knowing_with(known, |_| {}).await
+        }
+
+        /// [`LoopbackTmdb::knowing`], which runs `hook` with the path of each request before it
+        /// answers it.
+        async fn knowing_with(
+            known: &[Known],
+            hook: impl Fn(&str) + Send + 'static,
+        ) -> LoopbackTmdb {
             let known = known.to_vec();
             let failing = Arc::new(Mutex::new(Vec::<String>::new()));
             let fails = failing.clone();
@@ -22487,6 +22802,7 @@ mod scan_tick_tests {
                     .and_then(|line| line.split_whitespace().nth(1))
                     .unwrap_or_default();
                 let (path, params) = target.split_once('?').unwrap_or((target, ""));
+                hook(path);
                 if let Some(kind) = path.strip_prefix("/search/") {
                     let query = form_urlencoded::parse(params.as_bytes())
                         .find(|(key, _)| key == "query")
@@ -22566,6 +22882,358 @@ mod scan_tick_tests {
             original_filename: name.into(),
             ..info(id, hash, files)
         }
+    }
+
+    // ── a show's numbers coming into force while a tick places it ──────────
+
+    const SOME_SHOW_S03E01: &str = "Some.Show.S03E01.1080p.WEB.mkv";
+
+    /// Money Heist's translation, in force for Some Show (TMDB id 11): the search's S03E01 is
+    /// TMDB's S02E01.
+    fn some_show_numbered() -> crate::numbering::NumberingRow {
+        crate::numbering::NumberingRow {
+            imdb_id: "tt0000011".into(),
+            fetched_at: 1,
+            read: Some(crate::numbering::fixtures::money_heist()),
+            in_force: Some(crate::numbering::fixtures::money_heist()),
+            problem: None,
+        }
+    }
+
+    /// TMDB on loopback knowing Some Show, which brings [`some_show_numbered`] into force in
+    /// `store` while it answers the first request whose path starts with `trigger`, as the
+    /// reconcile job's placing would while the tick waits for TMDB. It needs a runtime with more
+    /// than one thread.
+    async fn tmdb_bringing_numbers_into_force(
+        store: &Store,
+        trigger: &'static str,
+    ) -> LoopbackTmdb {
+        let store = store.clone();
+        let fired = std::sync::atomic::AtomicBool::new(false);
+        LoopbackTmdb::knowing_with(&[SOME_SHOW], move |path| {
+            if path.starts_with(trigger) && !fired.swap(true, Ordering::SeqCst) {
+                let store = store.clone();
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current()
+                        .block_on(store.put_numbering(11, some_show_numbered()))
+                        .unwrap()
+                });
+            }
+        })
+        .await
+    }
+
+    /// Where the record of the torrent `hash` places Some Show's episodes.
+    async fn some_show_episodes(store: &Store, hash: &str) -> Vec<(u32, u32)> {
+        let rec = store.get_torrent(hash.into()).await.expect("recorded");
+        rec.episodes_of(11)
+    }
+
+    /// Ruling 24: the account mirror records a torrent with no record only by the numbers in
+    /// force. Here Some Show's translation comes into force after the tick placed the torrent
+    /// and before the mirror writes it, while the mirror asks TMDB for the show's IMDb id. Nothing
+    /// is recorded, the tick forgets what it placed, and the next tick places and records the
+    /// torrent by the translation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_mirror_records_nothing_by_numbers_no_longer_in_force() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        let tmdb = tmdb_bringing_numbers_into_force(&store, "/tv/11/external_ids").await;
+        let single = named(
+            "t1",
+            "h1",
+            "Some.Show.S03E01.1080p.WEB",
+            &[(SOME_SHOW_S03E01, 2 * GB)],
+        );
+        let app = scanning(&store, listing_of(&[single]), &tmdb).await;
+        let mut state = ScanState::new(HashMap::new());
+
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        assert!(
+            store.numberings().of(11).is_some(),
+            "the translation came into force during the tick"
+        );
+        assert_eq!(store.get_torrent("h1".into()).await, None);
+        assert!(!state.seen_torrents.contains_key("t1"));
+
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        assert_eq!(some_show_episodes(&store, "h1").await, [(2, 1)]);
+    }
+
+    /// A torrent new to the tick whose show's translation comes into force while TMDB is asked
+    /// to place it ([`Unplaced::NumberingChanged`] in the batch): nothing is recorded and nothing
+    /// is remembered of its placing, its listing is kept, and the next tick places it by the
+    /// translation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_new_torrent_placed_as_its_numbers_come_into_force_waits_for_the_next_tick() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        let tmdb = tmdb_bringing_numbers_into_force(&store, "/search/").await;
+        let single = named(
+            "t1",
+            "h1",
+            "Some.Show.S03E01.1080p.WEB",
+            &[(SOME_SHOW_S03E01, 2 * GB)],
+        );
+        let app = scanning(&store, listing_of(&[single]), &tmdb).await;
+        let mut state = ScanState::new(HashMap::new());
+
+        let shown = done(scan_tick(&app, &mut state, &mut shutdown).await);
+        assert!(store.numberings().of(11).is_some());
+        assert_eq!(store.get_torrent("h1".into()).await, None);
+        assert!(!state.seen_torrents.contains_key("t1"));
+        assert!(shown.iter().all(|s| s.placed.files.is_empty()));
+        assert!(
+            store.get_info("t1".into()).await.is_some(),
+            "its listing is kept"
+        );
+
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        assert_eq!(some_show_episodes(&store, "h1").await, [(2, 1)]);
+    }
+
+    /// A repair replacement of a torrent with no record, placed as its show's translation comes
+    /// into force (a file new to it is searched for meanwhile): it is shown as it was, the mirror
+    /// records nothing by the old numbers, and the next tick places it afresh by the translation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_repair_replacement_placed_as_its_numbers_come_into_force_is_placed_afresh() {
+        use crate::torrents::fixtures::{episode_file, show};
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        let tmdb = tmdb_bringing_numbers_into_force(&store, "/search/").await;
+        let name = "Some.Show.1080p.WEB";
+        let other = "Other.Show.S01E01.1080p.WEB.mkv";
+        let before = named("told", "hset", name, &[(SOME_SHOW_S03E01, 2 * GB)]);
+        let by_tmdb = Placed {
+            titles: vec![show(11, "Some Show", "2019")],
+            files: vec![episode_file(SOME_SHOW_S03E01, 2 * GB, 11, &[(3, 1)])],
+        };
+        let replacement = named(
+            "tnew",
+            "hset",
+            name,
+            &[(SOME_SHOW_S03E01, 2 * GB), (other, 2 * GB)],
+        );
+        let app = scanning(&store, listing_of(&[replacement]), &tmdb).await;
+        let mut state = ScanState::new(HashMap::from([(
+            "told".to_string(),
+            (before, by_tmdb.clone()),
+        )]));
+        app.repair_manager
+            .restore_repair_replacements(HashMap::from([("tnew".to_string(), "told".to_string())]))
+            .await;
+
+        let shown = done(scan_tick(&app, &mut state, &mut shutdown).await);
+        assert!(store.numberings().of(11).is_some());
+        assert_eq!(shown[0].placed, by_tmdb, "shown as it was");
+        assert_eq!(store.get_torrent("hset".into()).await, None);
+        assert!(!state.seen_torrents.contains_key("tnew"));
+
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        assert_eq!(some_show_episodes(&store, "hset").await, [(2, 1)]);
+    }
+
+    /// A repair replacement of a recorded torrent that lists a file new to it, placed as its
+    /// show's translation comes into force: the placing is not written and the torrent is shown
+    /// as its record holds it. Its files are read again at the next tick, which places the new
+    /// file by the translation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_recorded_repair_replacement_placed_as_its_numbers_come_into_force_is_read_again() {
+        use crate::torrents::fixtures::{added_directly, episode_file, show};
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        let tmdb = tmdb_bringing_numbers_into_force(&store, "/").await;
+        let name = "Some.Show.1080p.WEB";
+        let new_file = "Some.Show.S03E02.1080p.WEB.mkv";
+        let record = added_directly(
+            vec![show(11, "Some Show", "2019")],
+            vec![episode_file(SOME_SHOW_S03E01, 2 * GB, 11, &[(3, 1)])],
+        );
+        store
+            .put_torrent("hset".into(), record.clone())
+            .await
+            .unwrap();
+        let before = named("told", "hset", name, &[(SOME_SHOW_S03E01, 2 * GB)]);
+        let replacement = named(
+            "tnew",
+            "hset",
+            name,
+            &[(SOME_SHOW_S03E01, 2 * GB), (new_file, 2 * GB)],
+        );
+        let app = scanning(&store, listing_of(&[replacement]), &tmdb).await;
+        let mut state = ScanState::new(HashMap::from([(
+            "told".to_string(),
+            (before, record.placed().unwrap()),
+        )]));
+        app.repair_manager
+            .restore_repair_replacements(HashMap::from([("tnew".to_string(), "told".to_string())]))
+            .await;
+
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        assert!(
+            store.numberings().of(11).is_some(),
+            "the translation came into force during the tick"
+        );
+        let placements = |rec: TorrentRecord| match rec.files {
+            crate::torrents::Files::Read(files) => files
+                .into_iter()
+                .map(|f| (f.path, f.placement))
+                .collect::<Vec<_>>(),
+            crate::torrents::Files::Unread { .. } => Vec::new(),
+        };
+        assert_eq!(
+            placements(store.get_torrent("hset".into()).await.unwrap()),
+            placements(record.clone()),
+            "nothing is placed by the old numbers"
+        );
+        assert!(
+            state.info_refresh["tnew"] <= tokio::time::Instant::now(),
+            "its files are due to be read again"
+        );
+
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        let rec = store.get_torrent("hset".into()).await.unwrap();
+        let crate::torrents::Files::Read(files) = rec.files else {
+            panic!("its files are read");
+        };
+        let placed = files
+            .iter()
+            .find(|f| f.path == new_file)
+            .map(|f| f.placement.clone());
+        assert_eq!(
+            placed,
+            Some(crate::torrents::Placement::Episodes {
+                tmdb_id: 11,
+                episodes: vec![(2, 2)],
+            }),
+            "the new file is placed by the translation"
+        );
+    }
+
+    /// A torrent whose files come back as its show's translation comes into force: the refresh
+    /// keeps nothing of the placing and is due again at once, and the next refresh places the
+    /// files by the translation.
+    #[tokio::test]
+    async fn a_refresh_placed_by_numbers_no_longer_in_force_is_tried_again() {
+        let store = Store::in_memory();
+        let tmdb = LoopbackTmdb::knowing(&[SOME_SHOW]).await;
+        let back = info("t1", "h1", &[(SOME_SHOW_S03E01, 2 * GB)]);
+        let provider = MockProvider {
+            torrent_info_by_id: HashMap::from([("t1".to_string(), back)]),
+            ..Default::default()
+        };
+        let mut state = ScanState::new(HashMap::new());
+        let start = tokio::time::Instant::now();
+        state.info_refresh.insert("t1".into(), start);
+        let mut data = vec![ShownTorrent {
+            info: info("t1", "h1", &[]),
+            placed: nothing_placed(),
+            fallback: movie_meta(1),
+        }];
+        let prefs = crate::config::AcquisitionConfig::default().prefs;
+        let down = std::sync::atomic::AtomicBool::new(false);
+        let removed_lately = std::collections::HashSet::new();
+        let read_by_the_tick = store.numberings();
+        store.put_numbering(11, some_show_numbered()).await.unwrap();
+        let mut placer = Placer {
+            store: &store,
+            tmdb: &tmdb.client,
+            prefs: &prefs,
+            tmdb_down: &down,
+            removed_lately: &removed_lately,
+            corrections: &Default::default(),
+            numberings: &read_by_the_tick,
+        };
+
+        refresh_fileless_infos(
+            &provider,
+            &placer,
+            &mut state,
+            &mut data,
+            vec![(0, "t1".into())],
+        )
+        .await;
+        assert!(data[0].info.files.is_empty(), "shown as it was");
+        assert!(data[0].placed.files.is_empty());
+        assert!(!state.seen_torrents.contains_key("t1"));
+        assert!(store.get_info("t1".into()).await.is_none());
+        assert!(
+            state.info_refresh["t1"] <= tokio::time::Instant::now(),
+            "due"
+        );
+
+        let in_force = store.numberings();
+        placer.numberings = &in_force;
+        refresh_fileless_infos(
+            &provider,
+            &placer,
+            &mut state,
+            &mut data,
+            vec![(0, "t1".into())],
+        )
+        .await;
+        let placed = &state.seen_torrents["t1"].1;
+        assert_eq!(
+            placed.files[0].placement,
+            crate::torrents::Placement::Episodes {
+                tmdb_id: 11,
+                episodes: vec![(2, 1)],
+            }
+        );
+    }
+
+    /// Placings a tick remembers of torrents with no record were read by the numbers in force
+    /// then. Once a show's numbers change, the next tick forgets those that hold the show, so it
+    /// places them afresh and the account mirror never records one by the old numbers.
+    #[test]
+    fn placings_remembered_by_old_numbers_are_forgotten() {
+        use crate::torrents::fixtures::{episode_file, show};
+        let by_tmdb = Placed {
+            titles: vec![show(11, "Some Show", "2019")],
+            files: vec![episode_file(SOME_SHOW_S03E01, 2 * GB, 11, &[(3, 1)])],
+        };
+        let film = Placed {
+            titles: vec![crate::torrents::fixtures::film(603, "The Matrix", "1999")],
+            files: vec![crate::torrents::fixtures::film_file(
+                "The.Matrix.1999.mkv",
+                2 * GB,
+                603,
+            )],
+        };
+        let mut state = ScanState::new(HashMap::from([
+            (
+                "t1".to_string(),
+                (
+                    info("t1", "h1", &[(SOME_SHOW_S03E01, 2 * GB)]),
+                    by_tmdb.clone(),
+                ),
+            ),
+            (
+                "t2".to_string(),
+                (
+                    info("t2", "h2", &[("The.Matrix.1999.mkv", 2 * GB)]),
+                    film.clone(),
+                ),
+            ),
+        ]));
+        let before = Arc::new(crate::numbering::Numberings::default());
+        let after = Arc::new(crate::numbering::Numberings::from_rows(&[(
+            11,
+            some_show_numbered(),
+        )]));
+
+        forget_placings_by_old_numbers(&mut state, &before);
+        forget_placings_by_old_numbers(&mut state, &before);
+        assert_eq!(state.seen_torrents["t1"].1, by_tmdb, "nothing changed");
+
+        forget_placings_by_old_numbers(&mut state, &after);
+        let (listing, forgotten) = state.seen_torrents["t1"].clone();
+        assert!(forgotten.files.is_empty());
+        assert!(matches!(
+            listed_torrent(listing, None, Some(&forgotten), false),
+            Listed::ToPlace
+        ));
+        assert_eq!(state.seen_torrents["t2"].1, film, "another title's stays");
     }
 
     /// Make `admin1` the only admin, the designated user who gets the titles added directly.

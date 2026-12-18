@@ -80,6 +80,8 @@ It returns whether anything changed.
 
 `copy_of` is the torrent as a copy of one title it holds (rule 5), in the shape of a `TitleCopy`.
 Its request is built from the `HeldTitle`, with `tmdb:<id>` as the external id, and with the season and episode of `fetched_for` when that names the same title (`request_for`).
+A copy that lost its episodes (`lost_its_episodes`: its files are read, none is placed on an episode of the show, and one has a name that gives only episodes TMDB does not list) has a request with no season and no episode, so nothing counts it as supplying the episode it was fetched for (`a_copy_that_lost_its_episodes_names_no_episode`).
+Placing a show again under a new translation leaves such copies (`renumber.md`).
 The scan places a fetched torrent's files with the same request, which `request_for` gives whether the record counts or not, so placing and `observe` pick the same checked file (rule 34).
 Its `provides` is `episodes_of` for a show and empty for a film, and its quality is `quality_of`.
 It has the record's origin, time of recording and status.

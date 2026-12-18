@@ -486,6 +486,76 @@ pub struct LinkCommitted {
     pub leaving: usize,
 }
 
+/// [`Store::place_unread`]'s change of the record `rec`; returns whether it changed.
+fn place_unread_in(rec: &mut TorrentRecord, placed: crate::torrents::Placed) -> bool {
+    let Files::Unread { quality, .. } = &rec.files else {
+        return false;
+    };
+    let held = match (rec.titles.as_slice(), quality) {
+        ([only], Some(quality)) => Some((only.kind, only.tmdb_id, quality.clone())),
+        _ => None,
+    };
+    let crate::torrents::Placed { titles, files } = placed;
+    rec.titles = titles
+        .into_iter()
+        .map(|title| {
+            rec.titles
+                .iter()
+                .find(|t| t.kind == title.kind && t.tmdb_id == title.tmdb_id)
+                .cloned()
+                .unwrap_or(title)
+        })
+        .collect();
+    rec.files = Files::Read(files);
+    if let Some((kind, tmdb_id, quality)) = held {
+        let copies = rec.quality_files(kind, tmdb_id);
+        if let Files::Read(files) = &mut rec.files {
+            for i in copies {
+                files[i].quality = Some(quality.clone());
+            }
+        }
+    }
+    true
+}
+
+/// [`Store::replace_files`]'s change of the record `rec`; returns whether it changed.
+fn replace_files_in(rec: &mut TorrentRecord, placed: crate::torrents::Placed) -> bool {
+    let Files::Read(stored) = &rec.files else {
+        return false;
+    };
+    let crate::torrents::Placed { titles, files } = placed;
+    let files: Vec<crate::torrents::FileRecord> = files
+        .into_iter()
+        .map(|file| {
+            stored
+                .iter()
+                .find(|s| s.path == file.path)
+                .cloned()
+                .unwrap_or(file)
+        })
+        .collect();
+    let titles: Vec<HeldTitle> = titles
+        .into_iter()
+        .map(|title| {
+            rec.titles
+                .iter()
+                .find(|t| t.kind == title.kind && t.tmdb_id == title.tmdb_id)
+                .cloned()
+                .unwrap_or(title)
+        })
+        .collect();
+    // The titles the merged files are placed on: a file kept as the record stores it, which a
+    // correction made since the earlier read may have moved, takes its title with it, and a title
+    // only that read placed a file on goes.
+    let titles = crate::placing::titles_placed_on(&files, &titles, rec.titles.clone());
+    if files == *stored && titles == rec.titles {
+        return false;
+    }
+    rec.titles = titles;
+    rec.files = Files::Read(files);
+    true
+}
+
 /// [`RemovalPreview`] of `user`, read from `entries` (the watchlist table) and `torrents` (the
 /// records' table). [`Store::remove_user`] and [`Store::titles_leaving_if_removed`] share it, so the
 /// removal and its preview agree.
@@ -3021,6 +3091,32 @@ impl Store {
         hash: String,
         rec: TorrentRecord,
     ) -> Result<bool, AppError> {
+        let written = self.put_if_absent(hash, rec, None).await?;
+        Ok(written == Some(true))
+    }
+
+    /// Ruling 24 of the episode numbering plan: [`Self::put_torrent_if_absent`] of a record whose
+    /// files were placed by the numberings `read_by` gives, each with its show, written only while
+    /// each of those is in force, as [`Self::write_placing`] writes. `Ok(None)` when one has come
+    /// into force since, and nothing is written: the account mirror would otherwise record a
+    /// torrent by the old numbers after the show's copies were placed again by the new ones.
+    pub async fn put_torrent_if_absent_by(
+        &self,
+        hash: String,
+        rec: TorrentRecord,
+        read_by: Vec<(u64, Option<crate::numbering::Numbering>)>,
+    ) -> Result<Option<bool>, AppError> {
+        self.put_if_absent(hash, rec, Some(read_by)).await
+    }
+
+    /// [`Self::put_torrent_if_absent`], checked against `read_by` under the lock
+    /// [`Self::put_numbering`] holds when there is one ([`Self::put_torrent_if_absent_by`]).
+    async fn put_if_absent(
+        &self,
+        hash: String,
+        rec: TorrentRecord,
+        read_by: Option<Vec<(u64, Option<crate::numbering::Numbering>)>>,
+    ) -> Result<Option<bool>, AppError> {
         let hash = hash.to_ascii_lowercase(); // case-normalised key (see put_torrent)
         let bytes = match serde_json::to_vec(&rec) {
             Ok(b) => b,
@@ -3040,7 +3136,21 @@ impl Store {
         };
         let counts = rec.counts();
         let db = self.db.clone();
-        let result = tokio::task::spawn_blocking(move || -> Result<bool, redb::Error> {
+        let numberings = self.numberings.clone();
+        let writes = self.numbering_writes.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<Option<bool>, redb::Error> {
+            let _turn = read_by
+                .is_some()
+                .then(|| writes.lock().unwrap_or_else(|e| e.into_inner()));
+            if let Some(read_by) = &read_by {
+                let in_force = numberings.read().unwrap_or_else(|e| e.into_inner()).clone();
+                if read_by
+                    .iter()
+                    .any(|(show, read)| in_force.of(*show) != read.as_ref())
+                {
+                    return Ok(None);
+                }
+            }
             let txn = db.begin_write()?;
             let wrote = {
                 let mut table = txn.open_table(TORRENTS_TABLE)?;
@@ -3059,7 +3169,7 @@ impl Store {
                 writes
             };
             txn.commit()?;
-            Ok(wrote)
+            Ok(Some(wrote))
         })
         .await;
         Self::flatten_join(result)
@@ -3190,37 +3300,8 @@ impl Store {
         hash: String,
         placed: crate::torrents::Placed,
     ) -> Result<bool, AppError> {
-        self.update_torrent(hash, move |rec| {
-            let Files::Unread { quality, .. } = &rec.files else {
-                return false;
-            };
-            let held = match (rec.titles.as_slice(), quality) {
-                ([only], Some(quality)) => Some((only.kind, only.tmdb_id, quality.clone())),
-                _ => None,
-            };
-            let crate::torrents::Placed { titles, files } = placed;
-            rec.titles = titles
-                .into_iter()
-                .map(|title| {
-                    rec.titles
-                        .iter()
-                        .find(|t| t.kind == title.kind && t.tmdb_id == title.tmdb_id)
-                        .cloned()
-                        .unwrap_or(title)
-                })
-                .collect();
-            rec.files = Files::Read(files);
-            if let Some((kind, tmdb_id, quality)) = held {
-                let copies = rec.quality_files(kind, tmdb_id);
-                if let Files::Read(files) = &mut rec.files {
-                    for i in copies {
-                        files[i].quality = Some(quality.clone());
-                    }
-                }
-            }
-            true
-        })
-        .await
+        self.update_torrent(hash, move |rec| place_unread_in(rec, placed))
+            .await
     }
 
     /// Write into the record of the torrent `hash`, whose files are read, what placing its file
@@ -3237,43 +3318,50 @@ impl Store {
         hash: String,
         placed: crate::torrents::Placed,
     ) -> Result<bool, AppError> {
-        self.update_torrent(hash, move |rec| {
-            let Files::Read(stored) = &rec.files else {
-                return false;
-            };
-            let crate::torrents::Placed { titles, files } = placed;
-            let files: Vec<crate::torrents::FileRecord> = files
-                .into_iter()
-                .map(|file| {
-                    stored
-                        .iter()
-                        .find(|s| s.path == file.path)
-                        .cloned()
-                        .unwrap_or(file)
-                })
-                .collect();
-            let titles: Vec<HeldTitle> = titles
-                .into_iter()
-                .map(|title| {
-                    rec.titles
-                        .iter()
-                        .find(|t| t.kind == title.kind && t.tmdb_id == title.tmdb_id)
-                        .cloned()
-                        .unwrap_or(title)
-                })
-                .collect();
-            // The titles the merged files are placed on: a file kept as the record stores it, which
-            // a correction made since the earlier read may have moved, takes its title with it, and
-            // a title only that read placed a file on goes.
-            let titles = crate::placing::titles_placed_on(&files, &titles, rec.titles.clone());
-            if files == *stored && titles == rec.titles {
-                return false;
+        self.update_torrent(hash, move |rec| replace_files_in(rec, placed))
+            .await
+    }
+
+    /// Ruling 23 of the episode numbering plan: [`Self::place_unread`], or
+    /// [`Self::replace_files`] when `files_read`, written only while each show of `read_by` has in
+    /// force the numbering given with it, the one the placing read the files by. `Ok(None)` when
+    /// one has come into force since, and nothing is written: the record would hold the old
+    /// numbers after the show's copies were placed again by the new ones. The check and the write
+    /// are made under the lock [`Self::put_numbering`] holds over its write and the change of what
+    /// is in force, so a numbering comes into force either before the check or after the write,
+    /// and a placing again that draws the show's records after it sees this record.
+    pub async fn write_placing(
+        &self,
+        hash: String,
+        placed: crate::torrents::Placed,
+        files_read: bool,
+        read_by: Vec<(u64, Option<crate::numbering::Numbering>)>,
+    ) -> Result<Option<bool>, AppError> {
+        let hash = hash.to_ascii_lowercase(); // case-normalised key (see put_torrent)
+        let db = self.db.clone();
+        let numberings = self.numberings.clone();
+        let writes = self.numbering_writes.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let _turn = writes.lock().unwrap_or_else(|e| e.into_inner());
+            let in_force = numberings.read().unwrap_or_else(|e| e.into_inner()).clone();
+            if read_by
+                .iter()
+                .any(|(show, read)| in_force.of(*show) != read.as_ref())
+            {
+                return Ok(None);
             }
-            rec.titles = titles;
-            rec.files = Files::Read(files);
-            true
+            let ctx = "write_placing";
+            Self::update_json::<TorrentRecord>(&db, TORRENTS_TABLE, &hash, ctx, move |rec| {
+                if files_read {
+                    replace_files_in(rec, placed)
+                } else {
+                    place_unread_in(rec, placed)
+                }
+            })
+            .map(|outcome| Some(outcome == Some(true)))
         })
-        .await
+        .await;
+        Self::flatten_join_app(result)
     }
 
     /// Ruling 25: name the read files of the record of the torrent `hash` as `info`, the new debrid

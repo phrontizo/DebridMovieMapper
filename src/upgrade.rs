@@ -19272,8 +19272,20 @@ mod tests {
     async fn consolidate_over_an_older_pack(
         opack: &crate::torrents::TorrentRecord,
     ) -> OlderPackConsolidation {
+        consolidate_over_an_older_pack_beside(opack, None).await
+    }
+
+    /// [`consolidate_over_an_older_pack`], with `beside` in the library too, as the torrent
+    /// `hlost`, listed as `tlost`.
+    async fn consolidate_over_an_older_pack_beside(
+        opack: &crate::torrents::TorrentRecord,
+        beside: Option<&crate::torrents::TorrentRecord>,
+    ) -> OlderPackConsolidation {
         let store = mem_store().await;
         put_read_torrent(&store, "topack", "opack", opack).await;
+        if let Some(beside) = beside {
+            put_read_torrent(&store, "tlost", "hlost", beside).await;
+        }
         let e3 = ep_record(1, 3, q1080_web());
         store.put_owned("e3".into(), e3.clone()).await.unwrap();
         for (e, h) in [(1, "opack"), (2, "opack"), (3, "e3")] {
@@ -19850,6 +19862,101 @@ mod tests {
         }
         assert!(h.app.store.get_torrent(h.pack_hash.clone()).await.is_none());
         assert!(h.deleted.lock().unwrap().contains(&"tpack2160".to_string()));
+    }
+
+    /// A torrent DMM fetched for [`SHOW_TMDB`] that lost its episodes (rule 12 of the episode
+    /// numbering design): its one file's name gives an episode TMDB does not list, so it is placed
+    /// on none and sits beside the show.
+    fn lost_its_episodes() -> crate::torrents::TorrentRecord {
+        let record = show_torrent(
+            Origin::Fetched,
+            vec![crate::torrents::FileRecord {
+                numbering: crate::numbering::FileNumbering::NotInTmdb,
+                quality: Some(q720_web()),
+                ..beside_the_show("S.S01E09.720p.WEB.mkv")
+            }],
+        );
+        assert!(record.lost_its_episodes(SHOW_TMDB));
+        record
+    }
+
+    /// Rule 12 of the episode numbering design: no prune of the upgrade removes a copy that lost
+    /// its episodes. Phase (a) swaps E01 to a better single and prunes the singleton it replaced;
+    /// the copy of the show that holds no episode counts among E01's copies, and stays.
+    #[tokio::test]
+    async fn a_per_episode_swap_keeps_a_copy_that_lost_its_episodes() {
+        let h = show_harness_singleton_720_ep().await;
+        let single = singleton_720(
+            Origin::Fetched,
+            "S.S01E01.720p.WEB/S.S01E01.720p.WEB.mkv",
+            false,
+        );
+        put_read_torrent(&h.app.store, "told720", &h.old_720_hash, &single).await;
+        put_read_torrent(&h.app.store, "tlost", "hlost", &lost_its_episodes()).await;
+        upgrade_show_episodes_and_packs(
+            &UpgradePass::new(&h.app),
+            h.tmdb,
+            &h.group_hashes,
+            Duration::from_secs(0),
+        )
+        .await;
+        let e1 = crate::store::episode_slot(h.tmdb, 1, 1);
+        let served = h.app.store.get_selection(e1).await.unwrap().hash;
+        assert_eq!(served, h.cand_1080_hash);
+        assert!(h
+            .app
+            .store
+            .get_torrent(h.old_720_hash.clone())
+            .await
+            .is_none());
+        assert_eq!(
+            h.app.store.get_torrent("hlost".into()).await,
+            Some(lost_its_episodes())
+        );
+    }
+
+    /// Rule 12 of the episode numbering design: pack correction replaces an over-ceiling pack and
+    /// prunes it, and keeps a copy of the show that lost its episodes.
+    #[tokio::test]
+    async fn a_pack_correction_keeps_a_copy_that_lost_its_episodes() {
+        let mut h = show_harness_pack_2160_with_1080_candidate().await;
+        h.set_allow_downgrade(true);
+        let pack = over_ceiling_pack(Origin::Fetched, false);
+        put_read_torrent(&h.app.store, "tpack2160", &h.pack_hash, &pack).await;
+        put_read_torrent(&h.app.store, "tlost", "hlost", &lost_its_episodes()).await;
+        upgrade_show_episodes_and_packs(
+            &UpgradePass::new(&h.app),
+            h.tmdb,
+            &h.group_hashes,
+            Duration::from_secs(0),
+        )
+        .await;
+        for e in 1..=2u32 {
+            let slot = crate::store::episode_slot(h.tmdb, 1, e);
+            let served = h.app.store.get_selection(slot).await.unwrap().hash;
+            assert_eq!(served, h.cand_1080_hash, "E{e} on the replacement");
+        }
+        assert!(h.app.store.get_torrent(h.pack_hash.clone()).await.is_none());
+        assert_eq!(
+            h.app.store.get_torrent("hlost".into()).await,
+            Some(lost_its_episodes())
+        );
+    }
+
+    /// Rule 12 of the episode numbering design: consolidation folds the season into a pack and
+    /// prunes the copies it supersedes, and keeps a copy of the show that lost its episodes. That
+    /// copy supplies no episode, so it is never among the copies consolidation supersedes, and
+    /// `keeping::protected` is not reached for it here.
+    #[tokio::test]
+    async fn consolidation_keeps_a_copy_that_lost_its_episodes() {
+        let opack = show_torrent(Origin::Fetched, older_pack_files(false));
+        let c = consolidate_over_an_older_pack_beside(&opack, Some(&lost_its_episodes())).await;
+        assert_consolidated(&c, "beside a copy that lost its episodes").await;
+        assert!(c.store.get_torrent("opack".into()).await.is_none());
+        assert_eq!(
+            c.store.get_torrent("hlost".into()).await,
+            Some(lost_its_episodes())
+        );
     }
 
     /// A downloaded torrent `id` of `hash` in the provider listing.

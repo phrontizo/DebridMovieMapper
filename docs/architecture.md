@@ -42,7 +42,7 @@ Each module has a page under `docs/modules/`, named after it.
 | `tmdb_client.rs` | TMDB search, details, show status, air dates, episode ids; `PacedRequests`, the pacing and retries Cinemeta's client shares |
 | `cinemeta.rs` | Cinemeta client: a show's episodes in IMDb's numbering with TMDB's id of each, and IMDb ids found by a title's name |
 | `numbering.rs` | The translation between the search's episode numbers (IMDb's) and TMDB's, and the reading of a release's file names by it; no I/O |
-| `renumber.rs` | `Refresher`, which reads each show's translation from Cinemeta and TMDB when it is due and stores it |
+| `renumber.rs` | `Refresher`, which reads each show's translation from Cinemeta and TMDB when it is due and stores it, then places a show's copies by a new translation and brings it into force (`Refresher::place_again`) |
 | `vfs.rs` | In-memory `Movies/` and `Shows/` tree, built from each video file's placement; episode names, `parse_se_all` |
 | `dav_fs.rs` | WebDAV view of the VFS; proxies CDN bytes; triggers repair |
 | `repair.rs` | Repair state machine and instant repair |
@@ -113,7 +113,7 @@ The jobs:
   Implemented in `tasks.rs`.
 - **Reconcile job** = `scheduler::reconcile_job` (every `WATCHLIST_SYNC_INTERVAL_SECS`, or at once on a nudge).
   It first reads the episode numberings that are due (`renumber::Refresher`), before it takes the run gate; a Cinemeta or a TMDB that does not answer ends that read and not the run.
-  It applies the list rules (`watchlist::maintain_lists`), then `reconcile_wanted` fetches listed movies and, once the library is idle, removes each torrent that holds a title nobody has listed for `REMOVAL_DELAY_SECS` and no title that is kept (`keeping.rs`).
+  It applies the list rules (`watchlist::maintain_lists`), then places again the copies of each show whose newly read translation is not yet in force and brings it into force (`renumber::Refresher::place_again`), then `reconcile_wanted` fetches listed movies and, once the library is idle, removes each torrent that holds a title nobody has listed for `REMOVAL_DELAY_SECS` and no title that is kept (`keeping.rs`).
   Last, it starts a pass on its own task, one at a time, that fetches the record of each listed title whose record is missing or has no name (`scheduler::TitleNamer`), so a listed title is named on the cards without waiting for the scan loop's daily pass, unless TMDB refuses it permanently or answers without a name.
   The pass's wait on a slow TMDB holds up no run, though a run's own fetches still ask TMDB as they go, and a run that finds a pass still going starts none and has that pass take the lists once more before it ends.
 - **Episode monitor** = `monitor_episodes` (every `EPISODE_CHECK_INTERVAL_SECS`, or at once on a nudge).
@@ -145,7 +145,7 @@ A stored token or release search that no client can be built from counts as miss
 
 The database records when first-start setup was finished (`Store::setup_finished_at`).
 Until it is, the service fetches nothing, and removes nothing from the library except in the two cases below that finish work the engine had already begun, so no title is removed for being on no list before an admin has finished setup.
-`watchlist::maintain_lists`, `watchlist::assign_direct_adds`, `reconcile_wanted`, `monitor_episodes`, `run_upgrade_once` and `renumber::Refresher::run` return at once.
+`watchlist::maintain_lists`, `watchlist::assign_direct_adds`, `reconcile_wanted`, `monitor_episodes`, `run_upgrade_once`, `renumber::Refresher::run` and `renumber::Refresher::place_again` return at once.
 At start-up and once a day the scan tick warns that setup is not finished, and the upgrade engine's start-up line says it waits for setup.
 The scan tick reads the record on every tick.
 While setup is not finished, it turns the engine's fetching off right before `observe` (`AcquisitionEngine::set_fetching_enabled`), so `acquire` adds nothing and `observe` reaps no dead or stuck `Verified` copy.

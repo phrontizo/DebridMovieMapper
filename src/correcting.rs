@@ -1592,10 +1592,18 @@ fn held_title(record: &TorrentRecord, placement: &Placement) -> Option<HeldTitle
 /// The release's cached listing when it lists every file of the record as the record holds it,
 /// else the record's files as a listing ([`listing_of_files`]).
 async fn listing_for(store: &crate::store::Store, hash: &str, files: &[FileRecord]) -> TorrentInfo {
-    store
-        .load_all_infos()
-        .await
-        .into_values()
+    listing_among(store.load_all_infos().await.values(), hash, files)
+}
+
+/// [`listing_for`] among the cached listings `infos`, so a caller that draws many records reads
+/// the cache once.
+pub(crate) fn listing_among<'a>(
+    infos: impl IntoIterator<Item = &'a TorrentInfo>,
+    hash: &str,
+    files: &[FileRecord],
+) -> TorrentInfo {
+    infos
+        .into_iter()
         .find(|info| {
             info.hash.eq_ignore_ascii_case(hash)
                 && files.iter().all(|f| {
@@ -1604,6 +1612,7 @@ async fn listing_for(store: &crate::store::Store, hash: &str, files: &[FileRecor
                         .any(|l| l.path == f.path && l.bytes == f.bytes)
                 })
         })
+        .cloned()
         .unwrap_or_else(|| listing_of_files(files))
 }
 
@@ -1957,7 +1966,7 @@ fn listed<'a>(listing: &'a TorrentInfo, file: &FileRecord) -> Result<&'a Torrent
 /// (`e|tmdb|season|episode`) does only while the file it names is placed on the episode, since
 /// the tree checks an episode's slot by its file: another file of the release placed on it does
 /// not count. A slot of another shape is left alone.
-fn serves(record: &TorrentRecord, slot: &str, entry: &SelectionEntry) -> bool {
+pub(crate) fn serves(record: &TorrentRecord, slot: &str, entry: &SelectionEntry) -> bool {
     let placed = match &record.files {
         Files::Read(files) => files
             .iter()

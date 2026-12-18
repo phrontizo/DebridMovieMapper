@@ -91,6 +91,9 @@ Only a title that is in the library through torrents DMM fetched for other title
 It can be played, and starting to watch it puts it on that user's list by rule 2, but it keeps no torrent.
 A title with no leaving time is never due, so nothing removes a torrent for it.
 
+A torrent DMM fetched for an episode can lose that episode when its show's episode numbers change and its file names give only episodes TMDB does not list (`docs/modules/renumber.md`).
+It still holds the show, so it stays while the show is kept and goes with the show when the list rule removes it.
+
 An entry that is removed, or that comes off because its user finished the title, writes a `list_left` row for its user and title, and the row keeps the entry as it was, so an `Add` of it puts the entry back unchanged.
 A row written by an earlier build has no entry, and neither has the row of an entry whose stored value could not be read, which is logged at warn.
 An entry can also be dropped (`ListChange::Drop`): it comes off with no `list_left` row, so the title is not among those that left the user's list, and a row the user already had for the title stays.
@@ -259,6 +262,7 @@ Every title such a torrent holds goes there, so a torrent of 24 films added dire
 The designated user is the user named by the `ui_settings` key `direct_add_user` (the constant `watchlist::DIRECT_ADD_USER`), or the admin created first when the key is absent or names a user who no longer exists.
 An admin changes it on the users page.
 A direct add of another copy of a title already in the library changes no list.
+A torrent of a show whose episode numbers came into force after the scan tick placed it is not recorded by that tick, so its titles go on the list one tick later, when the next tick records it by the new numbers (ruling 24 of the episode numbering plan, `docs/modules/tasks.md`).
 A direct add whose user's watch state cannot be read skips that title with a warn, and the safety net in `maintain_lists` adds it on a later run.
 The safety net gives the designated user every title that is on no list, has no leaving time, and is held by a torrent added directly or by a torrent DMM fetched for that title (`keeping::waiting_for_the_designated_user`), so a hand-added set of 24 films makes 24 entries.
 It gives nothing for a title that only came along inside torrents DMM fetched for other titles.

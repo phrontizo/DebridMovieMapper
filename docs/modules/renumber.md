@@ -1,14 +1,15 @@
 # `renumber.rs`
 
-Reads each show's translation between the search's episode numbers (IMDb's) and TMDB's, stores it and keeps it fresh.
+Reads each show's translation between the search's episode numbers (IMDb's) and TMDB's, stores it and keeps it fresh, and places a show's copies again when the translation they are placed by changes.
 What a translation is and how it is drawn is in `numbering.md`, and Cinemeta's client in `cinemeta.md`.
-The rules are 1 to 4 of `docs/superpowers/specs/2026-12-16-episode-numbering-design.md`, as changed by the decisions in `docs/superpowers/plans/2026-12-16-episode-numbering.md`.
-Every search asks by the translation in force (`scraper.md`), and the placing of files does not use it yet.
+The rules are 1 to 4 and 10 to 12 of `docs/superpowers/specs/2026-12-16-episode-numbering-design.md`, as changed by the decisions in `docs/superpowers/plans/2026-12-16-episode-numbering.md`.
+Every search asks by the translation in force (`scraper.md`), and so does the placing of a release's files (`placing.md`).
 
 ## When it runs
 
 `Refresher::run` is the first step of each reconcile run (`scheduler::reconcile_run`).
 It runs before the run takes `AppState::run_gate`: it lists and deletes nothing in the debrid account, and a switch to another account is not to wait for Cinemeta (`a_reconcile_run_refreshes_the_numberings_first`).
+What it reads comes into force later in the run, under the gate, when the show's copies are placed again (below).
 Until first-start setup is finished it reads nothing (`nothing_is_read_before_setup_is_finished`).
 
 It looks at each show that is on a list or that a counting record holds.
@@ -47,6 +48,7 @@ One with no stored IMDb id, or with one that is not well formed, is never read a
 
 When a pass has tried a show the monitor held back, it wakes the two watchlist jobs (`AppState::reconcile_nudge`), so the show does not wait for the monitor's next run as well (`a_new_show_is_searched_for_once_its_numbers_are_read`).
 Each such show wakes them once.
+A show whose read waits to come into force is left to placing again, which wakes the jobs when it brings the show into force (below).
 A fetch an admin asks for by hand, from the release list or as a pick, does not wait.
 
 ## Reading a show
@@ -66,7 +68,7 @@ It is logged at warn when it differs from the one the row had (`a_problem_is_log
 
 A `Problem`, or a show Cinemeta does not have, changes no translation the row holds under the same IMDb id: `read` and `in_force` stay, the problem and the time are stored, and the show is read again in a day (`a_bad_answer_keeps_a_good_translation`).
 Dropping the translation would move the show's files back to the wrong slots over one bad answer.
-Under another IMDb id the translation may be another show's, so `read` becomes none, and `in_force` follows the rule below (`a_bad_answer_keeps_nothing_read_under_another_imdb_id`).
+Under another IMDb id the translation may be another show's, so `read` becomes none, and placing again then puts the show's copies back by TMDB's numbers (`a_bad_answer_keeps_nothing_read_under_another_imdb_id`).
 
 ## The row
 
@@ -75,13 +77,75 @@ The `numbering` table holds a `numbering::NumberingRow` for each show, under its
 - `read` is what the last read gave, or what one before it gave when the last answer was bad.
 - `in_force` is the translation in use, the only one `Store::numberings` gives.
 
-While a counting record holds the show, a read writes `read` and leaves `in_force` as it was, because the show's copies are still placed by the old numbers (decision 7, `a_held_show_keeps_the_translation_in_force_when_another_is_read`).
-Nothing yet moves such a show's `in_force` on.
-When no counting record holds the show, there is nothing to place again and `in_force` becomes `read` at once (`a_show_nothing_holds_takes_its_numbering_at_once`).
-The records are read again for this right before the write, since a torrent can be recorded while the show is read (`a_copy_that_comes_during_the_read_is_waited_for`).
-If they cannot be read, the show counts as held.
+A read writes `read` and leaves `in_force` as it was, whether or not a record holds the show (ruling 17, `a_held_show_keeps_the_translation_in_force_when_another_is_read`).
+Only placing again, below, moves `in_force` on, once the show's copies are placed by what was read (decision 7).
+A show no record holds has nothing to move, so it comes into force at the next placing, later in the same reconcile run (`a_show_nothing_holds_takes_its_numbering_at_the_placing`).
+The refresher writes back the `in_force` it read when its pass began, which is safe only while the reconcile job, which runs the two one after the other, is the table's one writer.
 
 The row of a show that has left the library and the lists stays, and the show is read again when it comes back and the row is due.
+
+## Placing copies again
+
+`Refresher::place_again` runs in each reconcile run after `watchlist::maintain_lists` and before `reconcile_wanted`, under `AppState::run_gate`, since it writes slots, and only once setup is finished (`placing_again_waits_for_setup`).
+It also holds `AppState::redundant_removal`, so neither dedup nor an upgrade's prune judges copies while they move.
+It looks at each show whose `read` differs from its `in_force`, and brings it into force once (`placing_again_runs_once_per_change`).
+
+A show waits for a later run:
+
+- while a copy of it is `Pending`, since that copy was searched for by the old numbers and would be judged by the new ones; the upgrade engine and `observe`'s replacement fetch do not wait for a show's first read, so this covers them (`placing_again_waits_for_a_pending_copy`);
+- while a pick of it is open, for the same reason (`placing_again_waits_for_an_open_pick`);
+- while a torrent that holds the show was read within `UPGRADE_IDLE_SECS` (`ReadActivity::torrents_idle`, as an upgrade swap checks the torrents it changes), when a copy of it would move, so nothing moves under a player (ruling 25, `placing_again_waits_while_a_torrent_of_the_show_is_read`).
+
+A read of another title's torrent holds nothing back, so a library that is read all day does not keep a show's fetches waiting (`a_read_of_another_shows_torrent_does_not_hold_the_placing_back`).
+A torrent of the show whose own files stay where they are still counts, since the show's slots can move off it.
+A show none of whose copies moves comes into force even while its torrents are being read.
+
+The refresher keeps in memory since when each show has waited.
+The first run that finds a show has waited a day logs one line at info, with the last reason it waited, and no run after it does until the show comes into force (`a_show_that_has_waited_a_day_says_so_once`).
+A restart starts the count again.
+
+Otherwise every record that holds the show with its files read is drawn, counting or only shown.
+Each video file on or beside the show that no correction names is read again in one numbering, by `schema_v10::show_placements` under the new translation and for the episode the copy was fetched for, from the release's cached listing or the record's files as one (`correcting::listing_among`).
+Each file keeps its quality.
+A corrected file stays where its correction put it, and its correction is not read again (ruling 22, `a_corrected_file_is_not_placed_again`).
+A release whose corrections row does not decode is left as it is, and the show still comes into force (ruling 2, `a_copy_whose_corrections_cannot_be_read_is_left_out`).
+
+All the records that change are written in one `Store::apply_correction`, with their corrections rows, the lists and the plays as they were.
+The same write clears each slot of the show that names a file no longer placed on its episode, and a pick's mark goes with its slot (`a_pick_ends_when_its_slot_is_cleared`).
+The repoint and the episode monitor fill a cleared slot as they fill any empty one.
+Plays, turned-away rows and the marks of searches that found nothing stay on their episode (rule 11, `watch_state_turned_away_rows_and_fetch_marks_stay`).
+Nothing is deleted.
+
+When the write goes through, or nothing changed, the row is written with `in_force` set to `read`.
+When a record changed between the draw and the write, or the write fails, the show and its translation are left for the next run (`a_record_changed_meanwhile_is_left_for_the_next_run`).
+A show whose new read is no translation has its copies placed back by TMDB's numbers the same way (`a_show_that_becomes_alike_is_placed_back`).
+
+A scan tick shares the run gate, so it can place a torrent by the old numbers while a show is placed again, or after a show no record held came into force.
+Once the row is written, the show's records are drawn again and any that still differ are written (rulings 3 and 17, `a_copy_placed_meanwhile_by_the_old_numbers_is_placed_again`, `a_copy_recorded_as_an_unheld_show_comes_into_force_is_placed_again`).
+A copy that came to be checked after the first draw does not stop this second one, since the translation is in force by then and the copy is checked by it; the log line says so (`a_copy_checked_after_the_first_draw_does_not_stop_the_second`).
+When the second write is refused because a record changed after it was drawn, as when `observe` settles such a copy, the records are drawn and written once more, and only a second refusal logs a warning (`a_copy_settled_before_the_second_write_is_drawn_again`).
+A scan tick that writes after the second draw does not write by the old numbers: its placing write checks that the numberings it read are still in force, under the same lock as the write that brings one into force, and otherwise leaves the torrent for its next tick (ruling 23, `tasks.md`).
+The account mirror's write of a torrent with no record makes the same check (ruling 24, `tasks.md`).
+So does the account move, which first places each record it writes by the numberings in force with `placed_by_numbers_in_force`, as `placed_again` places a copy (ruling 26, `account_move.md`).
+
+Each show brought into force logs one line at info with how many copies moved and how many of them were left with no episode.
+A show that waits logs at debug, apart from the one line after a day.
+When copies moved, the run wakes the scan (`AppState::scan_nudge`), so the tree serves them by the new numbers at once (`copies_placed_again_wake_the_scan`).
+When a show came into force, it wakes the two watchlist jobs (`AppState::reconcile_nudge`).
+
+Until the show comes into force, the search and the placing use the translation in force before it (`a_numbering_is_not_used_before_its_copies_are_placed`, which places a release as a scan tick does).
+The episode monitor fetches nothing of a show whose `read` differs from its `in_force`, by either numbering, until placing again brings it into force and wakes it (`a_show_read_is_not_searched_for_until_its_numbers_are_in_force`).
+So a read that waits to come into force wakes no job: the monitor would leave the show anyway.
+
+### Copies left with no episode
+
+Placing again leaves a copy whose files name only episodes TMDB does not list with no episode of the show: `TorrentRecord::lost_its_episodes` (`torrents.md`).
+Hydra's Money Heist singles of Netflix's Part 2 end that way (`hydras_money_heist_ends_in_the_right_slots`).
+Such a copy stays in the account and supplies no episode: its view names no episode it was fetched for, so the episode monitor fetches what is missing, and `acquire` does not take it as covering an episode.
+Dedup, a per-episode swap, pack correction and a pick's swap keep it through `keeping::protected` (`keeping.md`); consolidation never counts it among the copies a pack supersedes, as it supplies no episode (`upgrade.md`).
+It goes with its show when the list rule removes the show (decision 4).
+
+A copy that placing again leaves with no episode because its file names give none at all is one of unknown coverage, as before (rule 42), and dedup keeps it too (`a_copy_left_with_no_episode_by_its_name_is_kept`).
 
 ## When a read fails
 

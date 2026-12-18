@@ -1,14 +1,22 @@
 //! Keeps each show's translation between the search's episode numbers (IMDb's) and TMDB's
-//! ([`crate::numbering`]) read and stored ([`Refresher`]).
+//! ([`crate::numbering`]) read and stored ([`Refresher`]), and places a show's copies again when
+//! the translation they are placed by changes ([`Refresher::place_again`]).
 
 use crate::app_state::AppState;
 use crate::cinemeta::CinemetaError;
+use crate::correcting::listing_of_files;
+use crate::corrections::{by_listed_path, Correction};
 use crate::error::AppError;
 use crate::numbering::{another_show, draw, same_counts, Drawn, Numbering, NumberingRow, Problem};
+use crate::rd_client::{TorrentFile, TorrentInfo};
+use crate::schema_v10::show_placements;
 use crate::scraper::MediaKind;
+use crate::short_hash;
+use crate::store::{episode_of_slot, OwnedStatus};
 use crate::tasks::{group_owned, stored_imdb_id};
 use crate::tmdb_client::{error_is_permanent, is_well_formed_imdb_id};
-use crate::vfs::MediaType;
+use crate::torrents::{FileRecord, Files, Placement, TitleRef, TorrentRecord};
+use crate::vfs::{is_video_file, MediaType};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
@@ -32,11 +40,15 @@ const SHOW_PUT_OFF_SECS: u64 = 86_400;
 const PASS_PUT_OFF_SECS: u64 = 3_600;
 
 /// Reads the translations of the shows that are listed or in the library, each when it is due, and
-/// stores them. The reconcile job runs it at the start of each run and keeps one for its life.
-/// What it puts off it keeps in memory, so a restart tries everything again.
+/// stores them, and brings each into force once the show's copies are placed by it
+/// ([`Refresher::place_again`]). The reconcile job runs it at the start of each run and keeps one
+/// for its life. What it puts off, and since when each show has waited to be placed again, it
+/// keeps in memory, so a restart tries everything again.
 #[derive(Default)]
 pub(crate) struct Refresher {
     put_off: Mutex<PutOff>,
+    /// The shows waiting to be placed again, by TMDB id ([`Refresher::place_again`]).
+    waiting: Mutex<HashMap<u64, Waiting>>,
 }
 
 #[derive(Default)]
@@ -114,7 +126,7 @@ impl Refresher {
     /// rest of the reconcile job.
     pub(crate) async fn run(&self, app: &AppState, now: u64) -> usize {
         let started = Instant::now();
-        if self.is_put_off(now) {
+        if self.let_go_if_put_off(now) {
             self.wake_for_those_tried(app);
             return 0;
         }
@@ -151,9 +163,15 @@ impl Refresher {
             let outcome = refresh(app, d, now).await;
             self.put_off().tried.insert(show);
             match outcome {
-                Ok(()) => {
+                Ok(waits) => {
                     read += 1;
-                    self.put_off().ended_a_pass.remove(&show);
+                    let mut put_off = self.put_off();
+                    put_off.ended_a_pass.remove(&show);
+                    // The episode monitor leaves it until it is in force, and the placing that
+                    // brings it into force wakes the monitor, so this read wakes nothing for it.
+                    if waits {
+                        put_off.held_back.remove(&show);
+                    }
                 }
                 Err(Failure::OfTheShow(why)) => {
                     info!(
@@ -188,7 +206,8 @@ impl Refresher {
     /// start-up. A try that failed counts, and so does a pass put off for an outage, so the show is
     /// then fetched by TMDB's numbers. `imdb_id` is the stored one ([`stored_imdb_id`]); a show
     /// with none, or with one that is not well formed, is never read and so never waited for. The
-    /// pass that tries a show held back here wakes the watchlist jobs.
+    /// pass that tries a show held back here wakes the watchlist jobs, unless what it read waits
+    /// to come into force: [`Refresher::place_again`] wakes them then.
     pub(crate) fn holds_back(
         &self,
         show: u64,
@@ -210,10 +229,11 @@ impl Refresher {
         true
     }
 
-    /// Whether an outage has put the next pass off beyond `now`. Every show held back then counts
-    /// as tried: one added while the failed pass was under way was not among the shows that pass
-    /// counted, and would otherwise wait for as long as the passes are put off.
-    fn is_put_off(&self, now: u64) -> bool {
+    /// Whether an outage has put the next pass off beyond `now`, and if so let go of every show
+    /// held back by counting it as tried: one added while the failed pass was under way was not
+    /// among the shows that pass counted, and would otherwise wait for as long as the passes are
+    /// put off.
+    fn let_go_if_put_off(&self, now: u64) -> bool {
         let mut put_off = self.put_off();
         if now >= put_off.pass_until {
             return false;
@@ -313,11 +333,13 @@ fn has_translation(row: &NumberingRow) -> bool {
     row.read.is_some() || row.in_force.is_some()
 }
 
-/// Read one show and store its row. What was read comes into force at once only while no counting
-/// record holds the show: otherwise its copies are still placed by the translation before, and
-/// that one stays in force. A bad answer changes no translation read under the same IMDb id, since
-/// dropping one would move the show's files.
-async fn refresh(app: &AppState, due: Due, now: u64) -> Result<(), Failure> {
+/// Read one show and store its row. What was read does not come into force here: the row keeps the
+/// translation in force when the pass read it, and [`Refresher::place_again`] brings the new one into force
+/// once the show's copies are placed by it. That write-back is safe only while the reconcile job,
+/// which runs both one after the other, is the table's one writer. A bad answer changes no
+/// translation read under the same IMDb id, since dropping one would move the show's files.
+/// Returns whether what was read waits to come into force.
+async fn refresh(app: &AppState, due: Due, now: u64) -> Result<bool, Failure> {
     let answer = timeout(TIME_LIMIT, read_answer(app, due.show, &due.imdb_id))
         .await
         .map_err(|_| Failure::OfAll("no full answer within two minutes".into()))??;
@@ -329,29 +351,20 @@ async fn refresh(app: &AppState, due: Due, now: u64) -> Result<(), Failure> {
         .row
         .map(|row| (row.read, row.in_force, row.problem))
         .unwrap_or_default();
-    let (read, in_force, problem) = match answer {
-        Answer::Bad(problem) if keeps => (was_read, was_in_force, problem),
-        answer => {
-            let (read, problem) = match answer {
-                Answer::Read(read) => (read, None),
-                Answer::Bad(problem) => (None, problem),
-            };
-            let in_force = if read == was_in_force || is_held(app, due.show).await {
-                was_in_force
-            } else {
-                read.clone()
-            };
-            (read, in_force, problem)
-        }
+    let (read, problem) = match answer {
+        Answer::Bad(problem) if keeps => (was_read, problem),
+        Answer::Read(read) => (read, None),
+        Answer::Bad(problem) => (None, problem),
     };
     let row = NumberingRow {
         imdb_id: due.imdb_id,
         fetched_at: now,
         read,
-        in_force,
+        in_force: was_in_force,
         problem,
     };
     let imdb_id = row.imdb_id.clone();
+    let waits = row.read != row.in_force;
     app.store
         .put_numbering(due.show, row)
         .await
@@ -363,21 +376,7 @@ async fn refresh(app: &AppState, due: Due, now: u64) -> Result<(), Failure> {
             what_is_wrong(problem)
         );
     }
-    Ok(())
-}
-
-/// Whether a counting record holds the show now. The records are read again here, since a torrent
-/// can have been recorded while the show was read. When they cannot be read, it counts as held.
-async fn is_held(app: &AppState, show: u64) -> bool {
-    match app.store.try_all_torrents().await {
-        Ok(records) => records
-            .iter()
-            .any(|(_, record)| record.counts() && record.holds(MediaKind::Series, show)),
-        Err(e) => {
-            debug!("renumber: the records could not be read ({e}); TMDB id {show} counts as held");
-            true
-        }
-    }
+    Ok(waits)
 }
 
 /// What Cinemeta and TMDB say now of the show `show`, whose IMDb id is `imdb_id`. A record of
@@ -412,6 +411,493 @@ async fn read_answer(app: &AppState, show: u64, imdb_id: &str) -> Result<Answer,
         Drawn::Differs(numbering) => Answer::Read(Some(numbering)),
         Drawn::Unusable(problem) => Answer::Bad(Some(problem)),
     })
+}
+
+/// Where [`Refresher::place_again_pausing`] lets a test act as another job would.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// A show's copies are drawn, and nothing is written yet.
+    Drawn,
+    /// The show's translation has just come into force.
+    InForce,
+    /// The show's copies are drawn again once it is in force, and nothing of that draw is written
+    /// yet.
+    DrawnAgain,
+}
+
+type Pause = dyn Fn(Stage) -> futures_util::future::BoxFuture<'static, ()> + Send + Sync;
+
+impl Refresher {
+    /// Bring every show whose translation read differs from the one in force into force, once its
+    /// copies are placed by it (rules 10 to 12 of
+    /// `docs/superpowers/specs/2026-12-16-episode-numbering-design.md`); returns how many shows
+    /// came into force. The reconcile job runs it under the run gate, after the list rules and
+    /// before its fetches, and it holds `AppState::redundant_removal`, so neither dedup nor an
+    /// upgrade's prune judges copies while they move. Until first-start setup is finished it does
+    /// nothing.
+    ///
+    /// A show waits for a later run while a copy of it is `Pending` or a pick of it is open, since
+    /// either was searched for by the old numbers and would be judged by the new ones, and, when a
+    /// copy of it would move, while a torrent that holds it is being read
+    /// ([`ReadActivity::torrents_idle`], ruling 25), so that nothing moves under a player; a read
+    /// of another title's torrent holds nothing back. The refresher remembers since when each show
+    /// has waited, and the first run that finds one has waited a day says so at info, once.
+    /// Otherwise every record that holds the show with its files read is placed again
+    /// ([`placed_again`]), and all the records that change are written in one transaction, with
+    /// the slots of the show they no longer fill cleared (a pick's mark goes with its slot).
+    /// Nothing is deleted, no correction is made or read again, and nothing keyed by an episode
+    /// (plays, turned-away rows, fetch marks) moves. When the write is refused because a record
+    /// changed meanwhile, or fails, the show is left for the next run with its translation as it
+    /// was. Once the translation is in force the records are drawn once more, since a scan tick
+    /// shares the run gate and may have placed a torrent by the old numbers meanwhile; a copy
+    /// checked meanwhile stops nothing then, and when that write is refused because a record
+    /// changed, the records are drawn and written once more before a warning
+    /// ([`place_meanwhile`]). Copies that moved wake the scan, so the tree serves them so at once,
+    /// and a show brought into force wakes the watchlist jobs, as the episode monitor leaves a
+    /// show until its read is in force.
+    ///
+    /// [`ReadActivity::torrents_idle`]: crate::read_activity::ReadActivity::torrents_idle
+    pub(crate) async fn place_again(&self, app: &AppState, now: u64) -> usize {
+        self.place_again_pausing(app, now, &|_| Box::pin(async {}))
+            .await
+    }
+
+    /// [`Refresher::place_again`], which awaits `pause` at each [`Stage`] of each show.
+    async fn place_again_pausing(&self, app: &AppState, now: u64, pause: &Pause) -> usize {
+        if app.store.setup_finished_at().await.is_none() {
+            return 0;
+        }
+        let rows = match app.store.numbering_rows().await {
+            Ok(rows) => rows,
+            Err(e) => {
+                warn!("renumber: the episode numberings could not be read ({e}); placing no copy again");
+                return 0;
+            }
+        };
+        let changed: Vec<(u64, NumberingRow)> = rows
+            .into_iter()
+            .filter(|(_, row)| row.read != row.in_force)
+            .collect();
+        // A show no longer waiting starts afresh the next time it waits.
+        self.waiting_shows()
+            .retain(|show, _| changed.iter().any(|(changed, _)| changed == show));
+        if changed.is_empty() {
+            return 0;
+        }
+        let (in_force, waits) = place_again_pausing(app, changed, now, pause).await;
+        let mut waiting = self.waiting_shows();
+        for (show, wait) in waits {
+            let Some(wait) = wait else {
+                waiting.remove(&show);
+                continue;
+            };
+            let since = waiting.entry(show).or_insert(Waiting {
+                since: now,
+                said: false,
+            });
+            if !since.said && now.saturating_sub(since.since) >= WAIT_SAID_AFTER_SECS {
+                since.said = true;
+                info!(
+                    "renumber: TMDB id {show} has waited a day for its copies to be placed by its new episode numbers ({}); the episode monitor fetches nothing of it until they are",
+                    wait.why()
+                );
+            }
+        }
+        in_force
+    }
+
+    fn waiting_shows(&self) -> MutexGuard<'_, HashMap<u64, Waiting>> {
+        self.waiting.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Why [`bring_into_force`] left a show for a later run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wait {
+    /// A pick of it is open.
+    Picked,
+    /// A copy of it is `Pending`.
+    Checked,
+    /// A torrent that holds it was read within the idle window.
+    Read,
+    /// Its records could not be read or written, or one changed while they were placed again.
+    Failed,
+}
+
+impl Wait {
+    fn why(self) -> &'static str {
+        match self {
+            Wait::Picked => "a pick of it is open",
+            Wait::Checked => "a copy of it is being checked",
+            Wait::Read => "a torrent of it is being read",
+            Wait::Failed => "its copies could not be placed again",
+        }
+    }
+}
+
+/// How long a show waits to be placed again before the refresher says so at info.
+const WAIT_SAID_AFTER_SECS: u64 = 86_400;
+
+/// Since when a show has waited to be placed again, and whether that has been said at info.
+struct Waiting {
+    since: u64,
+    said: bool,
+}
+
+/// Bring each show of `changed`, whose translation read differs from the one in force, into force
+/// once its copies are placed by it ([`Refresher::place_again`]). Returns how many came into force,
+/// and each show with why it waits, or `None` when it came into force.
+async fn place_again_pausing(
+    app: &AppState,
+    changed: Vec<(u64, NumberingRow)>,
+    now: u64,
+    pause: &Pause,
+) -> (usize, Vec<(u64, Option<Wait>)>) {
+    let _judging = app.redundant_removal.lock().await;
+    let picked = match app.store.try_pick_requests().await {
+        Ok(requests) => requests
+            .into_iter()
+            .filter(|req| {
+                req.scope.title.kind == MediaKind::Series
+                    && !matches!(req.state, crate::picking::PickState::Failed { .. })
+            })
+            .map(|req| req.scope.title.tmdb_id)
+            .collect::<HashSet<u64>>(),
+        Err(e) => {
+            warn!("renumber: the picks could not be read ({e}); placing no copy again");
+            let waits = changed.iter().map(|(show, _)| (*show, Some(Wait::Failed)));
+            return (0, waits.collect());
+        }
+    };
+    let idle_window = Duration::from_secs(app.config.get().upgrade.idle_secs);
+    let (mut in_force, mut moved, mut waits) = (0, 0, Vec::new());
+    for (show, row) in changed {
+        if picked.contains(&show) {
+            debug!("renumber: TMDB id {show} has an open pick; its copies are placed again later");
+            waits.push((show, Some(Wait::Picked)));
+            continue;
+        }
+        match bring_into_force(app, show, row, idle_window, now, pause).await {
+            Ok(moved_of_the_show) => {
+                in_force += 1;
+                moved += moved_of_the_show;
+                waits.push((show, None));
+            }
+            Err(wait) => waits.push((show, Some(wait))),
+        }
+    }
+    // The tree serves the copies moved by the next scan tick, and that tick is now.
+    if moved > 0 {
+        app.scan_nudge.send_modify(|n| *n = n.wrapping_add(1));
+    }
+    // The episode monitor leaves a show whose read is not in force, so it is woken once one is.
+    if in_force > 0 {
+        app.reconcile_nudge.send_modify(|n| *n = n.wrapping_add(1));
+    }
+    (in_force, waits)
+}
+
+/// Place the copies of the show `show` by what `row` read and bring it into force
+/// ([`Refresher::place_again`]). Returns how many of its copies moved once it came into force, or
+/// why it waits.
+async fn bring_into_force(
+    app: &AppState,
+    show: u64,
+    row: NumberingRow,
+    idle_window: Duration,
+    now: u64,
+    pause: &Pause,
+) -> Result<usize, Wait> {
+    let numbering = row.read.clone();
+    let drawn = match draw_show(app, show, numbering.as_ref()).await {
+        Ok(drawn) => drawn,
+        Err(e) => {
+            warn!("renumber: the copies of TMDB id {show} could not be read ({e}); they are placed again later");
+            return Err(Wait::Failed);
+        }
+    };
+    if drawn.pending {
+        debug!("renumber: a copy of TMDB id {show} is being checked; its copies are placed again later");
+        return Err(Wait::Checked);
+    }
+    if !drawn.changes.is_empty()
+        && !app
+            .read_activity
+            .torrents_idle(&drawn.own, idle_window)
+            .await
+    {
+        debug!("renumber: a torrent of TMDB id {show} is being read; its copies are placed again later");
+        return Err(Wait::Read);
+    }
+    pause(Stage::Drawn).await;
+    let (moved, left) = drawn.counts(show);
+    if !write(app, drawn.changes, now).await {
+        info!("renumber: a copy of TMDB id {show} changed while it was placed again; trying again at the next run");
+        return Err(Wait::Failed);
+    }
+    let row = NumberingRow {
+        in_force: numbering.clone(),
+        ..row
+    };
+    if let Err(e) = app.store.put_numbering(show, row).await {
+        warn!("renumber: the episode numbering of TMDB id {show} could not be brought into force ({e}); trying again at the next run");
+        return Err(Wait::Failed);
+    }
+    pause(Stage::InForce).await;
+    let (more, more_left, checked) =
+        place_meanwhile(app, show, numbering.as_ref(), now, pause).await;
+    let (moved, left) = (moved + more, left + more_left);
+    let checked = if checked {
+        "; a copy of it that came meanwhile is checked by the new numbers"
+    } else {
+        ""
+    };
+    info!("renumber: TMDB id {show} is placed by its episode numbering: {moved} copies moved, {left} of them left with no episode{checked}");
+    Ok(moved)
+}
+
+/// Once the show `show` is in force by `numbering`, place each record a scan tick wrote by the old
+/// numbers since the first draw. A copy that came to be checked meanwhile stops nothing here: the
+/// translation is in force, so it is checked by it. A write refused because a record changed
+/// meanwhile, as `observe` settling a copy, is drawn and tried once more. Returns how many records
+/// moved, how many of them place no episode of the show, and whether a copy of it is `Pending`.
+async fn place_meanwhile(
+    app: &AppState,
+    show: u64,
+    numbering: Option<&Numbering>,
+    now: u64,
+    pause: &Pause,
+) -> (usize, usize, bool) {
+    let mut tries = 2;
+    loop {
+        tries -= 1;
+        let again = match draw_show(app, show, numbering).await {
+            Ok(again) => again,
+            Err(e) => {
+                warn!("renumber: the copies of TMDB id {show} could not be read again ({e})");
+                return (0, 0, false);
+            }
+        };
+        if again.changes.is_empty() {
+            return (0, 0, again.pending);
+        }
+        let (moved, left) = again.counts(show);
+        pause(Stage::DrawnAgain).await;
+        if write(app, again.changes, now).await {
+            return (moved, left, again.pending);
+        }
+        if tries == 0 {
+            warn!("renumber: a copy of TMDB id {show} recorded while it was placed again could not be placed by its numbering");
+            return (0, 0, again.pending);
+        }
+    }
+}
+
+/// What [`draw_show`] drew of a show.
+struct ShowDrawn {
+    /// Each record that changes, with the slots it no longer fills.
+    changes: Vec<crate::correcting::CopyChange>,
+    /// A copy of the show is `Pending`. Its record is drawn as the others are.
+    pending: bool,
+    /// The hash of every record that holds the show: the torrents whose reads hold its placing back.
+    own: Vec<String>,
+}
+
+impl ShowDrawn {
+    /// How many records change, and how many of them place no episode of `show` afterwards.
+    fn counts(&self, show: u64) -> (usize, usize) {
+        let left = self
+            .changes
+            .iter()
+            .filter(|change| change.after.episodes_of(show).is_empty())
+            .count();
+        (self.changes.len(), left)
+    }
+}
+
+/// Every record that holds the show `show` with its files read, placed again under `numbering`
+/// ([`placed_again`]), each with the episode slots of the show that name a file of it no longer
+/// placed on that episode. A release whose corrections row does not decode is left out, as
+/// nothing can tell which of its files a person placed.
+async fn draw_show(
+    app: &AppState,
+    show: u64,
+    numbering: Option<&Numbering>,
+) -> Result<ShowDrawn, AppError> {
+    let records = app.store.try_all_torrents().await?;
+    let pending = records.iter().any(|(_, record)| {
+        let fetched_for_it = record
+            .fetched_for
+            .is_some_and(|f| f.kind == MediaKind::Series && f.tmdb_id == show);
+        record.counts()
+            && record.status == OwnedStatus::Pending
+            && (fetched_for_it || record.holds(MediaKind::Series, show))
+    });
+    let own = records
+        .iter()
+        .filter(|(_, record)| record.holds(MediaKind::Series, show))
+        .map(|(hash, _)| hash.clone())
+        .collect();
+    let corrections = app.store.try_all_corrections().await?;
+    let selection = app.store.try_all_selection().await?;
+    let infos = app.store.load_all_infos().await;
+    let mut changes = Vec::new();
+    for (hash, record) in &records {
+        let Files::Read(files) = &record.files else {
+            continue;
+        };
+        if !record.holds(MediaKind::Series, show) {
+            continue;
+        }
+        let key = hash.to_ascii_lowercase();
+        if corrections.unreadable.contains(&key) {
+            info!(
+                "renumber: the corrections of {} cannot be read; it is not placed again",
+                short_hash(hash)
+            );
+            continue;
+        }
+        let row = corrections.of(hash);
+        let listing = crate::correcting::listing_among(infos.values(), hash, files);
+        let Some(after) = placed_again(record, show, &listing, row, numbering) else {
+            continue;
+        };
+        let slots = selection
+            .iter()
+            .filter(|(slot, entry)| {
+                entry.hash.eq_ignore_ascii_case(hash)
+                    && episode_of_slot(slot).is_some_and(|(id, _, _)| id == show)
+                    && !crate::correcting::serves(&after, slot, entry)
+            })
+            .cloned()
+            .collect();
+        changes.push(crate::correcting::CopyChange {
+            hash: key,
+            before: record.clone(),
+            after,
+            corrections: row.to_vec(),
+            corrections_before: row.to_vec(),
+            slots,
+        });
+    }
+    Ok(ShowDrawn {
+        changes,
+        pending,
+        own,
+    })
+}
+
+/// The record `record` with its files of the show `show` placed again under `numbering`, or
+/// `None` when nothing changes. Every video file on or beside the show that no correction of
+/// `corrections` names is read again in one numbering, as the scan reads a release's files
+/// ([`show_placements`]), for the episode the copy was fetched for, from `listing`, the release's
+/// cached listing or its files as one. Each keeps its quality, and a corrected file is left where
+/// its correction put it.
+fn placed_again(
+    record: &TorrentRecord,
+    show: u64,
+    listing: &TorrentInfo,
+    corrections: &[Correction],
+    numbering: Option<&Numbering>,
+) -> Option<TorrentRecord> {
+    let Files::Read(files) = &record.files else {
+        return None;
+    };
+    let corrected = by_listed_path(corrections, &listing_of_files(files));
+    let the_show = TitleRef {
+        kind: MediaKind::Series,
+        tmdb_id: show,
+    };
+    let of_the_show = |file: &FileRecord| match &file.placement {
+        Placement::Episodes { tmdb_id, .. } => *tmdb_id == show,
+        Placement::Nothing { beside } => *beside == Some(the_show),
+        Placement::Film { .. } => false,
+    };
+    let read: Vec<usize> = (0..files.len())
+        .filter(|&i| {
+            let file = &files[i];
+            of_the_show(file) && !corrected.contains_key(&file.path) && is_video_file(&file.path)
+        })
+        .collect();
+    let videos = read
+        .iter()
+        .map(|&i| listing.files.iter().find(|l| l.path == files[i].path))
+        .collect::<Option<Vec<&TorrentFile>>>()?;
+    let searched = record.fetched_for.and_then(|f| f.episode_of(show));
+    let mut placed = files.clone();
+    for (i, (placement, read_as)) in read
+        .into_iter()
+        .zip(show_placements(listing, &videos, show, numbering, searched))
+    {
+        placed[i].placement = placement;
+        placed[i].numbering = read_as;
+    }
+    (placed != *files).then(|| TorrentRecord {
+        files: Files::Read(placed),
+        ..record.clone()
+    })
+}
+
+/// Ruling 26 of the episode numbering plan: `record`, whose files may have been placed by numbers
+/// that are no longer in force, with its files of each show it holds or was fetched for placed
+/// again by what `numberings` has in force ([`placed_again`], from its files as one listing and
+/// with the release's `corrections`), and the numbering of each such show the placing read, for a
+/// write checked against what is in force then (`Store::put_torrent_if_absent_by`). A record whose
+/// files are unread is given back as it is, with no show to check: the scan places its files.
+pub(crate) fn placed_by_numbers_in_force(
+    record: TorrentRecord,
+    corrections: &[Correction],
+    numberings: &crate::numbering::Numberings,
+) -> (TorrentRecord, Vec<(u64, Option<Numbering>)>) {
+    if !record.files_read() {
+        return (record, Vec::new());
+    }
+    let shows: BTreeSet<u64> = record
+        .titles
+        .iter()
+        .filter(|title| title.kind == MediaKind::Series)
+        .map(|title| title.tmdb_id)
+        .chain(
+            record
+                .fetched_for
+                .filter(|f| f.kind == MediaKind::Series)
+                .map(|f| f.tmdb_id),
+        )
+        .collect();
+    let mut record = record;
+    let mut read_by = Vec::with_capacity(shows.len());
+    for show in shows {
+        let numbering = numberings.of(show);
+        if let Files::Read(files) = &record.files {
+            let listing = listing_of_files(files);
+            if let Some(after) = placed_again(&record, show, &listing, corrections, numbering) {
+                record = after;
+            }
+        }
+        read_by.push((show, numbering.cloned()));
+    }
+    (record, read_by)
+}
+
+/// Write `changes` in one transaction, with the corrections rows, the lists and the plays as they
+/// are. Returns whether they were written; nothing to write is written.
+async fn write(app: &AppState, changes: Vec<crate::correcting::CopyChange>, now: u64) -> bool {
+    if changes.is_empty() {
+        return true;
+    }
+    let write = crate::store::CorrectionWrite {
+        copies: changes,
+        lists: Vec::new(),
+        plays: Vec::new(),
+        now,
+    };
+    match app.store.apply_correction(write).await {
+        Ok(written) => written,
+        Err(e) => {
+            warn!("renumber: the copies placed again could not be written ({e})");
+            false
+        }
+    }
 }
 
 /// `problem` in the words of a log line.
@@ -690,10 +1176,12 @@ mod tests {
         assert!(rig.app.store.numberings().by_imdb("tt6468322").is_none());
     }
 
-    /// A listed show with no copy has nothing placed by the old numbers. A torrent that is only
-    /// shown holds nothing, and neither does a film with the show's number.
+    /// Ruling 17: the refresher only reads, and placing again brings every show into force. A
+    /// listed show with no copy has nothing placed by the old numbers, so it comes into force at
+    /// the next placing. A torrent that is only shown holds nothing, and neither does a film with
+    /// the show's number.
     #[tokio::test]
-    async fn a_show_nothing_holds_takes_its_numbering_at_once() {
+    async fn a_show_nothing_holds_takes_its_numbering_at_the_placing() {
         let rig = Rig::new(money_heist_at_cinemeta("tt6468322"), money_heist_at_tmdb()).await;
         rig.list(MONEY_HEIST, "tt6468322").await;
         let shown = TorrentRecord {
@@ -712,6 +1200,9 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(rig.run(T).await, 1);
+        assert_eq!(rig.row(MONEY_HEIST).await, Some(money_heist_row(None)));
+        assert!(rig.app.store.numberings().of(MONEY_HEIST).is_none());
+        assert_eq!(place_again(&rig.app, T).await, 1);
         assert_eq!(
             rig.row(MONEY_HEIST).await,
             Some(money_heist_row(Some(money_heist())))
@@ -721,9 +1212,10 @@ mod tests {
         assert_eq!(in_force.by_imdb("tt6468322"), Some(&money_heist()));
     }
 
-    /// A torrent recorded while the show is being read was placed by the old numbers too.
+    /// A torrent recorded while the show is being read was placed by the old numbers too, so the
+    /// read is not in force until the placing has placed it by the new ones.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_copy_that_comes_during_the_read_is_waited_for() {
+    async fn a_copy_that_comes_during_the_read_is_placed_by_the_new_numbers() {
         let mut rig = Rig::new(money_heist_at_cinemeta("tt6468322"), Vec::new()).await;
         rig.list(MONEY_HEIST, "tt6468322").await;
         let routes = money_heist_at_tmdb();
@@ -731,7 +1223,7 @@ mod tests {
         let tmdb = crate::test_loopback::serve_fn(move |request| {
             let target = request.split(' ').nth(1).unwrap();
             if target == season_target(MONEY_HEIST, 3) {
-                let put = store.put_torrent("h1".into(), holding(MONEY_HEIST));
+                let put = store.put_torrent(hash_of((3, 1)), single((3, 1)));
                 tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(put))
                     .unwrap();
             }
@@ -743,6 +1235,19 @@ mod tests {
             Arc::new(TmdbClient::with_base_url("k".into(), tmdb.base.clone()).unwrap());
         assert_eq!(rig.run(T).await, 1);
         assert_eq!(rig.row(MONEY_HEIST).await, Some(money_heist_row(None)));
+        assert_eq!(
+            rig.app.store.get_torrent(hash_of((3, 1))).await,
+            Some(single((3, 1)))
+        );
+        assert_eq!(place_again(&rig.app, T).await, 1);
+        assert_eq!(
+            rig.app.store.get_torrent(hash_of((3, 1))).await,
+            Some(translated((3, 1), (3, 1), (2, 1)))
+        );
+        assert_eq!(
+            rig.row(MONEY_HEIST).await,
+            Some(money_heist_row(Some(money_heist())))
+        );
     }
 
     /// The translation between a show TMDB has as one season of four episodes and the search as two,
@@ -840,7 +1345,8 @@ mod tests {
     }
 
     /// A translation read under another IMDb id may be another show's, so a bad answer under the
-    /// new one does not keep it. A held show's copies are still placed by what is in force.
+    /// new one does not keep it. What is in force stays until the show's copies are placed by TMDB's
+    /// numbers, held or not (ruling 17).
     #[tokio::test]
     async fn a_bad_answer_keeps_nothing_read_under_another_imdb_id() {
         for held in [true, false] {
@@ -858,11 +1364,17 @@ mod tests {
                 rig.put_row(7, &row).await;
                 assert_eq!(rig.run(T + 1).await, 1);
                 let now = NumberingRow {
-                    in_force: held.then(|| split_after(1)),
+                    in_force: Some(split_after(1)),
                     problem,
                     ..alike_row(&imdb(7), T + 1)
                 };
-                assert_eq!(rig.row(7).await, Some(now), "{held} {problem:?}");
+                assert_eq!(rig.row(7).await, Some(now.clone()), "{held} {problem:?}");
+                assert_eq!(place_again(&rig.app, T + 1).await, 1);
+                let placed = NumberingRow {
+                    in_force: None,
+                    ..now
+                };
+                assert_eq!(rig.row(7).await, Some(placed), "{held} {problem:?}");
             }
         }
     }
@@ -1121,10 +1633,7 @@ mod tests {
         let rig = Rig::new(money_heist_at_cinemeta("tt6468322"), tmdb).await;
         rig.list(MONEY_HEIST, "tt6468322").await;
         assert_eq!(rig.run(T).await, 1);
-        assert_eq!(
-            rig.row(MONEY_HEIST).await,
-            Some(money_heist_row(Some(money_heist())))
-        );
+        assert_eq!(rig.row(MONEY_HEIST).await, Some(money_heist_row(None)));
     }
 
     /// Cinemeta not answering, or TMDB, ends the pass at the first show and holds the next one off
@@ -1219,11 +1728,8 @@ mod tests {
         rig.title(7, Some(&imdb(7))).await;
         assert_eq!(rig.run(T + 2).await, 1);
         let row = rig.row(7).await.unwrap();
-        assert_eq!((row.imdb_id, row.fetched_at), (imdb(7), T + 2));
-        assert_eq!(
-            rig.app.store.numberings().of(7).unwrap().asked_as((1, 3)),
-            (2, 1)
-        );
+        assert_eq!((&row.imdb_id, row.fetched_at), (&imdb(7), T + 2));
+        assert_eq!(row.read.unwrap().asked_as((1, 3)), (2, 1));
     }
 
     #[tokio::test]
@@ -1350,10 +1856,897 @@ mod tests {
         rig.app.store.fail_torrent_reads_after(0);
         assert_eq!(rig.run(T).await, 0);
         assert!(rig.cinemeta.requests().is_empty());
-        rig.app.store.fail_torrent_reads_after(1);
+        rig.app.store.fail_torrent_reads_after(usize::MAX);
         assert_eq!(rig.run(T).await, 1);
         let row = rig.row(7).await.unwrap();
         assert!(row.read.is_some());
-        assert_eq!(row.in_force, None, "the second read of the records failed");
+        assert_eq!(
+            row.in_force, None,
+            "the refresher brings nothing into force"
+        );
+    }
+
+    // ── placing copies again ──────────────────────────────────────────────
+
+    const GB: u64 = 1_000_000_000;
+
+    type Deleted = Arc<std::sync::Mutex<Vec<String>>>;
+
+    /// Money Heist as its records hold it.
+    fn heist() -> crate::torrents::HeldTitle {
+        crate::torrents::HeldTitle {
+            imdb_id: "tt6468322".into(),
+            ..fixtures::show(MONEY_HEIST, "Money Heist", "2017")
+        }
+    }
+
+    /// A release's file of Money Heist whose name gives the episode `ep`.
+    fn named(ep: Ep) -> String {
+        format!("Money.Heist.S{:02}E{:02}.1080p.WEB.mkv", ep.0, ep.1)
+    }
+
+    /// The hash of the single [`single`] gives for `ep`.
+    fn hash_of(ep: Ep) -> String {
+        format!("h{}{:02}", ep.0, ep.1)
+    }
+
+    fn slot(ep: Ep) -> String {
+        crate::store::episode_slot(MONEY_HEIST, ep.0, ep.1)
+    }
+
+    /// The single DMM fetched for TMDB's episode `ep` by TMDB's number, before the show was
+    /// translated: its file's name gives `ep`, and it is placed there.
+    fn single(ep: Ep) -> TorrentRecord {
+        let mut record = fixtures::fetched(
+            &heist(),
+            vec![heist()],
+            vec![fixtures::episode_file(&named(ep), GB, MONEY_HEIST, &[ep])],
+        );
+        record.fetched_for = Some(crate::torrents::FetchedFor {
+            kind: MediaKind::Series,
+            tmdb_id: MONEY_HEIST,
+            season: Some(ep.0),
+            episode: Some(ep.1),
+        });
+        record
+    }
+
+    /// An app whose setup is finished, whose library is idle, and whose debrid service notes each
+    /// delete.
+    async fn placing_app() -> (AppState, Deleted) {
+        let deleted = Deleted::default();
+        let provider = MockProvider {
+            deleted: deleted.clone(),
+            ..Default::default()
+        };
+        let store = Store::in_memory();
+        let app =
+            crate::tasks::test_support::test_app(store, Arc::new(provider), None, false).await;
+        (app, deleted)
+    }
+
+    /// [`single`] of `ep` in the library, in its episode's slot.
+    async fn hold_single(app: &AppState, ep: Ep) {
+        put(app, &hash_of(ep), single(ep)).await;
+        let entry = crate::store::SelectionEntry {
+            hash: hash_of(ep),
+            file_path: named(ep),
+        };
+        app.store.put_selection(slot(ep), entry).await.unwrap();
+    }
+
+    async fn put(app: &AppState, hash: &str, record: TorrentRecord) {
+        app.store.put_torrent(hash.into(), record).await.unwrap();
+    }
+
+    async fn record(app: &AppState, hash: &str) -> TorrentRecord {
+        app.store.get_torrent(hash.into()).await.unwrap()
+    }
+
+    async fn served(app: &AppState, ep: Ep) -> Option<String> {
+        app.store.get_selection(slot(ep)).await.map(|e| e.hash)
+    }
+
+    /// The refresher has read Money Heist's translation, and the copies are still placed by
+    /// TMDB's numbers.
+    async fn read_heist(app: &AppState) {
+        let row = money_heist_row(None);
+        app.store.put_numbering(MONEY_HEIST, row).await.unwrap();
+    }
+
+    async fn heist_row(app: &AppState) -> NumberingRow {
+        let rows = app.store.numbering_rows().await.unwrap();
+        rows.into_iter()
+            .find(|(show, _)| *show == MONEY_HEIST)
+            .map(|(_, row)| row)
+            .unwrap()
+    }
+
+    /// What `single(fetched_for)` holds once its file `named(as_named)` is read in Money Heist's
+    /// translation and placed on TMDB's `placed`.
+    fn translated(fetched_for: Ep, as_named: Ep, placed: Ep) -> TorrentRecord {
+        let mut record = single(fetched_for);
+        record.files = crate::torrents::Files::Read(vec![crate::torrents::FileRecord {
+            numbering: crate::numbering::FileNumbering::Translated,
+            ..fixtures::episode_file(&named(as_named), GB, MONEY_HEIST, &[placed])
+        }]);
+        record
+    }
+
+    /// [`Refresher::place_again`] by a refresher of its own, which remembers no wait.
+    async fn place_again(app: &AppState, now: u64) -> usize {
+        Refresher::default().place_again(app, now).await
+    }
+
+    /// Run [`Refresher::place_again_pausing`], which runs `act` at `when`.
+    async fn place_again_with<F, Fut>(app: &AppState, when: Stage, act: F) -> usize
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let act = Arc::new(act);
+        let pause = move |stage: Stage| -> futures_util::future::BoxFuture<'static, ()> {
+            let act = act.clone();
+            Box::pin(async move {
+                if stage == when {
+                    act().await;
+                }
+            })
+        };
+        Refresher::default()
+            .place_again_pausing(app, T, &pause)
+            .await
+    }
+
+    /// Hydra's Money Heist: 15 singles of season 1, 9 of season 2 and 8 of season 3, each fetched
+    /// by TMDB's number and placed there. Read in Money Heist's numbering, season 1 stays, the nine
+    /// are Netflix's cut and hold no episode, and the eight are Part 3, TMDB's S02E01..08. Every
+    /// slot they no longer fill is cleared, the episode monitor plans the rest of seasons 2 and 3,
+    /// and nothing is deleted.
+    #[tokio::test]
+    async fn hydras_money_heist_ends_in_the_right_slots() {
+        let (app, deleted) = placing_app().await;
+        let season = |s: u32, n: u32| (1..=n).map(move |e| (s, e));
+        let held: Vec<Ep> = season(1, 15)
+            .chain(season(2, 9))
+            .chain(season(3, 8))
+            .collect();
+        for &ep in &held {
+            hold_single(&app, ep).await;
+        }
+        read_heist(&app).await;
+
+        assert_eq!(place_again(&app, T).await, 1);
+
+        for ep in season(1, 15) {
+            assert_eq!(record(&app, &hash_of(ep)).await, single(ep), "{ep:?}");
+            assert_eq!(served(&app, ep).await, Some(hash_of(ep)), "{ep:?}");
+        }
+        for ep in season(2, 9) {
+            let nine = record(&app, &hash_of(ep)).await;
+            assert!(nine.episodes_of(MONEY_HEIST).is_empty(), "{ep:?}");
+            assert!(nine.lost_its_episodes(MONEY_HEIST), "{ep:?}");
+            assert_eq!(served(&app, ep).await, None, "{ep:?}");
+        }
+        for (e, ep) in (1..).zip(season(3, 8)) {
+            let eight = record(&app, &hash_of(ep)).await;
+            assert_eq!(eight, translated(ep, ep, (2, e)), "{ep:?}");
+            assert_eq!(served(&app, ep).await, None, "{ep:?}");
+        }
+        let copies = app.store.try_all_copies().await.unwrap();
+        let owned = crate::tasks::group_owned(&copies);
+        let present = held.iter().map(|&ep| hash_of(ep)).collect();
+        let aired = crate::tasks::AiredEpisodes {
+            pairs: season(1, 15)
+                .chain(season(2, 16))
+                .chain(season(3, 10))
+                .collect(),
+            complete: true,
+            absent_seasons: Vec::new(),
+            complete_for_the_plan: true,
+        };
+        let lister = crate::wanted::Lister {
+            user_id: "u1".into(),
+            watched_episodes: Vec::new(),
+            keep_forever: false,
+            ui_added_at: None,
+        };
+        let planned = crate::tasks::plan_episode_actions(
+            MONEY_HEIST,
+            &[lister],
+            owned.get(&(MediaType::Show, MONEY_HEIST)),
+            &present,
+            &aired,
+            false,
+        );
+        let missing: Vec<_> = (9..=16)
+            .map(|e| (2, e))
+            .chain(season(3, 10))
+            .map(|(season, episode)| crate::wanted::Action::AcquireEpisode {
+                tmdb_id: MONEY_HEIST,
+                season,
+                episode,
+            })
+            .collect();
+        assert_eq!(planned, missing);
+        assert!(deleted.lock().unwrap().is_empty());
+        assert_eq!(heist_row(&app).await, money_heist_row(Some(money_heist())));
+        assert_eq!(app.store.numberings().of(MONEY_HEIST), Some(&money_heist()));
+    }
+
+    /// A translation is brought into force once, and the next run has nothing to do until another
+    /// is read.
+    #[tokio::test]
+    async fn placing_again_runs_once_per_change() {
+        let (app, _) = placing_app().await;
+        hold_single(&app, (3, 1)).await;
+        read_heist(&app).await;
+        assert_eq!(place_again(&app, T).await, 1);
+        let written = app.store.corrections_written();
+        assert_eq!(place_again(&app, T).await, 0);
+        assert_eq!(
+            app.store.corrections_written(),
+            written,
+            "nothing is written"
+        );
+        assert_eq!(
+            record(&app, &hash_of((3, 1))).await,
+            translated((3, 1), (3, 1), (2, 1))
+        );
+
+        let alike = NumberingRow {
+            read: None,
+            ..money_heist_row(Some(money_heist()))
+        };
+        app.store.put_numbering(MONEY_HEIST, alike).await.unwrap();
+        assert_eq!(place_again(&app, T).await, 1);
+        assert_eq!(record(&app, &hash_of((3, 1))).await, single((3, 1)));
+    }
+
+    /// Copies placed again wake the scan, so the tree serves them by the new numbers at once and not
+    /// at the next tick. A show with nothing to move does not.
+    #[tokio::test]
+    async fn copies_placed_again_wake_the_scan() {
+        let (app, _) = placing_app().await;
+        read_heist(&app).await;
+        let scan = app.scan_nudge.subscribe();
+        assert_eq!(place_again(&app, T).await, 1);
+        assert!(!scan.has_changed().unwrap(), "nothing moved");
+
+        hold_single(&app, (3, 1)).await;
+        let alike = NumberingRow {
+            read: None,
+            ..money_heist_row(Some(money_heist()))
+        };
+        app.store.put_numbering(MONEY_HEIST, alike).await.unwrap();
+        put(&app, &hash_of((3, 1)), translated((3, 1), (3, 1), (2, 1))).await;
+        assert_eq!(place_again(&app, T).await, 1);
+        assert!(scan.has_changed().unwrap(), "a copy moved");
+    }
+
+    /// Ruling 25: nothing moves under a player. While a torrent of the show is being read, here one
+    /// whose own files stay where they are, the show waits and the next run tries again. A show
+    /// with nothing to move comes into force meanwhile.
+    #[tokio::test]
+    async fn placing_again_waits_while_a_torrent_of_the_show_is_read() {
+        let (app, _) = placing_app().await;
+        hold_single(&app, (1, 1)).await;
+        hold_single(&app, (3, 1)).await;
+        read_heist(&app).await;
+        let other = NumberingRow {
+            imdb_id: imdb(7),
+            read: Some(split_after(1)),
+            ..alike_row(&imdb(7), T)
+        };
+        app.store.put_numbering(7, other).await.unwrap();
+        app.read_activity.touch(&hash_of((1, 1))).await;
+
+        assert_eq!(place_again(&app, T).await, 1);
+        assert_eq!(record(&app, &hash_of((3, 1))).await, single((3, 1)));
+        assert_eq!(served(&app, (3, 1)).await, Some(hash_of((3, 1))));
+        assert_eq!(heist_row(&app).await, money_heist_row(None));
+        assert_eq!(app.store.numberings().of(7), Some(&split_after(1)));
+    }
+
+    /// Ruling 25: a read of another show's torrent holds nothing back, so a library read all day
+    /// does not hold a show's fetches for good.
+    #[tokio::test]
+    async fn a_read_of_another_shows_torrent_does_not_hold_the_placing_back() {
+        let (app, _) = placing_app().await;
+        hold_single(&app, (3, 1)).await;
+        let film = fixtures::fetched(
+            &fixtures::film(603, "The Matrix", "1999"),
+            vec![fixtures::film(603, "The Matrix", "1999")],
+            vec![fixtures::film_file("The.Matrix.1999.mkv", GB, 603)],
+        );
+        put(&app, "hfilm", film).await;
+        read_heist(&app).await;
+        app.read_activity.touch("hfilm").await;
+
+        assert_eq!(place_again(&app, T).await, 1);
+        assert_eq!(
+            record(&app, &hash_of((3, 1))).await,
+            translated((3, 1), (3, 1), (2, 1))
+        );
+        assert_eq!(heist_row(&app).await, money_heist_row(Some(money_heist())));
+    }
+
+    /// Ruling 25: a show that has waited a day says so at info, once, and not again while it goes
+    /// on waiting.
+    #[tokio::test]
+    async fn a_show_that_has_waited_a_day_says_so_once() {
+        const DAY: u64 = 86_400;
+        let (app, _) = placing_app().await;
+        hold_single(&app, (3, 1)).await;
+        read_heist(&app).await;
+        app.read_activity.touch(&hash_of((3, 1))).await;
+        let refresher = Refresher::default();
+        let run = |at: u64| {
+            crate::test_log::capture_async(tracing::Level::INFO, refresher.place_again(&app, at))
+        };
+        let said = |logs: &str| logs.contains("TMDB id 71446") && logs.contains("waited a day");
+
+        for at in [T, T + DAY - 1] {
+            let (in_force, logs) = run(at).await;
+            assert_eq!(in_force, 0);
+            assert!(!said(&logs), "{at}: {logs}");
+        }
+        let (in_force, logs) = run(T + DAY).await;
+        assert_eq!(in_force, 0);
+        assert!(said(&logs), "{logs}");
+        assert_eq!(logs.matches("waited a day").count(), 1, "{logs}");
+        let (_, logs) = run(T + DAY + 1).await;
+        assert!(!said(&logs), "{logs}");
+        assert_eq!(heist_row(&app).await, money_heist_row(None));
+    }
+
+    /// A copy being checked was searched for by the old numbers, so the show waits until it has
+    /// settled: here `observe`'s replacement, staged before the translation was read.
+    #[tokio::test]
+    async fn placing_again_waits_for_a_pending_copy() {
+        let (app, _) = placing_app().await;
+        hold_single(&app, (3, 1)).await;
+        let mut staged = single((3, 2));
+        staged.status = crate::store::OwnedStatus::Pending;
+        staged.files = crate::torrents::Files::Unread {
+            episodes: vec![(3, 2)],
+            quality: None,
+        };
+        put(&app, "staged", staged.clone()).await;
+        read_heist(&app).await;
+
+        assert_eq!(place_again(&app, T).await, 0);
+        assert_eq!(record(&app, &hash_of((3, 1))).await, single((3, 1)));
+        assert_eq!(heist_row(&app).await, money_heist_row(None));
+
+        staged.status = crate::store::OwnedStatus::Verified;
+        put(&app, "staged", staged).await;
+        assert_eq!(place_again(&app, T).await, 1);
+        assert_eq!(
+            record(&app, &hash_of((3, 1))).await,
+            translated((3, 1), (3, 1), (2, 1))
+        );
+    }
+
+    /// An open pick of the show was searched for by the old numbers too, so the show waits until
+    /// it is swapped in or fails.
+    #[tokio::test]
+    async fn placing_again_waits_for_an_open_pick() {
+        use crate::picking::{PickRequest, PickScope, PickState};
+        let (app, _) = placing_app().await;
+        hold_single(&app, (3, 1)).await;
+        read_heist(&app).await;
+        let mut pick = PickRequest {
+            scope: PickScope {
+                title: crate::torrents::TitleRef {
+                    kind: MediaKind::Series,
+                    tmdb_id: MONEY_HEIST,
+                },
+                episode: Some((3, 2)),
+            },
+            hash: "hpick".into(),
+            holds: crate::release::Holds::ThisEpisode,
+            passed_over: Vec::new(),
+            by: "a".into(),
+            by_name: "A".into(),
+            at: T,
+            state: PickState::Waiting,
+            fetch_retakes: 0,
+            check_put_off_at: None,
+        };
+        app.store.put_pick_request(pick.clone()).await.unwrap();
+
+        assert_eq!(place_again(&app, T).await, 0);
+        assert_eq!(record(&app, &hash_of((3, 1))).await, single((3, 1)));
+        assert_eq!(heist_row(&app).await, money_heist_row(None));
+
+        pick.state = PickState::Failed {
+            reason: "gone".into(),
+            at: T,
+        };
+        app.store.put_pick_request(pick).await.unwrap();
+        assert_eq!(place_again(&app, T).await, 1);
+    }
+
+    /// The setup gate holds it back with the rest of the reconcile job.
+    #[tokio::test]
+    async fn placing_again_waits_for_setup() {
+        let store = Store::in_memory();
+        let provider = Arc::new(MockProvider::default());
+        let app = crate::tasks::test_support::app_before_setup(store, provider, None, false).await;
+        hold_single(&app, (3, 1)).await;
+        read_heist(&app).await;
+        assert_eq!(place_again(&app, T).await, 0);
+        assert_eq!(record(&app, &hash_of((3, 1))).await, single((3, 1)));
+        assert_eq!(heist_row(&app).await, money_heist_row(None));
+        crate::tasks::test_support::finish_setup(&app.store).await;
+        assert_eq!(place_again(&app, T).await, 1);
+    }
+
+    /// Between the refresh and the placing, the search and the placing use TMDB's numbers: a
+    /// translation read is not in force until the show's copies are placed by it.
+    #[tokio::test]
+    async fn a_numbering_is_not_used_before_its_copies_are_placed() {
+        use crate::scraper::{MockScraper, NumberedScraper, Scraper};
+        let rig = Rig::new(money_heist_at_cinemeta("tt6468322"), money_heist_at_tmdb()).await;
+        rig.hold_as("h1", MONEY_HEIST, "tt6468322").await;
+        rig.list(MONEY_HEIST, "tt6468322").await;
+        let inner = Arc::new(MockScraper::default());
+        let search = NumberedScraper {
+            inner: inner.clone(),
+            store: rig.app.store.clone(),
+        };
+        let asked = |ep: Ep| search.find("tt6468322", MediaKind::Series, Some(ep.0), Some(ep.1));
+
+        assert_eq!(rig.run(T).await, 1);
+        assert_eq!(rig.row(MONEY_HEIST).await, Some(money_heist_row(None)));
+        assert!(rig.app.store.numberings().of(MONEY_HEIST).is_none());
+        asked((3, 9)).await.unwrap();
+        let as_named = crate::numbering::FileNumbering::AsNamed;
+        assert_eq!(
+            scan_places(&rig.app, &named((3, 9)), (3, 9)).await,
+            [(on_episode((3, 9)), as_named)]
+        );
+
+        assert_eq!(place_again(&rig.app, T).await, 1);
+        asked((3, 9)).await.unwrap();
+        let finds: Vec<_> = inner.finds().into_iter().map(|(_, s, e)| (s, e)).collect();
+        assert_eq!(finds, [(Some(3), Some(9)), (Some(5), Some(9))]);
+        let translated = crate::numbering::FileNumbering::Translated;
+        assert_eq!(
+            scan_places(&rig.app, &named((5, 9)), (3, 9)).await,
+            [(on_episode((3, 9)), translated)]
+        );
+    }
+
+    /// Money Heist's episode `ep`, as a file is placed on it.
+    fn on_episode(ep: Ep) -> crate::torrents::Placement {
+        crate::torrents::Placement::Episodes {
+            tmdb_id: MONEY_HEIST,
+            episodes: vec![ep],
+        }
+    }
+
+    /// What a scan tick places the release of one file `name`, fetched for TMDB's `fetched_for`,
+    /// as: each file's placement and the numbering it was read in, by the numberings in force.
+    async fn scan_places(
+        app: &AppState,
+        name: &str,
+        fetched_for: Ep,
+    ) -> Vec<(crate::torrents::Placement, crate::numbering::FileNumbering)> {
+        let file = fixtures::episode_file(name, GB, MONEY_HEIST, &[fetched_for]);
+        let listing = crate::correcting::listing_of_files(&[file]);
+        let request = single(fetched_for).request_for(MediaKind::Series, MONEY_HEIST);
+        let nothing = crate::torrents::Placed {
+            titles: Vec::new(),
+            files: Vec::new(),
+        };
+        let placing = crate::placing::place_torrent(
+            &listing,
+            request.as_ref(),
+            &nothing,
+            &[],
+            &app.store.numberings(),
+            &TmdbClient::offline().await,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .await;
+        let crate::placing::Placing::Done(placed) = placing else {
+            panic!("the scan could not place {name}");
+        };
+        placed
+            .files
+            .into_iter()
+            .map(|f| (f.placement, f.numbering))
+            .collect()
+    }
+
+    /// A file a person placed stays where they put it, and its correction is not read again: it
+    /// does not choose the release's numbering either. The release's other file is placed again.
+    #[tokio::test]
+    async fn a_corrected_file_is_not_placed_again() {
+        let (app, _) = placing_app().await;
+        let mut pack = single((3, 1));
+        let corrected = fixtures::episode_file(&named((3, 1)), GB, MONEY_HEIST, &[(3, 1)]);
+        pack.files = crate::torrents::Files::Read(vec![
+            corrected.clone(),
+            fixtures::episode_file(&named((3, 2)), GB, MONEY_HEIST, &[(3, 2)]),
+        ]);
+        put(&app, "pack", pack.clone()).await;
+        let correction = crate::corrections::fixtures::correction(
+            &named((3, 1)),
+            GB,
+            crate::torrents::Placement::Episodes {
+                tmdb_id: MONEY_HEIST,
+                episodes: vec![(3, 4)],
+            },
+            corrected.placement.clone(),
+        );
+        app.store
+            .put_corrections("pack".into(), vec![correction.clone()])
+            .await
+            .unwrap();
+        read_heist(&app).await;
+
+        assert_eq!(place_again(&app, T).await, 1);
+        let crate::torrents::Files::Read(files) = record(&app, "pack").await.files else {
+            panic!("the files are read");
+        };
+        assert_eq!(files[0], corrected);
+        assert_eq!(
+            files[1],
+            crate::torrents::FileRecord {
+                numbering: crate::numbering::FileNumbering::Translated,
+                ..fixtures::episode_file(&named((3, 2)), GB, MONEY_HEIST, &[(2, 2)])
+            }
+        );
+        assert_eq!(
+            app.store.corrections_of("pack".into()).await.unwrap(),
+            vec![correction]
+        );
+    }
+
+    /// A pick whose slot is cleared ends with it; a pick of a slot that keeps its file stays.
+    #[tokio::test]
+    async fn a_pick_ends_when_its_slot_is_cleared() {
+        let (app, _) = placing_app().await;
+        hold_single(&app, (1, 1)).await;
+        hold_single(&app, (2, 1)).await;
+        let mark = |ep: Ep| {
+            (
+                slot(ep),
+                crate::picking::SlotPick {
+                    hash: hash_of(ep),
+                    passed_over: Vec::new(),
+                    by: "a".into(),
+                    at: 1,
+                },
+            )
+        };
+        app.store
+            .put_slot_picks(vec![mark((1, 1)), mark((2, 1))])
+            .await
+            .unwrap();
+        read_heist(&app).await;
+
+        assert_eq!(place_again(&app, T).await, 1);
+        let marks = app.store.try_live_slot_picks().await.unwrap();
+        assert_eq!(marks.into_iter().collect::<Vec<_>>(), vec![mark((1, 1))]);
+        hold_single(&app, (2, 1)).await;
+        let marks = app.store.try_live_slot_picks().await.unwrap();
+        assert!(
+            !marks.contains_key(&slot((2, 1))),
+            "the mark went with its slot"
+        );
+    }
+
+    /// A record changed between the draw and the write leaves the whole show, and its
+    /// translation, for the next run.
+    #[tokio::test]
+    async fn a_record_changed_meanwhile_is_left_for_the_next_run() {
+        let (app, _) = placing_app().await;
+        hold_single(&app, (3, 1)).await;
+        hold_single(&app, (3, 2)).await;
+        read_heist(&app).await;
+        let mut changed = single((3, 2));
+        changed.added_at += 1;
+        let store = app.store.clone();
+        let written = changed.clone();
+        let changing = move || {
+            let store = store.clone();
+            let written = written.clone();
+            async move {
+                store.put_torrent(hash_of((3, 2)), written).await.unwrap();
+            }
+        };
+
+        assert_eq!(place_again_with(&app, Stage::Drawn, changing).await, 0);
+        assert_eq!(record(&app, &hash_of((3, 1))).await, single((3, 1)));
+        assert_eq!(record(&app, &hash_of((3, 2))).await, changed);
+        assert_eq!(served(&app, (3, 1)).await, Some(hash_of((3, 1))));
+        assert_eq!(heist_row(&app).await, money_heist_row(None));
+
+        assert_eq!(place_again(&app, T).await, 1);
+        let mut placed = translated((3, 2), (3, 2), (2, 2));
+        placed.added_at += 1;
+        assert_eq!(record(&app, &hash_of((3, 2))).await, placed);
+    }
+
+    /// Ruling 3: a scan tick shares the run gate, so it can place a torrent by the old numbers
+    /// while the show is placed again. Once the translation is in force, the show's records are
+    /// drawn once more and such a torrent is placed by it.
+    #[tokio::test]
+    async fn a_copy_placed_meanwhile_by_the_old_numbers_is_placed_again() {
+        let (app, _) = placing_app().await;
+        hold_single(&app, (3, 1)).await;
+        read_heist(&app).await;
+        let store = app.store.clone();
+        let scanned = move || {
+            let store = store.clone();
+            async move {
+                store
+                    .put_torrent(hash_of((3, 2)), single((3, 2)))
+                    .await
+                    .unwrap();
+            }
+        };
+
+        assert_eq!(place_again_with(&app, Stage::InForce, scanned).await, 1);
+        assert_eq!(
+            record(&app, &hash_of((3, 1))).await,
+            translated((3, 1), (3, 1), (2, 1))
+        );
+        assert_eq!(
+            record(&app, &hash_of((3, 2))).await,
+            translated((3, 2), (3, 2), (2, 2))
+        );
+    }
+
+    /// Ruling 17: a show no record holds comes into force at once, and a torrent a scan tick
+    /// recorded by the old numbers meanwhile is placed by the new ones.
+    #[tokio::test]
+    async fn a_copy_recorded_as_an_unheld_show_comes_into_force_is_placed_again() {
+        let (app, _) = placing_app().await;
+        read_heist(&app).await;
+        let store = app.store.clone();
+        let scanned = move || {
+            let store = store.clone();
+            async move {
+                store
+                    .put_torrent(hash_of((3, 2)), single((3, 2)))
+                    .await
+                    .unwrap();
+            }
+        };
+
+        assert_eq!(place_again_with(&app, Stage::InForce, scanned).await, 1);
+        assert_eq!(heist_row(&app).await, money_heist_row(Some(money_heist())));
+        assert_eq!(
+            record(&app, &hash_of((3, 2))).await,
+            translated((3, 2), (3, 2), (2, 2))
+        );
+    }
+
+    /// A copy that comes to be checked after the first draw does not stop the second: the
+    /// translation is in force by then, so the copy is checked by it, and a torrent a scan tick
+    /// placed by the old numbers meanwhile is still placed by the new ones.
+    #[tokio::test]
+    async fn a_copy_checked_after_the_first_draw_does_not_stop_the_second() {
+        let (app, _) = placing_app().await;
+        hold_single(&app, (3, 1)).await;
+        read_heist(&app).await;
+        let mut staged = single((3, 3));
+        staged.status = crate::store::OwnedStatus::Pending;
+        staged.files = crate::torrents::Files::Unread {
+            episodes: vec![(3, 3)],
+            quality: None,
+        };
+        let store = app.store.clone();
+        let meanwhile = move || {
+            let (store, staged) = (store.clone(), staged.clone());
+            async move {
+                store.put_torrent("staged".into(), staged).await.unwrap();
+                store
+                    .put_torrent(hash_of((3, 2)), single((3, 2)))
+                    .await
+                    .unwrap();
+            }
+        };
+
+        assert_eq!(place_again_with(&app, Stage::InForce, meanwhile).await, 1);
+        assert_eq!(
+            record(&app, &hash_of((3, 2))).await,
+            translated((3, 2), (3, 2), (2, 2))
+        );
+        assert_eq!(heist_row(&app).await, money_heist_row(Some(money_heist())));
+    }
+
+    /// A copy a scan tick placed by the old numbers while it was being checked, and which `observe`
+    /// settles between the second draw and its write: the write is refused, as a record changed,
+    /// so the show's records are drawn once more and the copy is placed by the new numbers.
+    #[tokio::test]
+    async fn a_copy_settled_before_the_second_write_is_drawn_again() {
+        let (app, _) = placing_app().await;
+        hold_single(&app, (3, 1)).await;
+        read_heist(&app).await;
+        let mut checked = single((3, 2));
+        checked.status = crate::store::OwnedStatus::Pending;
+        let settled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let store = app.store.clone();
+        let pause = move |stage: Stage| -> futures_util::future::BoxFuture<'static, ()> {
+            let (store, checked, settled) = (store.clone(), checked.clone(), settled.clone());
+            Box::pin(async move {
+                match stage {
+                    Stage::InForce => store.put_torrent(hash_of((3, 2)), checked).await.unwrap(),
+                    Stage::DrawnAgain
+                        if !settled.swap(true, std::sync::atomic::Ordering::SeqCst) =>
+                    {
+                        let verified = TorrentRecord {
+                            status: crate::store::OwnedStatus::Verified,
+                            ..checked
+                        };
+                        store.put_torrent(hash_of((3, 2)), verified).await.unwrap();
+                    }
+                    _ => {}
+                }
+            })
+        };
+
+        let in_force = Refresher::default()
+            .place_again_pausing(&app, T, &pause)
+            .await;
+        assert_eq!(in_force, 1);
+        assert_eq!(
+            record(&app, &hash_of((3, 2))).await,
+            translated((3, 2), (3, 2), (2, 2))
+        );
+    }
+
+    /// A show whose new read says it is numbered alike has its copies placed back by TMDB's
+    /// numbers, and the slots they leave are cleared.
+    #[tokio::test]
+    async fn a_show_that_becomes_alike_is_placed_back() {
+        let (app, _) = placing_app().await;
+        put(&app, &hash_of((2, 1)), translated((2, 1), (3, 1), (2, 1))).await;
+        let entry = crate::store::SelectionEntry {
+            hash: hash_of((2, 1)),
+            file_path: named((3, 1)),
+        };
+        app.store.put_selection(slot((2, 1)), entry).await.unwrap();
+        let alike = NumberingRow {
+            read: None,
+            ..money_heist_row(Some(money_heist()))
+        };
+        app.store.put_numbering(MONEY_HEIST, alike).await.unwrap();
+
+        assert_eq!(place_again(&app, T).await, 1);
+        let mut back = single((2, 1));
+        back.files = crate::torrents::Files::Read(vec![fixtures::episode_file(
+            &named((3, 1)),
+            GB,
+            MONEY_HEIST,
+            &[(3, 1)],
+        )]);
+        assert_eq!(record(&app, &hash_of((2, 1))).await, back);
+        assert_eq!(served(&app, (2, 1)).await, None);
+        assert!(app.store.numberings().of(MONEY_HEIST).is_none());
+    }
+
+    /// Rule 11: what is said of an episode stays on it. Plays, turned-away rows and the marks of
+    /// searches that found nothing do not follow a file that moves.
+    #[tokio::test]
+    async fn watch_state_turned_away_rows_and_fetch_marks_stay() {
+        let (app, _) = placing_app().await;
+        hold_single(&app, (2, 1)).await;
+        hold_single(&app, (3, 1)).await;
+        let play = crate::watch_state::WatchUpdate {
+            media_type: MediaType::Show,
+            tmdb_id: MONEY_HEIST,
+            item: crate::watch_state::ItemWatch {
+                season: 2,
+                episode: 1,
+                played: true,
+                position_secs: 0,
+                last_played_at: Some(5),
+            },
+        };
+        app.store
+            .merge_watch("u1".into(), vec![play])
+            .await
+            .unwrap();
+        let row = crate::turned_away::fixtures::row(
+            &hash_of((3, 1)),
+            crate::turned_away::fixtures::episode(MONEY_HEIST, 3, 1),
+            vec![crate::torrents::TitleRef {
+                kind: MediaKind::Series,
+                tmdb_id: MONEY_HEIST,
+            }],
+            5,
+        );
+        app.store.turn_away(vec![row]).await.unwrap();
+        app.store.record_fetch_miss(slot((2, 9)), 5).await.unwrap();
+        let watch = app.store.all_watch().await;
+        let turned_away = app.store.try_turned_away().await.unwrap();
+        let misses = app.store.all_fetch_misses().await;
+        read_heist(&app).await;
+
+        assert_eq!(place_again(&app, T).await, 1);
+        assert_eq!(
+            record(&app, &hash_of((3, 1))).await,
+            translated((3, 1), (3, 1), (2, 1))
+        );
+        assert_eq!(app.store.all_watch().await, watch);
+        assert_eq!(app.store.try_turned_away().await.unwrap(), turned_away);
+        assert_eq!(app.store.all_fetch_misses().await, misses);
+    }
+
+    /// Ruling 2: a copy whose corrections cannot be read is left as it is, and the show still
+    /// comes into force.
+    #[tokio::test]
+    async fn a_copy_whose_corrections_cannot_be_read_is_left_out() {
+        let (app, _) = placing_app().await;
+        hold_single(&app, (3, 1)).await;
+        hold_single(&app, (3, 2)).await;
+        app.store
+            .put_raw_row("corrections", &hash_of((3, 2)), b"not a row");
+        read_heist(&app).await;
+
+        assert_eq!(place_again(&app, T).await, 1);
+        assert_eq!(
+            record(&app, &hash_of((3, 1))).await,
+            translated((3, 1), (3, 1), (2, 1))
+        );
+        assert_eq!(record(&app, &hash_of((3, 2))).await, single((3, 2)));
+        assert_eq!(served(&app, (3, 2)).await, Some(hash_of((3, 2))));
+        assert_eq!(heist_row(&app).await, money_heist_row(Some(money_heist())));
+    }
+
+    /// A copy placing again leaves with no episode, though TMDB lists the episodes of its name, is
+    /// one of unknown coverage: dedup keeps it beside a better copy of the episode it filled, and
+    /// it still covers the show's episodes.
+    #[tokio::test]
+    async fn a_copy_left_with_no_episode_by_its_name_is_kept() {
+        let (app, _) = placing_app().await;
+        let mut part = single((3, 1));
+        part.files = crate::torrents::Files::Read(vec![fixtures::episode_file(
+            "Money.Heist.Finale.mkv",
+            GB,
+            MONEY_HEIST,
+            &[(3, 1)],
+        )]);
+        put(&app, "part", part).await;
+        let better = translated((3, 1), (5, 1), (3, 1));
+        put(&app, "better", better.clone()).await;
+        read_heist(&app).await;
+
+        assert_eq!(place_again(&app, T).await, 1);
+        let part = record(&app, "part").await;
+        assert!(part.episodes_of(MONEY_HEIST).is_empty());
+        assert!(!part.lost_its_episodes(MONEY_HEIST));
+        assert_eq!(record(&app, "better").await, better);
+        let records = app.store.try_all_torrents().await.unwrap();
+        let infos: std::collections::HashMap<String, crate::rd_client::TorrentInfo> = records
+            .iter()
+            .map(|(hash, rec)| {
+                let crate::torrents::Files::Read(files) = &rec.files else {
+                    panic!("read");
+                };
+                (hash.clone(), crate::correcting::listing_of_files(files))
+            })
+            .collect();
+        let files = infos.iter().map(|(h, i)| (h.clone(), i)).collect();
+        let kept = [(MediaType::Show, MONEY_HEIST)].into_iter().collect();
+        let plan = crate::tasks::plan_dedup(
+            &records,
+            &kept,
+            &app.store.all_selection().await,
+            &files,
+            &crate::tasks::test_support::default_config()
+                .acquisition
+                .prefs,
+            &crate::corrections::AllCorrections::default(),
+            crate::selection::DecidedTables::default().decided(),
+        );
+        assert!(plan.remove.is_empty(), "{:?}", plan.remove);
     }
 }

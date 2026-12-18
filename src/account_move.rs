@@ -763,6 +763,41 @@ fn turned_away_and_needed_nowhere(
     true
 }
 
+/// The record `record` of the release `hash`, with the files of each show it holds placed again by
+/// the numbers in force now, from its files and the release's corrections
+/// (`renumber::placed_by_numbers_in_force`), and the numbering of each such show, for the write
+/// to check. They are read for each release, so a translation that comes into force during a run
+/// places the run's later releases of its show. `None` when the release's corrections cannot be
+/// read: the release waits for the next run.
+async fn placed_by_numbers_in_force(
+    app: &AppState,
+    hash: &str,
+    record: TorrentRecord,
+) -> Option<(
+    TorrentRecord,
+    Vec<(u64, Option<crate::numbering::Numbering>)>,
+)> {
+    let corrections = if record.files_read() {
+        match app.store.corrections_of(hash.to_string()).await {
+            Ok(corrections) => corrections,
+            Err(e) => {
+                warn!(
+                    "move: the corrections of {} could not be read ({e}); trying again at the next run",
+                    short_hash(hash)
+                );
+                return None;
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    Some(crate::renumber::placed_by_numbers_in_force(
+        record,
+        &corrections,
+        &app.store.numberings(),
+    ))
+}
+
 /// Rules 32 to 34 of the settings design and 43 to 45 of the torrent-holds-files design for one
 /// waiting `item`, against what the run read (`reads`). A release whose record is `Verified` is
 /// brought over, and one still `Pending` waits for its check. With no record: a release that names
@@ -780,6 +815,10 @@ fn turned_away_and_needed_nowhere(
 /// [`Handled::AddFailed`]. An add the account took whose record could not be written is
 /// [`Handled::Asked`] too, since it cost a request and the account took it. With `may_ask` false,
 /// one that would be asked for waits for the next run ([`Handled::NotAsked`]).
+/// Each record written is placed by the episode numbers in force as the release is handled
+/// ([`placed_by_numbers_in_force`]), and written only while they still are: a show that comes into
+/// force by other numbers during its add leaves the release for the next run, the add deleted
+/// again.
 async fn handle(app: &AppState, item: &MoveItem, reads: &RunReads, may_ask: bool) -> Handled {
     let hash = item.hash.to_ascii_lowercase();
     if let Some(rec) = reads.records.get(&hash) {
@@ -807,6 +846,13 @@ async fn handle(app: &AppState, item: &MoveItem, reads: &RunReads, may_ask: bool
             return Handled::GivenUp;
         }
     }
+    // Ruling 26 of the episode numbering plan: the record held the placings the old account had
+    // when the move noted it. A show that came into force by other numbers since would keep the
+    // old placings for good, so its files are placed again by the numbers in force, and the record
+    // is written only while those are still in force.
+    let Some((record, read_by)) = placed_by_numbers_in_force(app, &hash, record).await else {
+        return Handled::NotYet;
+    };
     if reads.present.contains(&hash) {
         // One added directly is the user's, as after a move back to the account they added it in:
         // the account mirror takes it up as added directly and checks nothing, as before the
@@ -828,10 +874,18 @@ async fn handle(app: &AppState, item: &MoveItem, reads: &RunReads, may_ask: bool
             ..record
         };
         record.written_again(crate::now_unix_secs());
-        match app.store.put_torrent_if_absent(hash.clone(), record).await {
-            Ok(_) => debug!(
+        match app
+            .store
+            .put_torrent_if_absent_by(hash.clone(), record, read_by)
+            .await
+        {
+            Ok(Some(_)) => debug!(
                 "move: tmdb {}: {} is in the new account already; recorded for its check",
                 title.1,
+                short_hash(&hash)
+            ),
+            Ok(None) => debug!(
+                "move: a show {} holds has other episode numbers since the run read them; recording it at the next run",
                 short_hash(&hash)
             ),
             Err(e) => warn!(
@@ -875,7 +929,10 @@ async fn handle(app: &AppState, item: &MoveItem, reads: &RunReads, may_ask: bool
         .into_iter()
         .filter(|t| reads.listed.contains(t))
         .collect();
-    let added = app.engine.add_release(&item.request, &hash, record).await;
+    let added = app
+        .engine
+        .add_release_by(&item.request, &hash, record, Some(read_by))
+        .await;
     match added {
         Added::Pending => {
             // As after any fetch, a title whose last entry left while the add ran starts leaving.
@@ -3027,6 +3084,290 @@ mod tests {
         assert!(store.all_staging_intents().await.is_empty());
     }
 
+    // ── a show's numbers coming into force while its releases wait ─────────
+
+    const HEIST: u64 = 71446;
+
+    /// A single of Money Heist DMM fetched for TMDB's `ep` by TMDB's number, before the show was
+    /// translated: its file's name gives `ep`, and it is placed there.
+    fn heist_single(ep: (u32, u32)) -> TorrentRecord {
+        let heist = show(HEIST, "Money Heist", "2017");
+        let name = format!("Money.Heist.S{:02}E{:02}.1080p.WEB.mkv", ep.0, ep.1);
+        TorrentRecord {
+            fetched_for: Some(FetchedFor {
+                kind: MediaKind::Series,
+                tmdb_id: HEIST,
+                season: Some(ep.0),
+                episode: Some(ep.1),
+            }),
+            ..fetched(
+                &heist,
+                vec![heist.clone()],
+                vec![episode_file(&name, 2 * GB, HEIST, &[ep])],
+            )
+        }
+    }
+
+    /// Money Heist's translation, in force: the search's S03E01..08 are TMDB's S02E01..08.
+    async fn heist_in_force(store: &Store) {
+        let row = crate::numbering::NumberingRow {
+            imdb_id: "tt6468322".into(),
+            fetched_at: 1,
+            read: Some(crate::numbering::fixtures::money_heist()),
+            in_force: Some(crate::numbering::fixtures::money_heist()),
+            problem: None,
+        };
+        store.put_numbering(HEIST, row).await.unwrap();
+    }
+
+    /// The episodes of Money Heist the record of `hash` places, each with the numbering its file
+    /// was read in.
+    async fn heist_placed(
+        store: &Store,
+        hash: &str,
+    ) -> Vec<(Vec<(u32, u32)>, crate::numbering::FileNumbering)> {
+        let rec = store.get_torrent(hash.into()).await.expect("recorded");
+        let crate::torrents::Files::Read(files) = rec.files else {
+            panic!("{hash}: its files are read");
+        };
+        files
+            .into_iter()
+            .map(|f| match f.placement {
+                crate::torrents::Placement::Episodes { episodes, .. } => (episodes, f.numbering),
+                _ => (Vec::new(), f.numbering),
+            })
+            .collect()
+    }
+
+    /// The two singles of Money Heist waiting in a move, `added`, which the new account supplies,
+    /// and `held`, which it holds already, with an app on the new account, which brings the
+    /// translation into force while the add of `add_of` runs, when one is named. Also gives the
+    /// releases the new account deletes.
+    async fn heist_move(
+        add_of: &'static str,
+    ) -> (Store, AppState, Arc<std::sync::Mutex<Vec<String>>>) {
+        let store = Store::in_memory();
+        let mut app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
+        listed(&store, MediaKind::Series, HEIST).await;
+        let records = vec![
+            ("added".to_string(), heist_single((3, 1))),
+            ("held".to_string(), heist_single((3, 2))),
+        ];
+        save_state(
+            &store,
+            &MoveState {
+                waiting: plan(&records, &[(MediaType::Show, HEIST)].into()).items,
+                ..MoveState::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut account = supplying(&[], &["held"]);
+        account.torrent_info_by_id.insert(
+            "added".into(),
+            listing_of("added", &records[0].1, |path| path.to_string()),
+        );
+        let deleted = account.deleted.clone();
+        on_account_bringing_heist_into_force(&mut app, account, add_of, "");
+        (store, app, deleted)
+    }
+
+    /// Ruling 26: Money Heist comes into force while its singles wait in the move. Each record
+    /// the move writes, at the add or for the release the new account holds already, is placed by
+    /// the translation and not as the old account held it.
+    #[tokio::test]
+    async fn a_record_the_move_writes_is_placed_by_the_numbers_in_force() {
+        let (store, app, _) = heist_move("").await;
+        heist_in_force(&store).await;
+
+        run_once(&app).await;
+
+        let translated = crate::numbering::FileNumbering::Translated;
+        assert_eq!(
+            heist_placed(&store, "added").await,
+            [(vec![(2, 1)], translated)]
+        );
+        assert_eq!(
+            heist_placed(&store, "held").await,
+            [(vec![(2, 2)], translated)]
+        );
+    }
+
+    /// Ruling 26: a translation that comes into force after a record was placed, while its add
+    /// runs and before the record is written. Nothing is recorded by the old numbers: the add is
+    /// deleted again and waits. The release the new account holds, handled next, is placed by the
+    /// translation and recorded, and the next run records the first by it too.
+    #[tokio::test]
+    async fn a_record_placed_by_numbers_no_longer_in_force_waits_for_the_next_run() {
+        let (store, app, deleted) = heist_move("added").await;
+
+        run_once(&app).await;
+
+        assert!(store.numberings().of(HEIST).is_some());
+        assert_eq!(store.get_torrent("added".into()).await, None);
+        assert_eq!(
+            *deleted.lock().unwrap(),
+            ["added"],
+            "the add is deleted again"
+        );
+        assert_eq!(waiting(&store).await, ["added", "held"]);
+        let translated = crate::numbering::FileNumbering::Translated;
+        assert_eq!(
+            heist_placed(&store, "held").await,
+            [(vec![(2, 2)], translated)]
+        );
+
+        run_once(&app).await;
+        assert_eq!(
+            heist_placed(&store, "added").await,
+            [(vec![(2, 1)], translated)]
+        );
+    }
+
+    /// A provider that answers as `inner`, and brings Money Heist's translation into force in
+    /// `store` once: while the add of `add_of` runs, or once the record of `select_of` is written,
+    /// as its files are selected.
+    struct InForceDuring {
+        inner: MockProvider,
+        store: Store,
+        add_of: &'static str,
+        select_of: &'static str,
+        fired: std::sync::atomic::AtomicBool,
+    }
+
+    impl InForceDuring {
+        async fn bring_in(&self) {
+            if !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                heist_in_force(&self.store).await;
+            }
+        }
+    }
+
+    impl std::fmt::Debug for InForceDuring {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("InForceDuring")
+        }
+    }
+
+    /// Put `app` on `account`, wrapped in [`InForceDuring`].
+    fn on_account_bringing_heist_into_force(
+        app: &mut AppState,
+        account: MockProvider,
+        add_of: &'static str,
+        select_of: &'static str,
+    ) {
+        app.connections.provider.set(Some(Arc::new(InForceDuring {
+            inner: account,
+            store: app.store.clone(),
+            add_of,
+            select_of,
+            fired: Default::default(),
+        })));
+        app.engine = Arc::new(crate::acquire::AcquisitionEngine::new(
+            app.provider.clone(),
+            app.scraper.clone(),
+            Arc::new(Matches),
+            Arc::new(Probe),
+            app.store.clone(),
+            app.config.clone(),
+        ));
+    }
+
+    #[async_trait::async_trait]
+    impl DebridProvider for InForceDuring {
+        fn name(&self) -> &'static str {
+            "new"
+        }
+        async fn get_torrents(&self) -> Result<Vec<Torrent>, reqwest::Error> {
+            self.inner.get_torrents().await
+        }
+        async fn get_torrent_info(&self, id: &str) -> Result<TorrentInfo, reqwest::Error> {
+            self.inner.get_torrent_info(id).await
+        }
+        async fn add_magnet(
+            &self,
+            magnet: &str,
+        ) -> Result<crate::rd_client::AddMagnetResponse, reqwest::Error> {
+            if !self.add_of.is_empty() && magnet.ends_with(self.add_of) {
+                self.bring_in().await;
+            }
+            self.inner.add_magnet(magnet).await
+        }
+        async fn select_files(&self, id: &str, files: &str) -> Result<(), reqwest::Error> {
+            if id == self.select_of {
+                self.bring_in().await;
+            }
+            self.inner.select_files(id, files).await
+        }
+        async fn delete_torrent(&self, id: &str) -> Result<(), reqwest::Error> {
+            self.inner.delete_torrent(id).await
+        }
+        async fn resolve_url(
+            &self,
+            loc: &crate::provider::FileLocator,
+        ) -> Result<String, AppError> {
+            self.inner.resolve_url(loc).await
+        }
+        async fn invalidate(&self, loc: &crate::provider::FileLocator) {
+            self.inner.invalidate(loc).await
+        }
+        async fn account_id(&self) -> Result<String, AppError> {
+            self.inner.account_id().await
+        }
+    }
+
+    /// Ruling 26, amended: each item reads the numberings in force as it is handled. Money
+    /// Heist's translation comes into force once the run's first add is recorded, and the run's
+    /// second add of the show is placed by it and recorded, with no add deleted again.
+    #[tokio::test]
+    async fn a_translation_in_force_after_the_runs_first_item_places_the_next() {
+        let store = Store::in_memory();
+        let mut app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
+        listed(&store, MediaKind::Series, HEIST).await;
+        let records = vec![
+            ("first".to_string(), heist_single((3, 1))),
+            ("second".to_string(), heist_single((3, 2))),
+        ];
+        save_state(
+            &store,
+            &MoveState {
+                waiting: plan(&records, &[(MediaType::Show, HEIST)].into()).items,
+                ..MoveState::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut account = supplying(&[], &[]);
+        for (hash, rec) in &records {
+            account
+                .torrent_info_by_id
+                .insert(hash.clone(), listing_of(hash, rec, |path| path.to_string()));
+        }
+        let (added, deleted) = (account.added.clone(), account.deleted.clone());
+        on_account_bringing_heist_into_force(&mut app, account, "", "first");
+
+        assert_eq!(run_once(&app).await, 2);
+
+        assert!(
+            store.numberings().of(HEIST).is_some(),
+            "the translation came into force during the run"
+        );
+        assert_eq!(*added.lock().unwrap(), ["first", "second"]);
+        assert!(
+            deleted.lock().unwrap().is_empty(),
+            "no add is deleted again"
+        );
+        assert_eq!(
+            heist_placed(&store, "first").await,
+            [(vec![(3, 1)], crate::numbering::FileNumbering::AsNamed)],
+            "recorded before the translation came into force"
+        );
+        assert_eq!(
+            heist_placed(&store, "second").await,
+            [(vec![(2, 2)], crate::numbering::FileNumbering::Translated)]
+        );
+    }
+
     /// Rule 45 on a move back to an account that still holds the releases: a torrent DMM fetched
     /// gets the record it had, `Pending` and added at the run, with what DMM fetched it for, its
     /// titles and each file's placement and quality, and since when the release has been in the
@@ -3150,6 +3491,7 @@ mod tests {
             &app.tmdb_client,
             &app.config.get().acquisition.prefs,
             std::slice::from_ref(&shown),
+            &store.numberings(),
             crate::now_unix_secs(),
             &|| false,
         )
@@ -3233,6 +3575,7 @@ mod tests {
                 &app.tmdb_client,
                 &app.config.get().acquisition.prefs,
                 std::slice::from_ref(&shown),
+                &store.numberings(),
                 crate::now_unix_secs(),
                 &|| false,
             )
@@ -3303,6 +3646,7 @@ mod tests {
                     owned(MediaKind::Movie, 4, None, &[]).request.metadata,
                 ),
             ]),
+            &store.numberings(),
             crate::now_unix_secs(),
             &|| false,
         )

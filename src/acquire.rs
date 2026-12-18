@@ -449,12 +449,15 @@ enum LeavingVerdict {
 /// torrent's coverage is unknown and assumed, as the tree still shows its files, and fetching a
 /// single for every episode would duplicate them all. A `Pending` torrent is placed only once it is
 /// complete, so its record names just the episode it was fetched for; whether it holds another is
-/// [`supplies_as_listed`]'s question.
+/// [`supplies_as_listed`]'s question. A torrent that lost its episodes of the show
+/// ([`TorrentRecord::lost_its_episodes`]) supplies none: its files name episodes TMDB does not
+/// list, so its coverage is known, and the show's episodes are fetched.
 fn supplies_request(rec: &TorrentRecord, req: &AcquireRequest) -> bool {
     match (req.kind, req.season, req.episode) {
         (MediaKind::Series, Some(s), Some(e)) => {
             let episodes = rec.episodes_of(req.tmdb_id);
-            episodes.is_empty() || episodes.contains(&(s, e))
+            (episodes.is_empty() && !rec.lost_its_episodes(req.tmdb_id))
+                || episodes.contains(&(s, e))
         }
         _ => true,
     }
@@ -1634,7 +1637,7 @@ impl AcquisitionEngine {
                 }
             };
             let recorded = self
-                .record_added(&req, &cand.info_hash, adding, record)
+                .record_added(&req, &cand.info_hash, adding, record, None)
                 .await;
             if !recorded {
                 return AcquireOutcome::TemporarilyUnavailable;
@@ -1693,11 +1696,26 @@ impl AcquisitionEngine {
         hash: &str,
         record: TorrentRecord,
     ) -> Added {
+        self.add_release_by(req, hash, record, None).await
+    }
+
+    /// [`Self::add_release`] of a record whose files were placed by the numberings `read_by`
+    /// gives, each with its show, when there are any: the record is written only while each of
+    /// those is in force ([`Store::put_torrent_if_absent_by`], ruling 26 of the episode numbering
+    /// plan). When one has come into force since, nothing is recorded and the add is deleted
+    /// again ([`Added::NotRecorded`]), as when the write fails.
+    pub(crate) async fn add_release_by(
+        &self,
+        req: &AcquireRequest,
+        hash: &str,
+        record: TorrentRecord,
+        read_by: Option<Vec<(u64, Option<crate::numbering::Numbering>)>>,
+    ) -> Added {
         let adding = match self.claim_and_add(req, hash, Seen::Nothing).await {
             Ok(adding) => adding,
             Err(not_added) => return not_added.into(),
         };
-        let recorded = self.record_added(req, hash, adding, record).await;
+        let recorded = self.record_added(req, hash, adding, record, read_by).await;
         if recorded {
             Added::Pending
         } else {
@@ -1818,13 +1836,16 @@ impl AcquisitionEngine {
     /// `adding.replace` the record the hash has now (the lapsed copy, as any correction made during
     /// the add left it) is made `Pending` in one write, noting in `re_added` the status it had, and
     /// `record` is written only should that record have gone; otherwise `record` is written only
-    /// where the hash has none.
+    /// where the hash has none. With `read_by`, a write of `record` is also made only while each
+    /// numbering it gives is in force ([`Self::add_release_by`]); a refusal is handled as a write
+    /// that failed.
     async fn record_added(
         &self,
         req: &AcquireRequest,
         hash: &str,
         adding: Adding,
         record: TorrentRecord,
+        read_by: Option<Vec<(u64, Option<crate::numbering::Numbering>)>>,
     ) -> bool {
         // A lapsed copy's record notes the status it had, or the one an earlier re-add noted.
         let re_added = adding
@@ -1878,6 +1899,22 @@ impl AcquisitionEngine {
         // and the copy is checked as the copy the correction left. Should its record have gone
         // meanwhile, the one read before is written where the hash has none.
         let mut selected = None;
+        // `record` where the hash has none, and, when `read_by` gives numberings, only while each
+        // is in force: `None` when one is not.
+        let put_new = |record: TorrentRecord| async move {
+            match read_by {
+                Some(read_by) => {
+                    self.store
+                        .put_torrent_if_absent_by(hash.to_string(), record, read_by)
+                        .await
+                }
+                None => self
+                    .store
+                    .put_torrent_if_absent(hash.to_string(), record)
+                    .await
+                    .map(Some),
+            }
+        };
         let written = if adding.replace {
             let info = adding.info.clone();
             let stored = Arc::new(std::sync::Mutex::new(None));
@@ -1899,27 +1936,23 @@ impl AcquisitionEngine {
             match (changed, stored) {
                 (Ok(true), Some(stored)) => {
                     selected = selected_for(&stored);
-                    Ok(true)
+                    Ok(Some(true))
                 }
                 (Ok(_), _) => {
                     selected = selected_for(&record);
-                    self.store
-                        .put_torrent_if_absent(hash.to_string(), record)
-                        .await
+                    put_new(record).await
                 }
                 (Err(e), _) => Err(e),
             }
         } else {
             selected = selected_for(&record);
-            self.store
-                .put_torrent_if_absent(hash.to_string(), record)
-                .await
+            put_new(record).await
         };
         match written {
-            Ok(true) => {}
+            Ok(Some(true)) => {}
             // Recorded since the look under the claim: the torrent the add returned is that
             // record's, so it stays, and so does the record.
-            Ok(false) => {
+            Ok(Some(false)) => {
                 warn!(
                     "acquire: tmdb {} — {} was recorded while it was added; leaving it to its record",
                     req.tmdb_id, short_hash(hash)
@@ -1935,6 +1968,18 @@ impl AcquisitionEngine {
                     req.tmdb_id, short_hash(hash), e
                 );
                 let _ = self.store.clear_staging_intent(hash.to_string()).await;
+                return false;
+            }
+            // A show the record holds came into force by other numbers while it was added. Its
+            // placings are not written; the caller places it again by those and asks once more.
+            // Only the account move gives `read_by`, and it re-adds no lapsed copy, so the add is
+            // its own to delete.
+            Ok(None) => {
+                info!(
+                    "acquire: tmdb {} — added {}, but a show it holds has other episode numbers now; deleting the add, retrying later",
+                    req.tmdb_id, short_hash(hash)
+                );
+                self.discard_added(req, hash, &adding.torrent_id).await;
                 return false;
             }
             Err(e) => {
@@ -7732,6 +7777,7 @@ mod tests {
             &tmdb,
             &prefs(),
             &crate::tasks::test_support::shown_as_identified(vec![(still_listed, part_one)]),
+            &st.numberings(),
             now_secs(),
             &|| false,
         )
@@ -7867,6 +7913,7 @@ mod tests {
             &tmdb,
             &prefs(),
             &crate::tasks::test_support::shown_as_identified(vec![(info, meta())]),
+            &st.numberings(),
             crate::now_unix_secs(),
             &|| false,
         )
@@ -8939,6 +8986,32 @@ mod tests {
         );
         assert!(supplies_request(&placed, &series_req_for(1)));
         assert!(!supplies_request(&placed, &series_req_for(2)));
+    }
+
+    /// Rule 12 of the episode numbering design: a copy that lost its episodes, its files placed on
+    /// none because TMDB lists none of the episodes their names give, covers no episode, so the
+    /// show's episodes are still fetched. A request for the whole show is another question.
+    #[test]
+    fn a_copy_that_lost_its_episodes_covers_no_episode() {
+        use crate::torrents::fixtures::{beside, fetched, show};
+        let held = show(27205, "Show", "2023");
+        let netflix_cut = crate::torrents::FileRecord {
+            numbering: crate::numbering::FileNumbering::NotInTmdb,
+            ..beside("/Show.S01E14.mkv", 1_500_000_000, MediaKind::Series, 27205)
+        };
+        let lost = fetched(&held, vec![held.clone()], vec![netflix_cut]);
+        for episode in [1, 6, 14] {
+            assert!(
+                !supplies_request(&lost, &series_req_for(episode)),
+                "E{episode}"
+            );
+        }
+        let whole_show = AcquireRequest {
+            season: None,
+            episode: None,
+            ..series_req_for(1)
+        };
+        assert!(supplies_request(&lost, &whole_show));
     }
 
     #[tokio::test]
@@ -10938,6 +11011,7 @@ mod tests {
             &tmdb,
             &prefs(),
             &[],
+            &st.numberings(),
             crate::now_unix_secs(),
             &|| false,
         )
@@ -14939,6 +15013,7 @@ mod tests {
             &tmdb,
             &prefs(),
             &crate::tasks::test_support::shown_as_identified(vec![(set, part_one)]),
+            &st.numberings(),
             now_secs(),
             &|| false,
         )

@@ -1274,6 +1274,32 @@ mod tests {
         )));
     }
 
+    /// Decision 4 of the episode numbering plan: a copy that lost its episodes goes with its show
+    /// once the show has left every list and its delay is over, as every copy of it does. While
+    /// the show is listed, or within its delay, it stays.
+    #[test]
+    fn a_copy_that_lost_its_episodes_leaves_with_its_show() {
+        let heist = show(71446, "Money Heist", "2017");
+        let lost = fetched(&heist, vec![heist.clone()], vec![netflix_cut()]);
+        assert!(lost.lost_its_episodes(71446));
+        let records = records(vec![("lost", lost)]);
+        let key: TitleKey = (MediaType::Show, 71446);
+        let present = hashes(&["lost"]);
+        let delay = 100;
+        let removed_at = |listed: &HashSet<TitleKey>, leaving: &HashMap<TitleKey, u64>, now| {
+            let kept = kept_titles(&records, listed, leaving, now, delay);
+            let due = titles_due(listed, leaving, now, delay);
+            list_rule_removals(&records, &kept, &due, &present)
+        };
+        let leaving: HashMap<TitleKey, u64> = [(key.clone(), 1_000)].into_iter().collect();
+        assert!(removed_at(&keys(std::slice::from_ref(&key)), &HashMap::new(), 2_000).is_empty());
+        assert!(removed_at(&HashSet::new(), &leaving, 1_050).is_empty());
+        assert_eq!(
+            removed_at(&HashSet::new(), &leaving, 2_000),
+            vec![removal("lost", true, &[key])]
+        );
+    }
+
     /// Ruling 14: whether DMM fetched a torrent is read from `origin` alone. A pack added directly
     /// that an account move brought over carries the episode it is checked by in `fetched_for`, and
     /// is still protected; a fetched pack that names nothing in `fetched_for` is still not.

@@ -137,6 +137,7 @@ For each waiting release, against what the library holds (rules 32 to 34, `a_run
   A run reads the turned-away table once, and when the read fails it logs at warn and handles nothing until the next run (`a_run_handles_nothing_while_the_turned_away_releases_cannot_be_read`).
 - Any other release is added through the path a fetched copy takes (`AcquisitionEngine::add_release`): the listing read first, so nothing adds a hash already in the account, and a staging intent claimed before the add, so the account mirror does not take the torrent up before its record is written.
   The record written is the torrent's record as the old account held it, `Pending` and added at that moment (rule 45, `the_new_record_keeps_how_it_arrived_its_placements_and_its_qualities`): how the torrent arrived, what DMM fetched it for, its titles, and each file with its placement and quality.
+  Only the episodes of a show whose numbering changed since the switch are placed again (below).
   The same hash holds the same files, but Real-Debrid lists a torrent's files without the torrent's own folder and TorBox with it, while the tree matches a placement to a listed file by its exact path.
   So the record's files are named as the new account lists them (ruling 25, `TorrentRecord::name_files_as_listed`): at the add when it returns the file list, else when `observe` first has it (`a_set_moved_to_the_other_debrid_service_keeps_a_folder_for_each_film`, `a_moved_set_listed_only_after_the_add_is_named_as_listed_by_observe`).
   Each file is matched by its path, else by its name and size, and keeps its placement and quality under the listed path; a file the new listing does not hold is dropped with its placement, as a file no longer listed is.
@@ -150,6 +151,16 @@ For each waiting release, against what the library holds (rules 32 to 34, `a_run
   An add the account refuses for the release, a 4xx other than 401, 403, 408 and 429 (`ConnectionFailure::Refused`), gives the release up at once, and it is not asked for again (rule 33).
   An add that fails with no refusal (a 5xx, a 408, no answer) leaves the release waiting, counts against the run's limit and counts one failed add, as a 401 or a 403 counted against the release does (below); the release's `MAX_FAILED_ADDS`th (3) failed add gives it up (`only_a_refusal_gives_a_release_up_at_once_and_three_failed_adds_give_it_up`).
   An add the provider reports busy or throttled ends the run with the release still waiting.
+
+A release can wait in the move while a show it holds comes into force by other episode numbers (`renumber.md`), and the first deploy of the numbering build brings every show into force.
+So before it writes a record, at the add or for a release the new account holds already, the run places the record's files of each show again by the numbering in force (ruling 26 of the episode numbering plan, `renumber::placed_by_numbers_in_force`).
+It reads the numberings for each release it handles, so a translation that comes into force during a run places the run's later releases of that show, and none of their adds is deleted again (`a_translation_in_force_after_the_runs_first_item_places_the_next`).
+It reads the files from the record as one listing, with the release's corrections, so a corrected file stays where its correction put it.
+A record whose files are unread is written as it is, and the scan places its files.
+When the release's corrections cannot be read, it waits for the next run.
+The record is written through `Store::put_torrent_if_absent_by`, so it is written only while each of those numberings is still in force (`a_record_the_move_writes_is_placed_by_the_numbers_in_force`).
+When one changes while the release's add runs, nothing is written: the add is deleted again as an add whose record was not written (`AcquisitionEngine::add_release_by`), and the release waits for the next run, which places it by the new numbers (`a_record_placed_by_numbers_no_longer_in_force_waits_for_the_next_run`).
+A release the new account holds already is placed and written with no request between them, and a write refused all the same leaves it for the next run too.
 
 A 401 or a 403 can be about the token or the account (a subscription that lapsed, a limit of the plan, TorBox's passing `AUTH_ERROR`) or about the release, and one answer does not say which.
 The run therefore sets the release aside and goes on; the refused add counts against the run's limit, as any add does.

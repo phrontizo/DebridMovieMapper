@@ -155,6 +155,15 @@ DMM names an episode by TMDB's number throughout, and every search is translated
 The first search for a new show could bring the wrong episodes, so the episode monitor fetches the show only once its numbers were read or a read was tried and failed (`docs/modules/renumber.md`).
 Until then the show spends none of the fetch budget, and its next search is not pushed back.
 
+A translation read is not used at once.
+The reconcile job first places the show's copies again by it, then brings it into force for the searches and the placing alike (`renumber::Refresher::place_again`).
+It waits while a copy of the show is being checked, while a pick of it is open, and, when a copy would move, while a torrent of the show is being read; a read of another title holds nothing back.
+A show that has waited a day says so once in the log.
+Meanwhile the episode monitor fetches nothing of the show, and no scan tick's placing, account mirror write or account move writes a record by a translation that is no longer in force.
+Placing again deletes nothing and moves no correction, play, turned-away row or mark of a search that found nothing.
+It clears each slot whose file no longer sits on that episode, and the episode monitor and the repoint fill it as any empty slot.
+A copy whose files name only episodes TMDB does not list, such as a single of Netflix's Part 2 of Money Heist, is left with no episode: it supplies none, so the episodes are fetched, and dedup and the upgrade's prunes keep it until its show leaves.
+
 ## Dedup
 
 Each scan tick removes the torrents that only duplicate others (`tasks::dedup_owned`; `docs/modules/tasks.md` has the detail).

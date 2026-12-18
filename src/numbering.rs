@@ -115,6 +115,16 @@ impl Numberings {
             .find(|(id, _)| id == imdb_id)
             .map(|(_, numbering)| numbering)
     }
+
+    /// The shows whose translation differs from the one `earlier` has, by TMDB id.
+    pub(crate) fn changed_since(&self, earlier: &Numberings) -> BTreeSet<u64> {
+        self.shows
+            .keys()
+            .chain(earlier.shows.keys())
+            .copied()
+            .filter(|&show| self.of(show) != earlier.of(show))
+            .collect()
+    }
 }
 
 /// The TMDB seasons a release holds by the seasons its name gives ([`Numbering::named_seasons`]).

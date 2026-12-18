@@ -583,6 +583,9 @@ async fn reconcile_run(app: &AppState, refresher: &Refresher, namer: &TitleNamer
         tracing::warn!("Watchlist maintenance failed ({e}); skipping this reconcile run");
         return;
     }
+    // Under the gate, as it writes slots, and before the fetches, so they search by the numbers
+    // the show's copies are placed by.
+    refresher.place_again(app, now).await;
     reconcile_wanted(
         app.engine.as_ref(),
         &app.provider,
@@ -2701,7 +2704,14 @@ mod tests {
         let running = app.clone();
         let run = tokio::spawn(async move { run_and_name(&running, 10_000_000).await });
         let refreshed = async {
-            while store.numberings().of(9).is_none() {
+            loop {
+                let rows = store.numbering_rows().await.unwrap();
+                if rows
+                    .iter()
+                    .any(|(show, row)| *show == 9 && row.read.is_some())
+                {
+                    break;
+                }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
@@ -2709,9 +2719,14 @@ mod tests {
             .await
             .expect("the numbering was read while the gate was held");
         assert!(!run.is_finished(), "the rest of the run waits for the gate");
+        assert!(
+            store.numberings().of(9).is_none(),
+            "it comes into force under the gate"
+        );
         assert!(deleted.lock().unwrap().is_empty());
         drop(switch);
         run.await.unwrap();
+        assert!(store.numberings().of(9).is_some(), "the run placed show 9");
         assert_eq!(*deleted.lock().unwrap(), vec!["t1".to_string()]);
     }
 
@@ -2817,6 +2832,37 @@ mod tests {
         episode_job(&app, &assumed, &refresher).await;
         let of_the_show = |s, e| ("tt0000009".to_string(), Some(s), Some(e));
         assert_eq!(scraper.finds()[1..], [of_the_show(1, 1), of_the_show(2, 1)]);
+    }
+
+    /// A show's new numbers are not searched by until they are in force, so the episode monitor
+    /// leaves a show whose read is not yet in force, even when it runs between the read and the
+    /// placing. The read wakes no job; the placing that brings the numbers into force wakes the
+    /// watchlist jobs, and the monitor then asks by the search's numbers.
+    #[tokio::test]
+    async fn a_show_read_is_not_searched_for_until_its_numbers_are_in_force() {
+        use crate::test_loopback::routes::Reply;
+        let video = |s, e, id| serde_json::json!({"season": s, "episode": e, "moviedb_id": id});
+        let record = serde_json::json!({"meta": {"videos": [video(1, 1, 101), video(2, 1, 102)]}});
+        let (app, scraper, _servers) = app_with_a_new_show(Reply::json(&record.to_string())).await;
+        let refresher = Refresher::default();
+        let assumed = crate::tasks::AssumedCoverage::default();
+        let now = crate::now_unix_secs();
+
+        episode_job(&app, &assumed, &refresher).await;
+        assert!(scraper.finds().is_empty(), "{:?}", scraper.finds());
+        let woken = app.reconcile_nudge.subscribe();
+        assert_eq!(refresher.run(&app, now).await, 1);
+        assert!(app.store.numberings().of(9).is_none());
+        assert!(!woken.has_changed().unwrap(), "the read wakes no job");
+
+        episode_job(&app, &assumed, &refresher).await;
+        assert!(scraper.finds().is_empty(), "{:?}", scraper.finds());
+
+        assert_eq!(refresher.place_again(&app, now).await, 1);
+        assert!(woken.has_changed().unwrap(), "the placing wakes the jobs");
+        episode_job(&app, &assumed, &refresher).await;
+        let of_the_show = |s, e| ("tt0000009".to_string(), Some(s), Some(e));
+        assert_eq!(scraper.finds(), [of_the_show(1, 1), of_the_show(2, 1)]);
     }
 
     /// While Cinemeta is down a show is held back for one try, and one listed while the next pass

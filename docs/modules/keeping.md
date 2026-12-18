@@ -9,6 +9,7 @@ For a fetched torrent that is the title `fetched_for` names when the record hold
 Whether DMM fetched it is read from `origin` alone.
 `waiting_for_the_designated_user` gives every title that a counting torrent holds as its own, that is on no list and that has no leaving time (rule 26 and ruling 21).
 `watchlist::maintain_lists` puts exactly these titles on the designated user's list, so a hand-added set of 24 films makes 24 entries, and a fetched title whose leaving time was never written goes to that user too.
+A torrent the account mirror has not recorded counts for nothing here, including one it left for the next tick because its show's episode numbers changed after the tick placed it (ruling 24, `tasks.md`); its titles wait from the tick that records it.
 Only a title that is in the library through torrents DMM fetched for other titles waits for nobody (rule 27).
 It goes on nobody's list and gets no leaving time, can still be played, and a user who starts watching it gets it on their list by the list rules.
 `only_came_along` says whether a title is such a title: a counting torrent holds it and none holds it as its own.
@@ -47,6 +48,7 @@ A copy DMM fetched that also places episodes of the show, such as a complete Mon
 Ruling 21 covers copies DMM fetched only.
 A copy added directly keeps rule 31: its Netflix-cut file sits beside the show with no episode, a file DMM could not place, so the copy is protected whatever episodes it also places.
 The list rule is unchanged by it.
+A copy DMM fetched that placing again left with no episode of its show (`renumber.md`) is kept by this kind until its show leaves, and then the list rule removes it with the show (decision 4, `a_copy_that_lost_its_episodes_leaves_with_its_show`).
 
 `is_unsplit_set` says whether a record is a set DMM could not split (ruling 23 of the plan).
 It is one when the torrent was added directly, its files are read, it holds one title, a file is placed on that title as a film, and another video file of at least `acquire::FEATURE_MIN_BYTES` (700 MB) is a copy of nothing, beside the film or beside no title, whose name does not show it to be the film itself.
