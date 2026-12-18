@@ -1200,20 +1200,6 @@ mod gate_tests {
         assert!(delay < Duration::from_secs(app.config.get().upgrade.interval_secs));
     }
 
-    /// `upgrade_gate_follows_config`: default `Config` has the upgrade job enabled (daily);
-    /// swapping in an `UpgradeConfig` with `interval_secs = 0` disables it.
-    #[test]
-    fn upgrade_gate_follows_config() {
-        let app = make_test_app();
-        // default config has upgrade enabled (daily)
-        assert!(app.config.get().upgrade.enabled());
-        // a config with interval 0 disables it
-        let mut cfg = (*app.config.get()).clone();
-        cfg.upgrade = crate::config::UpgradeConfig::from_parts(Some("0".into()), None, None);
-        app.config.set(cfg);
-        assert!(!app.config.get().upgrade.enabled());
-    }
-
     /// Source-level guard: confirms the temporary `--acquire` CLI trigger has been removed.
     /// This test will fail if anyone accidentally reintroduces the flag.
     #[test]

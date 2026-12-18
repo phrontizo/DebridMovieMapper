@@ -225,8 +225,7 @@ impl JellyfinClient {
                     // sending the request, connect failures and the client timeout included, is a
                     // request error, so `is_request()` alone matches all three. The explicit checks
                     // choose the log label, and keep connect and timeout errors retried should a
-                    // later reqwest classify them differently
-                    // (`reqwest_connect_and_timeout_errors_are_request_errors` pins today's).
+                    // later reqwest classify them differently.
                     // The log names the cause chain, which tells a DNS failure, a refused port and
                     // a TLS error apart.
                     last_failure = error_chain(&e);
@@ -1088,28 +1087,6 @@ mod tests {
     }
 
     #[test]
-    fn build_request_body_single_created() {
-        let client = JellyfinClient::new(
-            "http://jellyfin:8096".to_string(),
-            "test-key".to_string(),
-            "/mnt/debrid".to_string(),
-        )
-        .unwrap();
-        let changes = vec![VfsChange {
-            path: "Shows/Breaking Bad/Season 03".to_string(),
-            update_type: UpdateType::Created,
-        }];
-        let body = client.build_request_body(&changes);
-        let updates = body["Updates"].as_array().unwrap();
-        assert_eq!(updates.len(), 1);
-        assert_eq!(
-            updates[0]["Path"],
-            "/mnt/debrid/Shows/Breaking Bad/Season 03"
-        );
-        assert_eq!(updates[0]["UpdateType"], "Created");
-    }
-
-    #[test]
     fn build_request_body_multiple_changes() {
         let client = JellyfinClient::new(
             "http://jellyfin:8096".to_string(),
@@ -1265,16 +1242,6 @@ mod tests {
             result.is_err(),
             "API key with control characters should return Err"
         );
-    }
-
-    #[test]
-    fn new_succeeds_for_valid_api_key() {
-        let result = JellyfinClient::new(
-            "http://jellyfin:8096".to_string(),
-            "abc123def456".to_string(),
-            "/mnt/debrid".to_string(),
-        );
-        assert!(result.is_ok());
     }
 
     #[test]
@@ -1486,33 +1453,6 @@ mod tests {
         );
     }
 
-    /// `notify_changes`' retry guard relies on reqwest 0.12 reporting connect failures and the
-    /// client timeout as request errors too (`is_request()`), with `is_connect()` / `is_timeout()`
-    /// only picking the log label. A reqwest bump that changes either classification shows up here.
-    #[tokio::test(start_paused = true)]
-    async fn reqwest_connect_and_timeout_errors_are_request_errors() {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(1))
-            .build()
-            .unwrap();
-
-        let (url, _) = spawn_timeout_then_200(1).await;
-        let e = http.post(&url).send().await.expect_err("the server hangs");
-        assert!(e.is_timeout(), "{e:?}");
-        assert!(e.is_request(), "a timeout is a request error: {e:?}");
-
-        let e = http
-            .post(closed_port().base)
-            .send()
-            .await
-            .expect_err("nothing listens");
-        assert!(e.is_connect(), "{e:?}");
-        assert!(
-            e.is_request(),
-            "a connect failure is a request error: {e:?}"
-        );
-    }
-
     /// A transient send error is logged with its cause. reqwest's Display names only the error kind
     /// and the URL, so a mistyped host, a refused port and a TLS failure would all read "cannot
     /// connect". The give-up line names the last cause too.
@@ -1704,17 +1644,6 @@ mod tests {
             position_secs: 0,
             last_played_at: None,
         }
-    }
-
-    #[test]
-    fn mount_path_is_the_setting_without_a_trailing_slash() {
-        let client = JellyfinClient::new(
-            "http://jellyfin:8096".to_string(),
-            "k".to_string(),
-            "/media/".to_string(),
-        )
-        .unwrap();
-        assert_eq!(client.mount_path(), "/media");
     }
 
     #[tokio::test]

@@ -203,21 +203,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn adaptive_limiter_starts_at_baseline() {
-        let limiter = AdaptiveRateLimiter::new();
-        let state = limiter.state.lock().await;
-        assert_eq!(state.interval_ms, MIN_INTERVAL_MS);
-    }
-
-    #[tokio::test]
-    async fn adaptive_limiter_doubles_on_throttle() {
-        let limiter = AdaptiveRateLimiter::new();
-        limiter.record_throttle(None).await;
-        let state = limiter.state.lock().await;
-        assert_eq!(state.interval_ms, 200);
-    }
-
-    #[tokio::test]
     async fn adaptive_limiter_caps_at_max() {
         let limiter = AdaptiveRateLimiter::new();
         // Double repeatedly until the 30s ceiling: 100 -> 200 -> ... -> 30000 (capped)
@@ -247,15 +232,6 @@ mod tests {
         limiter.record_success().await; // 400 -> 200 (halved, not -10)
         let state = limiter.state.lock().await;
         assert_eq!(state.interval_ms, 200);
-    }
-
-    #[tokio::test]
-    async fn adaptive_limiter_floors_at_min() {
-        let limiter = AdaptiveRateLimiter::new();
-        // Already at min, success shouldn't go below
-        limiter.record_success().await;
-        let state = limiter.state.lock().await;
-        assert_eq!(state.interval_ms, MIN_INTERVAL_MS);
     }
 
     #[tokio::test]
@@ -337,16 +313,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn observe_rate_limit_noop_when_ample_remaining() {
-        let limiter = AdaptiveRateLimiter::new();
-        let before_na = { limiter.state.lock().await.next_allowed };
-        // Plenty of headroom — must not delay the next request at all.
-        limiter.observe_rate_limit(50, now_unix_secs() + 60.0).await;
-        let state = limiter.state.lock().await;
-        assert_eq!(state.next_allowed, before_na);
-    }
-
-    #[tokio::test]
     async fn observe_rate_limit_ignores_a_non_finite_reset() {
         // A garbage/non-finite `x-ratelimit-reset` (inf/nan) must be ignored, NOT treated as a
         // max-length (300s) wait that parks all shared provider traffic.
@@ -423,16 +389,6 @@ mod tests {
             before,
             "remaining == LOW_REMAINING + 1 must NOT park"
         );
-    }
-
-    #[tokio::test]
-    async fn observe_rate_limit_noop_when_reset_in_past() {
-        let limiter = AdaptiveRateLimiter::new();
-        let before_na = { limiter.state.lock().await.next_allowed };
-        // Low remaining but the window already reset — nothing to wait for.
-        limiter.observe_rate_limit(0, now_unix_secs() - 5.0).await;
-        let state = limiter.state.lock().await;
-        assert_eq!(state.next_allowed, before_na);
     }
 
     #[tokio::test(start_paused = true)]

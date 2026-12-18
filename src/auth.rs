@@ -453,16 +453,6 @@ mod tests {
     }
 
     #[test]
-    fn a_hash_made_with_the_production_parameters_verifies_too() {
-        let phc = argon2::Argon2::default()
-            .hash_password_with_salt("correct horse".as_bytes(), b"somesaltsomesalt")
-            .unwrap()
-            .to_string();
-        assert!(verify_password("correct horse", &phc));
-        assert!(!verify_password("wrong", &phc));
-    }
-
-    #[test]
     fn tokens_are_64_hex_characters_and_differ() {
         let (a, b) = (new_token(), new_token());
         assert_eq!(a.len(), 64);

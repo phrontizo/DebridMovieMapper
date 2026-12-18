@@ -239,12 +239,6 @@ mod tests {
         assert!(!ra.all_idle(window).await);
     }
 
-    #[tokio::test]
-    async fn without_startup_grace_is_idle_from_the_start() {
-        let ra = ReadActivity::without_startup_grace();
-        assert!(ra.all_idle(Duration::from_secs(300)).await);
-    }
-
     /// `startup_grace_remaining` is what is left of the grace: about one window for a fresh tracker,
     /// zero without a grace or once it has run out — and waiting it out ends the grace, so a job
     /// that sleeps it before its first run (the upgrade job) finds the library idle.

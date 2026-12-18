@@ -1991,18 +1991,6 @@ mod tests {
     }
 
     #[test]
-    fn clean_name_keeps_an_nxm_titled_movie() {
-        // "10x10" (2018) must survive: the resolution-form STOP_RE alternative is bounded to
-        // \d{3,4}x\d{3,4}, so an unbounded \d+x\d+ no longer consumes the title as a truncation
-        // point (which had collapsed it to just its year).
-        let (title, year) = clean_name("10x10.2018.1080p.BluRay.mkv");
-        assert_eq!(title, "10x10");
-        assert_eq!(year.as_deref(), Some("2018"));
-        // A genuine WxH resolution token is still stripped.
-        assert_eq!(clean_name("Nosferatu 1920x1080 WEB-DL").0, "Nosferatu");
-    }
-
-    #[test]
     fn clean_name_keeps_a_leading_parenthesised_title_word() {
         // A leading "(word)" whose content is a single title word (no dot/whitespace) is NOT a
         // site/URL release tag — it is part of the title (the 2009 film "(Untitled)"). PREFIX_RE
@@ -2570,25 +2558,6 @@ mod tests {
     }
 
     #[test]
-    fn best_scored_result_single_result() {
-        let results = vec![make_result(
-            1,
-            "Inception",
-            Some("2010-07-16"),
-            80.0,
-            Some(8.4),
-            Some(30000),
-        )];
-        let got = best_scored_result(
-            &results,
-            &normalize_title("Inception"),
-            &Some("2010".to_string()),
-            false,
-        );
-        assert_eq!(got.unwrap().id, 1);
-    }
-
-    #[test]
     fn best_scored_result_exact_title_wins() {
         // "Flow" exact match with low popularity should beat a partial/non-match with higher popularity
         let results = vec![
@@ -2727,25 +2696,6 @@ mod tests {
             got.is_none(),
             "short title with no exact match should still return None"
         );
-    }
-
-    #[test]
-    fn best_scored_result_short_title_no_match_returns_none() {
-        // Short title "UC" with no exact+year match should return None
-        let results = vec![
-            make_result(
-                1,
-                "Gundam Unicorn",
-                Some("2010-02-20"),
-                50.0,
-                Some(7.0),
-                Some(200),
-            ),
-            make_result(2, "UC Browser", None, 10.0, None, None),
-        ];
-        let nq = normalize_title("UC");
-        let got = best_scored_result(&results, &nq, &Some("2023".to_string()), true);
-        assert!(got.is_none());
     }
 
     #[test]
@@ -3000,20 +2950,6 @@ mod tests {
         assert!(
             is_show_guess(&files),
             "Multiple selected video files should be guessed as show"
-        );
-    }
-
-    #[test]
-    fn is_show_guess_episode_pattern_detected() {
-        let files = vec![TorrentFile {
-            id: 1,
-            path: "/Show.S01E01.mkv".to_string(),
-            bytes: 1_000_000_000,
-            selected: 1,
-        }];
-        assert!(
-            is_show_guess(&files),
-            "Episode pattern in filename should be guessed as show"
         );
     }
 

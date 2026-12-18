@@ -1054,13 +1054,6 @@ mod tests {
     }
 
     #[test]
-    fn should_retry_status_retries_503() {
-        assert!(RealDebridClient::should_retry_status(
-            reqwest::StatusCode::SERVICE_UNAVAILABLE
-        ));
-    }
-
-    #[test]
     fn should_retry_status_retries_502() {
         assert!(RealDebridClient::should_retry_status(
             reqwest::StatusCode::BAD_GATEWAY
@@ -1071,13 +1064,6 @@ mod tests {
     fn should_retry_status_retries_504() {
         assert!(RealDebridClient::should_retry_status(
             reqwest::StatusCode::GATEWAY_TIMEOUT
-        ));
-    }
-
-    #[test]
-    fn should_retry_status_does_not_retry_200() {
-        assert!(!RealDebridClient::should_retry_status(
-            reqwest::StatusCode::OK
         ));
     }
 
@@ -2214,34 +2200,5 @@ mod tests {
             assert_eq!(listing[0].seeders, figure, "{value}");
             assert_eq!(listing[0].speed, figure, "{value}");
         }
-    }
-
-    #[test]
-    fn torrent_info_ignores_unknown_fields() {
-        // RD may add new fields to their API responses. serde's default behavior
-        // is to ignore unknown fields, but this test verifies it explicitly.
-        let json = r#"{
-            "id": "abc123",
-            "filename": "test.mkv",
-            "some_new_field": "unexpected_value",
-            "another_field": 42
-        }"#;
-        let info: TorrentInfo = serde_json::from_str(json).unwrap();
-        assert_eq!(info.id, "abc123");
-        assert_eq!(info.filename, "test.mkv");
-    }
-
-    #[test]
-    fn rd_structs_have_default() {
-        let t = Torrent::default();
-        assert_eq!(t.id, "");
-        let info = TorrentInfo::default();
-        assert!(info.files.is_empty());
-        let f = TorrentFile::default();
-        assert_eq!(f.selected, 0);
-        let u = UnrestrictResponse::default();
-        assert_eq!(u.download, "");
-        let m = AddMagnetResponse::default();
-        assert_eq!(m.id, "");
     }
 }

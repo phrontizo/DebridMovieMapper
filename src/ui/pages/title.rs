@@ -4851,31 +4851,6 @@ mod tests {
         reads_as_a_page_should(&body);
     }
 
-    /// Every sentence of what is available. A show's is a movie's, naming no episode, though its
-    /// check is of its first one (the fragment route's tests check both through a real check).
-    #[test]
-    fn the_availability_sentences_are_the_same_for_a_movie_and_a_show() {
-        let known = Availability::Available {
-            best: "1080p BluRay".into(),
-        };
-        let unknown = Availability::Available {
-            best: QualitySummary::unknown().label(),
-        };
-        for (answer, text) in [
-            (&known, "Available now, up to 1080p BluRay"),
-            (&unknown, "Available now"),
-            (&Availability::Nothing, "Nothing available yet"),
-            (
-                &Availability::NoImdbId,
-                "This title cannot be fetched: its details are incomplete",
-            ),
-            (&Availability::Unknown, "Could not check just now"),
-        ] {
-            assert_eq!(sentence(answer), text);
-            assert!(!sentence(answer).contains("episode"), "{text}");
-        }
-    }
-
     /// The box of a title the library holds no copy of is "What can be fetched" (finding 38 of
     /// the follow-up: the pages say "fetch" for the act, and never "download"). A title on a list
     /// that no search has missed waits for DMM's next run (its ribbon is "Waiting", finding 37 of

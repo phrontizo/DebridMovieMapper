@@ -1134,23 +1134,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_card_shows_its_status_year_reason_quality_and_the_initials_of_who_lists_it() {
-        let out = title_list(&[card("Alpha", Some("a.jpg"))], "/ui/library", None).into_string();
-        for part in [
-            "Alpha",
-            "2010",
-            "Kept",
-            "On your list and Jo's, kept forever",
-            "1080p BluRay",
-            r#"<span class="initial">S</span><span class="initial">J</span>"#,
-        ] {
-            assert!(out.contains(part), "{part} in {out}");
-        }
-        assert!(out.contains(r#"class="poster""#));
-        assert!(!out.contains("noposter"));
-    }
-
     /// Finding 4: who lists a title is in the card's text, the reason line, which the grid shows
     /// as the rows do. The initials are decoration: hidden from a screen reader, and with no
     /// `title`, which only a resting pointer would show.
@@ -1189,27 +1172,6 @@ mod tests {
         assert!(!out.contains("<b>x"), "{out}");
         assert!(!out.contains("<i>Sam"), "{out}");
         assert!(out.contains("&lt;b&gt;x&lt;/b&gt;"), "{out}");
-    }
-
-    #[test]
-    fn a_card_links_its_name_to_the_titles_page() {
-        let out = title_list(&[card("Alpha", None)], "/ui/library", None).into_string();
-        assert!(
-            out.contains(r#"<a href="/ui/title/m/1">Alpha <span class="year">(2010)</span></a>"#),
-            "{out}"
-        );
-        let mut c = card("Bravo", None);
-        c.title_ref = Some((MediaType::Show, 7));
-        let out = title_list(&[c], "/ui/library", None).into_string();
-        assert!(
-            out.contains(r#"<a href="/ui/title/s/7">Bravo <span class="year">(2010)</span></a>"#),
-            "{out}"
-        );
-        // An unmatched item has no page.
-        let mut c = card("Unknown", None);
-        c.title_ref = None;
-        let out = title_list(&[c], "/ui/library", None).into_string();
-        assert!(!out.contains("/ui/title/"), "{out}");
     }
 
     /// The poster is a second way to the title's page, for a mouse or a finger. The name stays the

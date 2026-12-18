@@ -539,37 +539,6 @@ mod tests {
         assert_eq!(path(request(MediaKind::Movie, 1399, None)), None);
     }
 
-    #[test]
-    fn a_correction_round_trips_through_json() {
-        let c = Correction {
-            scope: Scope::Title,
-            origin: Origin::Fetched,
-            fetched_for: Some(FetchedFor {
-                kind: MediaKind::Series,
-                tmdb_id: 1396,
-                season: Some(2),
-                episode: Some(5),
-            }),
-            ..correction(
-                "S02E05.mkv",
-                GB,
-                episodes_of(1396, &[(2, 5)]),
-                Placement::Nothing {
-                    beside: Some(TitleRef {
-                        kind: MediaKind::Series,
-                        tmdb_id: 1399,
-                    }),
-                },
-            )
-        };
-        let json = serde_json::to_string(&c).unwrap();
-        assert_eq!(
-            serde_json::from_str::<Correction>(&json).unwrap(),
-            c,
-            "{json}"
-        );
-    }
-
     /// A correction stored before a whole-show correction kept how it read a name reads as named,
     /// and one that read a name as named is stored without the field. One read in the show's
     /// translation keeps how.

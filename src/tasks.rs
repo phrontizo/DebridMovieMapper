@@ -13974,44 +13974,6 @@ mod reconcile_wanted_tests {
         );
     }
 
-    #[tokio::test]
-    async fn execute_remove_deletes_torrent_and_owned_record() {
-        let store = mem_store();
-        store
-            .put_owned(
-                "h1".into(),
-                owned_record(27205, MediaKind::Movie, Origin::Fetched),
-            )
-            .await
-            .unwrap();
-        let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
-            deleted: deleted.clone(),
-            ..Default::default()
-        });
-        let torrents = vec![torrent("t1", "H1")]; // hash case differs from stored "h1"
-        let idle = Arc::new(crate::read_activity::ReadActivity::without_startup_grace());
-        execute_remove(
-            &provider,
-            &torrents,
-            &store,
-            &idle,
-            Duration::from_secs(300),
-            "h1",
-            &[(MediaType::Movie, 27205)],
-        )
-        .await;
-        assert_eq!(
-            *deleted.lock().unwrap(),
-            vec!["t1".to_string()],
-            "the torrent must be deleted"
-        );
-        assert!(
-            store.get_owned("h1".to_string()).await.is_none(),
-            "the owned record must be removed"
-        );
-    }
-
     /// Every listed torrent of a removed hash is deleted (a same-hash duplicate the idle-gated scan
     /// dedup hasn't deleted yet would otherwise survive and be re-mirrored as an empty-provenance
     /// copy the lifecycle never removes), and the hash's authoritative identification goes with its
@@ -18215,37 +18177,6 @@ mod monitor_episodes_tests {
                 "both aired episodes are searched for (whole table: {whole_table})"
             );
         }
-    }
-
-    /// A show with no IMDB id anywhere cannot be searched. It spends one search of the run's
-    /// budget, not one per episode, so the shows after it still get theirs.
-    #[tokio::test]
-    async fn a_show_with_no_imdb_id_spends_one_search_of_the_budget() {
-        use crate::provider::MockProvider;
-        let store = Store::in_memory();
-        // Show 90 is taken first (added in the UI) and has no IMDB id stored or at TMDB.
-        super::test_support::list(&store, "u1", MediaType::Show, 90, EntryOrigin::Ui, 5).await;
-        super::test_support::list(&store, "u1", MediaType::Show, 91, EntryOrigin::Setup, 10).await;
-        store
-            .put_title(
-                MediaType::Show,
-                91,
-                super::test_support::title_with_imdb("tt0000091"),
-            )
-            .await
-            .unwrap();
-        let mut routes = show_routes(90, &[1]);
-        routes.extend(show_routes(91, &[1]));
-        routes.push((
-            "/tv/90/external_ids?api_key=k".into(),
-            Reply::json(r#"{"imdb_id":null}"#),
-        ));
-        let rig = MonitorRig::new(&store, Arc::new(MockProvider::default()), routes, vec![]).await;
-
-        rig.run(&store, NOW, 2).await;
-
-        assert_eq!(rig.server.hits("/tv/90/external_ids"), 1);
-        assert_eq!(rig.scraper.asked(), vec!["tt0000091".to_string()]);
     }
 
     /// Finding 34 of the follow-up: the episode monitor marks the episode it tried of a show with

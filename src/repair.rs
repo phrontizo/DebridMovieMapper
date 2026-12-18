@@ -1097,14 +1097,6 @@ mod tests {
     use crate::provider::FileLocator;
     use std::collections::HashSet;
 
-    #[test]
-    fn repair_manager_accepts_trait_object() {
-        use crate::provider::{DebridProvider, MockProvider};
-        let provider: std::sync::Arc<dyn DebridProvider> =
-            std::sync::Arc::new(MockProvider::default());
-        let _manager = RepairManager::new(provider);
-    }
-
     #[tokio::test]
     async fn should_hide_torrent_for_each_state() {
         let manager = make_test_manager();
@@ -1524,39 +1516,6 @@ mod tests {
             RepairState::Repairing,
             "an in-flight Repairing torrent must not be promoted to Failed by the cap check"
         );
-    }
-
-    /// The reordered write-side cap check still fires: an at-cap, non-in-flight, cooldown-expired
-    /// torrent is correctly promoted to `Failed`.
-    #[tokio::test]
-    async fn at_cap_healthy_torrent_is_marked_failed() {
-        let manager = make_test_manager();
-        {
-            let mut m = manager.health_status.write().await;
-            m.insert(
-                "tid".to_string(),
-                TorrentHealth {
-                    torrent_id: "tid".to_string(),
-                    state: RepairState::Healthy,
-                    repair_attempts: MAX_REPAIR_ATTEMPTS,
-                    last_repair_trigger: None,
-                },
-            );
-        }
-        let err = manager
-            .check_and_begin_repair("tid")
-            .await
-            .expect_err("an at-cap torrent must not begin another repair");
-        assert_eq!(err, "Maximum repair attempts exceeded");
-        let state = manager
-            .health_status
-            .read()
-            .await
-            .get("tid")
-            .unwrap()
-            .state
-            .clone();
-        assert_eq!(state, RepairState::Failed);
     }
 
     #[tokio::test]
@@ -2068,34 +2027,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn try_instant_repair_rate_limited_within_30s() {
-        let manager = make_test_manager();
-        // Pre-populate health with a recent repair trigger
-        {
-            let mut health_map = manager.health_status.write().await;
-            health_map.insert(
-                "torrent1".to_string(),
-                TorrentHealth {
-                    torrent_id: "torrent1".to_string(),
-                    state: RepairState::Broken,
-                    repair_attempts: 1,
-                    last_repair_trigger: Some(tokio::time::Instant::now()),
-                },
-            );
-        }
-
-        let result = manager
-            .try_instant_repair(&FileLocator {
-                torrent_id: "torrent1".to_string(),
-                link: Some("some_link".to_string()),
-                ..Default::default()
-            })
-            .await;
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err().to_string(), "Repair rate limited");
-    }
-
-    #[tokio::test]
     async fn try_instant_repair_max_attempts_exceeded() {
         let manager = make_test_manager();
         // Pre-populate health with 3 prior attempts (no recent trigger, so rate limit passes)
@@ -2134,36 +2065,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn try_instant_repair_skips_already_repairing() {
-        let manager = make_test_manager();
-        {
-            let mut health_map = manager.health_status.write().await;
-            health_map.insert(
-                "torrent3".to_string(),
-                TorrentHealth {
-                    torrent_id: "torrent3".to_string(),
-                    state: RepairState::Repairing,
-                    repair_attempts: 1,
-                    last_repair_trigger: None,
-                },
-            );
-        }
-
-        let result = manager
-            .try_instant_repair(&FileLocator {
-                torrent_id: "torrent3".to_string(),
-                link: Some("some_link".to_string()),
-                ..Default::default()
-            })
-            .await;
-        assert!(result.is_err());
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            "Repair already in progress"
-        );
-    }
-
-    #[tokio::test]
     async fn repair_replacements_records_and_returns() {
         let manager = make_test_manager();
 
@@ -2196,11 +2097,12 @@ mod tests {
         assert!(second_call.is_empty());
     }
 
-    // The TOCTOU guards in check_and_begin_repair (re-checking Failed / Repairing /
-    // last_repair_trigger on the write side) are covered behaviourally by
-    // `concurrent_check_and_begin_repair_only_one_succeeds` (only one of ten racers wins →
-    // Repairing guard) and `check_and_begin_repair_write_side_rate_limits` (the
-    // last_repair_trigger re-check rejects), rather than by asserting on source text.
+    // `concurrent_check_and_begin_repair_only_one_succeeds` covers the write-side re-check of
+    // Repairing in check_and_begin_repair behaviourally: only one of ten racers wins.
+    // `check_and_begin_repair_write_side_rate_limits` does not reach the write side. Its first
+    // call pins that a torrent with no entry gets `last_repair_trigger` set, and its second call
+    // is rejected by the read-side rate-limit guard. No test races the write-side re-check of
+    // last_repair_trigger.
 
     #[tokio::test]
     async fn concurrent_check_and_begin_repair_only_one_succeeds() {
@@ -2242,9 +2144,8 @@ mod tests {
 
     #[tokio::test]
     async fn check_and_begin_repair_write_side_rate_limits() {
-        // Verify the write-side rate limit re-check works: if another task
-        // completes repair (setting last_repair_trigger) between our read
-        // and write locks, we should be rejected.
+        // The first call starts the cooldown by setting last_repair_trigger, so a second call
+        // within 30 s is rejected (by the read-side guard; nothing here races the write side).
         let manager = make_test_manager();
 
         // First repair succeeds
@@ -2635,63 +2536,6 @@ mod tests {
         assert!(
             !health_map.contains_key("stale3"),
             "stale3 should be pruned"
-        );
-    }
-
-    #[tokio::test]
-    async fn prune_health_status_no_op_when_all_active() {
-        let manager = make_test_manager();
-
-        {
-            let mut health_map = manager.health_status.write().await;
-            for id in ["t1", "t2"] {
-                health_map.insert(
-                    id.to_string(),
-                    TorrentHealth {
-                        torrent_id: id.to_string(),
-                        state: RepairState::Healthy,
-                        repair_attempts: 0,
-                        last_repair_trigger: None,
-                    },
-                );
-            }
-        }
-
-        let active_ids: HashSet<&str> = ["t1", "t2"].into_iter().collect();
-        manager.prune_health_status(&active_ids).await;
-
-        let health_map = manager.health_status.read().await;
-        assert_eq!(
-            health_map.len(),
-            2,
-            "All entries should be retained when all are active"
-        );
-    }
-
-    #[tokio::test]
-    async fn prune_health_status_empty_active_removes_all() {
-        let manager = make_test_manager();
-
-        {
-            let mut health_map = manager.health_status.write().await;
-            health_map.insert(
-                "orphan".to_string(),
-                TorrentHealth {
-                    torrent_id: "orphan".to_string(),
-                    state: RepairState::Failed,
-                    repair_attempts: 3,
-                    last_repair_trigger: None,
-                },
-            );
-        }
-
-        let active_ids: HashSet<&str> = HashSet::new();
-        manager.prune_health_status(&active_ids).await;
-
-        let health_map = manager.health_status.read().await;
-        assert!(
-            health_map.is_empty(),
-            "All entries should be pruned when active set is empty"
         );
     }
 

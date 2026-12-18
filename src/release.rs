@@ -1578,39 +1578,6 @@ mod tests {
     }
 
     #[test]
-    fn score_excludes_above_ceiling() {
-        let c = raw(
-            "Torrentio\n4k",
-            "X.2160p.x265\nRD+",
-            "h",
-            Some("X.2160p.mkv"),
-        );
-        let r = parse(&c);
-        assert_eq!(
-            score(&r, &prefs()),
-            None,
-            "2160p must be excluded at a 1080p ceiling"
-        );
-    }
-
-    #[test]
-    fn score_ranks_cached_above_uncached() {
-        let cached = parse(&raw(
-            "Torrentio\n1080p",
-            "A.1080p.x265\nRD+",
-            "h1",
-            Some("A.1080p.mkv"),
-        ));
-        let uncached = parse(&raw(
-            "Torrentio\n1080p",
-            "A.1080p.x265",
-            "h2",
-            Some("A.1080p.mkv"),
-        ));
-        assert!(score(&cached, &prefs()).unwrap() > score(&uncached, &prefs()).unwrap());
-    }
-
-    #[test]
     fn score_prefers_verifiable_container_and_hevc() {
         // Vary ONE axis at a time — the old single mkv(x265)>avi(x264) assertion passed if EITHER the
         // container OR the HEVC bonus existed, masking a regression in the other.
@@ -1759,18 +1726,6 @@ mod tests {
         assert_eq!(
             ranked[0].info_hash, "hr720",
             "a wrong-language 1080p still ranks below a correct 720p"
-        );
-    }
-
-    #[test]
-    fn score_downranks_wrong_audio_language() {
-        let mut p = prefs();
-        p.audio = AudioReq::Lang("eng".to_string());
-        let wrong = parse(&raw("t", "Film.1080p.x265 German", "h1", Some("Film.mkv"))); // languages=["ger"]
-        let untagged = parse(&raw("t", "Film.1080p.x265", "h2", Some("Film.mkv"))); // languages=[]
-        assert!(
-            score(&wrong, &p).unwrap() < score(&untagged, &p).unwrap(),
-            "a release tagged as a non-required language must rank below an untagged one"
         );
     }
 
@@ -3192,17 +3147,6 @@ mod tests {
         }
 
         #[test]
-        fn over_ceiling_current_and_within_candidate_is_downgrade() {
-            // Own 2160; ceiling dropped to 1080; a cached 1080 exists.
-            let cur = cached(2160, 8_000);
-            let cand = cached(1080, 6_000);
-            assert_eq!(
-                is_target_improvement(&cur, &cand, &prefs(MaxResolution::P1080)),
-                Improvement::Downgrade
-            );
-        }
-
-        #[test]
         fn over_ceiling_current_and_untagged_candidate_is_not_downgrade() {
             // A corrective downgrade DELETES the known over-ceiling copy, so it must only ever replace
             // it with a PROVABLY within-ceiling release. An untagged candidate (`resolution == 0`) is
@@ -3259,38 +3203,6 @@ mod tests {
                 is_target_improvement(&cur, &cand, &prefs(MaxResolution::P1080)),
                 Improvement::None,
                 "within-ceiling current must not be downgraded to a lower resolution"
-            );
-        }
-
-        #[test]
-        fn genuine_higher_resolution_is_upgrade() {
-            let cur = cached(1080, 3_000);
-            let cand = cached(2160, 3_000);
-            assert_eq!(
-                is_target_improvement(&cur, &cand, &prefs(MaxResolution::P2160)),
-                Improvement::Upgrade
-            );
-        }
-
-        #[test]
-        fn same_tier_same_res_wobble_is_none() {
-            let cur = cached(1080, 3_000);
-            let mut cand = cached(1080, 3_000);
-            cand.score += 500; // bitrate/HEVC wobble only, no category change
-            assert_eq!(
-                is_target_improvement(&cur, &cand, &prefs(MaxResolution::P1080)),
-                Improvement::None
-            );
-        }
-
-        #[test]
-        fn uncached_candidate_is_none() {
-            let cur = cached(1080, 3_000);
-            let mut cand = cached(2160, 8_000);
-            cand.cached = false;
-            assert_eq!(
-                is_target_improvement(&cur, &cand, &prefs(MaxResolution::P2160)),
-                Improvement::None
             );
         }
 

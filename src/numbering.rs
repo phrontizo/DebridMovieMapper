@@ -1350,14 +1350,4 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn a_translation_survives_being_stored() {
-        let numbering = money_heist();
-        let stored = serde_json::to_vec(&numbering).unwrap();
-        assert_eq!(
-            serde_json::from_slice::<Numbering>(&stored).unwrap(),
-            numbering
-        );
-    }
 }

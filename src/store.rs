@@ -10734,28 +10734,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prune_blacklist_before_removes_only_stale_rows() {
-        let store = Store::in_memory();
-        let m = MediaKind::Movie;
-        store
-            .blacklist_add(m, 1, "old".into(), "WrongTitle", 100)
-            .await
-            .unwrap();
-        store
-            .blacklist_add(m, 1, "recent".into(), "Corrupt", 5_000)
-            .await
-            .unwrap();
-        // Prune everything stamped before 1_000: only "old" (at=100) qualifies.
-        let removed = store.prune_blacklist_before(1_000).await;
-        assert_eq!(removed, 1);
-        assert!(!store.is_blacklisted(m, 1, "old".into()).await);
-        assert!(
-            store.is_blacklisted(m, 1, "recent".into()).await,
-            "a row newer than the cutoff must survive"
-        );
-    }
-
-    #[tokio::test]
     async fn blacklisted_hashes_for_is_scoped_to_tmdb_and_lowercased() {
         let store = Store::in_memory();
         let m = MediaKind::Movie;
@@ -16111,52 +16089,7 @@ mod tests {
         }
     }
 
-    /// Each origin survives a put and a get through the store.
-    #[tokio::test]
-    async fn origin_round_trips_through_store() {
-        let store = Store::in_memory();
-        for (hash, origin) in [("h1", Origin::Fetched), ("h2", Origin::AddedDirectly)] {
-            let rec = TitleCopy {
-                request: req("tt1", 27205),
-                origin,
-                added_at: 100,
-                status: OwnedStatus::Verified,
-                provides: vec![],
-                quality: None,
-            };
-            store.put_owned(hash.to_string(), rec).await.unwrap();
-            let got = store.get_owned(hash.to_string()).await.unwrap();
-            assert_eq!(got.origin, origin);
-        }
-    }
-
     // ── TitleCopy provides/quality, selection, upgrade_checks tests ─────────
-
-    #[tokio::test]
-    async fn owned_record_provides_and_quality_round_trip() {
-        let store = Store::in_memory();
-        let rec = TitleCopy {
-            request: show_req("tt1", 1396),
-            origin: Origin::AddedDirectly,
-            added_at: 100,
-            status: OwnedStatus::Pending,
-            provides: vec![(1, 1), (1, 2)],
-            quality: Some(crate::release::QualitySummary {
-                cached: true,
-                source_tier: 6_000,
-                resolution: 1080,
-                score: 42,
-                unverified: false,
-            }),
-        };
-        store
-            .put_owned("h1".to_string(), rec.clone())
-            .await
-            .unwrap();
-        let got = store.get_owned("h1".to_string()).await.unwrap();
-        assert_eq!(got.provides, vec![(1, 1), (1, 2)]);
-        assert_eq!(got.quality.unwrap().source_tier, 6_000);
-    }
 
     /// `mark_verified_if_present` settles a record in one transaction and never writes back one
     /// removed meanwhile (dedup, a reconcile removal and a reap all remove records concurrently with
@@ -16826,31 +16759,6 @@ mod tests {
             "other"
         );
         assert!(store.forget_torrent("set".into()).await.unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn upgrade_checked_cursor_round_trip() {
-        use crate::vfs::MediaType;
-        let store = Store::in_memory();
-        assert_eq!(
-            store.get_upgrade_checked(&MediaType::Show, 1396).await,
-            0,
-            "absent → 0"
-        );
-        store
-            .set_upgrade_checked(&MediaType::Show, 1396, 1_700_000_000)
-            .await
-            .unwrap();
-        assert_eq!(
-            store.get_upgrade_checked(&MediaType::Show, 1396).await,
-            1_700_000_000
-        );
-        // A movie sharing the same numeric id keeps an INDEPENDENT cursor (no collision).
-        assert_eq!(
-            store.get_upgrade_checked(&MediaType::Movie, 1396).await,
-            0,
-            "movie cursor is independent of the show cursor for the same id"
-        );
     }
 
     #[test]

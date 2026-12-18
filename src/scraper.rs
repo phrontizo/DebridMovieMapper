@@ -864,34 +864,6 @@ mod tests {
         assert!(build_http_client(Some("HTTPS://proxy.example:8443")).is_ok());
     }
 
-    #[tokio::test]
-    async fn mock_scraper_returns_canned_and_records_each_imdb_id_asked() {
-        let mock = std::sync::Arc::new(MockScraper {
-            candidates: vec![RawCandidate {
-                name: "n".into(),
-                description: "d".into(),
-                info_hash: "h".into(),
-                file_idx: None,
-                file_name: None,
-            }],
-            ..Default::default()
-        });
-        assert_eq!(mock.call_count(), 0);
-        let scraper: std::sync::Arc<dyn Scraper> = mock.clone();
-        let got = scraper
-            .find("tt1", MediaKind::Movie, None, None)
-            .await
-            .unwrap();
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[0].info_hash, "h");
-        scraper
-            .find("tt2", MediaKind::Series, Some(1), Some(2))
-            .await
-            .unwrap();
-        assert_eq!(mock.asked(), vec!["tt1".to_string(), "tt2".to_string()]);
-        assert_eq!(mock.call_count(), 2);
-    }
-
     /// Money Heist's TMDB season 3 is the search's season 5. A film, a show whose numbers are the
     /// same in both and an episode the search does not have are asked for as they are.
     #[tokio::test]

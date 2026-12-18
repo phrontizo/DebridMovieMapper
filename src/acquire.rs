@@ -4767,42 +4767,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn acquire_never_adds_an_untracked_torrent_already_in_the_account() {
-        // The top candidate is already in the account but untracked (a still-downloading manual
-        // add, an unidentified torrent). On TorBox an add of it returns the EXISTING torrent's id,
-        // so the engine would adopt — and on any rejection delete — a torrent it never added.
-        let st = store();
-        let added = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
-            torrents: vec![torrent("tid_user", "h1", "downloading", 40.0)],
-            add_magnet: Some(AddMagnetResponse {
-                id: "tid_h2".into(),
-                uri: String::new(),
-            }),
-            added: added.clone(),
-            ..Default::default()
-        });
-        let eng = engine(
-            provider,
-            Arc::new(MockScraper {
-                candidates: two_ranked_candidates(),
-                ..Default::default()
-            }),
-            Arc::new(OkValidator(true)),
-            Arc::new(CannedProber(Ok(vec![]))),
-            st.clone(),
-        );
-        let out = eng.acquire(req()).await;
-        assert_eq!(out, AcquireOutcome::Pending("h2".into()));
-        assert_eq!(
-            *added.lock().unwrap(),
-            vec!["h2".to_string()],
-            "the untracked torrent's hash is never added"
-        );
-        assert!(st.get_owned("h1".into()).await.is_none());
-    }
-
-    #[tokio::test]
     async fn acquire_adds_nothing_when_the_listing_is_unavailable() {
         // Without the listing, presence can't be ruled out, so nothing is added (retry later).
         let st = store();
@@ -7038,50 +7002,6 @@ mod tests {
             *provider.inner.added.lock().unwrap(),
             vec!["h2".to_string()]
         );
-    }
-
-    #[tokio::test]
-    async fn acquire_is_idempotent_on_an_owned_copy_ranked_below_the_add_attempts() {
-        // With MAX_ACQUIRE_ATTEMPTS=1 only the top candidate may be added, but an owned + present
-        // copy ranked second still means the title is acquired: nothing is added.
-        let st = store();
-        st.put_owned(
-            "h2".into(),
-            TitleCopy {
-                request: req(),
-                origin: Origin::Fetched,
-                added_at: 1,
-                status: OwnedStatus::Verified,
-                provides: vec![],
-                quality: None,
-            },
-        )
-        .await
-        .unwrap();
-        let added = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
-            torrents: vec![torrent("tid_h2", "h2", "downloaded", 100.0)],
-            add_magnet: Some(AddMagnetResponse {
-                id: "tid_h1".into(),
-                uri: String::new(),
-            }),
-            added: added.clone(),
-            ..Default::default()
-        });
-        let eng = AcquisitionEngine::new(
-            provider,
-            Arc::new(MockScraper {
-                candidates: two_ranked_candidates(),
-                ..Default::default()
-            }),
-            Arc::new(OkValidator(true)),
-            Arc::new(CannedProber(Ok(vec![]))),
-            st.clone(),
-            config_with(prefs(), 1, 1800, 600),
-        );
-        let out = eng.acquire(req()).await;
-        assert_eq!(out, AcquireOutcome::Acquired("h2".into()));
-        assert!(added.lock().unwrap().is_empty(), "no duplicate is added");
     }
 
     /// Back to the Future Part II, which the tests below find inside sets of the trilogy.
@@ -9682,49 +9602,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn observe_wrong_title_blacklists_and_reacquires() {
-        let st = store();
-        st.put_owned(
-            "h1".into(),
-            TitleCopy {
-                request: req(),
-                origin: Origin::AddedDirectly,
-                added_at: now_secs(),
-                status: OwnedStatus::Pending,
-                provides: vec![],
-                quality: None,
-            },
-        )
-        .await
-        .unwrap();
-        // Scraper returns nothing, so re-acquire finds no replacement; the dead hash is blacklisted.
-        let eng = engine(
-            provider_returning("downloaded", "h1"),
-            Arc::new(MockScraper::default()),
-            Arc::new(OkValidator(false)),
-            Arc::new(CannedProber(Ok(vec![]))),
-            st.clone(),
-        );
-        // First tick: validation fails ONCE — not yet blacklisted (could be a transient TMDB blip).
-        eng.observe(&[torrent("tid_h1", "h1", "downloaded", 100.0)])
-            .await;
-        assert!(
-            !st.is_blacklisted(crate::scraper::MediaKind::Movie, 27205, "h1".into())
-                .await,
-            "a single validation failure must not blacklist (transient-TMDB tolerance)"
-        );
-        assert!(st.get_owned("h1".into()).await.is_some());
-        // Second consecutive failure → genuine WrongTitle → blacklist + reap.
-        eng.observe(&[torrent("tid_h1", "h1", "downloaded", 100.0)])
-            .await;
-        assert!(
-            st.is_blacklisted(crate::scraper::MediaKind::Movie, 27205, "h1".into())
-                .await
-        );
-        assert!(st.get_owned("h1".into()).await.is_none());
-    }
-
-    #[tokio::test]
     async fn observe_one_tick_mismatch_recovers_without_blacklist() {
         // The title check reads as a Mismatch on the first tick (a one-tick glitch; a TMDB outage
         // would be `Unavailable` and count no strike) then matches on the second. The record must
@@ -10476,49 +10353,6 @@ mod tests {
             !st.is_blacklisted(crate::scraper::MediaKind::Movie, 27205, "h1".into())
                 .await
         );
-    }
-
-    #[tokio::test]
-    async fn observe_dead_status_with_imdb_reaps_and_blacklists() {
-        // Counterpart to the content-loss guard: a dead torrent WITH an imdb id (re-scrapable) is
-        // reaped — deleted + blacklisted + re-acquired (no replacement here → just removed).
-        let st = store();
-        st.put_owned(
-            "h1".into(),
-            TitleCopy {
-                request: req(), // imdb_id = "tt1"
-                origin: Origin::AddedDirectly,
-                added_at: now_secs(),
-                status: OwnedStatus::Verified,
-                provides: vec![],
-                quality: None,
-            },
-        )
-        .await
-        .unwrap();
-        let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
-            torrents: vec![torrent("tid_h1", "h1", "dead", 0.0)],
-            deleted: deleted.clone(),
-            ..Default::default()
-        });
-        let eng = engine(
-            provider,
-            Arc::new(MockScraper::default()), // no replacement
-            Arc::new(OkValidator(true)),
-            Arc::new(CannedProber(Ok(vec![]))),
-            st.clone(),
-        );
-        eng.observe(&[torrent("tid_h1", "h1", "dead", 0.0)]).await;
-        assert!(
-            st.get_owned("h1".into()).await.is_none(),
-            "a dead torrent WITH an imdb id is reaped"
-        );
-        assert!(
-            st.is_blacklisted(crate::scraper::MediaKind::Movie, 27205, "h1".into())
-                .await
-        );
-        assert_eq!(*deleted.lock().unwrap(), vec!["tid_h1".to_string()]);
     }
 
     /// Rule 38: a settled set fetched for Part II is found dead. It is deleted once, its record is

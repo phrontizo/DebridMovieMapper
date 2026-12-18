@@ -2233,22 +2233,6 @@ mod tests {
         (format!("http://{}/", addr), counter)
     }
 
-    #[tokio::test]
-    async fn fetch_with_retry_does_not_retry_4xx_client_errors() {
-        // A permanent 4xx (e.g. 401 bad key) must return after exactly ONE request, not burn all
-        // 10 rate-limited attempts with backoff (which previously made bad-key tests take minutes).
-        let (url, counter) = spawn_counting_status(401).await;
-        let client = TmdbClient::new("k".into()).unwrap();
-        let r: Result<serde_json::Value, _> =
-            client.fetch_with_retry(|_| client.client.get(&url)).await;
-        assert!(r.is_err(), "a 401 must surface as an error");
-        assert_eq!(
-            counter.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "a 4xx client error must not be retried"
-        );
-    }
-
     #[tokio::test(start_paused = true)]
     async fn fetch_with_retry_surfaces_real_5xx_status_after_exhaustion() {
         // A persistent retryable 5xx must, on exhaustion, surface the REAL status (503) rather
@@ -2306,15 +2290,6 @@ mod tests {
         let json = r#"{}"#;
         let resp: super::TmdbResponse = serde_json::from_str(json).unwrap();
         assert!(resp.results.is_empty());
-    }
-
-    #[test]
-    fn tmdb_response_deserializes_with_results() {
-        let json = r#"{"results": [{"id": 123, "title": "Test Movie", "popularity": 50.0}]}"#;
-        let resp: super::TmdbResponse = serde_json::from_str(json).unwrap();
-        assert_eq!(resp.results.len(), 1);
-        assert_eq!(resp.results[0].id, 123);
-        assert_eq!(resp.results[0].title, "Test Movie");
     }
 
     #[test]

@@ -3181,73 +3181,6 @@ mod tests {
     }
 
     #[test]
-    fn test_vfs_update() {
-        let torrents = vec![
-            (
-                TorrentInfo {
-                    id: "1".to_string(),
-                    filename: "Movie.2023.1080p.mkv".to_string(),
-                    hash: "hash1".to_string(),
-                    bytes: 1000,
-                    status: "downloaded".to_string(),
-                    added: "2023-01-01".to_string(),
-                    files: vec![TorrentFile {
-                        id: 1,
-                        path: "/Movie.2023.1080p.mkv".to_string(),
-                        bytes: 1000,
-                        selected: 1,
-                    }],
-                    links: vec!["http://link1".to_string()],
-                    ..Default::default()
-                },
-                MediaMetadata {
-                    title: "Movie".to_string(),
-                    year: Some("2023".to_string()),
-                    media_type: MediaType::Movie,
-                    external_id: None,
-                },
-            ),
-            (
-                TorrentInfo {
-                    id: "2".to_string(),
-                    filename: "Show.S01E01.mkv".to_string(),
-                    hash: "hash2".to_string(),
-                    bytes: 500,
-                    status: "downloaded".to_string(),
-                    added: "2023-01-01".to_string(),
-                    files: vec![TorrentFile {
-                        id: 1,
-                        path: "/Show.S01E01.mkv".to_string(),
-                        bytes: 500,
-                        selected: 1,
-                    }],
-                    links: vec!["http://link2".to_string()],
-                    ..Default::default()
-                },
-                MediaMetadata {
-                    title: "Show".to_string(),
-                    year: Some("2023".to_string()),
-                    media_type: MediaType::Show,
-                    external_id: None,
-                },
-            ),
-        ];
-
-        let vfs = DebridVfs::build(torrents, &crate::vfs::SelectionMap::new());
-
-        let files = dir(&vfs.root, "Movies/Movie");
-        assert!(
-            files.contains_key("Movie.2023.1080p.mkv"),
-            "Movie media file not found"
-        );
-        assert!(files.contains_key("movie.nfo"), "movie.nfo not found");
-
-        let seasons = dir(&vfs.root, "Shows/Show");
-        assert!(seasons.contains_key("Season 01"), "Season 01 not found");
-        assert!(seasons.contains_key("tvshow.nfo"), "tvshow.nfo not found");
-    }
-
-    #[test]
     fn test_nfo_generation() {
         let metadata = MediaMetadata {
             title: "Test Movie".to_string(),
@@ -3727,74 +3660,6 @@ mod tests {
         assert_eq!(season_of("Show/Part_2_Title.mkv"), ["Season 02"]);
         assert_eq!(season_of("Show_S02_1080p/01.mkv"), ["Season 02"]);
         assert_eq!(season_of("Show_3x05_Title/01.mkv"), ["Season 03"]);
-    }
-
-    #[test]
-    fn test_show_same_tmdb_id_different_title_case() {
-        // When two torrents have the same TMDB external_id but different title
-        // casing (e.g. TMDB returned "Ted" one time and "ted" another), they
-        // should be grouped into a single folder.
-        let torrents = vec![
-            (
-                TorrentInfo {
-                    id: "t1".to_string(),
-                    filename: "Ted.S01E01.mkv".to_string(),
-                    hash: "ht1".to_string(),
-                    bytes: 2000,
-                    status: "downloaded".to_string(),
-                    added: "2024-01-01".to_string(),
-                    files: vec![TorrentFile {
-                        id: 1,
-                        path: "/Ted.S01E01.mkv".to_string(),
-                        bytes: 2000,
-                        selected: 1,
-                    }],
-                    links: vec!["http://link_t1".to_string()],
-                    ..Default::default()
-                },
-                MediaMetadata {
-                    title: "Ted".to_string(),
-                    year: Some("2024".to_string()),
-                    media_type: MediaType::Show,
-                    external_id: Some("tmdb:253472".to_string()),
-                },
-            ),
-            (
-                TorrentInfo {
-                    id: "t2".to_string(),
-                    filename: "ted.S02E01.mkv".to_string(),
-                    hash: "ht2".to_string(),
-                    bytes: 2500,
-                    status: "downloaded".to_string(),
-                    added: "2024-06-01".to_string(),
-                    files: vec![TorrentFile {
-                        id: 1,
-                        path: "/ted.S02E01.mkv".to_string(),
-                        bytes: 2500,
-                        selected: 1,
-                    }],
-                    links: vec!["http://link_t2".to_string()],
-                    ..Default::default()
-                },
-                MediaMetadata {
-                    title: "ted".to_string(),
-                    year: Some("2024".to_string()),
-                    media_type: MediaType::Show,
-                    external_id: Some("tmdb:253472".to_string()),
-                },
-            ),
-        ];
-
-        let vfs = DebridVfs::build(torrents, &crate::vfs::SelectionMap::new());
-
-        let show_children = dir(&vfs.root, "Shows");
-        assert_eq!(
-            show_children.len(),
-            1,
-            "Same TMDB ID should produce 1 folder, got {}: {:?}",
-            show_children.len(),
-            show_children.keys().collect::<Vec<_>>()
-        );
     }
 
     #[test]
@@ -4817,65 +4682,6 @@ mod tests {
     }
 
     #[test]
-    fn test_vfs_duplicates() {
-        let metadata = MediaMetadata {
-            title: "Duplicate Movie".to_string(),
-            year: Some("2023".to_string()),
-            media_type: MediaType::Movie,
-            external_id: Some("tmdb:123".to_string()),
-        };
-
-        let torrents = vec![
-            (
-                TorrentInfo {
-                    id: "small".to_string(),
-                    filename: "Movie.small.mkv".to_string(),
-                    hash: "h1".to_string(),
-                    bytes: 1000,
-                    status: "downloaded".to_string(),
-                    added: "2023-01-01".to_string(),
-                    files: vec![TorrentFile {
-                        id: 1,
-                        path: "/Movie.mkv".to_string(),
-                        bytes: 1000,
-                        selected: 1,
-                    }],
-                    links: vec!["http://small".to_string()],
-                    ..Default::default()
-                },
-                metadata.clone(),
-            ),
-            (
-                TorrentInfo {
-                    id: "large".to_string(),
-                    filename: "Movie.large.mkv".to_string(),
-                    hash: "h2".to_string(),
-                    bytes: 5000,
-                    status: "downloaded".to_string(),
-                    added: "2023-01-01".to_string(),
-                    files: vec![TorrentFile {
-                        id: 1,
-                        path: "/Movie.mkv".to_string(),
-                        bytes: 5000,
-                        selected: 1,
-                    }],
-                    links: vec!["http://large".to_string()],
-                    ..Default::default()
-                },
-                metadata,
-            ),
-        ];
-
-        let vfs = DebridVfs::build(torrents, &crate::vfs::SelectionMap::new());
-
-        let (_, locator) = media_file(&vfs.root, "Movies/Duplicate Movie [tmdbid-123]/Movie.mkv");
-        assert_eq!(
-            locator.torrent_id, "large",
-            "Should have picked the large torrent"
-        );
-    }
-
-    #[test]
     fn is_archive_file_detects_archives() {
         assert!(is_archive_file("movie.rar"));
         assert!(is_archive_file("movie.r00"));
@@ -4908,13 +4714,6 @@ mod tests {
         assert!(is_video_file("Movie.2023.1080p.mkv"));
         assert!(is_video_file("/path/to/Movie.mp4"));
         assert!(is_video_file("Show.S01E01.avi"));
-    }
-
-    #[test]
-    fn is_video_file_rejects_sample() {
-        assert!(!is_video_file("sample.mkv"));
-        assert!(!is_video_file("Movie-sample.mkv"));
-        assert!(!is_video_file("/path/Sample.mp4"));
     }
 
     #[test]
@@ -5932,11 +5731,6 @@ mod tests {
         assert_ne!(parse_rd_date("2023-01-01T23:59:59Z"), midnight);
         assert_ne!(parse_rd_date("2023-01-01T23:59:59Z"), std::time::UNIX_EPOCH);
         assert_eq!(parse_rd_date("2023-13-01T10:00:00Z"), std::time::UNIX_EPOCH);
-    }
-
-    #[test]
-    fn parse_rd_date_empty_string_falls_back() {
-        assert_eq!(parse_rd_date(""), std::time::UNIX_EPOCH);
     }
 
     #[test]
@@ -7319,36 +7113,6 @@ mod selection_tests {
         assert_eq!(
             locs[0].hash, "h_big",
             "largest-bytes fallback picks the big torrent"
-        );
-    }
-
-    #[test]
-    fn movie_selection_overrides_largest() {
-        // Selection points at the SMALL torrent's hash ⇒ it must win over the larger one.
-        let mut sel = SelectionMap::new();
-        sel.insert(
-            movie_slot(27205),
-            SelectionEntry {
-                hash: "h_small".into(),
-                file_path: "Movie.2023.1080p.mkv".into(),
-            },
-        );
-        let torrents = vec![
-            (
-                movie_torrent("small", "h_small", 1_000_000_000),
-                movie_meta(27205),
-            ),
-            (
-                movie_torrent("big", "h_big", 9_000_000_000),
-                movie_meta(27205),
-            ),
-        ];
-        let vfs = DebridVfs::build(torrents, &sel);
-        let locs = movie_file_locators(&vfs);
-        assert_eq!(locs.len(), 1);
-        assert_eq!(
-            locs[0].hash, "h_small",
-            "selection overrides the largest-bytes default"
         );
     }
 

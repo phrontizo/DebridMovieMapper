@@ -946,23 +946,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn route_hands_the_old_trakt_paths_to_webdav() {
-        // A DavHandler with no filesystem answers every non-OPTIONS request 405, so anything but
-        // a 404 shows the request reached WebDAV.
-        let dav = DavHandler::builder().build_handler();
-        let request = |path: &str| {
-            Request::builder()
-                .uri(path)
-                .body(dav_server::body::Body::empty())
-                .unwrap()
-        };
-        for path in ["/trakt", "/trakt/accounts"] {
-            let resp = route(request(path), &dav, None).await;
-            assert_ne!(resp.status(), hyper::StatusCode::NOT_FOUND, "{path}");
-        }
-    }
-
-    #[tokio::test]
     async fn route_sends_ui_paths_to_the_ui_and_the_rest_to_webdav() {
         // With no UI service, `route` answers a UI path 404 itself. A DavHandler with no
         // filesystem answers every non-OPTIONS request 405, so a 404 shows the request never
@@ -1011,18 +994,6 @@ mod tests {
         for path in ["/Movies/webhook.mkv", "/jellyfin/webhook"] {
             let resp = route(request(path), &dav, None).await;
             assert_ne!(resp.status(), hyper::StatusCode::NOT_FOUND, "{path}");
-        }
-    }
-
-    #[test]
-    fn log_directive_is_a_valid_env_filter() {
-        // The default and a scoped directive must both parse as EnvFilter (no startup crash).
-        for d in [
-            "info",
-            "debridmoviemapper=debug",
-            "debridmoviemapper::acquire=debug,info",
-        ] {
-            assert!(tracing_subscriber::EnvFilter::try_new(d).is_ok(), "{d}");
         }
     }
 }

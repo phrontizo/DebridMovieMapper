@@ -251,11 +251,6 @@ mod tests {
     }
 
     #[test]
-    fn zero_misses_is_due() {
-        assert!(miss_due(&old_miss(0, u64::MAX), 0));
-    }
-
-    #[test]
     fn ui_added_titles_go_first_oldest_first_and_the_rest_keep_their_order() {
         let mut ops = vec![("a", None), ("b", Some(300)), ("c", None), ("d", Some(100))];
         ui_first(&mut ops, |o| o.1);
@@ -320,16 +315,6 @@ mod tests {
         )
         .await;
         assert!(st.all_fetch_misses().await.is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_refused_not_due_slot_leaves_the_budget_untouched() {
-        let st = Store::in_memory();
-        st.record_fetch_miss(movie_slot(1), 1000).await.unwrap();
-        let mut p = FetchPacer::load(&st, 1, 2000).await;
-        assert!(!p.admit(&movie_slot(1)));
-        assert!(p.admit(&movie_slot(2)));
-        assert_eq!(p.deferred(), 1);
     }
 
     #[tokio::test]

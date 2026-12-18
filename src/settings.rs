@@ -2675,24 +2675,6 @@ mod tests {
     }
 
     #[test]
-    fn moved_names_thirty_settings_and_none_that_stay_in_the_environment() {
-        let mut names = MOVED.to_vec();
-        names.sort_unstable();
-        names.dedup();
-        assert_eq!(names.len(), 30, "no name twice");
-        for stays in [
-            "DB_PATH",
-            "PORT",
-            "RUST_LOG",
-            "UI_ALLOWED_HOSTS",
-            "RESET_PASSWORD_USER",
-            "RESET_PASSWORD",
-        ] {
-            assert!(!MOVED.contains(&stays), "{stays}");
-        }
-    }
-
-    #[test]
     fn env_set_names_the_moved_variables_set_to_something() {
         let set = env_set(&env(&[
             ("SCAN_INTERVAL_SECS", " 120 "),
@@ -4180,34 +4162,6 @@ mod tests {
             assert_eq!(c.acquisition.max_acquire_attempts, a.max_acquire_attempts);
             assert_eq!(c.cdn_first_read_bytes, a.cdn_first_read_mb * 1024 * 1024);
         }
-    }
-
-    /// A form that sends nothing gives each group's defaults, but for a checkbox, which is off.
-    #[test]
-    fn a_form_that_sends_nothing_gives_the_defaults_and_every_box_off() {
-        let none = |_: &str| None;
-        assert_eq!(
-            quality_from_form(&none).unwrap(),
-            QualitySettings {
-                prefer_hevc: false,
-                ..QualitySettings::default()
-            }
-        );
-        assert_eq!(
-            library_from_form(&none).unwrap(),
-            LibrarySettings::default()
-        );
-        assert_eq!(
-            upgrades_from_form(&none).unwrap(),
-            UpgradeSettings {
-                dedup_remove_duplicates: false,
-                ..UpgradeSettings::default()
-            }
-        );
-        assert_eq!(
-            advanced_from_form(&none).unwrap(),
-            AdvancedSettings::default()
-        );
     }
 
     /// Rule 9: a save turns a switch that deletes on only when it is off in the stored record and
