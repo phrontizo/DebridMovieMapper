@@ -3759,6 +3759,13 @@ impl AcquisitionEngine {
             }
         }
         let mut req = req.clone();
+        // A show is searched by the IMDb id its translation in force was read under, so the search
+        // translates the episode by the numbering the replacement is checked and placed by.
+        if req.kind == MediaKind::Series {
+            if let Some(imdb_id) = self.store.numberings().imdb_id_of(req.tmdb_id) {
+                req.imdb_id = imdb_id.to_string();
+            }
+        }
         self.fill_missing_languages(&config.acquisition.prefs, &mut req)
             .await;
         // Promotes the next candidate (the bad hash is now blacklisted).
@@ -5216,6 +5223,44 @@ mod tests {
             },
             ..req()
         }
+    }
+
+    /// A reaped show copy whose IMDb id is not the one the show's translation in force was read
+    /// under: its replacement is searched by the translation's id, so the search translates the
+    /// episode by the numbering `observe` then checks and places the replacement by.
+    #[tokio::test]
+    async fn a_reaped_shows_replacement_is_searched_by_the_id_its_translation_was_read_under() {
+        let st = store();
+        st.put_owned(
+            "deadshow".into(),
+            TitleCopy {
+                request: show_req(),
+                origin: Origin::Fetched,
+                added_at: 1,
+                status: OwnedStatus::Verified,
+                provides: vec![(1, 1)],
+                quality: None,
+            },
+        )
+        .await
+        .unwrap();
+        let translation = crate::numbering::fixtures::of_pairs(&[((2, 1), (1, 1))]);
+        let row = crate::numbering::fixtures::row_in_force("tt0000099", translation);
+        st.put_numbering(27205, row).await.unwrap();
+        let scraper = Arc::new(MockScraper::default());
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider::default());
+        let eng = engine(
+            provider,
+            scraper.clone(),
+            Arc::new(OkValidator(true)),
+            Arc::new(CannedProber(Ok(vec![]))),
+            st.clone(),
+        );
+
+        eng.observe(&[dead_torrent("t-deadshow", "deadshow")]).await;
+
+        assert!(st.get_owned("deadshow".into()).await.is_none());
+        assert_eq!(scraper.asked(), ["tt0000099"]);
     }
 
     /// `Verified` copies of title 27205, the film's (`deadfilm`, [`req`]) and/or the show's

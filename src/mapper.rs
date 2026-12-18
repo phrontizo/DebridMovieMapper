@@ -199,15 +199,29 @@ mod tests {
     /// episodes goes through `numbering::read`, so that a check and a placing read one release in
     /// one numbering. The scan reads the code under `src/` outside `vfs.rs`, `numbering.rs` and
     /// the items marked `#[cfg(test)]`, and fails on a call of a reading that bypasses it. The
-    /// title check alone reads a name's own codes, to match the number the name gives, and fills
-    /// no slot.
+    /// callers allowed read a name's own codes and fill no slot: the title check matches the
+    /// number the name gives, the release list and the upgrade's stream filters tell a pack from
+    /// a single, the Jellyfin sync reads the names the tree serves, and the copy page fills in a
+    /// form. Each of them must still call one, so the list does not outlive its callers.
     #[test]
     fn every_reading_of_file_names_goes_through_numbering() {
-        const READINGS: [&str; 2] = ["show_episode_files(", "codeless_episode("];
-        const ALLOWED: [(&str, &str); 1] = [("src/acquire.rs", "title_check")];
+        const READINGS: [&str; 4] = [
+            "show_episode_files(",
+            "codeless_episode(",
+            "codeless_episode_files(",
+            "parse_se_all(",
+        ];
+        const ALLOWED: [(&str, &str); 6] = [
+            ("src/acquire.rs", "title_check"),
+            ("src/release.rs", "named_seasons"),
+            ("src/upgrade.rs", "is_single_episode_stream"),
+            ("src/upgrade.rs", "is_pack_stream"),
+            ("src/jellyfin_sync.rs", "titles_by_path"),
+            ("src/ui/pages/copy.rs", "episode_screen"),
+        ];
         let root = env!("CARGO_MANIFEST_DIR");
         let mut dirs = vec![std::path::Path::new(root).join("src")];
-        let (mut files, mut allowed, mut found) = (0, 0, Vec::new());
+        let (mut files, mut allowed, mut found) = (0, Vec::new(), Vec::new());
         while let Some(dir) = dirs.pop() {
             for entry in std::fs::read_dir(&dir).unwrap() {
                 let path = entry.unwrap().path();
@@ -235,7 +249,7 @@ mod tests {
                         }
                         let caller = enclosing_fn(&code[..at]);
                         if ALLOWED.contains(&(file.as_str(), caller)) {
-                            allowed += 1;
+                            allowed.push((file.clone(), caller.to_string()));
                         } else {
                             found.push(format!("{file}: {caller} calls {reading}"));
                         }
@@ -244,9 +258,13 @@ mod tests {
             }
         }
         assert!(files > 50, "the scan should find the sources: {files}");
+        let unused: Vec<_> = ALLOWED
+            .iter()
+            .filter(|(file, caller)| !allowed.iter().any(|(f, c)| f == file && c == caller))
+            .collect();
         assert!(
-            allowed > 0,
-            "the scan should find the title check's reading"
+            unused.is_empty(),
+            "these callers no longer read names; take them off the list: {unused:?}"
         );
         assert!(
             found.is_empty(),

@@ -160,7 +160,7 @@ A record whose files are unread is written as it is, and the scan places its fil
 When the release's corrections cannot be read, it waits for the next run.
 The record is written through `Store::put_torrent_if_absent_by`, so it is written only while each of those numberings is still in force (`a_record_the_move_writes_is_placed_by_the_numbers_in_force`).
 When one changes while the release's add runs, nothing is written: the add is deleted again as an add whose record was not written (`AcquisitionEngine::add_release_by`), and the release waits for the next run, which places it by the new numbers (`a_record_placed_by_numbers_no_longer_in_force_waits_for_the_next_run`).
-A release the new account holds already is placed and written with no request between them, and a write refused all the same leaves it for the next run too.
+A release the new account holds already is placed and written with no request between them, and a write refused all the same, with nothing added or deleted, leaves it for the next run too (`a_held_release_placed_by_numbers_no_longer_in_force_waits_for_the_next_run`).
 
 A 401 or a 403 can be about the token or the account (a subscription that lapsed, a limit of the plan, TorBox's passing `AUTH_ERROR`) or about the release, and one answer does not say which.
 The run therefore sets the release aside and goes on; the refused add counts against the run's limit, as any add does.

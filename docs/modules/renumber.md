@@ -116,16 +116,16 @@ The repoint and the episode monitor fill a cleared slot as they fill any empty o
 Plays, turned-away rows and the marks of searches that found nothing stay on their episode (rule 11, `watch_state_turned_away_rows_and_fetch_marks_stay`).
 Nothing is deleted.
 
-When the write goes through, or nothing changed, the row is written with `in_force` set to `read`.
-When a record changed between the draw and the write, or the write fails, the show and its translation are left for the next run (`a_record_changed_meanwhile_is_left_for_the_next_run`).
+The row, with `in_force` set to `read`, goes in the same transaction (`CorrectionWrite::numbering`), so no record is ever placed by numbers that are not in force; when nothing changed, the row is written alone.
+When a record changed between the draw and the write, or the write fails, nothing is written and the show and its translation are left for the next run (`a_record_changed_meanwhile_is_left_for_the_next_run`, `a_failed_write_of_the_row_moves_no_copy`).
 A show whose new read is no translation has its copies placed back by TMDB's numbers the same way (`a_show_that_becomes_alike_is_placed_back`).
 
 A scan tick shares the run gate, so it can place a torrent by the old numbers while a show is placed again, or after a show no record held came into force.
 Once the row is written, the show's records are drawn again and any that still differ are written (rulings 3 and 17, `a_copy_placed_meanwhile_by_the_old_numbers_is_placed_again`, `a_copy_recorded_as_an_unheld_show_comes_into_force_is_placed_again`).
 A copy that came to be checked after the first draw does not stop this second one, since the translation is in force by then and the copy is checked by it; the log line says so (`a_copy_checked_after_the_first_draw_does_not_stop_the_second`).
 When the second write is refused because a record changed after it was drawn, as when `observe` settles such a copy, the records are drawn and written once more, and only a second refusal logs a warning (`a_copy_settled_before_the_second_write_is_drawn_again`).
-A scan tick that writes after the second draw does not write by the old numbers: its placing write checks that the numberings it read are still in force, under the same lock as the write that brings one into force, and otherwise leaves the torrent for its next tick (ruling 23, `tasks.md`).
-The account mirror's write of a torrent with no record makes the same check (ruling 24, `tasks.md`).
+A scan tick that writes after the second draw does not write by the old numbers: its placing write (`Store::write_placing`) checks that the numberings it read are still in force, under the same lock as the write that brings one into force, and otherwise leaves the torrent for its next tick (ruling 23, `tasks.md`).
+The account mirror's write of a torrent with no record (`Store::put_torrent_if_absent_by`) makes the same check (ruling 24, `tasks.md`).
 So does the account move, which first places each record it writes by the numberings in force with `placed_by_numbers_in_force`, as `placed_again` places a copy (ruling 26, `account_move.md`).
 
 Each show brought into force logs one line at info with how many copies moved and how many of them were left with no episode.

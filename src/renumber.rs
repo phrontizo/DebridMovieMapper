@@ -631,17 +631,34 @@ async fn bring_into_force(
     }
     pause(Stage::Drawn).await;
     let (moved, left) = drawn.counts(show);
-    if !write(app, drawn.changes, now).await {
-        info!("renumber: a copy of TMDB id {show} changed while it was placed again; trying again at the next run");
-        return Err(Wait::Failed);
-    }
     let row = NumberingRow {
         in_force: numbering.clone(),
         ..row
     };
-    if let Err(e) = app.store.put_numbering(show, row).await {
-        warn!("renumber: the episode numbering of TMDB id {show} could not be brought into force ({e}); trying again at the next run");
-        return Err(Wait::Failed);
+    // The copies and the row are written together, so no copy is ever placed by numbers that are
+    // not in force.
+    let written = if drawn.changes.is_empty() {
+        app.store.put_numbering(show, row).await.map(|()| true)
+    } else {
+        let write = crate::store::CorrectionWrite {
+            copies: drawn.changes,
+            lists: Vec::new(),
+            plays: Vec::new(),
+            now,
+            numbering: Some((show, row)),
+        };
+        app.store.apply_correction(write).await
+    };
+    match written {
+        Ok(true) => {}
+        Ok(false) => {
+            info!("renumber: a copy of TMDB id {show} changed while it was placed again; trying again at the next run");
+            return Err(Wait::Failed);
+        }
+        Err(e) => {
+            warn!("renumber: the episode numbering of TMDB id {show} could not be brought into force ({e}); trying again at the next run");
+            return Err(Wait::Failed);
+        }
     }
     pause(Stage::InForce).await;
     let (more, more_left, checked) =
@@ -890,6 +907,7 @@ async fn write(app: &AppState, changes: Vec<crate::correcting::CopyChange>, now:
         lists: Vec::new(),
         plays: Vec::new(),
         now,
+        numbering: None,
     };
     match app.store.apply_correction(write).await {
         Ok(written) => written,
@@ -2127,6 +2145,31 @@ mod tests {
         app.store.put_numbering(MONEY_HEIST, alike).await.unwrap();
         assert_eq!(place_again(&app, T).await, 1);
         assert_eq!(record(&app, &hash_of((3, 1))).await, single((3, 1)));
+    }
+
+    /// The copies placed again and the translation brought into force are one write: when the
+    /// row cannot be written, no copy moves either, so no copy is placed by numbers not in force.
+    /// The next run tries the whole write again.
+    #[tokio::test]
+    async fn a_failed_write_of_the_row_moves_no_copy() {
+        let (app, _) = placing_app().await;
+        hold_single(&app, (3, 1)).await;
+        read_heist(&app).await;
+        app.store.fail_numbering_writes(1);
+
+        assert_eq!(place_again(&app, T).await, 0);
+        assert_eq!(record(&app, &hash_of((3, 1))).await, single((3, 1)));
+        assert_eq!(served(&app, (3, 1)).await, Some(hash_of((3, 1))));
+        assert_eq!(heist_row(&app).await, money_heist_row(None));
+        assert_eq!(app.store.numberings().of(MONEY_HEIST), None);
+
+        assert_eq!(place_again(&app, T).await, 1);
+        assert_eq!(
+            record(&app, &hash_of((3, 1))).await,
+            translated((3, 1), (3, 1), (2, 1))
+        );
+        assert_eq!(heist_row(&app).await, money_heist_row(Some(money_heist())));
+        assert_eq!(app.store.numberings().of(MONEY_HEIST), Some(&money_heist()));
     }
 
     /// Copies placed again wake the scan, so the tree serves them by the new numbers at once and not

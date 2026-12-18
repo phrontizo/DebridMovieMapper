@@ -1550,8 +1550,8 @@ async fn show(
         .collect();
     // A copy that lost its episodes is shown to an admin alone, who can correct it from the copy's
     // page: its line, with how far a pick of it has got and its marks as any copy's, and once, in a
-    // sentence of its own, that it lost them; a member's page says nothing of it (rule 13 of the
-    // episode numbering design).
+    // sentence of its own under the last of these lines, that they lost them; a member's page says
+    // nothing of them (rule 13 of the episode numbering design).
     let lost_copies: Vec<(String, String)> = holds
         .iter()
         .flatten()
@@ -1709,10 +1709,18 @@ async fn show(
                                         }
                                     }
                                 }
-                                @for (hash, line) in &lost_copies {
+                                @for (i, (hash, line)) in lost_copies.iter().enumerate() {
                                     li {
                                         a href=(super::copy::copy_path(hash)) { (line) }
-                                        p.lost { (copy::LOST_ITS_EPISODES) }
+                                        @if i + 1 == lost_copies.len() {
+                                            p.lost {
+                                                @if lost_copies.len() == 1 {
+                                                    (copy::LOST_ITS_EPISODES)
+                                                } @else {
+                                                    (copy::LOST_THEIR_EPISODES)
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                                 @for line in &pick_lines {
@@ -7305,6 +7313,44 @@ mod tests {
             reads_as_a_page_should(&body);
         }
 
+        /// Rule 17 of the episode numbering design and decision 23: a release of several seasons
+        /// that the resolution cap alone drops names its filter and says it cannot be picked, and
+        /// offers "Never fetch this" alone, not "Pick anyway".
+        #[tokio::test]
+        async fn a_release_of_several_seasons_above_the_cap_cannot_be_picked_anyway() {
+            let results = vec![
+                result(61, "Bravo.S02E03.1080p.WEB.x265", "👤 20 💾 2 GB\nRD+"),
+                result(
+                    65,
+                    "Bravo.S01-S04.2160p.BluRay.x265",
+                    "👤 40 💾 140 GB\nRD+",
+                ),
+            ];
+            let (r, _, _, token) = setup(results).await;
+            let body = page_as(&r, &token, "/ui/title/s/2?releases=1&season=2&episode=3").await;
+            let lines = release_lines(&body);
+            let several = *lines
+                .iter()
+                .find(|l| name_of(l) == "Bravo.S01-S04.2160p.BluRay.x265")
+                .unwrap_or_else(|| panic!("no 2160p line in {body}"));
+            assert!(several.starts_with(" filtered\">"), "{several}");
+            assert!(
+                several.contains(
+                    r#"<p class="filter">2160p, above the 1080p limit set in Settings</p>"#
+                ),
+                "{several}"
+            );
+            assert!(
+                several.contains(
+                    r#"<p class="hint">This release holds several seasons, so it cannot be picked.</p>"#
+                ),
+                "{several}"
+            );
+            assert_eq!(buttons_of(several), vec!["Never fetch this"]);
+            assert!(!several.contains("DMM replaces it"), "{several}");
+            reads_as_a_page_should(&body);
+        }
+
         /// A show the search numbers differently: a pack of one of the search's seasons can be part
         /// of a season of TMDB's, and a pack of two can be the whole of it. A pack of the search's
         /// season 2, which is no season of TMDB's, holds nothing known.
@@ -7730,6 +7776,43 @@ mod tests {
             assert_eq!(lines[1], link, "{body}");
             assert_eq!(body.matches(&path).count(), 1, "{body}");
             assert!(text(lines[0]).starts_with("1 episode, season 1"), "{body}");
+            reads_as_a_page_should(&body);
+        }
+
+        /// Rule 13: an admin's page of a show with several copies that lost their episodes draws
+        /// their lines together and says once, after the last, that none of their episodes is one
+        /// TMDB lists.
+        #[tokio::test]
+        async fn several_copies_that_lost_their_episodes_are_said_so_once() {
+            use crate::torrents::fixtures::{added_directly, beside, show};
+            const SEVERAL: &str = "None of the episodes in these copies is one TMDB lists, so \
+                                   they are not in the library. Correct them if you know which \
+                                   they are.";
+            let (r, _, _, token) = setup(film_results()).await;
+            hold_a_copy_that_lost_its_episodes(&r).await;
+            let second = crate::torrents::FileRecord {
+                numbering: crate::numbering::FileNumbering::NotInTmdb,
+                ..beside("Bravo.S05E02.mkv", 1_000_000_000, MediaKind::Series, 2)
+            };
+            let second = added_directly(vec![show(2, "Bravo", "2011")], vec![second]);
+            assert!(second.lost_its_episodes(2));
+            let second_hash = "82".repeat(20);
+            crate::ui::model::test_support::hold_torrent(&r.store, &second_hash, second).await;
+
+            let body = page_as(&r, &token, "/ui/title/s/2").await;
+            let lines = items(&body, "holds");
+            assert_eq!(lines.len(), 3, "{body}");
+            assert_eq!(body.matches("None of the episodes").count(), 1, "{body}");
+            assert!(!body.contains(LOST), "{body}");
+            assert!(!lines[1].contains("None of the episodes"), "{body}");
+            for hash in [lost_hash(), second_hash] {
+                let path = crate::ui::pages::copy::copy_path(&hash);
+                assert!(lines[1..].iter().any(|l| l.contains(&path)), "{body}");
+            }
+            assert!(
+                lines[2].ends_with(&format!(r#"<p class="lost">{SEVERAL}</p>"#)),
+                "{body}"
+            );
             reads_as_a_page_should(&body);
         }
 

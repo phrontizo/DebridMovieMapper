@@ -210,8 +210,9 @@ pub fn protected(rec: &TorrentRecord, corrections: &[Correction]) -> bool {
 }
 
 /// Whether a file of the record has a name that gives only episodes TMDB does not list, beside a
-/// show the record places no episode of (ruling 21). A copy that places episodes of the show is
-/// weighed on them like any other.
+/// show the record places no episode of (ruling 21). It is asked of every record, but it decides
+/// only for a copy DMM fetched: one added directly that holds such a file is already kept by rule
+/// 31 above. A copy that places episodes of the show is weighed on them like any other.
 fn holds_a_file_tmdb_lacks(rec: &TorrentRecord) -> bool {
     let Files::Read(files) = &rec.files else {
         return false;

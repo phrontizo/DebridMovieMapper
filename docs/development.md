@@ -200,7 +200,7 @@ Do not commit, and do not merge, if any test of its gate fails.
   On TorBox the re-add returns the existing torrent, and the test checks that the repaired torrent kept its id and still exists (its lookup retries TorBox's spurious `mylist?id=` 404).
   Neither test ever repairs one of the account's own torrents.
   `test_broken_torrents_hidden_from_webdav_real_debrid` / `_torbox` only read the account, through `common::ReadOnlyProvider`.
-- `integration_test` runs against every configured provider (Real-Debrid with `RD_API_TOKEN`, TorBox with `TORBOX_API_KEY`; a blank token counts as unset), skips when neither is set, and needs `TMDB_API_KEY`.
+- `integration_test` runs against every configured provider (Real-Debrid with `RD_API_TOKEN`, TorBox with `TORBOX_API_KEY`; a blank token counts as unset) and needs `TMDB_API_KEY`; its tests of an account skip when neither token is set, and the three tests of the episode numbering at the end of this entry run either way.
   It only reads the account: every call goes through `common::ReadOnlyProvider`.
   `INTEGRATION_TEST_LIMIT=N` caps the torrents identified in each account.
   Each provider's identifications are cached through `Store` at `$CARGO_TARGET_TMPDIR/integration_test_cache_<provider>.redb` (`real-debrid` or `torbox`, since torrent ids are per provider), never in the service's `metadata.db`.
@@ -208,8 +208,6 @@ Do not commit, and do not merge, if any test of its gate fails.
   An identified torrent whose cached file list holds no streamable video file (a TorBox torrent cached while it listed `files: null`, or while its cache had lapsed) has its files looked up again on each run.
   A fresh list that holds one replaces the cached list, and the identification is kept.
   A lookup that fails or still lists none keeps the cached entry, so the completeness check never covers such a torrent with no files for good.
-  `cinemeta_live_money_heist` reads no account and needs `TMDB_API_KEY` alone.
-  It reads Money Heist's episodes from Cinemeta and TMDB, and checks that the translation drawn from them asks TMDB's S03E09 as the search's S05E09 and finds 26 episodes in both.
   A torrent lookup that answers 404 is retried after 1, 2 and 4 s (TorBox's spurious `mylist?id=` 404s).
   The checks then read each torrent as the scan shows one it has no record of: its files placed by `placing::place_torrent`, which searches TMDB afresh on every run, and the trees built by `DebridVfs::build_placed` (`placed_as_the_scan_places`); a TMDB search that fails while placing fails the run too.
   A torrent counts as identified when a file of it is placed on a title or beside one.
@@ -223,6 +221,12 @@ Do not commit, and do not merge, if any test of its gate fails.
   `the_account_id_is_stable_across_two_reads` reads the account's id (`DebridProvider::account_id`) twice for each provider whose token is set and checks the two reads agree.
   The id names a person's account, so the test prints only "<provider>: ok" (such as "torbox: ok") and no message formats the id.
   While the gate runs with `RD_API_TOKEN` blank, on Real-Debrid only the loopback tests in `rd_client.rs` cover the read.
+  Three tests of the episode numbering read no account and run whether or not a provider token is set.
+  `cinemeta_live_money_heist` needs `TMDB_API_KEY`: it reads Money Heist's episodes from Cinemeta and TMDB, and checks that the translation drawn from them asks TMDB's S03E09 as the search's S05E09 and finds 26 episodes in both.
+  `cinemeta_live_search_finds_money_heist_by_name` needs no key: it searches Cinemeta's catalogue for "Money Heist", as a title TMDB gives no IMDb id is looked up (rule 14), and checks that the results hold `tt6468322` and that its record names TMDB's 71446.
+  `torrentio_live_answers_money_heist_by_the_searchs_number` needs `TMDB_API_KEY`: it draws the same translation, puts it in force in a scratch `Store`, and searches for TMDB's S03E09 through `NumberedScraper`.
+  It checks that Torrentio is asked for S05E09 and answers with more than one release, at least one named S05E09.
+  It searches through the configured provider's address (`SCRAPER_ADDON_URL`, or Torrentio with the provider's token) when a token is set, else through Torrentio's plain address, and adds nothing to any account.
 - `probe_integration_test` probes a cached *Sintel* file through BOTH providers' CDNs and asserts the probe reaches a verdict without deferring, guarding the 206/200 range-response handling.
   It runs RD + TorBox, each skips if its token is unset or blank, and it cleans up after itself.
 

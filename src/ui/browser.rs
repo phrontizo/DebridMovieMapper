@@ -1969,14 +1969,15 @@ const NUMBERED_AS: &str = "S02E02";
 /// The show the search numbers differently, which James lists, so that the admin's and Jo's lists
 /// stay as they were, named to come after Zynd Valley, so that the cards above stay where they
 /// were: [`NUMBERED_SHOW`], Zyrn Fjord, whose one season of six episodes at TMDB the search splits
-/// into two seasons of three, so that it knows TMDB's S01E05 as S02E02. The library's one copy of
-/// it was added at the debrid service, and holds a cut of a third season TMDB does not list, so
-/// it lost its episodes when the show was placed by its translation.
+/// into two seasons of three, so that it knows TMDB's S01E05 as S02E02, and to which the search
+/// adds a third season, an extended cut, of two episodes TMDB does not list. The library's one
+/// copy of it was added at the debrid service and holds that cut, so it lost its episodes when the
+/// show was placed by its translation.
 ///
 /// The show, with its page's address and its name, the episode asked for and its number at the
 /// search, and the page of the copy.
 async fn hold_numbered(app: &AppState, james: &UserRecord, now: u64) -> Value {
-    use crate::numbering::fixtures::{of_pairs, row_in_force};
+    use crate::numbering::fixtures::{of_search, row_in_force};
     use crate::numbering::FileNumbering;
     use crate::torrents::fixtures::{added_directly, beside, show};
     use crate::torrents::{FileRecord, Files, TorrentRecord};
@@ -2001,18 +2002,20 @@ async fn hold_numbered(app: &AppState, james: &UserRecord, now: u64) -> Value {
         )
         .await
         .unwrap();
-    let split = of_pairs(&[
-        ((1, 1), (1, 1)),
-        ((1, 2), (1, 2)),
-        ((1, 3), (1, 3)),
-        ((2, 1), (1, 4)),
-        ((2, 2), (1, 5)),
-        ((2, 3), (1, 6)),
+    let split = of_search(&[
+        ((1, 1), Some((1, 1))),
+        ((1, 2), Some((1, 2))),
+        ((1, 3), Some((1, 3))),
+        ((2, 1), Some((1, 4))),
+        ((2, 2), Some((1, 5))),
+        ((2, 3), Some((1, 6))),
+        ((3, 1), None),
+        ((3, 2), None),
     ]);
     store
         .put_numbering(
             NUMBERED_SHOW.1,
-            row_in_force(&imdb_of(NUMBERED_SHOW.1), split),
+            row_in_force(&imdb_of(NUMBERED_SHOW.1), split.clone()),
         )
         .await
         .unwrap();
@@ -2052,6 +2055,13 @@ async fn hold_numbered(app: &AppState, james: &UserRecord, now: u64) -> Value {
             .collect(),
         ..Default::default()
     };
+    // The files are read as the show's placing reads them: in the translation, by which their
+    // season 3 has no episode at TMDB.
+    let videos: Vec<&crate::rd_client::TorrentFile> = info.files.iter().collect();
+    let reading = crate::numbering::read(&info, &videos, Some(&split), None);
+    for file in &files {
+        assert_eq!(reading.numbering_of(&file.path), FileNumbering::NotInTmdb);
+    }
     store.put_torrent(hash.clone(), lost).await.unwrap();
     store
         .put_infos(vec![(info.id.clone(), info)])

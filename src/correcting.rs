@@ -714,6 +714,7 @@ async fn apply_within(
         lists: plan.lists.clone(),
         plays: plan.plays.clone(),
         now,
+        numbering: None,
     };
     #[cfg(test)]
     if let Some(drawn) = &waits.plan_drawn {
@@ -1796,9 +1797,10 @@ fn plan_copy(
                     }
                 }
             }
-            // A file put back on or beside a show with a translation is read again as the show's
-            // file, with the others put back on it: it was read in a translation when it was
-            // placed, which its placement alone does not say, and that may have changed since.
+            // A file put back on or beside a show is read again as the show's file, with the
+            // others put back on it: it may have been read in a translation when it was placed,
+            // which its placement alone does not say, and the show's numbering may have changed
+            // since, to another translation or to none.
             let mut shows: Vec<u64> = Vec::new();
             for (_, was, _) in &moves {
                 if let Some(TitleRef {
@@ -1806,7 +1808,7 @@ fn plan_copy(
                     tmdb_id,
                 }) = placed_title(was)
                 {
-                    if drawn.numberings.of(tmdb_id).is_some() && !shows.contains(&tmdb_id) {
+                    if !shows.contains(&tmdb_id) {
                         shows.push(tmdb_id);
                     }
                 }
@@ -4591,6 +4593,68 @@ mod tests {
                     FileNumbering::Translated
                 ),
                 (CUT, &beside_title(series(1399)), FileNumbering::NotInTmdb),
+            ]
+        );
+    }
+
+    /// An undo that puts files back on a show numbered alike reads them again as named, though
+    /// the correction was made while a translation was in force and kept their places by it.
+    #[tokio::test]
+    async fn an_undo_reads_the_files_put_back_on_a_show_numbered_alike_since_as_named() {
+        use crate::numbering::{FileNumbering, NumberingRow};
+        const PART_5: &str = "Show.S05E09.mkv";
+        const CUT: &str = "Show.S01E05.mkv";
+        let files = vec![
+            FileRecord {
+                numbering: FileNumbering::Translated,
+                ..episode_file(PART_5, 2 * GB, 1399, &[(3, 9)])
+            },
+            FileRecord {
+                numbering: FileNumbering::NotInTmdb,
+                ..beside(CUT, 2 * GB, MediaKind::Series, 1399)
+            },
+        ];
+        let store = store_with(added_directly(
+            vec![from_tmdb(MediaKind::Series, 1399)],
+            files,
+        ))
+        .await;
+        let row = crate::numbering::fixtures::row_in_force(
+            "tt0001399",
+            crate::numbering::fixtures::money_heist(),
+        );
+        store.put_numbering(1399, row).await.unwrap();
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let subject = Subject::Title {
+            hash: HASH.into(),
+            title: series(1399),
+        };
+        corrected(&app, &subject, Some(&Target::Show(1396))).await;
+        let alike = NumberingRow {
+            imdb_id: "tt0001399".into(),
+            fetched_at: 2,
+            read: None,
+            in_force: None,
+            problem: None,
+        };
+        store.put_numbering(1399, alike).await.unwrap();
+        let plan = corrected_at(&app, &undo(PART_5), None, NOW + 60).await;
+        let Files::Read(after) = &the_copy(&plan).after.files else {
+            panic!("the copy's files are read");
+        };
+        let read: Vec<(&str, &Placement, FileNumbering)> = after
+            .iter()
+            .map(|f| (f.path.as_str(), &f.placement, f.numbering))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (
+                    PART_5,
+                    &on_episodes(1399, &[(5, 9)]),
+                    FileNumbering::AsNamed
+                ),
+                (CUT, &on_episodes(1399, &[(1, 5)]), FileNumbering::AsNamed),
             ]
         );
     }

@@ -80,7 +80,8 @@ Every file of the record is paired with the row's corrections at once (`correcti
 
 An undo (rule 13) takes the file's correction off the row, and with it, for a correction of scope `Title`, every correction of that act: scope `Title`, the same user and the same time (decision 3).
 Each of their files is placed as its correction's `was`, and `was_title` comes back among the titles.
-Files put back on or beside a show with a translation in force are read again together as that show's files, since their `was` does not say how their names were read and the translation may have changed since (`an_undo_reads_the_files_put_back_on_a_show_in_its_translation`).
+Files put back on or beside a show are read again together as that show's files, since their `was` does not say how their names were read and the show's numbering may have changed since (`an_undo_reads_the_files_put_back_on_a_show_in_its_translation`).
+A show numbered alike is read too, so a file placed by a translation the show no longer has comes back as named (`an_undo_reads_the_files_put_back_on_a_show_numbered_alike_since_as_named`).
 The row is removed with its last correction.
 
 The record afterwards is the record with those placements.

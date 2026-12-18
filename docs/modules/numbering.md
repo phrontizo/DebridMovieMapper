@@ -9,9 +9,10 @@ The module does no I/O.
 `renumber.rs` draws the translations and stores them (`renumber.md`).
 Every search asks by them (`scraper::NumberedScraper`), and the release list and a pick read releases' names by them (`release::holds_of`).
 Every place where a release's file names become episodes reads them through `read`: the placing (`schema_v10::show_placements`), the title check and `observe`'s slots (`acquire::read_release`), the upgrade's staging and pack checks, a pick's files and a correction to a whole show.
-The `mapper` test `every_reading_of_file_names_goes_through_numbering` fails on a call of `vfs`'s own readers outside `vfs.rs`, this module and the tests, the title check's aside.
+The `mapper` test `every_reading_of_file_names_goes_through_numbering` fails on a call of `vfs`'s own readers (`show_episode_files`, `codeless_episode`, `codeless_episode_files` and `parse_se_all`) outside `vfs.rs`, this module and the tests.
+Its list of allowed callers holds those that read a name's codes and fill no slot: the title check, `release::named_seasons`, the upgrade's `is_single_episode_stream` and `is_pack_stream`, the Jellyfin sync's `titles_by_path` and the copy page's `episode_screen`; it fails too when one of them no longer calls a reader.
 
-`NumberingRow` is what is stored of a show, and `Numberings` holds the translations in force, by a show's TMDB id (`of`) or IMDb id (`by_imdb`).
+`NumberingRow` is what is stored of a show, and `Numberings` holds the translations in force, by a show's TMDB id (`of`) or IMDb id (`by_imdb`), with the IMDb id each was read under (`imdb_id_of`), which the upgrade pass and `observe`'s replacement search by.
 A show with no translation in force is in neither.
 
 ## Drawing a translation

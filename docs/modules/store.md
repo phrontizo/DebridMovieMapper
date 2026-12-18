@@ -176,6 +176,7 @@ So a correction written during a pass puts off the rest of that pass's deletes t
 While the claim is held, a correction of the release is refused as changed, and dropping the claim lets it go.
 So a correction never lands between the check and the deletes, and a person's correction never waits on a call to the debrid service; `redundant_removal` is held across those calls, so `apply_correction` does not take it.
 The lock order is `redundant_removal`, then the claim section, then redb's write lock.
+An `apply_correction` whose write carries a `numbering` row also takes the lock `put_numbering` takes (`numbering_writes`), before the claim section, as `put_numbering` takes it before redb's write lock.
 `try_get_torrent(hash)` reads a record as `get_torrent` does, but fails on a read error or a row that does not decode, where `get_torrent` reads none; its error names eight characters of the hash.
 `put_corrections(hash, corrections)` writes a release's list over the one it had, and an empty list removes the row.
 It is a `#[cfg(test)]` helper, for the tests and the browser suite's fixture.
@@ -183,6 +184,7 @@ It is a `#[cfg(test)]` helper, for the tests and the browser suite's fixture.
 It first checks that each copy's stored record is the record the plan was drawn from and that its corrections row, none for no row, is the row it was drawn from; when one is not, or the record is gone, or a record or row does not decode, it returns `Ok(false)` and writes nothing, the list changes and play moves included (`a_record_that_changed_refuses_the_whole_write`).
 It writes nothing either while a removal holds one of the copies' releases (`claim_for_removal`, below).
 Otherwise it writes each copy's record and row (an empty row removes it), removes each slot the copy names while the slot still holds the entry the plan read (the same release and the same file), applies the list changes as `apply_list_changes` does (`apply_list_changes_in`) and moves the plays (`move_plays_in`), and returns `Ok(true)`.
+A write that carries a `numbering` row, as placing a show again does (`renumber.md`), writes it in the same transaction under the lock `put_numbering` takes, and the snapshot of what is in force changes once it has committed.
 The `turned_away`, `pick_requests` and `slot_picks` tables hold what an admin decided about releases (the design `docs/superpowers/specs/2026-12-15-releases-behind-a-title-design.md`).
 `ensure_schema` creates them with no schema bump, and the version stays 10 (`a_database_opened_by_this_build_has_the_tables_and_still_says_version_10`).
 None of them expires.

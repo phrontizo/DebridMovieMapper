@@ -107,6 +107,11 @@ impl Numberings {
         self.shows.get(&show).map(|(_, numbering)| numbering)
     }
 
+    /// The IMDb id the translation of the show with this TMDB id was read under.
+    pub fn imdb_id_of(&self, show: u64) -> Option<&str> {
+        self.shows.get(&show).map(|(imdb_id, _)| imdb_id.as_str())
+    }
+
     /// The translation of the show with this IMDb id. Were two shows to have one id and a
     /// translation each, it is that of the lower TMDB id.
     pub fn by_imdb(&self, imdb_id: &str) -> Option<&Numbering> {
@@ -578,6 +583,15 @@ pub(crate) mod fixtures {
         Numbering {
             search: pairs.iter().map(|&(ep, same)| (ep, Some(same))).collect(),
             tmdb: pairs.iter().map(|&(_, same)| same).collect(),
+        }
+    }
+
+    /// A show of these episodes of the search's, in order, each with the TMDB episode it is, or
+    /// `None` for one TMDB does not list; TMDB lists the episodes named, in that order.
+    pub(crate) fn of_search(pairs: &[(Ep, Option<Ep>)]) -> Numbering {
+        Numbering {
+            search: pairs.to_vec(),
+            tmdb: pairs.iter().filter_map(|&(_, same)| same).collect(),
         }
     }
 

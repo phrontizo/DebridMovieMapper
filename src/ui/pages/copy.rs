@@ -81,6 +81,11 @@ const NOTHING_ELSE_FOUND: &str = "Nothing else was found.";
 pub(super) const LOST_ITS_EPISODES: &str = "None of the episodes in this copy is one TMDB lists, \
     so they are not in the library. Correct it if you know which they are.";
 
+/// [`LOST_ITS_EPISODES`] for several copies of a show, said once after their lines on the show's
+/// page.
+pub(super) const LOST_THEIR_EPISODES: &str = "None of the episodes in these copies is one TMDB \
+    lists, so they are not in the library. Correct them if you know which they are.";
+
 /// The `did` of the page a mark as bad leads back to.
 const DID_BAD: &str = "bad";
 
@@ -375,6 +380,34 @@ fn as_served(placement: &Placement, beside: Option<TitleRef>) -> Placement {
     }
 }
 
+/// `file` as the library shows it: as [`as_served`] has it, except a file whose name gives only
+/// episodes TMDB does not list (`FileNumbering::NotInTmdb`), which the tree leaves out (rule 12 of
+/// the episode numbering design) and so is shown as nothing.
+fn served(file: &FileRecord, beside: Option<TitleRef>) -> Placement {
+    match file.numbering {
+        FileNumbering::NotInTmdb => Placement::Nothing { beside: None },
+        _ => as_served(&file.placement, beside),
+    }
+}
+
+/// The line under a file that says how the library shows it, "Shown as: S03E09 of Money Heist
+/// (2017)", or that it is not shown, for a file the tree leaves out because TMDB lists none of the
+/// episodes its name gives.
+fn shown_line(
+    file: &FileRecord,
+    beside: Option<TitleRef>,
+    name: &dyn Fn(TitleRef) -> String,
+) -> Markup {
+    match file.numbering {
+        FileNumbering::NotInTmdb => html! {
+            p.shown { "Not shown: TMDB lists none of the episodes its name gives." }
+        },
+        _ => html! {
+            p.shown { "Shown as: " (what(&as_served(&file.placement, beside), name)) }
+        },
+    }
+}
+
 /// What one file or several are shown as, after "shown": "as the film Skyfall (2012)", "as 7
 /// episodes of Breaking Bad (2008)", "beside Skyfall (2012)", "as or beside Skyfall (2012)" or
 /// "as nothing".
@@ -536,7 +569,8 @@ pub(crate) fn sentences_for(
     let mut said = Vec::new();
 
     // The files each copy moves, together, each as the library shows it before and after: a file
-    // on nothing is shown beside the copy's largest placed title, when it has one (rule 11).
+    // on nothing is shown beside the copy's largest placed title, when it has one (rule 11), and a
+    // file whose name gives only episodes TMDB does not list is not shown ([`served`]).
     let (mut before, mut after, mut set_aside) = (Vec::new(), Vec::new(), true);
     for copy in &plan.copies {
         if let (Files::Read(was), Files::Read(is)) = (&copy.before.files, &copy.after.files) {
@@ -547,9 +581,10 @@ pub(crate) fn sentences_for(
             );
             for (a, b) in was.iter().zip(is) {
                 if a.placement != b.placement {
-                    before.push(as_served(&a.placement, was_beside));
-                    after.push(as_served(&b.placement, is_beside));
-                    set_aside &= b.placement == Placement::Nothing { beside: None };
+                    before.push(served(a, was_beside));
+                    after.push(served(b, is_beside));
+                    set_aside &= b.placement == Placement::Nothing { beside: None }
+                        || b.numbering == FileNumbering::NotInTmdb;
                 }
             }
         }
@@ -936,6 +971,13 @@ fn change_notice(
                 _ => format!("Changed: {} is now {what}.", file_name(&file.path)),
             }))
         }
+        "undone" if row.correction.is_none() && file.numbering == FileNumbering::NotInTmdb => {
+            Some(Notice::worked(format!(
+                "Correction removed: {} goes back to not being shown, since TMDB lists none of \
+                 the episodes its name gives.",
+                file_name(&file.path)
+            )))
+        }
         "undone" if row.correction.is_none() => Some(Notice::worked(format!(
             "Correction removed: {} is {what} again.",
             file_name(&file.path)
@@ -990,25 +1032,49 @@ fn title_notice(
         .collect::<Option<_>>()?;
     indexes.sort_unstable();
     indexes.dedup();
-    let mut now = Vec::new();
+    let (mut now, mut not_shown) = (Vec::new(), 0);
     for index in indexes {
         let row = rows
             .iter()
             .find(|r| r.file.is_some_and(|(i, _)| i == index))?;
         row.correction?;
-        now.push(&row.file?.1.placement);
+        let file = row.file?.1;
+        // A file whose name gives only episodes TMDB does not list is left out of the tree (rule
+        // 12 of the episode numbering design), so it is said apart, as not shown.
+        match file.numbering {
+            FileNumbering::NotInTmdb => not_shown += 1,
+            _ => now.push(&file.placement),
+        }
     }
-    let subject = match now.len() {
-        0 => return None,
-        1 => format!("the file of {}", name(title)),
-        n => format!("the {n} files of {}", name(title)),
+    let why = "since TMDB lists none of the episodes";
+    let subject = match (now.len(), not_shown) {
+        (0, 0) => return None,
+        (0, 1) => {
+            return Some(Notice::worked(format!(
+                "Changed: the file of {} is not shown, {why} its name gives.",
+                name(title)
+            )))
+        }
+        (0, n) => {
+            return Some(Notice::worked(format!(
+                "Changed: the {n} files of {} are not shown, {why} their names give.",
+                name(title)
+            )))
+        }
+        (1, _) => format!("the file of {}", name(title)),
+        (n, _) => format!("the {n} files of {}", name(title)),
+    };
+    let others = match not_shown {
+        0 => String::new(),
+        1 => format!(" The other file is not shown, {why} its name gives."),
+        n => format!(" The other {n} files are not shown, {why} their names give."),
     };
     let set_aside = now
         .iter()
         .all(|p| matches!(p, Placement::Nothing { beside: None }));
     let served: Vec<Placement> = now.iter().map(|p| as_served(p, beside)).collect();
     let now: Vec<&Placement> = served.iter().collect();
-    Some(Notice::worked(match (now.len(), set_aside, beside) {
+    let changed = match (now.len(), set_aside, beside) {
         (1, true, Some(shown_with)) => format!(
             "Changed: DMM will not read {subject} as a film or an episode again, and shows it \
              beside {}.",
@@ -1027,7 +1093,8 @@ fn title_notice(
         }
         (1, false, _) => format!("Changed: {subject} is now {}.", becoming(&now, name)),
         (_, false, _) => format!("Changed: {subject} are now {}.", becoming(&now, name)),
-    }))
+    };
+    Some(Notice::worked(format!("{changed}{others}")))
 }
 
 /// The copy's page (rules 32 and 33): its name at the debrid service, how it arrived, how many
@@ -1171,7 +1238,7 @@ async fn copy_page(ctx: &Ctx, copy: &Held, form: &Form) -> Response<Body> {
                                         span.size { (size_text(row.bytes)) }
                                     }
                                     @if let Some((index, file)) = row.file {
-                                        p.shown { "Shown as: " (what(&as_served(&file.placement, beside), &name)) }
+                                        (shown_line(file, beside, &name))
                                         @if let Some(c) = row.correction {
                                             p.corrected {
                                                 "Corrected by " (c.by_name) " on " (short_date(c.at)) ". "
@@ -1643,7 +1710,7 @@ async fn bad_form(ctx: &Ctx, copy: &Held, marked: &Marked, refused: bool) -> Res
                     " "
                     span.size { (size_text(file.bytes)) }
                 }
-                p.shown { "Shown as: " (what(&as_served(&file.placement, beside), &name)) }
+                (shown_line(file, beside, &name))
             };
             let effect = format!(
                 "DMM never fetches this release again for {}.",
@@ -1907,7 +1974,7 @@ fn subject_lines(copy: &Held, asked: Asked, names: &Names) -> Result<(String, Ma
                         " "
                         span.size { (size_text(file.bytes)) }
                     }
-                    p.shown { "Shown as: " (what(&as_served(&file.placement, served_beside(&copy.record, copy.listing.as_ref())), &name)) }
+                    (shown_line(file, served_beside(&copy.record, copy.listing.as_ref()), &name))
                 },
             ))
         }
@@ -3056,6 +3123,172 @@ mod tests {
         hold(&r.store, HASH, record, None).await;
         let (_, body) = r.page(&format!("/ui/copy/{ID}")).await;
         assert_eq!(count(&body, "None of the episodes"), 0, "{body}");
+    }
+
+    /// Rule 12 of the episode numbering design: the tree leaves out a file whose name gives only
+    /// episodes TMDB does not list, so the copy's page, the change's first screen, its confirming
+    /// screen and the notice of an undo that puts the file back say it is not shown, and never
+    /// that it is shown beside the show.
+    #[tokio::test]
+    async fn a_file_tmdb_lists_no_episode_of_is_said_not_to_be_shown() {
+        use crate::numbering::FileNumbering;
+        const NOT_SHOWN: &str = "Not shown: TMDB lists none of the episodes its name gives.";
+        let r = rig().await;
+        let cut = crate::torrents::FileRecord {
+            numbering: FileNumbering::NotInTmdb,
+            ..crate::torrents::fixtures::beside(
+                "Money.Heist.S01E05.1080p.mkv",
+                GB,
+                MediaKind::Series,
+                71446,
+            )
+        };
+        let placing = crate::torrents::FileRecord {
+            numbering: FileNumbering::Translated,
+            ..episode_file("Money.Heist.S05E09.1080p.mkv", 2 * GB, 71446, &[(3, 9)])
+        };
+        let record = added_directly(vec![show(71446, "Money Heist", "2017")], vec![cut, placing]);
+        hold(&r.store, HASH, record, None).await;
+
+        let (status, body) = r.page(&format!("/ui/copy/{ID}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(count(&body, NOT_SHOWN), 1, "{body}");
+        let text = readable(&body);
+        assert!(
+            text.contains("Shown as: S03E09 of Money Heist (2017)"),
+            "{text}"
+        );
+        assert!(!text.contains("a file beside Money Heist"), "{text}");
+        reads_as_a_copy_page_should(&body);
+
+        let (status, body) = r.page(&format!("/ui/copy/{ID}/change?file=0")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let text = readable(&body);
+        assert!(text.contains(NOT_SHOWN), "{text}");
+        assert!(!text.contains("Shown as"), "{text}");
+
+        let (status, body) = r
+            .page(&format!("/ui/copy/{ID}/change?file=0&to=none"))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let text = readable(&body);
+        assert!(text.contains(NOT_SHOWN), "{text}");
+        assert!(
+            text.contains(
+                "The file shown as nothing becomes a file beside Money Heist (2017), and DMM will \
+                 not read it as a film or an episode again."
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("shown beside"), "{text}");
+
+        let (_, body) = r.page(&format!("/ui/copy/{ID}?did=undone&file=0")).await;
+        assert!(
+            body.contains(
+                "Correction removed: Money.Heist.S01E05.1080p.mkv goes back to not being shown, \
+                 since TMDB lists none of the episodes its name gives."
+            ),
+            "{body}"
+        );
+    }
+
+    /// Rule 12 of the episode numbering design: a change of a whole copy to a show can leave a file
+    /// whose name gives only episodes TMDB does not list, which the tree leaves out, so the notice
+    /// after the change says that file is not shown, and never that it is beside the show.
+    #[tokio::test]
+    async fn the_notice_of_a_change_says_a_file_tmdb_lists_no_episode_of_is_not_shown() {
+        use crate::numbering::FileNumbering;
+        let r = rig().await;
+        let money_heist = crate::torrents::TitleRef {
+            kind: MediaKind::Series,
+            tmdb_id: 71446,
+        };
+        let (cut_path, placing_path) = (
+            "Money.Heist.S01E05.1080p.mkv",
+            "Money.Heist.S05E09.1080p.mkv",
+        );
+        let cut = crate::torrents::FileRecord {
+            numbering: FileNumbering::NotInTmdb,
+            ..crate::torrents::fixtures::beside(cut_path, GB, MediaKind::Series, 71446)
+        };
+        let placing = crate::torrents::FileRecord {
+            numbering: FileNumbering::Translated,
+            ..episode_file(placing_path, 2 * GB, 71446, &[(3, 9)])
+        };
+        let corrected = |path: &str, bytes: u64, to: Placement, numbering: FileNumbering| {
+            crate::corrections::Correction {
+                numbering,
+                ..crate::corrections::fixtures::correction(
+                    path,
+                    bytes,
+                    Placement::Film { tmdb_id: 37724 },
+                    to,
+                )
+            }
+        };
+        let both = vec![
+            corrected(
+                cut_path,
+                GB,
+                Placement::Nothing {
+                    beside: Some(money_heist),
+                },
+                FileNumbering::NotInTmdb,
+            ),
+            corrected(
+                placing_path,
+                2 * GB,
+                Placement::Episodes {
+                    tmdb_id: 71446,
+                    episodes: vec![(3, 9)],
+                },
+                FileNumbering::Translated,
+            ),
+        ];
+        let record = added_directly(
+            vec![show(71446, "Money Heist", "2017")],
+            vec![cut.clone(), placing],
+        );
+        hold(&r.store, HASH, record, None).await;
+        r.store
+            .put_corrections(HASH.into(), both.clone())
+            .await
+            .unwrap();
+        let notice_of = |body: &str| {
+            body.split(r#"<p class="notice good" role="status">"#)
+                .nth(1)
+                .and_then(|rest| rest.split("</p>").next())
+                .unwrap_or_else(|| panic!("no notice in {body}"))
+                .to_string()
+        };
+
+        let (_, body) = r
+            .page(&format!(
+                "/ui/copy/{ID}?did=changed&title=s.71446&files=0,1"
+            ))
+            .await;
+        assert_eq!(
+            notice_of(&body),
+            "Changed: the file of Money Heist (2017) is now S03E09 of Money Heist (2017). The \
+             other file is not shown, since TMDB lists none of the episodes its name gives."
+        );
+
+        let record = added_directly(vec![show(71446, "Money Heist", "2017")], vec![cut]);
+        hold(&r.store, HASH, record, None).await;
+        r.store
+            .put_corrections(HASH.into(), vec![both[0].clone()])
+            .await
+            .unwrap();
+        let (_, body) = r
+            .page(&format!("/ui/copy/{ID}?did=changed&title=s.71446&files=0"))
+            .await;
+        let notice = notice_of(&body);
+        assert_eq!(
+            notice,
+            "Changed: the file of Money Heist (2017) is not shown, since TMDB lists none of the \
+             episodes its name gives."
+        );
+        assert!(!notice.contains("beside"), "{notice}");
     }
 
     /// Rule 37: before anything changes, one screen says in sentences what the change does: what

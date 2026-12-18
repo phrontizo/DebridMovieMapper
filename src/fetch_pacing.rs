@@ -121,7 +121,8 @@ impl FetchPacer {
 
     /// Give back the unit the last [`Self::admit`] spent, for a fetch it admitted that started no
     /// search and leaves nothing to record: a show whose IMDB id that fetch found waits for its
-    /// episode numbers (`tasks::monitor_episodes`).
+    /// episode numbers (`tasks::monitor_episodes`), or a title with no IMDB id was not asked about
+    /// because Cinemeta gave no answer earlier in the run (`tasks::Fetched::CinemetaNotAsked`).
     pub fn give_back(&mut self) {
         self.budget_left += 1;
     }

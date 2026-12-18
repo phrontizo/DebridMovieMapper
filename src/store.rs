@@ -795,6 +795,46 @@ pub struct CorrectionWrite {
     pub lists: Vec<ListChange>,
     pub plays: Vec<PlayMove>,
     pub now: u64,
+    /// A show's `numbering` row, with its TMDB id, written with the copies: the translation that
+    /// placing a show's copies again brings into force (`crate::renumber`).
+    pub numbering: Option<(u64, NumberingRow)>,
+}
+
+/// Write `row` as the `numbering` row of the show `show` inside `txn`. The caller holds
+/// `numbering_writes` from before `begin_write` and shows the row with [`show_in_force`] once
+/// `txn` has committed.
+fn put_numbering_in(
+    txn: &redb::WriteTransaction,
+    show: u64,
+    row: &NumberingRow,
+) -> Result<(), AppError> {
+    let bytes = serde_json::to_vec(row)
+        .map_err(|e| AppError::Task(format!("numbering row {show} did not serialise: {e}")))?;
+    txn.open_table(NUMBERING_TABLE)
+        .map_err(db_err)?
+        .insert(show.to_string().as_str(), bytes.as_slice())
+        .map_err(db_err)?;
+    Ok(())
+}
+
+/// Have `numberings` give what the committed `row` of the show `show` has in force.
+fn show_in_force(numberings: &std::sync::RwLock<Arc<Numberings>>, show: u64, row: &NumberingRow) {
+    let mut held = numberings.write().unwrap_or_else(|e| e.into_inner());
+    let mut next = Numberings::clone(&held);
+    next.set(show, row);
+    *held = Arc::new(next);
+}
+
+/// Test only: fail with `what` while `failing` counts down from above zero.
+#[cfg(test)]
+fn fail_one(failing: &std::sync::atomic::AtomicUsize, what: &str) -> Result<(), AppError> {
+    use std::sync::atomic::Ordering::SeqCst;
+    let left = failing.load(SeqCst);
+    if left == 0 {
+        return Ok(());
+    }
+    failing.store(left - 1, SeqCst);
+    Err(AppError::Task(what.into()))
 }
 
 /// [`Store::move_plays`]'s body inside `txn`, which a correction's own transaction also runs.
@@ -1771,6 +1811,14 @@ pub struct Store {
     /// ([`Store::fail_stuck_writes`]). Shared by every clone.
     #[cfg(test)]
     stuck_writes_to_fail: Arc<std::sync::atomic::AtomicUsize>,
+    /// How many of the next writes of a `numbering` row fail inside their transaction
+    /// ([`Store::fail_numbering_writes`]). Shared by every clone.
+    #[cfg(test)]
+    numbering_writes_to_fail: Arc<std::sync::atomic::AtomicUsize>,
+    /// The `numbering` row the next [`Store::put_torrent_if_absent_by`] writes first, if any
+    /// ([`Store::put_numbering_before_next_absent_write`]). Shared by every clone.
+    #[cfg(test)]
+    numbering_before_absent_write: Arc<std::sync::Mutex<Option<(u64, NumberingRow)>>>,
     /// The `ui_settings` key whose row every read fails, if any
     /// ([`Store::fail_ui_setting_row_reads`]). Shared by every clone.
     #[cfg(test)]
@@ -1892,6 +1940,10 @@ impl Store {
             #[cfg(test)]
             stuck_writes_to_fail: Arc::default(),
             #[cfg(test)]
+            numbering_writes_to_fail: Arc::default(),
+            #[cfg(test)]
+            numbering_before_absent_write: Arc::default(),
+            #[cfg(test)]
             failing_ui_setting_row: Arc::default(),
             #[cfg(test)]
             torrent_reads_left: Arc::new(usize::MAX.into()),
@@ -1924,6 +1976,8 @@ impl Store {
             numbering_writes: Arc::default(),
             setup_mark_reads_left: Arc::new(usize::MAX.into()),
             stuck_writes_to_fail: Arc::default(),
+            numbering_writes_to_fail: Arc::default(),
+            numbering_before_absent_write: Arc::default(),
             failing_ui_setting_row: Arc::default(),
             torrent_reads_left: Arc::new(usize::MAX.into()),
             watch_reads_to_fail: Arc::default(),
@@ -3106,7 +3160,29 @@ impl Store {
         rec: TorrentRecord,
         read_by: Vec<(u64, Option<crate::numbering::Numbering>)>,
     ) -> Result<Option<bool>, AppError> {
+        #[cfg(test)]
+        {
+            let row = self
+                .numbering_before_absent_write
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some((show, row)) = row {
+                self.put_numbering(show, row).await?;
+            }
+        }
         self.put_if_absent(hash, rec, Some(read_by)).await
+    }
+
+    /// Test only: write the `numbering` row `row` of the show `show` at the start of the next
+    /// [`Self::put_torrent_if_absent_by`], after its caller read the numberings it passes: a
+    /// translation that comes into force between the caller's placing and its write.
+    #[cfg(test)]
+    pub(crate) fn put_numbering_before_next_absent_write(&self, show: u64, row: NumberingRow) {
+        *self
+            .numbering_before_absent_write
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((show, row));
     }
 
     /// [`Self::put_torrent_if_absent`], checked against `read_by` under the lock
@@ -4277,12 +4353,23 @@ impl Store {
     /// ([`Self::apply_list_changes`]) and the play moves ([`Self::move_plays`]). `Ok(false)`, with
     /// nothing written, when a stored record or corrections row is no longer the one the plan was
     /// drawn from (a record gone, or a row that does not decode, is not), or a removal is deleting
-    /// one of its releases ([`Self::claim_for_removal`]).
+    /// one of its releases ([`Self::claim_for_removal`]). The write's `numbering` row, if any, is
+    /// written in the same transaction and given by [`Self::numberings`] once it has committed.
     pub async fn apply_correction(&self, write: CorrectionWrite) -> Result<bool, AppError> {
         let db = self.db.clone();
         let deleting = self.deleting.clone();
         let written = self.corrections_written.clone();
+        let numberings = self.numberings.clone();
+        let writes = self.numbering_writes.clone();
+        #[cfg(test)]
+        let failing = self.numbering_writes_to_fail.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<bool, AppError> {
+            // Taken before `deleting` and `begin_write`, as every write of the `numbering` table
+            // takes it, and held until `numberings` shows the row.
+            let _turn = write
+                .numbering
+                .is_some()
+                .then(|| writes.lock().unwrap_or_else(|e| e.into_inner()));
             // A release a removal is deleting is not corrected: the removal judged it as it was.
             // Held to the commit, so no removal's last check runs between this one and the write.
             let deleting = deleting.lock().unwrap_or_else(|e| e.into_inner());
@@ -4337,7 +4424,15 @@ impl Store {
             }
             apply_list_changes_in(&txn, write.lists, write.now)?;
             move_plays_in(&txn, write.plays)?;
+            if let Some((show, row)) = &write.numbering {
+                #[cfg(test)]
+                fail_one(&failing, "the numbering row could not be written")?;
+                put_numbering_in(&txn, *show, row)?;
+            }
             txn.commit().map_err(db_err)?;
+            if let Some((show, row)) = &write.numbering {
+                show_in_force(&numberings, *show, row);
+            }
             // Counted after the commit, inside the section a removal's last check runs in, so no
             // removal that judged before this correction claims after it (ruling 25), and a pass
             // that read the new count reads the new records. A commit that fails counts nothing.
@@ -6106,25 +6201,29 @@ impl Store {
         let db = self.db.clone();
         let numberings = self.numberings.clone();
         let writes = self.numbering_writes.clone();
+        #[cfg(test)]
+        let failing = self.numbering_writes_to_fail.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<(), AppError> {
-            let bytes = serde_json::to_vec(&row).map_err(|e| {
-                AppError::Task(format!("numbering row {show} did not serialise: {e}"))
-            })?;
             let _turn = writes.lock().unwrap_or_else(|e| e.into_inner());
             let txn = db.begin_write().map_err(db_err)?;
-            txn.open_table(NUMBERING_TABLE)
-                .map_err(db_err)?
-                .insert(show.to_string().as_str(), bytes.as_slice())
-                .map_err(db_err)?;
+            #[cfg(test)]
+            fail_one(&failing, "the numbering row could not be written")?;
+            put_numbering_in(&txn, show, &row)?;
             txn.commit().map_err(db_err)?;
-            let mut held = numberings.write().unwrap_or_else(|e| e.into_inner());
-            let mut next = Numberings::clone(&held);
-            next.set(show, &row);
-            *held = Arc::new(next);
+            show_in_force(&numberings, show, &row);
             Ok(())
         })
         .await;
         Self::flatten_join_app(result)
+    }
+
+    /// Test only: fail the next `writes` writes of a `numbering` row, by [`Self::put_numbering`]
+    /// or with a correction ([`Self::apply_correction`]), inside their transaction, so nothing
+    /// they would have written with it is written either.
+    #[cfg(test)]
+    pub(crate) fn fail_numbering_writes(&self, writes: usize) {
+        self.numbering_writes_to_fail
+            .store(writes, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// What the `numbering` table of `db` has in force, to serve from memory.
@@ -14841,6 +14940,7 @@ mod tests {
                 None,
             )],
             now: 5000,
+            numbering: None,
         };
         (st, write)
     }
@@ -14914,6 +15014,7 @@ mod tests {
             lists: vec![],
             plays: vec![],
             now: 0,
+            numbering: None,
         };
         assert!(st.apply_correction(write).await.is_err());
         assert_eq!(st.corrections_written(), 0);

@@ -260,6 +260,7 @@ It asks before the pacer is asked, so the show takes nothing of the budget and g
 A show with no stored IMDB id is asked about once its fetch has found and stored one, and waits the same way (ruling 20, below).
 In the same way it fetches nothing of a show whose `numbering` row has a `read` that differs from its `in_force`, until `renumber::Refresher::place_again` brings the read into force and wakes it (`a_show_read_is_not_searched_for_until_its_numbers_are_in_force`).
 It reads the `numbering` rows once per run for this, and a read that fails is logged at warn and ends the run (`the_monitor_fetches_nothing_when_the_numberings_cannot_be_read`).
+The refresher can read a show while the run goes on, so before it fetches a show it had no row for, the monitor reads the rows again and holds the show when it now has a read not in force (`read_since_not_in_force`, `the_monitor_reads_again_the_row_of_a_show_it_had_none_for`); a read that fails then holds that show alone, logged at warn.
 The account mirror does not read the turned-away table, so a turned-away release the account holds is taken in as any other (`the_mirror_takes_in_a_turned_away_release`).
 At the start of each run, once the listing is fetched and before it plans, `reconcile_wanted` calls `Store::clear_leaving_where_unowned`, which clears the leaving time and the fetch misses of every title that has a leaving time and no owned record at all, in one transaction.
 If that call fails, the run logs it at warn and ends there, fetching and removing nothing, since it cannot tell what is owned.
@@ -299,7 +300,7 @@ The reconcile run's refresher reads the show's numbers under the stored id, and 
 When the id cannot be stored, such a show's fetch gives `Fetched::NotBuilt` instead, since the refresher reads stored ids only.
 A Cinemeta search or record read that gets no answer gives `Fetched::NotBuilt` as a TMDB failure does, and records nothing (`a_cinemeta_failure_records_nothing`).
 Once Cinemeta gives no answer, each job asks it nothing more for the rest of its run, so an outage costs a run one wait and not one per title.
-A later title of that run that would ask gives `Fetched::CinemetaNotAsked`: nothing is recorded, its unit of the budget goes back (`FetchPacer::give_back`), and the next run asks again (`a_run_asks_cinemeta_once_while_it_gives_no_answer`).
+A later title of that run that would ask gives `Fetched::CinemetaNotAsked`: nothing is recorded, its unit of the budget goes back (`FetchPacer::give_back`), and the next run asks again (`a_run_asks_cinemeta_once_while_it_gives_no_answer`, and for the episode monitor, which leaves the show's other episodes for the next run, `a_monitor_run_asks_cinemeta_once_while_it_gives_no_answer`).
 An id Cinemeta names is stored once, by `titles::find_imdb_id`; one TMDB gave, by `execute_acquire` itself.
 The reconcile run fetches films alone, as `plan_reconcile_ops` plans no show, so its fetch waits for no episode numbers; a show reaching it would be an error, logged at warn and not fetched (`films_alone`, `the_reconcile_run_fetches_films_alone`).
 `monitor_episodes` reads each listed show's aired episodes from TMDB and fetches what `plan_episode_actions` plans for the show's listers.

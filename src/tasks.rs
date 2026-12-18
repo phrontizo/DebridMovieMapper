@@ -5504,6 +5504,22 @@ async fn record_episode_plan(
     }
 }
 
+/// Whether the show `show`, which had no `numbering` row when the episode monitor read them, has
+/// one now whose read is not in force: the refresher read it while the run went on, and its copies
+/// are about to be placed by the new numbers. A read that fails holds the show too, for the next
+/// run.
+async fn read_since_not_in_force(store: &Store, show: u64) -> bool {
+    match store.numbering_rows().await {
+        Ok(rows) => rows
+            .iter()
+            .any(|(id, row)| *id == show && row.read != row.in_force),
+        Err(e) => {
+            warn!("monitor_episodes: the episode numbering of tmdb {show} could not be read again ({e}); not fetching it");
+            true
+        }
+    }
+}
+
 /// The episode monitor: for each listed SHOW, compute the episodes aired as of now from TMDB air
 /// dates, take the show off the list of each lister who has finished it
 /// ([`take_finished_listers_off`]), and fetch every episode the pure reconcile core
@@ -5753,7 +5769,9 @@ pub(crate) async fn monitor_episodes(
             debug!("monitor_episodes: tmdb {tmdb_id} waits until its episode numbers were read; not fetching it");
             continue;
         }
-        if not_in_force.contains(&tmdb_id) {
+        if not_in_force.contains(&tmdb_id)
+            || (!has_row && read_since_not_in_force(store, tmdb_id).await)
+        {
             debug!("monitor_episodes: tmdb {tmdb_id} waits until its new episode numbers are in force; not fetching it");
             continue;
         }
@@ -5941,6 +5959,7 @@ pub(crate) mod test_support {
                         lists: vec![],
                         plays: vec![],
                         now: 0,
+                        numbering: None,
                     };
                     let written = self.store.apply_correction(write).await.unwrap();
                     self.applied
@@ -16638,6 +16657,159 @@ mod monitor_episodes_tests {
             rig.scraper.asked()[2..],
             ["tt0000080", "tt0000080", "tt0000082", "tt0000082"]
         );
+    }
+
+    /// A scraper that, on its first search, has the refresher's read of show 80 written: a
+    /// translation that is not in force yet. It answers every search with nothing.
+    struct ReadsShow80DuringSearch {
+        inner: crate::scraper::MockScraper,
+        store: Store,
+        written: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::scraper::Scraper for ReadsShow80DuringSearch {
+        async fn find(
+            &self,
+            imdb_id: &str,
+            kind: MediaKind,
+            season: Option<u32>,
+            episode: Option<u32>,
+        ) -> Result<Vec<crate::release::RawCandidate>, crate::error::AppError> {
+            use std::sync::atomic::Ordering::SeqCst;
+            if !self.written.swap(true, SeqCst) {
+                let read = crate::numbering::NumberingRow {
+                    imdb_id: "tt0000080".into(),
+                    fetched_at: NOW,
+                    read: Some(crate::numbering::fixtures::of_pairs(&[
+                        ((1, 1), (1, 2)),
+                        ((1, 2), (1, 1)),
+                    ])),
+                    in_force: None,
+                    problem: None,
+                };
+                self.store.put_numbering(80, read).await.unwrap();
+            }
+            self.inner.find(imdb_id, kind, season, episode).await
+        }
+    }
+
+    /// Show 80 had no `numbering` row when the run read them, and the refresher reads its numbers
+    /// while the run searches for show 79 first. Show 80's new translation is not in force when the
+    /// run reaches it, so it is not searched for by the numbers in force, as it would not be had
+    /// the run read its row at the start.
+    #[tokio::test]
+    async fn the_monitor_reads_again_the_row_of_a_show_it_had_none_for() {
+        use crate::provider::MockProvider;
+        let store = Store::in_memory();
+        super::test_support::finish_setup(&store).await;
+        let mut routes = Vec::new();
+        for (added, id) in (1..).zip([79, 80]) {
+            super::test_support::list(&store, "u1", MediaType::Show, id, EntryOrigin::Ui, added)
+                .await;
+            let title = super::test_support::title_with_imdb(&format!("tt00000{id}"));
+            store.put_title(MediaType::Show, id, title).await.unwrap();
+            routes.extend(show_routes(id, &[1]));
+        }
+        let server = crate::test_loopback::routes::spawn(
+            routes
+                .iter()
+                .map(|(t, r)| (t.as_str(), r.clone()))
+                .collect(),
+        )
+        .await;
+        let tmdb =
+            Arc::new(TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap());
+        let scraper = Arc::new(ReadsShow80DuringSearch {
+            inner: crate::scraper::MockScraper::default(),
+            store: store.clone(),
+            written: false.into(),
+        });
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider::default());
+        let engine = super::test_support::test_engine(
+            provider.clone(),
+            store.clone(),
+            scraper.clone(),
+            None,
+            tmdb.clone(),
+        )
+        .await;
+
+        monitor_episodes(
+            &engine,
+            &provider,
+            &tmdb,
+            &store,
+            &AssumedCoverage::default(),
+            &crate::renumber::Refresher::put_off_for_good(),
+            WatchlistRun {
+                now: NOW,
+                config: &super::test_support::config_with_budget(60),
+                gate: &crate::account_move::RunGate::default(),
+                cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
+            },
+        )
+        .await;
+
+        assert_eq!(scraper.inner.asked(), ["tt0000079"; 2]);
+    }
+
+    /// Once Cinemeta gives no answer, the monitor asks it nothing more in the run: show 91, which
+    /// has no IMDB id either, is not asked about and gives its unit of the budget back, so the
+    /// budget of two still reaches show 92. The next run asks again.
+    #[tokio::test]
+    async fn a_monitor_run_asks_cinemeta_once_while_it_gives_no_answer() {
+        use crate::provider::MockProvider;
+        use crate::test_loopback::routes::spawn;
+        let store = Store::in_memory();
+        let mut routes = Vec::new();
+        for (added, id) in (1..).zip([90, 91, 92]) {
+            super::test_support::list(&store, "u1", MediaType::Show, id, EntryOrigin::Ui, added)
+                .await;
+            routes.extend(show_routes(id, &[1]));
+        }
+        for (id, name) in [(90, "Alpha"), (91, "Bravo")] {
+            let record = crate::titles::TitleRecord {
+                title: name.into(),
+                ..Default::default()
+            };
+            store.put_title(MediaType::Show, id, record).await.unwrap();
+            routes.push((
+                format!("/tv/{id}/external_ids?api_key=k"),
+                Reply::json(r#"{"imdb_id":null}"#),
+            ));
+        }
+        let ninety_two = super::test_support::title_with_imdb("tt0000092");
+        store
+            .put_title(MediaType::Show, 92, ninety_two)
+            .await
+            .unwrap();
+        let alike = crate::numbering::NumberingRow {
+            imdb_id: "tt0000092".into(),
+            fetched_at: 1,
+            read: None,
+            in_force: None,
+            problem: None,
+        };
+        store.put_numbering(92, alike).await.unwrap();
+        let mut rig =
+            MonitorRig::new(&store, Arc::new(MockProvider::default()), routes, vec![]).await;
+        let refused = Reply::status(403);
+        let server = spawn(vec![
+            ("/catalog/series/top/search=Alpha.json", refused.clone()),
+            ("/catalog/series/top/search=Bravo.json", refused),
+        ])
+        .await;
+        rig.cinemeta =
+            crate::cinemeta::CinemetaClient::with_base_urls(&server.base_url, &server.base_url);
+
+        rig.run(&store, NOW, 2).await;
+
+        assert_eq!(server.requests(), ["/catalog/series/top/search=Alpha.json"]);
+        assert_eq!(rig.scraper.asked(), ["tt0000092"]);
+
+        rig.run(&store, NOW + 1, 2).await;
+        assert_eq!(server.requests().len(), 2, "the next run asks again");
     }
 
     /// Decision 11: when the turned-away releases cannot be read, the monitor plans no fetch and

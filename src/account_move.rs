@@ -885,7 +885,7 @@ async fn handle(app: &AppState, item: &MoveItem, reads: &RunReads, may_ask: bool
                 short_hash(&hash)
             ),
             Ok(None) => debug!(
-                "move: a show {} holds has other episode numbers since the run read them; recording it at the next run",
+                "move: a show {} holds has other episode numbers since its files were placed; recording it at the next run",
                 short_hash(&hash)
             ),
             Err(e) => warn!(
@@ -3221,6 +3221,54 @@ mod tests {
         assert_eq!(
             heist_placed(&store, "added").await,
             [(vec![(2, 1)], translated)]
+        );
+    }
+
+    /// Ruling 26 on the present path: a single the new account holds already, whose show comes
+    /// into force after the move placed its files and before it records it. The write is refused,
+    /// nothing is added or deleted, the release waits, and the next run records it by the
+    /// translation.
+    #[tokio::test]
+    async fn a_held_release_placed_by_numbers_no_longer_in_force_waits_for_the_next_run() {
+        let store = Store::in_memory();
+        let mut app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
+        listed(&store, MediaKind::Series, HEIST).await;
+        let records = vec![("held".to_string(), heist_single((3, 2)))];
+        save_state(
+            &store,
+            &MoveState {
+                waiting: plan(&records, &[(MediaType::Show, HEIST)].into()).items,
+                ..MoveState::default()
+            },
+        )
+        .await
+        .unwrap();
+        let account = supplying(&[], &["held"]);
+        let (added, deleted) = (account.added.clone(), account.deleted.clone());
+        on_account_bringing_heist_into_force(&mut app, account, "", "");
+        let row = crate::numbering::fixtures::row_in_force(
+            "tt6468322",
+            crate::numbering::fixtures::money_heist(),
+        );
+        store.put_numbering_before_next_absent_write(HEIST, row);
+
+        let (_, logs) = crate::test_log::capture_async(tracing::Level::DEBUG, run_once(&app)).await;
+
+        assert!(store.numberings().of(HEIST).is_some());
+        assert_eq!(store.get_torrent("held".into()).await, None);
+        assert_eq!(waiting(&store).await, ["held"]);
+        assert!(added.lock().unwrap().is_empty());
+        assert!(deleted.lock().unwrap().is_empty());
+        assert!(
+            logs.contains("has other episode numbers since its files were placed"),
+            "{logs}"
+        );
+
+        run_once(&app).await;
+        let translated = crate::numbering::FileNumbering::Translated;
+        assert_eq!(
+            heist_placed(&store, "held").await,
+            [(vec![(2, 2)], translated)]
         );
     }
 
