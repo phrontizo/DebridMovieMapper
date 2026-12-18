@@ -96,6 +96,12 @@ The same fresh read defers the swap when the staged release was turned away for 
 `acquire`'s reap of a lapsed copy keeps a copy an open pick request names, since the pick job bounds that pick; a copy only a live mark names is reaped, and its mark goes with it.
 The pick job's swap writes no slot onto a torrent the account's listing does not hold, and a pick whose copy stays missing for a day fails.
 A pick above `MAX_RESOLUTION` stays while `ALLOW_RESOLUTION_DOWNGRADE` is off, since replacing it is a corrective downgrade.
+A pick an admin made above the cap with "Pick anyway" is the exception (rules 17 to 21 of the numbering design, `docs/superpowers/specs/2026-12-16-episode-numbering-design.md`).
+The release list lets an admin pick a release the resolution cap alone drops; a camera recording, a release neither ready nor shared and one of several seasons stay unpickable.
+The pick job takes it only while the search still drops it for the cap alone, and records its copy at its own resolution.
+Its marks say it went over the cap, and the copy is a stopgap: the upgrade engine replaces it with the best ready release within the cap that passes its probe and that the pick did not pass over, whatever `ALLOW_RESOLUTION_DOWNGRADE` says, and prunes it.
+The pick passed over every release the list ranked, so only a release found later can replace it.
+Dedup and the repoint keep a stopgap in its slot as any pick, and another copy above the cap keeps the rule above.
 An upgrade swap's prune compares copies as dedup does, so it keeps a torrent that holds another title's live pick while that title is kept.
 When the marks or the pick requests cannot be read, the repoint and dedup move and remove nothing that tick, the upgrade pass defers the title, and a swap prunes nothing.
 An upgrade swap's prune reads the open picks again under `redundant_removal`, so a pick opened while the pass ran keeps its copy.

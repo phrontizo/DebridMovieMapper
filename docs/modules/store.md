@@ -200,6 +200,7 @@ It stores the request's hash and its `passed_over` hashes in lower case, and `pu
 A move to `Passed` also clears `check_put_off_at`, since a check that passed is no longer put off.
 `put_pick_back(expected)` is the same compare-and-set, and moves the request to `Waiting`, adds one to its `fetch_retakes` and clears its `check_put_off_at`, since the job then fetches a new copy (`putting_a_pick_back_to_waiting_counts_and_writes_only_the_expected_request`, `a_pick_put_back_or_passed_is_no_longer_put_off`).
 `put_pick_off(expected, now, to)` is the same compare-and-set, and moves the request to `to` and sets its `check_put_off_at` to `now` unless it is set already (`putting_a_check_off_keeps_the_time_it_was_first_put_off`).
+`take_pick_as_plain(expected)` is the same compare-and-set, and clears the request's `over_the_cap`, for a pick made above the cap whose release the search now ranks (`picking.md`).
 `remove_pick_request(expected)` removes the scope's request only while it is the same hash and `at`, whatever its state, and answers whether it removed one.
 So a job that read a request, and then finds that a new pick replaced it, neither moves nor removes the new one (`a_state_change_aimed_at_a_replaced_request_writes_nothing`, `a_remove_aimed_at_a_replaced_request_removes_nothing`).
 `try_pick_requests` reads every request, leaving out a row that does not decode and failing only when the read fails as a whole.

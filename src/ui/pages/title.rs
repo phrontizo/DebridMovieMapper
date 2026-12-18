@@ -6969,6 +6969,7 @@ mod tests {
                 state,
                 fetch_retakes: 0,
                 check_put_off_at: None,
+                over_the_cap: false,
             }
         }
 
@@ -7416,6 +7417,7 @@ mod tests {
                         passed_over: vec![],
                         by: "ada".into(),
                         at: 1,
+                        over_the_cap: false,
                     },
                 )])
                 .await
@@ -8300,6 +8302,7 @@ mod tests {
                         passed_over: vec![],
                         by: "ada".into(),
                         at: 1,
+                        over_the_cap: false,
                     },
                 )])
                 .await

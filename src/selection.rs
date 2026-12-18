@@ -981,6 +981,7 @@ pub(crate) mod fixtures {
             passed_over: vec![],
             by: "a1".into(),
             at: 1,
+            over_the_cap: false,
         }
     }
 
@@ -3590,6 +3591,39 @@ mod tests {
         let (store, current) = better_copy_fixture().await;
         store
             .put_slot_picks(vec![(episode_slot(7, 1, 1), mark("pack"))])
+            .await
+            .unwrap();
+        let idle = ReadActivity::without_startup_grace();
+        let moved = repoint_to_better_copies(
+            &store,
+            &idle,
+            Duration::from_secs(300),
+            &HashSet::new(),
+            &current,
+            OFF,
+            &prefs(),
+        )
+        .await;
+        assert_eq!(moved, 0);
+        assert_eq!(
+            store.get_selection(episode_slot(7, 1, 1)).await,
+            Some(sel("pack", "Show.S01E01.BluRay.mkv"))
+        );
+    }
+
+    /// Rule 21 of the numbering design: a slot a stopgap holds, a copy picked above the cap, stays
+    /// on it as on any pick, though a better copy is present.
+    #[tokio::test]
+    async fn the_repoint_keeps_a_stopgap_in_its_slot() {
+        let (store, current) = better_copy_fixture().await;
+        store
+            .put_slot_picks(vec![(
+                episode_slot(7, 1, 1),
+                crate::picking::SlotPick {
+                    over_the_cap: true,
+                    ..mark("pack")
+                },
+            )])
             .await
             .unwrap();
         let idle = ReadActivity::without_startup_grace();

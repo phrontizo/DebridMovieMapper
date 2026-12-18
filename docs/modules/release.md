@@ -42,4 +42,7 @@ The result's own `name` is the addon's label (`Torrentio\n4k`), which names no r
 It gives the terms that apply, in the order `score` adds them, each with its points: `Ready`, `Resolution`, `WrongAudio`, `Source` (a tagged source), `Hevc` and `Hdr` (when the preferences ask for them), `Container` (one the probe can read), `Seeders` and `Size` (when the result gives them; the size's points are negative for a sample or an absurd size).
 The points sum to `score` for every release and preference (`the_parts_add_up_to_the_score`).
 A release `score` drops gives its `HardFilter` in place of the parts: `Cam`, `AboveMaxResolution(height)` or `NotReadyNoSeeders`, checked in `score`'s order.
+`dropped_for_the_cap_alone` says whether `AboveMaxResolution` is the only one of them that drops a release: `score_parts` drops it for the cap, and it is ready or shared, so it would pass with no cap.
+Such a release is the one an admin may pick anyway (`releases.md`).
+A release above 2160p, the highest cap, is dropped by the cap alone under every cap, and `QualitySummary::of_owned` records it with the lowest score.
 `score` itself is unchanged.

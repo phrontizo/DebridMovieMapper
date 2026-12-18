@@ -13,7 +13,7 @@ use super::{form_error, message, thousands};
 use crate::corrections::Away;
 use crate::picking::{self, NotPickable, PickRequest, PickScope, PickState, Requested};
 use crate::release::{Codec, HardFilter, Holds, Part, ScorePart, Source};
-use crate::releases::{self, Facts, Line, Mark, ReleaseList, Unpickable};
+use crate::releases::{self, Facts, Line, Mark, Pick, ReleaseList, Unpickable, MOST_PASSED_OVER};
 use crate::scraper::MediaKind;
 use crate::short_hash;
 use crate::store::{episode_of_slot, episode_slot, movie_slot, AcquireRequest, ListSnapshot};
@@ -37,9 +37,6 @@ const SEARCHING: &str = "Searching…";
 
 /// What a pick's button says while the pick is recorded (decision 23).
 const PICKING: &str = "Picking…";
-
-/// The most releases a pick may name as passed over (decision 14): a search gives far fewer.
-const MOST_PASSED_OVER: usize = 200;
 
 /// How long the title's page says why a pick failed (decision 18), as long as the pick job keeps
 /// a failed request.
@@ -670,7 +667,7 @@ impl Drawn<'_> {
                             }
                         }
                         div.actions {
-                            @if pickable.is_ok() && self.pick_allowed {
+                            @if pickable == Ok(Pick::Plain) && self.pick_allowed {
                                 form.inline method="post" action=(format!("{path}/pick")) data-busy=(PICKING) {
                                     input type="hidden" name="hash" value=(hash);
                                     input type="hidden" name="holds" value=(holds_value(line.holds));
@@ -1235,6 +1232,7 @@ pub(super) async fn pick(ctx: &Ctx, title: (MediaType, u64), form: &Form) -> Res
         state: PickState::Waiting,
         fetch_retakes: 0,
         check_put_off_at: None,
+        over_the_cap: false,
     };
     match picking::request(&ctx.app, req).await {
         Ok(Requested::Recorded) => {

@@ -90,6 +90,9 @@ struct UpgradePass<'a> {
     /// open, read by the first step of the pass that needs them and kept for the rest of it
     /// ([`decided`]). A read that fails is not kept, so the next step reads again.
     decided: tokio::sync::OnceCell<crate::selection::DecidedTables>,
+    /// Set when a read of [`decided`] has failed, so the questions about stopgaps
+    /// ([`stopgap_tables`]) neither read again nor warn again.
+    decided_failed: std::sync::atomic::AtomicBool,
 }
 
 impl<'a> UpgradePass<'a> {
@@ -105,6 +108,7 @@ impl<'a> UpgradePass<'a> {
             config,
             listing: std::sync::OnceLock::new(),
             decided: tokio::sync::OnceCell::new(),
+            decided_failed: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -1382,8 +1386,10 @@ fn drop_downgrades_below(
 /// BEST copy — an over-ceiling copy being effective-score-penalised — and which replaces EVERY copy)
 /// would delete an over-ceiling engine copy (acquired under a previously-higher ceiling, so it
 /// still carries a known `quality`) as collateral of a within-ceiling upgrade, silently discarding
-/// content. With the flag on, every copy is replaced. Whether a torrent that held a replaced copy
-/// is pruned is rule 40's question ([`prunable_after_swap`]).
+/// content. With the flag on, every copy is replaced. A copy the film's slot holds as a stopgap
+/// ([`is_stopgap`]) is replaced whatever the flag; when the picks cannot be read, none counts as
+/// one. Whether a torrent that held a replaced copy is pruned is rule 40's question
+/// ([`prunable_after_swap`]).
 async fn supersede_hashes(
     app: &UpgradePass<'_>,
     tmdb_id: u64,
@@ -1393,13 +1399,16 @@ async fn supersede_hashes(
         return owned_hashes.to_vec();
     }
     let ceiling = app.config.acquisition.prefs.max_resolution.height();
+    let decided = stopgap_tables(app).await;
+    let slot = movie_slot(tmdb_id);
     let mut prunable = Vec::with_capacity(owned_hashes.len());
     for h in owned_hashes {
         let over_ceiling = title_copy(app, h, MediaKind::Movie, tmdb_id)
             .await
             .and_then(|r| r.quality)
             .is_some_and(|q| q.resolution > ceiling);
-        if !over_ceiling {
+        let stopgap = decided.is_some_and(|decided| is_stopgap(decided, &slot, h));
+        if !over_ceiling || stopgap {
             prunable.push(h.clone());
         }
     }
@@ -1416,7 +1425,8 @@ async fn supersede_hashes(
 /// gated `Downgrade`) would silently move the SERVED resolution down. That is a corrective downgrade
 /// the contract reserves for the gated path, so callers skip the swap when this returns `true`.
 /// Always `false` when the flag is on (the gated downgrade path handles it) or when the slot has no
-/// selection / points outside the group / at a within-ceiling copy.
+/// selection / points outside the group / at a within-ceiling copy / at a copy the slot holds as a
+/// stopgap ([`is_stopgap`]), which is not retained.
 async fn served_slot_is_retained_over_ceiling(
     app: &UpgradePass<'_>,
     slot: &str,
@@ -1433,6 +1443,12 @@ async fn served_slot_is_retained_over_ceiling(
     if !owned_hashes
         .iter()
         .any(|h| h.eq_ignore_ascii_case(&sel.hash))
+    {
+        return false;
+    }
+    if stopgap_tables(app)
+        .await
+        .is_some_and(|decided| is_stopgap(decided, slot, &sel.hash))
     {
         return false;
     }
@@ -2511,7 +2527,9 @@ pub(crate) async fn stage_pick(
             added_at: now_secs(),
             status: OwnedStatus::Verified,
             provides: provides.iter().map(|(s, e, _)| (*s, *e)).collect(),
-            quality: Some(QualitySummary::of(cand, &config.acquisition.prefs)),
+            // A release picked above the cap keeps its resolution and score (rule 20 of the
+            // numbering design); for any other the two are the same.
+            quality: Some(QualitySummary::of_owned(cand, &config.acquisition.prefs)),
         },
     )
     .await
@@ -2853,11 +2871,32 @@ async fn decided<'p>(
         .get_or_try_init(|| crate::selection::DecidedTables::read(&app.store))
         .await
         .map_err(|e| {
+            app.decided_failed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
             warn!(
                 "upgrade: the turned-away releases or the picks could not be read ({e}); no title is searched for until they can be"
             );
             UpgradeSkip::Deferred("the turned-away releases or the picks could not be read".into())
         })
+}
+
+/// The tables [`is_stopgap`] reads, for a step that goes on without them: [`decided`]'s read, or
+/// `None` when it fails, and then no copy counts as a stopgap. Once a read of the pass has failed,
+/// and none has succeeded since, it gives `None` without reading again, so the warning is not
+/// repeated at every such step.
+async fn stopgap_tables<'p>(
+    app: &'p UpgradePass<'_>,
+) -> Option<&'p crate::selection::DecidedTables> {
+    if let Some(decided) = app.decided.get() {
+        return Some(decided);
+    }
+    if app
+        .decided_failed
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return None;
+    }
+    decided(app).await.ok()
 }
 
 /// The releases an admin turned away (rule 29 of the releases design), as [`decided`] reads them.
@@ -2877,6 +2916,15 @@ fn live_pick<'d>(
     let mark = decided.picks.get(slot)?;
     let key = crate::selection::parse_slot(slot)?;
     (!decided.decided().refuses(&mark.hash, key.tmdb, key.episode)).then_some(mark)
+}
+
+/// Whether the copy `hash` holds `slot` as a stopgap (rule 20 of the numbering design): a live
+/// mark of `hash` on `slot` ([`live_pick`]) made above the resolution cap. The upgrade treats such a
+/// copy, for that slot only, as it treats a copy above the cap with `ALLOW_RESOLUTION_DOWNGRADE`
+/// on: it replaces it with a release within the cap, never one the pick passed over.
+fn is_stopgap(decided: &crate::selection::DecidedTables, slot: &str, hash: &str) -> bool {
+    live_pick(decided, slot)
+        .is_some_and(|mark| mark.over_the_cap && mark.hash.eq_ignore_ascii_case(hash))
 }
 
 /// The releases passed over for `slot` while its pick is live ([`live_pick`]), lowercased: the
@@ -3071,18 +3119,31 @@ async fn rank_changes(
 
 /// Gate a corrective downgrade on the opt-in flag. An `Upgrade` always proceeds. A `Downgrade` with
 /// the flag OFF is logged (preview, including the current/old hash being downgraded) and rejected;
-/// with the flag ON it proceeds.
+/// with the flag ON it proceeds, and so it does when `old_hash` is a `stopgap` ([`is_stopgap`]),
+/// whatever the flag; with the flag off that is logged, since the copy replaced is above the cap.
 fn downgrade_allowed_or_log(
     app: &UpgradePass<'_>,
     tmdb_id: u64,
     imp: release::Improvement,
     old_hash: &str,
+    stopgap: bool,
     current: &QualitySummary,
     cand: &release::ReleaseInfo,
 ) -> bool {
     match imp {
         release::Improvement::Upgrade => true,
         release::Improvement::Downgrade if app.config.allow_resolution_downgrade => true,
+        release::Improvement::Downgrade if stopgap => {
+            info!(
+                "upgrade: tmdb {} tries {}({}p) in place of the stopgap {}({}p), a pick above the cap, though downgrades are off",
+                tmdb_id,
+                short_hash(&cand.info_hash),
+                cand.resolution.unwrap_or(0),
+                short_hash(old_hash),
+                current.resolution
+            );
+            true
+        }
         release::Improvement::Downgrade => {
             info!(
                 "upgrade: tmdb {} would downgrade {}({}p) -> {}({}p) [turn on Replace copies above the highest resolution on the Settings page to enable]",
@@ -3251,8 +3312,16 @@ async fn try_upgrade_movie(
     }
     // The movie baseline spans every copy of the film in the account (the swap replaces the
     // superseded copies, `supersede_hashes`), so the first hash is a stable stand-in for the
-    // downgrade preview log.
-    let old_hash = film_copies.first().map(String::as_str).unwrap_or("");
+    // downgrade preview log. A stopgap pick sets the bar alone, so a release within the cap
+    // replaces it whatever `ALLOW_RESOLUTION_DOWNGRADE` says (rule 20 of the numbering design),
+    // and the log names it.
+    let stopgap_pick = picked
+        .as_deref()
+        .filter(|pick| is_stopgap(decided, &movie_slot(tmdb_id), pick));
+    let stopgap = stopgap_pick.is_some();
+    let old_hash = stopgap_pick
+        .or_else(|| film_copies.first().map(String::as_str))
+        .unwrap_or("");
     // Replace the superseded copies — but NOT an over-ceiling copy unless corrective downgrade is
     // enabled (`supersede_hashes`), so a within-ceiling upgrade never deletes an over-ceiling copy
     // as collateral. A torrent that held a replaced copy is pruned only when rule 40 lets it go
@@ -3298,7 +3367,7 @@ async fn try_upgrade_movie(
     for (cand, imp) in ranked {
         // Gated-off downgrade: the list is direction-homogeneous, so every remaining candidate is a
         // gated downgrade too — break (one preview log) rather than logging a preview per candidate.
-        if !downgrade_allowed_or_log(app, tmdb_id, imp, old_hash, &current, &cand) {
+        if !downgrade_allowed_or_log(app, tmdb_id, imp, old_hash, stopgap, &current, &cand) {
             break;
         }
         if !kept.worth_staging(tmdb_id, &cand, &app.config.acquisition.prefs) {
@@ -4625,6 +4694,11 @@ async fn upgrade_episode_slot(
         supersede,
     } = target;
     let copies = copies_serving(app, MediaKind::Series, tmdb_id, Some(&[(season, episode)])).await;
+    // The copy the slot holds as a stopgap is replaced whatever `ALLOW_RESOLUTION_DOWNGRADE` says.
+    let slot = crate::store::episode_slot(tmdb_id, season, episode);
+    let stopgap = stopgap_tables(app)
+        .await
+        .is_some_and(|decided| is_stopgap(decided, &slot, supersede.current_hash()));
     for (cand, imp) in ranked {
         let cand_hash = cand.info_hash.to_ascii_lowercase();
         // The `adopted` test is a second guard: an adopted copy is owned, so `rank_changes`, which
@@ -4642,7 +4716,15 @@ async fn upgrade_episode_slot(
             );
             continue;
         }
-        if !downgrade_allowed_or_log(app, tmdb_id, imp, supersede.current_hash(), baseline, &cand) {
+        if !downgrade_allowed_or_log(
+            app,
+            tmdb_id,
+            imp,
+            supersede.current_hash(),
+            stopgap,
+            baseline,
+            &cand,
+        ) {
             break; // direction-homogeneous list → all remaining are gated downgrades
         }
         if being_read(app, &copies, idle_window).await {
@@ -4859,6 +4941,25 @@ async fn correct_over_ceiling_packs(
             })
             .flat_map(|mark| mark.passed_over.iter().map(|h| h.to_ascii_lowercase()))
             .collect();
+        // A stopgap pack (rule 20 of the numbering design) is corrected whatever
+        // `ALLOW_RESOLUTION_DOWNGRADE` says: one that serves a slot, every slot it serves holding
+        // its stopgap mark.
+        let mut serves = Vec::new();
+        for &(s, e) in &rec.provides {
+            let slot = crate::store::episode_slot(tmdb_id, s, e);
+            if app
+                .store
+                .get_selection(slot.clone())
+                .await
+                .is_some_and(|sel| sel.hash.eq_ignore_ascii_case(pack_hash))
+            {
+                serves.push(slot);
+            }
+        }
+        let stopgap = !serves.is_empty()
+            && serves
+                .iter()
+                .all(|slot| is_stopgap(decided, slot, pack_hash));
 
         let Ok(raws) = app
             .scraper
@@ -4898,7 +4999,7 @@ async fn correct_over_ceiling_packs(
             {
                 continue;
             }
-            if !downgrade_allowed_or_log(app, tmdb_id, imp, pack_hash, &pack_q, &cand) {
+            if !downgrade_allowed_or_log(app, tmdb_id, imp, pack_hash, stopgap, &pack_q, &cand) {
                 break; // logged (dry-run); no candidate below would fare better — stop this pack
             }
             if being_read(app, &copies, idle_window).await {
@@ -16693,16 +16794,12 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn per_episode_upgrade_does_not_downgrade_a_served_over_ceiling_slot() {
-        // The duplicate state the per-episode downgrade guard protects: own a WITHIN-ceiling 720p
-        // singleton for S1E1 AND an OVER-ceiling 2160p pack that also provides S1E1, with the episode
-        // slot pointing at the pack. A scraped 1080p upgrade of the singleton is rated
-        // `Improvement::Upgrade` (vs the 720p baseline), so absent the guard the per-episode swap
-        // would repoint the slot 2160p→1080p — a corrective downgrade with ALLOW_RESOLUTION_DOWNGRADE
-        // OFF. The guard must keep the slot on the pack when the flag is off, and only allow the swap
-        // when it is on.
-        let store = mem_store().await;
+    /// A show held as a within-ceiling 720p singleton `e720` for S1E1 and an over-ceiling 2160p
+    /// pack `pack2160` for S1E1 and S1E2, which serves both slots, with a 1080p WEB-DL release of
+    /// S1E1 on offer. Gives the app, the group's hashes, the pack's hash and the offer's hash.
+    async fn a_singleton_beside_a_served_over_ceiling_pack(
+        store: &Store,
+    ) -> (AppState, Vec<String>, String, String) {
         let single_hash = "e720".to_string();
         let pack_hash = "pack2160".to_string();
         store
@@ -16794,6 +16891,21 @@ mod tests {
         });
         let app = app_with(scraper, provider, store.clone());
         let group_hashes = vec![single_hash.clone(), pack_hash.clone()];
+        (app, group_hashes, pack_hash, cand_hash)
+    }
+
+    #[tokio::test]
+    async fn per_episode_upgrade_does_not_downgrade_a_served_over_ceiling_slot() {
+        // The duplicate state the per-episode downgrade guard protects: own a WITHIN-ceiling 720p
+        // singleton for S1E1 AND an OVER-ceiling 2160p pack that also provides S1E1, with the episode
+        // slot pointing at the pack. A scraped 1080p upgrade of the singleton is rated
+        // `Improvement::Upgrade` (vs the 720p baseline), so absent the guard the per-episode swap
+        // would repoint the slot 2160p→1080p — a corrective downgrade with ALLOW_RESOLUTION_DOWNGRADE
+        // OFF. The guard must keep the slot on the pack when the flag is off, and only allow the swap
+        // when it is on.
+        let store = mem_store().await;
+        let (app, group_hashes, pack_hash, cand_hash) =
+            a_singleton_beside_a_served_over_ceiling_pack(&store).await;
 
         // Flag OFF (default): the guard keeps the slot on the over-ceiling pack.
         assert!(!app.config.get().allow_resolution_downgrade);
@@ -25935,6 +26047,7 @@ mod tests {
                 state,
                 fetch_retakes: 0,
                 check_put_off_at: None,
+                over_the_cap: false,
             })
             .await
             .unwrap();
@@ -26591,6 +26704,508 @@ mod tests {
         }
     }
 
+    // ── stopgaps: picks above the cap ─────────────────────────────────────────────────────────
+
+    /// Mark `slot` as picked above the cap on `hash` ("Pick anyway"), with `passed_over` passed
+    /// over for it: the copy is a stopgap.
+    async fn stopgap(store: &Store, slot: String, hash: &str, passed_over: &[&str]) {
+        store
+            .put_slot_picks(vec![(
+                slot,
+                crate::picking::SlotPick {
+                    passed_over: passed_over.iter().map(|h| h.to_string()).collect(),
+                    over_the_cap: true,
+                    ..crate::selection::fixtures::mark(hash)
+                },
+            )])
+            .await
+            .unwrap();
+    }
+
+    /// The 1080p cap, with downgrades off.
+    fn the_cap_and_no_downgrades(config: &mut Config) {
+        config.acquisition.prefs.max_resolution = crate::config::MaxResolution::P1080;
+        config.allow_resolution_downgrade = false;
+    }
+
+    /// The film 27205 held as `hold`, a 2160p REMUX copy picked above the 1080p cap.
+    async fn a_stopgap_film(store: &Store, passed_over: &[&str]) -> TitleCopy {
+        let mut hold = hold_the_film(store).await;
+        hold.quality = Some(q2160_remux());
+        store.put_owned("hold".into(), hold.clone()).await.unwrap();
+        stopgap(store, movie_slot(27205), "hold", passed_over).await;
+        hold
+    }
+
+    /// Rule 20 of the numbering design: a stopgap is replaced by a ready release within the cap
+    /// that passes its checks, though downgrades are off, and pruned; the mark ends with the swap.
+    /// For a film, a single episode, and a season pack every slot of which holds its stopgap mark.
+    #[tokio::test]
+    async fn the_upgrade_replaces_a_stopgap_with_downgrades_off() {
+        // A film.
+        let store = mem_store().await;
+        let hold = a_stopgap_film(&store, &[]).await;
+        let (res, added) = picked_film_upgrade(
+            &store,
+            &hold,
+            vec![remux_candidate()],
+            remux_info(),
+            the_cap_and_no_downgrades,
+        )
+        .await;
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(added, ["hnew"]);
+        assert_eq!(
+            store.get_selection(movie_slot(27205)).await.unwrap().hash,
+            "hnew"
+        );
+        assert!(store.get_owned("hold".into()).await.is_none(), "pruned");
+        assert!(store.try_live_slot_picks().await.unwrap().is_empty());
+
+        // A single episode.
+        let f = pack_fixture(
+            &[(1, q2160_remux())],
+            &[2, 3],
+            &[2, 3],
+            q1080_web(),
+            vec![(1, single_candidate(1, "hw1", "1080p", "1080p.WEB-DL"))],
+            false,
+        )
+        .await;
+        assert!(!f.app.config.get().allow_resolution_downgrade);
+        stopgap(
+            &f.store,
+            crate::store::episode_slot(SHOW_TMDB, 1, 1),
+            "s1",
+            &[],
+        )
+        .await;
+        upgrade_show_episodes_and_packs(
+            &UpgradePass::new(&f.app),
+            SHOW_TMDB,
+            &f.group_hashes,
+            Duration::from_secs(0),
+        )
+        .await;
+        assert_eq!(*f.added.lock().unwrap(), ["hw1"]);
+        assert_eq!(slot_hash(&f.store, 1).await, "hw1");
+        assert!(f.store.get_owned("s1".into()).await.is_none(), "pruned");
+        assert!(f.deleted.lock().unwrap().contains(&"ts1".to_string()));
+
+        // A season pack, both of whose slots hold its stopgap mark.
+        let h = show_harness_pack_2160_with_1080_candidate().await;
+        assert!(!h.app.config.get().allow_resolution_downgrade);
+        for e in [1, 2] {
+            stopgap(
+                &h.app.store,
+                crate::store::episode_slot(h.tmdb, 1, e),
+                &h.pack_hash,
+                &[],
+            )
+            .await;
+        }
+        upgrade_show_episodes_and_packs(
+            &UpgradePass::new(&h.app),
+            h.tmdb,
+            &h.group_hashes,
+            Duration::from_secs(0),
+        )
+        .await;
+        assert_eq!(
+            *h.added.lock().unwrap(),
+            std::slice::from_ref(&h.cand_1080_hash)
+        );
+        for e in [1, 2] {
+            assert_eq!(
+                h.app
+                    .store
+                    .get_selection(crate::store::episode_slot(h.tmdb, 1, e))
+                    .await
+                    .unwrap()
+                    .hash,
+                h.cand_1080_hash
+            );
+        }
+        assert!(h.app.store.get_owned(h.pack_hash.clone()).await.is_none());
+        assert!(h.deleted.lock().unwrap().contains(&"tpack2160".to_string()));
+    }
+
+    /// A pack above the cap is a stopgap only while every slot it serves holds its stopgap mark:
+    /// with one of its two slots marked, downgrades off, it stays.
+    #[tokio::test]
+    async fn a_pack_with_a_slot_not_marked_as_a_stopgap_stays() {
+        let h = show_harness_pack_2160_with_1080_candidate().await;
+        stopgap(
+            &h.app.store,
+            crate::store::episode_slot(h.tmdb, 1, 1),
+            &h.pack_hash,
+            &[],
+        )
+        .await;
+        upgrade_show_episodes_and_packs(
+            &UpgradePass::new(&h.app),
+            h.tmdb,
+            &h.group_hashes,
+            Duration::from_secs(0),
+        )
+        .await;
+        assert!(h.added.lock().unwrap().is_empty());
+        assert!(h.app.store.get_owned(h.pack_hash.clone()).await.is_some());
+    }
+
+    /// Rule 20: a stopgap is never replaced by a release the pick passed over, which are every
+    /// release within the cap the list ranked: while only those are on offer, it stays.
+    #[tokio::test]
+    async fn a_stopgap_stays_while_only_passed_over_releases_are_within_the_cap() {
+        let store = mem_store().await;
+        let hold = a_stopgap_film(&store, &["hnew"]).await;
+        let (_, added) = picked_film_upgrade(
+            &store,
+            &hold,
+            vec![remux_candidate()],
+            remux_info(),
+            the_cap_and_no_downgrades,
+        )
+        .await;
+        assert!(added.is_empty(), "never staged: {added:?}");
+        assert_eq!(
+            store.get_selection(movie_slot(27205)).await.unwrap().hash,
+            "hold"
+        );
+        assert!(store.get_owned("hold".into()).await.is_some());
+    }
+
+    /// Rule 20: the replacement must be ready; one the debrid service does not hold ready is not
+    /// staged, and the stopgap stays.
+    #[tokio::test]
+    async fn a_stopgap_stays_while_the_candidate_is_not_ready() {
+        let store = mem_store().await;
+        let hold = a_stopgap_film(&store, &[]).await;
+        let not_ready = RawCandidate {
+            description: "M.2020.1080p.BluRay.REMUX.x265\n👤 50".into(),
+            ..remux_candidate()
+        };
+        let (_, added) = picked_film_upgrade(
+            &store,
+            &hold,
+            vec![not_ready],
+            remux_info(),
+            the_cap_and_no_downgrades,
+        )
+        .await;
+        assert!(added.is_empty(), "never staged: {added:?}");
+        assert_eq!(
+            store.get_selection(movie_slot(27205)).await.unwrap().hash,
+            "hold"
+        );
+        assert!(store.get_owned("hold".into()).await.is_some());
+    }
+
+    /// Rule 20: the replacement must pass its probe. One whose sound is in the wrong language is
+    /// staged, rejected and deleted, and the stopgap stays and serves.
+    #[tokio::test]
+    async fn a_stopgap_stays_when_the_candidate_fails_its_probe() {
+        let store = mem_store().await;
+        let hold = a_stopgap_film(&store, &[]).await;
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            deleted: deleted.clone(),
+            ..staging_mock(vec![hold_torrent()], remux_info())
+        });
+        let italian: Arc<dyn crate::acquire::Prober> = Arc::new(CannedProber(Ok(vec![Track {
+            kind: TrackKind::Audio,
+            language: Some("ita".into()),
+        }])));
+        let app = app_with_prober(
+            Arc::new(MockScraper {
+                candidates: vec![remux_candidate()],
+                ..Default::default()
+            }),
+            provider,
+            store.clone(),
+            italian,
+        );
+        let mut config = (*app.config.get()).clone();
+        the_cap_and_no_downgrades(&mut config);
+        app.config.set(config);
+        let res = try_upgrade_movie(
+            &UpgradePass::new(&app),
+            27205,
+            &["hold".to_string()],
+            &hold,
+            Duration::from_secs(0),
+        )
+        .await;
+        assert!(res.is_err(), "{res:?}");
+        assert_eq!(
+            *deleted.lock().unwrap(),
+            ["tnew"],
+            "the candidate is deleted"
+        );
+        assert_eq!(
+            store.get_selection(movie_slot(27205)).await.unwrap().hash,
+            "hold"
+        );
+        assert!(store.get_owned("hold".into()).await.is_some());
+        assert!(store.get_owned("hnew".into()).await.is_none());
+    }
+
+    /// A 720p BluRay release `h720` of the film 27205, ready.
+    fn hd_candidate() -> RawCandidate {
+        RawCandidate {
+            name: "Torrentio\n720p".into(),
+            description: "M.2020.720p.BluRay.x265\nRD+".into(),
+            info_hash: "h720".into(),
+            file_idx: Some(0),
+            file_name: Some("M.2020.720p.BluRay.mkv".into()),
+        }
+    }
+
+    /// Rule 20 keeps rule 19 of the releases design for a pick that went over the cap only because
+    /// the cap was lowered later: a 1080p pick under a cap lowered to 720p stays while downgrades
+    /// are off. Had it been picked above the cap, it would be replaced.
+    #[tokio::test]
+    async fn a_pick_above_a_cap_lowered_later_stays() {
+        for over_the_cap in [false, true] {
+            let store = mem_store().await;
+            let hold = hold_the_film(&store).await;
+            if over_the_cap {
+                stopgap(&store, movie_slot(27205), "hold", &[]).await;
+            } else {
+                pick(&store, movie_slot(27205), "hold", &[]).await;
+            }
+            let (_, added) = picked_film_upgrade(
+                &store,
+                &hold,
+                vec![hd_candidate()],
+                staged_movie_info("h720", "M.2020.720p.BluRay.mkv"),
+                |config| {
+                    config.acquisition.prefs.max_resolution = crate::config::MaxResolution::P720;
+                    config.allow_resolution_downgrade = false;
+                },
+            )
+            .await;
+            let served = store.get_selection(movie_slot(27205)).await.unwrap().hash;
+            if over_the_cap {
+                assert_eq!(added, ["h720"]);
+                assert_eq!(served, "h720");
+            } else {
+                assert!(added.is_empty(), "never staged: {added:?}");
+                assert_eq!(served, "hold");
+            }
+        }
+    }
+
+    /// A copy of the film above the cap that is no stopgap keeps today's rule when the stopgap is
+    /// replaced: with downgrades off it is not pruned with it.
+    #[tokio::test]
+    async fn another_copy_above_the_cap_is_not_pruned_with_the_stopgap() {
+        let store = mem_store().await;
+        let hold = a_stopgap_film(&store, &[]).await;
+        store
+            .put_owned(
+                "hother".into(),
+                TitleCopy {
+                    quality: Some(QualitySummary {
+                        cached: true,
+                        source_tier: 3_000,
+                        resolution: 2160,
+                        score: 5,
+                        unverified: false,
+                    }),
+                    ..hold.clone()
+                },
+            )
+            .await
+            .unwrap();
+        let added = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            added: added.clone(),
+            deleted: deleted.clone(),
+            ..staging_mock(listing_of(&["hold", "hother"]), remux_info())
+        });
+        let app = app_with(
+            Arc::new(MockScraper {
+                candidates: vec![remux_candidate()],
+                ..Default::default()
+            }),
+            provider,
+            store.clone(),
+        );
+        let mut config = (*app.config.get()).clone();
+        the_cap_and_no_downgrades(&mut config);
+        app.config.set(config);
+        let res = try_upgrade_movie(
+            &UpgradePass::new(&app),
+            27205,
+            &["hold".to_string(), "hother".to_string()],
+            &hold,
+            Duration::from_secs(0),
+        )
+        .await;
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(*added.lock().unwrap(), ["hnew"]);
+        assert_eq!(
+            store.get_selection(movie_slot(27205)).await.unwrap().hash,
+            "hnew"
+        );
+        assert!(store.get_owned("hold".into()).await.is_none(), "pruned");
+        assert!(store.get_owned("hother".into()).await.is_some(), "kept");
+        assert_eq!(*deleted.lock().unwrap(), ["thold"]);
+    }
+
+    /// A stopgap beside a copy of the film within the cap. The stopgap sets the bar alone, so the
+    /// film is not held back as one whose slot serves a copy above the cap that the pass keeps; a
+    /// release better than the copy within the cap replaces both, and the log says the stopgap let
+    /// it through.
+    #[tokio::test]
+    async fn a_stopgap_beside_a_copy_within_the_cap_is_replaced_with_it() {
+        let store = mem_store().await;
+        let hold = a_stopgap_film(&store, &[]).await;
+        store
+            .put_owned(
+                "hweb".into(),
+                TitleCopy {
+                    quality: Some(q1080_web_scored(10)),
+                    ..hold.clone()
+                },
+            )
+            .await
+            .unwrap();
+        let added = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            added: added.clone(),
+            deleted: deleted.clone(),
+            ..staging_mock(listing_of(&["hold", "hweb"]), remux_info())
+        });
+        let app = app_with(
+            Arc::new(MockScraper {
+                candidates: vec![remux_candidate()],
+                ..Default::default()
+            }),
+            provider,
+            store.clone(),
+        );
+        let mut config = (*app.config.get()).clone();
+        the_cap_and_no_downgrades(&mut config);
+        app.config.set(config);
+        let pass = UpgradePass::new(&app);
+        let copies = ["hold".to_string(), "hweb".to_string()];
+        assert!(
+            !served_slot_is_retained_over_ceiling(
+                &pass,
+                &movie_slot(27205),
+                MediaKind::Movie,
+                27205,
+                &copies,
+            )
+            .await
+        );
+        let (res, logs) = crate::test_log::capture_async(
+            tracing::Level::INFO,
+            try_upgrade_movie(&pass, 27205, &copies, &hold, Duration::from_secs(0)),
+        )
+        .await;
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(*added.lock().unwrap(), ["hnew"]);
+        assert_eq!(
+            store.get_selection(movie_slot(27205)).await.unwrap().hash,
+            "hnew"
+        );
+        assert!(store.get_owned("hold".into()).await.is_none(), "pruned");
+        assert!(store.get_owned("hweb".into()).await.is_none(), "pruned");
+        let mut gone = deleted.lock().unwrap().clone();
+        gone.sort();
+        assert_eq!(gone, ["thold", "thweb"]);
+        assert!(
+            logs.lines()
+                .any(|line| line.contains("stopgap hold") && line.contains("hnew")),
+            "{logs}"
+        );
+    }
+
+    /// A stopgap serving an episode's slot is not kept as a copy above the cap the pass retains: a
+    /// singleton within the cap moves the slot off it though downgrades are off, where the same
+    /// pack with no stopgap mark keeps the slot
+    /// (`per_episode_upgrade_does_not_downgrade_a_served_over_ceiling_slot`).
+    #[tokio::test]
+    async fn a_stopgap_serving_an_episode_does_not_hold_back_a_singleton_within_the_cap() {
+        let store = mem_store().await;
+        let (app, group_hashes, pack_hash, cand_hash) =
+            a_singleton_beside_a_served_over_ceiling_pack(&store).await;
+        assert!(!app.config.get().allow_resolution_downgrade);
+        let slot = crate::store::episode_slot(SHOW_TMDB, 1, 1);
+        stopgap(&store, slot.clone(), &pack_hash, &[]).await;
+        let pass = UpgradePass::new(&app);
+        assert!(
+            !served_slot_is_retained_over_ceiling(
+                &pass,
+                &slot,
+                MediaKind::Series,
+                SHOW_TMDB,
+                &group_hashes,
+            )
+            .await
+        );
+        upgrade_show_episodes_and_packs(&pass, SHOW_TMDB, &group_hashes, Duration::from_secs(0))
+            .await;
+        assert_eq!(store.get_selection(slot).await.unwrap().hash, cand_hash);
+    }
+
+    /// When the turned-away releases or the picks cannot be read, the steps of a pass that ask
+    /// only whether a copy is a stopgap read them once and warn once, however many ask; a title's
+    /// visit still reads them again (`the_pass_does_not_keep_a_read_of_the_picks_that_failed`).
+    #[tokio::test]
+    async fn a_pass_whose_picks_cannot_be_read_warns_once() {
+        let store = mem_store().await;
+        let hold = a_stopgap_film(&store, &[]).await;
+        store.make_json_table_unreadable("slot_picks");
+        let app = app_with(
+            Arc::new(MockScraper::default()),
+            Arc::new(MockProvider::default()),
+            store.clone(),
+        );
+        let mut config = (*app.config.get()).clone();
+        the_cap_and_no_downgrades(&mut config);
+        app.config.set(config);
+        let pass = UpgradePass::new(&app);
+        let copies = ["hold".to_string()];
+        let (kept, logs) = crate::test_log::capture_async(tracing::Level::WARN, async {
+            let first = supersede_hashes(&pass, 27205, &copies).await;
+            let second = supersede_hashes(&pass, 27205, &copies).await;
+            let retained = served_slot_is_retained_over_ceiling(
+                &pass,
+                &movie_slot(27205),
+                MediaKind::Movie,
+                27205,
+                &copies,
+            )
+            .await;
+            (first, second, retained)
+        })
+        .await;
+        // No copy counts as a stopgap: the copy above the cap is neither replaced nor let go.
+        assert_eq!(kept, (vec![], vec![], true));
+        assert_eq!(
+            logs.matches("the turned-away releases or the picks could not be read")
+                .count(),
+            1,
+            "{logs}"
+        );
+        let (skip, logs) = crate::test_log::capture_async(
+            tracing::Level::WARN,
+            try_upgrade_movie(&pass, 27205, &copies, &hold, Duration::from_secs(0)),
+        )
+        .await;
+        assert!(matches!(skip, Err(UpgradeSkip::Deferred(_))), "{skip:?}");
+        assert!(
+            logs.contains("the turned-away releases or the picks could not be read"),
+            "{logs}"
+        );
+    }
+
     /// Decision 20: a film one of whose copies belongs to a pick still open is left to the pick
     /// job, as a film with a `Pending` copy is left to `observe`: the upgrade defers and stages
     /// nothing. Once the pick has failed, the film is upgraded as before.
@@ -26681,6 +27296,7 @@ mod tests {
                 state: crate::picking::PickState::Passed { slot_files: vec![] },
                 fetch_retakes: 0,
                 check_put_off_at: None,
+                over_the_cap: false,
             })
             .await
             .unwrap();

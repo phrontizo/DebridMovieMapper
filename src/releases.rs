@@ -27,7 +27,14 @@ pub(crate) struct Line {
     /// Whether the search result shows a release of several films
     /// (`release::search_result_shows_a_set`).
     pub shows_a_set: bool,
+    /// Whether the resolution cap is the only hard filter that drops it
+    /// (`release::dropped_for_the_cap_alone`).
+    pub cap_alone: bool,
 }
+
+/// The most releases a pick may name as passed over (decision 14 of the releases plan): a search
+/// gives far fewer.
+pub(crate) const MOST_PASSED_OVER: usize = 200;
 
 /// What one search found.
 #[derive(Debug, Clone, Default)]
@@ -54,6 +61,16 @@ pub(crate) enum Mark {
     FailedCheck { reason: String, at: u64 },
     /// A correction moved one of its files away from what was searched.
     CorrectedAway,
+}
+
+/// How a line can be picked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pick {
+    /// As any release the list ranks.
+    Plain,
+    /// Above the resolution cap, which alone drops it: the copy is a stopgap the upgrade engine
+    /// replaces once a release within the cap turns up (rules 17 and 20 of the numbering design).
+    OverTheCap,
 }
 
 /// Why a line cannot be picked.
@@ -254,13 +271,18 @@ pub(crate) fn dmms_choice(
         .or_else(|| eligible.first().copied())
 }
 
-/// Whether `line`, with its `marks`, can be picked: not when a hard filter dropped it, it holds
-/// several seasons, a correction moved it away, or it is turned away. A release that failed one of
-/// DMM's checks can be (rule 8).
-pub(crate) fn pickable(line: &Line, marks: &[Mark]) -> Result<(), Unpickable> {
-    if line.parts.is_err() || line.score.is_none() {
+/// Whether `line`, with its `marks`, can be picked, and how: not when a hard filter other than the
+/// resolution cap dropped it, it holds several seasons, a correction moved it away, or it is turned
+/// away. A line the cap alone drops is picked [`Pick::OverTheCap`] (rule 17 of the numbering
+/// design). A release that failed one of DMM's checks can be (rule 8).
+pub(crate) fn pickable(line: &Line, marks: &[Mark]) -> Result<Pick, Unpickable> {
+    let pick = if line.parts.is_ok() && line.score.is_some() {
+        Pick::Plain
+    } else if line.cap_alone {
+        Pick::OverTheCap
+    } else {
         return Err(Unpickable::Filtered);
-    }
+    };
     if matches!(line.holds, Holds::Seasons(..)) {
         return Err(Unpickable::SeveralSeasons);
     }
@@ -273,21 +295,22 @@ pub(crate) fn pickable(line: &Line, marks: &[Mark]) -> Result<(), Unpickable> {
     {
         return Err(Unpickable::TurnedAway);
     }
-    Ok(())
+    Ok(pick)
 }
 
-/// The hashes ranked above `hash` in `list`, lowercased, best first: the releases a pick of it
-/// passes over (rule 10). None when `list.ranked` does not hold it.
+/// The releases a pick of `hash` passes over (rule 10), lowercased, best first: the hashes ranked
+/// above it in `list`, or, for a release `list.ranked` does not hold (one above the cap), every
+/// hash it ranks (rule 20 of the numbering design), cut to the [`MOST_PASSED_OVER`] the pick form
+/// takes.
 pub(crate) fn passed_over(list: &ReleaseList, hash: &str) -> Vec<String> {
-    let Some(at) = list
+    let at = list
         .ranked
         .iter()
         .position(|line| line.info.info_hash.eq_ignore_ascii_case(hash))
-    else {
-        return Vec::new();
-    };
+        .unwrap_or(list.ranked.len());
     list.ranked[..at]
         .iter()
+        .take(MOST_PASSED_OVER)
         .map(|line| line.info.info_hash.to_ascii_lowercase())
         .collect()
 }
@@ -307,6 +330,7 @@ fn line(
         parts: release::score_parts(&info, prefs),
         score: release::score(&info, prefs),
         shows_a_set: release::search_result_shows_a_set(c),
+        cap_alone: release::dropped_for_the_cap_alone(&info, prefs),
         info,
     }
 }
@@ -534,7 +558,7 @@ mod tests {
         let nothing = Held::default();
         assert_eq!(dmms_choice(&list, &req, &nothing.facts()), Some(0));
         for line in &list.ranked {
-            assert_eq!(pickable(line, &[]), Ok(()));
+            assert_eq!(pickable(line, &[]), Ok(Pick::Plain));
         }
     }
 
@@ -718,9 +742,9 @@ mod tests {
             Err(Unpickable::TurnedAway)
         );
         // Rule 8: a release that failed a check can be picked.
-        assert_eq!(check(line_of("dddd", PLAIN, &film), &film), Ok(()));
-        assert_eq!(check(line_of("aaaa", PLAIN, &film), &film), Ok(()));
-        assert_eq!(check(line_of("bbbb", PLAIN, &film), &film), Ok(()));
+        assert_eq!(check(line_of("dddd", PLAIN, &film), &film), Ok(Pick::Plain));
+        assert_eq!(check(line_of("aaaa", PLAIN, &film), &film), Ok(Pick::Plain));
+        assert_eq!(check(line_of("bbbb", PLAIN, &film), &film), Ok(Pick::Plain));
     }
 
     #[test]
@@ -734,6 +758,85 @@ mod tests {
         assert_eq!(passed_over(&list, "CCCC"), vec!["aaaa", "bbbb"]);
         assert_eq!(passed_over(&list, "bbbb"), vec!["aaaa"]);
         assert!(passed_over(&list, "aaaa").is_empty());
-        assert!(passed_over(&list, "none").is_empty());
+    }
+
+    /// Rule 17 of the numbering design: only a line the cap alone drops can be picked anyway. A
+    /// camera recording, a release neither ready nor shared, one of several seasons, and one turned
+    /// away or corrected away are refused, above the cap as within it.
+    #[test]
+    fn only_the_cap_makes_a_release_pickable_anyway() {
+        let held = held();
+        let facts = held.facts();
+        let film = film();
+        let ep = request(MediaKind::Series, Some((1, 2)));
+        let check = |line: &Line, req: &AcquireRequest| {
+            let marks = marks(line, req, &facts, false);
+            pickable(line, &marks)
+        };
+        const UHD: &str = "Film.2021.2160p.BluRay.x265\n👤 50 💾 30 GB\nRD+";
+        let uhd = line_of("hhhh", UHD, &film);
+        assert_eq!(uhd.parts, Err(HardFilter::AboveMaxResolution(2160)));
+        assert!(uhd.cap_alone);
+        assert_eq!(check(&uhd, &film), Ok(Pick::OverTheCap));
+        assert_eq!(
+            check(&line_of("hhhh", PLAIN, &film), &film),
+            Ok(Pick::Plain)
+        );
+
+        let cam = line_of("zzzz", "Film.2021.2160p.HDCAM.x264\n👤 20", &film);
+        assert!(!cam.cap_alone);
+        assert_eq!(check(&cam, &film), Err(Unpickable::Filtered));
+        let dead = line_of("yyyy", "Film.2021.2160p.BluRay.x265\n👤 0 💾 30 GB", &film);
+        assert_eq!(
+            dead.parts,
+            Err(HardFilter::AboveMaxResolution(2160)),
+            "the cap is the first filter it fails"
+        );
+        assert!(!dead.cap_alone);
+        assert_eq!(check(&dead, &film), Err(Unpickable::Filtered));
+        let many = line_of("many", "Show.S01-S04.2160p.BluRay.x265\n👤 20", &ep);
+        assert!(many.cap_alone);
+        assert_eq!(check(&many, &ep), Err(Unpickable::SeveralSeasons));
+        assert_eq!(
+            check(&line_of("eeee", UHD, &film), &film),
+            Err(Unpickable::CorrectedAway)
+        );
+        assert_eq!(
+            check(&line_of("cccc", UHD, &film), &film),
+            Err(Unpickable::TurnedAway)
+        );
+        // Rule 8 holds above the cap too: a release that failed a check can be picked.
+        assert_eq!(
+            check(&line_of("dddd", UHD, &film), &film),
+            Ok(Pick::OverTheCap)
+        );
+    }
+
+    /// A pick above the cap passes over every release the list ranks, best first: each is within
+    /// the cap, so the stopgap is never replaced by one of them (rule 20 of the numbering design).
+    /// The list is cut to what the pick form takes.
+    #[test]
+    fn a_pick_above_the_cap_passes_over_every_ranked_release() {
+        let film = film();
+        let mut list = list_of(vec![
+            line_of("AAAA", PLAIN, &film),
+            line_of("bbbb", PLAIN, &film),
+        ]);
+        list.filtered = vec![line_of(
+            "uhd1",
+            "Film.2021.2160p.BluRay.x265\n👤 50 💾 30 GB\nRD+",
+            &film,
+        )];
+        assert_eq!(passed_over(&list, "UHD1"), vec!["aaaa", "bbbb"]);
+        assert_eq!(passed_over(&list, "none"), vec!["aaaa", "bbbb"]);
+
+        let many = list_of(
+            (0..MOST_PASSED_OVER + 50)
+                .map(|i| line_of(&format!("{i:040x}"), PLAIN, &film))
+                .collect(),
+        );
+        let passed = passed_over(&many, "uhd1");
+        assert_eq!(passed.len(), MOST_PASSED_OVER);
+        assert_eq!(passed[0], format!("{:040x}", 0));
     }
 }

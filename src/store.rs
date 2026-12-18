@@ -7165,6 +7165,18 @@ impl Store {
         .await
     }
 
+    /// Note on the request `expected`, made above the resolution cap, that the search no longer
+    /// drops its release for the cap, so it is taken as a plain pick and its copy is no stopgap
+    /// (rule 19 of the numbering design), under the same compare-and-set as
+    /// [`Self::set_pick_state`]. Answers whether it wrote.
+    pub async fn take_pick_as_plain(
+        &self,
+        expected: &crate::picking::PickRequest,
+    ) -> Result<bool, AppError> {
+        self.change_pick(expected, |req| req.over_the_cap = false)
+            .await
+    }
+
     /// Put the request `expected` back to `Waiting` and count the time in its `fetch_retakes`
     /// (ruling 21), under the same compare-and-set as [`Self::set_pick_state`]. It is then fetched
     /// as a new copy, so the time the check of the copy it had was first put off goes (ruling 29).
@@ -16842,6 +16854,7 @@ mod tests {
             passed_over: vec!["pppp".into()],
             by: "a1".into(),
             at: 10,
+            over_the_cap: false,
         }
     }
 
@@ -16874,6 +16887,7 @@ mod tests {
             state,
             fetch_retakes: 0,
             check_put_off_at: None,
+            over_the_cap: false,
         }
     }
 
@@ -18336,6 +18350,7 @@ mod account_move_tests {
             state: PickState::Waiting,
             fetch_retakes: 0,
             check_put_off_at: None,
+            over_the_cap: false,
         };
         store.put_pick_request(request.clone()).await.unwrap();
         let mark = SlotPick {
@@ -18343,6 +18358,7 @@ mod account_move_tests {
             passed_over: vec![],
             by: "a1".into(),
             at: 1,
+            over_the_cap: false,
         };
         store
             .put_slot_picks(vec![(movie_slot(1), mark.clone())])

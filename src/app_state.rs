@@ -1088,6 +1088,7 @@ mod tests {
             state: PickState::Waiting,
             fetch_retakes: 0,
             check_put_off_at: None,
+            over_the_cap: false,
         };
         store.put_pick_request(pick).await.unwrap();
         crate::picking::run_once(&app).await;

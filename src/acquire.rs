@@ -16793,6 +16793,7 @@ mod tests {
             state: crate::picking::PickState::Waiting,
             fetch_retakes: 0,
             check_put_off_at: None,
+            over_the_cap: false,
         };
         st.put_pick_request(open.clone()).await.unwrap();
         reap(&["hnew", "hold"]).await;

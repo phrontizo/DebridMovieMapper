@@ -785,7 +785,7 @@ pub fn score(r: &ReleaseInfo, prefs: &QualityPrefs) -> Option<i64> {
     // An uncached release with zero seeders cannot download — ignore it entirely so the engine
     // never burns an acquire attempt on a dead torrent (nor leaves a "checking" magnet behind).
     // Cached releases are exempt: already on the provider, so live peers are irrelevant.
-    if !r.cached && r.seeders == Some(0) {
+    if not_ready_no_seeders(r) {
         return None;
     }
     let mut s = coarse_score(r, prefs);
@@ -816,6 +816,24 @@ pub fn score(r: &ReleaseInfo, prefs: &QualityPrefs) -> Option<i64> {
         }
     }
     Some(s)
+}
+
+/// [`score`]'s last hard filter: a release the debrid service does not hold ready and nobody
+/// shares cannot be fetched.
+fn not_ready_no_seeders(r: &ReleaseInfo) -> bool {
+    !r.cached && r.seeders == Some(0)
+}
+
+/// Whether the resolution cap is the only hard filter that drops `r` under `prefs`: [`score_parts`]
+/// drops it for being above the cap, and it is no camera recording and is ready or shared, which
+/// are dropped whatever the cap. Such a release is the one an admin may pick anyway (rule 17 of
+/// the numbering design). A release above 2160p, the highest cap, is dropped by the cap alone
+/// under every cap, and [`QualitySummary::of_owned`] gives it the lowest score.
+pub(crate) fn dropped_for_the_cap_alone(r: &ReleaseInfo, prefs: &QualityPrefs) -> bool {
+    matches!(
+        score_parts(r, prefs),
+        Err(HardFilter::AboveMaxResolution(_))
+    ) && !not_ready_no_seeders(r)
 }
 
 /// The hard filter that keeps a release out of [`score`], in the order `score` applies them.
@@ -861,7 +879,7 @@ pub(crate) fn score_parts(
             return Err(HardFilter::AboveMaxResolution(res));
         }
     }
-    if !r.cached && r.seeders == Some(0) {
+    if not_ready_no_seeders(r) {
         return Err(HardFilter::NotReadyNoSeeders);
     }
     let mut parts = Vec::new();

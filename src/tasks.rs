@@ -18898,6 +18898,50 @@ mod dedup_owned_tests {
         assert!(store.get_owned("worse".into()).await.is_some());
     }
 
+    /// Rule 21 of the numbering design: dedup keeps a stopgap, a copy picked above the cap, in
+    /// its slot as any pick, and deletes the better copy.
+    #[tokio::test]
+    async fn dedup_keeps_a_stopgap_in_its_slot() {
+        let (store, deleted, torrents, provider) = fixture().await;
+        store
+            .put_selection(
+                movie_slot(27205),
+                SelectionEntry {
+                    hash: "worse".into(),
+                    file_path: "m.mkv".into(),
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .put_slot_picks(vec![(
+                movie_slot(27205),
+                crate::picking::SlotPick {
+                    passed_over: vec!["better".into()],
+                    over_the_cap: true,
+                    ..crate::selection::fixtures::mark("worse")
+                },
+            )])
+            .await
+            .unwrap();
+        let app = build_app(store.clone(), provider, true).await;
+        dedup_owned(
+            &app,
+            &app.config.get(),
+            &torrents,
+            &std::collections::HashSet::new(),
+            &servable(&torrents),
+            app.config.get().dedup_remove_duplicates,
+        )
+        .await;
+        assert_eq!(*deleted.lock().unwrap(), vec!["t_better".to_string()]);
+        assert!(store.get_owned("worse".into()).await.is_some());
+        assert_eq!(
+            store.get_selection(movie_slot(27205)).await.unwrap().hash,
+            "worse"
+        );
+    }
+
     /// A correction that lands while dedup deletes: dedup plans to remove two worse copies of a
     /// film, and while it deletes the first an admin corrects both copies' files to Spectre. The
     /// copy being deleted is not corrected (the correction is refused as changed), and the other,
