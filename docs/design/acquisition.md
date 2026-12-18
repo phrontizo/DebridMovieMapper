@@ -193,13 +193,18 @@ After a second miss it is repeated weekly.
 A search that could not finish (`TemporarilyUnavailable`, `ProviderBusy`) records nothing and is tried on the next run.
 Once an add finds the provider busy, the run adds nothing more.
 A title with no IMDB id anywhere cannot be searched, since Torrentio is IMDB-keyed.
-When a run learns that for certain (`build_acquire_request` gives `Ok(None)`), the reconcile job for a movie and the episode monitor for the episode it tried record a mark against that slot (`FetchMiss::no_imdb_id`), which is paced as a miss: TMDB is asked again a day later, then weekly.
+When neither a copy, the title record nor TMDB gives one, the run searches Cinemeta's catalogue by the title's name and takes the id of the first of three records that names the title's TMDB id (`titles::find_imdb_id`, rule 14 of the episode numbering design).
+An id the run found, at TMDB or at Cinemeta, is stored in the title record and the title's torrent records before anything searches by it, and the title's marks go.
+A film is then fetched in the same run.
+A show is fetched only once the numbering refresher has tried to read its numbers under the stored id (ruling 20): until then the monitor gives back the search's unit, records nothing and wakes the reconcile job, whose refresher reads it.
+When a run learns that the title has no id for certain (`build_acquire_request` gives `Ok(None)` and Cinemeta names none), the reconcile job for a movie and the episode monitor for the episode it tried record a mark against that slot (`FetchMiss::no_imdb_id`), which is paced as a miss: TMDB and Cinemeta are asked again a day later, then weekly.
 The id is the title's, so a mark counts on from the title's other marks, whichever episodes hold them, and a show whose marked episode left what is wanted still waits a week after its second mark.
 Until a mark is due, no slot of its title is admitted, so the title spends none of the budget; for a show, the monitor's other episodes wait with the one it tried.
-A TMDB failure (`Err`) records nothing, and the next run tries the title again.
+A failure of TMDB or of Cinemeta (`Err`) records nothing, and the next run tries the title again.
 A later search of any slot of the title that starts ends every mark of the title, on whichever of its slots, and keeps its misses: then `Acquired` and `Pending` clear the slot's record, `NoAcceptableRelease` records a miss for the slot, and `TemporarilyUnavailable` or `ProviderBusy` leave the slot as the mark's end left it.
 The web UI reads the marks: a listed title with no copy in the library and a mark is "Cannot be fetched" (`docs/modules/ui.md`).
-Before any run has tried a listed title the library holds no copy of, the web UI reads its title record instead: one TMDB gave with no IMDB id is "Cannot be fetched" too, and no page writes a mark, so only the runs pace a title (`titles::says_no_imdb_id`, `docs/modules/ui.md`).
+Before any run has tried a listed title the library holds no copy of, the web UI reads its title record instead: one TMDB gave with no IMDB id, of which no copy, present or gone, gives one, is "Cannot be fetched" too, and no page writes a mark, so only the runs pace a title (`titles::says_no_imdb_id`, `docs/modules/ui.md`).
+The page does not ask Cinemeta, so such a title reads "Cannot be fetched" until a run has tried it, even when the run then finds its id there.
 The budget counts searches started: a title the pacer refuses spends nothing, and one whose request cannot be built still spends one unit on the run that finds it out.
 Only these two jobs use the pacer.
 `observe`'s re-scrape of a rejected or dead copy and the upgrade engine's searches are not limited by it.

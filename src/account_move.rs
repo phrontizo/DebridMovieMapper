@@ -5734,6 +5734,7 @@ mod tests {
                 now: crate::now_unix_secs(),
                 config: &config,
                 gate: &RunGate::default(),
+                cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
             },
         )
         .await;

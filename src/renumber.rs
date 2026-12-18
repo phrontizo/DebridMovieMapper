@@ -1780,6 +1780,32 @@ mod tests {
         }
     }
 
+    /// Rule 16 of the episode numbering design: when the IMDb id TMDB gave leads to a record that
+    /// names another show, the log says so once, at warn, and TMDB's id stays where it is stored:
+    /// nothing searches the catalogue for another, whose record would name this show.
+    #[tokio::test]
+    async fn a_record_naming_another_show_is_logged_once_and_tmdbs_id_kept() {
+        let another = || at_cinemeta(&imdb(7), 70, &[((1, 1), 101), ((1, 2), 102)]);
+        let mut rig = Rig::new(another(), at_tmdb(7, &[(1, 2)])).await;
+        rig.list(7, &imdb(7)).await;
+        let mut warned = 0;
+        for run in 0..3 {
+            rig.answer(another(), at_tmdb(7, &[(1, 2)])).await;
+            let (read, logs) =
+                capture_async(tracing::Level::WARN, rig.run(T + run * 7 * DAY)).await;
+            assert_eq!(read, 1, "{run}");
+            warned += logs.lines().filter(|l| l.contains("TMDB id 7 ")).count();
+            let asked = rig.cinemeta.requests();
+            assert_eq!(asked, [record_target(&imdb(7))], "{run}");
+        }
+        assert_eq!(warned, 1);
+        let row = rig.row(7).await.unwrap();
+        assert_eq!(row.problem, Some(Problem::AnotherShow(70)));
+        assert_eq!(row.imdb_id, imdb(7));
+        let record = rig.app.store.get_title(MediaType::Show, 7).await.unwrap();
+        assert_eq!(record.imdb_id, Some(imdb(7)));
+    }
+
     /// Listed shows with no row go first, so a show just added is searched for by the right
     /// numbers soon.
     #[tokio::test]

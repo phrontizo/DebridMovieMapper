@@ -230,7 +230,11 @@ It also drops the removed hashes older than a day (`Store::prune_removed_hashes_
 On the first trusted listing on or after the daily prune tick (`ScanState::maintenance_due`, so a failed or suspect listing on that tick does not postpone it a day), `backfill_missing_imdb_ids` fills the empty IMDB id of each title held by a present, `Verified` record that counts (the mirror writes an empty id when TMDB `external_ids` fails transiently, and a title a re-read file list brings into a record has none).
 It looks each title up once per pass and writes the id to every record that holds the title with an empty one, in one transaction (`Store::set_title_imdb_id_if_empty`), so each title of a set gets its id (`a_missing_imdb_id_is_filled_for_each_title_of_a_set`).
 A title that only an absent hash, a `Pending` record or a record that is only shown holds is not looked up.
-A transient failure ends the pass, as does its `stop` before a title's lookup (`backfill_missing_imdb_ids_stops_at_its_next_title_when_told_to`).
+When TMDB answers that the title has no IMDB id, the pass takes the id the title's record holds, as a fetch would, and asks Cinemeta nothing (`the_daily_backfill_takes_the_title_records_id_before_asking_cinemeta`).
+Otherwise it searches Cinemeta's catalogue by the title's name, the record's or else the one the torrent record holds (`titles::find_and_store_imdb_id`, `the_daily_backfill_asks_cinemeta_when_tmdb_has_none`).
+A title TMDB refuses with a 4xx is not searched for.
+Once Cinemeta gives no answer, the rest of the pass does without it (`the_daily_backfill_asks_cinemeta_once_while_it_gives_no_answer`); an answer that does not decode passes over that title only (`the_daily_backfill_passes_over_a_title_cinemeta_answers_unreadably`).
+A transient failure of TMDB ends the pass, as does its `stop` before a title's lookup (`backfill_missing_imdb_ids_stops_at_its_next_title_when_told_to`).
 That tick also runs `reap_absent_mirror_owned` (the **mirror-record reaper**: a `Verified` record of a torrent **added directly** whose hash has left the provider listing entirely is dropped whole, once, with its selection slots, whatever it holds: several titles, none, or nothing that counts (`an_absent_hand_added_set_is_reaped_whole`, `a_record_that_is_only_shown_goes_when_its_torrent_does`).
 This keeps the `torrents` table from growing unbounded as a user churns their debrid account; apart from an `acquire` for the same slot (`AcquisitionEngine::reap_lapsed_superseded`) and the removal of a title nobody lists, nothing else cleans an absent mirror record, since dedup and `observe` ignore it.
 Store-only — the torrent is already gone, so there's no provider deletion and no stream to interrupt, hence no idle-gate; guarded off a wholesale-empty listing like `observe`.
@@ -253,6 +257,7 @@ The list rule's removals read every copy, turned away or not, and so does each j
 A show's translation is stored under the id `renumber` takes from every copy, so the monitor has to search by the same one (`the_monitor_takes_the_imdb_id_of_a_turned_away_copy`).
 `monitor_episodes` plans a new show whose episode numbers `renumber::Refresher` has not tried to read since start-up, and does not fetch it (`Refresher::holds_back`, `renumber.md`).
 It asks before the pacer is asked, so the show takes nothing of the budget and gets no miss (`the_monitor_holds_a_show_back_until_its_numbers_were_tried`).
+A show with no stored IMDB id is asked about once its fetch has found and stored one, and waits the same way (ruling 20, below).
 In the same way it fetches nothing of a show whose `numbering` row has a `read` that differs from its `in_force`, until `renumber::Refresher::place_again` brings the read into force and wakes it (`a_show_read_is_not_searched_for_until_its_numbers_are_in_force`).
 It reads the `numbering` rows once per run for this, and a read that fails is logged at warn and ends the run (`the_monitor_fetches_nothing_when_the_numberings_cannot_be_read`).
 The account mirror does not read the turned-away table, so a turned-away release the account holds is taken in as any other (`the_mirror_takes_in_a_turned_away_release`).
@@ -285,7 +290,18 @@ A title with no leaving time is never due, so a database where nobody has a list
 A torrent in the account whose files DMM has not read yet is not removed; once it has left the account, its record goes with the title's removal.
 A set DMM could not split is never removed by the list rule (`keeping::is_unsplit_set`, ruling 23 of the plan).
 A fetch records the copy as `Origin::Fetched`, whoever lists the title.
-It takes its IMDB id from the first non-empty `request.imdb_id` of the title's owned group, else from its `titles` record, else from TMDB's `external_ids`.
+It takes its IMDB id from the first non-empty `request.imdb_id` of the title's owned group, else from its `titles` record, else from TMDB's `external_ids`, else from Cinemeta's catalogue, searched by the name the title record holds (`titles::find_imdb_id`).
+The cinemeta client comes in `WatchlistRun::cinemeta`.
+An id the fetch found at TMDB or Cinemeta is stored in the title's record and its torrent records before anything searches by it (`titles::store_imdb_id`), and the marks that the title has no IMDB id go (`Store::clear_no_imdb_id`).
+A film is then fetched in the same run (`a_found_id_is_stored_and_the_title_is_fetched_in_the_same_run`, `the_cannot_be_fetched_mark_goes`).
+A show whose numbers no pass of the refresher has tried to read under that id (`renumber::Refresher::holds_back`, the hold of ruling 16) is not: `execute_acquire` gives `Fetched::WaitsForItsNumbers`, the monitor gives back the unit it spent (`FetchPacer::give_back`), records nothing, wakes the reconcile job and the monitor, and leaves the show's other episodes for a later run (ruling 20, `a_show_whose_id_is_found_waits_for_its_numbers_and_spends_no_budget`).
+The reconcile run's refresher reads the show's numbers under the stored id, and the next monitor run fetches by them (`scheduler::a_show_whose_id_is_found_is_searched_for_by_the_searchs_number_after_its_first_read`).
+When the id cannot be stored, such a show's fetch gives `Fetched::NotBuilt` instead, since the refresher reads stored ids only.
+A Cinemeta search or record read that gets no answer gives `Fetched::NotBuilt` as a TMDB failure does, and records nothing (`a_cinemeta_failure_records_nothing`).
+Once Cinemeta gives no answer, each job asks it nothing more for the rest of its run, so an outage costs a run one wait and not one per title.
+A later title of that run that would ask gives `Fetched::CinemetaNotAsked`: nothing is recorded, its unit of the budget goes back (`FetchPacer::give_back`), and the next run asks again (`a_run_asks_cinemeta_once_while_it_gives_no_answer`).
+An id Cinemeta names is stored once, by `titles::find_imdb_id`; one TMDB gave, by `execute_acquire` itself.
+The reconcile run fetches films alone, as `plan_reconcile_ops` plans no show, so its fetch waits for no episode numbers; a show reaching it would be an error, logged at warn and not fetched (`films_alone`, `the_reconcile_run_fetches_films_alone`).
 `monitor_episodes` reads each listed show's aired episodes from TMDB and fetches what `plan_episode_actions` plans for the show's listers.
 It reads the list entries with `Store::try_all_list_entries`, which skips a row that does not decode, and does not consult the leaving times when it plans; it writes them only after a fetch and when it takes a finished show off a list.
 A list table, transaction or row that cannot be read ends the run, before the monitor removes or writes any episode plan (`a_failed_read_of_the_lists_leaves_the_plans`).
@@ -318,7 +334,7 @@ The monitor still takes finished listers off such a show's list.
 While a switch to another account waits for the run gate (`WatchlistRun::gate`), the reconcile run stops at its next title and the episode monitor at its next show or before its next episode's fetch, logged at info (`monitor_episodes_stops_before_its_next_episode_when_a_move_is_waiting`).
 Both jobs pace their searches with a `fetch_pacing::FetchPacer`, loaded once per run with `FETCH_BUDGET_PER_RUN`.
 Each fetch asks `admit` for its slot (`store::movie_slot` or `store::episode_slot`) before `execute_acquire` and settles what it gives afterwards (`Fetched::settle`), so a search that found nothing waits a day, and a week after a second miss.
-`execute_acquire` gives `Fetched::Searched` with the engine's outcome, `Fetched::NoImdbId` when `build_acquire_request` gives `Ok(None)`, and `Fetched::NotBuilt` when TMDB could not be read.
+`execute_acquire` gives `Fetched::Searched` with the engine's outcome, `Fetched::NoImdbId` when `build_acquire_request` gives `Ok(None)` and Cinemeta names no id either, `Fetched::NotBuilt` when TMDB or Cinemeta could not be read, and `Fetched::WaitsForItsNumbers` for a show that waits for its numbers.
 `NoImdbId` records a mark for the slot (`FetchPacer::settle_no_imdb_id`), which waits as a miss does, and until it is due no slot of the title is admitted; `NotBuilt` records nothing (`fetch_pacing.md`).
 The budget counts searches started: a fetch the pacer refuses, or one skipped because the provider is busy, spends nothing.
 `admit` runs before the request is built, so the run that finds a title has no IMDB id, and any run that meets a TMDB failure, still spends one unit on it, though the logs do not count it as a fetch started.

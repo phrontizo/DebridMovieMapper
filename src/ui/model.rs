@@ -116,10 +116,11 @@ pub(crate) struct TitleFacts {
     /// miss, and for a show, whose episode monitor can search an episode no search has missed yet
     /// sooner than any of its misses says.
     pub looks_again_on: Option<u64>,
-    /// A run found that the title has no IMDB id, neither stored nor at TMDB, and marked one of
-    /// its slots, which no search has ended since (`fetch_pacing::FetchMiss::no_imdb_id`); or no
-    /// run has tried it, none of its slots holds a miss or a mark, and its record says TMDB gives
-    /// it no IMDB id (`titles::says_no_imdb_id`).
+    /// A run found that the title has no IMDB id, neither stored nor at TMDB nor at Cinemeta, and
+    /// marked one of its slots, which no search has ended since
+    /// (`fetch_pacing::FetchMiss::no_imdb_id`); or no run has tried it, none of its slots holds a
+    /// miss or a mark, no copy of it gives an IMDB id, and its record says TMDB gives it none
+    /// (`titles::says_no_imdb_id`).
     pub cannot_fetch: bool,
     /// An admin's pick of the title, or of one of a show's episodes, is on its way: recorded and
     /// neither swapped in nor failed (decision 22 of the releases design).
@@ -1366,9 +1367,15 @@ async fn read_library(
         // A title no run has tried, with no miss and no mark on any of its slots, whose record says
         // TMDB gives it no IMDB id, cannot be fetched either: the run's first try would find that.
         // It is read from the record each time and written nowhere (finding 49 of the follow-up,
-        // fix round 1 of task 13).
+        // fix round 1 of task 13). A fetch takes a copy's IMDB id before the record's
+        // (`tasks::stored_imdb_id`), so a title a copy gives one, whether or not its torrent is
+        // still in the account, is one a fetch can search for.
+        let a_copy_gives_an_id = copies
+            .iter()
+            .any(|(_, copy, _)| !copy.request.imdb_id.trim().is_empty());
         let cannot_fetch = marked
             || (!recorded.contains_key(&key)
+                && !a_copy_gives_an_id
                 && records
                     .get(&key)
                     .is_some_and(|r| crate::titles::says_no_imdb_id(r, now)));

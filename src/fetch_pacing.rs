@@ -119,6 +119,13 @@ impl FetchPacer {
         true
     }
 
+    /// Give back the unit the last [`Self::admit`] spent, for a fetch it admitted that started no
+    /// search and leaves nothing to record: a show whose IMDB id that fetch found waits for its
+    /// episode numbers (`tasks::monitor_episodes`).
+    pub fn give_back(&mut self) {
+        self.budget_left += 1;
+    }
+
     /// Whether a slot of `slot`'s title holds a mark of no IMDB id that is not yet due. The id is
     /// the title's, so while one episode's mark waits, every episode of the show waits with it.
     fn title_waits(&self, slot: &str) -> bool {

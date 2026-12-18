@@ -697,7 +697,7 @@ Its card reads "In a set with Quantum of Solace, so it stays" when the set holds
 When several sets keep the title, a set that holds a title on a list or waiting for the designated user comes first, then the set whose kept titles are kept longest, then the order by hash, so the title it names is kept at least as long as any other that keeps this one.
 The torrents in the account are indexed by the titles they hold once for the page (`keeping::TorrentsByTitle`).
 A listed title with no available copy is, in this order:
-"Cannot be fetched" (`CannotBeFetched`) when the library holds no copy of it and a run found it has no IMDB id (a mark, `FetchMiss::no_imdb_id`, on the movie's slot or any of the show's episodes, finding 34 of the follow-up), or when no slot of the title holds a miss or a mark and its stored record says TMDB gives it no IMDB id (`titles::says_no_imdb_id`, finding 49);
+"Cannot be fetched" (`CannotBeFetched`) when the library holds no copy of it and a run found it has no IMDB id (a mark, `FetchMiss::no_imdb_id`, on the movie's slot or any of the show's episodes, finding 34 of the follow-up), or when no slot of the title holds a miss or a mark, no counting copy of it, present or gone, gives an IMDB id, and its stored record says TMDB gives it none (`titles::says_no_imdb_id`, finding 49);
 "Not found yet" (`NotFoundYet`) when a search missed (a fetch miss for the movie, or for any of the show's episodes);
 "Waiting" (`Waiting`) when the library holds no copy of it, so DMM looks for it at its next run (finding 37 of the follow-up);
 and "Fetching" (`Fetching`) when its copy is coming in or is not available.
@@ -1077,7 +1077,7 @@ The words are written where the line is drawn, as the waiting words are, since t
 Without the script, the line keeps the link, and the page then checks while it renders.
 The sentences are "Available now, up to 4K Remux" (the quality label of the best candidate), "Nothing available yet", "This title cannot be fetched: its details are incomplete" (for a title with no IMDB id), and "Could not check just now", the same for a movie and a show.
 When the best candidate's label is "Unknown quality", the first sentence is "Available now" alone.
-A title that waits for DMM's next run (its card's status is `Waiting`), and whose record holds an IMDB id, has a second line under the sentence, "It is on a list, so DMM looks for it at its next run.", which the script leaves as it is.
+A title that waits for DMM's next run (its card's status is `Waiting`), and that has the IMDB id a fetch would search by, a copy's before its record's (`tasks::stored_imdb_id`, `a_title_whose_only_id_is_a_copys_is_looked_for_at_the_next_run`), has a second line under the sentence, "It is on a list, so DMM looks for it at its next run.", which the script leaves as it is.
 `.next-run` in `app.css` spaces that line from the sentence and dims it, in the colour the line under a title's name takes.
 A title on no list has none, and neither has one a search missed, whose line under the name already says it is not found yet and that DMM looks again, nor one with no IMDB id, which no search can look for and whose check answers "This title cannot be fetched: its details are incomplete".
 A listed title whose card's status is `CannotBeFetched` says so once, in its status line under the name, and the page draws no box of what can be fetched for it and checks nothing, since that box would only say it again (finding 34 of the follow-up).

@@ -1511,11 +1511,18 @@ async fn show(
         .filter(|p| on_my_list || p.stage != Stage::NotStarted)
         .map(|p| p.text);
     // A title on a list that the library holds no copy of, and that no search has missed, waits
-    // for the next run, which looks for it, unless it has no IMDB id, which every search needs.
-    let has_imdb_id = record
+    // for the next run, which looks for it, unless it has no IMDB id, which every search needs:
+    // the id a fetch takes, a copy's before the record's (`stored_imdb_id`), read from this
+    // title's copies and the record the page holds.
+    let a_copy_gives_one = records
+        .iter()
+        .filter_map(|(_, rec)| rec.copy_of(MediaKind::from(&title.0), title.1))
+        .any(|copy| !copy.request.imdb_id.trim().is_empty());
+    let the_record_gives_one = record
         .as_ref()
         .and_then(|r| r.imdb_id.as_deref())
-        .is_some_and(|id| !id.trim().is_empty())
+        .is_some_and(|id| !id.trim().is_empty());
+    let has_imdb_id = (a_copy_gives_one || the_record_gives_one)
         && !matches!(answer, Some(Availability::NoImdbId));
     let looked_for_next_run = has_imdb_id
         && shown
@@ -5150,6 +5157,8 @@ mod tests {
                         now: at,
                         config: &config,
                         gate: &app.run_gate,
+                        // It has no record of the title either.
+                        cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
                     },
                 )
                 .await;
@@ -5170,6 +5179,42 @@ mod tests {
         assert_eq!(scraper.call_count(), 0);
         let (_, body) = r.page("/ui/title/m/3").await;
         assert!(body.contains(">Cannot be fetched</span>"), "{body}");
+    }
+
+    /// A fetch searches by the IMDB id of a copy before the title record's
+    /// (`tasks::stored_imdb_id`), so a listed film whose record says TMDB gives it no id, but
+    /// whose copy, one whose torrent has left the account, holds one, is a film DMM looks for:
+    /// its page says DMM looks for it at the next run, and neither the page nor its card says it
+    /// cannot be fetched.
+    #[tokio::test]
+    async fn a_title_whose_only_id_is_a_copys_is_looked_for_at_the_next_run() {
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        let r = rig(Arc::new(MockScraper::default())).await;
+        let store = &r.store;
+        let now = crate::now_unix_secs();
+        store
+            .put_title(MediaType::Movie, 6, read_without_imdb_id("Foxtrot", now))
+            .await
+            .unwrap();
+        listed(store, &r.sam, (MediaType::Movie, 6), EntryOrigin::Ui, now).await;
+        let mut foxtrot = film(6, "Foxtrot", "2010");
+        foxtrot.imdb_id = "tt0000006".into();
+        let gone = added_directly(vec![foxtrot], vec![film_file("Foxtrot.mkv", 1_000_000, 6)]);
+        store.put_torrent("6".repeat(40), gone).await.unwrap();
+
+        let (status, body) = r.page("/ui/title/m/6").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            body.contains(
+                r#"<p class="next-run">It is on a list, so DMM looks for it at its next run.</p>"#
+            ),
+            "{body}"
+        );
+        assert!(!body.contains("annot be fetched"), "{body}");
+        reads_as_a_page_should(&body);
+        let (_, watchlist) = r.page("/ui/watchlist").await;
+        let card = card_of(&watchlist, "Foxtrot");
+        assert!(!card.contains("annot be fetched"), "{card}");
     }
 
     /// Finding 49 of the follow-up, as fix round 1 of task 13 rules it: a show none of whose

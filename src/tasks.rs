@@ -1946,7 +1946,7 @@ async fn scan_tick(
         };
         // A mirror record written while TMDB was failing has an empty IMDB id that
         // nothing else ever fills (the mirror skips a hash it already owns).
-        backfill_missing_imdb_ids(store, tmdb_client, &present, stop).await;
+        backfill_missing_imdb_ids(store, tmdb_client, &app.cinemeta, &present, stop).await;
         if still_due(state) {
             return TickEnd::Skipped;
         }
@@ -2590,8 +2590,13 @@ async fn reap_absent_mirror_owned(
 /// (the upgrade engine scrapes by IMDB id) and is never re-acquired once it lapses — for as long as
 /// the torrent stays in the account. Run on the scan loop's daily prune tick. One lookup per title
 /// per pass, and an id it finds goes to every record that holds the title with an empty one
-/// ([`Store::set_title_imdb_id_if_empty`] — atomic, never overwrites); a definitive "no IMDB id"
-/// or a 4xx such as an unknown TMDB id writes nothing. A TRANSIENT failure (a TMDB outage) ends the
+/// ([`Store::set_title_imdb_id_if_empty`] — atomic, never overwrites); a 4xx such as an unknown
+/// TMDB id writes nothing. When TMDB answers that the title has no IMDB id, the id its title record
+/// holds is taken, as a fetch takes it, else `cinemeta`'s catalogue is searched by the title's name,
+/// the record's or else the one the torrent record holds, and an id it names is stored in the
+/// title record too ([`crate::titles::find_and_store_imdb_id`], rule 14 of the episode numbering
+/// design). Once Cinemeta gives no answer the rest of the pass does without it, and an answer that
+/// cannot be read passes over that title. A TRANSIENT failure of TMDB (an outage) ends the
 /// pass, so an outage costs one retry budget a day rather than one per title; everything left is
 /// retried on the next daily tick. `stop` is asked before each title's lookup and ends the pass
 /// when it holds (a switch to another debrid account waits for the scan tick). A title that only a
@@ -2601,12 +2606,13 @@ async fn reap_absent_mirror_owned(
 pub(crate) async fn backfill_missing_imdb_ids(
     store: &Store,
     tmdb: &TmdbClient,
+    cinemeta: &crate::cinemeta::CinemetaClient,
     present: &std::collections::HashSet<String>,
     stop: impl Fn() -> bool,
 ) -> usize {
-    // Each title to look up once, in the order of the records.
+    // Each title to look up once, in the order of the records, with the name a record gives it.
     let mut seen: std::collections::HashSet<(MediaType, u64)> = std::collections::HashSet::new();
-    let titles: Vec<(MediaKind, u64)> = store
+    let titles: Vec<(MediaKind, u64, String)> = store
         .all_torrents()
         .await
         .into_iter()
@@ -2617,19 +2623,25 @@ pub(crate) async fn backfill_missing_imdb_ids(
         })
         .flat_map(|(_, r)| r.titles)
         .filter(|t| t.imdb_id.is_empty() && seen.insert((media_type_of(t.kind), t.tmdb_id)))
-        .map(|t| (t.kind, t.tmdb_id))
+        .map(|t| (t.kind, t.tmdb_id, t.title))
         .collect();
     let mut filled = 0usize;
-    for (kind, tmdb_id) in titles {
+    // Set once Cinemeta gives no answer: the rest of the pass does without it.
+    let mut cinemeta_down = false;
+    for (kind, tmdb_id, held_name) in titles {
         // Before each title's lookup: what is left waits for the next pass.
         if stop() {
             break;
         }
-        let imdb = match tmdb.external_imdb_id(tmdb_id, media_type_of(kind)).await {
-            Ok(answer) => answer,
+        let tmdb_has_none = match tmdb.external_imdb_id(tmdb_id, media_type_of(kind)).await {
+            Ok(Some(imdb)) => {
+                filled += fill_held_imdb_id(store, kind, tmdb_id, imdb).await;
+                continue;
+            }
+            Ok(None) => true,
             Err(e) if crate::tmdb_client::error_is_permanent(&e) => {
                 debug!("imdb backfill: TMDB has no IMDB id for tmdb {tmdb_id} ({e})");
-                None
+                false
             }
             Err(e) => {
                 debug!(
@@ -2638,18 +2650,51 @@ pub(crate) async fn backfill_missing_imdb_ids(
                 break;
             }
         };
-        let Some(imdb) = imdb else {
+        if !tmdb_has_none || cinemeta_down {
             continue;
-        };
-        match store.set_title_imdb_id_if_empty(kind, tmdb_id, imdb).await {
-            Ok(written) => filled += written,
-            Err(e) => warn!("imdb backfill for tmdb {} failed: {}", tmdb_id, e),
+        }
+        // TMDB says the title has none: the id its record holds, as a fetch takes it, else the
+        // one Cinemeta names.
+        let record = store.get_title(media_type_of(kind), tmdb_id).await;
+        if let Some(imdb) = record
+            .as_ref()
+            .and_then(|r| r.imdb_id.clone())
+            .filter(|id| !id.trim().is_empty())
+        {
+            filled += fill_held_imdb_id(store, kind, tmdb_id, imdb).await;
+            continue;
+        }
+        let name = record
+            .map(|r| r.title)
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(held_name);
+        match crate::titles::find_and_store_imdb_id(store, cinemeta, kind, tmdb_id, &name).await {
+            Ok(found) => filled += found.map_or(0, |(_, written)| written),
+            Err(crate::cinemeta::CinemetaError::Undecodable) => {
+                debug!("imdb backfill: Cinemeta's answer for tmdb {tmdb_id} could not be read")
+            }
+            Err(e) => {
+                debug!("imdb backfill: {e}; Cinemeta is not asked again until the next daily tick");
+                cinemeta_down = true;
+            }
         }
     }
     if filled > 0 {
         info!("mirror: filled {filled} missing IMDB id(s)");
     }
     filled
+}
+
+/// Write `imdb` to every record that holds the title `kind` `tmdb_id` with no IMDB id, and say how
+/// many it wrote; a failed write is logged and counts none.
+async fn fill_held_imdb_id(store: &Store, kind: MediaKind, tmdb_id: u64, imdb: String) -> usize {
+    match store.set_title_imdb_id_if_empty(kind, tmdb_id, imdb).await {
+        Ok(written) => written,
+        Err(e) => {
+            warn!("imdb backfill for tmdb {} failed: {}", tmdb_id, e);
+            0
+        }
+    }
 }
 
 /// Record every present torrent of `current_data` that has no record and whose files the scan
@@ -4537,12 +4582,21 @@ async fn execute_remove(
 enum Fetched {
     /// The request was built, so a search started, and the engine ended it so.
     Searched(crate::acquire::AcquireOutcome),
-    /// The title has no IMDB id, neither stored nor at TMDB, so no search can start: the caller
-    /// records the mark ([`crate::fetch_pacing::FetchPacer::settle_no_imdb_id`]).
+    /// The title has no IMDB id, neither stored nor at TMDB, and Cinemeta names none, so no search
+    /// can start: the caller records the mark
+    /// ([`crate::fetch_pacing::FetchPacer::settle_no_imdb_id`]).
     NoImdbId,
-    /// TMDB could not be read, so the request was not built, no search started, and nothing is
-    /// known of the title.
+    /// TMDB or Cinemeta could not be read, or an IMDB id found could not be stored, so the request
+    /// was not built, no search started, and nothing is recorded of the title.
     NotBuilt,
+    /// The show's IMDB id was found and stored by this fetch, and the show waits until its
+    /// episode numbers were tried ([`crate::renumber::Refresher::holds_back`]): no search started
+    /// and nothing is recorded.
+    WaitsForItsNumbers,
+    /// The title has no IMDB id stored or at TMDB, and Cinemeta, which gave no answer earlier in
+    /// the run, was not asked again: no search started, nothing is recorded, and the caller gives
+    /// back the unit the fetch was admitted with.
+    CinemetaNotAsked,
 }
 
 impl Fetched {
@@ -4550,8 +4604,21 @@ impl Fetched {
     fn outcome(&self) -> Option<&crate::acquire::AcquireOutcome> {
         match self {
             Fetched::Searched(outcome) => Some(outcome),
-            Fetched::NoImdbId | Fetched::NotBuilt => None,
+            Fetched::NoImdbId
+            | Fetched::NotBuilt
+            | Fetched::WaitsForItsNumbers
+            | Fetched::CinemetaNotAsked => None,
         }
+    }
+
+    /// Whether the fetch is one the caller gives its unit of the budget back for, since it
+    /// started no search and the title is no further on: it waits for its episode numbers, or
+    /// Cinemeta was not asked.
+    fn gives_the_unit_back(&self) -> bool {
+        matches!(
+            self,
+            Fetched::WaitsForItsNumbers | Fetched::CinemetaNotAsked
+        )
     }
 
     /// Settle the fetch of `slot` with `pacer`: a search's outcome as the pacer settles one, and a
@@ -4565,42 +4632,121 @@ impl Fetched {
 }
 
 /// Execute an `Acquire`: build the request from TMDB (preferring the stored `imdb_hint`), then drive
-/// the acquisition engine (SP3 optimistic-add). A title with no
-/// IMDB id anywhere cannot be searched (Torrentio is IMDB-keyed): it gives [`Fetched::NoImdbId`],
-/// which the caller records. Its request building is tested offline ([`build_acquire_request`]);
-/// the engine drive itself is `acquire.rs`'s. The engine fetches under `config`, the configuration
-/// of the caller's run.
+/// the acquisition engine (SP3 optimistic-add) under `run.config`, the configuration of the
+/// caller's run. When neither the hint nor TMDB's external ids give an IMDB id, Cinemeta's
+/// catalogue is searched by the title's stored name ([`crate::titles::find_imdb_id`], rule 14 of
+/// the episode numbering design), and an id it names builds the request in the same run. A title
+/// with no IMDB id anywhere cannot be searched (Torrentio is IMDB-keyed): it gives
+/// [`Fetched::NoImdbId`], which the caller records. A failure of TMDB or of Cinemeta gives
+/// [`Fetched::NotBuilt`], which records nothing.
+///
+/// `cinemeta_down` is the run's: once Cinemeta gives no answer, it is set, and the run asks
+/// Cinemeta nothing more, so that an outage costs it one wait and not one per title; a title that
+/// would have asked gives [`Fetched::CinemetaNotAsked`].
+///
+/// An id this fetch found, from TMDB or Cinemeta, is stored before anything searches by it
+/// ([`crate::titles::store_imdb_id`], which [`crate::titles::find_imdb_id`] has called for one
+/// Cinemeta found), and the title's marks of no IMDB id go ([`Store::clear_no_imdb_id`]). When
+/// `waits` then holds of it, as for a show whose episode numbers no pass has tried to read under
+/// it, the fetch ends there with [`Fetched::WaitsForItsNumbers`], or with [`Fetched::NotBuilt`]
+/// when the id could not be stored, since the numbers are read under the stored id only. Its
+/// request building is tested offline ([`build_acquire_request`]); the engine drive itself is
+/// `acquire.rs`'s.
 #[allow(clippy::too_many_arguments)]
 async fn execute_acquire(
     engine: &AcquisitionEngine,
-    config: &crate::config::Config,
+    store: &Store,
     tmdb: &TmdbClient,
-    tmdb_id: u64,
-    kind: MediaKind,
-    season: Option<u32>,
-    episode: Option<u32>,
+    run: WatchlistRun<'_>,
+    cinemeta_down: &mut bool,
+    (kind, tmdb_id): (MediaKind, u64),
+    episode: Option<(u32, u32)>,
     imdb_hint: Option<String>,
+    waits: impl Fn(&str) -> bool,
 ) -> Fetched {
-    match build_acquire_request(tmdb, tmdb_id, kind, season, episode, imdb_hint).await {
-        Ok(Some(req)) => {
-            let outcome = engine.acquire_under(config, req).await;
-            info!("reconcile: acquire tmdb {} -> {}", tmdb_id, outcome);
-            Fetched::Searched(outcome)
+    let (season, episode) = episode.unzip();
+    let found = imdb_hint.as_deref().is_none_or(|id| id.trim().is_empty());
+    let mut found_at_cinemeta = false;
+    let built = match build_acquire_request(tmdb, tmdb_id, kind, season, episode, imdb_hint).await {
+        Ok(None) if *cinemeta_down => return Fetched::CinemetaNotAsked,
+        Ok(None) => {
+            let name = store
+                .get_title(media_type_of(kind), tmdb_id)
+                .await
+                .map(|record| record.title)
+                .unwrap_or_default();
+            match crate::titles::find_imdb_id(store, run.cinemeta, kind, tmdb_id, &name).await {
+                Ok(Some(id)) => {
+                    found_at_cinemeta = true;
+                    build_acquire_request(tmdb, tmdb_id, kind, season, episode, Some(id)).await
+                }
+                Ok(None) => Ok(None),
+                Err(e) => {
+                    if matches!(e, crate::cinemeta::CinemetaError::Unavailable(_)) {
+                        *cinemeta_down = true;
+                    }
+                    warn!(
+                        "reconcile: Cinemeta could not be asked for the IMDB id of tmdb {}: {}",
+                        tmdb_id, e
+                    );
+                    return Fetched::NotBuilt;
+                }
+            }
         }
-        Ok(None) => Fetched::NoImdbId,
+        built => built,
+    };
+    let req = match built {
+        Ok(Some(req)) => req,
+        Ok(None) => return Fetched::NoImdbId,
         Err(e) => {
             warn!(
                 "reconcile: build_acquire_request for tmdb {} failed: {}",
                 tmdb_id, e
             );
-            Fetched::NotBuilt
+            return Fetched::NotBuilt;
+        }
+    };
+    if found {
+        let stored = if found_at_cinemeta {
+            // `find_imdb_id` has stored it, or said at warn why it could not.
+            store
+                .get_title(media_type_of(kind), tmdb_id)
+                .await
+                .and_then(|record| record.imdb_id)
+                .is_some_and(|id| id == req.imdb_id)
+        } else {
+            match crate::titles::store_imdb_id(store, kind, tmdb_id, &req.imdb_id).await {
+                Ok(_) => true,
+                Err(e) => {
+                    warn!(
+                        "reconcile: the IMDB id {} found for tmdb {} could not be stored: {}",
+                        req.imdb_id, tmdb_id, e
+                    );
+                    false
+                }
+            }
+        };
+        let slot = fetch_slot(tmdb_id, season, episode);
+        if let Err(e) = store.clear_no_imdb_id(slot.clone()).await {
+            warn!(
+                "reconcile: the marks that {slot}'s title has no IMDB id could not be cleared: {e}"
+            );
+        }
+        if waits(&req.imdb_id) {
+            return match stored {
+                true => Fetched::WaitsForItsNumbers,
+                false => Fetched::NotBuilt,
+            };
         }
     }
+    let outcome = engine.acquire_under(run.config, req).await;
+    info!("reconcile: acquire tmdb {} -> {}", tmdb_id, outcome);
+    Fetched::Searched(outcome)
 }
 
 /// What one run of either watchlist job, `reconcile_wanted` or `monitor_episodes`, is given besides
 /// the shared handles.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct WatchlistRun<'a> {
     /// The time of the run (unix secs).
     pub now: u64,
@@ -4612,6 +4758,8 @@ pub struct WatchlistRun<'a> {
     /// The run gate the caller holds for the run: while a switch to another debrid account waits
     /// for it (`RunGate::switch_waiting`), the run stops at its next title.
     pub gate: &'a crate::account_move::RunGate,
+    /// Where a fetch looks for the IMDB id of a title TMDB gives none ([`execute_acquire`]).
+    pub cinemeta: &'a crate::cinemeta::CinemetaClient,
 }
 
 /// The fetch-miss slot of one fetch: the episode's when it names one, else the movie's.
@@ -4853,6 +5001,8 @@ pub async fn reconcile_wanted(
     // delete for nothing: skip them until the next reconcile. A skipped fetch spends no budget.
     let mut busy = BusyProvider::default();
     let mut started = 0usize;
+    // Set once Cinemeta gives no answer: the rest of the run does without it.
+    let mut cinemeta_down = false;
     for op in acquires {
         let ReconcileOp::Acquire {
             tmdb_id,
@@ -4871,14 +5021,31 @@ pub async fn reconcile_wanted(
         if busy.skip() {
             continue;
         }
+        if let Err(e) = films_alone(kind) {
+            warn!("reconcile: {e}; not fetching tmdb {tmdb_id}");
+            continue;
+        }
         let slot = fetch_slot(tmdb_id, season, episode);
         if !pacer.admit(&slot) {
             continue;
         }
+        // A film has no episode numbers to wait for.
         let fetched = execute_acquire(
-            engine, run.config, tmdb, tmdb_id, kind, season, episode, imdb_id,
+            engine,
+            store,
+            tmdb,
+            run,
+            &mut cinemeta_down,
+            (kind, tmdb_id),
+            season.zip(episode),
+            imdb_id,
+            |_| false,
         )
         .await;
+        if fetched.gives_the_unit_back() {
+            pacer.give_back();
+            continue;
+        }
         // No outcome: the request could not be built, so no search started.
         let outcome = fetched.outcome();
         if outcome.is_some() {
@@ -4902,6 +5069,18 @@ pub async fn reconcile_wanted(
         started,
         pacer.deferred()
     );
+}
+
+/// Whether the reconcile run may fetch a title of `kind`: a film, as `plan_reconcile_ops` plans
+/// films alone. Its fetch waits for no episode numbers, so a show there would be searched before
+/// its numbers were read (ruling 20 of the episode numbering design), and is an error instead.
+fn films_alone(kind: MediaKind) -> Result<(), AppError> {
+    match kind {
+        MediaKind::Movie => Ok(()),
+        MediaKind::Series => Err(AppError::Task(
+            "the reconcile run fetches films alone, and a show reached its fetch".into(),
+        )),
+    }
 }
 
 /// Whether a switch to another debrid account waits for the run gate `gate` (decision 2 of the
@@ -5372,7 +5551,9 @@ pub(crate) async fn monitor_episodes(
 ) {
     use crate::wanted::Action;
     use std::collections::HashSet;
-    let WatchlistRun { now, config, gate } = run;
+    let WatchlistRun {
+        now, config, gate, ..
+    } = run;
 
     if store.setup_finished_at().await.is_none() {
         debug!("monitor_episodes: first-start setup is not finished; nothing is fetched");
@@ -5503,6 +5684,8 @@ pub(crate) async fn monitor_episodes(
     let mut busy = BusyProvider::default();
     let mut started = 0usize;
     let mut taken_off = 0usize;
+    // Set once Cinemeta gives no answer: the rest of the run does without it.
+    let mut cinemeta_down = false;
     'shows: for (tmdb_id, _) in shows {
         if switch_waits(gate, "monitor_episodes") {
             break;
@@ -5598,15 +5781,32 @@ pub(crate) async fn monitor_episodes(
             }
             let fetched = execute_acquire(
                 engine,
-                config,
+                store,
                 tmdb,
-                tmdb_id,
-                MediaKind::Series,
-                Some(season),
-                Some(episode),
+                run,
+                &mut cinemeta_down,
+                (MediaKind::Series, tmdb_id),
+                Some((season, episode)),
                 imdb_hint.clone(),
+                |imdb_id| refresher.holds_back(tmdb_id, Some(imdb_id), has_row, now),
             )
             .await;
+            if fetched.gives_the_unit_back() {
+                pacer.give_back();
+            }
+            if matches!(fetched, Fetched::WaitsForItsNumbers) {
+                // As a show held back above: it spends none of the budget, and the reconcile job
+                // is woken to read its numbers now, which wakes this job again once it has.
+                engine
+                    .reconcile_nudge()
+                    .send_modify(|n| *n = n.wrapping_add(1));
+                debug!("monitor_episodes: tmdb {tmdb_id} has an IMDB id now and waits until its episode numbers were read; not fetching it");
+                break;
+            }
+            if matches!(fetched, Fetched::CinemetaNotAsked) {
+                debug!("monitor_episodes: tmdb {tmdb_id} has no IMDB id, and Cinemeta gave no answer earlier in this run; its episodes wait for the next run");
+                break;
+            }
             if fetched.outcome().is_some() {
                 started += 1;
             }
@@ -5970,6 +6170,39 @@ pub(crate) mod test_support {
             )
             .await
             .unwrap();
+    }
+
+    /// A Cinemeta whose search of `kind` for `name` gives `imdb_id` alone, and whose record of
+    /// `imdb_id` names the TMDB id `tmdb_id`, with `videos` when it is a show's. Anything else it
+    /// answers 404, as for a title it does not have.
+    pub(crate) async fn cinemeta_naming(
+        kind: crate::scraper::MediaKind,
+        name: &str,
+        imdb_id: &str,
+        tmdb_id: u64,
+        videos: serde_json::Value,
+    ) -> (
+        crate::cinemeta::CinemetaClient,
+        crate::test_loopback::routes::Server,
+    ) {
+        use crate::test_loopback::routes::{spawn, Reply};
+        let path = match kind {
+            crate::scraper::MediaKind::Movie => "movie",
+            crate::scraper::MediaKind::Series => "series",
+        };
+        let search = serde_json::json!({"metas": [{"id": imdb_id, "name": name}]});
+        let record =
+            serde_json::json!({"meta": {"name": name, "moviedb_id": tmdb_id, "videos": videos}});
+        let search_target = format!("/catalog/{path}/top/search={name}.json");
+        let record_target = format!("/meta/{path}/{imdb_id}.json");
+        let server = spawn(vec![
+            (search_target.as_str(), Reply::json(&search.to_string())),
+            (record_target.as_str(), Reply::json(&record.to_string())),
+        ])
+        .await;
+        let client =
+            crate::cinemeta::CinemetaClient::with_base_urls(&server.base_url, &server.base_url);
+        (client, server)
     }
 
     /// Record that `user` watched each of `episodes` of show `tmdb_id` to the end at `at`.
@@ -7770,7 +8003,14 @@ mod tests {
                 .collect();
 
         assert_eq!(
-            backfill_missing_imdb_ids(&store, &tmdb, &present, || false).await,
+            backfill_missing_imdb_ids(
+                &store,
+                &tmdb,
+                &crate::cinemeta::CinemetaClient::offline().await,
+                &present,
+                || false
+            )
+            .await,
             2
         );
 
@@ -7840,7 +8080,14 @@ mod tests {
             .collect();
 
         assert_eq!(
-            backfill_missing_imdb_ids(&store, &tmdb, &present, || false).await,
+            backfill_missing_imdb_ids(
+                &store,
+                &tmdb,
+                &crate::cinemeta::CinemetaClient::offline().await,
+                &present,
+                || false
+            )
+            .await,
             0
         );
         assert_eq!(
@@ -7894,7 +8141,14 @@ mod tests {
 
         let stop = || !server.requests().is_empty();
         assert_eq!(
-            backfill_missing_imdb_ids(&store, &tmdb, &present, &stop).await,
+            backfill_missing_imdb_ids(
+                &store,
+                &tmdb,
+                &crate::cinemeta::CinemetaClient::offline().await,
+                &present,
+                &stop
+            )
+            .await,
             1
         );
         assert_eq!(server.requests().len(), 1, "one title looked up");
@@ -7955,7 +8209,14 @@ mod tests {
             ["hset".to_string(), "hsingle".to_string()].into();
 
         assert_eq!(
-            backfill_missing_imdb_ids(&store, &tmdb, &present, || false).await,
+            backfill_missing_imdb_ids(
+                &store,
+                &tmdb,
+                &crate::cinemeta::CinemetaClient::offline().await,
+                &present,
+                || false
+            )
+            .await,
             3,
             "two titles of the set, and the single copy"
         );
@@ -8023,7 +8284,14 @@ mod tests {
             .collect();
 
         assert_eq!(
-            backfill_missing_imdb_ids(&store, &tmdb, &present, || false).await,
+            backfill_missing_imdb_ids(
+                &store,
+                &tmdb,
+                &crate::cinemeta::CinemetaClient::offline().await,
+                &present,
+                || false
+            )
+            .await,
             4
         );
 
@@ -8032,6 +8300,193 @@ mod tests {
             let rec = store.get_torrent(hash.into()).await.unwrap();
             assert_eq!(rec.titles[0].imdb_id, "tt0133093", "{hash}");
         }
+    }
+
+    /// Rule 14 of the episode numbering design: when TMDB answers that a title has no IMDB id, the
+    /// daily backfill searches Cinemeta's catalogue by the title's name, here the one its torrent
+    /// records hold, as it has no title record, and stores what it finds in the title's record and
+    /// every record that holds it. A title TMDB does not serve (a 404) is not searched for.
+    #[tokio::test]
+    async fn the_daily_backfill_asks_cinemeta_when_tmdb_has_none() {
+        use crate::test_loopback::routes::{spawn, Reply};
+        let server = spawn(vec![(
+            "/movie/42/external_ids?api_key=k",
+            Reply::json(r#"{"imdb_id":null}"#),
+        )])
+        .await; // tmdb 43 has no route: a 404
+        let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
+        let (cinemeta, cinemeta_server) = super::test_support::cinemeta_naming(
+            MediaKind::Movie,
+            "Film",
+            "tt0000042",
+            42,
+            serde_json::Value::Null,
+        )
+        .await;
+        let store = mirror_test_store();
+        for (hash, tmdb_id) in [("a42", 42), ("b42", 42), ("c43", 43)] {
+            store
+                .put_torrent(
+                    hash.into(),
+                    imdb_backfill_record(tmdb_id, "", OwnedStatus::Verified),
+                )
+                .await
+                .unwrap();
+        }
+        let present: std::collections::HashSet<String> = ["a42", "b42", "c43"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+
+        assert_eq!(
+            backfill_missing_imdb_ids(&store, &tmdb, &cinemeta, &present, || false).await,
+            2
+        );
+
+        for (hash, want) in [("a42", "tt0000042"), ("b42", "tt0000042"), ("c43", "")] {
+            let rec = store.get_torrent(hash.into()).await.unwrap();
+            assert_eq!(rec.titles[0].imdb_id, want, "{hash}");
+        }
+        let record = store.get_title(MediaType::Movie, 42).await.unwrap();
+        assert_eq!(record.imdb_id.as_deref(), Some("tt0000042"));
+        assert_eq!(
+            cinemeta_server.requests(),
+            [
+                "/catalog/movie/top/search=Film.json",
+                "/meta/movie/tt0000042.json"
+            ]
+        );
+    }
+
+    /// Records `a42` and `c43`, present and `Verified`, each holding its film with no IMDB id, and
+    /// a TMDB that answers that neither film has one.
+    async fn two_films_tmdb_gives_no_id(
+        store: &Store,
+    ) -> (
+        TmdbClient,
+        crate::test_loopback::routes::Server,
+        std::collections::HashSet<String>,
+    ) {
+        use crate::test_loopback::routes::{spawn, Reply};
+        let none = || Reply::json(r#"{"imdb_id":null}"#);
+        let server = spawn(vec![
+            ("/movie/42/external_ids?api_key=k", none()),
+            ("/movie/43/external_ids?api_key=k", none()),
+        ])
+        .await;
+        let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
+        for (hash, tmdb_id) in [("a42", 42), ("c43", 43)] {
+            store
+                .put_torrent(
+                    hash.into(),
+                    imdb_backfill_record(tmdb_id, "", OwnedStatus::Verified),
+                )
+                .await
+                .unwrap();
+        }
+        let present = ["a42", "c43"].into_iter().map(String::from).collect();
+        (tmdb, server, present)
+    }
+
+    /// When TMDB has no IMDB id for a held title whose title record holds one, the backfill takes
+    /// the record's, as a fetch would, and asks Cinemeta nothing.
+    #[tokio::test]
+    async fn the_daily_backfill_takes_the_title_records_id_before_asking_cinemeta() {
+        let store = mirror_test_store();
+        let (tmdb, _server, present) = two_films_tmdb_gives_no_id(&store).await;
+        for (tmdb_id, imdb) in [(42, "tt0000042"), (43, "tt0000043")] {
+            let record = super::test_support::title_with_imdb(imdb);
+            store
+                .put_title(MediaType::Movie, tmdb_id, record)
+                .await
+                .unwrap();
+        }
+        let (cinemeta, cinemeta_server) = super::test_support::cinemeta_naming(
+            MediaKind::Movie,
+            "Some Title",
+            "tt0000099",
+            42,
+            serde_json::Value::Null,
+        )
+        .await;
+
+        assert_eq!(
+            backfill_missing_imdb_ids(&store, &tmdb, &cinemeta, &present, || false).await,
+            2
+        );
+
+        for (hash, want) in [("a42", "tt0000042"), ("c43", "tt0000043")] {
+            let rec = store.get_torrent(hash.into()).await.unwrap();
+            assert_eq!(rec.titles[0].imdb_id, want, "{hash}");
+        }
+        assert!(cinemeta_server.requests().is_empty());
+    }
+
+    /// Once Cinemeta gives no answer, the rest of the daily pass does without it: the second film
+    /// is not searched for, and nothing is written.
+    #[tokio::test]
+    async fn the_daily_backfill_asks_cinemeta_once_while_it_gives_no_answer() {
+        use crate::test_loopback::routes::{spawn, Reply};
+        let store = mirror_test_store();
+        let (tmdb, _server, present) = two_films_tmdb_gives_no_id(&store).await;
+        let other = crate::titles::TitleRecord {
+            title: "Other".into(),
+            ..Default::default()
+        };
+        store.put_title(MediaType::Movie, 43, other).await.unwrap();
+        let refused = Reply::status(403);
+        let cinemeta_server = spawn(vec![
+            ("/catalog/movie/top/search=Film.json", refused.clone()),
+            ("/catalog/movie/top/search=Other.json", refused),
+        ])
+        .await;
+        let base = &cinemeta_server.base_url;
+        let cinemeta = crate::cinemeta::CinemetaClient::with_base_urls(base, base);
+
+        assert_eq!(
+            backfill_missing_imdb_ids(&store, &tmdb, &cinemeta, &present, || false).await,
+            0
+        );
+
+        assert_eq!(
+            cinemeta_server.requests(),
+            ["/catalog/movie/top/search=Film.json"]
+        );
+    }
+
+    /// A Cinemeta answer that cannot be read passes over that title alone: the next film is
+    /// still searched for, and its id is written.
+    #[tokio::test]
+    async fn the_daily_backfill_passes_over_a_title_cinemeta_answers_unreadably() {
+        use crate::test_loopback::routes::{spawn, Reply};
+        let store = mirror_test_store();
+        let (tmdb, _server, present) = two_films_tmdb_gives_no_id(&store).await;
+        let other = crate::titles::TitleRecord {
+            title: "Other".into(),
+            ..Default::default()
+        };
+        store.put_title(MediaType::Movie, 43, other).await.unwrap();
+        let found = r#"{"metas": [{"id": "tt0000043"}]}"#;
+        let named = r#"{"meta": {"name": "Other", "moviedb_id": 43}}"#;
+        let cinemeta_server = spawn(vec![
+            ("/catalog/movie/top/search=Film.json", Reply::json("{}")),
+            ("/catalog/movie/top/search=Other.json", Reply::json(found)),
+            ("/meta/movie/tt0000043.json", Reply::json(named)),
+        ])
+        .await;
+        let base = &cinemeta_server.base_url;
+        let cinemeta = crate::cinemeta::CinemetaClient::with_base_urls(base, base);
+
+        assert_eq!(
+            backfill_missing_imdb_ids(&store, &tmdb, &cinemeta, &present, || false).await,
+            1
+        );
+
+        for (hash, want) in [("a42", ""), ("c43", "tt0000043")] {
+            let rec = store.get_torrent(hash.into()).await.unwrap();
+            assert_eq!(rec.titles[0].imdb_id, want, "{hash}");
+        }
+        assert_eq!(cinemeta_server.requests().len(), 3);
     }
 
     #[tokio::test]
@@ -13694,6 +14149,7 @@ mod reconcile_wanted_tests {
                 now: 10_000_000,
                 config: &super::test_support::config_with_delay(0),
                 gate: &crate::account_move::RunGate::default(),
+                cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
             },
         )
         .await;
@@ -13740,6 +14196,7 @@ mod reconcile_wanted_tests {
         let idle = Arc::new(crate::read_activity::ReadActivity::without_startup_grace());
         let config = super::test_support::default_config();
         let gate = crate::account_move::RunGate::default();
+        let cinemeta = crate::cinemeta::CinemetaClient::offline().await;
         let run = |now: u64| {
             reconcile_wanted(
                 &engine,
@@ -13752,6 +14209,7 @@ mod reconcile_wanted_tests {
                     now,
                     config: &config,
                     gate: &gate,
+                    cinemeta: &cinemeta,
                 },
             )
         };
@@ -13814,6 +14272,7 @@ mod reconcile_wanted_tests {
                 now: 1_000 + 604_800,
                 config: &config,
                 gate: &crate::account_move::RunGate::default(),
+                cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
             },
         )
         .await;
@@ -13931,6 +14390,7 @@ mod reconcile_wanted_tests {
             now: 1_000 + 604_800,
             config: &super::test_support::default_config(),
             gate: &crate::account_move::RunGate::default(),
+            cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
         };
         assert_eq!(
             plan_reconcile_ops(
@@ -14025,6 +14485,7 @@ mod reconcile_wanted_tests {
             now: 1_000 + 604_800,
             config: &super::test_support::default_config(),
             gate: &crate::account_move::RunGate::default(),
+            cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
         };
         assert_eq!(
             plan_reconcile_ops(
@@ -14124,6 +14585,7 @@ mod reconcile_wanted_tests {
             now: 1_000 + 604_800,
             config: &super::test_support::default_config(),
             gate: &crate::account_move::RunGate::default(),
+            cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
         };
         assert_eq!(
             plan_reconcile_ops(
@@ -14253,6 +14715,7 @@ mod reconcile_wanted_tests {
             now: 1_000 + 604_800,
             config: &super::test_support::default_config(),
             gate: &crate::account_move::RunGate::default(),
+            cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
         };
         assert_eq!(
             plan_reconcile_ops(
@@ -14336,6 +14799,7 @@ mod reconcile_wanted_tests {
                 now: 1_000 + 604_800,
                 config: &super::test_support::default_config(),
                 gate: &crate::account_move::RunGate::default(),
+                cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
             },
         )
         .await;
@@ -14425,6 +14889,7 @@ mod reconcile_wanted_tests {
                 now: 100,
                 config: &super::test_support::config_with_delay(0),
                 gate: &crate::account_move::RunGate::default(),
+                cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
             },
         )
         .await;
@@ -14448,6 +14913,8 @@ mod reconcile_wanted_tests {
         scraper: Arc<crate::scraper::MockScraper>,
         engine: AcquisitionEngine,
         idle: Arc<crate::read_activity::ReadActivity>,
+        /// A Cinemeta that has nothing, unless a test puts another in its place.
+        cinemeta: crate::cinemeta::CinemetaClient,
     }
 
     impl ReconcileRig {
@@ -14496,6 +14963,7 @@ mod reconcile_wanted_tests {
                 scraper,
                 engine,
                 idle: Arc::new(crate::read_activity::ReadActivity::without_startup_grace()),
+                cinemeta: crate::cinemeta::CinemetaClient::offline().await,
             };
             (rig, server)
         }
@@ -14513,6 +14981,7 @@ mod reconcile_wanted_tests {
                     now,
                     config: &super::test_support::config_with_budget(fetch_budget),
                     gate: &crate::account_move::RunGate::default(),
+                    cinemeta: &self.cinemeta,
                 },
             )
             .await
@@ -14666,6 +15135,191 @@ mod reconcile_wanted_tests {
         assert!(store.all_fetch_misses().await.is_empty());
         rig.run(&store, 1001, 60).await;
         assert_eq!(tmdb.hits("/movie/1/external_ids"), 2);
+    }
+
+    /// Film 1, "Alpha", listed, whose record TMDB gave no IMDB id, and a reconcile rig whose TMDB
+    /// gives it none either.
+    async fn listed_film_without_an_id(
+        store: &Store,
+    ) -> (ReconcileRig, crate::test_loopback::routes::Server) {
+        use crate::test_loopback::routes::Reply;
+        list(store, "u1", MediaType::Movie, 1, EntryOrigin::Ui, 5).await;
+        let alpha = crate::titles::TitleRecord {
+            title: "Alpha".into(),
+            ..Default::default()
+        };
+        store.put_title(MediaType::Movie, 1, alpha).await.unwrap();
+        ReconcileRig::with_routes(
+            store,
+            Arc::new(MockProvider::default()),
+            &[1],
+            vec![(
+                "/movie/1/external_ids?api_key=k".into(),
+                Reply::json(r#"{"imdb_id":null}"#),
+            )],
+        )
+        .await
+    }
+
+    /// Rules 14 and 15 of the episode numbering design, and ruling 20: a film TMDB gives no IMDB
+    /// id, which Cinemeta's catalogue names, is fetched by that id in the same run, and the id is
+    /// stored, so the next run asks neither TMDB nor Cinemeta for it.
+    #[tokio::test]
+    async fn a_found_id_is_stored_and_the_title_is_fetched_in_the_same_run() {
+        let store = mem_store();
+        let (mut rig, tmdb) = listed_film_without_an_id(&store).await;
+        let (cinemeta, server) = super::test_support::cinemeta_naming(
+            MediaKind::Movie,
+            "Alpha",
+            "tt0000011",
+            1,
+            serde_json::Value::Null,
+        )
+        .await;
+        rig.cinemeta = cinemeta;
+
+        rig.run(&store, 1000, 1).await;
+
+        assert_eq!(rig.scraper.asked(), ["tt0000011"]);
+        let record = store.get_title(MediaType::Movie, 1).await.unwrap();
+        assert_eq!(record.imdb_id.as_deref(), Some("tt0000011"));
+        assert_eq!(server.requests().len(), 2, "a search and a record");
+
+        // The search found nothing, so the film is searched again a day on, by the stored id.
+        rig.run(&store, 1000 + 86_400, 1).await;
+        assert_eq!(rig.scraper.asked(), ["tt0000011"; 2]);
+        assert_eq!(tmdb.hits("/movie/1/external_ids"), 1);
+        assert_eq!(server.requests().len(), 2);
+    }
+
+    /// Rule 15: once Cinemeta names the id of a film a run marked as having none, the mark goes,
+    /// and the search that starts and finds nothing leaves an ordinary first miss.
+    #[tokio::test]
+    async fn the_cannot_be_fetched_mark_goes() {
+        use crate::fetch_pacing::FetchMiss;
+        use crate::store::movie_slot;
+        let store = mem_store();
+        let (mut rig, _tmdb) = listed_film_without_an_id(&store).await;
+        store.record_no_imdb_id(movie_slot(1), 1000).await.unwrap();
+        let (cinemeta, _server) = super::test_support::cinemeta_naming(
+            MediaKind::Movie,
+            "Alpha",
+            "tt0000011",
+            1,
+            serde_json::Value::Null,
+        )
+        .await;
+        rig.cinemeta = cinemeta;
+
+        let due = 1000 + 86_400;
+        rig.run(&store, due, 1).await;
+
+        assert_eq!(rig.scraper.asked(), ["tt0000011"]);
+        let misses = store.all_fetch_misses().await;
+        assert_eq!(
+            misses.into_iter().collect::<Vec<_>>(),
+            [(
+                movie_slot(1),
+                FetchMiss {
+                    misses: 1,
+                    last_at: due,
+                    no_imdb_id: false
+                }
+            )]
+        );
+    }
+
+    /// Rule 15: a search of Cinemeta's catalogue, or a read of a record it names, that gets no
+    /// answer ends the film's try as a TMDB failure does. Nothing is recorded or stored, and the
+    /// next run asks again.
+    #[tokio::test]
+    async fn a_cinemeta_failure_records_nothing() {
+        use crate::test_loopback::routes::{spawn, Reply};
+        let search = "/catalog/movie/top/search=Alpha.json";
+        let found = Reply::json(r#"{"metas": [{"id": "tt0000011"}]}"#);
+        let refused = Reply::status(403);
+        for routes in [
+            vec![(search, refused.clone())],
+            vec![
+                (search, found),
+                ("/meta/movie/tt0000011.json", refused.clone()),
+            ],
+        ] {
+            let store = mem_store();
+            let (mut rig, _tmdb) = listed_film_without_an_id(&store).await;
+            let server = spawn(routes).await;
+            rig.cinemeta =
+                crate::cinemeta::CinemetaClient::with_base_urls(&server.base_url, &server.base_url);
+
+            rig.run(&store, 1000, 1).await;
+            assert!(store.all_fetch_misses().await.is_empty());
+            assert_eq!(rig.scraper.call_count(), 0);
+            let record = store.get_title(MediaType::Movie, 1).await.unwrap();
+            assert_eq!(record.imdb_id, None);
+            let asked = server.requests().len();
+
+            rig.run(&store, 1001, 1).await;
+            assert_eq!(server.requests().len(), 2 * asked, "asked again");
+        }
+    }
+
+    /// Once Cinemeta gives no answer, the run asks it nothing more: film 2, which has no IMDB id
+    /// either, is not asked about and gives its unit of the budget back, so the budget of two
+    /// still reaches film 3. Nothing is recorded of films 1 and 2, and the next run asks again.
+    #[tokio::test]
+    async fn a_run_asks_cinemeta_once_while_it_gives_no_answer() {
+        use crate::store::movie_slot;
+        use crate::test_loopback::routes::{spawn, Reply};
+        let store = mem_store();
+        for (id, name, added) in [(1, "Alpha", 5), (2, "Bravo", 6)] {
+            list(&store, "u1", MediaType::Movie, id, EntryOrigin::Ui, added).await;
+            let record = crate::titles::TitleRecord {
+                title: name.into(),
+                ..Default::default()
+            };
+            store.put_title(MediaType::Movie, id, record).await.unwrap();
+        }
+        list(&store, "u1", MediaType::Movie, 3, EntryOrigin::Ui, 7).await;
+        let three = super::test_support::title_with_imdb("tt0000003");
+        store.put_title(MediaType::Movie, 3, three).await.unwrap();
+        let none = || Reply::json(r#"{"imdb_id":null}"#);
+        let (mut rig, _tmdb) = ReconcileRig::with_routes(
+            &store,
+            Arc::new(MockProvider::default()),
+            &[1, 2, 3],
+            vec![
+                ("/movie/1/external_ids?api_key=k".into(), none()),
+                ("/movie/2/external_ids?api_key=k".into(), none()),
+            ],
+        )
+        .await;
+        let refused = Reply::status(403);
+        let server = spawn(vec![
+            ("/catalog/movie/top/search=Alpha.json", refused.clone()),
+            ("/catalog/movie/top/search=Bravo.json", refused),
+        ])
+        .await;
+        rig.cinemeta =
+            crate::cinemeta::CinemetaClient::with_base_urls(&server.base_url, &server.base_url);
+
+        rig.run(&store, 1000, 2).await;
+
+        assert_eq!(server.requests(), ["/catalog/movie/top/search=Alpha.json"]);
+        assert_eq!(rig.scraper.asked(), ["tt0000003"]);
+        let misses = store.all_fetch_misses().await;
+        assert_eq!(misses.keys().collect::<Vec<_>>(), [&movie_slot(3)]);
+
+        rig.run(&store, 1001, 2).await;
+        assert_eq!(server.requests().len(), 2, "the next run asks again");
+    }
+
+    /// The reconcile run's fetch waits for no episode numbers, so a show reaching it is an error
+    /// and is not fetched there; a film is fetched.
+    #[test]
+    fn the_reconcile_run_fetches_films_alone() {
+        assert!(super::films_alone(MediaKind::Movie).is_ok());
+        let refused = super::films_alone(MediaKind::Series).unwrap_err();
+        assert!(refused.to_string().contains("films alone"), "{refused}");
     }
 
     /// While another title's leaving row cannot be read, the reconcile job fetches nothing: its
@@ -14987,6 +15641,7 @@ mod reconcile_wanted_tests {
                     now: 1000,
                     config: &super::test_support::default_config(),
                     gate: &crate::account_move::RunGate::default(),
+                    cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
                 },
             )
             .await;
@@ -15067,6 +15722,7 @@ mod reconcile_wanted_tests {
                 now: 1000,
                 config: &config,
                 gate: &crate::account_move::RunGate::default(),
+                cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
             },
         )
         .await;
@@ -15096,6 +15752,7 @@ mod reconcile_wanted_tests {
             now: 10_000_000,
             config: &super::test_support::default_config(),
             gate: &crate::account_move::RunGate::default(),
+            cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
         };
         reconcile_wanted(
             engine,
@@ -15119,6 +15776,7 @@ mod reconcile_wanted_tests {
                 now: run.now,
                 config: &super::test_support::default_config(),
                 gate: &crate::account_move::RunGate::default(),
+                cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
             },
         )
         .await;
@@ -15258,6 +15916,7 @@ mod reconcile_wanted_tests {
             now: 10_000_000,
             config: &super::test_support::default_config(),
             gate: &crate::account_move::RunGate::default(),
+            cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
         };
         reconcile_wanted(
             &engine,
@@ -15284,6 +15943,7 @@ mod reconcile_wanted_tests {
                 now: run.now,
                 config: &super::test_support::default_config(),
                 gate: &crate::account_move::RunGate::default(),
+                cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
             },
         )
         .await;
@@ -15775,6 +16435,7 @@ mod monitor_episodes_tests {
                 now: 100,
                 config: &super::test_support::default_config(),
                 gate: &crate::account_move::RunGate::default(),
+                cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
             },
         )
         .await;
@@ -15918,8 +16579,9 @@ mod monitor_episodes_tests {
 
     /// Show 80 has no `numbering` row and the refresher has not tried it, so it is planned and not
     /// searched for: it takes nothing of the budget of one search, which goes to the show after it,
-    /// and no miss is written. Show 81 has a row, and show 82 no IMDb id DMM has stored, so nothing
-    /// is waited for.
+    /// and no miss is written. Show 81 has a row, so nothing is waited for. Show 82 has no IMDb id
+    /// DMM has stored: its fetch takes TMDB's, stores it, and waits for its numbers as show 80 does
+    /// (ruling 20).
     #[tokio::test]
     async fn the_monitor_holds_a_show_back_until_its_numbers_were_tried() {
         use crate::provider::MockProvider;
@@ -15953,21 +16615,29 @@ mod monitor_episodes_tests {
         rig.run_with(&store, 100, 1, &refresher).await;
         assert_eq!(rig.scraper.asked(), ["tt0000081"]);
         rig.run_with(&store, 200, 60, &refresher).await;
-        assert_eq!(
-            rig.scraper.asked(),
-            ["tt0000081", "tt0000081", "tt0000082", "tt0000082"]
-        );
+        assert_eq!(rig.scraper.asked(), ["tt0000081"; 2]);
         let misses = store.all_fetch_misses().await;
-        assert!(!misses.keys().any(|slot| slot.contains("80")), "{misses:?}");
+        assert!(
+            !misses
+                .keys()
+                .any(|slot| slot.contains("80") || slot.contains("82")),
+            "{misses:?}"
+        );
         assert_eq!(
             store.all_episode_plans().await.get(&80),
             Some(&episode_plan(&[(1, 1), (1, 2)], 200))
         );
+        let found = store.get_title(MediaType::Show, 82).await.unwrap();
+        assert_eq!(found.imdb_id.as_deref(), Some("tt0000082"));
 
-        // A refresher that has tried it: the show is fetched, and nothing had pushed it back.
+        // A refresher that has tried them: both shows are fetched, and nothing had pushed them
+        // back.
         let tried = crate::renumber::Refresher::put_off_for_good();
         rig.run_with(&store, 201, 60, &tried).await;
-        assert_eq!(rig.scraper.asked()[4..], ["tt0000080"; 2]);
+        assert_eq!(
+            rig.scraper.asked()[2..],
+            ["tt0000080", "tt0000080", "tt0000082", "tt0000082"]
+        );
     }
 
     /// Decision 11: when the turned-away releases cannot be read, the monitor plans no fetch and
@@ -16204,6 +16874,7 @@ mod monitor_episodes_tests {
         .await;
         let config = super::test_support::default_config();
         let gate = Arc::new(crate::account_move::RunGate::default());
+        let cinemeta = crate::cinemeta::CinemetaClient::offline().await;
         let assumed = AssumedCoverage::default();
         let refresher = crate::renumber::Refresher::put_off_for_good();
         let run = gate.run().await;
@@ -16218,6 +16889,7 @@ mod monitor_episodes_tests {
                 now: 100,
                 config: &config,
                 gate: &gate,
+                cinemeta: &cinemeta,
             },
         );
         let mut waiting = None;
@@ -16403,6 +17075,7 @@ mod monitor_episodes_tests {
                 now: 100,
                 config: &super::test_support::default_config(),
                 gate: &crate::account_move::RunGate::default(),
+                cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
             },
         )
         .await;
@@ -16483,6 +17156,7 @@ mod monitor_episodes_tests {
         let assumed = AssumedCoverage::default();
         let config = super::test_support::default_config();
         let gate = crate::account_move::RunGate::default();
+        let cinemeta = crate::cinemeta::CinemetaClient::offline().await;
         let refresher = crate::renumber::Refresher::put_off_for_good();
         let run = || {
             monitor_episodes(
@@ -16496,6 +17170,7 @@ mod monitor_episodes_tests {
                     now: 100,
                     config: &config,
                     gate: &gate,
+                    cinemeta: &cinemeta,
                 },
             )
         };
@@ -16591,6 +17266,7 @@ mod monitor_episodes_tests {
                 now: 100,
                 config: &super::test_support::default_config(),
                 gate: &crate::account_move::RunGate::default(),
+                cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
             },
         )
         .await;
@@ -16692,6 +17368,7 @@ mod monitor_episodes_tests {
         .await;
         let config = super::test_support::default_config();
         let gate = Arc::new(crate::account_move::RunGate::default());
+        let cinemeta = crate::cinemeta::CinemetaClient::offline().await;
         let assumed = AssumedCoverage::default();
         let refresher = crate::renumber::Refresher::put_off_for_good();
         let run = gate.run().await;
@@ -16706,6 +17383,7 @@ mod monitor_episodes_tests {
                 now: 100,
                 config: &config,
                 gate: &gate,
+                cinemeta: &cinemeta,
             },
         );
         let mut waiting = None;
@@ -16748,6 +17426,8 @@ mod monitor_episodes_tests {
         provider: Arc<dyn DebridProvider>,
         scraper: Arc<crate::scraper::MockScraper>,
         engine: AcquisitionEngine,
+        /// A Cinemeta that has nothing, unless a test puts another in its place.
+        cinemeta: crate::cinemeta::CinemetaClient,
     }
 
     impl MonitorRig {
@@ -16784,6 +17464,7 @@ mod monitor_episodes_tests {
                 provider,
                 scraper,
                 engine,
+                cinemeta: crate::cinemeta::CinemetaClient::offline().await,
             }
         }
 
@@ -16811,6 +17492,7 @@ mod monitor_episodes_tests {
                     now,
                     config: &super::test_support::config_with_budget(fetch_budget),
                     gate: &crate::account_move::RunGate::default(),
+                    cinemeta: &self.cinemeta,
                 },
             )
             .await
@@ -16884,6 +17566,7 @@ mod monitor_episodes_tests {
                 now: NOW,
                 config: &config,
                 gate: &crate::account_move::RunGate::default(),
+                cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
             },
         )
         .await;
@@ -17464,6 +18147,86 @@ mod monitor_episodes_tests {
         assert!(store.all_fetch_misses().await.is_empty());
     }
 
+    /// Ruling 20: a show whose IMDB id a fetch finds, here through Cinemeta, would be searched by
+    /// TMDB's numbers if it were fetched at once, so the id is stored and the show waits for its
+    /// numbers to be read, as a show held back before its fetch does: it spends none of the
+    /// budget, which goes to show 91, records no miss, loses its mark, and wakes the reconcile
+    /// job, whose refresher reads it.
+    #[tokio::test]
+    async fn a_show_whose_id_is_found_waits_for_its_numbers_and_spends_no_budget() {
+        use crate::provider::MockProvider;
+        use crate::store::episode_slot;
+        let store = Store::in_memory();
+        super::test_support::list(&store, "u1", MediaType::Show, 90, EntryOrigin::Ui, 5).await;
+        super::test_support::list(&store, "u1", MediaType::Show, 91, EntryOrigin::Setup, 10).await;
+        let ninety = crate::titles::TitleRecord {
+            title: "Ninety".into(),
+            ..Default::default()
+        };
+        store.put_title(MediaType::Show, 90, ninety).await.unwrap();
+        store
+            .record_no_imdb_id(episode_slot(90, 1, 1), NOW)
+            .await
+            .unwrap();
+        store
+            .put_title(
+                MediaType::Show,
+                91,
+                super::test_support::title_with_imdb("tt0000091"),
+            )
+            .await
+            .unwrap();
+        let read = crate::numbering::NumberingRow {
+            imdb_id: "tt0000091".into(),
+            fetched_at: NOW,
+            read: None,
+            in_force: None,
+            problem: None,
+        };
+        store.put_numbering(91, read).await.unwrap();
+        let mut routes = show_routes(90, &[1]);
+        routes.extend(show_routes(91, &[1]));
+        routes.push((
+            "/tv/90/external_ids?api_key=k".into(),
+            Reply::json(r#"{"imdb_id":null}"#),
+        ));
+        let mut rig =
+            MonitorRig::new(&store, Arc::new(MockProvider::default()), routes, vec![]).await;
+        let (cinemeta, server) = super::test_support::cinemeta_naming(
+            MediaKind::Series,
+            "Ninety",
+            "tt0000090",
+            90,
+            serde_json::json!([]),
+        )
+        .await;
+        rig.cinemeta = cinemeta;
+        let refresher = crate::renumber::Refresher::default();
+        let woken = rig.engine.reconcile_nudge().subscribe();
+
+        // A day on, when the mark is due.
+        let due = NOW + 86_400;
+        rig.run_with(&store, due, 1, &refresher).await;
+
+        assert_eq!(rig.scraper.asked(), ["tt0000091"]);
+        let record = store.get_title(MediaType::Show, 90).await.unwrap();
+        assert_eq!(record.imdb_id.as_deref(), Some("tt0000090"));
+        let misses = store.all_fetch_misses().await;
+        assert_eq!(
+            misses.keys().collect::<Vec<_>>(),
+            [&episode_slot(91, 1, 1)],
+            "{misses:?}"
+        );
+        assert!(woken.has_changed().unwrap(), "the jobs were woken");
+        assert_eq!(server.requests().len(), 2);
+
+        // Until a pass of the refresher has tried it, the next run leaves it, by its stored id.
+        rig.run_with(&store, due + 1, 1, &refresher).await;
+        assert_eq!(rig.scraper.asked(), ["tt0000091"; 2]);
+        assert_eq!(rig.server.hits("/tv/90/external_ids"), 1);
+        assert_eq!(server.requests().len(), 2);
+    }
+
     /// An entry made for a re-watch counts only the watch marks from its `counts_from` on: marks
     /// at 100 against `counts_from` 200 leave the entry on the list, and marks at 300 take it off.
     #[tokio::test]
@@ -17740,6 +18503,7 @@ mod monitor_episodes_tests {
                 now,
                 config: &super::test_support::default_config(),
                 gate: &crate::account_move::RunGate::default(),
+                cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
             },
         )
         .await;
@@ -25120,6 +25884,7 @@ mod scan_tick_tests {
             now: crate::now_unix_secs(),
             config: &super::test_support::default_config(),
             gate: &crate::account_move::RunGate::default(),
+            cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
         };
         reconcile_wanted(
             &engine,

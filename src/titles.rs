@@ -1,10 +1,12 @@
 //! The details of a title the UI shows, cached from TMDB.
 
+use crate::cinemeta::{CinemetaClient, CinemetaError};
+use crate::scraper::MediaKind;
 use crate::store::Store;
 use crate::tmdb_client::TmdbClient;
 use crate::vfs::MediaType;
 use std::time::Duration;
-use tracing::debug;
+use tracing::{debug, info, warn};
 
 /// A cached record younger than this is served without asking TMDB again.
 pub const TITLE_MAX_AGE_SECS: u64 = 7 * 86_400;
@@ -279,6 +281,97 @@ pub async fn name_unnamed_titles(
     // The naming pass holds no run gate, so nothing cuts it short.
     let skip = |rec: Option<&TitleRecord>| rec.is_some_and(|r| !r.title.trim().is_empty());
     fetch_where(store, tmdb, titles, now, skip, || false).await
+}
+
+/// How many of a search's results have their records read for [`find_imdb_id`]: a search answers
+/// with no TMDB ids, so each candidate costs one request.
+const SEARCH_RESULTS_READ: usize = 3;
+
+/// The IMDB id of the title `kind` `tmdb_id`, named `name`, when TMDB gives it none: Cinemeta's
+/// catalogue is searched by the name, and the records of its first three results are read in
+/// order, a record that cannot be read counting as one that names another title. The id is taken
+/// only from a record that names `tmdb_id` as its TMDB id, and is then stored ([`store_imdb_id`]).
+/// `Ok(None)` when no such record is among them, when the search finds nothing, and, without a
+/// request, for a title with no name; nothing is stored then, so the next try asks again. An error
+/// is Cinemeta's (a search that gets no answer or cannot be read, or a record read that gets no
+/// answer), and nothing is stored either. Two jobs call it: a fetch
+/// that finds no id (`tasks::execute_acquire`) and the daily backfill
+/// (`tasks::backfill_missing_imdb_ids`); the pages read only what is stored.
+pub(crate) async fn find_imdb_id(
+    store: &Store,
+    cinemeta: &CinemetaClient,
+    kind: MediaKind,
+    tmdb_id: u64,
+    name: &str,
+) -> Result<Option<String>, CinemetaError> {
+    Ok(find_and_store_imdb_id(store, cinemeta, kind, tmdb_id, name)
+        .await?
+        .map(|(imdb_id, _)| imdb_id))
+}
+
+/// [`find_imdb_id`], with how many torrent records the id found was written to.
+pub(crate) async fn find_and_store_imdb_id(
+    store: &Store,
+    cinemeta: &CinemetaClient,
+    kind: MediaKind,
+    tmdb_id: u64,
+    name: &str,
+) -> Result<Option<(String, usize)>, CinemetaError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Ok(None);
+    }
+    let results = cinemeta.search(kind, name).await?;
+    for imdb_id in results.into_iter().take(SEARCH_RESULTS_READ) {
+        // A record that cannot be read names no title: the next result's is read.
+        let named = match cinemeta.tmdb_id(kind, &imdb_id).await {
+            Err(CinemetaError::Undecodable) => {
+                debug!("titles: Cinemeta's record of {imdb_id} could not be read; reading the next result's");
+                None
+            }
+            named => named?,
+        };
+        if named != Some(tmdb_id) {
+            continue;
+        }
+        info!("titles: Cinemeta gives {imdb_id} as the IMDB id of TMDB id {tmdb_id}, which TMDB gives none");
+        let filled = match store_imdb_id(store, kind, tmdb_id, &imdb_id).await {
+            Ok(filled) => filled,
+            Err(e) => {
+                warn!("titles: the IMDB id {imdb_id} found for TMDB id {tmdb_id} could not be stored: {e}");
+                0
+            }
+        };
+        return Ok(Some((imdb_id, filled)));
+    }
+    debug!("titles: no record among Cinemeta's results for {name:?} names TMDB id {tmdb_id}");
+    Ok(None)
+}
+
+/// Store `imdb_id`, an IMDB id found for the title `kind` `tmdb_id` that TMDB's record of it does
+/// not give, as one TMDB gave would be: in the title's record when it holds none
+/// ([`Store::fill_title_record_imdb_id`]) and in every torrent record that holds the title with
+/// none ([`Store::set_title_imdb_id_if_empty`]). Returns how many torrent records it wrote, or the
+/// error of a write that failed. `Ok` means the title's record holds the id, so the episode
+/// numbers of a show are read under it (`renumber::Refresher`).
+pub(crate) async fn store_imdb_id(
+    store: &Store,
+    kind: MediaKind,
+    tmdb_id: u64,
+    imdb_id: &str,
+) -> Result<usize, crate::error::AppError> {
+    let media_type = crate::tasks::media_type_of(kind);
+    if !store
+        .fill_title_record_imdb_id(media_type, tmdb_id, imdb_id.to_string())
+        .await?
+    {
+        return Err(crate::error::AppError::Task(format!(
+            "the title record of TMDB id {tmdb_id} holds another IMDB id, or cannot be read"
+        )));
+    }
+    store
+        .set_title_imdb_id_if_empty(kind, tmdb_id, imdb_id.to_string())
+        .await
 }
 
 /// Fetch the record of each of `titles` for which `skip` does not hold of its stored record (`None`
@@ -905,6 +998,191 @@ mod tests {
         assert_eq!(
             store.get_title(MediaType::Movie, 1).await.unwrap().title,
             "One"
+        );
+    }
+
+    /// A result whose record cannot be read names no title: the search goes on to the next
+    /// result, whose record names film 42.
+    #[tokio::test]
+    async fn a_record_that_cannot_be_read_is_passed_over() {
+        let search = r#"{"metas": [{"id": "tt0000001"}, {"id": "tt0000002"}]}"#;
+        let named = r#"{"meta": {"name": "Alpha", "moviedb_id": 42}}"#;
+        let server = spawn(vec![
+            ("/catalog/movie/top/search=Alpha.json", Reply::json(search)),
+            (
+                "/meta/movie/tt0000001.json",
+                Reply::json(r#"{"nometa": 1}"#),
+            ),
+            ("/meta/movie/tt0000002.json", Reply::json(named)),
+        ])
+        .await;
+        let cinemeta = CinemetaClient::with_base_urls(&server.base_url, &server.base_url);
+        let store = Store::in_memory();
+
+        let found = find_imdb_id(&store, &cinemeta, MediaKind::Movie, 42, "Alpha").await;
+
+        assert_eq!(found, Ok(Some("tt0000002".to_string())));
+        let record = store.get_title(MediaType::Movie, 42).await.unwrap();
+        assert_eq!(record.imdb_id.as_deref(), Some("tt0000002"));
+    }
+
+    /// A Cinemeta whose search for the film "Alpha" gives `ids`, in that order, and whose record of
+    /// each id `tt000000<n>` names the TMDB id `records[n]`.
+    async fn cinemeta_finding(
+        ids: &[&str],
+        records: &[(&str, u64)],
+    ) -> (CinemetaClient, crate::test_loopback::routes::Server) {
+        let metas: Vec<serde_json::Value> =
+            ids.iter().map(|id| serde_json::json!({"id": id})).collect();
+        let search = serde_json::json!({ "metas": metas }).to_string();
+        let mut routes = vec![(
+            "/catalog/movie/top/search=Alpha.json".to_string(),
+            Reply::json(&search),
+        )];
+        for (id, tmdb_id) in records {
+            let record = serde_json::json!({"meta": {"name": "Alpha", "moviedb_id": tmdb_id}});
+            routes.push((
+                format!("/meta/movie/{id}.json"),
+                Reply::json(&record.to_string()),
+            ));
+        }
+        let server = spawn(
+            routes
+                .iter()
+                .map(|(target, reply)| (target.as_str(), reply.clone()))
+                .collect(),
+        )
+        .await;
+        let client = CinemetaClient::with_base_urls(&server.base_url, &server.base_url);
+        (client, server)
+    }
+
+    /// A torrent record holding the film 42 with no IMDB id.
+    async fn hold_film_42(store: &Store) {
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        let held = crate::torrents::HeldTitle {
+            imdb_id: String::new(),
+            ..film(42, "Alpha", "2010")
+        };
+        let record = added_directly(vec![held], vec![film_file("Alpha.mkv", 100, 42)]);
+        store.put_torrent("h42".into(), record).await.unwrap();
+    }
+
+    /// Rule 14 of the episode numbering design: the id is taken from the first record that names
+    /// this title's TMDB id, not from the first result, and it is stored in the title's record and
+    /// in the torrent records that hold the title with none. A search whose records name other
+    /// titles only gives none and stores nothing.
+    #[tokio::test]
+    async fn an_id_is_taken_only_from_a_record_naming_this_title() {
+        let (cinemeta, server) = cinemeta_finding(
+            &["tt0000001", "tt0000002"],
+            &[("tt0000001", 999), ("tt0000002", 42)],
+        )
+        .await;
+        let store = Store::in_memory();
+        let alpha = TitleRecord {
+            title: "Alpha".into(),
+            ..Default::default()
+        };
+        store
+            .put_title(MediaType::Movie, 42, alpha.clone())
+            .await
+            .unwrap();
+        store
+            .put_title(MediaType::Movie, 43, alpha.clone())
+            .await
+            .unwrap();
+        hold_film_42(&store).await;
+
+        let found = find_imdb_id(&store, &cinemeta, MediaKind::Movie, 42, "Alpha").await;
+
+        assert_eq!(found, Ok(Some("tt0000002".to_string())));
+        let record = store.get_title(MediaType::Movie, 42).await.unwrap();
+        assert_eq!(
+            (record.title.as_str(), record.imdb_id.as_deref()),
+            ("Alpha", Some("tt0000002"))
+        );
+        let torrent = store.get_torrent("h42".into()).await.unwrap();
+        assert_eq!(torrent.titles[0].imdb_id, "tt0000002");
+
+        let before = server.requests().len();
+        let found = find_imdb_id(&store, &cinemeta, MediaKind::Movie, 43, "Alpha").await;
+        assert_eq!(found, Ok(None));
+        assert_eq!(
+            server.requests().len(),
+            before + 3,
+            "a search and two records"
+        );
+        assert_eq!(store.get_title(MediaType::Movie, 43).await, Some(alpha));
+    }
+
+    /// Only the records of the first three results are read, so a title the fourth names is not
+    /// found. A title with no name is not searched for.
+    #[tokio::test]
+    async fn no_more_than_three_records_are_read() {
+        let ids = ["tt0000001", "tt0000002", "tt0000003", "tt0000004"];
+        let records = [
+            ("tt0000001", 1),
+            ("tt0000002", 2),
+            ("tt0000003", 3),
+            ("tt0000004", 42),
+        ];
+        let (cinemeta, server) = cinemeta_finding(&ids, &records).await;
+        let store = Store::in_memory();
+
+        let found = find_imdb_id(&store, &cinemeta, MediaKind::Movie, 42, "Alpha").await;
+
+        assert_eq!(found, Ok(None));
+        assert_eq!(
+            server.requests(),
+            [
+                "/catalog/movie/top/search=Alpha.json",
+                "/meta/movie/tt0000001.json",
+                "/meta/movie/tt0000002.json",
+                "/meta/movie/tt0000003.json",
+            ]
+        );
+        assert_eq!(store.get_title(MediaType::Movie, 42).await, None);
+
+        for nameless in ["", "  "] {
+            let found = find_imdb_id(&store, &cinemeta, MediaKind::Movie, 42, nameless).await;
+            assert_eq!(found, Ok(None));
+        }
+        assert_eq!(server.requests().len(), 4, "nothing more was asked");
+    }
+
+    /// Rule 15 of the episode numbering design: an id found so is kept as one TMDB gave would be,
+    /// so a refresh of the record from TMDB, which still gives none, keeps it.
+    #[tokio::test]
+    async fn the_found_id_survives_a_title_refresh() {
+        let (cinemeta, _cinemeta_server) =
+            cinemeta_finding(&["tt0000002"], &[("tt0000002", 42)]).await;
+        let tmdb_server = spawn(vec![(
+            "/movie/42?api_key=k&append_to_response=external_ids%2Cvideos",
+            Reply::json(r#"{"title":"Alpha","external_ids":{"imdb_id":null}}"#),
+        )])
+        .await;
+        let tmdb = TmdbClient::with_base_url("k".into(), tmdb_server.base_url.clone()).unwrap();
+        let store = Store::in_memory();
+        let alpha = TitleRecord {
+            title: "Alpha".into(),
+            fetched_at: 0,
+            ..Default::default()
+        };
+        store.put_title(MediaType::Movie, 42, alpha).await.unwrap();
+
+        let found = find_imdb_id(&store, &cinemeta, MediaKind::Movie, 42, "Alpha").await;
+        assert_eq!(found, Ok(Some("tt0000002".to_string())));
+        let titles = [(MediaType::Movie, 42)];
+        assert_eq!(
+            refresh_titles(&store, &tmdb, &titles, 1_000_000, || false).await,
+            1
+        );
+
+        let record = store.get_title(MediaType::Movie, 42).await.unwrap();
+        assert_eq!(
+            (record.fetched_at, record.imdb_id.as_deref()),
+            (1_000_000, Some("tt0000002"))
         );
     }
 

@@ -28,4 +28,5 @@ A search that did not run changes nothing.
 The first mark of a title is logged at info, in DMM's words, with the slot and the days until TMDB is asked again; a later one at debug.
 `settle` and `settle_no_imdb_id` keep the pacer's copy of the records and of each title's marks in step with the store, so a slot that missed is refused if the same run asks again, and a title whose marks a search ended is admitted again in the same run.
 A failed store write is logged at warn with the slot and does not stop the job.
+`give_back` returns the unit `admit` spent on a fetch that started no search and records nothing: the monitor's fetch of a show whose IMDB id it found and whose numbers are not read yet, and either job's fetch of a title that would have asked Cinemeta after it gave no answer earlier in the run (`tasks.md`).
 `tasks::reconcile_wanted` and `tasks::monitor_episodes` each load one pacer per run (see `tasks.md`).

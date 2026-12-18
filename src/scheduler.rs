@@ -597,6 +597,7 @@ async fn reconcile_run(app: &AppState, refresher: &Refresher, namer: &TitleNamer
             now,
             config: &config,
             gate: &app.run_gate,
+            cinemeta: &app.cinemeta,
         },
     )
     .await;
@@ -812,6 +813,7 @@ async fn episode_job(
             now: crate::now_unix_secs(),
             config: &config,
             gate: &app.run_gate,
+            cinemeta: &app.cinemeta,
         },
     )
     .await;
@@ -2832,6 +2834,79 @@ mod tests {
         episode_job(&app, &assumed, &refresher).await;
         let of_the_show = |s, e| ("tt0000009".to_string(), Some(s), Some(e));
         assert_eq!(scraper.finds()[1..], [of_the_show(1, 1), of_the_show(2, 1)]);
+    }
+
+    /// Ruling 20: a show whose IMDB id neither its record nor TMDB gives, and Cinemeta's catalogue
+    /// names, is stored by the episode monitor's fetch, which then leaves it and wakes the jobs.
+    /// The reconcile run reads its numbers under the id, and the monitor asks by the search's
+    /// numbers: here the search has TMDB's S01E02 as its S02E01.
+    #[tokio::test]
+    async fn a_show_whose_id_is_found_is_searched_for_by_the_searchs_number_after_its_first_read() {
+        use crate::test_loopback::routes::{spawn, Reply};
+        use crate::vfs::MediaType;
+        let video = |s, e, id| serde_json::json!({"season": s, "episode": e, "moviedb_id": id});
+        let videos = serde_json::json!([video(1, 1, 101), video(2, 1, 102)]);
+        let (mut app, scraper, _servers) = app_with_a_new_show(Reply::status(404)).await;
+        let (cinemeta, cinemeta_server) = crate::tasks::test_support::cinemeta_naming(
+            crate::scraper::MediaKind::Series,
+            "Nine",
+            "tt0000009",
+            9,
+            videos,
+        )
+        .await;
+        app.cinemeta = Arc::new(cinemeta);
+        let nine = crate::titles::TitleRecord {
+            title: "Nine".into(),
+            ..Default::default()
+        };
+        app.store.put_title(MediaType::Show, 9, nine).await.unwrap();
+        let show =
+            Reply::json(r#"{"name":"Nine","seasons":[{"season_number":1,"episode_count":2}]}"#);
+        let season = Reply::json(
+            r#"{"episodes":[{"id":101,"episode_number":1,"air_date":"2020-01-01"},{"id":102,"episode_number":2,"air_date":"2020-01-08"}]}"#,
+        );
+        let tmdb = spawn(vec![
+            ("/tv/9?api_key=k", show),
+            ("/tv/9/season/1?api_key=k", season),
+            (
+                "/tv/9/external_ids?api_key=k",
+                Reply::json(r#"{"imdb_id":null}"#),
+            ),
+            (
+                "/movie/10?api_key=k",
+                Reply::json(r#"{"title":"Ten","release_date":"2001-02-03"}"#),
+            ),
+        ])
+        .await;
+        app.tmdb_client = Arc::new(
+            crate::tmdb_client::TmdbClient::with_base_url("k".into(), tmdb.base_url.clone())
+                .unwrap(),
+        );
+        let refresher = Refresher::default();
+        let assumed = crate::tasks::AssumedCoverage::default();
+        let woken = app.reconcile_nudge.subscribe();
+
+        episode_job(&app, &assumed, &refresher).await;
+        assert!(scraper.finds().is_empty(), "{:?}", scraper.finds());
+        assert!(woken.has_changed().unwrap(), "the jobs were woken");
+        let record = app.store.get_title(MediaType::Show, 9).await.unwrap();
+        assert_eq!(record.imdb_id.as_deref(), Some("tt0000009"));
+
+        assert!(
+            reconcile_with(&app, &refresher).await,
+            "the read woke the jobs"
+        );
+        assert_eq!(scraper.finds(), [("tt0000010".into(), None, None)]);
+        assert!(app.store.numberings().of(9).is_some(), "read and in force");
+
+        episode_job(&app, &assumed, &refresher).await;
+        let of_the_show = |s, e| ("tt0000009".to_string(), Some(s), Some(e));
+        assert_eq!(scraper.finds()[1..], [of_the_show(1, 1), of_the_show(2, 1)]);
+        assert_eq!(
+            cinemeta_server.hits("/catalog/series/top/search=Nine.json"),
+            1
+        );
     }
 
     /// A show's new numbers are not searched by until they are in force, so the episode monitor

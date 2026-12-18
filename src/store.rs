@@ -5681,6 +5681,54 @@ impl Store {
         self.put_json(TITLES_TABLE, key, &rec, "title").await
     }
 
+    /// Give the record of the title `media_type` `tmdb_id` the IMDB id `imdb_id` when it holds
+    /// none, or a record holding only that id when the title has none, in one write transaction,
+    /// so that a fetch of the record from TMDB going on meanwhile cannot drop it. A record that
+    /// holds another id keeps it, and a row that does not decode is left as it is. Returns
+    /// whether the title's record holds `imdb_id` afterwards.
+    pub async fn fill_title_record_imdb_id(
+        &self,
+        media_type: crate::vfs::MediaType,
+        tmdb_id: u64,
+        imdb_id: String,
+    ) -> Result<bool, AppError> {
+        let key = title_key(&media_type, tmdb_id);
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<bool, AppError> {
+            let txn = db.begin_write().map_err(db_err)?;
+            let holds = {
+                let mut table = txn.open_table(TITLES_TABLE).map_err(db_err)?;
+                let stored: Option<Vec<u8>> = table
+                    .get(key.as_str())
+                    .map_err(db_err)?
+                    .map(|guard| guard.value().to_vec());
+                let record = match stored {
+                    None => Some(TitleRecord::default()),
+                    Some(raw) => serde_json::from_slice::<TitleRecord>(&raw).ok(),
+                };
+                match record {
+                    Some(mut record) => match record.imdb_id.as_deref().map(str::trim) {
+                        Some(id) if id == imdb_id => true,
+                        Some(id) if !id.is_empty() => false,
+                        _ => {
+                            record.imdb_id = Some(imdb_id);
+                            let bytes = serde_json::to_vec(&record).map_err(json_err)?;
+                            table
+                                .insert(key.as_str(), bytes.as_slice())
+                                .map_err(db_err)?;
+                            true
+                        }
+                    },
+                    None => false,
+                }
+            };
+            txn.commit().map_err(db_err)?;
+            Ok(holds)
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
     /// Write each record as its title's record only while the title has none, all in one write
     /// transaction, and say how many it wrote. A record that exists, even one written a moment ago
     /// by a refresh, is left as it is, and a title named twice gets its first record. The search
@@ -9638,6 +9686,66 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    /// `fill_title_record_imdb_id` gives a title record with no IMDB id, or a blank one, the id,
+    /// and makes a record holding only the id for a title with none. A record that holds another
+    /// id keeps it, and one that does not decode is left as it is; each says the record does not
+    /// hold the id. A second call finds the id there.
+    #[tokio::test]
+    async fn fill_title_record_imdb_id_fills_an_empty_or_missing_record_only() {
+        use crate::vfs::MediaType;
+        let store = Store::in_memory();
+        let named = |imdb_id: Option<&str>| TitleRecord {
+            title: "Alpha".into(),
+            imdb_id: imdb_id.map(String::from),
+            ..Default::default()
+        };
+        store
+            .put_title(MediaType::Movie, 1, named(None))
+            .await
+            .unwrap();
+        store
+            .put_title(MediaType::Movie, 2, named(Some(" ")))
+            .await
+            .unwrap();
+        store
+            .put_title(MediaType::Movie, 3, named(Some("tt0000003")))
+            .await
+            .unwrap();
+        store.put_raw_row("titles", &title_key(&MediaType::Movie, 4), b"not a record");
+        let fill =
+            |id: u64| store.fill_title_record_imdb_id(MediaType::Movie, id, "tt0000099".into());
+
+        for (id, holds) in [(1, true), (2, true), (3, false), (4, false), (5, true)] {
+            assert_eq!(fill(id).await.unwrap(), holds, "{id}");
+        }
+        let imdb_id = |id: u64| {
+            let store = store.clone();
+            async move {
+                store
+                    .get_title(MediaType::Movie, id)
+                    .await
+                    .and_then(|r| r.imdb_id)
+            }
+        };
+        assert_eq!(imdb_id(1).await.as_deref(), Some("tt0000099"));
+        assert_eq!(
+            store.get_title(MediaType::Movie, 1).await.unwrap().title,
+            "Alpha"
+        );
+        assert_eq!(imdb_id(2).await.as_deref(), Some("tt0000099"));
+        assert_eq!(imdb_id(3).await.as_deref(), Some("tt0000003"));
+        assert_eq!(store.get_title(MediaType::Movie, 4).await, None);
+        assert_eq!(
+            store.get_title(MediaType::Movie, 5).await,
+            Some(TitleRecord {
+                imdb_id: Some("tt0000099".into()),
+                ..Default::default()
+            })
+        );
+        assert_eq!(store.get_title(MediaType::Show, 1).await, None);
+        assert!(fill(1).await.unwrap(), "a second call finds it there");
     }
 
     /// On a read record, `backfill_title_languages_if_unset` fills the unset languages of the

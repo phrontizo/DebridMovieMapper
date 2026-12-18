@@ -22,6 +22,15 @@ The list rules and the other pages use `ensure_title` or `ensure_title_within`, 
 `says_no_imdb_id` says whether a record tells, as TMDB gave it, that the title has no IMDB id: fetched by this build with its external ids (`details_version` at `TITLE_DETAILS_VERSION`), younger than `TITLE_MAX_AGE_SECS`, and with no IMDB id in it; a search's stub, the record an earlier build's setup wrote for a Trakt row and an older record say nothing of it.
 The library model reads it for every listed title no run has tried, so every card and the title's page say that such a title cannot be fetched, and nothing is written for it (`ui.md`, finding 49 of the follow-up).
 When TMDB returns no IMDB id and the stored record has one, the stored id is kept.
+`find_imdb_id` looks for the IMDB id of a title TMDB gives none, by its name (rule 14 of the episode numbering design).
+It searches Cinemeta's catalogue for the name (`CinemetaClient::search`), reads the records of the first three results in order (`SEARCH_RESULTS_READ`), and takes the first whose TMDB id is the title's (`an_id_is_taken_only_from_a_record_naming_this_title`, `no_more_than_three_records_are_read`).
+A record that cannot be read counts as one naming another title, and the next result's is read (`a_record_that_cannot_be_read_is_passed_over`).
+A name that is blank after trimming is not searched for.
+A hit is stored by `store_imdb_id`: in the title's record, created when there is none and left when it holds another id (`Store::fill_title_record_imdb_id`), and in every torrent record holding the title with none (`Store::set_title_imdb_id_if_empty`).
+A refresh that gets no id from TMDB keeps it, as for any stored id (`the_found_id_survives_a_title_refresh`).
+`find_and_store_imdb_id` does the same and also says how many torrent records it wrote, for the daily backfill.
+A search that finds nothing stores nothing, so the next run asks again; a search or a record read that gets no answer, or a search answer that does not decode, is a `CinemetaError` and stores nothing either.
+`tasks::execute_acquire` calls it when a fetch has no IMDB id from its copies, the title record or TMDB, and the daily `tasks::backfill_missing_imdb_ids` when TMDB answers that a held title has none; the pages never call it (`tasks.md`).
 `refresh_titles` fetches only the titles whose record is absent, at least `TITLE_MAX_AGE_SECS` old, or below `TITLE_DETAILS_VERSION` however young (`refresh_titles_fetches_a_record_from_an_older_build_however_young`), so after an upgrade the watchlist page, which reads the stored record, has the new details from the next daily pass.
 A permanent failure (`tmdb_client::error_is_permanent`, a 4xx other than 401, 403 and 429, such as a 404 for a title TMDB has removed) skips that title, and the pass goes on to the next.
 Any other failure ends the pass.

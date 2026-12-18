@@ -689,10 +689,13 @@ async fn run_watchlist(kind: ProviderKind, provider_token: String, label: &str) 
     let config = with_delay(0);
     let a_day = with_delay(86_400);
     let gate = debridmoviemapper::account_move::RunGate::default();
+    // Asked only for a title TMDB gives no IMDB id, which Sintel is not.
+    let cinemeta = debridmoviemapper::cinemeta::CinemetaClient::new().expect("a Cinemeta client");
     let run = || WatchlistRun {
         now: debridmoviemapper::now_unix_secs(),
         config: &config,
         gate: &gate,
+        cinemeta: &cinemeta,
     };
 
     let imdb = common::SINTEL_IMDB;
