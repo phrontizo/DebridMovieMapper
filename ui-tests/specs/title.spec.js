@@ -4,8 +4,11 @@
 // "Add to the list of" sits in one line with its button, and a poster whose address fails becomes
 // the plain block with the title's name. Finding 7's specs keep what the line said and carried.
 // An admin's page lists a title's releases on asking, and a pick says how far it has got; a
-// member's page has none of it.
+// member's page has none of it. A release above the resolution limit can be picked anyway, the
+// list of an episode the search numbers differently says so, and a copy that lost its episodes is
+// said once.
 import { test, expect } from '@playwright/test';
+import { sidewaysScroll } from '../lib/inpage.js';
 import { keep } from '../lib/measure.js';
 import { BROKEN_POSTER } from '../lib/pages.js';
 import { at, end, scenario, signIn, start } from '../lib/scenario.js';
@@ -295,8 +298,10 @@ test('a film in a set DMM could not split says it stays, and why', async ({ page
 // another away. Opening the page lists nothing; "Show the releases" lists them all, best
 // first, with the copy the library holds marked, the one that failed a check and the one turned
 // away saying so, and the camera recording and the release above the highest resolution greyed at
-// the end with the filter that dropped each and nothing to press. The page lands on the list,
-// which sits at its end, so the press shows what it did.
+// the end with the filter that dropped each. The camera recording has nothing to press; the release
+// above the resolution limit, which the limit alone drops, offers "Pick anyway" with the sentence
+// that says DMM replaces it, and "Never fetch this" (rules 17 and 18 of the episode numbering
+// design). The page lands on the list, which sits at its end, so the press shows what it did.
 test("an admin's page lists a film's releases on asking, with their marks, the filtered ones greyed", async ({ page, context }) => {
   await signIn(context, s, 'admin');
   const film = s.releases.film;
@@ -316,10 +321,14 @@ test("an admin's page lists a film's releases on asking, with their marks, the f
   await expect(turned.locator('.mark')).toHaveText([/^Never fetched since .+: Poor picture$/]);
   await expect(turned.getByRole('button')).toHaveText(['Allow again']);
   await expect(line('Zwart.Hall.2015.1080p.WEB-DL.x265').getByRole('button')).toHaveText(['Pick this release', 'Never fetch this']);
-  // The filtered lines come last, greyed, each naming its filter, with no score and no button.
+  // The filtered lines come last, greyed, each naming its filter, with no score; only the one the
+  // limit alone drops has buttons.
   const filtered = page.locator('li.release.filtered');
-  await expect(filtered.locator('p.filter')).toHaveText(['A camera recording', 'Above the highest resolution (2160p)']);
-  await expect(filtered.getByRole('button')).toHaveCount(0);
+  await expect(filtered.locator('p.filter')).toHaveText(['A camera recording', '2160p, above the 1080p limit set in Settings']);
+  await expect(filtered.first().getByRole('button')).toHaveCount(0);
+  const above = filtered.last();
+  await expect(above.getByRole('button')).toHaveText(['Pick anyway', 'Never fetch this']);
+  await expect(above.locator('.actions .hint')).toHaveText('DMM replaces it when a release within the limit turns up.');
   await expect(lines.last()).toHaveClass(/filtered/);
   // How a line scored opens under it, its rows ending with the score.
   const held = line('Zwart.Hall.2015.1080p.BluRay.x264');
@@ -384,4 +393,74 @@ test("a pick leads back to the title, which says how far it has got", async ({ p
   await expect(page.locator('section.holds').getByRole('listitem')).toContainText(['Film · 1080p BluRay · Picked: being fetched (42%)']);
   await expect(page.locator('.title-page .poster .ribbon')).toHaveText('Fetching');
   await end(h);
+});
+
+// Rules 17 and 19 of the episode numbering design: the release above the resolution limit is
+// picked from the keyboard. Its "Pick anyway" comes before its "Never fetch this" in the order Tab
+// takes, Enter presses it, and the pick leads back to the title as a pick of a release within the
+// limit does.
+test('a release above the limit is picked anyway from the keyboard', async ({ page, context }) => {
+  const h = await start('household');
+  await signIn(context, h, 'admin');
+  await page.goto(at(h, `${h.releases.film.path}?releases=1`));
+  const above = page.locator('li.release.filtered').filter({ has: page.locator('p.name', { hasText: /^Zwart\.Hall\.2015\.2160p\.REMUX\.HEVC$/ }) });
+  const anyway = above.getByRole('button', { name: 'Pick anyway' });
+  await above.getByRole('button', { name: 'Never fetch this' }).focus();
+  await page.keyboard.press('Shift+Tab');
+  await expect(anyway).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(page).toHaveURL(/[?&]did=picked/);
+  await expect(page.getByRole('status')).toHaveText('DMM fetches the release you picked. This page says how far it has got.');
+  await expect(page.locator('section.holds').getByRole('listitem')).toContainText(['Picked: waiting to be fetched']);
+  await end(h);
+});
+
+// Rule 22 of the episode numbering design: the search knows Zyrn Fjord's S01E05 as S02E02, and the
+// list of that episode says so once, above the list.
+test("an episode the search numbers differently says what the search knows it as", async ({ page, context }) => {
+  await signIn(context, s, 'admin');
+  const numbered = s.numbered;
+  await page.goto(at(s, numbered.show.path));
+  await page.getByLabel('Season').fill(String(numbered.season));
+  await page.getByLabel('Episode').fill(String(numbered.episode));
+  await page.getByRole('button', { name: 'Show the releases' }).click();
+  await expect(page).toHaveURL(new RegExp(`[?&]episode=${numbered.episode}`));
+  const said = page.locator('section.releases p.hint', { hasText: 'The search knows' });
+  await expect(said).toHaveText(`The search knows this episode as ${numbered.search_knows}.`);
+  await expect(said).toBeInViewport();
+  const before = await said.evaluate((p) => Boolean(p.compareDocumentPosition(document.querySelector('ol.releases')) & Node.DOCUMENT_POSITION_FOLLOWING));
+  expect(before).toBe(true);
+});
+
+// Rule 13 of the episode numbering design, at a phone's width: Zyrn Fjord's one copy lost its
+// episodes. An admin's page of the show lists it by its line, a link to the copy's page, with the
+// sentence that says so once under it, and the copy's page says so too, under the show it holds;
+// neither page scrolls sideways. A member's page of the show says nothing of the copy, and draws no
+// empty box of what the library holds.
+test('a copy that lost its episodes is said once, at a phone\'s width', async ({ page, context }) => {
+  const lost = 'None of the episodes in this copy is one TMDB lists, so they are not in the library. Correct it if you know which they are.';
+  const line = 'Episodes not known · 1080p BluRay · added directly';
+  await page.setViewportSize({ width: 320, height: 640 });
+  await signIn(context, s, 'admin');
+  await page.goto(at(s, s.numbered.show.path));
+  const holds = page.locator('section.holds');
+  await expect(holds.getByRole('listitem')).toHaveText([`${line}${lost}`]);
+  await expect(holds.locator('li p.lost')).toHaveText(lost);
+  await expect(page.getByText(lost)).toHaveCount(1);
+  const link = holds.getByRole('link', { name: line });
+  await expect(link).toHaveAttribute('href', s.numbered.copy);
+  expect((await page.evaluate(sidewaysScroll)).overflow).toBe(0);
+  await link.click();
+  await expect(page).toHaveURL(at(s, s.numbered.copy));
+  await expect(page.locator('section.held p.lost')).toHaveText(lost);
+  await expect(page.getByText(lost)).toHaveCount(1);
+  expect((await page.evaluate(sidewaysScroll)).overflow).toBe(0);
+
+  await context.clearCookies();
+  await signIn(context, s, 'member');
+  await page.goto(at(s, s.numbered.show.path));
+  await expect(page.getByRole('heading', { level: 1 })).toContainText(s.numbered.show.name);
+  await expect(page.locator('body')).not.toContainText('None of the episodes');
+  await expect(page.locator('a[href^="/ui/copy/"]')).toHaveCount(0);
+  await expect(page.locator('section.holds')).toHaveCount(0);
 });

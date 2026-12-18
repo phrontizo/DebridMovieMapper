@@ -539,6 +539,7 @@ A corrected file says who corrected it, when, and what DMM showed it as before, 
 While DMM is still checking a copy, or has not read its files yet, the page says so and offers no change.
 If the library changed while the screen was open, or TMDB does not answer, nothing is changed and the page says why.
 A copy whose every video file was said to be nothing shows in the library as "Set aside", and its card leads admins to its page.
+A show's copy holding no episode TMDB lists puts none of its episodes in the library; on an admin's title page, its line under "What the library holds" says so and leads to its page, where you can correct it.
 
 Anyone can correct a title on their own list once they have started it.
 On the title's page, under "What the library holds", "This is not Skyfall?" leads to the same search and confirming screen, and a show's page also has "One episode is something else?", which lists the episodes they started, so that one episode can be corrected alone.
@@ -552,6 +553,7 @@ At the end of a title's page, "Show the releases" searches once and lists them b
 Each release says what it holds, its quality, its size and the language of its sound, whether the debrid service has it ready, and its score, and "How it scored" shows where the points came from.
 Marks say which release the library holds, which one DMM would choose, which one an admin picked, which ones failed a check or were turned away, and which ones a correction moved to another title.
 A release DMM would never fetch, such as a camera recording or one above `MAX_RESOLUTION`, is greyed at the end of the list with the reason.
+When the search numbers a show's episodes differently from TMDB, the list says which number the search knows the episode by.
 
 "Pick this release" asks DMM to fetch that release and swap it in for the copy the library holds.
 The page answers at once, and the picked release's line under "What the library holds" says how far the pick has got: waiting to be fetched, being fetched, or being checked.
@@ -559,6 +561,7 @@ A pick of the copy the library already holds is checked where it is, so its line
 A pick that passed says the same until DMM swaps it in.
 DMM checks a picked release as it checks any other, and swaps it in only when it passes; after that, the upgrade engine never replaces it with one of the releases that ranked above it when you picked.
 If the pick fails, the title's page says why for seven days, and the library keeps the copy it had.
+A release that only `MAX_RESOLUTION` keeps out can still be picked with "Pick anyway": DMM fetches it and replaces it once a release within the limit turns up.
 A release that holds several seasons cannot be picked.
 Nothing can be picked for a title that is leaving, for one that is in the library only because it came inside a release fetched for another title, or for one nobody lists that the library does not hold as its own.
 A pick of a title that starts leaving before DMM takes it up fails, and the page says nobody lists the title.

@@ -40,7 +40,7 @@ This is `acquire`'s order without the steps it can take only after an add: the a
 `pickable(line, marks)` answers how a line can be picked: `Pick::Plain` for a ranked line, and `Pick::OverTheCap` for a line the resolution cap alone drops (`cap_alone`; rule 17 of the numbering design, `docs/superpowers/specs/2026-12-16-episode-numbering-design.md`).
 It refuses a line another hard filter dropped, a camera recording or a release neither ready nor shared (`Filtered`), one of several seasons (`SeveralSeasons`), one corrected away (`CorrectedAway`) and one turned away (`TurnedAway`, decision 8), in that order, above the cap as within it (`only_the_cap_makes_a_release_pickable_anyway`).
 A line that failed one of DMM's checks can be picked (rule 8).
-The title page offers "Pick this release" only on a `Plain` line.
+The title page offers "Pick this release" on a `Plain` line and "Pick anyway" on an `OverTheCap` line, and no pick on any other.
 
 `passed_over(list, hash)` gives the lowercased hashes ranked above `hash`, best first: the releases a pick of it passes over (rule 10).
 For a hash `ranked` does not hold, a release above the cap, it gives every hash `ranked` holds, so the stopgap is never replaced by one of them (rule 20 of the numbering design, `a_pick_above_the_cap_passes_over_every_ranked_release`).

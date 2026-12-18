@@ -75,6 +75,11 @@ export const householdPages = [
   page('title-releases', (s) => `${s.releases.film.path}?releases=1`, false),
   page('title-releases-show', (s) => `${s.releases.show.path}?releases=1&season=1&episode=2`, false),
   page('title-picked', (s) => s.releases.picked.path, false),
+  // A show the search numbers differently, whose one copy lost its episodes: the list of an
+  // episode the search knows by another number, under the sentence about the copy; and the copy's
+  // page, which says so too.
+  page('title-numbered', (s) => `${s.numbered.show.path}?releases=1&season=${s.numbered.season}&episode=${s.numbered.episode}`, false),
+  page('copy-lost', (s) => s.numbered.copy, false),
   page('users', () => '/ui/users', false),
   page('finished', () => '/ui/finished', false),
   page('settings', () => '/ui/settings', false),

@@ -75,6 +75,12 @@ const ALL_WATCHED: &str = "Nothing is fetched, since everyone who lists the show
 /// What a mark says once a search for what it left without a copy missed (rule 26, decision 13).
 const NOTHING_ELSE_FOUND: &str = "Nothing else was found.";
 
+/// What an admin's pages say of a show's copy that lost its episodes when its show was placed again
+/// (`TorrentRecord::lost_its_episodes`, rule 13 of the episode numbering design). The library does
+/// nothing itself, so it is not the sentence's actor (ruling 28).
+pub(super) const LOST_ITS_EPISODES: &str = "None of the episodes in this copy is one TMDB lists, \
+    so they are not in the library. Correct it if you know which they are.";
+
 /// The `did` of the page a mark as bad leads back to.
 const DID_BAD: &str = "bad";
 
@@ -1138,6 +1144,9 @@ async fn copy_page(ctx: &Ctx, copy: &Held, form: &Form) -> Response<Body> {
                                         p.line {
                                             (named(title)) ", "
                                             @if title.kind == MediaKind::Movie { "a film" } @else { "a show" }
+                                        }
+                                        @if title.kind == MediaKind::Series && copy.record.lost_its_episodes(title.tmdb_id) {
+                                            p.lost { (LOST_ITS_EPISODES) }
                                         }
                                         @if can_change && *shown {
                                             @let value = title_value(&media_type_of(title.kind), title.tmdb_id);
@@ -2998,6 +3007,55 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains(r#"name="season" value="""#), "{body}");
         assert!(body.contains(r#"name="episode" value="""#), "{body}");
+    }
+
+    /// Rule 13 of the episode numbering design: the page of a copy that lost its episodes says so
+    /// once, under the show in "What it holds", however many of its files name episodes TMDB does
+    /// not list; a copy one of whose files is placed on an episode says nothing of it.
+    #[tokio::test]
+    async fn a_copy_that_lost_its_episodes_says_so_once() {
+        use crate::numbering::FileNumbering;
+        const LOST: &str = "None of the episodes in this copy is one TMDB lists, so they are not \
+                            in the library. Correct it if you know which they are.";
+        let r = rig().await;
+        let cut = |path: &str| crate::torrents::FileRecord {
+            numbering: FileNumbering::NotInTmdb,
+            ..crate::torrents::fixtures::beside(path, GB, MediaKind::Series, 71446)
+        };
+        let record = added_directly(
+            vec![show(71446, "Money Heist", "2017")],
+            vec![
+                cut("Money.Heist.S01E05.1080p.mkv"),
+                cut("Money.Heist.S01E06.1080p.mkv"),
+            ],
+        );
+        assert!(record.lost_its_episodes(71446));
+        hold(&r.store, HASH, record, None).await;
+        let (status, body) = r.page(&format!("/ui/copy/{ID}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(count(&body, LOST), 1, "{body}");
+        let held = main_of(&body)
+            .split(r#"<section class="box held">"#)
+            .nth(1)
+            .and_then(|s| s.split("</section>").next())
+            .unwrap_or_else(|| panic!("no box of what it holds in {body}"));
+        assert!(
+            held.contains(&format!("<p class=\"lost\">{LOST}</p>")),
+            "{held}"
+        );
+        reads_as_a_copy_page_should(&body);
+
+        let placing = crate::torrents::FileRecord {
+            numbering: FileNumbering::Translated,
+            ..episode_file("Money.Heist.S05E09.1080p.mkv", GB, 71446, &[(3, 9)])
+        };
+        let record = added_directly(
+            vec![show(71446, "Money Heist", "2017")],
+            vec![cut("Money.Heist.S01E05.1080p.mkv"), placing],
+        );
+        hold(&r.store, HASH, record, None).await;
+        let (_, body) = r.page(&format!("/ui/copy/{ID}")).await;
+        assert_eq!(count(&body, "None of the episodes"), 0, "{body}");
     }
 
     /// Rule 37: before anything changes, one screen says in sentences what the change does: what

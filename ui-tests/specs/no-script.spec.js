@@ -223,6 +223,20 @@ test("an admin's list of a title's releases is asked for, and a pick posts and r
   await expect(page.getByRole('status')).toHaveText('DMM fetches the release you picked. This page says how far it has got.');
 });
 
+// Rule 17 of the episode numbering design: "Pick anyway" on the release above the resolution limit
+// posts and redirects as "Pick this release" does.
+test("an admin's pick of a release above the limit posts and redirects", async ({ page, context }) => {
+  const h = await start('household');
+  await signIn(context, h, 'admin');
+  const film = h.releases.film.path;
+  await page.goto(at(h, `${film}?releases=1`));
+  const above = page.locator('li.release.filtered').filter({ has: page.locator('p.name', { hasText: /^Zwart\.Hall\.2015\.2160p\.REMUX\.HEVC$/ }) });
+  await expect(above.locator('p.filter')).toHaveText('2160p, above the 1080p limit set in Settings');
+  const picked = await answer(page, 'POST', `${film}/pick`, () => above.getByRole('button', { name: 'Pick anyway' }).click());
+  expect(picked).toEqual({ status: 303, location: `${film}?did=picked` });
+  await expect(page.getByRole('status')).toHaveText('DMM fetches the release you picked. This page says how far it has got.');
+});
+
 test('every setup form that waits on another service posts and redirects', async ({ page }) => {
   const setup = await start('setup');
   const posts = [];
