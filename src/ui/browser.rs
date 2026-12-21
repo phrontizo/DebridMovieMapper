@@ -319,7 +319,7 @@ struct Known {
     details: bool,
 }
 
-const KNOWN: [Known; 12] = [
+const KNOWN: [Known; 13] = [
     Known {
         media_type: MediaType::Movie,
         id: 101,
@@ -431,6 +431,17 @@ const KNOWN: [Known; 12] = [
         name: "Zwolle Point",
         year: "2013",
         poster: Some("/zwolle-point.png"),
+        found: None,
+        details: true,
+    },
+    // The show the search numbers differently, whose releases an admin's page lists
+    // ([`hold_numbered`]).
+    Known {
+        media_type: MediaType::Show,
+        id: NUMBERED_SHOW.1,
+        name: "Zyrn Fjord",
+        year: "2018",
+        poster: Some("/zyrn-fjord.png"),
         found: None,
         details: true,
     },
@@ -996,10 +1007,12 @@ fn no_environment() -> EnvOnly {
 /// image host and the release search are the stubs. A connection's test, every provider client and
 /// every release search client a save builds go to the stubs too (`Connections::send_to`,
 /// `Connections::send_search_to`), so no save made without typing an address, whatever it keeps or
-/// clears, gives the scenario a client that reaches past loopback. A save that types an address,
+/// clears, gives the scenario a client that reaches past loopback. Cinemeta is a loopback server
+/// that knows no title (`CinemetaClient::offline`). A save that types an address,
 /// Jellyfin's or the release search's proxy, reaches what was typed. The Jellyfin client is the
-/// one `settings` names, as the service builds it, or none. Setup is left as `settings` and the
-/// store say, and the first read of the library is done.
+/// one `settings` names, as the service builds it, or none. The one search of the pages and the
+/// engine asks for an episode by the search's number (`NumberedScraper`). Setup is left as
+/// `settings` and the store say, and the first read of the library is done.
 async fn fixture_app(store: Store, settings: &Settings, stubs: &Stubs) -> AppState {
     crate::settings::save(&store, settings).await.unwrap();
     let env = no_environment();
@@ -1037,7 +1050,11 @@ async fn fixture_app(store: Store, settings: &Settings, stubs: &Stubs) -> AppSta
     connections.send_to(Some(&stubs.torbox.base), Some(&stubs.tmdb.base));
     connections.send_search_to(Some(&stubs.search.base));
     let provider: Arc<dyn DebridProvider> = connections.provider.clone();
-    let scraper: Arc<dyn Scraper> = connections.scraper.clone();
+    // Every search asks for an episode by the search's number, as `AppState::build` has it.
+    let scraper: Arc<dyn Scraper> = Arc::new(crate::scraper::NumberedScraper {
+        inner: connections.scraper.clone(),
+        store: store.clone(),
+    });
     let engine = Arc::new(AcquisitionEngine::new(
         provider.clone(),
         scraper.clone(),
@@ -1053,6 +1070,7 @@ async fn fixture_app(store: Store, settings: &Settings, stubs: &Stubs) -> AppSta
     AppState {
         provider: provider.clone(),
         tmdb_client: tmdb,
+        cinemeta: Arc::new(crate::cinemeta::CinemetaClient::offline().await),
         vfs: Arc::new(tokio::sync::RwLock::new(crate::vfs::DebridVfs::new())),
         store,
         repair_manager: Arc::new(crate::repair::RepairManager::new(provider)),
@@ -1358,6 +1376,7 @@ async fn hold_corrected(
         path: extra,
         bytes: extra_bytes,
         to: Placement::Nothing { beside: None },
+        numbering: Default::default(),
         title: None,
         was: Placement::Nothing {
             beside: Some(TitleRef {
@@ -1741,6 +1760,7 @@ async fn hold_releases(app: &AppState, alex: &UserRecord, james: &UserRecord, no
             },
             fetch_retakes: 0,
             check_put_off_at: None,
+            over_the_cap: false,
         })
         .await
         .unwrap();
@@ -1935,6 +1955,133 @@ async fn hold_marked_bad(app: &AppState, alex: &UserRecord, james: &UserRecord, 
         "show": title_json(&MARKED_SHOW, "Zynd Valley"),
         "film_copy": crate::ui::pages::copy::copy_path(&film_hash),
         "pack": crate::ui::pages::copy::copy_path(&pack_hash),
+    })
+}
+
+/// The show the search numbers differently ([`hold_numbered`]).
+const NUMBERED_SHOW: (MediaType, u64) = (MediaType::Show, 213);
+
+/// The episode of [`NUMBERED_SHOW`] an admin's page asks the releases of, by TMDB's number, and the
+/// number the search knows it by.
+const NUMBERED_ASKED: (u32, u32) = (1, 5);
+const NUMBERED_AS: &str = "S02E02";
+
+/// The show the search numbers differently, which James lists, so that the admin's and Jo's lists
+/// stay as they were, named to come after Zynd Valley, so that the cards above stay where they
+/// were: [`NUMBERED_SHOW`], Zyrn Fjord, whose one season of six episodes at TMDB the search splits
+/// into two seasons of three, so that it knows TMDB's S01E05 as S02E02, and to which the search
+/// adds a third season, an extended cut, of two episodes TMDB does not list. The library's one
+/// copy of it was added at the debrid service and holds that cut, so it lost its episodes when the
+/// show was placed by its translation.
+///
+/// The show, with its page's address and its name, the episode asked for and its number at the
+/// search, and the page of the copy.
+async fn hold_numbered(app: &AppState, james: &UserRecord, now: u64) -> Value {
+    use crate::numbering::fixtures::{of_search, row_in_force};
+    use crate::numbering::FileNumbering;
+    use crate::torrents::fixtures::{added_directly, beside, show};
+    use crate::torrents::{FileRecord, Files, TorrentRecord};
+    let store = &app.store;
+    let ago = |days: u64| now.saturating_sub(days * DAY);
+    store
+        .put_title(
+            NUMBERED_SHOW.0.clone(),
+            NUMBERED_SHOW.1,
+            TitleRecord {
+                status: Some(ShowStatus::Ended),
+                episode_count: Some(6),
+                aired_episode_count: Some(6),
+                ..record(
+                    "Zyrn Fjord",
+                    "2018",
+                    Some("/zyrn-fjord.png"),
+                    Some(imdb_of(NUMBERED_SHOW.1)),
+                    now,
+                )
+            },
+        )
+        .await
+        .unwrap();
+    let split = of_search(&[
+        ((1, 1), Some((1, 1))),
+        ((1, 2), Some((1, 2))),
+        ((1, 3), Some((1, 3))),
+        ((2, 1), Some((1, 4))),
+        ((2, 2), Some((1, 5))),
+        ((2, 3), Some((1, 6))),
+        ((3, 1), None),
+        ((3, 2), None),
+    ]);
+    store
+        .put_numbering(
+            NUMBERED_SHOW.1,
+            row_in_force(&imdb_of(NUMBERED_SHOW.1), split.clone()),
+        )
+        .await
+        .unwrap();
+    let name = "Zyrn.Fjord.S03.Extended.1080p.WEB.x264";
+    let cut = |e: u32| FileRecord {
+        quality: Some(hd()),
+        numbering: FileNumbering::NotInTmdb,
+        ..beside(
+            &format!("/{name}/Zyrn.Fjord.S03E0{e}.Extended.1080p.WEB.x264.mkv"),
+            1_200_000_000,
+            MediaKind::Series,
+            NUMBERED_SHOW.1,
+        )
+    };
+    let lost = TorrentRecord {
+        added_at: ago(20),
+        ..added_directly(
+            vec![show(NUMBERED_SHOW.1, "Zyrn Fjord", "2018")],
+            vec![cut(1), cut(2)],
+        )
+    };
+    assert!(lost.lost_its_episodes(NUMBERED_SHOW.1));
+    let hash = hash_of(&NUMBERED_SHOW);
+    let Files::Read(files) = lost.files.clone() else {
+        unreachable!("the copy's files are read");
+    };
+    let info = crate::rd_client::TorrentInfo {
+        id: format!("id-{hash}"),
+        hash: hash.clone(),
+        filename: name.to_string(),
+        bytes: files.iter().map(|f| f.bytes).sum(),
+        status: "downloaded".into(),
+        progress: 100.0,
+        files: (1..)
+            .zip(&files)
+            .map(|(id, f)| video(id, f.path.clone(), f.bytes))
+            .collect(),
+        ..Default::default()
+    };
+    // The files are read as the show's placing reads them: in the translation, by which their
+    // season 3 has no episode at TMDB.
+    let videos: Vec<&crate::rd_client::TorrentFile> = info.files.iter().collect();
+    let reading = crate::numbering::read(&info, &videos, Some(&split), None);
+    for file in &files {
+        assert_eq!(reading.numbering_of(&file.path), FileNumbering::NotInTmdb);
+    }
+    store.put_torrent(hash.clone(), lost).await.unwrap();
+    store
+        .put_infos(vec![(info.id.clone(), info)])
+        .await
+        .unwrap();
+    list(
+        store,
+        james,
+        &NUMBERED_SHOW,
+        EntryOrigin::Ui,
+        false,
+        ago(13),
+    )
+    .await;
+    json!({
+        "show": title_json(&NUMBERED_SHOW, "Zyrn Fjord"),
+        "season": NUMBERED_ASKED.0,
+        "episode": NUMBERED_ASKED.1,
+        "search_knows": NUMBERED_AS,
+        "copy": crate::ui::pages::copy::copy_path(&hash),
     })
 }
 
@@ -2718,6 +2865,10 @@ async fn household_of(jellyfin: bool) -> Scenario {
     let marked = hold_marked_bad(&app, &alex, &james, now).await;
     titles.insert("marked_film".into(), marked["film"].clone());
     titles.insert("marked_show".into(), marked["show"].clone());
+    // The show the search numbers differently, whose one copy lost its episodes, which James
+    // lists too.
+    let numbered = hold_numbered(&app, &james, now).await;
+    titles.insert("numbered_show".into(), numbered["show"].clone());
 
     // Who lists each title, by name, so that a spec knows whom a card must name without reading
     // the page it checks.
@@ -2768,6 +2919,9 @@ async fn household_of(jellyfin: bool) -> Scenario {
         // The film and the show whose releases an admin's page lists, and the film with a pick on
         // its way.
         "releases": releases,
+        // The show the search numbers differently, the episode whose releases its page asks for,
+        // and the page of its copy that lost its episodes.
+        "numbered": numbered,
     });
     if jellyfin {
         // The account named for each user, by the user's name, who is linked to what, the longest
@@ -3283,14 +3437,15 @@ mod tests {
         assert_eq!(waiting.matches("<article").count(), 2, "{waiting}");
         // James's "Fetching" holds four cards, the film whose pick is on its way among them, so
         // the spec that follows his filter checks the whole list's order on more than two. The show
-        // whose releases are listed waits among his.
+        // whose releases are listed waits among his, and the show the search numbers differently
+        // is one more of his titles.
         let james_id = s.json["users"]["other"]["id"].as_str().unwrap();
         let james = crate::users::find(&s.app.store, james_id).await.unwrap();
         let token = session(&s.app.store, &james).await;
         let resp = s.ui.handle(signed(get("/ui/watchlist"), &token)).await;
         assert_eq!(
             filters(&body_text(resp).await),
-            ["All 16", "Fetching 4", "Waiting 2", "Not found yet 1"]
+            ["All 17", "Fetching 4", "Waiting 2", "Not found yet 1"]
         );
     }
 
@@ -3544,11 +3699,15 @@ mod tests {
             "Failed a check on ",
             "Never fetched since ",
             "A camera recording",
-            "Above the highest resolution (2160p)",
+            "2160p, above the 1080p limit set in Settings",
+            "DMM replaces it when a release within the limit turns up.",
             "Releases DMM never fetches for this title",
         ] {
             assert!(film.contains(said), "{said}: {film}");
         }
+        // The release above the cap, which the cap alone drops, offers "Pick anyway" (rule 17 of
+        // the episode numbering design); the camera recording offers nothing.
+        assert_eq!(film.matches(">Pick anyway</button>").count(), 1, "{film}");
         assert!(
             film.rfind("release filtered") > film.rfind(r#"<li class="release">"#),
             "{film}"
@@ -3582,6 +3741,65 @@ mod tests {
         let member = page_of(&s, "member", &format!("{}?releases=1", path("film"))).await;
         assert!(!member.contains("Zwart.Hall"), "{member}");
         assert!(!member.contains(r#"class="box releases""#), "{member}");
+    }
+
+    /// The admin's stops of the show the search numbers differently draw what the specs check: its
+    /// page lists its one copy, which lost its episodes, by its line, which leads to the copy's
+    /// page, and says once under it that it lost them, as the copy's page does; the list of the
+    /// episode asked for says what number the search knows it by, and the search is asked for that
+    /// number. A member's page of the show says nothing of the copy.
+    #[tokio::test]
+    async fn the_households_numbered_show_draws_what_the_specs_check() {
+        const LOST: &str = "None of the episodes in this copy is one TMDB lists, so they are not \
+                            in the library. Correct it if you know which they are.";
+        let s = household().await;
+        let numbered = &s.json["numbered"];
+        let show = numbered["show"]["path"].as_str().unwrap();
+        let copy = numbered["copy"].as_str().unwrap();
+        let page = page_of(&s, "admin", show).await;
+        assert_eq!(page.matches(LOST).count(), 1, "{page}");
+        assert!(
+            page.contains(&format!(
+                r#"<a href="{copy}">Episodes not known · 1080p BluRay · added directly</a><p class="lost">{LOST}</p>"#
+            )),
+            "{page}"
+        );
+        let copy_page = page_of(&s, "admin", copy).await;
+        assert_eq!(copy_page.matches(LOST).count(), 1, "{copy_page}");
+
+        let asked = format!(
+            "{show}?releases=1&season={}&episode={}",
+            numbered["season"], numbered["episode"]
+        );
+        let list = page_of(&s, "admin", &asked).await;
+        let said = format!(
+            "The search knows this episode as {}.",
+            numbered["search_knows"].as_str().unwrap()
+        );
+        assert_eq!(list.matches(&said).count(), 1, "{list}");
+        let imdb = imdb_of(NUMBERED_SHOW.1);
+        let searched: Vec<String> = s
+            .stubs
+            .search
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|uri| uri.contains(&imdb))
+            .cloned()
+            .collect();
+        assert!(
+            searched
+                .iter()
+                .all(|uri| uri.contains(&format!("{imdb}:2:2.json"))),
+            "{searched:?}"
+        );
+        assert!(!searched.is_empty());
+
+        let member = page_of(&s, "member", show).await;
+        assert!(!member.contains("None of the episodes"), "{member}");
+        assert!(!member.contains("/ui/copy/"), "{member}");
+        assert!(!member.contains("What the library holds"), "{member}");
     }
 
     /// The admin's stops of a mark as bad draw what the specs check: the film's copy marked as
@@ -4381,12 +4599,12 @@ mod tests {
 
     /// Every client of a scenario sends its requests to a stub on loopback, and so does every
     /// client each save the pages can make without an address typed builds: TMDB and its image
-    /// host, the tests of a token and of a key, the provider client a new token builds, for TorBox
-    /// or for Real-Debrid, the release search, as stored, rebuilt, or with its address, its proxy
-    /// or both cleared, and, in the household with Jellyfin and in setup, the Jellyfin client and
-    /// the test of the Jellyfin connection as stored. Where each would send is read before any
-    /// request is sent, so a scenario that has lost a redirect fails before it sends made-up
-    /// credentials to a real service. A failure names the client, never its address.
+    /// host, Cinemeta, the tests of a token and of a key, the provider client a new token builds,
+    /// for TorBox or for Real-Debrid, the release search, as stored, rebuilt, or with its address,
+    /// its proxy or both cleared, and, in the household with Jellyfin and in setup, the Jellyfin
+    /// client and the test of the Jellyfin connection as stored. Where each would send is read
+    /// before any request is sent, so a scenario that has lost a redirect fails before it sends
+    /// made-up credentials to a real service. A failure names the client, never its address.
     #[tokio::test]
     async fn every_client_of_a_scenario_sends_to_loopback_only() {
         for s in [
@@ -4410,6 +4628,9 @@ mod tests {
             assert!(Arc::ptr_eq(&app.tmdb_client, &app.connections.tmdb));
             for address in app.tmdb_client.addresses() {
                 assert!(on_loopback(address), "TMDB's client is not on loopback");
+            }
+            for address in app.cinemeta.addresses() {
+                assert!(on_loopback(address), "Cinemeta's client is not on loopback");
             }
             // Jellyfin is the one the settings record names, and only the household with Jellyfin
             // and setup name one.

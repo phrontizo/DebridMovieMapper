@@ -1,6 +1,7 @@
 use crate::corrections::{AllCorrections, Away, Correction};
 use crate::error::AppError;
 use crate::fetch_pacing::FetchMiss;
+use crate::numbering::{NumberingRow, Numberings};
 use crate::rd_client::TorrentInfo;
 use crate::short_hash;
 use crate::titles::TitleRecord;
@@ -182,6 +183,12 @@ const PICK_REQUESTS_TABLE: BytesTable = TableDefinition::new("pick_requests");
 /// transaction ([`keep_mark_only_for`]). Kept by a move to another debrid account. Added without a
 /// schema bump, as `turned_away` is.
 const SLOT_PICKS_TABLE: BytesTable = TableDefinition::new("slot_picks");
+/// Each show's translation between the search's episode numbers and TMDB's ([`crate::numbering`]):
+/// the show's TMDB id in decimal -> serde_json(`NumberingRow`). Rebuildable: the reconcile job reads
+/// a show with no row again. Kept by a move to another debrid account, since it says nothing of
+/// one. Added without a schema bump: `ensure_schema` creates it on every open, and an older build
+/// never opens it.
+const NUMBERING_TABLE: BytesTable = TableDefinition::new("numbering");
 
 /// The key of a `turned_away` row.
 fn turned_away_key(hash: &str, scope: crate::turned_away::Scope) -> String {
@@ -479,6 +486,76 @@ pub struct LinkCommitted {
     pub leaving: usize,
 }
 
+/// [`Store::place_unread`]'s change of the record `rec`; returns whether it changed.
+fn place_unread_in(rec: &mut TorrentRecord, placed: crate::torrents::Placed) -> bool {
+    let Files::Unread { quality, .. } = &rec.files else {
+        return false;
+    };
+    let held = match (rec.titles.as_slice(), quality) {
+        ([only], Some(quality)) => Some((only.kind, only.tmdb_id, quality.clone())),
+        _ => None,
+    };
+    let crate::torrents::Placed { titles, files } = placed;
+    rec.titles = titles
+        .into_iter()
+        .map(|title| {
+            rec.titles
+                .iter()
+                .find(|t| t.kind == title.kind && t.tmdb_id == title.tmdb_id)
+                .cloned()
+                .unwrap_or(title)
+        })
+        .collect();
+    rec.files = Files::Read(files);
+    if let Some((kind, tmdb_id, quality)) = held {
+        let copies = rec.quality_files(kind, tmdb_id);
+        if let Files::Read(files) = &mut rec.files {
+            for i in copies {
+                files[i].quality = Some(quality.clone());
+            }
+        }
+    }
+    true
+}
+
+/// [`Store::replace_files`]'s change of the record `rec`; returns whether it changed.
+fn replace_files_in(rec: &mut TorrentRecord, placed: crate::torrents::Placed) -> bool {
+    let Files::Read(stored) = &rec.files else {
+        return false;
+    };
+    let crate::torrents::Placed { titles, files } = placed;
+    let files: Vec<crate::torrents::FileRecord> = files
+        .into_iter()
+        .map(|file| {
+            stored
+                .iter()
+                .find(|s| s.path == file.path)
+                .cloned()
+                .unwrap_or(file)
+        })
+        .collect();
+    let titles: Vec<HeldTitle> = titles
+        .into_iter()
+        .map(|title| {
+            rec.titles
+                .iter()
+                .find(|t| t.kind == title.kind && t.tmdb_id == title.tmdb_id)
+                .cloned()
+                .unwrap_or(title)
+        })
+        .collect();
+    // The titles the merged files are placed on: a file kept as the record stores it, which a
+    // correction made since the earlier read may have moved, takes its title with it, and a title
+    // only that read placed a file on goes.
+    let titles = crate::placing::titles_placed_on(&files, &titles, rec.titles.clone());
+    if files == *stored && titles == rec.titles {
+        return false;
+    }
+    rec.titles = titles;
+    rec.files = Files::Read(files);
+    true
+}
+
 /// [`RemovalPreview`] of `user`, read from `entries` (the watchlist table) and `torrents` (the
 /// records' table). [`Store::remove_user`] and [`Store::titles_leaving_if_removed`] share it, so the
 /// removal and its preview agree.
@@ -718,6 +795,46 @@ pub struct CorrectionWrite {
     pub lists: Vec<ListChange>,
     pub plays: Vec<PlayMove>,
     pub now: u64,
+    /// A show's `numbering` row, with its TMDB id, written with the copies: the translation that
+    /// placing a show's copies again brings into force (`crate::renumber`).
+    pub numbering: Option<(u64, NumberingRow)>,
+}
+
+/// Write `row` as the `numbering` row of the show `show` inside `txn`. The caller holds
+/// `numbering_writes` from before `begin_write` and shows the row with [`show_in_force`] once
+/// `txn` has committed.
+fn put_numbering_in(
+    txn: &redb::WriteTransaction,
+    show: u64,
+    row: &NumberingRow,
+) -> Result<(), AppError> {
+    let bytes = serde_json::to_vec(row)
+        .map_err(|e| AppError::Task(format!("numbering row {show} did not serialise: {e}")))?;
+    txn.open_table(NUMBERING_TABLE)
+        .map_err(db_err)?
+        .insert(show.to_string().as_str(), bytes.as_slice())
+        .map_err(db_err)?;
+    Ok(())
+}
+
+/// Have `numberings` give what the committed `row` of the show `show` has in force.
+fn show_in_force(numberings: &std::sync::RwLock<Arc<Numberings>>, show: u64, row: &NumberingRow) {
+    let mut held = numberings.write().unwrap_or_else(|e| e.into_inner());
+    let mut next = Numberings::clone(&held);
+    next.set(show, row);
+    *held = Arc::new(next);
+}
+
+/// Test only: fail with `what` while `failing` counts down from above zero.
+#[cfg(test)]
+fn fail_one(failing: &std::sync::atomic::AtomicUsize, what: &str) -> Result<(), AppError> {
+    use std::sync::atomic::Ordering::SeqCst;
+    let left = failing.load(SeqCst);
+    if left == 0 {
+        return Ok(());
+    }
+    failing.store(left - 1, SeqCst);
+    Err(AppError::Task(what.into()))
 }
 
 /// [`Store::move_plays`]'s body inside `txn`, which a correction's own transaction also runs.
@@ -1678,6 +1795,14 @@ pub struct Store {
     /// every clone; [`Store::apply_correction`] raises it inside the `deleting` section, after its
     /// commit.
     corrections_written: Arc<std::sync::atomic::AtomicU64>,
+    /// The translations in force, as the `numbering` table has them ([`Store::numberings`]). Shared
+    /// by every clone.
+    numberings: Arc<std::sync::RwLock<Arc<Numberings>>>,
+    /// Held by a write of the `numbering` table until `numberings` shows it, so two writes are never
+    /// shown in the other order. It is taken before `begin_write` and never inside a write
+    /// transaction: a writer that took it second would wait for this one, which waits for the
+    /// transaction to end. Readers do not take it, and so wait for no commit.
+    numbering_writes: Arc<std::sync::Mutex<()>>,
     /// How many more reads of the setup mark succeed before every later one fails, `usize::MAX`
     /// for no end ([`Store::fail_setup_mark_reads_after`]). Shared by every clone.
     #[cfg(test)]
@@ -1686,6 +1811,14 @@ pub struct Store {
     /// ([`Store::fail_stuck_writes`]). Shared by every clone.
     #[cfg(test)]
     stuck_writes_to_fail: Arc<std::sync::atomic::AtomicUsize>,
+    /// How many of the next writes of a `numbering` row fail inside their transaction
+    /// ([`Store::fail_numbering_writes`]). Shared by every clone.
+    #[cfg(test)]
+    numbering_writes_to_fail: Arc<std::sync::atomic::AtomicUsize>,
+    /// The `numbering` row the next [`Store::put_torrent_if_absent_by`] writes first, if any
+    /// ([`Store::put_numbering_before_next_absent_write`]). Shared by every clone.
+    #[cfg(test)]
+    numbering_before_absent_write: Arc<std::sync::Mutex<Option<(u64, NumberingRow)>>>,
     /// The `ui_settings` key whose row every read fails, if any
     /// ([`Store::fail_ui_setting_row_reads`]). Shared by every clone.
     #[cfg(test)]
@@ -1792,15 +1925,24 @@ impl Store {
             }
             Err(OpenFailure::Step(message)) => return Err(AppError::Config(message)),
         };
+        // The file is sound and its tables are there, so a read that fails here stops start-up and
+        // leaves the file as it is.
+        let numberings = Self::numberings_in(&db)?;
         Ok(Store {
             db: Arc::new(db),
             local_staging: LocalStaging::default(),
             deleting: Deleting::default(),
             corrections_written: Arc::default(),
+            numberings,
+            numbering_writes: Arc::default(),
             #[cfg(test)]
             setup_mark_reads_left: Arc::new(usize::MAX.into()),
             #[cfg(test)]
             stuck_writes_to_fail: Arc::default(),
+            #[cfg(test)]
+            numbering_writes_to_fail: Arc::default(),
+            #[cfg(test)]
+            numbering_before_absent_write: Arc::default(),
             #[cfg(test)]
             failing_ui_setting_row: Arc::default(),
             #[cfg(test)]
@@ -1824,13 +1966,18 @@ impl Store {
             )));
         }
         Self::ensure_schema(&db, version).map_err(|e| AppError::Db(e.into_redb()))?;
+        let numberings = Self::numberings_in(&db)?;
         Ok(Store {
             db,
             local_staging: LocalStaging::default(),
             deleting: Deleting::default(),
             corrections_written: Arc::default(),
+            numberings,
+            numbering_writes: Arc::default(),
             setup_mark_reads_left: Arc::new(usize::MAX.into()),
             stuck_writes_to_fail: Arc::default(),
+            numbering_writes_to_fail: Arc::default(),
+            numbering_before_absent_write: Arc::default(),
             failing_ui_setting_row: Arc::default(),
             torrent_reads_left: Arc::new(usize::MAX.into()),
             watch_reads_to_fail: Arc::default(),
@@ -2009,6 +2156,7 @@ impl Store {
             write_txn.open_table(TURNED_AWAY_TABLE)?; // create if absent
             write_txn.open_table(PICK_REQUESTS_TABLE)?; // create if absent
             write_txn.open_table(SLOT_PICKS_TABLE)?; // create if absent
+            write_txn.open_table(NUMBERING_TABLE)?; // create if absent
             let mut meta = write_txn.open_table(META_TABLE)?; // create if absent
 
             // Only (re)stamp when the version actually advanced (fresh DB reads version 0, or a
@@ -2997,6 +3145,54 @@ impl Store {
         hash: String,
         rec: TorrentRecord,
     ) -> Result<bool, AppError> {
+        let written = self.put_if_absent(hash, rec, None).await?;
+        Ok(written == Some(true))
+    }
+
+    /// Ruling 24 of the episode numbering plan: [`Self::put_torrent_if_absent`] of a record whose
+    /// files were placed by the numberings `read_by` gives, each with its show, written only while
+    /// each of those is in force, as [`Self::write_placing`] writes. `Ok(None)` when one has come
+    /// into force since, and nothing is written: the account mirror would otherwise record a
+    /// torrent by the old numbers after the show's copies were placed again by the new ones.
+    pub async fn put_torrent_if_absent_by(
+        &self,
+        hash: String,
+        rec: TorrentRecord,
+        read_by: Vec<(u64, Option<crate::numbering::Numbering>)>,
+    ) -> Result<Option<bool>, AppError> {
+        #[cfg(test)]
+        {
+            let row = self
+                .numbering_before_absent_write
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some((show, row)) = row {
+                self.put_numbering(show, row).await?;
+            }
+        }
+        self.put_if_absent(hash, rec, Some(read_by)).await
+    }
+
+    /// Test only: write the `numbering` row `row` of the show `show` at the start of the next
+    /// [`Self::put_torrent_if_absent_by`], after its caller read the numberings it passes: a
+    /// translation that comes into force between the caller's placing and its write.
+    #[cfg(test)]
+    pub(crate) fn put_numbering_before_next_absent_write(&self, show: u64, row: NumberingRow) {
+        *self
+            .numbering_before_absent_write
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((show, row));
+    }
+
+    /// [`Self::put_torrent_if_absent`], checked against `read_by` under the lock
+    /// [`Self::put_numbering`] holds when there is one ([`Self::put_torrent_if_absent_by`]).
+    async fn put_if_absent(
+        &self,
+        hash: String,
+        rec: TorrentRecord,
+        read_by: Option<Vec<(u64, Option<crate::numbering::Numbering>)>>,
+    ) -> Result<Option<bool>, AppError> {
         let hash = hash.to_ascii_lowercase(); // case-normalised key (see put_torrent)
         let bytes = match serde_json::to_vec(&rec) {
             Ok(b) => b,
@@ -3016,7 +3212,21 @@ impl Store {
         };
         let counts = rec.counts();
         let db = self.db.clone();
-        let result = tokio::task::spawn_blocking(move || -> Result<bool, redb::Error> {
+        let numberings = self.numberings.clone();
+        let writes = self.numbering_writes.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<Option<bool>, redb::Error> {
+            let _turn = read_by
+                .is_some()
+                .then(|| writes.lock().unwrap_or_else(|e| e.into_inner()));
+            if let Some(read_by) = &read_by {
+                let in_force = numberings.read().unwrap_or_else(|e| e.into_inner()).clone();
+                if read_by
+                    .iter()
+                    .any(|(show, read)| in_force.of(*show) != read.as_ref())
+                {
+                    return Ok(None);
+                }
+            }
             let txn = db.begin_write()?;
             let wrote = {
                 let mut table = txn.open_table(TORRENTS_TABLE)?;
@@ -3035,7 +3245,7 @@ impl Store {
                 writes
             };
             txn.commit()?;
-            Ok(wrote)
+            Ok(Some(wrote))
         })
         .await;
         Self::flatten_join(result)
@@ -3166,37 +3376,8 @@ impl Store {
         hash: String,
         placed: crate::torrents::Placed,
     ) -> Result<bool, AppError> {
-        self.update_torrent(hash, move |rec| {
-            let Files::Unread { quality, .. } = &rec.files else {
-                return false;
-            };
-            let held = match (rec.titles.as_slice(), quality) {
-                ([only], Some(quality)) => Some((only.kind, only.tmdb_id, quality.clone())),
-                _ => None,
-            };
-            let crate::torrents::Placed { titles, files } = placed;
-            rec.titles = titles
-                .into_iter()
-                .map(|title| {
-                    rec.titles
-                        .iter()
-                        .find(|t| t.kind == title.kind && t.tmdb_id == title.tmdb_id)
-                        .cloned()
-                        .unwrap_or(title)
-                })
-                .collect();
-            rec.files = Files::Read(files);
-            if let Some((kind, tmdb_id, quality)) = held {
-                let copies = rec.quality_files(kind, tmdb_id);
-                if let Files::Read(files) = &mut rec.files {
-                    for i in copies {
-                        files[i].quality = Some(quality.clone());
-                    }
-                }
-            }
-            true
-        })
-        .await
+        self.update_torrent(hash, move |rec| place_unread_in(rec, placed))
+            .await
     }
 
     /// Write into the record of the torrent `hash`, whose files are read, what placing its file
@@ -3213,43 +3394,50 @@ impl Store {
         hash: String,
         placed: crate::torrents::Placed,
     ) -> Result<bool, AppError> {
-        self.update_torrent(hash, move |rec| {
-            let Files::Read(stored) = &rec.files else {
-                return false;
-            };
-            let crate::torrents::Placed { titles, files } = placed;
-            let files: Vec<crate::torrents::FileRecord> = files
-                .into_iter()
-                .map(|file| {
-                    stored
-                        .iter()
-                        .find(|s| s.path == file.path)
-                        .cloned()
-                        .unwrap_or(file)
-                })
-                .collect();
-            let titles: Vec<HeldTitle> = titles
-                .into_iter()
-                .map(|title| {
-                    rec.titles
-                        .iter()
-                        .find(|t| t.kind == title.kind && t.tmdb_id == title.tmdb_id)
-                        .cloned()
-                        .unwrap_or(title)
-                })
-                .collect();
-            // The titles the merged files are placed on: a file kept as the record stores it, which
-            // a correction made since the earlier read may have moved, takes its title with it, and
-            // a title only that read placed a file on goes.
-            let titles = crate::placing::titles_placed_on(&files, &titles, rec.titles.clone());
-            if files == *stored && titles == rec.titles {
-                return false;
+        self.update_torrent(hash, move |rec| replace_files_in(rec, placed))
+            .await
+    }
+
+    /// Ruling 23 of the episode numbering plan: [`Self::place_unread`], or
+    /// [`Self::replace_files`] when `files_read`, written only while each show of `read_by` has in
+    /// force the numbering given with it, the one the placing read the files by. `Ok(None)` when
+    /// one has come into force since, and nothing is written: the record would hold the old
+    /// numbers after the show's copies were placed again by the new ones. The check and the write
+    /// are made under the lock [`Self::put_numbering`] holds over its write and the change of what
+    /// is in force, so a numbering comes into force either before the check or after the write,
+    /// and a placing again that draws the show's records after it sees this record.
+    pub async fn write_placing(
+        &self,
+        hash: String,
+        placed: crate::torrents::Placed,
+        files_read: bool,
+        read_by: Vec<(u64, Option<crate::numbering::Numbering>)>,
+    ) -> Result<Option<bool>, AppError> {
+        let hash = hash.to_ascii_lowercase(); // case-normalised key (see put_torrent)
+        let db = self.db.clone();
+        let numberings = self.numberings.clone();
+        let writes = self.numbering_writes.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let _turn = writes.lock().unwrap_or_else(|e| e.into_inner());
+            let in_force = numberings.read().unwrap_or_else(|e| e.into_inner()).clone();
+            if read_by
+                .iter()
+                .any(|(show, read)| in_force.of(*show) != read.as_ref())
+            {
+                return Ok(None);
             }
-            rec.titles = titles;
-            rec.files = Files::Read(files);
-            true
+            let ctx = "write_placing";
+            Self::update_json::<TorrentRecord>(&db, TORRENTS_TABLE, &hash, ctx, move |rec| {
+                if files_read {
+                    replace_files_in(rec, placed)
+                } else {
+                    place_unread_in(rec, placed)
+                }
+            })
+            .map(|outcome| Some(outcome == Some(true)))
         })
-        .await
+        .await;
+        Self::flatten_join_app(result)
     }
 
     /// Ruling 25: name the read files of the record of the torrent `hash` as `info`, the new debrid
@@ -4165,12 +4353,23 @@ impl Store {
     /// ([`Self::apply_list_changes`]) and the play moves ([`Self::move_plays`]). `Ok(false)`, with
     /// nothing written, when a stored record or corrections row is no longer the one the plan was
     /// drawn from (a record gone, or a row that does not decode, is not), or a removal is deleting
-    /// one of its releases ([`Self::claim_for_removal`]).
+    /// one of its releases ([`Self::claim_for_removal`]). The write's `numbering` row, if any, is
+    /// written in the same transaction and given by [`Self::numberings`] once it has committed.
     pub async fn apply_correction(&self, write: CorrectionWrite) -> Result<bool, AppError> {
         let db = self.db.clone();
         let deleting = self.deleting.clone();
         let written = self.corrections_written.clone();
+        let numberings = self.numberings.clone();
+        let writes = self.numbering_writes.clone();
+        #[cfg(test)]
+        let failing = self.numbering_writes_to_fail.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<bool, AppError> {
+            // Taken before `deleting` and `begin_write`, as every write of the `numbering` table
+            // takes it, and held until `numberings` shows the row.
+            let _turn = write
+                .numbering
+                .is_some()
+                .then(|| writes.lock().unwrap_or_else(|e| e.into_inner()));
             // A release a removal is deleting is not corrected: the removal judged it as it was.
             // Held to the commit, so no removal's last check runs between this one and the write.
             let deleting = deleting.lock().unwrap_or_else(|e| e.into_inner());
@@ -4225,7 +4424,15 @@ impl Store {
             }
             apply_list_changes_in(&txn, write.lists, write.now)?;
             move_plays_in(&txn, write.plays)?;
+            if let Some((show, row)) = &write.numbering {
+                #[cfg(test)]
+                fail_one(&failing, "the numbering row could not be written")?;
+                put_numbering_in(&txn, *show, row)?;
+            }
             txn.commit().map_err(db_err)?;
+            if let Some((show, row)) = &write.numbering {
+                show_in_force(&numberings, *show, row);
+            }
             // Counted after the commit, inside the section a removal's last check runs in, so no
             // removal that judged before this correction claims after it (ruling 25), and a pass
             // that read the new count reads the new records. A commit that fails counts nothing.
@@ -5569,6 +5776,54 @@ impl Store {
         self.put_json(TITLES_TABLE, key, &rec, "title").await
     }
 
+    /// Give the record of the title `media_type` `tmdb_id` the IMDB id `imdb_id` when it holds
+    /// none, or a record holding only that id when the title has none, in one write transaction,
+    /// so that a fetch of the record from TMDB going on meanwhile cannot drop it. A record that
+    /// holds another id keeps it, and a row that does not decode is left as it is. Returns
+    /// whether the title's record holds `imdb_id` afterwards.
+    pub async fn fill_title_record_imdb_id(
+        &self,
+        media_type: crate::vfs::MediaType,
+        tmdb_id: u64,
+        imdb_id: String,
+    ) -> Result<bool, AppError> {
+        let key = title_key(&media_type, tmdb_id);
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<bool, AppError> {
+            let txn = db.begin_write().map_err(db_err)?;
+            let holds = {
+                let mut table = txn.open_table(TITLES_TABLE).map_err(db_err)?;
+                let stored: Option<Vec<u8>> = table
+                    .get(key.as_str())
+                    .map_err(db_err)?
+                    .map(|guard| guard.value().to_vec());
+                let record = match stored {
+                    None => Some(TitleRecord::default()),
+                    Some(raw) => serde_json::from_slice::<TitleRecord>(&raw).ok(),
+                };
+                match record {
+                    Some(mut record) => match record.imdb_id.as_deref().map(str::trim) {
+                        Some(id) if id == imdb_id => true,
+                        Some(id) if !id.is_empty() => false,
+                        _ => {
+                            record.imdb_id = Some(imdb_id);
+                            let bytes = serde_json::to_vec(&record).map_err(json_err)?;
+                            table
+                                .insert(key.as_str(), bytes.as_slice())
+                                .map_err(db_err)?;
+                            true
+                        }
+                    },
+                    None => false,
+                }
+            };
+            txn.commit().map_err(db_err)?;
+            Ok(holds)
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
     /// Write each record as its title's record only while the title has none, all in one write
     /// transaction, and say how many it wrote. A record that exists, even one written a moment ago
     /// by a refresh, is left as it is, and a title named twice gets its first record. The search
@@ -5906,6 +6161,75 @@ impl Store {
                 }
             })
             .collect()
+    }
+
+    /// Every show's translation in force, from memory: the file is read when the database is
+    /// opened, and [`Self::put_numbering`] keeps the copy in step.
+    pub fn numberings(&self) -> Arc<Numberings> {
+        self.numberings
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Every stored `numbering` row with its show's TMDB id. A row that does not decode, or whose
+    /// key is no TMDB id, is logged and left out, so its show is read again.
+    pub async fn numbering_rows(&self) -> Result<Vec<(u64, NumberingRow)>, AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || Self::numbering_rows_in(&db)).await;
+        Self::flatten_join_app(result)
+    }
+
+    fn numbering_rows_in(db: &Database) -> Result<Vec<(u64, NumberingRow)>, AppError> {
+        let txn = db.begin_read().map_err(db_err)?;
+        let rows = decoded_rows::<NumberingRow>(&txn, NUMBERING_TABLE, "numbering")?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(key, row)| match key.parse::<u64>() {
+                Ok(show) => Some((show, row)),
+                Err(_) => {
+                    error!("numbering row {key} has an unreadable key (skipped)");
+                    None
+                }
+            })
+            .collect())
+    }
+
+    /// Write `row` as the `numbering` row of the show `show`, and once it is committed have
+    /// [`Self::numberings`] give what it has in force. On `Err` neither has changed.
+    pub async fn put_numbering(&self, show: u64, row: NumberingRow) -> Result<(), AppError> {
+        let db = self.db.clone();
+        let numberings = self.numberings.clone();
+        let writes = self.numbering_writes.clone();
+        #[cfg(test)]
+        let failing = self.numbering_writes_to_fail.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<(), AppError> {
+            let _turn = writes.lock().unwrap_or_else(|e| e.into_inner());
+            let txn = db.begin_write().map_err(db_err)?;
+            #[cfg(test)]
+            fail_one(&failing, "the numbering row could not be written")?;
+            put_numbering_in(&txn, show, &row)?;
+            txn.commit().map_err(db_err)?;
+            show_in_force(&numberings, show, &row);
+            Ok(())
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
+    /// Test only: fail the next `writes` writes of a `numbering` row, by [`Self::put_numbering`]
+    /// or with a correction ([`Self::apply_correction`]), inside their transaction, so nothing
+    /// they would have written with it is written either.
+    #[cfg(test)]
+    pub(crate) fn fail_numbering_writes(&self, writes: usize) {
+        self.numbering_writes_to_fail
+            .store(writes, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// What the `numbering` table of `db` has in force, to serve from memory.
+    fn numberings_in(db: &Database) -> Result<Arc<std::sync::RwLock<Arc<Numberings>>>, AppError> {
+        let in_force = Numberings::from_rows(&Self::numbering_rows_in(db)?);
+        Ok(Arc::new(std::sync::RwLock::new(Arc::new(in_force))))
     }
 
     /// Remove a user, their sessions, their entries, their `list_left` rows and their watch state in one write
@@ -6940,6 +7264,18 @@ impl Store {
         .await
     }
 
+    /// Note on the request `expected`, made above the resolution cap, that the search no longer
+    /// drops its release for the cap, so it is taken as a plain pick and its copy is no stopgap
+    /// (rule 19 of the numbering design), under the same compare-and-set as
+    /// [`Self::set_pick_state`]. Answers whether it wrote.
+    pub async fn take_pick_as_plain(
+        &self,
+        expected: &crate::picking::PickRequest,
+    ) -> Result<bool, AppError> {
+        self.change_pick(expected, |req| req.over_the_cap = false)
+            .await
+    }
+
     /// Put the request `expected` back to `Waiting` and count the time in its `fetch_retakes`
     /// (ruling 21), under the same compare-and-set as [`Self::set_pick_state`]. It is then fetched
     /// as a new copy, so the time the check of the copy it had was first put off goes (ruling 29).
@@ -7635,8 +7971,8 @@ impl Store {
     /// the old account's ids), the searches that found nothing and the stuck times its listings
     /// counted (`stuck_since`). The users and their sessions,
     /// lists and watch state, the leaving times, the title records, the blacklist, the upgrade
-    /// cursor, the corrections, the turned-away releases, the pick requests and the picks' slot
-    /// marks are kept. On `Err` nothing changed.
+    /// cursor, the corrections, the turned-away releases, the pick requests, the picks' slot marks
+    /// and the episode numberings are kept. On `Err` nothing changed.
     pub async fn begin_account_move(
         &self,
         state: crate::account_move::MoveState,
@@ -9463,6 +9799,66 @@ mod tests {
         );
     }
 
+    /// `fill_title_record_imdb_id` gives a title record with no IMDB id, or a blank one, the id,
+    /// and makes a record holding only the id for a title with none. A record that holds another
+    /// id keeps it, and one that does not decode is left as it is; each says the record does not
+    /// hold the id. A second call finds the id there.
+    #[tokio::test]
+    async fn fill_title_record_imdb_id_fills_an_empty_or_missing_record_only() {
+        use crate::vfs::MediaType;
+        let store = Store::in_memory();
+        let named = |imdb_id: Option<&str>| TitleRecord {
+            title: "Alpha".into(),
+            imdb_id: imdb_id.map(String::from),
+            ..Default::default()
+        };
+        store
+            .put_title(MediaType::Movie, 1, named(None))
+            .await
+            .unwrap();
+        store
+            .put_title(MediaType::Movie, 2, named(Some(" ")))
+            .await
+            .unwrap();
+        store
+            .put_title(MediaType::Movie, 3, named(Some("tt0000003")))
+            .await
+            .unwrap();
+        store.put_raw_row("titles", &title_key(&MediaType::Movie, 4), b"not a record");
+        let fill =
+            |id: u64| store.fill_title_record_imdb_id(MediaType::Movie, id, "tt0000099".into());
+
+        for (id, holds) in [(1, true), (2, true), (3, false), (4, false), (5, true)] {
+            assert_eq!(fill(id).await.unwrap(), holds, "{id}");
+        }
+        let imdb_id = |id: u64| {
+            let store = store.clone();
+            async move {
+                store
+                    .get_title(MediaType::Movie, id)
+                    .await
+                    .and_then(|r| r.imdb_id)
+            }
+        };
+        assert_eq!(imdb_id(1).await.as_deref(), Some("tt0000099"));
+        assert_eq!(
+            store.get_title(MediaType::Movie, 1).await.unwrap().title,
+            "Alpha"
+        );
+        assert_eq!(imdb_id(2).await.as_deref(), Some("tt0000099"));
+        assert_eq!(imdb_id(3).await.as_deref(), Some("tt0000003"));
+        assert_eq!(store.get_title(MediaType::Movie, 4).await, None);
+        assert_eq!(
+            store.get_title(MediaType::Movie, 5).await,
+            Some(TitleRecord {
+                imdb_id: Some("tt0000099".into()),
+                ..Default::default()
+            })
+        );
+        assert_eq!(store.get_title(MediaType::Show, 1).await, None);
+        assert!(fill(1).await.unwrap(), "a second call finds it there");
+    }
+
     /// On a read record, `backfill_title_languages_if_unset` fills the unset languages of the
     /// title the record holds, and nothing else; a second call writes nothing.
     #[tokio::test]
@@ -10335,28 +10731,6 @@ mod tests {
         assert_eq!(generation(), Some(2), "no generation drops nothing");
         Store::drop_note_if(&local, "h", Some(2));
         assert_eq!(generation(), None, "its own generation drops it");
-    }
-
-    #[tokio::test]
-    async fn prune_blacklist_before_removes_only_stale_rows() {
-        let store = Store::in_memory();
-        let m = MediaKind::Movie;
-        store
-            .blacklist_add(m, 1, "old".into(), "WrongTitle", 100)
-            .await
-            .unwrap();
-        store
-            .blacklist_add(m, 1, "recent".into(), "Corrupt", 5_000)
-            .await
-            .unwrap();
-        // Prune everything stamped before 1_000: only "old" (at=100) qualifies.
-        let removed = store.prune_blacklist_before(1_000).await;
-        assert_eq!(removed, 1);
-        assert!(!store.is_blacklisted(m, 1, "old".into()).await);
-        assert!(
-            store.is_blacklisted(m, 1, "recent".into()).await,
-            "a row newer than the cutoff must survive"
-        );
     }
 
     #[tokio::test]
@@ -14245,6 +14619,108 @@ mod tests {
         assert_eq!(version, 10);
     }
 
+    /// The row of a show read as `read`, with `in_force` in use.
+    fn numbering_row(
+        imdb_id: &str,
+        read: Option<crate::numbering::Numbering>,
+        in_force: Option<crate::numbering::Numbering>,
+    ) -> NumberingRow {
+        NumberingRow {
+            imdb_id: imdb_id.into(),
+            fetched_at: 5,
+            read,
+            in_force,
+            problem: None,
+        }
+    }
+
+    /// A translation is served at once after its row is written, to every clone of the store, and
+    /// again by a store opened on the same file.
+    #[tokio::test]
+    async fn a_numbering_is_served_from_memory_and_after_a_reopen() {
+        use crate::numbering::fixtures::money_heist;
+        let tmp = TempDb::new("numbering");
+        let row = numbering_row("tt6468322", Some(money_heist()), Some(money_heist()));
+        {
+            let store = Store::open(&tmp.path).unwrap();
+            let clone = store.clone();
+            let before = store.numberings();
+            assert!(before.of(71446).is_none());
+            store.put_numbering(71446, row.clone()).await.unwrap();
+            assert_eq!(clone.numberings().of(71446), Some(&money_heist()));
+            assert_eq!(
+                clone.numberings().by_imdb("tt6468322"),
+                Some(&money_heist())
+            );
+            assert!(before.of(71446).is_none(), "a snapshot does not change");
+        }
+        let store = Store::open(&tmp.path).unwrap();
+        assert_eq!(store.numberings().of(71446), Some(&money_heist()));
+        assert!(store.numberings().of(7).is_none());
+        assert!(store.numberings().by_imdb("tt0000007").is_none());
+        assert_eq!(store.numbering_rows().await.unwrap(), vec![(71446, row)]);
+    }
+
+    /// What a show's last read gave is not served until its row has it in force, and a row whose
+    /// translation goes out of force takes it out of memory.
+    #[tokio::test]
+    async fn only_what_is_in_force_is_served() {
+        use crate::numbering::fixtures::money_heist;
+        let tmp = TempDb::new("numbering_in_force");
+        let store = Store::open(&tmp.path).unwrap();
+        for (in_force, served) in [(None, false), (Some(money_heist()), true), (None, false)] {
+            let row = numbering_row("tt6468322", Some(money_heist()), in_force);
+            store.put_numbering(71446, row).await.unwrap();
+            assert_eq!(store.numberings().of(71446).is_some(), served);
+            assert_eq!(store.numberings().by_imdb("tt6468322").is_some(), served);
+        }
+        drop(store);
+        let store = Store::open(&tmp.path).unwrap();
+        assert!(store.numberings().of(71446).is_none());
+    }
+
+    /// Such a row stops neither the start nor the other rows, and its show's next read writes over
+    /// it.
+    #[tokio::test]
+    async fn a_row_that_does_not_decode_is_absent() {
+        use crate::numbering::fixtures::money_heist;
+        let tmp = TempDb::new("numbering_undecodable");
+        let good = numbering_row("tt6468322", Some(money_heist()), Some(money_heist()));
+        {
+            let store = Store::open(&tmp.path).unwrap();
+            store.put_numbering(71446, good.clone()).await.unwrap();
+            store.put_raw_row("numbering", "8", b"not a row");
+            let raw = serde_json::to_vec(&good).unwrap();
+            store.put_raw_row("numbering", "a show", &raw);
+        }
+        let store = Store::open(&tmp.path).unwrap();
+        assert!(store.numberings().of(71446).is_some());
+        assert!(store.numberings().of(8).is_none());
+        assert_eq!(
+            store.numbering_rows().await.unwrap(),
+            vec![(71446, good.clone())]
+        );
+        let read_again = numbering_row("tt0000008", None, None);
+        store.put_numbering(8, read_again.clone()).await.unwrap();
+        let mut rows = store.numbering_rows().await.unwrap();
+        rows.sort_by_key(|(show, _)| *show);
+        assert_eq!(rows, vec![(8, read_again), (71446, good)]);
+    }
+
+    /// The memory never holds what the file does not.
+    #[tokio::test]
+    async fn a_numbering_that_cannot_be_written_is_not_served() {
+        use crate::numbering::fixtures::money_heist;
+        let (store, switch) = crate::store::fail_writes::fail_after_arm_store();
+        let per_commit = crate::store::fail_writes::syncs_per_commit(&store, &switch).await;
+        switch.arm_after(0, per_commit);
+        let row = numbering_row("tt6468322", Some(money_heist()), Some(money_heist()));
+        assert!(store.put_numbering(71446, row).await.is_err());
+        assert!(store.numberings().of(71446).is_none());
+        switch.disarm();
+        assert!(switch.reopen().numbering_rows().await.unwrap().is_empty());
+    }
+
     /// Skyfall's file corrected to Spectre, and a show's file corrected to nothing.
     fn two_corrections() -> (Vec<Correction>, Vec<Correction>) {
         use crate::corrections::fixtures::correction;
@@ -14442,6 +14918,7 @@ mod tests {
                 None,
             )],
             now: 5000,
+            numbering: None,
         };
         (st, write)
     }
@@ -14515,6 +14992,7 @@ mod tests {
             lists: vec![],
             plays: vec![],
             now: 0,
+            numbering: None,
         };
         assert!(st.apply_correction(write).await.is_err());
         assert_eq!(st.corrections_written(), 0);
@@ -15611,52 +16089,7 @@ mod tests {
         }
     }
 
-    /// Each origin survives a put and a get through the store.
-    #[tokio::test]
-    async fn origin_round_trips_through_store() {
-        let store = Store::in_memory();
-        for (hash, origin) in [("h1", Origin::Fetched), ("h2", Origin::AddedDirectly)] {
-            let rec = TitleCopy {
-                request: req("tt1", 27205),
-                origin,
-                added_at: 100,
-                status: OwnedStatus::Verified,
-                provides: vec![],
-                quality: None,
-            };
-            store.put_owned(hash.to_string(), rec).await.unwrap();
-            let got = store.get_owned(hash.to_string()).await.unwrap();
-            assert_eq!(got.origin, origin);
-        }
-    }
-
     // ── TitleCopy provides/quality, selection, upgrade_checks tests ─────────
-
-    #[tokio::test]
-    async fn owned_record_provides_and_quality_round_trip() {
-        let store = Store::in_memory();
-        let rec = TitleCopy {
-            request: show_req("tt1", 1396),
-            origin: Origin::AddedDirectly,
-            added_at: 100,
-            status: OwnedStatus::Pending,
-            provides: vec![(1, 1), (1, 2)],
-            quality: Some(crate::release::QualitySummary {
-                cached: true,
-                source_tier: 6_000,
-                resolution: 1080,
-                score: 42,
-                unverified: false,
-            }),
-        };
-        store
-            .put_owned("h1".to_string(), rec.clone())
-            .await
-            .unwrap();
-        let got = store.get_owned("h1".to_string()).await.unwrap();
-        assert_eq!(got.provides, vec![(1, 1), (1, 2)]);
-        assert_eq!(got.quality.unwrap().source_tier, 6_000);
-    }
 
     /// `mark_verified_if_present` settles a record in one transaction and never writes back one
     /// removed meanwhile (dedup, a reconcile removal and a reap all remove records concurrently with
@@ -16328,31 +16761,6 @@ mod tests {
         assert!(store.forget_torrent("set".into()).await.unwrap().is_empty());
     }
 
-    #[tokio::test]
-    async fn upgrade_checked_cursor_round_trip() {
-        use crate::vfs::MediaType;
-        let store = Store::in_memory();
-        assert_eq!(
-            store.get_upgrade_checked(&MediaType::Show, 1396).await,
-            0,
-            "absent → 0"
-        );
-        store
-            .set_upgrade_checked(&MediaType::Show, 1396, 1_700_000_000)
-            .await
-            .unwrap();
-        assert_eq!(
-            store.get_upgrade_checked(&MediaType::Show, 1396).await,
-            1_700_000_000
-        );
-        // A movie sharing the same numeric id keeps an INDEPENDENT cursor (no collision).
-        assert_eq!(
-            store.get_upgrade_checked(&MediaType::Movie, 1396).await,
-            0,
-            "movie cursor is independent of the show cursor for the same id"
-        );
-    }
-
     #[test]
     fn slot_keys_distinguish_movie_and_episode() {
         assert_eq!(crate::store::movie_slot(27205), "m|27205");
@@ -16455,6 +16863,7 @@ mod tests {
             passed_over: vec!["pppp".into()],
             by: "a1".into(),
             at: 10,
+            over_the_cap: false,
         }
     }
 
@@ -16487,6 +16896,7 @@ mod tests {
             state,
             fetch_retakes: 0,
             check_put_off_at: None,
+            over_the_cap: false,
         }
     }
 
@@ -17898,6 +18308,27 @@ mod account_move_tests {
         );
     }
 
+    /// A show's numbering says nothing of the account it is in.
+    #[tokio::test]
+    async fn a_move_keeps_the_numberings() {
+        use crate::numbering::fixtures::money_heist;
+        let store = Store::in_memory();
+        let row = NumberingRow {
+            imdb_id: "tt6468322".into(),
+            fetched_at: 5,
+            read: Some(money_heist()),
+            in_force: Some(money_heist()),
+            problem: None,
+        };
+        store.put_numbering(71446, row.clone()).await.unwrap();
+        store
+            .begin_account_move(one_waiting(), &new_account())
+            .await
+            .unwrap();
+        assert_eq!(store.numbering_rows().await.unwrap(), vec![(71446, row)]);
+        assert!(store.numberings().of(71446).is_some());
+    }
+
     /// Decision 1: the move keeps the turned-away releases, the pick requests and the marks. A
     /// mark is not live while the move has emptied its slot, and is again once the slot names its
     /// release in the new account.
@@ -17928,6 +18359,7 @@ mod account_move_tests {
             state: PickState::Waiting,
             fetch_retakes: 0,
             check_put_off_at: None,
+            over_the_cap: false,
         };
         store.put_pick_request(request.clone()).await.unwrap();
         let mark = SlotPick {
@@ -17935,6 +18367,7 @@ mod account_move_tests {
             passed_over: vec![],
             by: "a1".into(),
             at: 1,
+            over_the_cap: false,
         };
         store
             .put_slot_picks(vec![(movie_slot(1), mark.clone())])

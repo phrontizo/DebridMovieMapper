@@ -40,5 +40,5 @@ Plain Docker/Compose never restart an unhealthy container (`restart:` policies a
 Benign connection errors (client disconnects, our own header-read timeout) are classified by `is_benign_connection_error` (io-kind source check, then the `dbg_is_ignorable_disconnect` Debug-string fallback) and dropped silently; `real_header_read_timeout_is_classified_ignorable` drives a real hyper timeout through that same function.
 It resolves `PORT` via the shared `config::resolve_port` (the logic `EnvOnly` uses for the server) so the probe can never target the wrong port.
 On shutdown the wait for the scheduler is bounded by an 8s `tokio::time::timeout`, so a scan loop parked in a slow provider call or rate-limiter backpressure can't push graceful shutdown past `docker stop`'s ~10s grace into a SIGKILL.
-The periodic reconcile/episode/upgrade jobs are not drained: `scheduler::periodic` cancels them at the await point they are parked on as soon as shutdown is signalled.
+The periodic reconcile/episode/upgrade jobs are not drained: `scheduler::periodic_or_nudged` and `scheduler::upgrade_schedule` cancel them at the await point they are parked on as soon as shutdown is signalled.
 An upgrade candidate cut off mid-staging keeps its staging intent open, so the account mirror never adopts it and the scan loop's staging sweep deletes it (`upgrade::sweep_staging_intents`).

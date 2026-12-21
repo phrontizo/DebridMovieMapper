@@ -14,6 +14,7 @@ use crate::corrections::{by_listed_path, Correction, Scope};
 use crate::error::AppError;
 use crate::jellyfin_sync::{record_server, titles_of_item, MappedItem};
 use crate::keeping::{own_titles, TitleKey};
+use crate::numbering::{FileNumbering, Numberings};
 use crate::placing::titles_placed_on;
 use crate::rd_client::{TorrentFile, TorrentInfo};
 use crate::schema_v10::{film_placements, show_placements};
@@ -248,6 +249,7 @@ pub(crate) async fn plan(
         .try_all_selection()
         .await
         .map_err(|_| Refused::Unreadable)?;
+    let numberings = app.store.numberings();
     let mut planned = Vec::with_capacity(copies_drawn.len());
     for (subject, hash, record, corrections) in &copies_drawn {
         let change = match (subject, &to) {
@@ -269,6 +271,7 @@ pub(crate) async fn plan(
             corrections,
             listing: &listing,
             selection: &selection,
+            numberings: &numberings,
         };
         planned.push(plan_copy(&drawn, change, by, now)?);
     }
@@ -711,6 +714,7 @@ async fn apply_within(
         lists: plan.lists.clone(),
         plays: plan.plays.clone(),
         now,
+        numbering: None,
     };
     #[cfg(test)]
     if let Some(drawn) = &waits.plan_drawn {
@@ -1434,6 +1438,8 @@ struct Drawn<'a> {
     /// The release's listing, which holds every file of the record.
     listing: &'a TorrentInfo,
     selection: &'a [(String, SelectionEntry)],
+    /// The shows' translations in force, which a show's files are read in.
+    numberings: &'a Numberings,
 }
 
 /// The plan of one copy, with the titles its files were and are shown as.
@@ -1587,10 +1593,18 @@ fn held_title(record: &TorrentRecord, placement: &Placement) -> Option<HeldTitle
 /// The release's cached listing when it lists every file of the record as the record holds it,
 /// else the record's files as a listing ([`listing_of_files`]).
 async fn listing_for(store: &crate::store::Store, hash: &str, files: &[FileRecord]) -> TorrentInfo {
-    store
-        .load_all_infos()
-        .await
-        .into_values()
+    listing_among(store.load_all_infos().await.values(), hash, files)
+}
+
+/// [`listing_for`] among the cached listings `infos`, so a caller that draws many records reads
+/// the cache once.
+pub(crate) fn listing_among<'a>(
+    infos: impl IntoIterator<Item = &'a TorrentInfo>,
+    hash: &str,
+    files: &[FileRecord],
+) -> TorrentInfo {
+    infos
+        .into_iter()
         .find(|info| {
             info.hash.eq_ignore_ascii_case(hash)
                 && files.iter().all(|f| {
@@ -1599,6 +1613,7 @@ async fn listing_for(store: &crate::store::Store, hash: &str, files: &[FileRecor
                         .any(|l| l.path == f.path && l.bytes == f.bytes)
                 })
         })
+        .cloned()
         .unwrap_or_else(|| listing_of_files(files))
 }
 
@@ -1643,28 +1658,66 @@ fn plan_copy(
     let paired: HashMap<String, &Correction> = by_listed_path(row, &listing_of_files(files));
     let correction_of = |file: &FileRecord| paired.get(&file.path).copied();
     let arrived = arrival_before_corrections(record, row);
+    // The placements the names of the files at `moving` give as files of the show `show`, in
+    // order: read in one numbering with the record's other video files on or beside the show that
+    // no correction names, under the show's translation and for the episode the copy was fetched
+    // for ([`show_placements`]). With no translation each file is read on its own.
+    let read_as_the_show = |show: u64, moving: &[usize]| {
+        let in_the_show = |file: &FileRecord| {
+            placed_title(&file.placement)
+                == Some(TitleRef {
+                    kind: MediaKind::Series,
+                    tmdb_id: show,
+                })
+        };
+        let read: Vec<usize> = (0..files.len())
+            .filter(|j| {
+                moving.contains(j)
+                    || (in_the_show(&files[*j])
+                        && correction_of(&files[*j]).is_none()
+                        && is_video_file(&files[*j].path))
+            })
+            .collect();
+        let videos = read
+            .iter()
+            .map(|&j| listed(drawn.listing, &files[j]))
+            .collect::<Result<Vec<_>, _>>()?;
+        let searched = record.fetched_for.and_then(|f| f.episode_of(show));
+        let numbering = drawn.numberings.of(show);
+        Ok::<_, Refused>(
+            read.into_iter()
+                .zip(show_placements(
+                    drawn.listing,
+                    &videos,
+                    show,
+                    numbering,
+                    searched,
+                ))
+                .filter(|(j, _)| moving.contains(j))
+                .map(|(_, placed)| placed)
+                .collect::<Vec<_>>(),
+        )
+    };
 
-    // Each file that moves, by its index, with its new placement.
-    let mut moves: Vec<(usize, Placement)> = Vec::new();
+    // Each file that moves, by its index, with its new placement and how its name was read for it.
+    let mut moves: Vec<(usize, Placement, FileNumbering)> = Vec::new();
     let mut undone: Vec<&Correction> = Vec::new();
+    let as_named = |placement: Placement| (placement, FileNumbering::AsNamed);
     let (from, to, scope) = match change {
         Change::File { path, to } => {
             let i = correctable_file(files, path)?;
-            let placement = match &to {
-                Resolved::Film(t) => Placement::Film { tmdb_id: t.tmdb_id },
-                Resolved::Episodes(t, episodes) => Placement::Episodes {
+            let (placement, numbering) = match &to {
+                Resolved::Film(t) => as_named(Placement::Film { tmdb_id: t.tmdb_id }),
+                Resolved::Episodes(t, episodes) => as_named(Placement::Episodes {
                     tmdb_id: t.tmdb_id,
                     episodes: episodes.clone(),
-                },
-                Resolved::Show(t) => {
-                    let video = listed(drawn.listing, &files[i])?;
-                    show_placements(drawn.listing, &[video], t.tmdb_id)
-                        .pop()
-                        .unwrap_or(Placement::Nothing { beside: None })
-                }
-                Resolved::Nothing => Placement::Nothing { beside: None },
+                }),
+                Resolved::Show(t) => read_as_the_show(t.tmdb_id, &[i])?
+                    .pop()
+                    .unwrap_or_else(|| as_named(Placement::Nothing { beside: None })),
+                Resolved::Nothing => as_named(Placement::Nothing { beside: None }),
             };
-            moves.push((i, placement));
+            moves.push((i, placement, numbering));
             let from = held_title(record, &files[i].placement);
             (from.into_iter().collect(), to.title().cloned(), Scope::File)
         }
@@ -1678,8 +1731,11 @@ fn plan_copy(
                 .map(|&i| listed(drawn.listing, &files[i]))
                 .collect::<Result<Vec<_>, _>>()?;
             let placements = match &to {
-                Resolved::Film(t) => film_placements(&videos, t.tmdb_id),
-                Resolved::Show(t) => show_placements(drawn.listing, &videos, t.tmdb_id),
+                Resolved::Film(t) => film_placements(&videos, t.tmdb_id)
+                    .into_iter()
+                    .map(as_named)
+                    .collect(),
+                Resolved::Show(t) => read_as_the_show(t.tmdb_id, &moved)?,
                 // The largest file is the episodes, as it would be the film, and the others sit
                 // beside the show.
                 Resolved::Episodes(t, episodes) => film_placements(&videos, t.tmdb_id)
@@ -1696,10 +1752,17 @@ fn plan_copy(
                             }),
                         },
                     })
+                    .map(as_named)
                     .collect(),
-                Resolved::Nothing => vec![Placement::Nothing { beside: None }; moved.len()],
+                Resolved::Nothing => {
+                    vec![as_named(Placement::Nothing { beside: None }); moved.len()]
+                }
             };
-            moves = moved.into_iter().zip(placements).collect();
+            moves = moved
+                .into_iter()
+                .zip(placements)
+                .map(|(j, (placement, numbering))| (j, placement, numbering))
+                .collect();
             let from = record
                 .titles
                 .iter()
@@ -1726,11 +1789,46 @@ fn plan_copy(
                     continue;
                 };
                 if undone.iter().any(|u| std::ptr::eq(*u, c)) {
-                    moves.push((j, c.was.clone()));
+                    moves.push((j, c.was.clone(), FileNumbering::AsNamed));
                     if let Some(title) = held_title(record, &file.placement) {
                         if !from.contains(&title) {
                             from.push(title);
                         }
+                    }
+                }
+            }
+            // A file put back on or beside a show is read again as the show's file, with the
+            // others put back on it: it may have been read in a translation when it was placed,
+            // which its placement alone does not say, and the show's numbering may have changed
+            // since, to another translation or to none.
+            let mut shows: Vec<u64> = Vec::new();
+            for (_, was, _) in &moves {
+                if let Some(TitleRef {
+                    kind: MediaKind::Series,
+                    tmdb_id,
+                }) = placed_title(was)
+                {
+                    if !shows.contains(&tmdb_id) {
+                        shows.push(tmdb_id);
+                    }
+                }
+            }
+            for show in shows {
+                let back: Vec<usize> = moves
+                    .iter()
+                    .filter(|(_, was, _)| {
+                        placed_title(was)
+                            == Some(TitleRef {
+                                kind: MediaKind::Series,
+                                tmdb_id: show,
+                            })
+                    })
+                    .map(|(j, _, _)| *j)
+                    .collect();
+                let read = read_as_the_show(show, &back)?;
+                for (j, placed) in back.into_iter().zip(read) {
+                    if let Some(m) = moves.iter_mut().find(|(k, _, _)| *k == j) {
+                        (m.1, m.2) = placed;
                     }
                 }
             }
@@ -1739,16 +1837,24 @@ fn plan_copy(
     };
     // A change that shows every file as it is shown now changes nothing, though its row would say
     // it (ruling 21); an undo always takes a row away.
-    if undone.is_empty() && moves.iter().all(|(j, p)| files[*j].placement == *p) {
+    if undone.is_empty()
+        && moves
+            .iter()
+            .all(|(j, p, n)| files[*j].placement == *p && files[*j].numbering == *n)
+    {
         return Err(Refused::NothingToChange);
     }
 
-    let corrected = |j: usize, placement: &Placement, earlier: Option<&Correction>| {
+    let corrected = |j: usize,
+                     placement: &Placement,
+                     numbering: FileNumbering,
+                     earlier: Option<&Correction>| {
         let file = &files[j];
         Correction {
             path: file.path.clone(),
             bytes: file.bytes,
             to: placement.clone(),
+            numbering,
             title: to.clone().filter(|_| placed_title(placement).is_some()),
             was: earlier.map_or_else(|| file.placement.clone(), |c| c.was.clone()),
             was_title: earlier.map_or_else(
@@ -1771,33 +1877,35 @@ fn plan_copy(
         // of the files that had none after it.
         let mut written = vec![false; moves.len()];
         for c in row {
-            let moved = moves.iter().position(|(j, _)| {
+            let moved = moves.iter().position(|(j, _, _)| {
                 correction_of(&files[*j]).is_some_and(|earlier| std::ptr::eq(earlier, c))
             });
             match moved {
                 Some(k) => {
-                    corrections.push(corrected(moves[k].0, &moves[k].1, Some(c)));
+                    let (j, placement, numbering) = &moves[k];
+                    corrections.push(corrected(*j, placement, *numbering, Some(c)));
                     written[k] = true;
                 }
                 None => corrections.push(c.clone()),
             }
         }
-        for ((j, placement), written) in moves.iter().zip(written) {
+        for ((j, placement, numbering), written) in moves.iter().zip(written) {
             if !written {
-                corrections.push(corrected(*j, placement, None));
+                corrections.push(corrected(*j, placement, *numbering, None));
             }
         }
     } else {
         corrections = row.iter().filter(|c| !is_undone(c)).cloned().collect();
         put_back = moves
             .iter()
-            .filter_map(|(j, _)| correction_of(&files[*j])?.was_title.clone())
+            .filter_map(|(j, _, _)| correction_of(&files[*j])?.was_title.clone())
             .collect();
     }
 
     let mut placed = files.to_vec();
-    for (j, placement) in &moves {
+    for (j, placement, numbering) in &moves {
         placed[*j].placement = placement.clone();
+        placed[*j].numbering = *numbering;
     }
     // The titles as placing takes them: those the corrections store, in the order of the files,
     // then those an undo puts back, then the record's.
@@ -1860,7 +1968,7 @@ fn listed<'a>(listing: &'a TorrentInfo, file: &FileRecord) -> Result<&'a Torrent
 /// (`e|tmdb|season|episode`) does only while the file it names is placed on the episode, since
 /// the tree checks an episode's slot by its file: another file of the release placed on it does
 /// not count. A slot of another shape is left alone.
-fn serves(record: &TorrentRecord, slot: &str, entry: &SelectionEntry) -> bool {
+pub(crate) fn serves(record: &TorrentRecord, slot: &str, entry: &SelectionEntry) -> bool {
     let placed = match &record.files {
         Files::Read(files) => files
             .iter()
@@ -2327,6 +2435,7 @@ mod tests {
                 path: SKYFALL_FILE.into(),
                 bytes: 9 * GB,
                 to: the_film_is(206647),
+                numbering: FileNumbering::AsNamed,
                 title: Some(spectre()),
                 was: the_film_is(37724),
                 was_title: Some(skyfall()),
@@ -4333,7 +4442,10 @@ mod tests {
             ..Default::default()
         };
         let videos: Vec<&TorrentFile> = listing.files.iter().collect();
-        let expected = show_placements(&listing, &videos, 1399);
+        let expected: Vec<Placement> = show_placements(&listing, &videos, 1399, None, None)
+            .into_iter()
+            .map(|(placement, _)| placement)
+            .collect();
         assert_eq!(
             expected[..2],
             [
@@ -4348,6 +4460,203 @@ mod tests {
         assert_eq!(after, expected);
         assert_eq!(copy.after.titles, [from_tmdb(MediaKind::Series, 1399)]);
         assert!(copy.corrections.iter().all(|c| c.scope == Scope::Title));
+    }
+
+    /// Rule 8 of the episode numbering design: a show corrected as a whole to a show with a
+    /// translation has its files' names read in that translation, as the scan places them, and each
+    /// correction keeps how its file's name was read.
+    #[tokio::test]
+    async fn a_show_becomes_a_show_with_a_translation_read_in_it() {
+        use crate::numbering::FileNumbering;
+        const PART_5: &str = "Show.S05E09.mkv";
+        const CUT: &str = "Show.S01E05.mkv";
+        let files = vec![
+            episode_file(PART_5, 2 * GB, 1396, &[(5, 9)]),
+            episode_file(CUT, 2 * GB, 1396, &[(1, 5)]),
+        ];
+        let store = store_with(added_directly(vec![breaking_bad()], files)).await;
+        let row = crate::numbering::fixtures::row_in_force(
+            "tt0001399",
+            crate::numbering::fixtures::money_heist(),
+        );
+        store.put_numbering(1399, row).await.unwrap();
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let subject = Subject::Title {
+            hash: HASH.into(),
+            title: series(1396),
+        };
+        let plan = planned(&app, &subject, Some(&Target::Show(1399)))
+            .await
+            .unwrap();
+        let copy = the_copy(&plan);
+        let Files::Read(after) = &copy.after.files else {
+            panic!("the copy's files are read");
+        };
+        let read: Vec<(&str, &Placement, FileNumbering)> = after
+            .iter()
+            .map(|f| (f.path.as_str(), &f.placement, f.numbering))
+            .collect();
+        let beside_heist = beside(CUT, 2 * GB, MediaKind::Series, 1399).placement;
+        assert_eq!(
+            read,
+            [
+                (
+                    PART_5,
+                    &on_episodes(1399, &[(3, 9)]),
+                    FileNumbering::Translated
+                ),
+                (CUT, &beside_heist, FileNumbering::NotInTmdb),
+            ]
+        );
+        let kept: Vec<(&str, FileNumbering)> = copy
+            .corrections
+            .iter()
+            .map(|c| (c.path.as_str(), c.numbering))
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                (PART_5, FileNumbering::Translated),
+                (CUT, FileNumbering::NotInTmdb)
+            ]
+        );
+    }
+
+    /// Rule 8 of the episode numbering design: one file corrected to a show with a translation is
+    /// read in it, as the scan would place it.
+    #[tokio::test]
+    async fn a_file_becomes_a_file_of_a_show_with_a_translation_read_in_it() {
+        use crate::numbering::FileNumbering;
+        const PART_5: &str = "Show.S05E09.mkv";
+        let files = vec![episode_file(PART_5, 2 * GB, 1396, &[(5, 9)])];
+        let store = store_with(added_directly(vec![breaking_bad()], files)).await;
+        let row = crate::numbering::fixtures::row_in_force(
+            "tt0001399",
+            crate::numbering::fixtures::money_heist(),
+        );
+        store.put_numbering(1399, row).await.unwrap();
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let plan = planned(&app, &file_subject(PART_5), Some(&Target::Show(1399)))
+            .await
+            .unwrap();
+        let copy = the_copy(&plan);
+        let Files::Read(after) = &copy.after.files else {
+            panic!("the copy's files are read");
+        };
+        assert_eq!(after[0].placement, on_episodes(1399, &[(3, 9)]));
+        assert_eq!(after[0].numbering, FileNumbering::Translated);
+        assert_eq!(copy.corrections[0].numbering, FileNumbering::Translated);
+    }
+
+    /// Decision 5 of the episode numbering work: an undo that puts files back on a show with a
+    /// translation reads them again in it, though the correction was made before the translation,
+    /// when their names were read as TMDB's.
+    #[tokio::test]
+    async fn an_undo_reads_the_files_put_back_on_a_show_in_its_translation() {
+        use crate::numbering::FileNumbering;
+        const PART_5: &str = "Show.S05E09.mkv";
+        const CUT: &str = "Show.S01E05.mkv";
+        let files = vec![
+            episode_file(PART_5, 2 * GB, 1399, &[(5, 9)]),
+            episode_file(CUT, 2 * GB, 1399, &[(1, 5)]),
+        ];
+        let store = store_with(added_directly(
+            vec![from_tmdb(MediaKind::Series, 1399)],
+            files,
+        ))
+        .await;
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let subject = Subject::Title {
+            hash: HASH.into(),
+            title: series(1399),
+        };
+        corrected(&app, &subject, Some(&Target::Show(1396))).await;
+        let row = crate::numbering::fixtures::row_in_force(
+            "tt0001399",
+            crate::numbering::fixtures::money_heist(),
+        );
+        store.put_numbering(1399, row).await.unwrap();
+        let plan = corrected_at(&app, &undo(PART_5), None, NOW + 60).await;
+        let Files::Read(after) = &the_copy(&plan).after.files else {
+            panic!("the copy's files are read");
+        };
+        let read: Vec<(&str, &Placement, FileNumbering)> = after
+            .iter()
+            .map(|f| (f.path.as_str(), &f.placement, f.numbering))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (
+                    PART_5,
+                    &on_episodes(1399, &[(3, 9)]),
+                    FileNumbering::Translated
+                ),
+                (CUT, &beside_title(series(1399)), FileNumbering::NotInTmdb),
+            ]
+        );
+    }
+
+    /// An undo that puts files back on a show numbered alike reads them again as named, though
+    /// the correction was made while a translation was in force and kept their places by it.
+    #[tokio::test]
+    async fn an_undo_reads_the_files_put_back_on_a_show_numbered_alike_since_as_named() {
+        use crate::numbering::{FileNumbering, NumberingRow};
+        const PART_5: &str = "Show.S05E09.mkv";
+        const CUT: &str = "Show.S01E05.mkv";
+        let files = vec![
+            FileRecord {
+                numbering: FileNumbering::Translated,
+                ..episode_file(PART_5, 2 * GB, 1399, &[(3, 9)])
+            },
+            FileRecord {
+                numbering: FileNumbering::NotInTmdb,
+                ..beside(CUT, 2 * GB, MediaKind::Series, 1399)
+            },
+        ];
+        let store = store_with(added_directly(
+            vec![from_tmdb(MediaKind::Series, 1399)],
+            files,
+        ))
+        .await;
+        let row = crate::numbering::fixtures::row_in_force(
+            "tt0001399",
+            crate::numbering::fixtures::money_heist(),
+        );
+        store.put_numbering(1399, row).await.unwrap();
+        let (app, _tmdb) = app_over(&store, &[]).await;
+        let subject = Subject::Title {
+            hash: HASH.into(),
+            title: series(1399),
+        };
+        corrected(&app, &subject, Some(&Target::Show(1396))).await;
+        let alike = NumberingRow {
+            imdb_id: "tt0001399".into(),
+            fetched_at: 2,
+            read: None,
+            in_force: None,
+            problem: None,
+        };
+        store.put_numbering(1399, alike).await.unwrap();
+        let plan = corrected_at(&app, &undo(PART_5), None, NOW + 60).await;
+        let Files::Read(after) = &the_copy(&plan).after.files else {
+            panic!("the copy's files are read");
+        };
+        let read: Vec<(&str, &Placement, FileNumbering)> = after
+            .iter()
+            .map(|f| (f.path.as_str(), &f.placement, f.numbering))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (
+                    PART_5,
+                    &on_episodes(1399, &[(5, 9)]),
+                    FileNumbering::AsNamed
+                ),
+                (CUT, &on_episodes(1399, &[(1, 5)]), FileNumbering::AsNamed),
+            ]
+        );
     }
 
     /// Rule 9: only the files shown as the title or beside it move.

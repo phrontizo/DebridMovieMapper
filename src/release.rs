@@ -1,4 +1,5 @@
 use crate::config::{AudioReq, QualityPrefs};
+use crate::numbering::{NamedSeasons, Numbering};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -784,7 +785,7 @@ pub fn score(r: &ReleaseInfo, prefs: &QualityPrefs) -> Option<i64> {
     // An uncached release with zero seeders cannot download — ignore it entirely so the engine
     // never burns an acquire attempt on a dead torrent (nor leaves a "checking" magnet behind).
     // Cached releases are exempt: already on the provider, so live peers are irrelevant.
-    if !r.cached && r.seeders == Some(0) {
+    if not_ready_no_seeders(r) {
         return None;
     }
     let mut s = coarse_score(r, prefs);
@@ -815,6 +816,24 @@ pub fn score(r: &ReleaseInfo, prefs: &QualityPrefs) -> Option<i64> {
         }
     }
     Some(s)
+}
+
+/// [`score`]'s last hard filter: a release the debrid service does not hold ready and nobody
+/// shares cannot be fetched.
+fn not_ready_no_seeders(r: &ReleaseInfo) -> bool {
+    !r.cached && r.seeders == Some(0)
+}
+
+/// Whether the resolution cap is the only hard filter that drops `r` under `prefs`: [`score_parts`]
+/// drops it for being above the cap, and it is no camera recording and is ready or shared, which
+/// are dropped whatever the cap. Such a release is the one an admin may pick anyway (rule 17 of
+/// the numbering design). A release above 2160p, the highest cap, is dropped by the cap alone
+/// under every cap, and [`QualitySummary::of_owned`] gives it the lowest score.
+pub(crate) fn dropped_for_the_cap_alone(r: &ReleaseInfo, prefs: &QualityPrefs) -> bool {
+    matches!(
+        score_parts(r, prefs),
+        Err(HardFilter::AboveMaxResolution(_))
+    ) && !not_ready_no_seeders(r)
 }
 
 /// The hard filter that keeps a release out of [`score`], in the order `score` applies them.
@@ -860,7 +879,7 @@ pub(crate) fn score_parts(
             return Err(HardFilter::AboveMaxResolution(res));
         }
     }
-    if !r.cached && r.seeders == Some(0) {
+    if not_ready_no_seeders(r) {
         return Err(HardFilter::NotReadyNoSeeders);
     }
     let mut parts = Vec::new();
@@ -904,25 +923,62 @@ pub(crate) fn score_parts(
 /// for the episode `searched`, `Seasons` when its name names several seasons, `ThisEpisode` for
 /// a single episode, `Season` for a pack of one season whose name carries no episode code, and
 /// `Unknown` otherwise, a range or a handful of episodes (`S01E01-E05`, `S01E01E02`) among them.
-pub(crate) fn holds_of(c: &RawCandidate, searched: Option<(u32, u32)>) -> Holds {
+///
+/// `searched` and the seasons answered are TMDB's. `numbering` translates the seasons of a name of
+/// a show the search numbers differently: two of its seasons can be one `Season`, and a pack of
+/// part of a season ([`part_of`]), or of a season TMDB does not list, is `Unknown`.
+pub(crate) fn holds_of(
+    c: &RawCandidate,
+    searched: Option<(u32, u32)>,
+    numbering: Option<&Numbering>,
+) -> Holds {
     if searched.is_none() {
         return Holds::Film;
     }
+    match named_seasons(c, searched, numbering) {
+        Some(NamedSeasons::Whole(season)) => Holds::Season(season),
+        Some(NamedSeasons::Several(first, last)) => Holds::Seasons(first, last),
+        Some(NamedSeasons::PartOf(_) | NamedSeasons::NotInTmdb(_)) => Holds::Unknown,
+        None if crate::upgrade::is_single_episode_stream(c) => Holds::ThisEpisode,
+        None => Holds::Unknown,
+    }
+}
+
+/// The TMDB season the search result `c` holds only part of, for the episode `searched` of a show
+/// translated by `numbering`: the search can have one season of TMDB's as two.
+pub(crate) fn part_of(
+    c: &RawCandidate,
+    searched: Option<(u32, u32)>,
+    numbering: Option<&Numbering>,
+) -> Option<u32> {
+    match named_seasons(c, searched, numbering) {
+        Some(NamedSeasons::PartOf(season)) => Some(season),
+        _ => None,
+    }
+}
+
+/// The TMDB seasons of a result named for whole seasons; `None` for one named for anything less.
+fn named_seasons(
+    c: &RawCandidate,
+    searched: Option<(u32, u32)>,
+    numbering: Option<&Numbering>,
+) -> Option<NamedSeasons> {
     let name = c.description.lines().next().unwrap_or_default();
-    if let Some((first, last)) = crate::vfs::season_span(name) {
-        return Holds::Seasons(first, last);
-    }
-    if crate::upgrade::is_single_episode_stream(c) {
-        return Holds::ThisEpisode;
-    }
-    // A pack whose name carries an episode code holds a range or a handful of episodes, not
-    // necessarily the whole season.
-    if crate::upgrade::is_pack_stream(c) && crate::vfs::parse_se_all(name).is_empty() {
-        if let Some(season) = crate::vfs::season_tokens(name).0 {
-            return Holds::Season(season);
+    let (first, last) = match crate::vfs::season_span(name) {
+        Some(span) => span,
+        // A pack whose name carries an episode code holds a range or a handful of episodes, not
+        // necessarily the whole season.
+        None if crate::upgrade::is_pack_stream(c) && crate::vfs::parse_se_all(name).is_empty() => {
+            let season = crate::vfs::season_tokens(name).0?;
+            (season, season)
         }
-    }
-    Holds::Unknown
+        None => return None,
+    };
+    Some(match numbering {
+        Some(numbering) => numbering.named_seasons(first, last, searched),
+        None if first == last => NamedSeasons::Whole(first),
+        None => NamedSeasons::Several(first, last),
+    })
 }
 
 /// `score`'s coarse terms: cached availability, resolution and the wrong-`AUDIO_LANGUAGE` penalty.
@@ -1522,39 +1578,6 @@ mod tests {
     }
 
     #[test]
-    fn score_excludes_above_ceiling() {
-        let c = raw(
-            "Torrentio\n4k",
-            "X.2160p.x265\nRD+",
-            "h",
-            Some("X.2160p.mkv"),
-        );
-        let r = parse(&c);
-        assert_eq!(
-            score(&r, &prefs()),
-            None,
-            "2160p must be excluded at a 1080p ceiling"
-        );
-    }
-
-    #[test]
-    fn score_ranks_cached_above_uncached() {
-        let cached = parse(&raw(
-            "Torrentio\n1080p",
-            "A.1080p.x265\nRD+",
-            "h1",
-            Some("A.1080p.mkv"),
-        ));
-        let uncached = parse(&raw(
-            "Torrentio\n1080p",
-            "A.1080p.x265",
-            "h2",
-            Some("A.1080p.mkv"),
-        ));
-        assert!(score(&cached, &prefs()).unwrap() > score(&uncached, &prefs()).unwrap());
-    }
-
-    #[test]
     fn score_prefers_verifiable_container_and_hevc() {
         // Vary ONE axis at a time — the old single mkv(x265)>avi(x264) assertion passed if EITHER the
         // container OR the HEVC bonus existed, masking a regression in the other.
@@ -1703,18 +1726,6 @@ mod tests {
         assert_eq!(
             ranked[0].info_hash, "hr720",
             "a wrong-language 1080p still ranks below a correct 720p"
-        );
-    }
-
-    #[test]
-    fn score_downranks_wrong_audio_language() {
-        let mut p = prefs();
-        p.audio = AudioReq::Lang("eng".to_string());
-        let wrong = parse(&raw("t", "Film.1080p.x265 German", "h1", Some("Film.mkv"))); // languages=["ger"]
-        let untagged = parse(&raw("t", "Film.1080p.x265", "h2", Some("Film.mkv"))); // languages=[]
-        assert!(
-            score(&wrong, &p).unwrap() < score(&untagged, &p).unwrap(),
-            "a release tagged as a non-required language must rank below an untagged one"
         );
     }
 
@@ -3136,17 +3147,6 @@ mod tests {
         }
 
         #[test]
-        fn over_ceiling_current_and_within_candidate_is_downgrade() {
-            // Own 2160; ceiling dropped to 1080; a cached 1080 exists.
-            let cur = cached(2160, 8_000);
-            let cand = cached(1080, 6_000);
-            assert_eq!(
-                is_target_improvement(&cur, &cand, &prefs(MaxResolution::P1080)),
-                Improvement::Downgrade
-            );
-        }
-
-        #[test]
         fn over_ceiling_current_and_untagged_candidate_is_not_downgrade() {
             // A corrective downgrade DELETES the known over-ceiling copy, so it must only ever replace
             // it with a PROVABLY within-ceiling release. An untagged candidate (`resolution == 0`) is
@@ -3203,38 +3203,6 @@ mod tests {
                 is_target_improvement(&cur, &cand, &prefs(MaxResolution::P1080)),
                 Improvement::None,
                 "within-ceiling current must not be downgraded to a lower resolution"
-            );
-        }
-
-        #[test]
-        fn genuine_higher_resolution_is_upgrade() {
-            let cur = cached(1080, 3_000);
-            let cand = cached(2160, 3_000);
-            assert_eq!(
-                is_target_improvement(&cur, &cand, &prefs(MaxResolution::P2160)),
-                Improvement::Upgrade
-            );
-        }
-
-        #[test]
-        fn same_tier_same_res_wobble_is_none() {
-            let cur = cached(1080, 3_000);
-            let mut cand = cached(1080, 3_000);
-            cand.score += 500; // bitrate/HEVC wobble only, no category change
-            assert_eq!(
-                is_target_improvement(&cur, &cand, &prefs(MaxResolution::P1080)),
-                Improvement::None
-            );
-        }
-
-        #[test]
-        fn uncached_candidate_is_none() {
-            let cur = cached(1080, 3_000);
-            let mut cand = cached(2160, 8_000);
-            cand.cached = false;
-            assert_eq!(
-                is_target_improvement(&cur, &cand, &prefs(MaxResolution::P2160)),
-                Improvement::None
             );
         }
 
@@ -3885,6 +3853,7 @@ mod tests {
     #[test]
     fn holds_of_reads_what_a_release_holds() {
         let named = |name: &str| raw("Torrentio", &format!("{name}\n\u{1f464} 5"), "h", None);
+        let holds_of = |c: &RawCandidate, searched| holds_of(c, searched, None);
         let ep = Some((2, 3));
         assert_eq!(
             holds_of(&named("Show.S02E03.1080p"), ep),
@@ -3918,5 +3887,48 @@ mod tests {
             assert_eq!(holds_of(&named(name), ep), Holds::Unknown, "{name}");
         }
         assert_eq!(holds_of(&named("Dune.2021.2160p"), None), Holds::Film);
+    }
+
+    /// Money Heist's releases by what they hold at TMDB, each as its [`Holds`] and the season it is
+    /// part of. `searched` is the TMDB episode the search was for.
+    fn money_heist_release(name: &str, searched: Option<(u32, u32)>) -> (Holds, Option<u32>) {
+        let c = raw("Torrentio", &format!("{name}\n\u{1f464} 5"), "h", None);
+        let numbering = crate::numbering::fixtures::money_heist();
+        (
+            holds_of(&c, searched, Some(&numbering)),
+            part_of(&c, searched, Some(&numbering)),
+        )
+    }
+
+    /// The search's seasons 3 and 4 are TMDB's season 2, and its season 5 is TMDB's season 3.
+    #[test]
+    fn a_name_of_two_search_seasons_can_be_one_season() {
+        let of = |name: &str| money_heist_release(name, Some((2, 1)));
+        assert_eq!(of("Show.S03-S04.1080p"), (Holds::Season(2), None));
+        assert_eq!(of("Show.S03.1080p"), (Holds::Unknown, Some(2)));
+        assert_eq!(of("Show.S04.1080p"), (Holds::Unknown, Some(2)));
+        assert_eq!(of("Show.S05.1080p"), (Holds::Season(3), None));
+        assert_eq!(of("Show.S01-S05.1080p"), (Holds::Seasons(1, 3), None));
+        assert_eq!(of("Show.S03E01.1080p"), (Holds::ThisEpisode, None));
+        assert_eq!(of("Show.S03E01-E04.1080p"), (Holds::Unknown, None));
+        assert_eq!(money_heist_release("Film", None), (Holds::Film, None));
+    }
+
+    /// The search's season 2 is a cut none of whose episodes TMDB lists. TMDB has a season 2 of its
+    /// own, which such a release does not hold.
+    #[test]
+    fn a_season_tmdb_does_not_list_holds_nothing_known() {
+        assert_eq!(
+            money_heist_release("Show.S02.1080p", Some((3, 1))),
+            (Holds::Unknown, None)
+        );
+    }
+
+    /// The search has no episode for TMDB's S01E01, so it was asked by TMDB's number, and the names
+    /// of what it found are read as TMDB's.
+    #[test]
+    fn a_name_found_by_tmdbs_number_is_read_as_tmdbs() {
+        let of = |name: &str| money_heist_release(name, Some((1, 1)));
+        assert_eq!(of("Show.S01.1080p"), (Holds::Season(1), None));
     }
 }

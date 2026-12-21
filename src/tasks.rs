@@ -106,7 +106,8 @@ fn give_new_copies_quality(
 /// quality preferences a new copy's quality is read under, the tick's TMDB circuit breaker
 /// (`tmdb_down`, which [`crate::placing::place_torrent`] reads and sets), the hashes DMM removed
 /// within the listing's lag ([`removed_since`]) and every release's corrections, by its lowercased
-/// hash, read once for the tick ([`Store::try_all_corrections`]).
+/// hash, read once for the tick ([`Store::try_all_corrections`]), and the shows' translations in
+/// force, also read once for the tick ([`Store::numberings`]).
 struct Placer<'a> {
     store: &'a Store,
     tmdb: &'a TmdbClient,
@@ -114,6 +115,7 @@ struct Placer<'a> {
     tmdb_down: &'a std::sync::atomic::AtomicBool,
     removed_lately: &'a std::collections::HashSet<String>,
     corrections: &'a crate::corrections::AllCorrections,
+    numberings: &'a crate::numbering::Numberings,
 }
 
 impl Placer<'_> {
@@ -139,6 +141,10 @@ enum Unplaced {
     /// The release's corrections could not be read: its row does not decode, so none of its files
     /// is placed until it reads again.
     CorrectionsUnread,
+    /// The numbering of a show the placing concerns came into force after the tick read the
+    /// numberings, so nothing is written and the next tick places the files by it (ruling 23 of the
+    /// episode numbering plan).
+    NumberingChanged,
 }
 
 /// Rule 9 for one listed torrent whose files are to be placed, with rules 13 and 16. Its files are
@@ -180,6 +186,7 @@ async fn place_listed(
         request.as_ref(),
         &known,
         placer.corrections_of(&hash),
+        placer.numberings,
         placer.tmdb,
         placer.tmdb_down,
     )
@@ -189,7 +196,34 @@ async fn place_listed(
         Placing::TmdbUnavailable => return Err(Unplaced::TmdbUnavailable),
         Placing::SizesUnknown => return Err(Unplaced::SizesUnknown),
     };
+    // Each show the placing concerns, with the numbering in force it read the files by.
+    let shows: std::collections::BTreeSet<u64> = placed
+        .titles
+        .iter()
+        .chain(record.iter().flat_map(|rec| rec.titles.iter()))
+        .filter(|title| title.kind == MediaKind::Series)
+        .map(|title| title.tmdb_id)
+        .chain(
+            record
+                .and_then(|rec| rec.fetched_for)
+                .filter(|f| f.kind == MediaKind::Series)
+                .map(|f| f.tmdb_id),
+        )
+        .collect();
+    let read_by: Vec<(u64, Option<crate::numbering::Numbering>)> = shows
+        .into_iter()
+        .map(|show| (show, placer.numberings.of(show).cloned()))
+        .collect();
     let Some(rec) = record else {
+        // The account mirror records it from what is shown, so it is shown with nothing placed
+        // and placed afresh by the next tick.
+        let in_force = placer.store.numberings();
+        if read_by
+            .iter()
+            .any(|(show, read)| in_force.of(*show) != read.as_ref())
+        {
+            return Err(Unplaced::NumberingChanged);
+        }
         return Ok(placed);
     };
     // The record as it holds the placing, so its copies are read as the store will read them.
@@ -206,17 +240,17 @@ async fn place_listed(
     };
     give_new_copies_quality(info, &mut placed_record, &known, placer.prefs);
     let placed = placed_record.placed().unwrap_or(placed);
-    let written = if rec.files_read() {
-        placer
-            .store
-            .replace_files(hash.clone(), placed.clone())
-            .await
-    } else {
-        placer
-            .store
-            .place_unread(hash.clone(), placed.clone())
-            .await
-    };
+    let written = placer
+        .store
+        .write_placing(hash.clone(), placed.clone(), rec.files_read(), read_by)
+        .await;
+    if let Ok(None) = written {
+        debug!(
+            "scan: the episode numbers of a show of {} changed while its files were placed; placing them at the next tick",
+            short_hash(&hash)
+        );
+        return Err(Unplaced::NumberingChanged);
+    }
     if let Err(e) = written {
         warn!(
             "scan: recording the placed files of {} failed: {}",
@@ -283,6 +317,10 @@ enum Read {
     /// and placed by the next tick that can read them. The tree serves none of it
     /// ([`served_torrents`]).
     CorrectionsUnread(ShownTorrent),
+    /// Not placed, as a show's episode numbers came into force after the tick read them
+    /// ([`Unplaced::NumberingChanged`]): kept with nothing placed, with its listing kept, and
+    /// placed by the next tick by the numbers in force.
+    NumberingChanged(ShownTorrent),
     /// Not placed, as a correction of it waits for a file's size ([`Unplaced::SizesUnknown`]):
     /// shown with nothing placed, under its fallback, with its listing kept, and read again on the
     /// backoff of [`refresh_fileless_infos`].
@@ -493,6 +531,9 @@ struct ScanState {
     /// files are placed on (the cached listings and the records' placements are loaded at
     /// start-up).
     seen_torrents: HashMap<String, (crate::rd_client::TorrentInfo, Placed)>,
+    /// The episode numberings in force when the last tick read them, by which every placing in
+    /// `seen_torrents` was read ([`forget_placings_by_old_numbers`]). `None` before the first tick.
+    placed_by: Option<Arc<crate::numbering::Numberings>>,
     /// Torrents whose files a TMDB outage left unplaced, of which nothing is recorded or cached
     /// (rule 15): their listing and when to place their files again.
     tmdb_retry: HashMap<String, (tokio::time::Instant, crate::rd_client::TorrentInfo)>,
@@ -550,6 +591,7 @@ impl ScanState {
     fn new(seen_torrents: HashMap<String, (crate::rd_client::TorrentInfo, Placed)>) -> Self {
         Self {
             seen_torrents,
+            placed_by: None,
             tmdb_retry: HashMap::new(),
             last_prune_at: None,
             consecutive_empty: 0,
@@ -564,6 +606,40 @@ impl ScanState {
             unreadable_corrections: std::collections::HashSet::new(),
             #[cfg(test)]
             failing_builds: 0,
+        }
+    }
+}
+
+/// Ruling 24 of the episode numbering plan, across ticks: forget each placing `state` remembers
+/// that holds a show whose translation in force, `numberings`, is not the one the last tick read,
+/// so the tick places the torrent afresh by it. Every placing the tick then shows was read by
+/// `numberings`, which the account mirror checks before it records one
+/// ([`Store::put_torrent_if_absent_by`]). The listing is kept. A torrent with a record is shown by
+/// its record, which `renumber` places again, so forgetting what the scan remembers of it changes
+/// nothing.
+fn forget_placings_by_old_numbers(
+    state: &mut ScanState,
+    numberings: &Arc<crate::numbering::Numberings>,
+) {
+    let changed = match &state.placed_by {
+        Some(earlier) => numberings.changed_since(earlier),
+        None => Default::default(),
+    };
+    state.placed_by = Some(numberings.clone());
+    if changed.is_empty() {
+        return;
+    }
+    for (info, placed) in state.seen_torrents.values_mut() {
+        let holds_a_changed_show = placed
+            .titles
+            .iter()
+            .any(|t| t.kind == MediaKind::Series && changed.contains(&t.tmdb_id));
+        if holds_a_changed_show {
+            debug!(
+                "scan: the episode numbers of a show of {} changed; placing its files afresh",
+                short_hash(&info.hash)
+            );
+            *placed = nothing_placed();
         }
     }
 }
@@ -721,7 +797,9 @@ const PRUNE_EVERY: Duration = Duration::from_secs(86_400);
 
 /// Fetch again the files of the listed `downloaded` torrents in `fileless` (index into
 /// `current_data`, torrent id), whose cached listing shows no emittable video file or one with no
-/// size yet that a correction of the release waits for ([`crate::placing::waits_for_sizes`]), once
+/// size yet that a correction of the release waits for ([`crate::placing::waits_for_sizes`]), or
+/// that the last tick put on the refresh to be read again (a repair replacement whose placing a
+/// change of episode numbers refused, due at once), once
 /// each is due ([`FIRST_INFO_REFRESH_AFTER`] after it is first noticed, then [`INFO_REFRESH_AFTER`]
 /// after every fetch that fails or still finds none; at most [`MAX_INFO_REFRESHES_PER_TICK`] per
 /// tick).
@@ -814,6 +892,12 @@ async fn refresh_fileless_infos(
                             id
                         );
                         nothing_placed()
+                    }
+                    // A show's episode numbers came into force meanwhile: the next tick fetches
+                    // its files again and places them by those.
+                    Err(Unplaced::NumberingChanged) => {
+                        next.insert(id, now);
+                        continue;
                     }
                 };
                 if let Err(e) = placer
@@ -1299,6 +1383,8 @@ async fn scan_tick(
     };
     let can_place = corrections.is_some();
     let no_corrections = crate::corrections::AllCorrections::default();
+    let numberings = store.numberings();
+    forget_placings_by_old_numbers(state, &numberings);
     let placer = Placer {
         store,
         tmdb: tmdb_client,
@@ -1306,6 +1392,7 @@ async fn scan_tick(
         tmdb_down: &tmdb_down,
         removed_lately: &removed_lately,
         corrections: corrections.as_ref().unwrap_or(&no_corrections),
+        numberings: &numberings,
     };
     let mut current_data: Vec<ShownTorrent> = Vec::new();
     // The torrents whose files are to be placed, each with its listing when the tick holds it.
@@ -1314,8 +1401,12 @@ async fn scan_tick(
     // until its new result replaces it — so the checkpoint VFS builds below never drop it (which
     // would tell Jellyfin it was deleted, then re-added).
     let mut retry_slots: HashMap<String, usize> = HashMap::new();
-    // Listings that show no emittable video file, with their index in `current_data`.
+    // Listings that show no emittable video file, with their index in `current_data`, and those
+    // whose files the last tick put on the refresh to be read again.
     let mut fileless: Vec<(usize, String)> = Vec::new();
+    // Repair replacements whose placing a change of episode numbers refused, to be read again by
+    // the next tick's refresh.
+    let mut read_again: Vec<String> = Vec::new();
     for torrent in &deduped_torrents {
         if torrent.status != "downloaded" {
             continue;
@@ -1385,6 +1476,14 @@ async fn scan_tick(
                 Err(Unplaced::CorrectionsUnread) => record
                     .and_then(TorrentRecord::placed)
                     .unwrap_or_else(|| old_placed.clone()),
+                // A show's episode numbers came into force meanwhile: it is shown as it was, and
+                // the next tick reads its files again, so a file new to it is placed by those.
+                Err(Unplaced::NumberingChanged) => {
+                    read_again.push(torrent.id.clone());
+                    record
+                        .and_then(TorrentRecord::placed)
+                        .unwrap_or_else(|| old_placed.clone())
+                }
                 // The batch shows it with the listing read here, and it waits for the sizes there.
                 Err(Unplaced::SizesUnknown) => {
                     to_place.push(((*torrent).clone(), Some(new_info)));
@@ -1442,7 +1541,9 @@ async fn scan_tick(
             removed_lately.contains(&hash),
         ) {
             Listed::Shown(shown) => {
-                if crate::vfs::emittable_video_files(&shown.info).is_empty() {
+                if crate::vfs::emittable_video_files(&shown.info).is_empty()
+                    || state.info_refresh.contains_key(&torrent.id)
+                {
                     fileless.push((current_data.len(), torrent.id.clone()));
                 }
                 state.seen_torrents.insert(
@@ -1509,6 +1610,11 @@ async fn scan_tick(
         )
         .await;
     }
+    // Due at once: the next tick fetches their files again and places them.
+    let now = tokio::time::Instant::now();
+    for id in read_again {
+        state.info_refresh.insert(id, now);
+    }
 
     if !to_place.is_empty() {
         let new_total = to_place.len();
@@ -1551,6 +1657,9 @@ async fn scan_tick(
                             Some(Err(Unplaced::SizesUnknown)) => Read::SizesUnknown(unplaced),
                             Some(Err(Unplaced::CorrectionsUnread)) | None => {
                                 Read::CorrectionsUnread(unplaced)
+                            }
+                            Some(Err(Unplaced::NumberingChanged)) => {
+                                Read::NumberingChanged(unplaced)
                             }
                         }
                     }
@@ -1625,7 +1734,7 @@ async fn scan_tick(
                 // Its listing is kept, so the next tick places it without asking for it again. A
                 // TMDB retry it waited on ends: the next tick keeps it from that listing, and the
                 // first tick that reads its corrections places it.
-                Ok((id, Read::CorrectionsUnread(shown))) => {
+                Ok((id, Read::CorrectionsUnread(shown) | Read::NumberingChanged(shown))) => {
                     state.tmdb_retry.remove(&id);
                     pending_db_writes.push((id.clone(), shown.info.clone()));
                     Some((id, shown))
@@ -1708,10 +1817,22 @@ async fn scan_tick(
         tmdb_client,
         &config.acquisition.prefs,
         &current_data,
+        &numberings,
         listing_at,
         &move || gate.switch_waiting(),
     )
     .await;
+    // Placed by numbers no longer in force: the next tick places them afresh.
+    if !mirror.placed_by_old_numbers.is_empty() {
+        let old: std::collections::HashSet<&str> = mirror
+            .placed_by_old_numbers
+            .iter()
+            .map(String::as_str)
+            .collect();
+        state
+            .seen_torrents
+            .retain(|_, (info, _)| !old.contains(info.hash.to_ascii_lowercase().as_str()));
+    }
     let new_titles = mirror.new_titles;
     if !new_titles.is_empty() {
         if let Err(e) =
@@ -1825,7 +1946,7 @@ async fn scan_tick(
         };
         // A mirror record written while TMDB was failing has an empty IMDB id that
         // nothing else ever fills (the mirror skips a hash it already owns).
-        backfill_missing_imdb_ids(store, tmdb_client, &present, stop).await;
+        backfill_missing_imdb_ids(store, tmdb_client, &app.cinemeta, &present, stop).await;
         if still_due(state) {
             return TickEnd::Skipped;
         }
@@ -2469,8 +2590,13 @@ async fn reap_absent_mirror_owned(
 /// (the upgrade engine scrapes by IMDB id) and is never re-acquired once it lapses — for as long as
 /// the torrent stays in the account. Run on the scan loop's daily prune tick. One lookup per title
 /// per pass, and an id it finds goes to every record that holds the title with an empty one
-/// ([`Store::set_title_imdb_id_if_empty`] — atomic, never overwrites); a definitive "no IMDB id"
-/// or a 4xx such as an unknown TMDB id writes nothing. A TRANSIENT failure (a TMDB outage) ends the
+/// ([`Store::set_title_imdb_id_if_empty`] — atomic, never overwrites); a 4xx such as an unknown
+/// TMDB id writes nothing. When TMDB answers that the title has no IMDB id, the id its title record
+/// holds is taken, as a fetch takes it, else `cinemeta`'s catalogue is searched by the title's name,
+/// the record's or else the one the torrent record holds, and an id it names is stored in the
+/// title record too ([`crate::titles::find_and_store_imdb_id`], rule 14 of the episode numbering
+/// design). Once Cinemeta gives no answer the rest of the pass does without it, and an answer that
+/// cannot be read passes over that title. A TRANSIENT failure of TMDB (an outage) ends the
 /// pass, so an outage costs one retry budget a day rather than one per title; everything left is
 /// retried on the next daily tick. `stop` is asked before each title's lookup and ends the pass
 /// when it holds (a switch to another debrid account waits for the scan tick). A title that only a
@@ -2480,12 +2606,13 @@ async fn reap_absent_mirror_owned(
 pub(crate) async fn backfill_missing_imdb_ids(
     store: &Store,
     tmdb: &TmdbClient,
+    cinemeta: &crate::cinemeta::CinemetaClient,
     present: &std::collections::HashSet<String>,
     stop: impl Fn() -> bool,
 ) -> usize {
-    // Each title to look up once, in the order of the records.
+    // Each title to look up once, in the order of the records, with the name a record gives it.
     let mut seen: std::collections::HashSet<(MediaType, u64)> = std::collections::HashSet::new();
-    let titles: Vec<(MediaKind, u64)> = store
+    let titles: Vec<(MediaKind, u64, String)> = store
         .all_torrents()
         .await
         .into_iter()
@@ -2496,19 +2623,25 @@ pub(crate) async fn backfill_missing_imdb_ids(
         })
         .flat_map(|(_, r)| r.titles)
         .filter(|t| t.imdb_id.is_empty() && seen.insert((media_type_of(t.kind), t.tmdb_id)))
-        .map(|t| (t.kind, t.tmdb_id))
+        .map(|t| (t.kind, t.tmdb_id, t.title))
         .collect();
     let mut filled = 0usize;
-    for (kind, tmdb_id) in titles {
+    // Set once Cinemeta gives no answer: the rest of the pass does without it.
+    let mut cinemeta_down = false;
+    for (kind, tmdb_id, held_name) in titles {
         // Before each title's lookup: what is left waits for the next pass.
         if stop() {
             break;
         }
-        let imdb = match tmdb.external_imdb_id(tmdb_id, media_type_of(kind)).await {
-            Ok(answer) => answer,
+        let tmdb_has_none = match tmdb.external_imdb_id(tmdb_id, media_type_of(kind)).await {
+            Ok(Some(imdb)) => {
+                filled += fill_held_imdb_id(store, kind, tmdb_id, imdb).await;
+                continue;
+            }
+            Ok(None) => true,
             Err(e) if crate::tmdb_client::error_is_permanent(&e) => {
                 debug!("imdb backfill: TMDB has no IMDB id for tmdb {tmdb_id} ({e})");
-                None
+                false
             }
             Err(e) => {
                 debug!(
@@ -2517,18 +2650,51 @@ pub(crate) async fn backfill_missing_imdb_ids(
                 break;
             }
         };
-        let Some(imdb) = imdb else {
+        if !tmdb_has_none || cinemeta_down {
             continue;
-        };
-        match store.set_title_imdb_id_if_empty(kind, tmdb_id, imdb).await {
-            Ok(written) => filled += written,
-            Err(e) => warn!("imdb backfill for tmdb {} failed: {}", tmdb_id, e),
+        }
+        // TMDB says the title has none: the id its record holds, as a fetch takes it, else the
+        // one Cinemeta names.
+        let record = store.get_title(media_type_of(kind), tmdb_id).await;
+        if let Some(imdb) = record
+            .as_ref()
+            .and_then(|r| r.imdb_id.clone())
+            .filter(|id| !id.trim().is_empty())
+        {
+            filled += fill_held_imdb_id(store, kind, tmdb_id, imdb).await;
+            continue;
+        }
+        let name = record
+            .map(|r| r.title)
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(held_name);
+        match crate::titles::find_and_store_imdb_id(store, cinemeta, kind, tmdb_id, &name).await {
+            Ok(found) => filled += found.map_or(0, |(_, written)| written),
+            Err(crate::cinemeta::CinemetaError::Undecodable) => {
+                debug!("imdb backfill: Cinemeta's answer for tmdb {tmdb_id} could not be read")
+            }
+            Err(e) => {
+                debug!("imdb backfill: {e}; Cinemeta is not asked again until the next daily tick");
+                cinemeta_down = true;
+            }
         }
     }
     if filled > 0 {
         info!("mirror: filled {filled} missing IMDB id(s)");
     }
     filled
+}
+
+/// Write `imdb` to every record that holds the title `kind` `tmdb_id` with no IMDB id, and say how
+/// many it wrote; a failed write is logged and counts none.
+async fn fill_held_imdb_id(store: &Store, kind: MediaKind, tmdb_id: u64, imdb: String) -> usize {
+    match store.set_title_imdb_id_if_empty(kind, tmdb_id, imdb).await {
+        Ok(written) => written,
+        Err(e) => {
+            warn!("imdb backfill for tmdb {} failed: {}", tmdb_id, e);
+            0
+        }
+    }
 }
 
 /// Record every present torrent of `current_data` that has no record and whose files the scan
@@ -2600,16 +2766,24 @@ pub(crate) async fn backfill_missing_imdb_ids(
 /// had no copy in the pass's snapshot (rule 26). A title held by several new torrents is reported
 /// once, a title already owned is not reported, and neither is a title of a fetched torrent's
 /// record that starts to count (rule 27).
+///
+/// Each placing of `current_data` was read by `numberings`, the episode numberings in force when
+/// the tick read them. A torrent with no record is recorded only while each show it holds has that
+/// numbering in force, checked as it is written ([`Store::put_torrent_if_absent_by`], ruling 24 of
+/// the episode numbering plan); one whose show has come into force with other numbers since is not
+/// recorded, and is reported ([`MirrorPass::placed_by_old_numbers`]).
 pub(crate) async fn record_mirror_owned(
     store: &Store,
     tmdb: &TmdbClient,
     prefs: &crate::config::QualityPrefs,
     current_data: &[ShownTorrent],
+    numberings: &crate::numbering::Numberings,
     listing_at: u64,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> MirrorPass {
     let mut stopped = false;
     let mut new_titles = Vec::new();
+    let mut placed_by_old_numbers = Vec::new();
     let now = crate::now_unix_secs();
     // Resolve each title's IMDB id at most once per pass (many torrents can share a tmdb_id).
     let mut imdb_cache: HashMap<(MediaType, u64), String> = HashMap::new();
@@ -2899,16 +3073,35 @@ pub(crate) async fn record_mirror_owned(
                     re_added: None,
                 };
                 give_new_copies_quality(info, &mut rec, &nothing_placed(), prefs);
+                // The numbering of each show it holds that its files were placed by.
+                let read_by = rec
+                    .titles
+                    .iter()
+                    .filter(|title| title.kind == MediaKind::Series)
+                    .map(|title| (title.tmdb_id, numberings.of(title.tmdb_id).cloned()))
+                    .collect();
                 // Write ONLY if no record that counts exists, ATOMICALLY: the per-title TMDB lookup
                 // above is an await point, so a concurrent `engine.acquire` (separate scheduler task)
                 // could have written a fetched record for this hash since the snapshot was taken. A
                 // check-then-blind write leaves a race window between the two transactions;
-                // `put_torrent_if_absent` does the check-and-insert in one transaction, so the
+                // `put_torrent_if_absent_by` does the check-and-insert in one transaction, so the
                 // mirror can never relabel a fetched copy as one added directly.
-                (
-                    Origin::AddedDirectly,
-                    store.put_torrent_if_absent(hash.clone(), rec).await,
-                )
+                let written = match store
+                    .put_torrent_if_absent_by(hash.clone(), rec, read_by)
+                    .await
+                {
+                    Ok(Some(wrote)) => Ok(wrote),
+                    Ok(None) => {
+                        debug!(
+                            "mirror: the episode numbers of a show of {} changed after its files were placed; placing them afresh at the next tick",
+                            short_hash(&hash)
+                        );
+                        placed_by_old_numbers.push(hash);
+                        continue;
+                    }
+                    Err(e) => Err(e),
+                };
+                (Origin::AddedDirectly, written)
             }
         };
         match written {
@@ -2949,6 +3142,7 @@ pub(crate) async fn record_mirror_owned(
     MirrorPass {
         new_titles,
         stopped,
+        placed_by_old_numbers,
     }
 }
 
@@ -3011,6 +3205,11 @@ pub(crate) struct MirrorPass {
     pub(crate) new_titles: Vec<(MediaType, u64)>,
     /// Whether the pass stopped before its end because `stop` said so.
     pub(crate) stopped: bool,
+    /// The lowercased hashes of the torrents with no record it did not record because a show they
+    /// hold has come into force with other numbers than they were placed by (ruling 24 of the
+    /// episode numbering plan). The scan tick forgets their placings, so the next tick places
+    /// them afresh.
+    pub(crate) placed_by_old_numbers: Vec<String>,
 }
 
 /// One reconcile decision, derived from the store and the provider listing. Executed by
@@ -3040,7 +3239,9 @@ pub(crate) enum ReconcileOp {
 /// The IMDB id to fetch a title with: the first non-empty `request.imdb_id` of its owned group,
 /// else its `titles` record's. `None` leaves it to TMDB's `external_ids`
 /// ([`build_acquire_request`]), which are incomplete for some titles (e.g. a TVDB-only show).
-async fn stored_imdb_id(
+/// `crate::renumber` reads a show's episode numbers under this id too, since a translation is found
+/// by the id a search is made with.
+pub(crate) async fn stored_imdb_id(
     store: &Store,
     media_type: MediaType,
     tmdb_id: u64,
@@ -4381,12 +4582,21 @@ async fn execute_remove(
 enum Fetched {
     /// The request was built, so a search started, and the engine ended it so.
     Searched(crate::acquire::AcquireOutcome),
-    /// The title has no IMDB id, neither stored nor at TMDB, so no search can start: the caller
-    /// records the mark ([`crate::fetch_pacing::FetchPacer::settle_no_imdb_id`]).
+    /// The title has no IMDB id, neither stored nor at TMDB, and Cinemeta names none, so no search
+    /// can start: the caller records the mark
+    /// ([`crate::fetch_pacing::FetchPacer::settle_no_imdb_id`]).
     NoImdbId,
-    /// TMDB could not be read, so the request was not built, no search started, and nothing is
-    /// known of the title.
+    /// TMDB or Cinemeta could not be read, or an IMDB id found could not be stored, so the request
+    /// was not built, no search started, and nothing is recorded of the title.
     NotBuilt,
+    /// The show's IMDB id was found and stored by this fetch, and the show waits until its
+    /// episode numbers were tried ([`crate::renumber::Refresher::holds_back`]): no search started
+    /// and nothing is recorded.
+    WaitsForItsNumbers,
+    /// The title has no IMDB id stored or at TMDB, and Cinemeta, which gave no answer earlier in
+    /// the run, was not asked again: no search started, nothing is recorded, and the caller gives
+    /// back the unit the fetch was admitted with.
+    CinemetaNotAsked,
 }
 
 impl Fetched {
@@ -4394,8 +4604,21 @@ impl Fetched {
     fn outcome(&self) -> Option<&crate::acquire::AcquireOutcome> {
         match self {
             Fetched::Searched(outcome) => Some(outcome),
-            Fetched::NoImdbId | Fetched::NotBuilt => None,
+            Fetched::NoImdbId
+            | Fetched::NotBuilt
+            | Fetched::WaitsForItsNumbers
+            | Fetched::CinemetaNotAsked => None,
         }
+    }
+
+    /// Whether the fetch is one the caller gives its unit of the budget back for, since it
+    /// started no search and the title is no further on: it waits for its episode numbers, or
+    /// Cinemeta was not asked.
+    fn gives_the_unit_back(&self) -> bool {
+        matches!(
+            self,
+            Fetched::WaitsForItsNumbers | Fetched::CinemetaNotAsked
+        )
     }
 
     /// Settle the fetch of `slot` with `pacer`: a search's outcome as the pacer settles one, and a
@@ -4409,42 +4632,121 @@ impl Fetched {
 }
 
 /// Execute an `Acquire`: build the request from TMDB (preferring the stored `imdb_hint`), then drive
-/// the acquisition engine (SP3 optimistic-add). A title with no
-/// IMDB id anywhere cannot be searched (Torrentio is IMDB-keyed): it gives [`Fetched::NoImdbId`],
-/// which the caller records. Its request building is tested offline ([`build_acquire_request`]);
-/// the engine drive itself is `acquire.rs`'s. The engine fetches under `config`, the configuration
-/// of the caller's run.
+/// the acquisition engine (SP3 optimistic-add) under `run.config`, the configuration of the
+/// caller's run. When neither the hint nor TMDB's external ids give an IMDB id, Cinemeta's
+/// catalogue is searched by the title's stored name ([`crate::titles::find_imdb_id`], rule 14 of
+/// the episode numbering design), and an id it names builds the request in the same run. A title
+/// with no IMDB id anywhere cannot be searched (Torrentio is IMDB-keyed): it gives
+/// [`Fetched::NoImdbId`], which the caller records. A failure of TMDB or of Cinemeta gives
+/// [`Fetched::NotBuilt`], which records nothing.
+///
+/// `cinemeta_down` is the run's: once Cinemeta gives no answer, it is set, and the run asks
+/// Cinemeta nothing more, so that an outage costs it one wait and not one per title; a title that
+/// would have asked gives [`Fetched::CinemetaNotAsked`].
+///
+/// An id this fetch found, from TMDB or Cinemeta, is stored before anything searches by it
+/// ([`crate::titles::store_imdb_id`], which [`crate::titles::find_imdb_id`] has called for one
+/// Cinemeta found), and the title's marks of no IMDB id go ([`Store::clear_no_imdb_id`]). When
+/// `waits` then holds of it, as for a show whose episode numbers no pass has tried to read under
+/// it, the fetch ends there with [`Fetched::WaitsForItsNumbers`], or with [`Fetched::NotBuilt`]
+/// when the id could not be stored, since the numbers are read under the stored id only. Its
+/// request building is tested offline ([`build_acquire_request`]); the engine drive itself is
+/// `acquire.rs`'s.
 #[allow(clippy::too_many_arguments)]
 async fn execute_acquire(
     engine: &AcquisitionEngine,
-    config: &crate::config::Config,
+    store: &Store,
     tmdb: &TmdbClient,
-    tmdb_id: u64,
-    kind: MediaKind,
-    season: Option<u32>,
-    episode: Option<u32>,
+    run: WatchlistRun<'_>,
+    cinemeta_down: &mut bool,
+    (kind, tmdb_id): (MediaKind, u64),
+    episode: Option<(u32, u32)>,
     imdb_hint: Option<String>,
+    waits: impl Fn(&str) -> bool,
 ) -> Fetched {
-    match build_acquire_request(tmdb, tmdb_id, kind, season, episode, imdb_hint).await {
-        Ok(Some(req)) => {
-            let outcome = engine.acquire_under(config, req).await;
-            info!("reconcile: acquire tmdb {} -> {}", tmdb_id, outcome);
-            Fetched::Searched(outcome)
+    let (season, episode) = episode.unzip();
+    let found = imdb_hint.as_deref().is_none_or(|id| id.trim().is_empty());
+    let mut found_at_cinemeta = false;
+    let built = match build_acquire_request(tmdb, tmdb_id, kind, season, episode, imdb_hint).await {
+        Ok(None) if *cinemeta_down => return Fetched::CinemetaNotAsked,
+        Ok(None) => {
+            let name = store
+                .get_title(media_type_of(kind), tmdb_id)
+                .await
+                .map(|record| record.title)
+                .unwrap_or_default();
+            match crate::titles::find_imdb_id(store, run.cinemeta, kind, tmdb_id, &name).await {
+                Ok(Some(id)) => {
+                    found_at_cinemeta = true;
+                    build_acquire_request(tmdb, tmdb_id, kind, season, episode, Some(id)).await
+                }
+                Ok(None) => Ok(None),
+                Err(e) => {
+                    if matches!(e, crate::cinemeta::CinemetaError::Unavailable(_)) {
+                        *cinemeta_down = true;
+                    }
+                    warn!(
+                        "reconcile: Cinemeta could not be asked for the IMDB id of tmdb {}: {}",
+                        tmdb_id, e
+                    );
+                    return Fetched::NotBuilt;
+                }
+            }
         }
-        Ok(None) => Fetched::NoImdbId,
+        built => built,
+    };
+    let req = match built {
+        Ok(Some(req)) => req,
+        Ok(None) => return Fetched::NoImdbId,
         Err(e) => {
             warn!(
                 "reconcile: build_acquire_request for tmdb {} failed: {}",
                 tmdb_id, e
             );
-            Fetched::NotBuilt
+            return Fetched::NotBuilt;
+        }
+    };
+    if found {
+        let stored = if found_at_cinemeta {
+            // `find_imdb_id` has stored it, or said at warn why it could not.
+            store
+                .get_title(media_type_of(kind), tmdb_id)
+                .await
+                .and_then(|record| record.imdb_id)
+                .is_some_and(|id| id == req.imdb_id)
+        } else {
+            match crate::titles::store_imdb_id(store, kind, tmdb_id, &req.imdb_id).await {
+                Ok(_) => true,
+                Err(e) => {
+                    warn!(
+                        "reconcile: the IMDB id {} found for tmdb {} could not be stored: {}",
+                        req.imdb_id, tmdb_id, e
+                    );
+                    false
+                }
+            }
+        };
+        let slot = fetch_slot(tmdb_id, season, episode);
+        if let Err(e) = store.clear_no_imdb_id(slot.clone()).await {
+            warn!(
+                "reconcile: the marks that {slot}'s title has no IMDB id could not be cleared: {e}"
+            );
+        }
+        if waits(&req.imdb_id) {
+            return match stored {
+                true => Fetched::WaitsForItsNumbers,
+                false => Fetched::NotBuilt,
+            };
         }
     }
+    let outcome = engine.acquire_under(run.config, req).await;
+    info!("reconcile: acquire tmdb {} -> {}", tmdb_id, outcome);
+    Fetched::Searched(outcome)
 }
 
 /// What one run of either watchlist job, `reconcile_wanted` or `monitor_episodes`, is given besides
 /// the shared handles.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct WatchlistRun<'a> {
     /// The time of the run (unix secs).
     pub now: u64,
@@ -4456,6 +4758,8 @@ pub struct WatchlistRun<'a> {
     /// The run gate the caller holds for the run: while a switch to another debrid account waits
     /// for it (`RunGate::switch_waiting`), the run stops at its next title.
     pub gate: &'a crate::account_move::RunGate,
+    /// Where a fetch looks for the IMDB id of a title TMDB gives none ([`execute_acquire`]).
+    pub cinemeta: &'a crate::cinemeta::CinemetaClient,
 }
 
 /// The fetch-miss slot of one fetch: the episode's when it names one, else the movie's.
@@ -4697,6 +5001,8 @@ pub async fn reconcile_wanted(
     // delete for nothing: skip them until the next reconcile. A skipped fetch spends no budget.
     let mut busy = BusyProvider::default();
     let mut started = 0usize;
+    // Set once Cinemeta gives no answer: the rest of the run does without it.
+    let mut cinemeta_down = false;
     for op in acquires {
         let ReconcileOp::Acquire {
             tmdb_id,
@@ -4715,14 +5021,31 @@ pub async fn reconcile_wanted(
         if busy.skip() {
             continue;
         }
+        if let Err(e) = films_alone(kind) {
+            warn!("reconcile: {e}; not fetching tmdb {tmdb_id}");
+            continue;
+        }
         let slot = fetch_slot(tmdb_id, season, episode);
         if !pacer.admit(&slot) {
             continue;
         }
+        // A film has no episode numbers to wait for.
         let fetched = execute_acquire(
-            engine, run.config, tmdb, tmdb_id, kind, season, episode, imdb_id,
+            engine,
+            store,
+            tmdb,
+            run,
+            &mut cinemeta_down,
+            (kind, tmdb_id),
+            season.zip(episode),
+            imdb_id,
+            |_| false,
         )
         .await;
+        if fetched.gives_the_unit_back() {
+            pacer.give_back();
+            continue;
+        }
         // No outcome: the request could not be built, so no search started.
         let outcome = fetched.outcome();
         if outcome.is_some() {
@@ -4746,6 +5069,18 @@ pub async fn reconcile_wanted(
         started,
         pacer.deferred()
     );
+}
+
+/// Whether the reconcile run may fetch a title of `kind`: a film, as `plan_reconcile_ops` plans
+/// films alone. Its fetch waits for no episode numbers, so a show there would be searched before
+/// its numbers were read (ruling 20 of the episode numbering design), and is an error instead.
+fn films_alone(kind: MediaKind) -> Result<(), AppError> {
+    match kind {
+        MediaKind::Movie => Ok(()),
+        MediaKind::Series => Err(AppError::Task(
+            "the reconcile run fetches films alone, and a show reached its fetch".into(),
+        )),
+    }
 }
 
 /// Whether a switch to another debrid account waits for the run gate `gate` (decision 2 of the
@@ -5003,7 +5338,7 @@ impl AssumedCoverage {
 /// nothing covered). `listing_suspect` (a wholesale-empty listing the scan loop hasn't accepted,
 /// see [`listing_is_suspect`]) instead counts every owned episode as covered. An incomplete aired
 /// set (a TMDB lookup failed) only ever fetches the episodes it holds.
-fn plan_episode_actions(
+pub(crate) fn plan_episode_actions(
     tmdb_id: u64,
     listers: &[Lister],
     owned_group: Option<&OwnedGroup>,
@@ -5169,6 +5504,22 @@ async fn record_episode_plan(
     }
 }
 
+/// Whether the show `show`, which had no `numbering` row when the episode monitor read them, has
+/// one now whose read is not in force: the refresher read it while the run went on, and its copies
+/// are about to be placed by the new numbers. A read that fails holds the show too, for the next
+/// run.
+async fn read_since_not_in_force(store: &Store, show: u64) -> bool {
+    match store.numbering_rows().await {
+        Ok(rows) => rows
+            .iter()
+            .any(|(id, row)| *id == show && row.read != row.in_force),
+        Err(e) => {
+            warn!("monitor_episodes: the episode numbering of tmdb {show} could not be read again ({e}); not fetching it");
+            true
+        }
+    }
+}
+
 /// The episode monitor: for each listed SHOW, compute the episodes aired as of now from TMDB air
 /// dates, take the show off the list of each lister who has finished it
 /// ([`take_finished_listers_off`]), and fetch every episode the pure reconcile core
@@ -5194,7 +5545,9 @@ async fn record_episode_plan(
 /// ([`AcquisitionEngine::set_fetching_enabled`]), since the scan tick may not have yet. A show whose
 /// release a move to another debrid account still asks the new account for is not fetched
 /// (`account_move::waiting_titles`; a state that cannot be read ends the run), and while a switch
-/// to another account waits for `run.gate` the run stops at its next show.
+/// to another account waits for `run.gate` the run stops at its next show. A new show whose episode
+/// numbers `refresher` has not tried to read yet is planned and not fetched
+/// ([`crate::renumber::Refresher::holds_back`]).
 ///
 /// Each run also records what it planned ([`record_episode_plan`], the `episode_plans` table):
 /// once the lists are read, the plans of shows on no list go, and each show it plans with a
@@ -5203,17 +5556,20 @@ async fn record_episode_plan(
 /// run still plans every later show. A show waiting for a move, a show with an incomplete aired
 /// set and a show the run does not reach keep the plan they had, and a list that cannot be read
 /// ends the run before any plan is removed or written.
-pub async fn monitor_episodes(
+pub(crate) async fn monitor_episodes(
     engine: &AcquisitionEngine,
     provider: &Arc<dyn DebridProvider>,
     tmdb: &TmdbClient,
     store: &Store,
     assumed: &AssumedCoverage,
+    refresher: &crate::renumber::Refresher,
     run: WatchlistRun<'_>,
 ) {
     use crate::wanted::Action;
     use std::collections::HashSet;
-    let WatchlistRun { now, config, gate } = run;
+    let WatchlistRun {
+        now, config, gate, ..
+    } = run;
 
     if store.setup_finished_at().await.is_none() {
         debug!("monitor_episodes: first-start setup is not finished; nothing is fetched");
@@ -5291,7 +5647,27 @@ pub async fn monitor_episodes(
             return;
         }
     };
+    // A show's IMDb id is taken from these, turned-away copies included, as `renumber` takes it:
+    // a translation is found by the id the search is made with.
+    let all_copies_by = group_owned(&copies);
     let mut owned_by = group_owned(&turned_away.strip(copies));
+    // Read before the refresher is asked: a show it reads meanwhile counts as tried there. A show
+    // whose read is not in force yet is searched for by neither numbering until it is, since its
+    // copies are being placed by the new one (`Refresher::place_again`, which wakes this job).
+    let (numbered, not_in_force): (HashSet<u64>, HashSet<u64>) = match store.numbering_rows().await
+    {
+        Ok(rows) => (
+            rows.iter().map(|(show, _)| *show).collect(),
+            rows.iter()
+                .filter(|(_, row)| row.read != row.in_force)
+                .map(|(show, _)| *show)
+                .collect(),
+        ),
+        Err(e) => {
+            warn!("monitor_episodes: the episode numberings could not be read ({e}); skipping this run");
+            return;
+        }
+    };
     let present: HashSet<String> = torrents
         .iter()
         .map(|t| t.hash.to_ascii_lowercase())
@@ -5324,6 +5700,8 @@ pub async fn monitor_episodes(
     let mut busy = BusyProvider::default();
     let mut started = 0usize;
     let mut taken_off = 0usize;
+    // Set once Cinemeta gives no answer: the rest of the run does without it.
+    let mut cinemeta_down = false;
     'shows: for (tmdb_id, _) in shows {
         if switch_waits(gate, "monitor_episodes") {
             break;
@@ -5383,7 +5761,20 @@ pub async fn monitor_episodes(
         if actions.is_empty() {
             continue;
         }
-        let imdb_hint = stored_imdb_id(store, MediaType::Show, tmdb_id, owned_group).await;
+        let all_copies = all_copies_by.get(&(MediaType::Show, tmdb_id));
+        let imdb_hint = stored_imdb_id(store, MediaType::Show, tmdb_id, all_copies).await;
+        // Before the pacer is asked, so the show costs no budget and its search is not pushed back.
+        let has_row = numbered.contains(&tmdb_id);
+        if refresher.holds_back(tmdb_id, imdb_hint.as_deref(), has_row, now) {
+            debug!("monitor_episodes: tmdb {tmdb_id} waits until its episode numbers were read; not fetching it");
+            continue;
+        }
+        if not_in_force.contains(&tmdb_id)
+            || (!has_row && read_since_not_in_force(store, tmdb_id).await)
+        {
+            debug!("monitor_episodes: tmdb {tmdb_id} waits until its new episode numbers are in force; not fetching it");
+            continue;
+        }
         for action in actions {
             // `plan_episode_actions` plans episode fetches only.
             let Action::AcquireEpisode {
@@ -5408,15 +5799,32 @@ pub async fn monitor_episodes(
             }
             let fetched = execute_acquire(
                 engine,
-                config,
+                store,
                 tmdb,
-                tmdb_id,
-                MediaKind::Series,
-                Some(season),
-                Some(episode),
+                run,
+                &mut cinemeta_down,
+                (MediaKind::Series, tmdb_id),
+                Some((season, episode)),
                 imdb_hint.clone(),
+                |imdb_id| refresher.holds_back(tmdb_id, Some(imdb_id), has_row, now),
             )
             .await;
+            if fetched.gives_the_unit_back() {
+                pacer.give_back();
+            }
+            if matches!(fetched, Fetched::WaitsForItsNumbers) {
+                // As a show held back above: it spends none of the budget, and the reconcile job
+                // is woken to read its numbers now, which wakes this job again once it has.
+                engine
+                    .reconcile_nudge()
+                    .send_modify(|n| *n = n.wrapping_add(1));
+                debug!("monitor_episodes: tmdb {tmdb_id} has an IMDB id now and waits until its episode numbers were read; not fetching it");
+                break;
+            }
+            if matches!(fetched, Fetched::CinemetaNotAsked) {
+                debug!("monitor_episodes: tmdb {tmdb_id} has no IMDB id, and Cinemeta gave no answer earlier in this run; its episodes wait for the next run");
+                break;
+            }
             if fetched.outcome().is_some() {
                 started += 1;
             }
@@ -5551,6 +5959,7 @@ pub(crate) mod test_support {
                         lists: vec![],
                         plays: vec![],
                         now: 0,
+                        numbering: None,
                     };
                     let written = self.store.apply_correction(write).await.unwrap();
                     self.applied
@@ -5695,9 +6104,10 @@ pub(crate) mod test_support {
         app_before_setup(store, provider, validator, remove_dupes).await
     }
 
-    /// An `AppState` over `provider` and `store` with offline stand-ins for TMDB and the scraper (no
-    /// test built on it reaches a live service), an already-idle read tracker, `validator` checking
-    /// titles for `observe` (by default the real check against the offline TMDB), and
+    /// An `AppState` over `provider` and `store` with offline stand-ins for TMDB, Cinemeta and the
+    /// scraper (no test built on it reaches a live service), an already-idle read tracker,
+    /// `validator` checking titles for `observe` (by default the real check against the offline
+    /// TMDB), and
     /// `DEDUP_REMOVE_DUPLICATES` set to `remove_dupes`. It leaves `store`'s setup as it is.
     pub(crate) async fn app_before_setup(
         store: Store,
@@ -5726,6 +6136,7 @@ pub(crate) mod test_support {
         AppState {
             provider: provider.clone(),
             tmdb_client: connections.tmdb.clone(),
+            cinemeta: Arc::new(crate::cinemeta::CinemetaClient::offline().await),
             vfs: Arc::new(tokio::sync::RwLock::new(crate::vfs::DebridVfs::new())),
             store,
             repair_manager: Arc::new(crate::repair::RepairManager::new(provider)),
@@ -5778,6 +6189,39 @@ pub(crate) mod test_support {
             )
             .await
             .unwrap();
+    }
+
+    /// A Cinemeta whose search of `kind` for `name` gives `imdb_id` alone, and whose record of
+    /// `imdb_id` names the TMDB id `tmdb_id`, with `videos` when it is a show's. Anything else it
+    /// answers 404, as for a title it does not have.
+    pub(crate) async fn cinemeta_naming(
+        kind: crate::scraper::MediaKind,
+        name: &str,
+        imdb_id: &str,
+        tmdb_id: u64,
+        videos: serde_json::Value,
+    ) -> (
+        crate::cinemeta::CinemetaClient,
+        crate::test_loopback::routes::Server,
+    ) {
+        use crate::test_loopback::routes::{spawn, Reply};
+        let path = match kind {
+            crate::scraper::MediaKind::Movie => "movie",
+            crate::scraper::MediaKind::Series => "series",
+        };
+        let search = serde_json::json!({"metas": [{"id": imdb_id, "name": name}]});
+        let record =
+            serde_json::json!({"meta": {"name": name, "moviedb_id": tmdb_id, "videos": videos}});
+        let search_target = format!("/catalog/{path}/top/search={name}.json");
+        let record_target = format!("/meta/{path}/{imdb_id}.json");
+        let server = spawn(vec![
+            (search_target.as_str(), Reply::json(&search.to_string())),
+            (record_target.as_str(), Reply::json(&record.to_string())),
+        ])
+        .await;
+        let client =
+            crate::cinemeta::CinemetaClient::with_base_urls(&server.base_url, &server.base_url);
+        (client, server)
     }
 
     /// Record that `user` watched each of `episodes` of show `tmdb_id` to the end at `at`.
@@ -5930,9 +6374,12 @@ mod tests {
         listing_at: u64,
     ) -> Vec<(MediaType, u64)> {
         let shown = super::test_support::shown_as_identified(current_data.to_vec());
-        super::record_mirror_owned(store, tmdb, prefs, &shown, listing_at, &|| false)
-            .await
-            .new_titles
+        let numberings = store.numberings();
+        super::record_mirror_owned(store, tmdb, prefs, &shown, &numberings, listing_at, &|| {
+            false
+        })
+        .await
+        .new_titles
     }
 
     fn torrent(id: &str, hash: &str, status: &str) -> Torrent {
@@ -6747,6 +7194,7 @@ mod tests {
             &tmdb,
             &prefs,
             &shown,
+            &store.numberings(),
             crate::now_unix_secs(),
             &|| false,
         )
@@ -7096,16 +7544,32 @@ mod tests {
         let nothing = nothing_placed();
 
         let first = info("t1", "First.Film.2010.1080p");
-        let placing =
-            crate::placing::place_torrent(&first, None, &nothing, &[], &tmdb, &down).await;
+        let placing = crate::placing::place_torrent(
+            &first,
+            None,
+            &nothing,
+            &[],
+            &Default::default(),
+            &tmdb,
+            &down,
+        )
+        .await;
         assert_eq!(placing, Placing::TmdbUnavailable);
         assert!(down.load(Ordering::Relaxed), "the breaker trips");
         let asked = server.requests().len();
         assert!(asked > 0, "the first torrent did ask TMDB");
 
         let second = info("t2", "Second.Film.2012.1080p");
-        let placing =
-            crate::placing::place_torrent(&second, None, &nothing, &[], &tmdb, &down).await;
+        let placing = crate::placing::place_torrent(
+            &second,
+            None,
+            &nothing,
+            &[],
+            &Default::default(),
+            &tmdb,
+            &down,
+        )
+        .await;
         assert_eq!(
             placing,
             Placing::TmdbUnavailable,
@@ -7113,9 +7577,16 @@ mod tests {
         );
 
         let fetched = info("t4", "Fourth.Film.2016.1080p");
-        let Placing::Done(placed) =
-            crate::placing::place_torrent(&fetched, Some(&fourth), &nothing, &[], &tmdb, &down)
-                .await
+        let Placing::Done(placed) = crate::placing::place_torrent(
+            &fetched,
+            Some(&fourth),
+            &nothing,
+            &[],
+            &Default::default(),
+            &tmdb,
+            &down,
+        )
+        .await
         else {
             panic!("a fetched torrent's checked file needs no TMDB");
         };
@@ -7166,8 +7637,16 @@ mod tests {
             ..Default::default()
         };
         let down = AtomicBool::new(true); // TMDB already found down this tick
-        let placing =
-            crate::placing::place_torrent(&info, None, &nothing_placed(), &[], &tmdb, &down).await;
+        let placing = crate::placing::place_torrent(
+            &info,
+            None,
+            &nothing_placed(),
+            &[],
+            &Default::default(),
+            &tmdb,
+            &down,
+        )
+        .await;
         assert_eq!(placing, Placing::TmdbUnavailable);
         assert!(server.requests().is_empty(), "TMDB was not asked");
         let shown = fallback_of(&info, None);
@@ -7387,6 +7866,7 @@ mod tests {
             &tmdb,
             &prefs,
             &current,
+            &store.numberings(),
             crate::now_unix_secs(),
             &waits,
         )
@@ -7404,6 +7884,7 @@ mod tests {
             &tmdb,
             &prefs,
             &current,
+            &store.numberings(),
             crate::now_unix_secs(),
             &|| false,
         )
@@ -7541,7 +8022,14 @@ mod tests {
                 .collect();
 
         assert_eq!(
-            backfill_missing_imdb_ids(&store, &tmdb, &present, || false).await,
+            backfill_missing_imdb_ids(
+                &store,
+                &tmdb,
+                &crate::cinemeta::CinemetaClient::offline().await,
+                &present,
+                || false
+            )
+            .await,
             2
         );
 
@@ -7611,7 +8099,14 @@ mod tests {
             .collect();
 
         assert_eq!(
-            backfill_missing_imdb_ids(&store, &tmdb, &present, || false).await,
+            backfill_missing_imdb_ids(
+                &store,
+                &tmdb,
+                &crate::cinemeta::CinemetaClient::offline().await,
+                &present,
+                || false
+            )
+            .await,
             0
         );
         assert_eq!(
@@ -7665,7 +8160,14 @@ mod tests {
 
         let stop = || !server.requests().is_empty();
         assert_eq!(
-            backfill_missing_imdb_ids(&store, &tmdb, &present, &stop).await,
+            backfill_missing_imdb_ids(
+                &store,
+                &tmdb,
+                &crate::cinemeta::CinemetaClient::offline().await,
+                &present,
+                &stop
+            )
+            .await,
             1
         );
         assert_eq!(server.requests().len(), 1, "one title looked up");
@@ -7726,7 +8228,14 @@ mod tests {
             ["hset".to_string(), "hsingle".to_string()].into();
 
         assert_eq!(
-            backfill_missing_imdb_ids(&store, &tmdb, &present, || false).await,
+            backfill_missing_imdb_ids(
+                &store,
+                &tmdb,
+                &crate::cinemeta::CinemetaClient::offline().await,
+                &present,
+                || false
+            )
+            .await,
             3,
             "two titles of the set, and the single copy"
         );
@@ -7794,7 +8303,14 @@ mod tests {
             .collect();
 
         assert_eq!(
-            backfill_missing_imdb_ids(&store, &tmdb, &present, || false).await,
+            backfill_missing_imdb_ids(
+                &store,
+                &tmdb,
+                &crate::cinemeta::CinemetaClient::offline().await,
+                &present,
+                || false
+            )
+            .await,
             4
         );
 
@@ -7803,6 +8319,193 @@ mod tests {
             let rec = store.get_torrent(hash.into()).await.unwrap();
             assert_eq!(rec.titles[0].imdb_id, "tt0133093", "{hash}");
         }
+    }
+
+    /// Rule 14 of the episode numbering design: when TMDB answers that a title has no IMDB id, the
+    /// daily backfill searches Cinemeta's catalogue by the title's name, here the one its torrent
+    /// records hold, as it has no title record, and stores what it finds in the title's record and
+    /// every record that holds it. A title TMDB does not serve (a 404) is not searched for.
+    #[tokio::test]
+    async fn the_daily_backfill_asks_cinemeta_when_tmdb_has_none() {
+        use crate::test_loopback::routes::{spawn, Reply};
+        let server = spawn(vec![(
+            "/movie/42/external_ids?api_key=k",
+            Reply::json(r#"{"imdb_id":null}"#),
+        )])
+        .await; // tmdb 43 has no route: a 404
+        let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
+        let (cinemeta, cinemeta_server) = super::test_support::cinemeta_naming(
+            MediaKind::Movie,
+            "Film",
+            "tt0000042",
+            42,
+            serde_json::Value::Null,
+        )
+        .await;
+        let store = mirror_test_store();
+        for (hash, tmdb_id) in [("a42", 42), ("b42", 42), ("c43", 43)] {
+            store
+                .put_torrent(
+                    hash.into(),
+                    imdb_backfill_record(tmdb_id, "", OwnedStatus::Verified),
+                )
+                .await
+                .unwrap();
+        }
+        let present: std::collections::HashSet<String> = ["a42", "b42", "c43"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+
+        assert_eq!(
+            backfill_missing_imdb_ids(&store, &tmdb, &cinemeta, &present, || false).await,
+            2
+        );
+
+        for (hash, want) in [("a42", "tt0000042"), ("b42", "tt0000042"), ("c43", "")] {
+            let rec = store.get_torrent(hash.into()).await.unwrap();
+            assert_eq!(rec.titles[0].imdb_id, want, "{hash}");
+        }
+        let record = store.get_title(MediaType::Movie, 42).await.unwrap();
+        assert_eq!(record.imdb_id.as_deref(), Some("tt0000042"));
+        assert_eq!(
+            cinemeta_server.requests(),
+            [
+                "/catalog/movie/top/search=Film.json",
+                "/meta/movie/tt0000042.json"
+            ]
+        );
+    }
+
+    /// Records `a42` and `c43`, present and `Verified`, each holding its film with no IMDB id, and
+    /// a TMDB that answers that neither film has one.
+    async fn two_films_tmdb_gives_no_id(
+        store: &Store,
+    ) -> (
+        TmdbClient,
+        crate::test_loopback::routes::Server,
+        std::collections::HashSet<String>,
+    ) {
+        use crate::test_loopback::routes::{spawn, Reply};
+        let none = || Reply::json(r#"{"imdb_id":null}"#);
+        let server = spawn(vec![
+            ("/movie/42/external_ids?api_key=k", none()),
+            ("/movie/43/external_ids?api_key=k", none()),
+        ])
+        .await;
+        let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
+        for (hash, tmdb_id) in [("a42", 42), ("c43", 43)] {
+            store
+                .put_torrent(
+                    hash.into(),
+                    imdb_backfill_record(tmdb_id, "", OwnedStatus::Verified),
+                )
+                .await
+                .unwrap();
+        }
+        let present = ["a42", "c43"].into_iter().map(String::from).collect();
+        (tmdb, server, present)
+    }
+
+    /// When TMDB has no IMDB id for a held title whose title record holds one, the backfill takes
+    /// the record's, as a fetch would, and asks Cinemeta nothing.
+    #[tokio::test]
+    async fn the_daily_backfill_takes_the_title_records_id_before_asking_cinemeta() {
+        let store = mirror_test_store();
+        let (tmdb, _server, present) = two_films_tmdb_gives_no_id(&store).await;
+        for (tmdb_id, imdb) in [(42, "tt0000042"), (43, "tt0000043")] {
+            let record = super::test_support::title_with_imdb(imdb);
+            store
+                .put_title(MediaType::Movie, tmdb_id, record)
+                .await
+                .unwrap();
+        }
+        let (cinemeta, cinemeta_server) = super::test_support::cinemeta_naming(
+            MediaKind::Movie,
+            "Some Title",
+            "tt0000099",
+            42,
+            serde_json::Value::Null,
+        )
+        .await;
+
+        assert_eq!(
+            backfill_missing_imdb_ids(&store, &tmdb, &cinemeta, &present, || false).await,
+            2
+        );
+
+        for (hash, want) in [("a42", "tt0000042"), ("c43", "tt0000043")] {
+            let rec = store.get_torrent(hash.into()).await.unwrap();
+            assert_eq!(rec.titles[0].imdb_id, want, "{hash}");
+        }
+        assert!(cinemeta_server.requests().is_empty());
+    }
+
+    /// Once Cinemeta gives no answer, the rest of the daily pass does without it: the second film
+    /// is not searched for, and nothing is written.
+    #[tokio::test]
+    async fn the_daily_backfill_asks_cinemeta_once_while_it_gives_no_answer() {
+        use crate::test_loopback::routes::{spawn, Reply};
+        let store = mirror_test_store();
+        let (tmdb, _server, present) = two_films_tmdb_gives_no_id(&store).await;
+        let other = crate::titles::TitleRecord {
+            title: "Other".into(),
+            ..Default::default()
+        };
+        store.put_title(MediaType::Movie, 43, other).await.unwrap();
+        let refused = Reply::status(403);
+        let cinemeta_server = spawn(vec![
+            ("/catalog/movie/top/search=Film.json", refused.clone()),
+            ("/catalog/movie/top/search=Other.json", refused),
+        ])
+        .await;
+        let base = &cinemeta_server.base_url;
+        let cinemeta = crate::cinemeta::CinemetaClient::with_base_urls(base, base);
+
+        assert_eq!(
+            backfill_missing_imdb_ids(&store, &tmdb, &cinemeta, &present, || false).await,
+            0
+        );
+
+        assert_eq!(
+            cinemeta_server.requests(),
+            ["/catalog/movie/top/search=Film.json"]
+        );
+    }
+
+    /// A Cinemeta answer that cannot be read passes over that title alone: the next film is
+    /// still searched for, and its id is written.
+    #[tokio::test]
+    async fn the_daily_backfill_passes_over_a_title_cinemeta_answers_unreadably() {
+        use crate::test_loopback::routes::{spawn, Reply};
+        let store = mirror_test_store();
+        let (tmdb, _server, present) = two_films_tmdb_gives_no_id(&store).await;
+        let other = crate::titles::TitleRecord {
+            title: "Other".into(),
+            ..Default::default()
+        };
+        store.put_title(MediaType::Movie, 43, other).await.unwrap();
+        let found = r#"{"metas": [{"id": "tt0000043"}]}"#;
+        let named = r#"{"meta": {"name": "Other", "moviedb_id": 43}}"#;
+        let cinemeta_server = spawn(vec![
+            ("/catalog/movie/top/search=Film.json", Reply::json("{}")),
+            ("/catalog/movie/top/search=Other.json", Reply::json(found)),
+            ("/meta/movie/tt0000043.json", Reply::json(named)),
+        ])
+        .await;
+        let base = &cinemeta_server.base_url;
+        let cinemeta = crate::cinemeta::CinemetaClient::with_base_urls(base, base);
+
+        assert_eq!(
+            backfill_missing_imdb_ids(&store, &tmdb, &cinemeta, &present, || false).await,
+            1
+        );
+
+        for (hash, want) in [("a42", ""), ("c43", "tt0000043")] {
+            let rec = store.get_torrent(hash.into()).await.unwrap();
+            assert_eq!(rec.titles[0].imdb_id, want, "{hash}");
+        }
+        assert_eq!(cinemeta_server.requests().len(), 3);
     }
 
     #[tokio::test]
@@ -8247,6 +8950,7 @@ mod tests {
             &tmdb,
             &prefs,
             std::slice::from_ref(shown),
+            &store.numberings(),
             listing_at,
             &|| false,
         )
@@ -9838,6 +10542,68 @@ mod tests {
                     &[]
                 ),
                 vec!["set"],
+                "control, kept: {kept:?}"
+            );
+        }
+    }
+
+    /// Rule 12 of the episode numbering design and ruling 21: dedup keeps a copy that lost its
+    /// episodes. DMM fetched this one for Money Heist, and the file of Netflix's cut it holds has
+    /// no episode at TMDB; it also holds another show's episode, of which a better copy is in the
+    /// library, so only its protection keeps it. Read as named, its Money Heist file is one of
+    /// unknown coverage, and the copy goes while Money Heist is not kept. A copy holding nothing
+    /// but such a file stays too.
+    #[test]
+    fn dedup_keeps_a_copy_that_lost_its_episodes() {
+        use crate::numbering::FileNumbering;
+        use crate::scraper::MediaKind;
+        use crate::torrents::fixtures::{beside, episode_file, fetched, show};
+        let heist = show(71446, "Money Heist", "2017");
+        let other = show(1396, "Other", "2008");
+        let netflix_cut = |numbering| crate::torrents::FileRecord {
+            numbering,
+            ..beside("MH/S01E05.mkv", GB, MediaKind::Series, 71446)
+        };
+        let mixed = |numbering| {
+            fetched(
+                &heist,
+                vec![heist.clone(), other.clone()],
+                vec![
+                    netflix_cut(numbering),
+                    with_quality(
+                        episode_file("O/S01E01.720p.mkv", GB, 1396, &[(1, 1)]),
+                        qs(720, 3_000, 1),
+                    ),
+                ],
+            )
+        };
+        let better = fetched(
+            &other,
+            vec![other.clone()],
+            vec![with_quality(
+                episode_file("O/S01E01.2160p.mkv", 4 * GB, 1396, &[(1, 1)]),
+                qs(2160, 8_000, 1),
+            )],
+        );
+        let alone = fetched(
+            &heist,
+            vec![heist.clone()],
+            vec![netflix_cut(FileNumbering::NotInTmdb)],
+        );
+        for kept in [&[(MediaType::Show, 1396)][..], &[][..]] {
+            let records = recs(vec![
+                ("lost", mixed(FileNumbering::NotInTmdb)),
+                ("better", better.clone()),
+                ("alone", alone.clone()),
+            ]);
+            assert!(dedup(&records, kept, &[]).is_empty(), "kept: {kept:?}");
+            let records = recs(vec![
+                ("lost", mixed(FileNumbering::AsNamed)),
+                ("better", better.clone()),
+            ]);
+            assert_eq!(
+                dedup(&records, kept, &[]),
+                vec!["lost"],
                 "control, kept: {kept:?}"
             );
         }
@@ -11743,6 +12509,7 @@ mod reconcile_wanted_tests {
                                 },
                             },
                             quality: quality.clone(),
+                            numbering: Default::default(),
                         })
                         .collect();
                     rec.files = Files::Read(files);
@@ -13207,44 +13974,6 @@ mod reconcile_wanted_tests {
         );
     }
 
-    #[tokio::test]
-    async fn execute_remove_deletes_torrent_and_owned_record() {
-        let store = mem_store();
-        store
-            .put_owned(
-                "h1".into(),
-                owned_record(27205, MediaKind::Movie, Origin::Fetched),
-            )
-            .await
-            .unwrap();
-        let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
-            deleted: deleted.clone(),
-            ..Default::default()
-        });
-        let torrents = vec![torrent("t1", "H1")]; // hash case differs from stored "h1"
-        let idle = Arc::new(crate::read_activity::ReadActivity::without_startup_grace());
-        execute_remove(
-            &provider,
-            &torrents,
-            &store,
-            &idle,
-            Duration::from_secs(300),
-            "h1",
-            &[(MediaType::Movie, 27205)],
-        )
-        .await;
-        assert_eq!(
-            *deleted.lock().unwrap(),
-            vec!["t1".to_string()],
-            "the torrent must be deleted"
-        );
-        assert!(
-            store.get_owned("h1".to_string()).await.is_none(),
-            "the owned record must be removed"
-        );
-    }
-
     /// Every listed torrent of a removed hash is deleted (a same-hash duplicate the idle-gated scan
     /// dedup hasn't deleted yet would otherwise survive and be re-mirrored as an empty-provenance
     /// copy the lifecycle never removes), and the hash's authoritative identification goes with its
@@ -13401,6 +14130,7 @@ mod reconcile_wanted_tests {
                 now: 10_000_000,
                 config: &super::test_support::config_with_delay(0),
                 gate: &crate::account_move::RunGate::default(),
+                cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
             },
         )
         .await;
@@ -13447,6 +14177,7 @@ mod reconcile_wanted_tests {
         let idle = Arc::new(crate::read_activity::ReadActivity::without_startup_grace());
         let config = super::test_support::default_config();
         let gate = crate::account_move::RunGate::default();
+        let cinemeta = crate::cinemeta::CinemetaClient::offline().await;
         let run = |now: u64| {
             reconcile_wanted(
                 &engine,
@@ -13459,6 +14190,7 @@ mod reconcile_wanted_tests {
                     now,
                     config: &config,
                     gate: &gate,
+                    cinemeta: &cinemeta,
                 },
             )
         };
@@ -13521,6 +14253,7 @@ mod reconcile_wanted_tests {
                 now: 1_000 + 604_800,
                 config: &config,
                 gate: &crate::account_move::RunGate::default(),
+                cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
             },
         )
         .await;
@@ -13638,6 +14371,7 @@ mod reconcile_wanted_tests {
             now: 1_000 + 604_800,
             config: &super::test_support::default_config(),
             gate: &crate::account_move::RunGate::default(),
+            cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
         };
         assert_eq!(
             plan_reconcile_ops(
@@ -13732,6 +14466,7 @@ mod reconcile_wanted_tests {
             now: 1_000 + 604_800,
             config: &super::test_support::default_config(),
             gate: &crate::account_move::RunGate::default(),
+            cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
         };
         assert_eq!(
             plan_reconcile_ops(
@@ -13831,6 +14566,7 @@ mod reconcile_wanted_tests {
             now: 1_000 + 604_800,
             config: &super::test_support::default_config(),
             gate: &crate::account_move::RunGate::default(),
+            cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
         };
         assert_eq!(
             plan_reconcile_ops(
@@ -13960,6 +14696,7 @@ mod reconcile_wanted_tests {
             now: 1_000 + 604_800,
             config: &super::test_support::default_config(),
             gate: &crate::account_move::RunGate::default(),
+            cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
         };
         assert_eq!(
             plan_reconcile_ops(
@@ -14043,6 +14780,7 @@ mod reconcile_wanted_tests {
                 now: 1_000 + 604_800,
                 config: &super::test_support::default_config(),
                 gate: &crate::account_move::RunGate::default(),
+                cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
             },
         )
         .await;
@@ -14132,6 +14870,7 @@ mod reconcile_wanted_tests {
                 now: 100,
                 config: &super::test_support::config_with_delay(0),
                 gate: &crate::account_move::RunGate::default(),
+                cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
             },
         )
         .await;
@@ -14155,6 +14894,8 @@ mod reconcile_wanted_tests {
         scraper: Arc<crate::scraper::MockScraper>,
         engine: AcquisitionEngine,
         idle: Arc<crate::read_activity::ReadActivity>,
+        /// A Cinemeta that has nothing, unless a test puts another in its place.
+        cinemeta: crate::cinemeta::CinemetaClient,
     }
 
     impl ReconcileRig {
@@ -14203,6 +14944,7 @@ mod reconcile_wanted_tests {
                 scraper,
                 engine,
                 idle: Arc::new(crate::read_activity::ReadActivity::without_startup_grace()),
+                cinemeta: crate::cinemeta::CinemetaClient::offline().await,
             };
             (rig, server)
         }
@@ -14220,6 +14962,7 @@ mod reconcile_wanted_tests {
                     now,
                     config: &super::test_support::config_with_budget(fetch_budget),
                     gate: &crate::account_move::RunGate::default(),
+                    cinemeta: &self.cinemeta,
                 },
             )
             .await
@@ -14375,6 +15118,191 @@ mod reconcile_wanted_tests {
         assert_eq!(tmdb.hits("/movie/1/external_ids"), 2);
     }
 
+    /// Film 1, "Alpha", listed, whose record TMDB gave no IMDB id, and a reconcile rig whose TMDB
+    /// gives it none either.
+    async fn listed_film_without_an_id(
+        store: &Store,
+    ) -> (ReconcileRig, crate::test_loopback::routes::Server) {
+        use crate::test_loopback::routes::Reply;
+        list(store, "u1", MediaType::Movie, 1, EntryOrigin::Ui, 5).await;
+        let alpha = crate::titles::TitleRecord {
+            title: "Alpha".into(),
+            ..Default::default()
+        };
+        store.put_title(MediaType::Movie, 1, alpha).await.unwrap();
+        ReconcileRig::with_routes(
+            store,
+            Arc::new(MockProvider::default()),
+            &[1],
+            vec![(
+                "/movie/1/external_ids?api_key=k".into(),
+                Reply::json(r#"{"imdb_id":null}"#),
+            )],
+        )
+        .await
+    }
+
+    /// Rules 14 and 15 of the episode numbering design, and ruling 20: a film TMDB gives no IMDB
+    /// id, which Cinemeta's catalogue names, is fetched by that id in the same run, and the id is
+    /// stored, so the next run asks neither TMDB nor Cinemeta for it.
+    #[tokio::test]
+    async fn a_found_id_is_stored_and_the_title_is_fetched_in_the_same_run() {
+        let store = mem_store();
+        let (mut rig, tmdb) = listed_film_without_an_id(&store).await;
+        let (cinemeta, server) = super::test_support::cinemeta_naming(
+            MediaKind::Movie,
+            "Alpha",
+            "tt0000011",
+            1,
+            serde_json::Value::Null,
+        )
+        .await;
+        rig.cinemeta = cinemeta;
+
+        rig.run(&store, 1000, 1).await;
+
+        assert_eq!(rig.scraper.asked(), ["tt0000011"]);
+        let record = store.get_title(MediaType::Movie, 1).await.unwrap();
+        assert_eq!(record.imdb_id.as_deref(), Some("tt0000011"));
+        assert_eq!(server.requests().len(), 2, "a search and a record");
+
+        // The search found nothing, so the film is searched again a day on, by the stored id.
+        rig.run(&store, 1000 + 86_400, 1).await;
+        assert_eq!(rig.scraper.asked(), ["tt0000011"; 2]);
+        assert_eq!(tmdb.hits("/movie/1/external_ids"), 1);
+        assert_eq!(server.requests().len(), 2);
+    }
+
+    /// Rule 15: once Cinemeta names the id of a film a run marked as having none, the mark goes,
+    /// and the search that starts and finds nothing leaves an ordinary first miss.
+    #[tokio::test]
+    async fn the_cannot_be_fetched_mark_goes() {
+        use crate::fetch_pacing::FetchMiss;
+        use crate::store::movie_slot;
+        let store = mem_store();
+        let (mut rig, _tmdb) = listed_film_without_an_id(&store).await;
+        store.record_no_imdb_id(movie_slot(1), 1000).await.unwrap();
+        let (cinemeta, _server) = super::test_support::cinemeta_naming(
+            MediaKind::Movie,
+            "Alpha",
+            "tt0000011",
+            1,
+            serde_json::Value::Null,
+        )
+        .await;
+        rig.cinemeta = cinemeta;
+
+        let due = 1000 + 86_400;
+        rig.run(&store, due, 1).await;
+
+        assert_eq!(rig.scraper.asked(), ["tt0000011"]);
+        let misses = store.all_fetch_misses().await;
+        assert_eq!(
+            misses.into_iter().collect::<Vec<_>>(),
+            [(
+                movie_slot(1),
+                FetchMiss {
+                    misses: 1,
+                    last_at: due,
+                    no_imdb_id: false
+                }
+            )]
+        );
+    }
+
+    /// Rule 15: a search of Cinemeta's catalogue, or a read of a record it names, that gets no
+    /// answer ends the film's try as a TMDB failure does. Nothing is recorded or stored, and the
+    /// next run asks again.
+    #[tokio::test]
+    async fn a_cinemeta_failure_records_nothing() {
+        use crate::test_loopback::routes::{spawn, Reply};
+        let search = "/catalog/movie/top/search=Alpha.json";
+        let found = Reply::json(r#"{"metas": [{"id": "tt0000011"}]}"#);
+        let refused = Reply::status(403);
+        for routes in [
+            vec![(search, refused.clone())],
+            vec![
+                (search, found),
+                ("/meta/movie/tt0000011.json", refused.clone()),
+            ],
+        ] {
+            let store = mem_store();
+            let (mut rig, _tmdb) = listed_film_without_an_id(&store).await;
+            let server = spawn(routes).await;
+            rig.cinemeta =
+                crate::cinemeta::CinemetaClient::with_base_urls(&server.base_url, &server.base_url);
+
+            rig.run(&store, 1000, 1).await;
+            assert!(store.all_fetch_misses().await.is_empty());
+            assert_eq!(rig.scraper.call_count(), 0);
+            let record = store.get_title(MediaType::Movie, 1).await.unwrap();
+            assert_eq!(record.imdb_id, None);
+            let asked = server.requests().len();
+
+            rig.run(&store, 1001, 1).await;
+            assert_eq!(server.requests().len(), 2 * asked, "asked again");
+        }
+    }
+
+    /// Once Cinemeta gives no answer, the run asks it nothing more: film 2, which has no IMDB id
+    /// either, is not asked about and gives its unit of the budget back, so the budget of two
+    /// still reaches film 3. Nothing is recorded of films 1 and 2, and the next run asks again.
+    #[tokio::test]
+    async fn a_run_asks_cinemeta_once_while_it_gives_no_answer() {
+        use crate::store::movie_slot;
+        use crate::test_loopback::routes::{spawn, Reply};
+        let store = mem_store();
+        for (id, name, added) in [(1, "Alpha", 5), (2, "Bravo", 6)] {
+            list(&store, "u1", MediaType::Movie, id, EntryOrigin::Ui, added).await;
+            let record = crate::titles::TitleRecord {
+                title: name.into(),
+                ..Default::default()
+            };
+            store.put_title(MediaType::Movie, id, record).await.unwrap();
+        }
+        list(&store, "u1", MediaType::Movie, 3, EntryOrigin::Ui, 7).await;
+        let three = super::test_support::title_with_imdb("tt0000003");
+        store.put_title(MediaType::Movie, 3, three).await.unwrap();
+        let none = || Reply::json(r#"{"imdb_id":null}"#);
+        let (mut rig, _tmdb) = ReconcileRig::with_routes(
+            &store,
+            Arc::new(MockProvider::default()),
+            &[1, 2, 3],
+            vec![
+                ("/movie/1/external_ids?api_key=k".into(), none()),
+                ("/movie/2/external_ids?api_key=k".into(), none()),
+            ],
+        )
+        .await;
+        let refused = Reply::status(403);
+        let server = spawn(vec![
+            ("/catalog/movie/top/search=Alpha.json", refused.clone()),
+            ("/catalog/movie/top/search=Bravo.json", refused),
+        ])
+        .await;
+        rig.cinemeta =
+            crate::cinemeta::CinemetaClient::with_base_urls(&server.base_url, &server.base_url);
+
+        rig.run(&store, 1000, 2).await;
+
+        assert_eq!(server.requests(), ["/catalog/movie/top/search=Alpha.json"]);
+        assert_eq!(rig.scraper.asked(), ["tt0000003"]);
+        let misses = store.all_fetch_misses().await;
+        assert_eq!(misses.keys().collect::<Vec<_>>(), [&movie_slot(3)]);
+
+        rig.run(&store, 1001, 2).await;
+        assert_eq!(server.requests().len(), 2, "the next run asks again");
+    }
+
+    /// The reconcile run's fetch waits for no episode numbers, so a show reaching it is an error
+    /// and is not fetched there; a film is fetched.
+    #[test]
+    fn the_reconcile_run_fetches_films_alone() {
+        assert!(super::films_alone(MediaKind::Movie).is_ok());
+        let refused = super::films_alone(MediaKind::Series).unwrap_err();
+        assert!(refused.to_string().contains("films alone"), "{refused}");
+    }
+
     /// While another title's leaving row cannot be read, the reconcile job fetches nothing: its
     /// list rules read every leaving row, fail, and end the run before it reconciles. So the reap
     /// of a listed movie's dead copy must replace it itself, and it does, since it judges the movie
@@ -14402,7 +15330,8 @@ mod reconcile_wanted_tests {
         let namer = crate::scheduler::TitleNamer::new(rx);
 
         // The real job, in this state, fetches nothing.
-        crate::scheduler::reconcile_job(&app, &namer, 1000).await;
+        let refresher = crate::renumber::Refresher::default();
+        crate::scheduler::reconcile_job(&app, &refresher, &namer, 1000).await;
         assert_eq!(scraper.call_count(), 0, "the job ended at its list rules");
 
         // The reap replaces the copy.
@@ -14693,6 +15622,7 @@ mod reconcile_wanted_tests {
                     now: 1000,
                     config: &super::test_support::default_config(),
                     gate: &crate::account_move::RunGate::default(),
+                    cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
                 },
             )
             .await;
@@ -14773,6 +15703,7 @@ mod reconcile_wanted_tests {
                 now: 1000,
                 config: &config,
                 gate: &crate::account_move::RunGate::default(),
+                cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
             },
         )
         .await;
@@ -14802,6 +15733,7 @@ mod reconcile_wanted_tests {
             now: 10_000_000,
             config: &super::test_support::default_config(),
             gate: &crate::account_move::RunGate::default(),
+            cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
         };
         reconcile_wanted(
             engine,
@@ -14820,10 +15752,12 @@ mod reconcile_wanted_tests {
             tmdb,
             store,
             &assumed,
+            &crate::renumber::Refresher::put_off_for_good(),
             WatchlistRun {
                 now: run.now,
                 config: &super::test_support::default_config(),
                 gate: &crate::account_move::RunGate::default(),
+                cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
             },
         )
         .await;
@@ -14963,6 +15897,7 @@ mod reconcile_wanted_tests {
             now: 10_000_000,
             config: &super::test_support::default_config(),
             gate: &crate::account_move::RunGate::default(),
+            cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
         };
         reconcile_wanted(
             &engine,
@@ -14984,10 +15919,12 @@ mod reconcile_wanted_tests {
             &tmdb,
             &store,
             &assumed,
+            &crate::renumber::Refresher::put_off_for_good(),
             WatchlistRun {
                 now: run.now,
                 config: &super::test_support::default_config(),
                 gate: &crate::account_move::RunGate::default(),
+                cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
             },
         )
         .await;
@@ -15474,10 +16411,12 @@ mod monitor_episodes_tests {
             &tmdb,
             &store,
             &AssumedCoverage::default(),
+            &crate::renumber::Refresher::put_off_for_good(),
             WatchlistRun {
                 now: 100,
                 config: &super::test_support::default_config(),
                 gate: &crate::account_move::RunGate::default(),
+                cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
             },
         )
         .await;
@@ -15594,6 +16533,247 @@ mod monitor_episodes_tests {
         );
     }
 
+    /// A show is searched for under the IMDb id of its copy though every copy is turned away, since
+    /// its episode numbers are read under that id.
+    #[tokio::test]
+    async fn the_monitor_takes_the_imdb_id_of_a_turned_away_copy() {
+        use crate::turned_away::{fixtures::row, Scope};
+        let store = Store::in_memory();
+        let rig = a_listed_show_held_by_a_pack(&store).await;
+        store
+            .put_title(
+                MediaType::Show,
+                80,
+                super::test_support::title_with_imdb("tt0000099"),
+            )
+            .await
+            .unwrap();
+        store
+            .turn_away(vec![row("held", Scope::Everything, vec![], 1)])
+            .await
+            .unwrap();
+
+        rig.run(&store, 100, 60).await;
+
+        assert_eq!(rig.scraper.asked(), ["tt0000080"; 3]);
+    }
+
+    /// Show 80 has no `numbering` row and the refresher has not tried it, so it is planned and not
+    /// searched for: it takes nothing of the budget of one search, which goes to the show after it,
+    /// and no miss is written. Show 81 has a row, so nothing is waited for. Show 82 has no IMDb id
+    /// DMM has stored: its fetch takes TMDB's, stores it, and waits for its numbers as show 80 does
+    /// (ruling 20).
+    #[tokio::test]
+    async fn the_monitor_holds_a_show_back_until_its_numbers_were_tried() {
+        use crate::provider::MockProvider;
+        let store = Store::in_memory();
+        let mut routes = Vec::new();
+        for (added, id) in (1..).zip([80, 81, 82]) {
+            super::test_support::list(&store, "u1", MediaType::Show, id, EntryOrigin::Ui, added)
+                .await;
+            routes.extend(show_routes(id, &[1]));
+        }
+        for (id, imdb_id) in [(80, "tt0000080"), (81, "tt0000081")] {
+            let title = super::test_support::title_with_imdb(imdb_id);
+            store.put_title(MediaType::Show, id, title).await.unwrap();
+        }
+        routes.push((
+            "/tv/82/external_ids?api_key=k".into(),
+            Reply::json(r#"{"imdb_id":"tt0000082"}"#),
+        ));
+        let alike = crate::numbering::NumberingRow {
+            imdb_id: "tt0000081".into(),
+            fetched_at: 1,
+            read: None,
+            in_force: None,
+            problem: None,
+        };
+        store.put_numbering(81, alike).await.unwrap();
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider::default());
+        let rig = MonitorRig::new(&store, provider, routes, vec![]).await;
+        let refresher = crate::renumber::Refresher::default();
+
+        rig.run_with(&store, 100, 1, &refresher).await;
+        assert_eq!(rig.scraper.asked(), ["tt0000081"]);
+        rig.run_with(&store, 200, 60, &refresher).await;
+        assert_eq!(rig.scraper.asked(), ["tt0000081"; 2]);
+        let misses = store.all_fetch_misses().await;
+        assert!(
+            !misses
+                .keys()
+                .any(|slot| slot.contains("80") || slot.contains("82")),
+            "{misses:?}"
+        );
+        assert_eq!(
+            store.all_episode_plans().await.get(&80),
+            Some(&episode_plan(&[(1, 1), (1, 2)], 200))
+        );
+        let found = store.get_title(MediaType::Show, 82).await.unwrap();
+        assert_eq!(found.imdb_id.as_deref(), Some("tt0000082"));
+
+        // A refresher that has tried them: both shows are fetched, and nothing had pushed them
+        // back.
+        let tried = crate::renumber::Refresher::put_off_for_good();
+        rig.run_with(&store, 201, 60, &tried).await;
+        assert_eq!(
+            rig.scraper.asked()[2..],
+            ["tt0000080", "tt0000080", "tt0000082", "tt0000082"]
+        );
+    }
+
+    /// A scraper that, on its first search, has the refresher's read of show 80 written: a
+    /// translation that is not in force yet. It answers every search with nothing.
+    struct ReadsShow80DuringSearch {
+        inner: crate::scraper::MockScraper,
+        store: Store,
+        written: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::scraper::Scraper for ReadsShow80DuringSearch {
+        async fn find(
+            &self,
+            imdb_id: &str,
+            kind: MediaKind,
+            season: Option<u32>,
+            episode: Option<u32>,
+        ) -> Result<Vec<crate::release::RawCandidate>, crate::error::AppError> {
+            use std::sync::atomic::Ordering::SeqCst;
+            if !self.written.swap(true, SeqCst) {
+                let read = crate::numbering::NumberingRow {
+                    imdb_id: "tt0000080".into(),
+                    fetched_at: NOW,
+                    read: Some(crate::numbering::fixtures::of_pairs(&[
+                        ((1, 1), (1, 2)),
+                        ((1, 2), (1, 1)),
+                    ])),
+                    in_force: None,
+                    problem: None,
+                };
+                self.store.put_numbering(80, read).await.unwrap();
+            }
+            self.inner.find(imdb_id, kind, season, episode).await
+        }
+    }
+
+    /// Show 80 had no `numbering` row when the run read them, and the refresher reads its numbers
+    /// while the run searches for show 79 first. Show 80's new translation is not in force when the
+    /// run reaches it, so it is not searched for by the numbers in force, as it would not be had
+    /// the run read its row at the start.
+    #[tokio::test]
+    async fn the_monitor_reads_again_the_row_of_a_show_it_had_none_for() {
+        use crate::provider::MockProvider;
+        let store = Store::in_memory();
+        super::test_support::finish_setup(&store).await;
+        let mut routes = Vec::new();
+        for (added, id) in (1..).zip([79, 80]) {
+            super::test_support::list(&store, "u1", MediaType::Show, id, EntryOrigin::Ui, added)
+                .await;
+            let title = super::test_support::title_with_imdb(&format!("tt00000{id}"));
+            store.put_title(MediaType::Show, id, title).await.unwrap();
+            routes.extend(show_routes(id, &[1]));
+        }
+        let server = crate::test_loopback::routes::spawn(
+            routes
+                .iter()
+                .map(|(t, r)| (t.as_str(), r.clone()))
+                .collect(),
+        )
+        .await;
+        let tmdb =
+            Arc::new(TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap());
+        let scraper = Arc::new(ReadsShow80DuringSearch {
+            inner: crate::scraper::MockScraper::default(),
+            store: store.clone(),
+            written: false.into(),
+        });
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider::default());
+        let engine = super::test_support::test_engine(
+            provider.clone(),
+            store.clone(),
+            scraper.clone(),
+            None,
+            tmdb.clone(),
+        )
+        .await;
+
+        monitor_episodes(
+            &engine,
+            &provider,
+            &tmdb,
+            &store,
+            &AssumedCoverage::default(),
+            &crate::renumber::Refresher::put_off_for_good(),
+            WatchlistRun {
+                now: NOW,
+                config: &super::test_support::config_with_budget(60),
+                gate: &crate::account_move::RunGate::default(),
+                cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
+            },
+        )
+        .await;
+
+        assert_eq!(scraper.inner.asked(), ["tt0000079"; 2]);
+    }
+
+    /// Once Cinemeta gives no answer, the monitor asks it nothing more in the run: show 91, which
+    /// has no IMDB id either, is not asked about and gives its unit of the budget back, so the
+    /// budget of two still reaches show 92. The next run asks again.
+    #[tokio::test]
+    async fn a_monitor_run_asks_cinemeta_once_while_it_gives_no_answer() {
+        use crate::provider::MockProvider;
+        use crate::test_loopback::routes::spawn;
+        let store = Store::in_memory();
+        let mut routes = Vec::new();
+        for (added, id) in (1..).zip([90, 91, 92]) {
+            super::test_support::list(&store, "u1", MediaType::Show, id, EntryOrigin::Ui, added)
+                .await;
+            routes.extend(show_routes(id, &[1]));
+        }
+        for (id, name) in [(90, "Alpha"), (91, "Bravo")] {
+            let record = crate::titles::TitleRecord {
+                title: name.into(),
+                ..Default::default()
+            };
+            store.put_title(MediaType::Show, id, record).await.unwrap();
+            routes.push((
+                format!("/tv/{id}/external_ids?api_key=k"),
+                Reply::json(r#"{"imdb_id":null}"#),
+            ));
+        }
+        let ninety_two = super::test_support::title_with_imdb("tt0000092");
+        store
+            .put_title(MediaType::Show, 92, ninety_two)
+            .await
+            .unwrap();
+        let alike = crate::numbering::NumberingRow {
+            imdb_id: "tt0000092".into(),
+            fetched_at: 1,
+            read: None,
+            in_force: None,
+            problem: None,
+        };
+        store.put_numbering(92, alike).await.unwrap();
+        let mut rig =
+            MonitorRig::new(&store, Arc::new(MockProvider::default()), routes, vec![]).await;
+        let refused = Reply::status(403);
+        let server = spawn(vec![
+            ("/catalog/series/top/search=Alpha.json", refused.clone()),
+            ("/catalog/series/top/search=Bravo.json", refused),
+        ])
+        .await;
+        rig.cinemeta =
+            crate::cinemeta::CinemetaClient::with_base_urls(&server.base_url, &server.base_url);
+
+        rig.run(&store, NOW, 2).await;
+
+        assert_eq!(server.requests(), ["/catalog/series/top/search=Alpha.json"]);
+        assert_eq!(rig.scraper.asked(), ["tt0000092"]);
+
+        rig.run(&store, NOW + 1, 2).await;
+        assert_eq!(server.requests().len(), 2, "the next run asks again");
+    }
+
     /// Decision 11: when the turned-away releases cannot be read, the monitor plans no fetch and
     /// says so at warn.
     #[tokio::test]
@@ -15601,6 +16781,8 @@ mod monitor_episodes_tests {
         let store = Store::in_memory();
         let rig = a_listed_show_held_by_a_pack(&store).await;
         store.forget_torrent("held".into()).await.unwrap();
+        let title = super::test_support::title_with_imdb("tt0000080");
+        store.put_title(MediaType::Show, 80, title).await.unwrap();
         store.make_json_table_unreadable("turned_away");
 
         let ((), logs) =
@@ -15610,6 +16792,26 @@ mod monitor_episodes_tests {
         assert!(store.all_episode_plans().await.is_empty());
         assert!(
             logs.contains("WARN") && logs.contains("turned-away"),
+            "{logs}"
+        );
+    }
+
+    /// Without the rows the monitor cannot tell which shows are new, so the run ends.
+    #[tokio::test]
+    async fn the_monitor_fetches_nothing_when_the_numberings_cannot_be_read() {
+        let store = Store::in_memory();
+        let rig = a_listed_show_held_by_a_pack(&store).await;
+        store.forget_torrent("held".into()).await.unwrap();
+        let title = super::test_support::title_with_imdb("tt0000080");
+        store.put_title(MediaType::Show, 80, title).await.unwrap();
+        store.make_json_table_unreadable("numbering");
+
+        let ((), logs) =
+            crate::test_log::capture_async(tracing::Level::WARN, rig.run(&store, 100, 60)).await;
+
+        assert_eq!(rig.scraper.call_count(), 0, "no search");
+        assert!(
+            logs.contains("WARN") && logs.contains("episode numberings"),
             "{logs}"
         );
     }
@@ -15806,7 +17008,9 @@ mod monitor_episodes_tests {
         .await;
         let config = super::test_support::default_config();
         let gate = Arc::new(crate::account_move::RunGate::default());
+        let cinemeta = crate::cinemeta::CinemetaClient::offline().await;
         let assumed = AssumedCoverage::default();
+        let refresher = crate::renumber::Refresher::put_off_for_good();
         let run = gate.run().await;
         let monitor = monitor_episodes(
             &engine,
@@ -15814,10 +17018,12 @@ mod monitor_episodes_tests {
             &tmdb,
             &store,
             &assumed,
+            &refresher,
             WatchlistRun {
                 now: 100,
                 config: &config,
                 gate: &gate,
+                cinemeta: &cinemeta,
             },
         );
         let mut waiting = None;
@@ -15998,10 +17204,12 @@ mod monitor_episodes_tests {
             &tmdb,
             &store,
             &AssumedCoverage::default(),
+            &crate::renumber::Refresher::put_off_for_good(),
             WatchlistRun {
                 now: 100,
                 config: &super::test_support::default_config(),
                 gate: &crate::account_move::RunGate::default(),
+                cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
             },
         )
         .await;
@@ -16082,6 +17290,8 @@ mod monitor_episodes_tests {
         let assumed = AssumedCoverage::default();
         let config = super::test_support::default_config();
         let gate = crate::account_move::RunGate::default();
+        let cinemeta = crate::cinemeta::CinemetaClient::offline().await;
+        let refresher = crate::renumber::Refresher::put_off_for_good();
         let run = || {
             monitor_episodes(
                 &engine,
@@ -16089,10 +17299,12 @@ mod monitor_episodes_tests {
                 &tmdb,
                 &store,
                 &assumed,
+                &refresher,
                 WatchlistRun {
                     now: 100,
                     config: &config,
                     gate: &gate,
+                    cinemeta: &cinemeta,
                 },
             )
         };
@@ -16183,10 +17395,12 @@ mod monitor_episodes_tests {
             &tmdb,
             &store,
             &AssumedCoverage::default(),
+            &crate::renumber::Refresher::put_off_for_good(),
             WatchlistRun {
                 now: 100,
                 config: &super::test_support::default_config(),
                 gate: &crate::account_move::RunGate::default(),
+                cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
             },
         )
         .await;
@@ -16288,7 +17502,9 @@ mod monitor_episodes_tests {
         .await;
         let config = super::test_support::default_config();
         let gate = Arc::new(crate::account_move::RunGate::default());
+        let cinemeta = crate::cinemeta::CinemetaClient::offline().await;
         let assumed = AssumedCoverage::default();
+        let refresher = crate::renumber::Refresher::put_off_for_good();
         let run = gate.run().await;
         let monitor = monitor_episodes(
             &engine,
@@ -16296,10 +17512,12 @@ mod monitor_episodes_tests {
             &tmdb,
             &store,
             &assumed,
+            &refresher,
             WatchlistRun {
                 now: 100,
                 config: &config,
                 gate: &gate,
+                cinemeta: &cinemeta,
             },
         );
         let mut waiting = None;
@@ -16342,6 +17560,8 @@ mod monitor_episodes_tests {
         provider: Arc<dyn DebridProvider>,
         scraper: Arc<crate::scraper::MockScraper>,
         engine: AcquisitionEngine,
+        /// A Cinemeta that has nothing, unless a test puts another in its place.
+        cinemeta: crate::cinemeta::CinemetaClient,
     }
 
     impl MonitorRig {
@@ -16378,20 +17598,35 @@ mod monitor_episodes_tests {
                 provider,
                 scraper,
                 engine,
+                cinemeta: crate::cinemeta::CinemetaClient::offline().await,
             }
         }
 
         async fn run(&self, store: &Store, now: u64, fetch_budget: usize) {
+            let refresher = crate::renumber::Refresher::put_off_for_good();
+            self.run_with(store, now, fetch_budget, &refresher).await
+        }
+
+        /// [`Self::run`] beside a reconcile job whose refresher is `refresher`.
+        async fn run_with(
+            &self,
+            store: &Store,
+            now: u64,
+            fetch_budget: usize,
+            refresher: &crate::renumber::Refresher,
+        ) {
             monitor_episodes(
                 &self.engine,
                 &self.provider,
                 &self.tmdb,
                 store,
                 &AssumedCoverage::default(),
+                refresher,
                 WatchlistRun {
                     now,
                     config: &super::test_support::config_with_budget(fetch_budget),
                     gate: &crate::account_move::RunGate::default(),
+                    cinemeta: &self.cinemeta,
                 },
             )
             .await
@@ -16460,10 +17695,12 @@ mod monitor_episodes_tests {
             &tmdb,
             &store,
             &AssumedCoverage::default(),
+            &crate::renumber::Refresher::put_off_for_good(),
             WatchlistRun {
                 now: NOW,
                 config: &config,
                 gate: &crate::account_move::RunGate::default(),
+                cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
             },
         )
         .await;
@@ -16942,37 +18179,6 @@ mod monitor_episodes_tests {
         }
     }
 
-    /// A show with no IMDB id anywhere cannot be searched. It spends one search of the run's
-    /// budget, not one per episode, so the shows after it still get theirs.
-    #[tokio::test]
-    async fn a_show_with_no_imdb_id_spends_one_search_of_the_budget() {
-        use crate::provider::MockProvider;
-        let store = Store::in_memory();
-        // Show 90 is taken first (added in the UI) and has no IMDB id stored or at TMDB.
-        super::test_support::list(&store, "u1", MediaType::Show, 90, EntryOrigin::Ui, 5).await;
-        super::test_support::list(&store, "u1", MediaType::Show, 91, EntryOrigin::Setup, 10).await;
-        store
-            .put_title(
-                MediaType::Show,
-                91,
-                super::test_support::title_with_imdb("tt0000091"),
-            )
-            .await
-            .unwrap();
-        let mut routes = show_routes(90, &[1]);
-        routes.extend(show_routes(91, &[1]));
-        routes.push((
-            "/tv/90/external_ids?api_key=k".into(),
-            Reply::json(r#"{"imdb_id":null}"#),
-        ));
-        let rig = MonitorRig::new(&store, Arc::new(MockProvider::default()), routes, vec![]).await;
-
-        rig.run(&store, NOW, 2).await;
-
-        assert_eq!(rig.server.hits("/tv/90/external_ids"), 1);
-        assert_eq!(rig.scraper.asked(), vec!["tt0000091".to_string()]);
-    }
-
     /// Finding 34 of the follow-up: the episode monitor marks the episode it tried of a show with
     /// no IMDB id anywhere, and until that mark is due it tries no episode of the show and spends
     /// none of its budget on it, so the next run's one search goes to another show. A day on it
@@ -17042,6 +18248,86 @@ mod monitor_episodes_tests {
         rig.run(&store, NOW, 60).await;
         assert_eq!(rig.server.hits("/tv/90/external_ids"), 1);
         assert!(store.all_fetch_misses().await.is_empty());
+    }
+
+    /// Ruling 20: a show whose IMDB id a fetch finds, here through Cinemeta, would be searched by
+    /// TMDB's numbers if it were fetched at once, so the id is stored and the show waits for its
+    /// numbers to be read, as a show held back before its fetch does: it spends none of the
+    /// budget, which goes to show 91, records no miss, loses its mark, and wakes the reconcile
+    /// job, whose refresher reads it.
+    #[tokio::test]
+    async fn a_show_whose_id_is_found_waits_for_its_numbers_and_spends_no_budget() {
+        use crate::provider::MockProvider;
+        use crate::store::episode_slot;
+        let store = Store::in_memory();
+        super::test_support::list(&store, "u1", MediaType::Show, 90, EntryOrigin::Ui, 5).await;
+        super::test_support::list(&store, "u1", MediaType::Show, 91, EntryOrigin::Setup, 10).await;
+        let ninety = crate::titles::TitleRecord {
+            title: "Ninety".into(),
+            ..Default::default()
+        };
+        store.put_title(MediaType::Show, 90, ninety).await.unwrap();
+        store
+            .record_no_imdb_id(episode_slot(90, 1, 1), NOW)
+            .await
+            .unwrap();
+        store
+            .put_title(
+                MediaType::Show,
+                91,
+                super::test_support::title_with_imdb("tt0000091"),
+            )
+            .await
+            .unwrap();
+        let read = crate::numbering::NumberingRow {
+            imdb_id: "tt0000091".into(),
+            fetched_at: NOW,
+            read: None,
+            in_force: None,
+            problem: None,
+        };
+        store.put_numbering(91, read).await.unwrap();
+        let mut routes = show_routes(90, &[1]);
+        routes.extend(show_routes(91, &[1]));
+        routes.push((
+            "/tv/90/external_ids?api_key=k".into(),
+            Reply::json(r#"{"imdb_id":null}"#),
+        ));
+        let mut rig =
+            MonitorRig::new(&store, Arc::new(MockProvider::default()), routes, vec![]).await;
+        let (cinemeta, server) = super::test_support::cinemeta_naming(
+            MediaKind::Series,
+            "Ninety",
+            "tt0000090",
+            90,
+            serde_json::json!([]),
+        )
+        .await;
+        rig.cinemeta = cinemeta;
+        let refresher = crate::renumber::Refresher::default();
+        let woken = rig.engine.reconcile_nudge().subscribe();
+
+        // A day on, when the mark is due.
+        let due = NOW + 86_400;
+        rig.run_with(&store, due, 1, &refresher).await;
+
+        assert_eq!(rig.scraper.asked(), ["tt0000091"]);
+        let record = store.get_title(MediaType::Show, 90).await.unwrap();
+        assert_eq!(record.imdb_id.as_deref(), Some("tt0000090"));
+        let misses = store.all_fetch_misses().await;
+        assert_eq!(
+            misses.keys().collect::<Vec<_>>(),
+            [&episode_slot(91, 1, 1)],
+            "{misses:?}"
+        );
+        assert!(woken.has_changed().unwrap(), "the jobs were woken");
+        assert_eq!(server.requests().len(), 2);
+
+        // Until a pass of the refresher has tried it, the next run leaves it, by its stored id.
+        rig.run_with(&store, due + 1, 1, &refresher).await;
+        assert_eq!(rig.scraper.asked(), ["tt0000091"; 2]);
+        assert_eq!(rig.server.hits("/tv/90/external_ids"), 1);
+        assert_eq!(server.requests().len(), 2);
     }
 
     /// An entry made for a re-watch counts only the watch marks from its `counts_from` on: marks
@@ -17315,10 +18601,12 @@ mod monitor_episodes_tests {
             &tmdb,
             store,
             &AssumedCoverage::default(),
+            &crate::renumber::Refresher::put_off_for_good(),
             WatchlistRun {
                 now,
                 config: &super::test_support::default_config(),
                 gate: &crate::account_move::RunGate::default(),
+                cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
             },
         )
         .await;
@@ -17486,6 +18774,7 @@ mod dedup_owned_tests {
                     tmdb_id: owned.request.tmdb_id,
                 },
                 quality: owned.quality.clone(),
+                numbering: Default::default(),
             }]),
             ..TorrentRecord::single_title(&owned)
         }
@@ -17710,6 +18999,50 @@ mod dedup_owned_tests {
         .await;
         assert_eq!(*deleted.lock().unwrap(), vec!["t_better".to_string()]);
         assert!(store.get_owned("worse".into()).await.is_some());
+    }
+
+    /// Rule 21 of the numbering design: dedup keeps a stopgap, a copy picked above the cap, in
+    /// its slot as any pick, and deletes the better copy.
+    #[tokio::test]
+    async fn dedup_keeps_a_stopgap_in_its_slot() {
+        let (store, deleted, torrents, provider) = fixture().await;
+        store
+            .put_selection(
+                movie_slot(27205),
+                SelectionEntry {
+                    hash: "worse".into(),
+                    file_path: "m.mkv".into(),
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .put_slot_picks(vec![(
+                movie_slot(27205),
+                crate::picking::SlotPick {
+                    passed_over: vec!["better".into()],
+                    over_the_cap: true,
+                    ..crate::selection::fixtures::mark("worse")
+                },
+            )])
+            .await
+            .unwrap();
+        let app = build_app(store.clone(), provider, true).await;
+        dedup_owned(
+            &app,
+            &app.config.get(),
+            &torrents,
+            &std::collections::HashSet::new(),
+            &servable(&torrents),
+            app.config.get().dedup_remove_duplicates,
+        )
+        .await;
+        assert_eq!(*deleted.lock().unwrap(), vec!["t_better".to_string()]);
+        assert!(store.get_owned("worse".into()).await.is_some());
+        assert_eq!(
+            store.get_selection(movie_slot(27205)).await.unwrap().hash,
+            "worse"
+        );
     }
 
     /// A correction that lands while dedup deletes: dedup plans to remove two worse copies of a
@@ -18910,6 +20243,7 @@ mod scan_tick_tests {
                         bytes: crate::acquire::FEATURE_MIN_BYTES,
                         placement: Placement::Film { tmdb_id: tmdb },
                         quality: view.quality.clone(),
+                        numbering: Default::default(),
                     })
                     .collect(),
             ),
@@ -20456,6 +21790,7 @@ mod scan_tick_tests {
                 tmdb_down: &down,
                 removed_lately: &removed_lately,
                 corrections: &Default::default(),
+                numberings: &Default::default(),
             };
             refresh_fileless_infos(
                 &provider,
@@ -20514,6 +21849,7 @@ mod scan_tick_tests {
             tmdb_down: &down,
             removed_lately: &removed_lately,
             corrections: &Default::default(),
+            numberings: &Default::default(),
         };
 
         // Added directly, its files unread: placing them searches.
@@ -20632,11 +21968,87 @@ mod scan_tick_tests {
                 bytes: 300_000_000,
                 placement: Placement::Nothing { beside: None },
                 quality: None,
+                numbering: Default::default(),
             })
         );
         assert_eq!(record("hextra").await.unwrap().placed(), Some(placed));
 
         assert!(server.requests().is_empty(), "TMDB was not asked");
+    }
+
+    /// Ruling 23: a placing writes nothing when the numbering of a show it concerns came into force
+    /// after the tick read the numberings, since the record would hold the old numbers after the
+    /// show's copies were placed again. Its files stay unread, so the next tick places them by
+    /// the numbering in force.
+    #[tokio::test]
+    async fn a_placing_by_numbers_no_longer_in_force_waits_for_the_next_tick() {
+        use crate::torrents::fixtures::{fetched, show};
+        use crate::torrents::{FetchedFor, Files};
+        let store = Store::in_memory();
+        let tmdb = TmdbClient::offline().await;
+        let prefs = crate::config::AcquisitionConfig::default().prefs;
+        let down = std::sync::atomic::AtomicBool::new(false);
+        let removed_lately = std::collections::HashSet::new();
+        let heist = show(71446, "Money Heist", "2017");
+        let mut single = fetched(&heist, vec![heist.clone()], Vec::new());
+        single.status = OwnedStatus::Pending;
+        single.files = Files::Unread {
+            episodes: vec![(3, 2)],
+            quality: None,
+        };
+        single.fetched_for = Some(FetchedFor {
+            kind: crate::scraper::MediaKind::Series,
+            tmdb_id: 71446,
+            season: Some(3),
+            episode: Some(2),
+        });
+        store
+            .put_torrent("h0".into(), single.clone())
+            .await
+            .unwrap();
+        store
+            .put_torrent("h1".into(), single.clone())
+            .await
+            .unwrap();
+        let name = "Money.Heist.S03E02.1080p.WEB.mkv";
+        let read_by_the_tick = store.numberings();
+        let corrections = Default::default();
+        let placer = Placer {
+            store: &store,
+            tmdb: &tmdb,
+            prefs: &prefs,
+            tmdb_down: &down,
+            removed_lately: &removed_lately,
+            corrections: &corrections,
+            numberings: &read_by_the_tick,
+        };
+
+        let listed = info("t0", "h0", &[(name, GB)]);
+        let placing = place_listed(&placer, &listed, Some(&single), None).await;
+        assert!(placing.is_ok(), "{placing:?}");
+        let written = store.get_torrent("h0".into()).await.unwrap();
+        assert_eq!(written.episodes_of(71446), [(3, 2)]);
+
+        let row = crate::numbering::NumberingRow {
+            imdb_id: "tt6468322".into(),
+            fetched_at: 1,
+            read: Some(crate::numbering::fixtures::money_heist()),
+            in_force: Some(crate::numbering::fixtures::money_heist()),
+            problem: None,
+        };
+        store.put_numbering(71446, row).await.unwrap();
+        let listed = info("t1", "h1", &[(name, GB)]);
+        let placing = place_listed(&placer, &listed, Some(&single), None).await;
+        assert_eq!(placing, Err(Unplaced::NumberingChanged));
+        let left = store.get_torrent("h1".into()).await.unwrap();
+        assert_eq!(left, single);
+        assert!(
+            matches!(
+                listed_torrent(listed, Some(&left), None, false),
+                Listed::ToPlace
+            ),
+            "the next tick places its files"
+        );
     }
 
     /// The refresh schedule: a torrent first noticed is asked about after
@@ -20678,6 +22090,7 @@ mod scan_tick_tests {
             tmdb_down: &down,
             removed_lately: &removed_lately,
             corrections: &Default::default(),
+            numberings: &Default::default(),
         };
         // A fetched torrent is asked again an hour on; one not fetched keeps its due time.
         let backed_off = |state: &ScanState, since: tokio::time::Instant| {
@@ -22281,6 +23694,15 @@ mod scan_tick_tests {
 
     impl LoopbackTmdb {
         async fn knowing(known: &[Known]) -> LoopbackTmdb {
+            Self::knowing_with(known, |_| {}).await
+        }
+
+        /// [`LoopbackTmdb::knowing`], which runs `hook` with the path of each request before it
+        /// answers it.
+        async fn knowing_with(
+            known: &[Known],
+            hook: impl Fn(&str) + Send + 'static,
+        ) -> LoopbackTmdb {
             let known = known.to_vec();
             let failing = Arc::new(Mutex::new(Vec::<String>::new()));
             let fails = failing.clone();
@@ -22291,6 +23713,7 @@ mod scan_tick_tests {
                     .and_then(|line| line.split_whitespace().nth(1))
                     .unwrap_or_default();
                 let (path, params) = target.split_once('?').unwrap_or((target, ""));
+                hook(path);
                 if let Some(kind) = path.strip_prefix("/search/") {
                     let query = form_urlencoded::parse(params.as_bytes())
                         .find(|(key, _)| key == "query")
@@ -22370,6 +23793,358 @@ mod scan_tick_tests {
             original_filename: name.into(),
             ..info(id, hash, files)
         }
+    }
+
+    // ── a show's numbers coming into force while a tick places it ──────────
+
+    const SOME_SHOW_S03E01: &str = "Some.Show.S03E01.1080p.WEB.mkv";
+
+    /// Money Heist's translation, in force for Some Show (TMDB id 11): the search's S03E01 is
+    /// TMDB's S02E01.
+    fn some_show_numbered() -> crate::numbering::NumberingRow {
+        crate::numbering::NumberingRow {
+            imdb_id: "tt0000011".into(),
+            fetched_at: 1,
+            read: Some(crate::numbering::fixtures::money_heist()),
+            in_force: Some(crate::numbering::fixtures::money_heist()),
+            problem: None,
+        }
+    }
+
+    /// TMDB on loopback knowing Some Show, which brings [`some_show_numbered`] into force in
+    /// `store` while it answers the first request whose path starts with `trigger`, as the
+    /// reconcile job's placing would while the tick waits for TMDB. It needs a runtime with more
+    /// than one thread.
+    async fn tmdb_bringing_numbers_into_force(
+        store: &Store,
+        trigger: &'static str,
+    ) -> LoopbackTmdb {
+        let store = store.clone();
+        let fired = std::sync::atomic::AtomicBool::new(false);
+        LoopbackTmdb::knowing_with(&[SOME_SHOW], move |path| {
+            if path.starts_with(trigger) && !fired.swap(true, Ordering::SeqCst) {
+                let store = store.clone();
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current()
+                        .block_on(store.put_numbering(11, some_show_numbered()))
+                        .unwrap()
+                });
+            }
+        })
+        .await
+    }
+
+    /// Where the record of the torrent `hash` places Some Show's episodes.
+    async fn some_show_episodes(store: &Store, hash: &str) -> Vec<(u32, u32)> {
+        let rec = store.get_torrent(hash.into()).await.expect("recorded");
+        rec.episodes_of(11)
+    }
+
+    /// Ruling 24: the account mirror records a torrent with no record only by the numbers in
+    /// force. Here Some Show's translation comes into force after the tick placed the torrent
+    /// and before the mirror writes it, while the mirror asks TMDB for the show's IMDb id. Nothing
+    /// is recorded, the tick forgets what it placed, and the next tick places and records the
+    /// torrent by the translation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_mirror_records_nothing_by_numbers_no_longer_in_force() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        let tmdb = tmdb_bringing_numbers_into_force(&store, "/tv/11/external_ids").await;
+        let single = named(
+            "t1",
+            "h1",
+            "Some.Show.S03E01.1080p.WEB",
+            &[(SOME_SHOW_S03E01, 2 * GB)],
+        );
+        let app = scanning(&store, listing_of(&[single]), &tmdb).await;
+        let mut state = ScanState::new(HashMap::new());
+
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        assert!(
+            store.numberings().of(11).is_some(),
+            "the translation came into force during the tick"
+        );
+        assert_eq!(store.get_torrent("h1".into()).await, None);
+        assert!(!state.seen_torrents.contains_key("t1"));
+
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        assert_eq!(some_show_episodes(&store, "h1").await, [(2, 1)]);
+    }
+
+    /// A torrent new to the tick whose show's translation comes into force while TMDB is asked
+    /// to place it ([`Unplaced::NumberingChanged`] in the batch): nothing is recorded and nothing
+    /// is remembered of its placing, its listing is kept, and the next tick places it by the
+    /// translation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_new_torrent_placed_as_its_numbers_come_into_force_waits_for_the_next_tick() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        let tmdb = tmdb_bringing_numbers_into_force(&store, "/search/").await;
+        let single = named(
+            "t1",
+            "h1",
+            "Some.Show.S03E01.1080p.WEB",
+            &[(SOME_SHOW_S03E01, 2 * GB)],
+        );
+        let app = scanning(&store, listing_of(&[single]), &tmdb).await;
+        let mut state = ScanState::new(HashMap::new());
+
+        let shown = done(scan_tick(&app, &mut state, &mut shutdown).await);
+        assert!(store.numberings().of(11).is_some());
+        assert_eq!(store.get_torrent("h1".into()).await, None);
+        assert!(!state.seen_torrents.contains_key("t1"));
+        assert!(shown.iter().all(|s| s.placed.files.is_empty()));
+        assert!(
+            store.get_info("t1".into()).await.is_some(),
+            "its listing is kept"
+        );
+
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        assert_eq!(some_show_episodes(&store, "h1").await, [(2, 1)]);
+    }
+
+    /// A repair replacement of a torrent with no record, placed as its show's translation comes
+    /// into force (a file new to it is searched for meanwhile): it is shown as it was, the mirror
+    /// records nothing by the old numbers, and the next tick places it afresh by the translation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_repair_replacement_placed_as_its_numbers_come_into_force_is_placed_afresh() {
+        use crate::torrents::fixtures::{episode_file, show};
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        let tmdb = tmdb_bringing_numbers_into_force(&store, "/search/").await;
+        let name = "Some.Show.1080p.WEB";
+        let other = "Other.Show.S01E01.1080p.WEB.mkv";
+        let before = named("told", "hset", name, &[(SOME_SHOW_S03E01, 2 * GB)]);
+        let by_tmdb = Placed {
+            titles: vec![show(11, "Some Show", "2019")],
+            files: vec![episode_file(SOME_SHOW_S03E01, 2 * GB, 11, &[(3, 1)])],
+        };
+        let replacement = named(
+            "tnew",
+            "hset",
+            name,
+            &[(SOME_SHOW_S03E01, 2 * GB), (other, 2 * GB)],
+        );
+        let app = scanning(&store, listing_of(&[replacement]), &tmdb).await;
+        let mut state = ScanState::new(HashMap::from([(
+            "told".to_string(),
+            (before, by_tmdb.clone()),
+        )]));
+        app.repair_manager
+            .restore_repair_replacements(HashMap::from([("tnew".to_string(), "told".to_string())]))
+            .await;
+
+        let shown = done(scan_tick(&app, &mut state, &mut shutdown).await);
+        assert!(store.numberings().of(11).is_some());
+        assert_eq!(shown[0].placed, by_tmdb, "shown as it was");
+        assert_eq!(store.get_torrent("hset".into()).await, None);
+        assert!(!state.seen_torrents.contains_key("tnew"));
+
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        assert_eq!(some_show_episodes(&store, "hset").await, [(2, 1)]);
+    }
+
+    /// A repair replacement of a recorded torrent that lists a file new to it, placed as its
+    /// show's translation comes into force: the placing is not written and the torrent is shown
+    /// as its record holds it. Its files are read again at the next tick, which places the new
+    /// file by the translation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_recorded_repair_replacement_placed_as_its_numbers_come_into_force_is_read_again() {
+        use crate::torrents::fixtures::{added_directly, episode_file, show};
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        let tmdb = tmdb_bringing_numbers_into_force(&store, "/").await;
+        let name = "Some.Show.1080p.WEB";
+        let new_file = "Some.Show.S03E02.1080p.WEB.mkv";
+        let record = added_directly(
+            vec![show(11, "Some Show", "2019")],
+            vec![episode_file(SOME_SHOW_S03E01, 2 * GB, 11, &[(3, 1)])],
+        );
+        store
+            .put_torrent("hset".into(), record.clone())
+            .await
+            .unwrap();
+        let before = named("told", "hset", name, &[(SOME_SHOW_S03E01, 2 * GB)]);
+        let replacement = named(
+            "tnew",
+            "hset",
+            name,
+            &[(SOME_SHOW_S03E01, 2 * GB), (new_file, 2 * GB)],
+        );
+        let app = scanning(&store, listing_of(&[replacement]), &tmdb).await;
+        let mut state = ScanState::new(HashMap::from([(
+            "told".to_string(),
+            (before, record.placed().unwrap()),
+        )]));
+        app.repair_manager
+            .restore_repair_replacements(HashMap::from([("tnew".to_string(), "told".to_string())]))
+            .await;
+
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        assert!(
+            store.numberings().of(11).is_some(),
+            "the translation came into force during the tick"
+        );
+        let placements = |rec: TorrentRecord| match rec.files {
+            crate::torrents::Files::Read(files) => files
+                .into_iter()
+                .map(|f| (f.path, f.placement))
+                .collect::<Vec<_>>(),
+            crate::torrents::Files::Unread { .. } => Vec::new(),
+        };
+        assert_eq!(
+            placements(store.get_torrent("hset".into()).await.unwrap()),
+            placements(record.clone()),
+            "nothing is placed by the old numbers"
+        );
+        assert!(
+            state.info_refresh["tnew"] <= tokio::time::Instant::now(),
+            "its files are due to be read again"
+        );
+
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        let rec = store.get_torrent("hset".into()).await.unwrap();
+        let crate::torrents::Files::Read(files) = rec.files else {
+            panic!("its files are read");
+        };
+        let placed = files
+            .iter()
+            .find(|f| f.path == new_file)
+            .map(|f| f.placement.clone());
+        assert_eq!(
+            placed,
+            Some(crate::torrents::Placement::Episodes {
+                tmdb_id: 11,
+                episodes: vec![(2, 2)],
+            }),
+            "the new file is placed by the translation"
+        );
+    }
+
+    /// A torrent whose files come back as its show's translation comes into force: the refresh
+    /// keeps nothing of the placing and is due again at once, and the next refresh places the
+    /// files by the translation.
+    #[tokio::test]
+    async fn a_refresh_placed_by_numbers_no_longer_in_force_is_tried_again() {
+        let store = Store::in_memory();
+        let tmdb = LoopbackTmdb::knowing(&[SOME_SHOW]).await;
+        let back = info("t1", "h1", &[(SOME_SHOW_S03E01, 2 * GB)]);
+        let provider = MockProvider {
+            torrent_info_by_id: HashMap::from([("t1".to_string(), back)]),
+            ..Default::default()
+        };
+        let mut state = ScanState::new(HashMap::new());
+        let start = tokio::time::Instant::now();
+        state.info_refresh.insert("t1".into(), start);
+        let mut data = vec![ShownTorrent {
+            info: info("t1", "h1", &[]),
+            placed: nothing_placed(),
+            fallback: movie_meta(1),
+        }];
+        let prefs = crate::config::AcquisitionConfig::default().prefs;
+        let down = std::sync::atomic::AtomicBool::new(false);
+        let removed_lately = std::collections::HashSet::new();
+        let read_by_the_tick = store.numberings();
+        store.put_numbering(11, some_show_numbered()).await.unwrap();
+        let mut placer = Placer {
+            store: &store,
+            tmdb: &tmdb.client,
+            prefs: &prefs,
+            tmdb_down: &down,
+            removed_lately: &removed_lately,
+            corrections: &Default::default(),
+            numberings: &read_by_the_tick,
+        };
+
+        refresh_fileless_infos(
+            &provider,
+            &placer,
+            &mut state,
+            &mut data,
+            vec![(0, "t1".into())],
+        )
+        .await;
+        assert!(data[0].info.files.is_empty(), "shown as it was");
+        assert!(data[0].placed.files.is_empty());
+        assert!(!state.seen_torrents.contains_key("t1"));
+        assert!(store.get_info("t1".into()).await.is_none());
+        assert!(
+            state.info_refresh["t1"] <= tokio::time::Instant::now(),
+            "due"
+        );
+
+        let in_force = store.numberings();
+        placer.numberings = &in_force;
+        refresh_fileless_infos(
+            &provider,
+            &placer,
+            &mut state,
+            &mut data,
+            vec![(0, "t1".into())],
+        )
+        .await;
+        let placed = &state.seen_torrents["t1"].1;
+        assert_eq!(
+            placed.files[0].placement,
+            crate::torrents::Placement::Episodes {
+                tmdb_id: 11,
+                episodes: vec![(2, 1)],
+            }
+        );
+    }
+
+    /// Placings a tick remembers of torrents with no record were read by the numbers in force
+    /// then. Once a show's numbers change, the next tick forgets those that hold the show, so it
+    /// places them afresh and the account mirror never records one by the old numbers.
+    #[test]
+    fn placings_remembered_by_old_numbers_are_forgotten() {
+        use crate::torrents::fixtures::{episode_file, show};
+        let by_tmdb = Placed {
+            titles: vec![show(11, "Some Show", "2019")],
+            files: vec![episode_file(SOME_SHOW_S03E01, 2 * GB, 11, &[(3, 1)])],
+        };
+        let film = Placed {
+            titles: vec![crate::torrents::fixtures::film(603, "The Matrix", "1999")],
+            files: vec![crate::torrents::fixtures::film_file(
+                "The.Matrix.1999.mkv",
+                2 * GB,
+                603,
+            )],
+        };
+        let mut state = ScanState::new(HashMap::from([
+            (
+                "t1".to_string(),
+                (
+                    info("t1", "h1", &[(SOME_SHOW_S03E01, 2 * GB)]),
+                    by_tmdb.clone(),
+                ),
+            ),
+            (
+                "t2".to_string(),
+                (
+                    info("t2", "h2", &[("The.Matrix.1999.mkv", 2 * GB)]),
+                    film.clone(),
+                ),
+            ),
+        ]));
+        let before = Arc::new(crate::numbering::Numberings::default());
+        let after = Arc::new(crate::numbering::Numberings::from_rows(&[(
+            11,
+            some_show_numbered(),
+        )]));
+
+        forget_placings_by_old_numbers(&mut state, &before);
+        forget_placings_by_old_numbers(&mut state, &before);
+        assert_eq!(state.seen_torrents["t1"].1, by_tmdb, "nothing changed");
+
+        forget_placings_by_old_numbers(&mut state, &after);
+        let (listing, forgotten) = state.seen_torrents["t1"].clone();
+        assert!(forgotten.files.is_empty());
+        assert!(matches!(
+            listed_torrent(listing, None, Some(&forgotten), false),
+            Listed::ToPlace
+        ));
+        assert_eq!(state.seen_torrents["t2"].1, film, "another title's stays");
     }
 
     /// Make `admin1` the only admin, the designated user who gets the titles added directly.
@@ -24256,6 +26031,7 @@ mod scan_tick_tests {
             now: crate::now_unix_secs(),
             config: &super::test_support::default_config(),
             gate: &crate::account_move::RunGate::default(),
+            cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
         };
         reconcile_wanted(
             &engine,

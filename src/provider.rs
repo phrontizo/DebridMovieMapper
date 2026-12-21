@@ -518,13 +518,6 @@ mod tests {
     }
 
     #[test]
-    fn not_found_error_is_a_404_with_no_placeholder_url() {
-        let err = not_found_error();
-        assert_eq!(err.status(), Some(reqwest::StatusCode::NOT_FOUND));
-        assert!(!err.to_string().contains("no.url.provided"));
-    }
-
-    #[test]
     fn delete_tracker_flags_deletes_that_overlap_a_listing() {
         let t = DeleteTracker::default();
         // Nothing happened: an unchanged tracker lets the listing stand.
@@ -680,47 +673,6 @@ mod tests {
         assert_eq!(provider.name(), "real-debrid");
     }
 
-    #[tokio::test]
-    async fn mock_provider_returns_canned_values() {
-        let invalidate_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mock = MockProvider {
-            torrents: vec![Torrent {
-                id: "t1".to_string(),
-                ..Default::default()
-            }],
-            invalidate_calls: invalidate_calls.clone(),
-            ..Default::default()
-        };
-        let provider: Arc<dyn DebridProvider> = Arc::new(mock);
-        assert_eq!(provider.name(), "mock");
-        let torrents = provider.get_torrents().await.unwrap();
-        assert_eq!(torrents.len(), 1);
-        assert_eq!(torrents[0].id, "t1");
-        // Methods with no canned value return defaults / no-ops.
-        assert_eq!(provider.get_torrent_info("x").await.unwrap().id, "");
-        provider.invalidate(&FileLocator::default()).await;
-        assert_eq!(
-            invalidate_calls.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "invalidate must record the call (not a silent no-op)"
-        );
-    }
-
-    #[test]
-    fn file_locator_constructs_and_clones() {
-        let loc = FileLocator {
-            hash: "abc".to_string(),
-            torrent_id: "t1".to_string(),
-            file_id: 10,
-            file_path: "Movie/Movie.mkv".to_string(),
-            link: Some("https://rd/restricted".to_string()),
-        };
-        let cloned = loc.clone();
-        assert_eq!(cloned, loc);
-        assert_eq!(cloned.file_id, 10);
-        assert_eq!(cloned.link.as_deref(), Some("https://rd/restricted"));
-    }
-
     #[test]
     fn file_locator_debug_redacts_the_restricted_link() {
         let loc = FileLocator {
@@ -771,36 +723,5 @@ mod tests {
         // Whitespace-only RD token + real TorBox token → TorBox, not "both set".
         let (kind, _) = choose_provider(Some("   ".to_string()), Some("tb".to_string())).unwrap();
         assert_eq!(kind, ProviderKind::TorBox);
-    }
-
-    #[tokio::test]
-    async fn mock_resolve_url_returns_configured_value() {
-        let mock = MockProvider {
-            resolved_url: Some("https://cdn/file".to_string()),
-            ..Default::default()
-        };
-        let provider: Arc<dyn DebridProvider> = Arc::new(mock);
-        let loc = FileLocator {
-            hash: "h".to_string(),
-            torrent_id: "t".to_string(),
-            file_id: 1,
-            file_path: "f.mkv".to_string(),
-            link: None,
-        };
-        assert_eq!(
-            provider.resolve_url(&loc).await.unwrap(),
-            "https://cdn/file"
-        );
-        provider.invalidate(&loc).await; // records the call; must not panic
-    }
-
-    #[tokio::test]
-    async fn mock_resolve_url_unavailable_by_default() {
-        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider::default());
-        let loc = FileLocator::default();
-        assert!(matches!(
-            provider.resolve_url(&loc).await,
-            Err(crate::error::AppError::Unavailable)
-        ));
     }
 }

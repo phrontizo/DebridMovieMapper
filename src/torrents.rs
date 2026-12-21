@@ -1,6 +1,7 @@
 //! The record of a torrent: how it arrived, the titles it holds and what each of its video files
 //! is a copy of, with the view of a torrent as one title's copy (`TorrentRecord::copy_of`).
 
+use crate::numbering::{Ep, FileNumbering};
 use crate::rd_client::{TorrentFile, TorrentInfo};
 use crate::release::QualitySummary;
 use crate::scraper::MediaKind;
@@ -55,6 +56,16 @@ pub struct FetchedFor {
     pub episode: Option<u32>,
 }
 
+impl FetchedFor {
+    /// The episode of the show `tmdb_id` it names: the one the release was searched by, which its
+    /// file names are read against (`numbering::read`). `None` for another title, or no episode.
+    pub fn episode_of(&self, tmdb_id: u64) -> Option<Ep> {
+        (self.kind == MediaKind::Series && self.tmdb_id == tmdb_id)
+            .then(|| self.season.zip(self.episode))
+            .flatten()
+    }
+}
+
 /// What one video file of a torrent is a copy of (rule 3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Placement {
@@ -83,6 +94,10 @@ pub struct FileRecord {
     /// The quality of this file as a copy (rule 4); `None` when not known.
     #[serde(default)]
     pub quality: Option<QualitySummary>,
+    /// How the numbers in the file's name were read: as they are, or in a show's translation
+    /// (`numbering::read`). A row written before translations has none, and reads as named.
+    #[serde(default, skip_serializing_if = "FileNumbering::is_as_named")]
+    pub numbering: FileNumbering,
 }
 
 /// The video files of a torrent.
@@ -156,7 +171,8 @@ pub struct TitleCopy {
     /// coverage UNKNOWN, not "supplies nothing": a mirror record whose file names `parse_se_all`
     /// could not decode. `acquire::supplies_request` treats such a copy as covering, dedup never
     /// removes it, and the scan places its files once it reads them. A record whose files are
-    /// read gives the episodes its files are placed on, sorted.
+    /// read gives the episodes its files are placed on, sorted. One that lost its episodes
+    /// ([`TorrentRecord::lost_its_episodes`]) has none either, and covers nothing.
     #[serde(default)]
     pub provides: Vec<(u32, u32)>,
     /// Quality snapshot of the chosen release, for upgrade comparison. `None` on pre-SP3 records and
@@ -361,6 +377,28 @@ impl TorrentRecord {
             })
     }
 
+    /// Whether the copy of the show `tmdb_id` lost its episodes (rule 12 of
+    /// `docs/superpowers/specs/2026-12-16-episode-numbering-design.md`): its files are read, none
+    /// is placed on an episode of the show, and one beside the show has a name that gives only
+    /// episodes TMDB does not list ([`FileNumbering::NotInTmdb`]). Such a copy supplies no episode
+    /// of the show. A copy whose files name no episode at all is one of unknown coverage instead
+    /// (rule 42).
+    pub fn lost_its_episodes(&self, tmdb_id: u64) -> bool {
+        let Files::Read(files) = &self.files else {
+            return false;
+        };
+        let beside_the_show = Placement::Nothing {
+            beside: Some(TitleRef {
+                kind: MediaKind::Series,
+                tmdb_id,
+            }),
+        };
+        self.episode_files(tmdb_id).is_empty()
+            && files
+                .iter()
+                .any(|f| f.numbering == FileNumbering::NotInTmdb && f.placement == beside_the_show)
+    }
+
     /// The title [`fetched_for`](Self::fetched_for) names when it holds that title, else its first
     /// title.
     pub fn primary(&self) -> Option<&HeldTitle> {
@@ -370,14 +408,21 @@ impl TorrentRecord {
     }
 
     /// The torrent as a copy of one title it holds (rule 5), whose request names the season and
-    /// episode of [`fetched_for`](Self::fetched_for) when that names the same title. `None` when it
-    /// does not hold the title, or does not [count](Self::counts).
+    /// episode of [`fetched_for`](Self::fetched_for) when that names the same title, unless the
+    /// copy [lost its episodes](Self::lost_its_episodes): it supplies no episode then, not even the
+    /// one it was fetched for. `None` when it does not hold the title, or does not
+    /// [count](Self::counts).
     pub fn copy_of(&self, kind: MediaKind, tmdb_id: u64) -> Option<TitleCopy> {
         if !self.counts() {
             return None;
         }
+        let mut request = self.request_for(kind, tmdb_id)?;
+        if kind == MediaKind::Series && self.lost_its_episodes(tmdb_id) {
+            request.season = None;
+            request.episode = None;
+        }
         Some(TitleCopy {
-            request: self.request_for(kind, tmdb_id)?,
+            request,
             origin: self.origin,
             added_at: self.added_at,
             status: self.status,
@@ -709,6 +754,7 @@ pub(crate) mod fixtures {
             bytes,
             placement,
             quality: None,
+            numbering: FileNumbering::AsNamed,
         }
     }
 
@@ -848,6 +894,33 @@ mod tests {
                 quality: None
             }
         );
+    }
+
+    /// A file stored before names were read in a show's translation reads as named, and a file
+    /// read as named is stored as before, without the field. One read otherwise keeps how.
+    #[test]
+    fn a_file_record_without_the_field_reads_as_named() {
+        let stored: FileRecord = serde_json::from_str(
+            r#"{"path": "BB/S01E01.mkv", "bytes": 2000, "quality": null,
+                "placement": {"Episodes": {"tmdb_id": 1396, "episodes": [[1, 1]]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(stored.numbering, FileNumbering::AsNamed);
+        assert_eq!(
+            stored,
+            episode_file("BB/S01E01.mkv", 2_000, 1396, &[(1, 1)])
+        );
+        assert!(!serde_json::to_string(&stored)
+            .unwrap()
+            .contains("numbering"));
+        for numbering in [FileNumbering::Translated, FileNumbering::NotInTmdb] {
+            let read = FileRecord {
+                numbering,
+                ..stored.clone()
+            };
+            let json = serde_json::to_string(&read).unwrap();
+            assert_eq!(serde_json::from_str::<FileRecord>(&json).unwrap(), read);
+        }
     }
 
     /// Rule 25's guard: a record written again takes a new `added_at` and keeps since when the
@@ -1645,5 +1718,64 @@ mod tests {
         assert_eq!((episode.season, episode.episode), (Some(1), Some(1)));
         let other = rec.copy_of(MediaKind::Movie, 37724).unwrap().request;
         assert_eq!((other.season, other.episode), (None, None));
+    }
+
+    /// A copy lost its episodes when its files are read, none is placed on an episode of the show,
+    /// and one of them names only episodes TMDB does not list. Its view then names no episode it
+    /// was fetched for, so it supplies none to the episode monitor; the request the scan places
+    /// its files by keeps it. A copy of unknown coverage, whose files name no episode, has not.
+    #[test]
+    fn a_copy_that_lost_its_episodes_names_no_episode() {
+        let heist = show(71446, "Money Heist", "2017");
+        let netflix_cut = FileRecord {
+            numbering: FileNumbering::NotInTmdb,
+            ..beside("MH/S02E01.mkv", 1_000, MediaKind::Series, 71446)
+        };
+        let fetched_for_s02e01 = |files: Vec<FileRecord>| TorrentRecord {
+            fetched_for: Some(FetchedFor {
+                kind: MediaKind::Series,
+                tmdb_id: 71446,
+                season: Some(2),
+                episode: Some(1),
+            }),
+            ..fetched(&heist, vec![heist.clone()], files)
+        };
+        let asked = |rec: &TorrentRecord| {
+            let request = rec.copy_of(MediaKind::Series, 71446).unwrap().request;
+            (request.season, request.episode)
+        };
+
+        let lost = fetched_for_s02e01(vec![netflix_cut.clone()]);
+        assert!(lost.lost_its_episodes(71446));
+        assert_eq!(asked(&lost), (None, None));
+        let placing = lost.request_for(MediaKind::Series, 71446).unwrap();
+        assert_eq!((placing.season, placing.episode), (Some(2), Some(1)));
+        assert!(!lost.lost_its_episodes(1396), "it holds no other show");
+
+        let part_3 = FileRecord {
+            numbering: FileNumbering::Translated,
+            ..episode_file("MH/S03E01.mkv", 1_000, 71446, &[(2, 1)])
+        };
+        let placing_one = fetched_for_s02e01(vec![netflix_cut.clone(), part_3]);
+        assert!(!placing_one.lost_its_episodes(71446));
+        assert_eq!(asked(&placing_one), (Some(2), Some(1)));
+
+        let unknown = fetched_for_s02e01(vec![beside(
+            "MH/Finale.mkv",
+            1_000,
+            MediaKind::Series,
+            71446,
+        )]);
+        assert!(!unknown.lost_its_episodes(71446));
+        assert_eq!(asked(&unknown), (Some(2), Some(1)));
+
+        let unread = TorrentRecord {
+            files: Files::Unread {
+                episodes: Vec::new(),
+                quality: None,
+            },
+            ..lost.clone()
+        };
+        assert!(!unread.lost_its_episodes(71446));
     }
 }

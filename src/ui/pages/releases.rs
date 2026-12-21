@@ -13,12 +13,12 @@ use super::{form_error, message, thousands};
 use crate::corrections::Away;
 use crate::picking::{self, NotPickable, PickRequest, PickScope, PickState, Requested};
 use crate::release::{Codec, HardFilter, Holds, Part, ScorePart, Source};
-use crate::releases::{self, Facts, Line, Mark, ReleaseList, Unpickable};
+use crate::releases::{self, Facts, Line, Mark, Pick, ReleaseList, Unpickable, MOST_PASSED_OVER};
 use crate::scraper::MediaKind;
 use crate::short_hash;
 use crate::store::{episode_of_slot, episode_slot, movie_slot, AcquireRequest, ListSnapshot};
-use crate::tasks::build_acquire_request;
-use crate::torrents::{TitleRef, TorrentRecord};
+use crate::tasks::{build_acquire_request, group_owned, stored_imdb_id};
+use crate::torrents::{copies, TitleRef, TorrentRecord};
 use crate::turned_away::{Reason, Scope, TurnedAway, TurnedAwayRow};
 use crate::ui::html::{title_path, Notice};
 use crate::ui::http::{redirect, Form, FormError};
@@ -38,9 +38,6 @@ const SEARCHING: &str = "Searching…";
 /// What a pick's button says while the pick is recorded (decision 23).
 const PICKING: &str = "Picking…";
 
-/// The most releases a pick may name as passed over (decision 14): a search gives far fewer.
-const MOST_PASSED_OVER: usize = 200;
-
 /// How long the title's page says why a pick failed (decision 18), as long as the pick job keeps
 /// a failed request.
 const FAILED_SHOWN_SECS: u64 = 7 * 86_400;
@@ -54,6 +51,10 @@ pub(crate) const RELEASES_ID: &str = "releases";
 
 /// The sentence of a release of several seasons (decision 23).
 const SEVERAL_SEASONS: &str = "This release holds several seasons, so it cannot be picked.";
+
+/// The sentence beside "Pick anyway" (rule 20 of the episode numbering design): the copy is a
+/// stopgap the upgrade engine replaces.
+const REPLACED_LATER: &str = "DMM replaces it when a release within the limit turns up.";
 
 /// The `did` of the page a change here leads back to, which says what it did.
 const DID_PICKED: &str = "picked";
@@ -435,7 +436,7 @@ async fn list(ctx: &Ctx, held: &Held<'_>, episode: Option<(u32, u32)>) -> Markup
             "DMM could not read the releases it never fetches, so it searched nothing. Try again.",
         );
     };
-    let req = match request_for(ctx, title, episode).await {
+    let req = match request_for(ctx, title, held.records, episode).await {
         Ok(req) => req,
         Err(text) => return problem(text),
     };
@@ -452,7 +453,21 @@ async fn list(ctx: &Ctx, held: &Held<'_>, episode: Option<(u32, u32)>) -> Markup
         }
     };
     let blacklist = store.blacklist_entries_for(kind, title.1).await;
-    let found = match releases::search(&*ctx.app.scraper, &ctx.config.acquisition.prefs, &req).await
+    let numberings = store.numberings();
+    let numbering = numberings.by_imdb(&req.imdb_id);
+    // The number the search asked for the episode by, as `scraper::NumberedScraper` asks it, when
+    // it is not TMDB's (rule 22 of the episode numbering design).
+    let asked_as = episode
+        .zip(numbering)
+        .map(|(e, numbering)| numbering.asked_as(e))
+        .filter(|asked| Some(*asked) != episode);
+    let found = match releases::search(
+        &*ctx.app.scraper,
+        &ctx.config.acquisition.prefs,
+        &req,
+        numbering,
+    )
+    .await
     {
         Ok(found) => found,
         Err(e) => {
@@ -502,11 +517,15 @@ async fn list(ctx: &Ctx, held: &Held<'_>, episode: Option<(u32, u32)>) -> Markup
         counts: &counts,
         pick_allowed: pick_allowed.is_ok(),
         turned,
+        limit: ctx.config.acquisition.prefs.max_resolution.height(),
         line,
         name_id: format!("release-{number}"),
     };
     let ranked = found.ranked.len();
     html! {
+        @if let Some(asked) = asked_as {
+            p.hint { "The search knows this episode as " (code(asked)) "." }
+        }
         @match count {
             0 => p.dim { "The search found no release." },
             1 => p.dim { "1 release found." },
@@ -529,20 +548,18 @@ async fn list(ctx: &Ctx, held: &Held<'_>, episode: Option<(u32, u32)>) -> Markup
 }
 
 /// The search request for the film `title`, or `episode` of the show, as the fetch engine builds
-/// it, from the IMDB id the title record holds, else TMDB's, waiting for TMDB no longer than
-/// `Ctx::tmdb_wait`. `Err` holds the sentence the box says in place of the list.
+/// it, from the IMDB id a fetch takes ([`stored_imdb_id`]): that of a copy among `records`, the
+/// turned-away ones included, else the title record's, else TMDB's. It waits for TMDB no longer
+/// than `Ctx::tmdb_wait`. `Err` holds the sentence the box says in place of the list.
 async fn request_for(
     ctx: &Ctx,
     title: &(MediaType, u64),
+    records: &[(String, TorrentRecord)],
     episode: Option<(u32, u32)>,
 ) -> Result<AcquireRequest, &'static str> {
     const NO_ANSWER: &str = "TMDB gave no answer, so DMM could not search. Try again.";
-    let hint = ctx
-        .app
-        .store
-        .get_title(title.0.clone(), title.1)
-        .await
-        .and_then(|r| r.imdb_id);
+    let owned = group_owned(&copies(records));
+    let hint = stored_imdb_id(&ctx.app.store, title.0.clone(), title.1, owned.get(title)).await;
     let build = build_acquire_request(
         &ctx.app.tmdb_client,
         title.1,
@@ -600,6 +617,8 @@ struct Drawn<'a> {
     counts: &'a HashMap<u32, usize>,
     pick_allowed: bool,
     turned: &'a TurnedAway,
+    /// The resolution cap set in Settings, as a height: 1080 for 1080p.
+    limit: u16,
     line: &'a Line,
     /// The id of the line's name, which describes each of its buttons, so that a screen reader
     /// moving from button to button names the release.
@@ -609,7 +628,9 @@ struct Drawn<'a> {
 impl Drawn<'_> {
     /// The line (rules 3 to 8): its name, what it is, whether it is ready and its score, its marks,
     /// how it scored, and its buttons. A line a hard filter dropped is greyed and names the filter,
-    /// with its marks, no score and no button. `choice` says whether it is DMM's choice.
+    /// with its marks and no score; it has no button unless the resolution cap alone drops it,
+    /// when it offers "Pick anyway" and "Never fetch this" (rule 17 of the episode numbering
+    /// design). `choice` says whether it is DMM's choice.
     fn markup(&self, choice: bool) -> Markup {
         let id = self.name_id.as_str();
         let line = self.line;
@@ -617,8 +638,6 @@ impl Drawn<'_> {
         let name = info.name.trim();
         let marks = releases::marks(line, self.req, self.facts, choice);
         let pickable = releases::pickable(line, &marks);
-        let path = title_path(self.title);
-        let hash = info.info_hash.to_ascii_lowercase();
         let class = match line.parts {
             Err(_) => "release filtered",
             Ok(_) => "release",
@@ -641,8 +660,14 @@ impl Drawn<'_> {
                 p.facts { (facts_text(line, self.episode.is_some(), self.counts)) }
                 @match &line.parts {
                     Err(filter) => {
-                        p.filter { (filter_words(*filter)) }
+                        p.filter { (filter_words(*filter, self.limit)) }
                         (marks_drawn)
+                        @if line.cap_alone {
+                            @if pickable == Err(Unpickable::SeveralSeasons) {
+                                p.hint { (SEVERAL_SEASONS) }
+                            }
+                            (self.actions(pickable))
+                        }
                     },
                     Ok(parts) => {
                         p.ready {
@@ -664,38 +689,64 @@ impl Drawn<'_> {
                                 dd { (signed(line.score.unwrap_or_default(), false)) }
                             }
                         }
-                        div.actions {
-                            @if pickable.is_ok() && self.pick_allowed {
-                                form.inline method="post" action=(format!("{path}/pick")) data-busy=(PICKING) {
-                                    input type="hidden" name="hash" value=(hash);
-                                    input type="hidden" name="holds" value=(holds_value(line.holds));
-                                    (self.episode_fields())
-                                    input type="hidden" name="passed"
-                                        value=(releases::passed_over(self.list, &hash).join(","));
-                                    button type="submit" aria-describedby=(id) { "Pick this release" }
-                                }
-                            }
-                            @if pickable == Err(Unpickable::TurnedAway) {
-                                @let scopes = self.allow_scopes(&hash);
-                                @if !scopes.is_empty() {
-                                    form.inline method="post" action=(format!("{path}/allow")) {
-                                        input type="hidden" name="hash" value=(hash);
-                                        @for scope in &scopes {
-                                            input type="hidden" name="scope" value=(scope);
-                                        }
-                                        (self.episode_fields())
-                                        button type="submit" aria-describedby=(id) { "Allow again" }
-                                    }
-                                }
-                            } @else if pickable != Err(Unpickable::CorrectedAway) {
-                                form.inline method="post" action=(format!("{path}/never")) {
-                                    input type="hidden" name="hash" value=(hash);
-                                    input type="hidden" name="name" value=(name);
-                                    (self.episode_fields())
-                                    button type="submit" aria-describedby=(id) { "Never fetch this" }
-                                }
-                            }
+                        (self.actions(pickable))
+                    }
+                }
+            }
+        }
+    }
+
+    /// The buttons of a line that can be `pickable`: its pick, "Pick this release", or for a
+    /// release above the cap "Pick anyway" with the sentence that says DMM replaces it, when the
+    /// title may be picked for; then "Allow again" for a release turned away, or "Never fetch
+    /// this" for one a correction did not move away.
+    fn actions(&self, pickable: Result<Pick, Unpickable>) -> Markup {
+        let id = self.name_id.as_str();
+        let info = &self.line.info;
+        let name = info.name.trim();
+        let path = title_path(self.title);
+        let hash = info.info_hash.to_ascii_lowercase();
+        html! {
+            div.actions {
+                @if let (Ok(pick), true) = (pickable, self.pick_allowed) {
+                    form.inline method="post" action=(format!("{path}/pick")) data-busy=(PICKING) {
+                        input type="hidden" name="hash" value=(hash);
+                        input type="hidden" name="holds" value=(holds_value(self.line.holds));
+                        (self.episode_fields())
+                        input type="hidden" name="passed"
+                            value=(releases::passed_over(self.list, &hash).join(","));
+                        @match pick {
+                            Pick::Plain => {
+                                button type="submit" aria-describedby=(id) { "Pick this release" }
+                            },
+                            Pick::OverTheCap => {
+                                input type="hidden" name="over" value="1";
+                                button type="submit" aria-describedby=(id) { "Pick anyway" }
+                            },
                         }
+                    }
+                    @if pick == Pick::OverTheCap {
+                        span.hint { (REPLACED_LATER) }
+                    }
+                }
+                @if pickable == Err(Unpickable::TurnedAway) {
+                    @let scopes = self.allow_scopes(&hash);
+                    @if !scopes.is_empty() {
+                        form.inline method="post" action=(format!("{path}/allow")) {
+                            input type="hidden" name="hash" value=(hash);
+                            @for scope in &scopes {
+                                input type="hidden" name="scope" value=(scope);
+                            }
+                            (self.episode_fields())
+                            button type="submit" aria-describedby=(id) { "Allow again" }
+                        }
+                    }
+                } @else if pickable != Err(Unpickable::CorrectedAway) {
+                    form.inline method="post" action=(format!("{path}/never")) {
+                        input type="hidden" name="hash" value=(hash);
+                        input type="hidden" name="name" value=(name);
+                        (self.episode_fields())
+                        button type="submit" aria-describedby=(id) { "Never fetch this" }
                     }
                 }
             }
@@ -761,7 +812,10 @@ fn facts_text(line: &Line, show: bool, counts: &HashMap<u32, usize>) -> String {
     let info = &line.info;
     let mut parts = Vec::new();
     if show {
-        parts.push(holds_words(line.holds, counts));
+        parts.push(match line.part_of {
+            Some(season) => format!("Part of season {season}"),
+            None => holds_words(line.holds, counts),
+        });
     }
     if let Some(res) = info.resolution {
         parts.push(format!("{res}p"));
@@ -881,11 +935,14 @@ fn sources(n: u32) -> String {
     }
 }
 
-/// The filter that dropped a line (decision 17).
-fn filter_words(filter: HardFilter) -> String {
+/// The filter that dropped a line (decision 17), a release above the cap naming its resolution and
+/// `limit`, the cap's (rule 18 of the episode numbering design).
+fn filter_words(filter: HardFilter, limit: u16) -> String {
     match filter {
         HardFilter::Cam => "A camera recording".to_string(),
-        HardFilter::AboveMaxResolution(res) => format!("Above the highest resolution ({res}p)"),
+        HardFilter::AboveMaxResolution(res) => {
+            format!("{res}p, above the {limit}p limit set in Settings")
+        }
         HardFilter::NotReadyNoSeeders => "Not ready and no one shares it".to_string(),
     }
 }
@@ -1130,7 +1187,8 @@ fn scope_of(title: &(MediaType, u64), episode: Option<(u32, u32)>) -> PickScope 
 /// one turned away or moved away by a correction for what was searched, for a title that is
 /// leaving or only came along, or while a pick of the same film or episode is on its way is
 /// refused with 409 and records nothing. Before setup is finished the pick is recorded and waits
-/// (rule 34).
+/// (rule 34). `over=1`, which "Pick anyway" sends, records that the pick goes over the resolution
+/// limit (rule 17 of the numbering design); any other value of `over` answers 400.
 pub(super) async fn pick(ctx: &Ctx, title: (MediaType, u64), form: &Form) -> Response<Body> {
     if let Some(refused) = refuse_member(ctx) {
         return refused;
@@ -1165,6 +1223,13 @@ pub(super) async fn pick(ctx: &Ctx, title: (MediaType, u64), form: &Form) -> Res
         .collect::<Option<Vec<String>>>()
     else {
         return malformed(ctx, &back);
+    };
+    // "Pick anyway" sends `over=1` (rule 19 of the episode numbering design); "Pick this release"
+    // sends none.
+    let over_the_cap = match form.get("over") {
+        None => false,
+        Some("1") => true,
+        Some(_) => return malformed(ctx, &back),
     };
     let not_picked = |text: &str| refused(ctx, StatusCode::CONFLICT, "Not picked", text, &back);
     if matches!(holds, Holds::Seasons(..)) {
@@ -1227,6 +1292,7 @@ pub(super) async fn pick(ctx: &Ctx, title: (MediaType, u64), form: &Form) -> Res
         state: PickState::Waiting,
         fetch_retakes: 0,
         check_put_off_at: None,
+        over_the_cap,
     };
     match picking::request(&ctx.app, req).await {
         Ok(Requested::Recorded) => {

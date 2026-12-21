@@ -5,12 +5,11 @@
 //! the design
 //! `docs/superpowers/specs/2026-12-08-torrent-holds-files-design.md`.
 
-use std::collections::HashMap;
-
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::acquire::FEATURE_MIN_BYTES;
+use crate::numbering::{self, Ep, FileNumbering, Numbering};
 use crate::rd_client::{TorrentFile, TorrentInfo};
 use crate::release::QualitySummary;
 use crate::scraper::MediaKind;
@@ -86,7 +85,11 @@ pub(crate) fn place_by_v9_reading(
     let videos = vfs::emittable_video_files(info);
     let placements = match title.kind {
         MediaKind::Movie => film_placements(&videos, title.tmdb_id),
-        MediaKind::Series => show_placements(info, &videos, title.tmdb_id),
+        // Version 9 read every number as TMDB's.
+        MediaKind::Series => show_placements(info, &videos, title.tmdb_id, None, None)
+            .into_iter()
+            .map(|(placement, _)| placement)
+            .collect(),
     };
     let unknown_coverage = title.kind == MediaKind::Series
         && !placements
@@ -105,6 +108,7 @@ pub(crate) fn place_by_v9_reading(
                 }
             },
             placement,
+            numbering: FileNumbering::AsNamed,
         })
         .collect()
 }
@@ -129,30 +133,35 @@ pub(crate) fn film_placements(videos: &[&TorrentFile], tmdb_id: u64) -> Vec<Plac
         .collect()
 }
 
-/// The placement of each of a show's `videos`, from the episode codes of its base name, else the
-/// episode the code-less mapping of `info` gives it.
+/// The placement of each of a show's `videos`, with how its name was read: the episodes its name
+/// gives, read in one numbering for those of them in one name group of `info`
+/// ([`numbering::read_by_name_group`], as the check reads them) under the show's translation
+/// `numbering`, for a release fetched for the episode `searched`. A file the reading gives no
+/// episode sits beside the show. `videos` are every file of the one show in the release that no
+/// correction names, since they choose the numbering together. With no translation each file is a
+/// copy of the episode codes of its base name, else of the episode the code-less mapping of `info`
+/// gives it.
 pub(crate) fn show_placements(
     info: &TorrentInfo,
     videos: &[&TorrentFile],
     tmdb_id: u64,
-) -> Vec<Placement> {
-    let codeless: HashMap<String, (u32, u32)> = vfs::codeless_episode_files(info)
-        .into_iter()
-        .map(|(season, episode, path)| (path, (season, episode)))
-        .collect();
+    numbering: Option<&Numbering>,
+    searched: Option<Ep>,
+) -> Vec<(Placement, FileNumbering)> {
+    let reading = numbering::read_by_name_group(info, videos, numbering, searched);
     videos
         .iter()
         .map(|f| {
-            let name = f.path.rsplit('/').next().unwrap_or(&f.path);
-            let mut episodes = vfs::parse_se_all(name);
-            if episodes.is_empty() {
-                episodes.extend(codeless.get(&f.path).copied());
-            }
-            if episodes.is_empty() {
+            let episodes = reading.episodes_of(&f.path);
+            let placement = if episodes.is_empty() {
                 beside_title(MediaKind::Series, tmdb_id)
             } else {
-                Placement::Episodes { tmdb_id, episodes }
-            }
+                Placement::Episodes {
+                    tmdb_id,
+                    episodes: episodes.to_vec(),
+                }
+            };
+            (placement, reading.numbering_of(&f.path))
         })
         .collect()
 }
@@ -176,6 +185,7 @@ pub(crate) fn placed_as_v9(info: &TorrentInfo, metadata: &MediaMetadata) -> Plac
                 bytes: f.bytes,
                 placement: Placement::Nothing { beside: None },
                 quality: None,
+                numbering: FileNumbering::AsNamed,
             })
             .collect();
         return Placed {

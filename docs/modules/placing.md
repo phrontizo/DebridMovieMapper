@@ -54,7 +54,7 @@ Its titles are those a returned file is placed on or beside, each once: a title 
 
 ### Groups
 
-`named_groups` groups the video files by the title their names point to (rule 10 and ruling 17), each group with how it is searched; `name_groups`, which the tests use, projects it to the groups of file indexes.
+`named_groups` groups the video files by the title their names point to (rule 10 and ruling 17), each group with how it is searched; `name_groups` projects it to the groups of file indexes, for `numbering::read_by_name_group` and the tests.
 A file's name is `identification::identification_name`: its own name when that names a title, else its nearest titled folder, else the torrent's name.
 
 Its key is the title `clean_name` reads from that name, normalised by `normalize_title`, with the name's year.
@@ -131,6 +131,15 @@ That last case covers every group, so a file of another group that a search plac
 
 The files of a show are placed by `schema_v10::show_placements`, the code that also places the files of a version 9 record (rule 12).
 A file with episode codes is a copy of those episodes, a file with none is a copy of the episode `vfs::codeless_episode_files` maps it to, and any other sits beside the show.
+`show_placements` reads the names through `numbering::read` (rules 8 and 9 of the episode numbering design), with the translation in force for the show (`numberings`, read once per scan).
+Under a translation it reads the files of each name group apart (`numbering::read_by_name_group`), as the check reads them, so a file whose name gives no title is read alone even when TMDB identifies it as the show of the titled files (`a_file_in_a_name_group_of_its_own_is_read_as_the_check_reads_it`).
+A show's new files are read together with the files the record keeps on or beside it, since a release's files choose its numbering together, and only the new files take what the reading gives.
+A file a correction names takes no part in the reading.
+When `fetched` names the show, the reading is for the episode it names, as the check of a fetched release reads it, so the two place the release alike (`a_release_fetched_for_an_episode_the_search_lacks_is_read_as_named`).
+Each file record keeps how its name was read (`FileRecord::numbering`).
+A file whose name gives only episodes TMDB does not list sits beside the show, `NotInTmdb` (`a_netflix_cut_file_added_directly_is_placed_on_nothing`).
+Without a translation every file is read on its own, as before.
+Two shows in one release are read each in its own numbering (`two_shows_in_one_release_are_each_read_in_their_own_numbering`).
 The files of a group identified as nothing are copies of nothing, beside no title (rule 14).
 
 A title a search found has no IMDB id or languages, and the title `fetched` names takes the request's.
@@ -140,7 +149,9 @@ The caller also owes a quality to the files beside a show none of whose files is
 ## The file a fetch checks
 
 `fetch_target` gives the file of a torrent that a fetch for a request checks (rule 34).
-For a show it is the file of the requested episode (`acquire::requested_episode_file`), as today.
+For a show it is the file of the requested episode (`acquire::requested_episode_file`), as today, read in the show's translation when it has one.
+The scan takes the file the check took: with a translation, the release is read without its corrected files (`acquire::named_target`).
+When that reading has no file for the requested episode, the fetch names no file, and the release is identified by its names (`the_fetched_file_is_found_without_the_corrected_files`).
 For a film it is the largest video while the torrent holds at most one video of feature length (`acquire::count_feature_videos`), whatever its name, as today.
 In a torrent of several such videos it is the feature-length video whose name gives the requested title, and its year when the name and the request both give one.
 Of several such videos it is the largest, and it is none when no name gives the title.

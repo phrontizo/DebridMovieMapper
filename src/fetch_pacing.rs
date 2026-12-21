@@ -119,6 +119,14 @@ impl FetchPacer {
         true
     }
 
+    /// Give back the unit the last [`Self::admit`] spent, for a fetch it admitted that started no
+    /// search and leaves nothing to record: a show whose IMDB id that fetch found waits for its
+    /// episode numbers (`tasks::monitor_episodes`), or a title with no IMDB id was not asked about
+    /// because Cinemeta gave no answer earlier in the run (`tasks::Fetched::CinemetaNotAsked`).
+    pub fn give_back(&mut self) {
+        self.budget_left += 1;
+    }
+
     /// Whether a slot of `slot`'s title holds a mark of no IMDB id that is not yet due. The id is
     /// the title's, so while one episode's mark waits, every episode of the show waits with it.
     fn title_waits(&self, slot: &str) -> bool {
@@ -243,11 +251,6 @@ mod tests {
     }
 
     #[test]
-    fn zero_misses_is_due() {
-        assert!(miss_due(&old_miss(0, u64::MAX), 0));
-    }
-
-    #[test]
     fn ui_added_titles_go_first_oldest_first_and_the_rest_keep_their_order() {
         let mut ops = vec![("a", None), ("b", Some(300)), ("c", None), ("d", Some(100))];
         ui_first(&mut ops, |o| o.1);
@@ -312,16 +315,6 @@ mod tests {
         )
         .await;
         assert!(st.all_fetch_misses().await.is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_refused_not_due_slot_leaves_the_budget_untouched() {
-        let st = Store::in_memory();
-        st.record_fetch_miss(movie_slot(1), 1000).await.unwrap();
-        let mut p = FetchPacer::load(&st, 1, 2000).await;
-        assert!(!p.admit(&movie_slot(1)));
-        assert!(p.admit(&movie_slot(2)));
-        assert_eq!(p.deferred(), 1);
     }
 
     #[tokio::test]

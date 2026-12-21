@@ -91,6 +91,11 @@ pub struct PickRequest {
     /// check goes on being put off, so the job can fail it once that has lasted a day (ruling 22).
     #[serde(default)]
     pub check_put_off_at: Option<u64>,
+    /// The admin picked it above the resolution cap ("Pick anyway"): the job takes it only while
+    /// the cap alone drops it, and its copy is a stopgap (rules 19 and 20 of the numbering design).
+    /// `false` for a request stored before the field existed.
+    #[serde(default)]
+    pub over_the_cap: bool,
 }
 
 /// The mark of a pick on one slot it filled, the `slot_picks` value (rule 16). Live while the
@@ -105,6 +110,11 @@ pub struct SlotPick {
     pub by: String,
     /// When it was picked (unix seconds).
     pub at: u64,
+    /// The pick went over the resolution cap: the copy is a stopgap, which the upgrade engine
+    /// replaces with a release within the cap whether or not downgrades are allowed (rule 20 of the
+    /// numbering design). `false` for a mark stored before the field existed.
+    #[serde(default)]
+    pub over_the_cap: bool,
 }
 
 /// What [`request`] did with a pick.
@@ -525,7 +535,9 @@ enum Step {
 
 /// Take up the waiting pick `req` under `config`: check again that a pick may be made for its
 /// title ([`still_pickable`]), search what it was picked for again (decision 5), then, under the
-/// run gate, find it in the account, stage it when it is ready, or fetch it.
+/// run gate, find it in the account, stage it when it is ready, or fetch it. The search must still
+/// rank the release, or, for a pick made above the cap, drop it for the cap alone (rule 19 of the
+/// numbering design); such a pick whose release the search now ranks is taken as a plain pick.
 async fn take_up(app: &AppState, config: &Arc<Config>, req: &PickRequest) -> Step {
     let short = short_hash(&req.hash);
     if !still_pickable(app, req).await {
@@ -539,8 +551,14 @@ async fn take_up(app: &AppState, config: &Arc<Config>, req: &PickRequest) -> Ste
     let wanted: Vec<(u32, u32)> = req.scope.episode.into_iter().collect();
     // The search goes through the scraper's own limiter, outside the run gate and outside
     // `FETCH_BUDGET_PER_RUN`.
-    let list = match crate::releases::search(app.scraper.as_ref(), &config.acquisition.prefs, &areq)
-        .await
+    let numberings = app.store.numberings();
+    let list = match crate::releases::search(
+        app.scraper.as_ref(),
+        &config.acquisition.prefs,
+        &areq,
+        numberings.by_imdb(&areq.imdb_id),
+    )
+    .await
     {
         Ok(list) => list,
         Err(e) => {
@@ -548,14 +566,43 @@ async fn take_up(app: &AppState, config: &Arc<Config>, req: &PickRequest) -> Ste
             return Step::Done;
         }
     };
-    let Some(line) = list
-        .ranked
-        .into_iter()
-        .find(|line| line.info.info_hash.eq_ignore_ascii_case(&req.hash))
-    else {
-        fail(app, req, NOT_OFFERED).await;
-        return Step::Done;
+    let crate::releases::ReleaseList { ranked, filtered } = list;
+    let is_it = |line: &crate::releases::Line| line.info.info_hash.eq_ignore_ascii_case(&req.hash);
+    // Rule 19 of the numbering design: a pick made above the cap takes its release while the cap
+    // alone drops it. One the cap no longer drops is taken as a plain pick.
+    let (line, req) = match ranked.into_iter().find(is_it) {
+        Some(line) if req.over_the_cap => {
+            match app.store.take_pick_as_plain(req).await {
+                Ok(true) => {
+                    info!(
+                        "picking: the pick {short} was made above the cap and the search ranks it now; it is taken as a plain pick, and its copy is no stopgap"
+                    );
+                    let plain = PickRequest {
+                        over_the_cap: false,
+                        ..req.clone()
+                    };
+                    (line, std::borrow::Cow::Owned(plain))
+                }
+                Ok(false) => return Step::Done,
+                Err(e) => {
+                    warn!("picking: the pick {short} could not be taken as a plain pick ({e}); it waits");
+                    return Step::Done;
+                }
+            }
+        }
+        Some(line) => (line, std::borrow::Cow::Borrowed(req)),
+        None => match filtered
+            .into_iter()
+            .find(|line| req.over_the_cap && line.cap_alone && is_it(line))
+        {
+            Some(line) => (line, std::borrow::Cow::Borrowed(req)),
+            None => {
+                fail(app, req, NOT_OFFERED).await;
+                return Step::Done;
+            }
+        },
     };
+    let req: &PickRequest = &req;
     if matches!(line.holds, crate::release::Holds::Seasons(..)) {
         fail(app, req, crate::upgrade::SEVERAL_SEASONS).await;
         return Step::Done;
@@ -800,7 +847,8 @@ async fn fetch(
         added_at: now_secs(),
         status: OwnedStatus::Pending,
         provides: req.scope.episode.into_iter().collect(),
-        quality: Some(crate::release::QualitySummary::of(
+        // A release picked above the cap keeps its resolution (rule 20 of the numbering design).
+        quality: Some(crate::release::QualitySummary::of_owned(
             info,
             &config.acquisition.prefs,
         )),
@@ -893,6 +941,7 @@ async fn swap_held(
                     passed_over: req.passed_over.clone(),
                     by: req.by.clone(),
                     at: req.at,
+                    over_the_cap: req.over_the_cap,
                 },
             )
         })
@@ -1080,6 +1129,7 @@ mod job_tests {
         AppState {
             provider: provider.clone(),
             tmdb_client: connections.tmdb.clone(),
+            cinemeta: Arc::new(crate::cinemeta::CinemetaClient::offline().await),
             vfs: Arc::new(tokio::sync::RwLock::new(crate::vfs::DebridVfs::new())),
             store,
             repair_manager: Arc::new(crate::repair::RepairManager::new(provider)),
@@ -1262,6 +1312,7 @@ mod job_tests {
             state,
             fetch_retakes: 0,
             check_put_off_at: None,
+            over_the_cap: false,
         }
     }
 
@@ -1603,6 +1654,99 @@ mod job_tests {
         );
         assert!(!deleted.lock().unwrap().contains(&"t-s2".to_string()));
         assert!(requests(&store).await.is_empty());
+    }
+
+    /// Rule 12 of the episode numbering design: a pick's swap prunes the single that served the
+    /// slot it filled, and keeps a copy of the show that lost its episodes, its one file named by
+    /// an episode TMDB does not list.
+    #[tokio::test]
+    async fn a_picks_swap_keeps_a_copy_that_lost_its_episodes() {
+        use crate::torrents::fixtures::{beside, episode_file, fetched, show};
+        let store = mem_store().await;
+        let held_show = show(SHOW, "Show", "2019");
+        let single = fetched(
+            &held_show,
+            vec![held_show.clone()],
+            vec![episode_file(
+                "Show.S02E01.mkv",
+                1_000_000_000,
+                SHOW,
+                &[(2, 1)],
+            )],
+        );
+        store.put_torrent("s1".into(), single).await.unwrap();
+        store
+            .put_selection(
+                episode_slot(SHOW, 2, 1),
+                SelectionEntry {
+                    hash: "s1".into(),
+                    file_path: "Show.S02E01.mkv".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let lost = fetched(
+            &held_show,
+            vec![held_show.clone()],
+            vec![crate::torrents::FileRecord {
+                numbering: crate::numbering::FileNumbering::NotInTmdb,
+                ..beside("Show.S04E01.mkv", 1_000_000_000, MediaKind::Series, SHOW)
+            }],
+        );
+        assert!(lost.lost_its_episodes(SHOW));
+        store
+            .put_torrent("hlost".into(), lost.clone())
+            .await
+            .unwrap();
+        let listing = vec![listed("t-s1", "s1"), listed("t-lost", "hlost")];
+        let files: Vec<String> = (1..=8)
+            .map(|e| format!("Show.S02/Show.S02E{e:02}.mkv"))
+            .collect();
+        let files: Vec<&str> = files.iter().map(String::as_str).collect();
+        let info = TorrentInfo {
+            hash: "hpack".into(),
+            ..pick_info("downloaded", &files)
+        };
+        let deleted = Arc::new(Mutex::new(Vec::new()));
+        let release = RawCandidate {
+            name: "Torrentio\n1080p".into(),
+            description: "Show.S02.1080p.WEB-DL.x264\n👤 50 RD+".into(),
+            info_hash: "hpack".into(),
+            file_idx: None,
+            file_name: None,
+        };
+        let app = app_with(
+            scraper(vec![release]),
+            service(listing, info, &deleted, &Arc::default()),
+            store.clone(),
+            audio("eng"),
+        )
+        .await;
+        let scope = PickScope {
+            title: TitleRef {
+                kind: MediaKind::Series,
+                tmdb_id: SHOW,
+            },
+            episode: Some((2, 1)),
+        };
+        store
+            .put_pick_request(pick(scope, "hpack", Holds::Season(2), PickState::Waiting))
+            .await
+            .unwrap();
+
+        run_once(&app).await;
+
+        assert_eq!(
+            served(&store, episode_slot(SHOW, 2, 1)).await.as_deref(),
+            Some("hpack")
+        );
+        assert!(
+            store.get_torrent("s1".into()).await.is_none(),
+            "s1 is pruned"
+        );
+        assert!(deleted.lock().unwrap().contains(&"t-s1".to_string()));
+        assert_eq!(store.get_torrent("hlost".into()).await, Some(lost));
+        assert!(!deleted.lock().unwrap().contains(&"t-lost".to_string()));
     }
 
     /// Rule 15: a pick whose probe fails is blacklisted for the title and says why; the copy the
@@ -3168,6 +3312,66 @@ mod job_tests {
         assert!(store.get_torrent("hpack".into()).await.is_none());
     }
 
+    /// Rule 8 of the numbering design: a picked pack of the search's season 3, which is TMDB's
+    /// season 2, is read in the search's numbering for the episode picked, and fills the slots of
+    /// TMDB's episodes with the files that hold them.
+    #[tokio::test]
+    async fn a_picked_pack_in_the_searchs_numbering_fills_tmdbs_slots() {
+        const E1: &str = "Show.S03/Show.S03E01.mkv";
+        const E2: &str = "Show.S03/Show.S03E02.mkv";
+        use crate::torrents::fixtures::{episode_file, fetched, show};
+        let store = mem_store().await;
+        let row = crate::numbering::fixtures::row_in_force(
+            "tt0000077",
+            crate::numbering::fixtures::money_heist(),
+        );
+        store.put_numbering(SHOW, row).await.unwrap();
+        let held = show(SHOW, "Show", "2019");
+        let s9 = episode_file("Show.S04E01.mkv", 1_000_000_000, SHOW, &[(2, 9)]);
+        store
+            .put_torrent("s9".into(), fetched(&held, vec![held.clone()], vec![s9]))
+            .await
+            .unwrap();
+        // As TorBox lists a torrent: with no links, so every file is one the library serves.
+        let info = TorrentInfo {
+            hash: "hpack".into(),
+            links: Vec::new(),
+            ..pick_info("downloaded", &[E1, E2])
+        };
+        let app = app_with(
+            scraper(vec![pack_release("Show.S03.1080p.WEB-DL.x264", true)]),
+            service(
+                vec![listed("t-s9", "s9")],
+                info,
+                &Arc::default(),
+                &Arc::default(),
+            ),
+            store.clone(),
+            audio("eng"),
+        )
+        .await;
+        store.put_pick_request(show_pick()).await.unwrap();
+
+        run_once(&app).await;
+
+        assert!(
+            requests(&store).await.is_empty(),
+            "{:?}",
+            requests(&store).await
+        );
+        for (e, file) in [(1, E1), (2, E2)] {
+            let slot = store.get_selection(episode_slot(SHOW, 2, e)).await.unwrap();
+            assert_eq!(
+                (slot.hash.as_str(), slot.file_path.as_str()),
+                ("hpack", file)
+            );
+        }
+        assert_eq!(
+            store.get_owned("hpack".into()).await.unwrap().provides,
+            vec![(2, 1), (2, 2)]
+        );
+    }
+
     /// Ruling 19: a ready release of the film with no file for it fails with a film's reason, worded
     /// as a film's.
     #[tokio::test]
@@ -3464,5 +3668,176 @@ mod job_tests {
         // words cover both.
         assert_eq!(failure_words("ProbeUnfetchable"), "DMM could not check it");
         assert_eq!(failure_words("BadSubtitle"), "something went wrong");
+    }
+
+    // ── picks above the cap ──────────────────────────────────────────────────────────────────
+
+    /// A 2160p release `hpick` of the film, above the default 1080p cap, which the debrid service
+    /// holds ready when `ready`, shared by `seeders`.
+    fn uhd_release(ready: bool, seeders: u32) -> RawCandidate {
+        RawCandidate {
+            name: "Torrentio\n4k".into(),
+            description: format!(
+                "M.2020.2160p.WEB-DL.x265\n👤 {seeders}{}",
+                if ready { " RD+" } else { "" }
+            ),
+            ..film_release(ready)
+        }
+    }
+
+    /// [`film_pick`] made with "Pick anyway".
+    fn over_the_cap_pick() -> PickRequest {
+        PickRequest {
+            over_the_cap: true,
+            ..film_pick()
+        }
+    }
+
+    /// The quality a copy of `release` is recorded with: its own resolution, above the cap too.
+    fn owned_quality(app: &AppState, release: &RawCandidate) -> crate::release::QualitySummary {
+        crate::release::QualitySummary::of_owned(
+            &crate::release::parse(release),
+            &app.config.get().acquisition.prefs,
+        )
+    }
+
+    fn failed_not_offered(req: &PickRequest) -> bool {
+        matches!(
+            &req.state,
+            PickState::Failed { reason, .. } if failure_words(reason) == "the search no longer offers this release"
+        )
+    }
+
+    /// Rule 19 of the numbering design: a pick made above the cap is taken while the search still
+    /// offers the release and the cap alone drops it. The copy is a stopgap: its slot's mark says
+    /// it went over the cap.
+    #[tokio::test]
+    async fn the_job_takes_a_release_the_cap_alone_drops() {
+        let release = uhd_release(true, 50);
+        let (app, store, _, _) = film_app(release, "downloaded", audio("eng")).await;
+        store.put_pick_request(over_the_cap_pick()).await.unwrap();
+
+        run_once(&app).await;
+
+        assert_eq!(
+            served(&store, movie_slot(FILM)).await.as_deref(),
+            Some("hpick")
+        );
+        let marks = store.try_live_slot_picks().await.unwrap();
+        assert!(marks[&movie_slot(FILM)].over_the_cap);
+        assert!(requests(&store).await.is_empty());
+    }
+
+    /// Rule 19: a pick made above the cap whose release the search now drops for something else
+    /// too, here as neither ready nor shared, is no longer offered.
+    #[tokio::test]
+    async fn the_job_refuses_one_now_dropped_for_something_else() {
+        let (app, store, _, added) =
+            film_app(uhd_release(false, 0), "downloaded", audio("eng")).await;
+        store.put_pick_request(over_the_cap_pick()).await.unwrap();
+
+        run_once(&app).await;
+
+        assert!(failed_not_offered(&requests(&store).await[0]));
+        assert!(added.lock().unwrap().is_empty());
+    }
+
+    /// A pick made with "Pick this release" never takes a release a hard filter drops, the cap
+    /// included.
+    #[tokio::test]
+    async fn a_plain_pick_never_takes_a_filtered_release() {
+        let (app, store, _, added) =
+            film_app(uhd_release(true, 50), "downloaded", audio("eng")).await;
+        store.put_pick_request(film_pick()).await.unwrap();
+
+        run_once(&app).await;
+
+        assert!(failed_not_offered(&requests(&store).await[0]));
+        assert!(added.lock().unwrap().is_empty());
+    }
+
+    /// A pick made above the cap whose release the cap no longer drops (the cap was raised, or the
+    /// search reads it at a lower resolution now) is taken as a plain pick: its mark is no
+    /// stopgap's.
+    #[tokio::test]
+    async fn a_pick_above_the_cap_the_cap_no_longer_drops_is_taken_as_a_plain_pick() {
+        let (app, store, _, _) = film_app(film_release(true), "downloaded", audio("eng")).await;
+        store.put_pick_request(over_the_cap_pick()).await.unwrap();
+
+        let ((), logs) = crate::test_log::capture_async(tracing::Level::INFO, run_once(&app)).await;
+
+        let marks = store.try_live_slot_picks().await.unwrap();
+        assert_eq!(marks[&movie_slot(FILM)].hash, "hpick");
+        assert!(!marks[&movie_slot(FILM)].over_the_cap);
+        // The log says why the copy is no stopgap.
+        assert!(
+            logs.lines()
+                .any(|line| line.contains("hpick") && line.contains("taken as a plain pick")),
+            "{logs}"
+        );
+    }
+
+    /// A copy picked above the cap is recorded at its own resolution and score, as a copy the
+    /// library holds is ([`crate::release::QualitySummary::of_owned`]), whether the debrid service
+    /// held it ready or fetched it and `observe` settled it. Neither rejects it for its resolution.
+    #[tokio::test]
+    async fn a_picked_copy_above_the_cap_keeps_its_resolution() {
+        let ready = uhd_release(true, 50);
+        let (app, store, _, _) = film_app(ready.clone(), "downloaded", audio("eng")).await;
+        store.put_pick_request(over_the_cap_pick()).await.unwrap();
+        run_once(&app).await;
+        let rec = store.get_torrent("hpick".into()).await.expect("recorded");
+        let quality = rec.quality_of(MediaKind::Movie, FILM).cloned().unwrap();
+        assert_eq!(quality, owned_quality(&app, &ready));
+        assert_eq!(quality.resolution, 2160);
+
+        let fetched = uhd_release(false, 50);
+        let (mut app, store, deleted, _) =
+            film_app(fetched.clone(), "downloaded", audio("eng")).await;
+        store.put_pick_request(over_the_cap_pick()).await.unwrap();
+        run_once(&app).await;
+        let rec = store.get_torrent("hpick".into()).await.expect("recorded");
+        assert_eq!(rec.status, OwnedStatus::Pending);
+        assert_eq!(
+            rec.quality_of(MediaKind::Movie, FILM).cloned(),
+            Some(owned_quality(&app, &fetched))
+        );
+        app.engine
+            .observe(&[listed("told", "hold"), listed("tpick", "hpick")])
+            .await;
+        let rec = store.get_torrent("hpick".into()).await.expect("settled");
+        assert_eq!(rec.status, OwnedStatus::Verified);
+        let mut settled = owned_quality(&app, &fetched);
+        settled.mark_cached();
+        assert_eq!(
+            rec.quality_of(MediaKind::Movie, FILM).cloned(),
+            Some(settled)
+        );
+        listing_the_pick(&mut app, &deleted);
+        run_once(&app).await;
+        assert_eq!(
+            served(&store, movie_slot(FILM)).await.as_deref(),
+            Some("hpick")
+        );
+        let marks = store.try_live_slot_picks().await.unwrap();
+        assert!(marks[&movie_slot(FILM)].over_the_cap);
+    }
+
+    /// A request and a mark stored before "Pick anyway" existed read as plain picks.
+    #[test]
+    fn a_stored_pick_without_the_field_is_plain() {
+        let mut json = serde_json::to_value(over_the_cap_pick()).unwrap();
+        json.as_object_mut().unwrap().remove("over_the_cap");
+        let read: PickRequest = serde_json::from_value(json).unwrap();
+        assert!(!read.over_the_cap);
+
+        let mark = SlotPick {
+            over_the_cap: true,
+            ..crate::selection::fixtures::mark("hpick")
+        };
+        let mut json = serde_json::to_value(mark).unwrap();
+        json.as_object_mut().unwrap().remove("over_the_cap");
+        let read: SlotPick = serde_json::from_value(json).unwrap();
+        assert!(!read.over_the_cap);
     }
 }

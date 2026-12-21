@@ -36,6 +36,9 @@ Its files are `Files::Unread` until they are read.
 That variant holds the episodes and the quality the torrent is taken to supply of its one title meanwhile (rules 6 and 50).
 `Files::Read` lists the video files in the order the debrid service lists them.
 Each is a `FileRecord` with its path, its size, its own quality (rule 4) and a `Placement` (rule 3): a copy of a film, a copy of one or more episodes of a show, or a copy of nothing.
+A show's file also says how its name was read (`numbering`, a `numbering::FileNumbering`): as named, translated to TMDB's numbers, or naming only episodes TMDB does not list, which places it beside the show.
+A file read as named is stored without the field, so a record written before translations reads the same (`a_file_record_without_the_field_reads_as_named`).
+`FetchedFor::episode_of` gives the episode a record was fetched for when it names the show, the one its names are read against.
 A copy of nothing can name the title it is shown beside: a smaller file of a film (rule 11) or a show's file that maps to no episode (rule 12).
 
 A record that lacks `first_written`, `fetched_for`, `shown_only`, `titles` or `re_added` reads with none, none, `false`, no title and none.
@@ -77,6 +80,8 @@ It returns whether anything changed.
 
 `copy_of` is the torrent as a copy of one title it holds (rule 5), in the shape of a `TitleCopy`.
 Its request is built from the `HeldTitle`, with `tmdb:<id>` as the external id, and with the season and episode of `fetched_for` when that names the same title (`request_for`).
+A copy that lost its episodes (`lost_its_episodes`: its files are read, none is placed on an episode of the show, and one has a name that gives only episodes TMDB does not list) has a request with no season and no episode, so nothing counts it as supplying the episode it was fetched for (`a_copy_that_lost_its_episodes_names_no_episode`).
+Placing a show again under a new translation leaves such copies (`renumber.md`).
 The scan places a fetched torrent's files with the same request, which `request_for` gives whether the record counts or not, so placing and `observe` pick the same checked file (rule 34).
 Its `provides` is `episodes_of` for a show and empty for a film, and its quality is `quality_of`.
 It has the record's origin, time of recording and status.

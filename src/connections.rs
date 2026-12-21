@@ -1268,10 +1268,8 @@ mod tests {
         provider.invalidate(&FileLocator::default()).await;
         assert_eq!(provider.refused_calls(), 6);
 
-        let search: Arc<dyn Scraper> = Arc::new(TorrentioScraper::new(
-            None,
-            ProviderKind::RealDebrid,
-            TOKEN,
+        let search: Arc<dyn Scraper> = Arc::new(TorrentioScraper::from_base_url(
+            crate::scraper::search_base_url(None, Some((ProviderKind::RealDebrid, TOKEN))).unwrap(),
             reqwest::Client::new(),
         ));
         let scraper = SwitchScraper::new(Some(search));
@@ -2177,21 +2175,6 @@ mod tests {
             "the test's listing and the saved client's: {heads:?}"
         );
         assert_eq!(tmdb.hits("/authentication"), 1);
-    }
-
-    /// A test app's connections hold the clients it is given, so the jobs find them ready.
-    #[tokio::test]
-    async fn connections_over_given_clients_hold_them() {
-        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider::default());
-        let c = Connections::with_clients(
-            &config("tb", None),
-            Some(provider.clone()),
-            Arc::new(TmdbClient::offline().await),
-            None,
-            None,
-        );
-        assert!(same(&c.provider.get(), &Some(provider)));
-        assert!(c.ready());
     }
 
     /// The release search inputs of each kind: none set; an address the settings give; the

@@ -25,6 +25,9 @@ The `torrents` table holds the `TorrentRecord` of each torrent (`torrents.md`) u
 `place_unread` writes what the scan placed of a torrent whose record holds its files unread (rules 6, 13 and 50): the record takes the titles and the placed files, a title it held keeps what the record stores of it, and when it held a quality each file `TorrentRecord::quality_files` names for its one title takes that quality; its origin, status, `fetched_for` and `shown_only` stay as they are.
 `replace_files` writes what the scan placed of a file list it read again (rule 16) into a record whose files are read, in one transaction, against the record as it is then: a file still listed keeps its stored record and a title still held keeps what the record stores of it, so a quality or a language written since the scan read the record survives, and only the files and titles the re-read added or dropped change (`replace_files_keeps_what_was_written_since_the_scan_read_the_record`).
 The titles it writes are those the written files are placed on (`placing::titles_placed_on`), so a file a correction moved after the scan read the record keeps its title, and the stale one is not written back (`replace_files_writes_no_stale_title_over_a_correction`).
+`write_placing` is the scan's way to make either write: it writes only while each show it is given still has in force the translation given with it, and checks that under the lock `put_numbering` holds over its write and its change of what is in force, so a translation comes into force either before the check or after the write (ruling 23 of the episode numbering plan, `tasks.md`).
+`put_torrent_if_absent_by` is `put_torrent_if_absent` with the same check, and answers `Ok(None)` when it writes nothing for that reason.
+The account mirror writes its record of a torrent with no record through it (ruling 24), and so does the account move for each record it writes (ruling 26, `account_move.md`).
 `set_copy_quality_if` writes the quality of one file of a record whose files are read, only while that file still holds the expected quality (none, or a given one), in one transaction that touches no other file; it is the quality backfill's compare-and-set (`set_copy_quality_if_writes_one_file_while_it_holds_the_expected_quality`).
 `set_unread_quality_if` does the same for the quality a record whose files are unread holds for its one title, which `place_unread` then gives to the title's copy (`set_unread_quality_if_writes_while_the_record_holds_the_expected_quality`).
 `set_title_imdb_id_if_empty` writes a title's IMDB id into every record that holds the title with an empty one, in one write transaction, and returns how many records it wrote; the daily IMDB backfill writes through it (`set_title_imdb_id_if_empty_fills_the_title_in_every_record_that_holds_it`).
@@ -94,6 +97,7 @@ It keeps `episode_plans` too: a plan names the episodes of a listed show the mon
 It keeps `corrections` too: what a person said a release's files are holds in any account (`a_move_keeps_the_corrections`).
 It keeps `turned_away`, `pick_requests` and `slot_picks` as well: a release an admin turned away or picked is the same release in any account (`a_move_keeps_the_turned_away_releases_the_pick_requests_and_the_marks`).
 A mark is not live while the move has emptied its slot, and is live again once the slot names its release in the new account.
+It keeps `numbering`: how a show's episodes are numbered does not depend on the account (`a_move_keeps_the_numberings`).
 It keeps `blacklist` and `upgrade_checks` too: a release a check rejected for a title is the same release in any account, and the cursor only orders the upgrade pass, whose rows for titles no longer owned the scan loop's daily prune drops.
 `meta` is kept as well, since it names no copy.
 A transaction that fails changes nothing (`a_move_forgets_the_old_accounts_records_and_keeps_the_users`, `a_move_that_fails_to_commit_changes_nothing`).
@@ -172,6 +176,7 @@ So a correction written during a pass puts off the rest of that pass's deletes t
 While the claim is held, a correction of the release is refused as changed, and dropping the claim lets it go.
 So a correction never lands between the check and the deletes, and a person's correction never waits on a call to the debrid service; `redundant_removal` is held across those calls, so `apply_correction` does not take it.
 The lock order is `redundant_removal`, then the claim section, then redb's write lock.
+An `apply_correction` whose write carries a `numbering` row also takes the lock `put_numbering` takes (`numbering_writes`), before the claim section, as `put_numbering` takes it before redb's write lock.
 `try_get_torrent(hash)` reads a record as `get_torrent` does, but fails on a read error or a row that does not decode, where `get_torrent` reads none; its error names eight characters of the hash.
 `put_corrections(hash, corrections)` writes a release's list over the one it had, and an empty list removes the row.
 It is a `#[cfg(test)]` helper, for the tests and the browser suite's fixture.
@@ -179,6 +184,7 @@ It is a `#[cfg(test)]` helper, for the tests and the browser suite's fixture.
 It first checks that each copy's stored record is the record the plan was drawn from and that its corrections row, none for no row, is the row it was drawn from; when one is not, or the record is gone, or a record or row does not decode, it returns `Ok(false)` and writes nothing, the list changes and play moves included (`a_record_that_changed_refuses_the_whole_write`).
 It writes nothing either while a removal holds one of the copies' releases (`claim_for_removal`, below).
 Otherwise it writes each copy's record and row (an empty row removes it), removes each slot the copy names while the slot still holds the entry the plan read (the same release and the same file), applies the list changes as `apply_list_changes` does (`apply_list_changes_in`) and moves the plays (`move_plays_in`), and returns `Ok(true)`.
+A write that carries a `numbering` row, as placing a show again does (`renumber.md`), writes it in the same transaction under the lock `put_numbering` takes, and the snapshot of what is in force changes once it has committed.
 The `turned_away`, `pick_requests` and `slot_picks` tables hold what an admin decided about releases (the design `docs/superpowers/specs/2026-12-15-releases-behind-a-title-design.md`).
 `ensure_schema` creates them with no schema bump, and the version stays 10 (`a_database_opened_by_this_build_has_the_tables_and_still_says_version_10`).
 None of them expires.
@@ -196,6 +202,7 @@ It stores the request's hash and its `passed_over` hashes in lower case, and `pu
 A move to `Passed` also clears `check_put_off_at`, since a check that passed is no longer put off.
 `put_pick_back(expected)` is the same compare-and-set, and moves the request to `Waiting`, adds one to its `fetch_retakes` and clears its `check_put_off_at`, since the job then fetches a new copy (`putting_a_pick_back_to_waiting_counts_and_writes_only_the_expected_request`, `a_pick_put_back_or_passed_is_no_longer_put_off`).
 `put_pick_off(expected, now, to)` is the same compare-and-set, and moves the request to `to` and sets its `check_put_off_at` to `now` unless it is set already (`putting_a_check_off_keeps_the_time_it_was_first_put_off`).
+`take_pick_as_plain(expected)` is the same compare-and-set, and clears the request's `over_the_cap`, for a pick made above the cap whose release the search now ranks (`picking.md`).
 `remove_pick_request(expected)` removes the scope's request only while it is the same hash and `at`, whatever its state, and answers whether it removed one.
 So a job that read a request, and then finds that a new pick replaced it, neither moves nor removes the new one (`a_state_change_aimed_at_a_replaced_request_writes_nothing`, `a_remove_aimed_at_a_replaced_request_removes_nothing`).
 `try_pick_requests` reads every request, leaving out a row that does not decode and failing only when the read fails as a whole.
@@ -245,6 +252,7 @@ A row a move reads that does not decode fails the whole call, which writes nothi
 `begin_server_move(settings, users, server)` makes a move to another Jellyfin server in one write transaction (rules 37 and 39): it saves `settings` as the settings record, writes `users`, the records `users::relink_by_name` made again, and notes every stored mark of every user as still to be written to the new server (`TitleWatch::note_unwritten`).
 A watch row that does not decode is logged by its key and left as it is, and a transaction that fails changes nothing (`a_server_move_is_one_transaction`).
 The `titles` table holds the cached `TitleRecord` of a title under its `title_key` (`get_title`, `put_title`, `all_titles`).
+`fill_title_record_imdb_id` gives a title's record an IMDB id, in one write transaction: it writes a record holding the id alone where there is none, sets the id of a record that holds none or a blank one, and leaves a record holding another id or one that does not decode; it says whether the record holds the id afterwards (`fill_title_record_imdb_id_fills_an_empty_or_missing_record_only`, `titles::store_imdb_id`).
 `put_titles_if_absent` writes each of a list of records only while its title has none, all in one write transaction that checks each, and says how many it wrote; a title named twice gets its first record (`put_titles_if_absent_writes_only_the_missing_records`).
 The search page stores the stubs of one view with it, up to 400, so the view commits once.
 `prune_unnamed_titles` deletes, in one write transaction, every title record nothing names: no counting record holds the title, and no list entry, no left record, no leaving time and no fetch miss is for it.
@@ -259,4 +267,11 @@ The `episode_plans` table holds an `EpisodePlan` per show as JSON, keyed by the 
 `ensure_schema` creates it when the database is opened, with no schema bump.
 `put_episode_plan` writes a show's plan over the one it had, `remove_episode_plan` drops a show's plan and is `Ok` when there is none, and `keep_episode_plans` drops, in one transaction, the plan of every show not in the set it is given.
 `all_episode_plans` returns the plans as a map, and logs and skips a row that does not decode or whose key is not a TMDB id.
+The `numbering` table holds a `numbering::NumberingRow` per show as JSON, keyed by the show's TMDB id in decimal: the translation between the search's episode numbers and TMDB's (`renumber.md`).
+`ensure_schema` creates it when the database is opened, with no schema bump.
+`numberings()` gives the translations in force, by a show's TMDB id or IMDb id, from memory, so it never fails and waits for no read of the file.
+It returns a snapshot, which a later write does not change.
+The memory is filled when the database is opened; a table that cannot be read then stops start-up and leaves the file as it is.
+`put_numbering(show, row)` writes a row and replaces the snapshot once the write has committed, one write at a time, so the memory never holds what the file does not (`a_numbering_that_cannot_be_written_is_not_served`).
+`numbering_rows` reads every row, and logs and leaves out one that does not decode or whose key is no TMDB id, so its show is read again (`a_row_that_does_not_decode_is_absent`).
 `remove_user` also deletes the user's `watch_state` rows in the same transaction.

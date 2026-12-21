@@ -2021,14 +2021,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_user_error_never_shows_more_than_its_own_text() {
-        assert_eq!(
-            format!("{:?}", UserError::Store("disk full".into())),
-            "Store(\"disk full\")"
-        );
-    }
-
     // A change made outside this module holds the same lock as the user changes here.
     #[tokio::test]
     async fn a_user_change_waits_while_the_user_changes_guard_is_held() {

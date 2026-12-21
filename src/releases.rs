@@ -5,6 +5,7 @@
 use crate::config::QualityPrefs;
 use crate::corrections::Away;
 use crate::error::AppError;
+use crate::numbering::Numbering;
 use crate::release::{self, HardFilter, Holds, RawCandidate, ReleaseInfo, ScorePart};
 use crate::scraper::Scraper;
 use crate::store::AcquireRequest;
@@ -16,6 +17,9 @@ use std::collections::{HashMap, HashSet};
 pub(crate) struct Line {
     pub info: ReleaseInfo,
     pub holds: Holds,
+    /// The TMDB season it holds only part of, as its name gives it (`release::part_of`); `holds`
+    /// is then `Unknown`.
+    pub part_of: Option<u32>,
     /// How it scored, or the hard filter that dropped it.
     pub parts: Result<Vec<ScorePart>, HardFilter>,
     /// `release::score`; `None` for a line a hard filter dropped.
@@ -23,7 +27,14 @@ pub(crate) struct Line {
     /// Whether the search result shows a release of several films
     /// (`release::search_result_shows_a_set`).
     pub shows_a_set: bool,
+    /// Whether the resolution cap is the only hard filter that drops it
+    /// (`release::dropped_for_the_cap_alone`).
+    pub cap_alone: bool,
 }
+
+/// The most releases a pick may name as passed over (decision 14 of the releases plan): a search
+/// gives far fewer.
+pub(crate) const MOST_PASSED_OVER: usize = 200;
 
 /// What one search found.
 #[derive(Debug, Clone, Default)]
@@ -50,6 +61,16 @@ pub(crate) enum Mark {
     FailedCheck { reason: String, at: u64 },
     /// A correction moved one of its files away from what was searched.
     CorrectedAway,
+}
+
+/// How a line can be picked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pick {
+    /// As any release the list ranks.
+    Plain,
+    /// Above the resolution cap, which alone drops it: the copy is a stopgap the upgrade engine
+    /// replaces once a release within the cap turns up (rules 17 and 20 of the numbering design).
+    OverTheCap,
 }
 
 /// Why a line cannot be picked.
@@ -80,11 +101,14 @@ pub(crate) struct Facts<'a> {
 /// languages, as `acquire` resolves it before it ranks. Nothing is left out for the blacklist, a
 /// correction or a turned-away row: [`marks`] shows those. A show request that names no episode
 /// is refused with [`AppError::NoEpisode`] and searches nothing: the search would answer for the
-/// first episode, and every line would read as a film.
+/// first episode, and every line would read as a film. `req` names the episode by TMDB's number;
+/// `scraper` asks for it by the search's (`scraper::NumberedScraper`), and `numbering`, the show's
+/// translation in force, says what each name holds at TMDB.
 pub(crate) async fn search(
     scraper: &dyn Scraper,
     prefs: &QualityPrefs,
     req: &AcquireRequest,
+    numbering: Option<&Numbering>,
 ) -> Result<ReleaseList, AppError> {
     if crate::acquire::requests_no_episode(req) {
         return Err(AppError::NoEpisode);
@@ -106,7 +130,7 @@ pub(crate) async fn search(
         if !seen.insert(hash.clone()) {
             continue;
         }
-        let line = line(c, &prefs, searched);
+        let line = line(c, &prefs, searched, numbering);
         if line.score.is_some() {
             infos.push(line.info.clone());
             scored.insert(hash, line);
@@ -247,13 +271,18 @@ pub(crate) fn dmms_choice(
         .or_else(|| eligible.first().copied())
 }
 
-/// Whether `line`, with its `marks`, can be picked: not when a hard filter dropped it, it holds
-/// several seasons, a correction moved it away, or it is turned away. A release that failed one of
-/// DMM's checks can be (rule 8).
-pub(crate) fn pickable(line: &Line, marks: &[Mark]) -> Result<(), Unpickable> {
-    if line.parts.is_err() || line.score.is_none() {
+/// Whether `line`, with its `marks`, can be picked, and how: not when a hard filter other than the
+/// resolution cap dropped it, it holds several seasons, a correction moved it away, or it is turned
+/// away. A line the cap alone drops is picked [`Pick::OverTheCap`] (rule 17 of the numbering
+/// design). A release that failed one of DMM's checks can be (rule 8).
+pub(crate) fn pickable(line: &Line, marks: &[Mark]) -> Result<Pick, Unpickable> {
+    let pick = if line.parts.is_ok() && line.score.is_some() {
+        Pick::Plain
+    } else if line.cap_alone {
+        Pick::OverTheCap
+    } else {
         return Err(Unpickable::Filtered);
-    }
+    };
     if matches!(line.holds, Holds::Seasons(..)) {
         return Err(Unpickable::SeveralSeasons);
     }
@@ -266,34 +295,42 @@ pub(crate) fn pickable(line: &Line, marks: &[Mark]) -> Result<(), Unpickable> {
     {
         return Err(Unpickable::TurnedAway);
     }
-    Ok(())
+    Ok(pick)
 }
 
-/// The hashes ranked above `hash` in `list`, lowercased, best first: the releases a pick of it
-/// passes over (rule 10). None when `list.ranked` does not hold it.
+/// The releases a pick of `hash` passes over (rule 10), lowercased, best first: the hashes ranked
+/// above it in `list`, or, for a release `list.ranked` does not hold (one above the cap), every
+/// hash it ranks (rule 20 of the numbering design), cut to the [`MOST_PASSED_OVER`] the pick form
+/// takes.
 pub(crate) fn passed_over(list: &ReleaseList, hash: &str) -> Vec<String> {
-    let Some(at) = list
+    let at = list
         .ranked
         .iter()
         .position(|line| line.info.info_hash.eq_ignore_ascii_case(hash))
-    else {
-        return Vec::new();
-    };
+        .unwrap_or(list.ranked.len());
     list.ranked[..at]
         .iter()
+        .take(MOST_PASSED_OVER)
         .map(|line| line.info.info_hash.to_ascii_lowercase())
         .collect()
 }
 
 /// The line of the search result `c`, scored under `prefs`, for the episode `searched` (none for a
-/// film).
-fn line(c: &RawCandidate, prefs: &QualityPrefs, searched: Option<(u32, u32)>) -> Line {
+/// film) of a show translated by `numbering`.
+fn line(
+    c: &RawCandidate,
+    prefs: &QualityPrefs,
+    searched: Option<(u32, u32)>,
+    numbering: Option<&Numbering>,
+) -> Line {
     let info = release::parse(c);
     Line {
-        holds: release::holds_of(c, searched),
+        holds: release::holds_of(c, searched, numbering),
+        part_of: release::part_of(c, searched, numbering),
         parts: release::score_parts(&info, prefs),
         score: release::score(&info, prefs),
         shows_a_set: release::search_result_shows_a_set(c),
+        cap_alone: release::dropped_for_the_cap_alone(&info, prefs),
         info,
     }
 }
@@ -383,7 +420,7 @@ mod tests {
     #[tokio::test]
     async fn the_list_is_ranked_as_rank_ranks_and_the_filtered_come_last() {
         let req = film();
-        let list = search(&mock(five()), &prefs(), &req).await.unwrap();
+        let list = search(&mock(five()), &prefs(), &req, None).await.unwrap();
         let resolved = prefs().with_resolved_audio(Some("en"), &[]);
         let expected: Vec<String> =
             release::rank(five().iter().map(release::parse).collect(), &resolved)
@@ -414,7 +451,9 @@ mod tests {
             cand("ABCD", "First.1080p.BluRay.x265\n👤 5 💾 4 GB"),
             cand("abcd", "Second.720p.WEB.x264\n👤 9 💾 2 GB"),
         ];
-        let list = search(&mock(results), &prefs(), &film()).await.unwrap();
+        let list = search(&mock(results), &prefs(), &film(), None)
+            .await
+            .unwrap();
         assert_eq!(list.ranked.len() + list.filtered.len(), 1);
         assert_eq!(list.ranked[0].info.name, "First.1080p.BluRay.x265");
     }
@@ -462,13 +501,13 @@ mod tests {
             ..Default::default()
         };
         let req = request(MediaKind::Series, Some((1, 2)));
-        search(&scraper, &prefs(), &req).await.unwrap();
+        search(&scraper, &prefs(), &req, None).await.unwrap();
         assert_eq!(
             scraper.finds(),
             vec![("tt0000009".to_string(), MediaKind::Series, Some(1), Some(2))]
         );
         let scraper = Recording::default();
-        search(&scraper, &prefs(), &film()).await.unwrap();
+        search(&scraper, &prefs(), &film(), None).await.unwrap();
         assert_eq!(
             scraper.finds(),
             vec![("tt0000009".to_string(), MediaKind::Movie, None, None)]
@@ -487,7 +526,7 @@ mod tests {
                 episode,
                 ..request(MediaKind::Series, None)
             };
-            let answer = search(&scraper, &prefs(), &req).await;
+            let answer = search(&scraper, &prefs(), &req, None).await;
             assert!(
                 matches!(answer, Err(AppError::NoEpisode)),
                 "{season:?} {episode:?}: {answer:?}"
@@ -498,9 +537,32 @@ mod tests {
 
     fn line_of(hash: &str, desc: &str, req: &AcquireRequest) -> Line {
         let searched = req.season.zip(req.episode);
-        line(&cand(hash, desc), &prefs(), searched)
+        line(&cand(hash, desc), &prefs(), searched, None)
     }
 
+    /// The search's seasons 3 and 4 are Money Heist's TMDB season 2. A pack of both is that
+    /// season, so DMM may choose it and an admin may pick it; a pack of one is part of it.
+    #[tokio::test]
+    async fn a_translated_show_lists_what_each_release_holds_at_tmdb() {
+        let results = vec![
+            cand("aaaa", "Show.S03-S04.1080p.BluRay.x265\n👤 5 💾 4 GB"),
+            cand("bbbb", "Show.S03.720p.BluRay.x265\n👤 5 💾 4 GB"),
+        ];
+        let req = request(MediaKind::Series, Some((2, 1)));
+        let numbering = crate::numbering::fixtures::money_heist();
+        let list = search(&mock(results), &prefs(), &req, Some(&numbering))
+            .await
+            .unwrap();
+        let held: Vec<_> = list.ranked.iter().map(|l| (l.holds, l.part_of)).collect();
+        assert_eq!(held, [(Holds::Season(2), None), (Holds::Unknown, Some(2))]);
+        let nothing = Held::default();
+        assert_eq!(dmms_choice(&list, &req, &nothing.facts()), Some(0));
+        for line in &list.ranked {
+            assert_eq!(pickable(line, &[]), Ok(Pick::Plain));
+        }
+    }
+
+    #[derive(Default)]
     struct Held {
         held: HashSet<String>,
         picked: HashSet<String>,
@@ -680,9 +742,9 @@ mod tests {
             Err(Unpickable::TurnedAway)
         );
         // Rule 8: a release that failed a check can be picked.
-        assert_eq!(check(line_of("dddd", PLAIN, &film), &film), Ok(()));
-        assert_eq!(check(line_of("aaaa", PLAIN, &film), &film), Ok(()));
-        assert_eq!(check(line_of("bbbb", PLAIN, &film), &film), Ok(()));
+        assert_eq!(check(line_of("dddd", PLAIN, &film), &film), Ok(Pick::Plain));
+        assert_eq!(check(line_of("aaaa", PLAIN, &film), &film), Ok(Pick::Plain));
+        assert_eq!(check(line_of("bbbb", PLAIN, &film), &film), Ok(Pick::Plain));
     }
 
     #[test]
@@ -696,6 +758,85 @@ mod tests {
         assert_eq!(passed_over(&list, "CCCC"), vec!["aaaa", "bbbb"]);
         assert_eq!(passed_over(&list, "bbbb"), vec!["aaaa"]);
         assert!(passed_over(&list, "aaaa").is_empty());
-        assert!(passed_over(&list, "none").is_empty());
+    }
+
+    /// Rule 17 of the numbering design: only a line the cap alone drops can be picked anyway. A
+    /// camera recording, a release neither ready nor shared, one of several seasons, and one turned
+    /// away or corrected away are refused, above the cap as within it.
+    #[test]
+    fn only_the_cap_makes_a_release_pickable_anyway() {
+        let held = held();
+        let facts = held.facts();
+        let film = film();
+        let ep = request(MediaKind::Series, Some((1, 2)));
+        let check = |line: &Line, req: &AcquireRequest| {
+            let marks = marks(line, req, &facts, false);
+            pickable(line, &marks)
+        };
+        const UHD: &str = "Film.2021.2160p.BluRay.x265\n👤 50 💾 30 GB\nRD+";
+        let uhd = line_of("hhhh", UHD, &film);
+        assert_eq!(uhd.parts, Err(HardFilter::AboveMaxResolution(2160)));
+        assert!(uhd.cap_alone);
+        assert_eq!(check(&uhd, &film), Ok(Pick::OverTheCap));
+        assert_eq!(
+            check(&line_of("hhhh", PLAIN, &film), &film),
+            Ok(Pick::Plain)
+        );
+
+        let cam = line_of("zzzz", "Film.2021.2160p.HDCAM.x264\n👤 20", &film);
+        assert!(!cam.cap_alone);
+        assert_eq!(check(&cam, &film), Err(Unpickable::Filtered));
+        let dead = line_of("yyyy", "Film.2021.2160p.BluRay.x265\n👤 0 💾 30 GB", &film);
+        assert_eq!(
+            dead.parts,
+            Err(HardFilter::AboveMaxResolution(2160)),
+            "the cap is the first filter it fails"
+        );
+        assert!(!dead.cap_alone);
+        assert_eq!(check(&dead, &film), Err(Unpickable::Filtered));
+        let many = line_of("many", "Show.S01-S04.2160p.BluRay.x265\n👤 20", &ep);
+        assert!(many.cap_alone);
+        assert_eq!(check(&many, &ep), Err(Unpickable::SeveralSeasons));
+        assert_eq!(
+            check(&line_of("eeee", UHD, &film), &film),
+            Err(Unpickable::CorrectedAway)
+        );
+        assert_eq!(
+            check(&line_of("cccc", UHD, &film), &film),
+            Err(Unpickable::TurnedAway)
+        );
+        // Rule 8 holds above the cap too: a release that failed a check can be picked.
+        assert_eq!(
+            check(&line_of("dddd", UHD, &film), &film),
+            Ok(Pick::OverTheCap)
+        );
+    }
+
+    /// A pick above the cap passes over every release the list ranks, best first: each is within
+    /// the cap, so the stopgap is never replaced by one of them (rule 20 of the numbering design).
+    /// The list is cut to what the pick form takes.
+    #[test]
+    fn a_pick_above_the_cap_passes_over_every_ranked_release() {
+        let film = film();
+        let mut list = list_of(vec![
+            line_of("AAAA", PLAIN, &film),
+            line_of("bbbb", PLAIN, &film),
+        ]);
+        list.filtered = vec![line_of(
+            "uhd1",
+            "Film.2021.2160p.BluRay.x265\n👤 50 💾 30 GB\nRD+",
+            &film,
+        )];
+        assert_eq!(passed_over(&list, "UHD1"), vec!["aaaa", "bbbb"]);
+        assert_eq!(passed_over(&list, "none"), vec!["aaaa", "bbbb"]);
+
+        let many = list_of(
+            (0..MOST_PASSED_OVER + 50)
+                .map(|i| line_of(&format!("{i:040x}"), PLAIN, &film))
+                .collect(),
+        );
+        let passed = passed_over(&many, "uhd1");
+        assert_eq!(passed.len(), MOST_PASSED_OVER);
+        assert_eq!(passed[0], format!("{:040x}", 0));
     }
 }

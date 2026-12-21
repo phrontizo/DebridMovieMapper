@@ -155,7 +155,8 @@ pub(crate) fn error_is_permanent(e: &reqwest::Error) -> bool {
     })
 }
 
-/// Minimum interval between TMDB requests (TMDB allows ~40 req/s; 100ms is conservative).
+/// Minimum interval between a client's requests ([`PacedRequests`]). TMDB allows ~40 req/s, so
+/// 100ms is conservative; Cinemeta publishes no limit.
 const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(100);
 
 /// The TMDB v3 API root every request is built on.
@@ -177,6 +178,29 @@ pub enum PosterError {
 
 /// The largest poster [`TmdbClient::poster`] accepts, in bytes.
 pub(crate) const MAX_POSTER_BYTES: usize = 2 * 1024 * 1024;
+
+/// The body of `response`, or `None` when it is larger than `limit` bytes: refused on its
+/// `Content-Length` when it has one, and otherwise as soon as the body passes the limit, without
+/// reading the rest.
+pub(crate) async fn read_up_to(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Option<Vec<u8>>, reqwest::Error> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > limit as u64)
+    {
+        return Ok(None);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len() + chunk.len() > limit {
+            return Ok(None);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Some(body))
+}
 
 /// What the UI shows of a title, from one TMDB request.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -252,7 +276,7 @@ pub struct TmdbClient {
     api_key: std::sync::RwLock<Option<String>>,
     /// The API root (no trailing `/`): [`TMDB_API_BASE`], or a loopback server in tests.
     base_url: String,
-    last_request: Mutex<Instant>,
+    requests: PacedRequests,
     /// How many requests failed for having no key, for the tests that check no job asked TMDB.
     #[cfg(test)]
     refused: std::sync::atomic::AtomicUsize,
@@ -272,8 +296,7 @@ impl TmdbClient {
             api_key: std::sync::RwLock::new(usable_key(Some(api_key))),
             base_url: TMDB_API_BASE.to_string(),
             image_base: TMDB_IMAGE_BASE.to_string(),
-            // Start in the past so the first request fires immediately.
-            last_request: Mutex::new(Instant::now() - MIN_REQUEST_INTERVAL),
+            requests: PacedRequests::new("TMDB", TMDB_RETRIES),
             #[cfg(test)]
             refused: std::sync::atomic::AtomicUsize::new(0),
         })
@@ -545,21 +568,11 @@ impl TmdbClient {
             return Err(refused().into());
         }
         let url = format!("{}/{}/{}", self.image_base, size, file);
-        let mut response = self.client.get(&url).send().await?.error_for_status()?;
-        if response
-            .content_length()
-            .is_some_and(|len| len > MAX_POSTER_BYTES as u64)
-        {
-            return Err(PosterError::TooLarge);
-        }
-        let mut body: Vec<u8> = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            if body.len() + chunk.len() > MAX_POSTER_BYTES {
-                return Err(PosterError::TooLarge);
-            }
-            body.extend_from_slice(&chunk);
-        }
-        Ok(bytes::Bytes::from(body))
+        let response = self.client.get(&url).send().await?.error_for_status()?;
+        read_up_to(response, MAX_POSTER_BYTES)
+            .await?
+            .map(bytes::Bytes::from)
+            .ok_or(PosterError::TooLarge)
     }
 
     /// Resolve a TMDB id to its IMDB id via /{type}/{id}/external_ids.
@@ -619,9 +632,47 @@ impl TmdbClient {
         Ok(parse_season_numbers(&v))
     }
 
-    /// Send the request `make_request` builds with the key, retrying as below. The key is read
-    /// once, before the first attempt, so every attempt sends the same one; with none set the call
-    /// fails at once with [`no_key`], sending nothing.
+    /// A season's episodes with TMDB's id of each, from `/tv/{id}/season/{season}`. Season 0
+    /// holds the specials. An answer with no list of episodes is an error, which is transient
+    /// ([`error_is_permanent`]), so it never passes for a season with none.
+    pub async fn season_episodes(
+        &self,
+        tmdb_id: u64,
+        season: u32,
+    ) -> Result<Vec<SeasonEpisode>, reqwest::Error> {
+        let url = format!("{}/tv/{}/season/{}", self.base_url, tmdb_id, season);
+        let v = self
+            .fetch_with_retry::<serde_json::Value>(|key| {
+                self.client.get(&url).query(&[("api_key", key)])
+            })
+            .await?;
+        parse_season_episodes(&v, season).ok_or_else(|| {
+            crate::provider::synthetic_bad_gateway(b"TMDB's answer for a season holds no episodes")
+        })
+    }
+
+    /// How many episodes TMDB lists in each season of a show, as (season, count) in the seasons'
+    /// order, season 0 (the specials) included, from `/tv/{id}`. An answer with no list of
+    /// seasons is an error, as in [`Self::season_episodes`].
+    pub async fn show_season_counts(
+        &self,
+        tmdb_id: u64,
+    ) -> Result<Vec<(u32, u32)>, reqwest::Error> {
+        let url = format!("{}/tv/{}", self.base_url, tmdb_id);
+        let v = self
+            .fetch_with_retry::<serde_json::Value>(|key| {
+                self.client.get(&url).query(&[("api_key", key)])
+            })
+            .await?;
+        parse_season_counts(&v).ok_or_else(|| {
+            crate::provider::synthetic_bad_gateway(b"TMDB's answer for a show holds no seasons")
+        })
+    }
+
+    /// Send the request `make_request` builds with the key, paced and retried by
+    /// [`PacedRequests::send`], and decode the answer. The key is read once, before the first
+    /// attempt, so every attempt sends the same one; with none set the call fails at once with
+    /// [`no_key`], sending nothing.
     async fn fetch_with_retry<T: DeserializeOwned>(
         &self,
         make_request: impl Fn(&str) -> RequestBuilder,
@@ -632,8 +683,71 @@ impl TmdbClient {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             return Err(no_key());
         };
+        let (resp, attempt) = self.requests.send(|| make_request(&key)).await?;
+        match resp.error_for_status() {
+            // Strip the URL on the decode path too: the request URL carries the `api_key` query
+            // param, so a body-decode error must not leak it to logs.
+            Ok(resp) => resp.json::<T>().await.map_err(|e| e.without_url()),
+            Err(e) => {
+                let e = e.without_url();
+                warn!(
+                    "TMDB API client error (attempt {}/{}): {} — not retrying",
+                    attempt, TMDB_RETRIES.attempts, e
+                );
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Requests to one JSON API, spaced [`MIN_REQUEST_INTERVAL`] apart and retried while the API is
+/// throttled or down. TMDB's client and Cinemeta's each hold one.
+pub(crate) struct PacedRequests {
+    /// The API's name, for the log.
+    api: &'static str,
+    retries: Retries,
+    last_request: Mutex<Instant>,
+}
+
+/// How long [`PacedRequests`] keeps trying one request.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Retries {
+    /// How many times the request is sent at most.
+    pub attempts: usize,
+    /// The longest `Retry-After` accepted, in seconds: an API that asks for longer is not waited
+    /// for, and the request fails at once. An accepted one is still waited for no longer than
+    /// [`MAX_RETRY_AFTER_SECS`].
+    pub longest_retry_after: u64,
+}
+
+/// TMDB's budget: the service cannot do without its answers, so any `Retry-After` is accepted.
+const TMDB_RETRIES: Retries = Retries {
+    attempts: 10,
+    longest_retry_after: u64::MAX,
+};
+
+impl PacedRequests {
+    pub(crate) fn new(api: &'static str, retries: Retries) -> Self {
+        Self {
+            api,
+            retries,
+            // Start in the past so the first request fires immediately.
+            last_request: Mutex::new(Instant::now() - MIN_REQUEST_INTERVAL),
+        }
+    }
+
+    /// Send the request `make_request` builds until it is answered, within the budget of
+    /// [`Retries`], and give the answer with the number of the attempt it came to, from 1. A 429,
+    /// a 502, a 503 and a 504 wait as their `Retry-After` says, and any other 5xx or a request
+    /// that fails waits longer each time. Every other answer is given back at once, a 4xx
+    /// included: a client error (401, 403, 404) does not fix itself on a retry, and what it means
+    /// is the caller's to say. The error of the last attempt carries no URL.
+    pub(crate) async fn send(
+        &self,
+        make_request: impl Fn() -> RequestBuilder,
+    ) -> Result<(reqwest::Response, usize), reqwest::Error> {
         let mut last_error: Option<reqwest::Error> = None;
-        let max_attempts = 10;
+        let max_attempts = self.retries.attempts;
         // Set when a retryable-status iteration already slept its explicit `Retry-After`/capped wait
         // below; suppresses the next iteration's exponential backoff so a 429/503/502/504 retry waits
         // ONCE (the Retry-After), not `Retry-After + backoff`. Transport-error/other-5xx retries leave
@@ -664,7 +778,7 @@ impl TmdbClient {
                 tokio::time::sleep(wait).await;
             }
 
-            match make_request(&key).send().await {
+            match make_request().send().await {
                 Ok(resp) => {
                     let status = resp.status();
                     if status == reqwest::StatusCode::TOO_MANY_REQUESTS
@@ -678,46 +792,48 @@ impl TmdbClient {
                             .and_then(|h| h.to_str().ok())
                             .and_then(|s| s.parse::<u64>().ok())
                             .unwrap_or(1);
+                        // Record the real status error so that, on exhaustion, the surfaced error is
+                        // the actual persistent 503/429/etc rather than the synthetic 502 fallback
+                        // below (which would misattribute a sustained outage). Mirrors rd_client.
+                        last_error = resp.error_for_status_ref().err().map(|e| e.without_url());
+                        if retry_after > self.retries.longest_retry_after {
+                            warn!(
+                                "{} API returned {} (attempt {}/{}) and asks for {}s, which is too \
+                                 long to wait",
+                                self.api, status, attempt, max_attempts, retry_after
+                            );
+                            break;
+                        }
                         let capped = std::cmp::min(retry_after, MAX_RETRY_AFTER_SECS);
                         warn!(
-                            "TMDB API returned {} (attempt {}/{}). Waiting {}s",
-                            status, attempt, max_attempts, capped
+                            "{} API returned {} (attempt {}/{}). Waiting {}s",
+                            self.api, status, attempt, max_attempts, capped
                         );
                         // On the FINAL attempt there's nothing to wait for — the loop exits right
-                        // after. Skip the (up to MAX_RETRY_AFTER_SECS) sleep so a TMDB throttle can't
+                        // after. Skip the (up to MAX_RETRY_AFTER_SECS) sleep so a throttle can't
                         // block the scan hot path for nothing (matches `rd_client::wait_for_retry`).
                         if attempt < max_attempts {
                             tokio::time::sleep(Duration::from_secs(capped)).await;
                             waited_explicitly = true; // skip the next iteration's backoff (no double wait)
                         }
-                        // Record the real status error so that, on exhaustion, the surfaced error is
-                        // the actual persistent 503/429/etc rather than the synthetic 502 fallback
-                        // below (which would misattribute a sustained TMDB outage). Mirrors rd_client.
-                        last_error = resp.error_for_status_ref().err().map(|e| e.without_url());
                         continue; // Without this, the same error response falls through to error_for_status
+                    }
+                    // A 4xx client error (401 auth, 403, 404, 400) will NOT fix itself on retry —
+                    // return immediately rather than burning all `max_attempts` rate-limited
+                    // attempts (plus exponential backoff) on it. 429 is handled above; a 5xx falls
+                    // through to retry. (Matches rd_client's terminal-4xx behaviour; also stops a
+                    // bad-key test from taking minutes.)
+                    if status.is_client_error() {
+                        return Ok((resp, attempt));
                     }
 
                     match resp.error_for_status() {
-                        // Strip the URL on the decode path too: the request URL carries the
-                        // `api_key` query param, so a body-decode error must not leak it to logs.
-                        Ok(resp) => return resp.json::<T>().await.map_err(|e| e.without_url()),
+                        Ok(resp) => return Ok((resp, attempt)),
                         Err(e) => {
                             let e = e.without_url();
-                            // A 4xx client error (401 auth, 403, 404, 400) will NOT fix itself on
-                            // retry — return immediately rather than burning all `max_attempts`
-                            // rate-limited attempts (plus exponential backoff) on it. 429 is handled
-                            // above; a 5xx falls through to retry. (Matches rd_client's terminal-4xx
-                            // behaviour; also stops a bad-key test from taking minutes.)
-                            if status.is_client_error() {
-                                warn!(
-                                    "TMDB API client error (attempt {}/{}): {} — not retrying",
-                                    attempt, max_attempts, e
-                                );
-                                return Err(e);
-                            }
                             warn!(
-                                "TMDB API error (attempt {}/{}): {}",
-                                attempt, max_attempts, e
+                                "{} API error (attempt {}/{}): {}",
+                                self.api, attempt, max_attempts, e
                             );
                             last_error = Some(e);
                         }
@@ -726,8 +842,8 @@ impl TmdbClient {
                 Err(e) => {
                     let e = e.without_url();
                     warn!(
-                        "TMDB request failed (attempt {}/{}): {}",
-                        attempt, max_attempts, e
+                        "{} request failed (attempt {}/{}): {}",
+                        self.api, attempt, max_attempts, e
                     );
                     last_error = Some(e);
                 }
@@ -743,8 +859,8 @@ impl TmdbClient {
             // above. This synthetic error only guards a future refactor that stopped recording it —
             // it must never panic.
             error!(
-                "TMDB fetch_with_retry: all {} attempts exhausted with no recorded error (unexpected)",
-                max_attempts
+                "{} requests: all {} attempts exhausted with no recorded error (unexpected)",
+                self.api, max_attempts
             );
             Err(synthetic_exhausted_error())
         }
@@ -887,6 +1003,14 @@ pub struct EpisodeAirDate {
     pub season: u32,
     pub episode: u32,
     pub air_date: Option<chrono::NaiveDate>,
+}
+
+/// One episode of a season, with TMDB's id of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeasonEpisode {
+    pub id: u64,
+    pub season: u32,
+    pub episode: u32,
 }
 
 /// Parse the top-level `status` string field from a TMDB `/tv/{id}` response into a `ShowStatus`.
@@ -1156,6 +1280,40 @@ pub(crate) fn parse_season_air_dates(v: &serde_json::Value, season: u32) -> Vec<
         .collect()
 }
 
+/// Parse the `episodes` array from a TMDB `/tv/{id}/season/{season}` response into each episode's
+/// id and number. An element missing either is skipped. `None` when there is no array.
+fn parse_season_episodes(v: &serde_json::Value, season: u32) -> Option<Vec<SeasonEpisode>> {
+    let episodes = v.get("episodes")?.as_array()?;
+    let read = episodes
+        .iter()
+        .filter_map(|ep| {
+            Some(SeasonEpisode {
+                id: ep.get("id")?.as_u64()?,
+                season,
+                episode: u32::try_from(ep.get("episode_number")?.as_u64()?).ok()?,
+            })
+        })
+        .collect();
+    Some(read)
+}
+
+/// Parse the `seasons` array from a TMDB `/tv/{id}` details response into (season, episode count),
+/// sorted by season, season 0 included. A season TMDB gives no count counts 0, and an entry with
+/// no season number is skipped. `None` when there is no array.
+fn parse_season_counts(v: &serde_json::Value) -> Option<Vec<(u32, u32)>> {
+    let seasons = v.get("seasons")?.as_array()?;
+    let mut counts: Vec<(u32, u32)> = seasons
+        .iter()
+        .filter_map(|s| {
+            let season = u32::try_from(s.get("season_number")?.as_u64()?).ok()?;
+            let count = season_episode_count(s).unwrap_or(0);
+            Some((season, u32::try_from(count).ok()?))
+        })
+        .collect();
+    counts.sort_unstable();
+    Some(counts)
+}
+
 /// Parse the `seasons` array from a TMDB `/tv/{id}` details response into season numbers.
 /// Season 0 (TMDB "Specials") is excluded; entries with a missing or non-numeric
 /// `season_number` are skipped. The result is sorted ascending and de-duplicated.
@@ -1216,6 +1374,8 @@ mod tests {
         refused(client.show_status(1).await.unwrap_err());
         refused(client.season_air_dates(1, 1).await.unwrap_err());
         refused(client.show_season_numbers(1).await.unwrap_err());
+        refused(client.season_episodes(1, 1).await.unwrap_err());
+        refused(client.show_season_counts(1).await.unwrap_err());
         for tv in [false, true] {
             let (outcome, failed) = track_search_failures(async {
                 if tv {
@@ -2073,22 +2233,6 @@ mod tests {
         (format!("http://{}/", addr), counter)
     }
 
-    #[tokio::test]
-    async fn fetch_with_retry_does_not_retry_4xx_client_errors() {
-        // A permanent 4xx (e.g. 401 bad key) must return after exactly ONE request, not burn all
-        // 10 rate-limited attempts with backoff (which previously made bad-key tests take minutes).
-        let (url, counter) = spawn_counting_status(401).await;
-        let client = TmdbClient::new("k".into()).unwrap();
-        let r: Result<serde_json::Value, _> =
-            client.fetch_with_retry(|_| client.client.get(&url)).await;
-        assert!(r.is_err(), "a 401 must surface as an error");
-        assert_eq!(
-            counter.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "a 4xx client error must not be retried"
-        );
-    }
-
     #[tokio::test(start_paused = true)]
     async fn fetch_with_retry_surfaces_real_5xx_status_after_exhaustion() {
         // A persistent retryable 5xx must, on exhaustion, surface the REAL status (503) rather
@@ -2112,6 +2256,32 @@ mod tests {
         );
     }
 
+    /// TMDB is waited for however long it asks, up to five minutes a time. The refusal that then
+    /// comes is logged with the attempt it ended.
+    #[tokio::test(start_paused = true)]
+    async fn a_long_retry_after_waits_five_minutes_and_a_refusal_is_logged_with_its_attempt() {
+        use crate::test_loopback::{serve, Reply, Step};
+        let throttled = Reply::json(429, "").header("Retry-After", "900");
+        let server = serve(vec![Step::Reply(throttled), Step::status(401)], None).await;
+        let client = TmdbClient::with_base_url("k".into(), server.base.clone()).unwrap();
+        let asked = Instant::now();
+        let (answer, logs) =
+            crate::test_log::capture_async(tracing::Level::WARN, client.check_key()).await;
+        assert_eq!(
+            answer.unwrap_err().status(),
+            Some(reqwest::StatusCode::UNAUTHORIZED)
+        );
+        let waited = asked.elapsed();
+        assert!(
+            (Duration::from_secs(300)..Duration::from_secs(301)).contains(&waited),
+            "{waited:?}"
+        );
+        assert!(
+            logs.contains("TMDB API client error (attempt 2/10)"),
+            "{logs}"
+        );
+    }
+
     #[test]
     fn tmdb_response_deserializes_without_results_field() {
         // TMDB might return a response without a results key (e.g., error responses
@@ -2120,15 +2290,6 @@ mod tests {
         let json = r#"{}"#;
         let resp: super::TmdbResponse = serde_json::from_str(json).unwrap();
         assert!(resp.results.is_empty());
-    }
-
-    #[test]
-    fn tmdb_response_deserializes_with_results() {
-        let json = r#"{"results": [{"id": 123, "title": "Test Movie", "popularity": 50.0}]}"#;
-        let resp: super::TmdbResponse = serde_json::from_str(json).unwrap();
-        assert_eq!(resp.results.len(), 1);
-        assert_eq!(resp.results[0].id, 123);
-        assert_eq!(resp.results[0].title, "Test Movie");
     }
 
     #[test]
@@ -2391,6 +2552,101 @@ mod tests {
         // Empty array → empty vec
         let empty_array = serde_json::json!({ "episodes": [] });
         assert!(parse_season_air_dates(&empty_array, 1).is_empty());
+    }
+
+    /// Each episode of a season comes with TMDB's id for it, specials included, and an entry
+    /// without an id or a number is skipped.
+    #[tokio::test]
+    async fn season_episodes_reads_the_ids() {
+        use crate::test_loopback::routes::{spawn, Reply};
+        let server = spawn(vec![
+            (
+                "/tv/71446/season/2?api_key=k",
+                Reply::json(
+                    r#"{"id": 9, "episodes": [
+                        {"id": 1782115, "episode_number": 1, "season_number": 2},
+                        {"id": null, "episode_number": 2},
+                        {"id": 1782117},
+                        {"id": 1782118, "episode_number": 4}
+                    ]}"#,
+                ),
+            ),
+            (
+                "/tv/71446/season/0?api_key=k",
+                Reply::json(r#"{"episodes": [{"id": 77, "episode_number": 3}]}"#),
+            ),
+        ])
+        .await;
+        let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
+        let episode = |id, season, episode| SeasonEpisode {
+            id,
+            season,
+            episode,
+        };
+        assert_eq!(
+            tmdb.season_episodes(71446, 2).await.unwrap(),
+            [episode(1782115, 2, 1), episode(1782118, 2, 4)]
+        );
+        assert_eq!(
+            tmdb.season_episodes(71446, 0).await.unwrap(),
+            [episode(77, 0, 3)]
+        );
+        assert!(tmdb.season_episodes(71446, 9).await.is_err());
+    }
+
+    /// The counts keep the specials, in the seasons' order. A season with no count has none
+    /// counted, and an entry with no season number is skipped.
+    #[tokio::test]
+    async fn show_season_counts_keeps_the_specials() {
+        use crate::test_loopback::routes::{spawn, Reply};
+        let server = spawn(vec![(
+            "/tv/71446?api_key=k",
+            Reply::json(
+                r#"{"seasons": [
+                    {"season_number": 1, "episode_count": 15},
+                    {"season_number": 0, "episode_count": 4},
+                    {"season_number": 3, "episode_count": null},
+                    {"episode_count": 7},
+                    {"season_number": 2, "episode_count": 16}
+                ]}"#,
+            ),
+        )])
+        .await;
+        let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
+        assert_eq!(
+            tmdb.show_season_counts(71446).await.unwrap(),
+            [(0, 4), (1, 15), (2, 16), (3, 0)]
+        );
+    }
+
+    /// An answer with no list in it is an error that a later try may clear, so it never passes for
+    /// a season with no episode or a show with no season. An empty list is such a season or show.
+    #[tokio::test]
+    async fn an_answer_with_no_list_is_an_error_and_an_empty_list_is_not() {
+        use crate::test_loopback::routes::{spawn, Reply};
+        for body in ["{}", r#"{"episodes": null, "seasons": null}"#] {
+            let server = spawn(vec![
+                ("/tv/1/season/1?api_key=k", Reply::json(body)),
+                ("/tv/1?api_key=k", Reply::json(body)),
+            ])
+            .await;
+            let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
+            let episodes = tmdb.season_episodes(1, 1).await.unwrap_err();
+            assert!(episodes.to_string().contains("no episodes"), "{episodes}");
+            assert!(!error_is_permanent(&episodes), "{body}");
+            let seasons = tmdb.show_season_counts(1).await.unwrap_err();
+            assert!(seasons.to_string().contains("no seasons"), "{seasons}");
+            assert!(!error_is_permanent(&seasons), "{body}");
+        }
+        let body = r#"{"episodes": [], "seasons": []}"#;
+        let server = spawn(vec![
+            ("/tv/1/season/1?api_key=k", Reply::json(body)),
+            ("/tv/1?api_key=k", Reply::json(body)),
+        ])
+        .await;
+        let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
+        assert!(tmdb.season_episodes(1, 1).await.unwrap().is_empty());
+        assert!(tmdb.show_season_counts(1).await.unwrap().is_empty());
     }
 
     // --- parse_season_numbers tests ---

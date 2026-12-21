@@ -2,7 +2,19 @@
 mod common;
 
 use debridmoviemapper::provider::ProviderKind;
-use debridmoviemapper::scraper::{build_http_client, MediaKind, Scraper, TorrentioScraper};
+use debridmoviemapper::scraper::{
+    build_http_client, search_base_url, MediaKind, Scraper, TorrentioScraper,
+};
+
+/// The search address the service would use: `SCRAPER_ADDON_URL` when it is set, else Torrentio
+/// for `kind` and `token`.
+fn base_url(kind: ProviderKind, token: &str) -> String {
+    search_base_url(
+        common::token("SCRAPER_ADDON_URL").as_deref(),
+        Some((kind, token)),
+    )
+    .expect("a provider is set")
+}
 
 /// A single provider token (RD preferred), trimmed as `provider::choose_provider` trims it, for
 /// tests that only need to template the Torrentio URL. Unlike `choose_provider`, this works even
@@ -25,7 +37,7 @@ async fn scraper_live_returns_parseable_streams() {
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .unwrap();
-    let scraper = TorrentioScraper::new(common::token("SCRAPER_ADDON_URL"), kind, &token, http);
+    let scraper = TorrentioScraper::from_base_url(base_url(kind, &token), http);
     // Sintel (Creative Commons): tt1727587
     let cands = scraper
         .find("tt1727587", MediaKind::Movie, None, None)
@@ -90,9 +102,10 @@ async fn scraper_live_through_http_proxy() {
     // (1) Negative control: a dead proxy (nothing listens on 127.0.0.1:1). The scrape MUST fail —
     // if it succeeded, the client would be bypassing the proxy to a direct connection.
     let dead = build_http_client(Some("http://127.0.0.1:1")).expect("build dead-proxy client");
-    let dead_res = TorrentioScraper::new(None, kind, &token, dead)
-        .find("tt1727587", MediaKind::Movie, None, None)
-        .await;
+    let dead_res =
+        TorrentioScraper::from_base_url(search_base_url(None, Some((kind, &token))).unwrap(), dead)
+            .find("tt1727587", MediaKind::Movie, None, None)
+            .await;
     assert!(
         dead_res.is_err(),
         "scraping through a dead proxy must fail (proves the proxy is honored, not bypassed); \
@@ -112,7 +125,7 @@ async fn scraper_live_through_http_proxy() {
     }
     let proxied = build_http_client(Some(&proxy_url))
         .unwrap_or_else(|e| panic!("build client for the configured proxy: {e}"));
-    let cands = TorrentioScraper::new(common::token("SCRAPER_ADDON_URL"), kind, &token, proxied)
+    let cands = TorrentioScraper::from_base_url(base_url(kind, &token), proxied)
         .find("tt1727587", MediaKind::Movie, None, None)
         .await
         .unwrap_or_else(|e| panic!("scrape Sintel through the configured proxy: {e}"));

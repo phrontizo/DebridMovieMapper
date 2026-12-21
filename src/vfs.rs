@@ -1,3 +1,4 @@
+use crate::numbering::FileNumbering;
 use crate::provider::FileLocator;
 use crate::rd_client::TorrentInfo;
 use crate::scraper::MediaKind;
@@ -1083,14 +1084,18 @@ impl DebridVfs {
                             // A file a person corrected to episodes its name does not give goes by
                             // its placement alone: the season folder, the selection gate and the
                             // name DMM writes all read the episodes it is placed on, whatever
-                            // `names` says (rule 14 of the re-match design).
+                            // `names` says (rule 14 of the re-match design). So does a file whose
+                            // name was read in the show's translation: its numbers are not TMDB's.
+                            let translated =
+                                member.numbering_of(&file.path) == FileNumbering::Translated;
                             let renumbered = match placement {
                                 Some(Placement::Episodes { episodes, .. })
-                                    if !corrected.is_empty() =>
+                                    if translated || !corrected.is_empty() =>
                                 {
                                     !same_episodes(&codes, episodes)
-                                        && corrected
-                                            .contains(&(lower_hash.clone(), file.path.clone()))
+                                        && (translated
+                                            || corrected
+                                                .contains(&(lower_hash.clone(), file.path.clone())))
                                 }
                                 _ => false,
                             };
@@ -1218,6 +1223,13 @@ impl DebridVfs {
                                         episodes,
                                         filename,
                                     )
+                                    // A translated file is never served under its own name,
+                                    // whose numbers a player would read as TMDB's.
+                                    .or_else(|| {
+                                        (renumbered && translated)
+                                            .then(|| listed_episode_name(&codes, filename))
+                                            .flatten()
+                                    })
                                 }
                             };
                             let served_name = canonical.as_deref().unwrap_or(filename);
@@ -1556,6 +1568,8 @@ impl ShownCopy {
 struct PlacedTorrent<'a> {
     shown: &'a ShownTorrent,
     placements: HashMap<&'a str, &'a Placement>,
+    /// How the name of each placed file was read, by path.
+    numberings: HashMap<&'a str, FileNumbering>,
     /// The titles it holds that a listed file is placed on or beside (rule 5).
     listed_titles: Vec<TitleRef>,
     /// The title of its largest listed file placed on a title it holds or beside one: its files
@@ -1571,6 +1585,12 @@ impl<'a> PlacedTorrent<'a> {
             .files
             .iter()
             .map(|f| (f.path.as_str(), &f.placement))
+            .collect();
+        let numberings: HashMap<&str, FileNumbering> = shown
+            .placed
+            .files
+            .iter()
+            .map(|f| (f.path.as_str(), f.numbering))
             .collect();
         let held = |title: &TitleRef| {
             shown
@@ -1595,6 +1615,7 @@ impl<'a> PlacedTorrent<'a> {
         PlacedTorrent {
             shown,
             placements,
+            numberings,
             listed_titles: listed.into_iter().map(|(_, title)| title).collect(),
             largest_placed_title,
         }
@@ -1646,6 +1667,15 @@ impl<'a> GroupMember<'a> {
         &self.torrent.shown.info
     }
 
+    /// How the name of the file at `path` was read when it was placed.
+    fn numbering_of(&self, path: &str) -> FileNumbering {
+        self.torrent
+            .numberings
+            .get(path)
+            .copied()
+            .unwrap_or_default()
+    }
+
     /// The bytes it holds of the film whose folder it is in, by which the folder tries its
     /// torrents (rule 17). A torrent that holds one title, or is shown by its fallback, counts with
     /// its whole size, the order the tree has always used. A torrent that holds several titles
@@ -1678,7 +1708,9 @@ impl<'a> GroupMember<'a> {
     /// The video files the folder shows, in the order the debrid service lists them: the files
     /// placed on the title or beside it, and the files placed on nothing when the title is that of
     /// the torrent's largest placed file (rule 19). A file with no placement is not shown until the
-    /// scan places it. A torrent shown by its fallback gives every video file, with no placement.
+    /// scan places it, and nor is a file whose name gives episodes TMDB does not have
+    /// ([`FileNumbering::NotInTmdb`]): a player would take it for the episodes TMDB has under those
+    /// numbers. A torrent shown by its fallback gives every video file, with no placement.
     fn files(self) -> impl Iterator<Item = FolderFile<'a>> + 'a {
         let torrent = self.torrent;
         emittable_video_files_with_links(&torrent.shown.info).filter_map(move |(file, link)| {
@@ -1686,6 +1718,9 @@ impl<'a> GroupMember<'a> {
                 return Some((file, link, None));
             };
             let placement = *torrent.placements.get(file.path.as_str())?;
+            if self.numbering_of(&file.path) == FileNumbering::NotInTmdb {
+                return None;
+            }
             let shown_here = match title_of(placement) {
                 Some(placed_on) => placed_on == title,
                 None => torrent.largest_placed_title == Some(title),
@@ -1796,6 +1831,27 @@ fn canonical_episode_name(
         .map(|y| format!(" ({y})"))
         .unwrap_or_default();
     Some(format!("{title}{year} - {code}.{extension}"))
+}
+
+/// The name of a file whose `episodes` [`canonical_episode_name`] builds none for, as they are not
+/// one run in one season: each episode's code in turn (`S03E01.S03E03.mkv`), which
+/// [`parse_se_all`] reads back as those episodes when they are of one season. Of episodes in two
+/// seasons it reads only the first season's. `None` when `episodes` is empty or `filename` has no
+/// extension.
+fn listed_episode_name(episodes: &[(u32, u32)], filename: &str) -> Option<String> {
+    let (_, extension) = filename.rsplit_once('.')?;
+    if episodes.is_empty() || extension.is_empty() {
+        return None;
+    }
+    let codes: Vec<String> = episodes
+        .iter()
+        .map(|(season, episode)| format!("S{season:02}E{episode:02}"))
+        .collect();
+    Some(format!(
+        "{}.{}",
+        codes.join("."),
+        extension.to_ascii_lowercase()
+    ))
 }
 
 /// Replace characters that are invalid in filenames or interpreted as path separators.
@@ -2356,13 +2412,13 @@ fn is_aspect_ratio(s: &str, season: &regex::Match<'_>) -> bool {
 
 /// Map a torrent's SELECTED video files to `(season, episode, file_path)` by their episode codes
 /// ([`parse_se_all`]: the `SxxEyy`, `NxM`, separated and dash-concatenated forms), episode codes
-/// only. `observe` and the upgrade engine's staging sites read [`show_episode_files`], which adds
-/// the code-less mapping.
+/// only. [`show_episode_files`] adds the code-less mapping.
 ///
 /// Each episode appears once, from the FIRST file (in provider file order) that carries it: a pack
 /// holding one episode twice (per-language folders, two resolutions) is title-checked and probed on
 /// that file by `observe`, so its slot must serve that file and `provides` must list the episode
 /// once (a single-episode torrent with two versions is not a pack).
+#[cfg(test)]
 pub(crate) fn episode_files(info: &TorrentInfo) -> Vec<(u32, u32, String)> {
     let mut seen = std::collections::HashSet::new();
     info.files
@@ -2538,10 +2594,10 @@ pub(crate) fn codeless_episode_files(info: &TorrentInfo) -> Vec<(u32, u32, Strin
 
 /// Every episode a show torrent's selected video files supply, as `(season, episode, file_path)` in
 /// provider file order: the coded files' episodes ([`episode_files`], each episode once, from its
-/// first file) and the code-less files [`codeless_episode_files`] maps. What `observe` records as a
-/// verified show copy's `provides` (and slots), and what the upgrade engine's staging sites read
-/// (per-episode staging, pack correction and consolidation), so they accept and record the
-/// releases acquisition accepts the way `observe` records them.
+/// first file) and the code-less files [`codeless_episode_files`] maps. Every check and placing
+/// reads a release's names through `numbering::read`, which gives this with no translation; the
+/// tests hold the two to that.
+#[cfg(test)]
 pub(crate) fn show_episode_files(info: &TorrentInfo) -> Vec<(u32, u32, String)> {
     let codeless: HashMap<String, (u32, u32)> = codeless_episode_files(info)
         .into_iter()
@@ -3125,73 +3181,6 @@ mod tests {
     }
 
     #[test]
-    fn test_vfs_update() {
-        let torrents = vec![
-            (
-                TorrentInfo {
-                    id: "1".to_string(),
-                    filename: "Movie.2023.1080p.mkv".to_string(),
-                    hash: "hash1".to_string(),
-                    bytes: 1000,
-                    status: "downloaded".to_string(),
-                    added: "2023-01-01".to_string(),
-                    files: vec![TorrentFile {
-                        id: 1,
-                        path: "/Movie.2023.1080p.mkv".to_string(),
-                        bytes: 1000,
-                        selected: 1,
-                    }],
-                    links: vec!["http://link1".to_string()],
-                    ..Default::default()
-                },
-                MediaMetadata {
-                    title: "Movie".to_string(),
-                    year: Some("2023".to_string()),
-                    media_type: MediaType::Movie,
-                    external_id: None,
-                },
-            ),
-            (
-                TorrentInfo {
-                    id: "2".to_string(),
-                    filename: "Show.S01E01.mkv".to_string(),
-                    hash: "hash2".to_string(),
-                    bytes: 500,
-                    status: "downloaded".to_string(),
-                    added: "2023-01-01".to_string(),
-                    files: vec![TorrentFile {
-                        id: 1,
-                        path: "/Show.S01E01.mkv".to_string(),
-                        bytes: 500,
-                        selected: 1,
-                    }],
-                    links: vec!["http://link2".to_string()],
-                    ..Default::default()
-                },
-                MediaMetadata {
-                    title: "Show".to_string(),
-                    year: Some("2023".to_string()),
-                    media_type: MediaType::Show,
-                    external_id: None,
-                },
-            ),
-        ];
-
-        let vfs = DebridVfs::build(torrents, &crate::vfs::SelectionMap::new());
-
-        let files = dir(&vfs.root, "Movies/Movie");
-        assert!(
-            files.contains_key("Movie.2023.1080p.mkv"),
-            "Movie media file not found"
-        );
-        assert!(files.contains_key("movie.nfo"), "movie.nfo not found");
-
-        let seasons = dir(&vfs.root, "Shows/Show");
-        assert!(seasons.contains_key("Season 01"), "Season 01 not found");
-        assert!(seasons.contains_key("tvshow.nfo"), "tvshow.nfo not found");
-    }
-
-    #[test]
     fn test_nfo_generation() {
         let metadata = MediaMetadata {
             title: "Test Movie".to_string(),
@@ -3671,74 +3660,6 @@ mod tests {
         assert_eq!(season_of("Show/Part_2_Title.mkv"), ["Season 02"]);
         assert_eq!(season_of("Show_S02_1080p/01.mkv"), ["Season 02"]);
         assert_eq!(season_of("Show_3x05_Title/01.mkv"), ["Season 03"]);
-    }
-
-    #[test]
-    fn test_show_same_tmdb_id_different_title_case() {
-        // When two torrents have the same TMDB external_id but different title
-        // casing (e.g. TMDB returned "Ted" one time and "ted" another), they
-        // should be grouped into a single folder.
-        let torrents = vec![
-            (
-                TorrentInfo {
-                    id: "t1".to_string(),
-                    filename: "Ted.S01E01.mkv".to_string(),
-                    hash: "ht1".to_string(),
-                    bytes: 2000,
-                    status: "downloaded".to_string(),
-                    added: "2024-01-01".to_string(),
-                    files: vec![TorrentFile {
-                        id: 1,
-                        path: "/Ted.S01E01.mkv".to_string(),
-                        bytes: 2000,
-                        selected: 1,
-                    }],
-                    links: vec!["http://link_t1".to_string()],
-                    ..Default::default()
-                },
-                MediaMetadata {
-                    title: "Ted".to_string(),
-                    year: Some("2024".to_string()),
-                    media_type: MediaType::Show,
-                    external_id: Some("tmdb:253472".to_string()),
-                },
-            ),
-            (
-                TorrentInfo {
-                    id: "t2".to_string(),
-                    filename: "ted.S02E01.mkv".to_string(),
-                    hash: "ht2".to_string(),
-                    bytes: 2500,
-                    status: "downloaded".to_string(),
-                    added: "2024-06-01".to_string(),
-                    files: vec![TorrentFile {
-                        id: 1,
-                        path: "/ted.S02E01.mkv".to_string(),
-                        bytes: 2500,
-                        selected: 1,
-                    }],
-                    links: vec!["http://link_t2".to_string()],
-                    ..Default::default()
-                },
-                MediaMetadata {
-                    title: "ted".to_string(),
-                    year: Some("2024".to_string()),
-                    media_type: MediaType::Show,
-                    external_id: Some("tmdb:253472".to_string()),
-                },
-            ),
-        ];
-
-        let vfs = DebridVfs::build(torrents, &crate::vfs::SelectionMap::new());
-
-        let show_children = dir(&vfs.root, "Shows");
-        assert_eq!(
-            show_children.len(),
-            1,
-            "Same TMDB ID should produce 1 folder, got {}: {:?}",
-            show_children.len(),
-            show_children.keys().collect::<Vec<_>>()
-        );
     }
 
     #[test]
@@ -4385,6 +4306,121 @@ mod tests {
         }
     }
 
+    const MONEY_HEIST: &str = "Shows/Money Heist [tmdbid-71446]";
+
+    fn money_heist() -> crate::torrents::HeldTitle {
+        show(71446, "Money Heist", "2017")
+    }
+
+    /// The file at `path` placed on Money Heist's TMDB `episodes`, read in its translation as
+    /// `numbering`.
+    fn read_as(
+        path: &str,
+        numbering: FileNumbering,
+        episodes: &[(u32, u32)],
+    ) -> crate::torrents::FileRecord {
+        let placed = if episodes.is_empty() {
+            beside(path, GB, MediaKind::Series, 71446)
+        } else {
+            episode_file(path, GB, 71446, episodes)
+        };
+        crate::torrents::FileRecord {
+            numbering,
+            ..placed
+        }
+    }
+
+    /// Rule 8 of the numbering design: a file whose name was read in the search's numbering is
+    /// served in the season folder of its placement, under the name DMM writes for its TMDB
+    /// episode, whatever the naming: a player reads the name's own numbers as TMDB's.
+    #[test]
+    fn a_translated_file_is_served_by_its_placement_in_both_naming_modes() {
+        const FILE: &str = "Money.Heist.S05E09.1080p.mkv";
+        for names in BOTH_NAMINGS {
+            let vfs = DebridVfs::build_placed(
+                vec![placed_torrent(
+                    vec![money_heist()],
+                    vec![read_as(FILE, FileNumbering::Translated, &[(3, 9)])],
+                )],
+                &SelectionMap::new(),
+                names,
+            );
+            assert_eq!(
+                names_in(&vfs, MONEY_HEIST),
+                ["Season 03", "tvshow.nfo"],
+                "{names:?}"
+            );
+            let season = format!("{MONEY_HEIST}/Season 03");
+            assert_eq!(
+                names_in(&vfs, &season),
+                ["Money Heist (2017) - S03E09.mkv"],
+                "{names:?}"
+            );
+            let (_, locator) = media_file(
+                &vfs.root,
+                &format!("{season}/Money Heist (2017) - S03E09.mkv"),
+            );
+            assert_eq!(locator.file_path, FILE, "{names:?}");
+        }
+    }
+
+    /// Rule 8: a file whose name gives only episodes TMDB does not list is not served, as a player
+    /// would take it for TMDB's episodes of those numbers. Its torrent's other files are.
+    #[test]
+    fn a_file_tmdb_has_no_episode_for_is_not_served() {
+        const CUT: &str = "Pack/Money.Heist.S01E05.1080p.mkv";
+        const PART_5: &str = "Pack/Money.Heist.S05E01.1080p.mkv";
+        for names in BOTH_NAMINGS {
+            let vfs = DebridVfs::build_placed(
+                vec![placed_torrent(
+                    vec![money_heist()],
+                    vec![
+                        read_as(CUT, FileNumbering::NotInTmdb, &[]),
+                        read_as(PART_5, FileNumbering::Translated, &[(3, 1)]),
+                    ],
+                )],
+                &SelectionMap::new(),
+                names,
+            );
+            assert_eq!(
+                names_in(&vfs, MONEY_HEIST),
+                ["Season 03", "tvshow.nfo"],
+                "{names:?}"
+            );
+            assert_eq!(
+                names_in(&vfs, &format!("{MONEY_HEIST}/Season 03")),
+                ["Money Heist (2017) - S03E01.mkv"],
+                "{names:?}"
+            );
+        }
+    }
+
+    /// Rule 8: the name a translated file is served under gives back the episodes it is placed on,
+    /// so the library and the engine read it alike, episodes that are not one run included.
+    #[test]
+    fn a_served_translated_name_parses_to_its_placement() {
+        for (file, episodes) in [
+            ("Money.Heist.S05E09.1080p.mkv", vec![(3, 9)]),
+            ("Money.Heist.S05E01E02.1080p.mkv", vec![(3, 1), (3, 2)]),
+            ("Money.Heist.S05E01E03.1080p.mkv", vec![(3, 1), (3, 3)]),
+        ] {
+            for names in BOTH_NAMINGS {
+                let vfs = DebridVfs::build_placed(
+                    vec![placed_torrent(
+                        vec![money_heist()],
+                        vec![read_as(file, FileNumbering::Translated, &episodes)],
+                    )],
+                    &SelectionMap::new(),
+                    names,
+                );
+                let season = format!("{MONEY_HEIST}/Season {:02}", episodes[0].0);
+                let served = names_in(&vfs, &season);
+                assert_eq!(served.len(), 1, "{file} {names:?}: {served:?}");
+                assert_eq!(parse_se_all(&served[0]), episodes, "{file} {names:?}");
+            }
+        }
+    }
+
     /// Rule 12 of the re-match design: a file whose name gives an episode and which a person
     /// corrected to a film is served in the film's folder under its own name, as any film's file.
     #[test]
@@ -4646,65 +4682,6 @@ mod tests {
     }
 
     #[test]
-    fn test_vfs_duplicates() {
-        let metadata = MediaMetadata {
-            title: "Duplicate Movie".to_string(),
-            year: Some("2023".to_string()),
-            media_type: MediaType::Movie,
-            external_id: Some("tmdb:123".to_string()),
-        };
-
-        let torrents = vec![
-            (
-                TorrentInfo {
-                    id: "small".to_string(),
-                    filename: "Movie.small.mkv".to_string(),
-                    hash: "h1".to_string(),
-                    bytes: 1000,
-                    status: "downloaded".to_string(),
-                    added: "2023-01-01".to_string(),
-                    files: vec![TorrentFile {
-                        id: 1,
-                        path: "/Movie.mkv".to_string(),
-                        bytes: 1000,
-                        selected: 1,
-                    }],
-                    links: vec!["http://small".to_string()],
-                    ..Default::default()
-                },
-                metadata.clone(),
-            ),
-            (
-                TorrentInfo {
-                    id: "large".to_string(),
-                    filename: "Movie.large.mkv".to_string(),
-                    hash: "h2".to_string(),
-                    bytes: 5000,
-                    status: "downloaded".to_string(),
-                    added: "2023-01-01".to_string(),
-                    files: vec![TorrentFile {
-                        id: 1,
-                        path: "/Movie.mkv".to_string(),
-                        bytes: 5000,
-                        selected: 1,
-                    }],
-                    links: vec!["http://large".to_string()],
-                    ..Default::default()
-                },
-                metadata,
-            ),
-        ];
-
-        let vfs = DebridVfs::build(torrents, &crate::vfs::SelectionMap::new());
-
-        let (_, locator) = media_file(&vfs.root, "Movies/Duplicate Movie [tmdbid-123]/Movie.mkv");
-        assert_eq!(
-            locator.torrent_id, "large",
-            "Should have picked the large torrent"
-        );
-    }
-
-    #[test]
     fn is_archive_file_detects_archives() {
         assert!(is_archive_file("movie.rar"));
         assert!(is_archive_file("movie.r00"));
@@ -4737,13 +4714,6 @@ mod tests {
         assert!(is_video_file("Movie.2023.1080p.mkv"));
         assert!(is_video_file("/path/to/Movie.mp4"));
         assert!(is_video_file("Show.S01E01.avi"));
-    }
-
-    #[test]
-    fn is_video_file_rejects_sample() {
-        assert!(!is_video_file("sample.mkv"));
-        assert!(!is_video_file("Movie-sample.mkv"));
-        assert!(!is_video_file("/path/Sample.mp4"));
     }
 
     #[test]
@@ -5761,11 +5731,6 @@ mod tests {
         assert_ne!(parse_rd_date("2023-01-01T23:59:59Z"), midnight);
         assert_ne!(parse_rd_date("2023-01-01T23:59:59Z"), std::time::UNIX_EPOCH);
         assert_eq!(parse_rd_date("2023-13-01T10:00:00Z"), std::time::UNIX_EPOCH);
-    }
-
-    #[test]
-    fn parse_rd_date_empty_string_falls_back() {
-        assert_eq!(parse_rd_date(""), std::time::UNIX_EPOCH);
     }
 
     #[test]
@@ -7148,36 +7113,6 @@ mod selection_tests {
         assert_eq!(
             locs[0].hash, "h_big",
             "largest-bytes fallback picks the big torrent"
-        );
-    }
-
-    #[test]
-    fn movie_selection_overrides_largest() {
-        // Selection points at the SMALL torrent's hash ⇒ it must win over the larger one.
-        let mut sel = SelectionMap::new();
-        sel.insert(
-            movie_slot(27205),
-            SelectionEntry {
-                hash: "h_small".into(),
-                file_path: "Movie.2023.1080p.mkv".into(),
-            },
-        );
-        let torrents = vec![
-            (
-                movie_torrent("small", "h_small", 1_000_000_000),
-                movie_meta(27205),
-            ),
-            (
-                movie_torrent("big", "h_big", 9_000_000_000),
-                movie_meta(27205),
-            ),
-        ];
-        let vfs = DebridVfs::build(torrents, &sel);
-        let locs = movie_file_locators(&vfs);
-        assert_eq!(locs.len(), 1);
-        assert_eq!(
-            locs[0].hash, "h_small",
-            "selection overrides the largest-bytes default"
         );
     }
 

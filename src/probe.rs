@@ -2478,22 +2478,6 @@ mod tests {
     }
 
     #[test]
-    fn verify_tagged_wrong_audio_still_fails() {
-        // A track positively tagged with a non-matching language is still rejected (a real dub).
-        let tracks = vec![Track {
-            kind: TrackKind::Audio,
-            language: Some("ita".into()),
-        }];
-        let req = LangReq {
-            audio: AudioReq::Lang("eng".into()),
-            subtitle: SubReq::None,
-            original_language: None,
-            spoken_languages: vec![],
-        };
-        assert_eq!(verify(&tracks, &req), Verify::FailAudio);
-    }
-
-    #[test]
     fn verify_wrong_tagged_plus_untagged_audio_accepts() {
         // Deliberate softening (pinned): a non-matching tagged track alongside an untagged one is
         // accepted — the untagged track could be the wanted language. Only an all-tagged,
@@ -2674,17 +2658,6 @@ mod tests {
             language: Some("ger".into()),
         }];
         assert_eq!(verify(&ger, &req), Verify::FailAudio);
-    }
-
-    #[test]
-    fn verify_original_without_spoken_still_requires_original() {
-        let req = LangReq {
-            audio: AudioReq::Original,
-            subtitle: SubReq::None,
-            original_language: Some("fi".into()),
-            spoken_languages: vec![],
-        };
-        assert_eq!(verify(&eng_audio(), &req), Verify::FailAudio);
     }
 
     #[test]

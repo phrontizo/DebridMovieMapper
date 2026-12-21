@@ -31,7 +31,7 @@ Each module has a page under `docs/modules/`, named after it.
 | `settings.rs` | The settings record: its seed from the environment, load and save, `to_config`, the Settings page's form functions, and the decisions whether a new connection is the same account or server or a move (`debrid_change`, `jellyfin_change`) |
 | `app_state.rs` | `AppState`: the shared handles the jobs carry; `AppState::build` for start-up and `change_settings`, the save of the settings record |
 | `connections.rs` | The provider, TMDB, Jellyfin and release search connections, each in a holder whose client can be replaced or absent |
-| `scheduler.rs` | `periodic` / `periodic_after`, and `run`, which spawns the jobs |
+| `scheduler.rs` | `periodic_or_nudged`, and `run`, which spawns the jobs |
 | `tasks.rs` | Scan loop (`scan_tick`), account mirror, dedup, reapers and backfills; `reconcile_wanted`, `monitor_episodes` |
 | `provider.rs` | `DebridProvider` trait, `FileLocator`, provider selection, `MockProvider` |
 | `rd_client.rs` | Real-Debrid client |
@@ -39,13 +39,16 @@ Each module has a page under `docs/modules/`, named after it.
 | `ratelimit.rs` | `AdaptiveRateLimiter` |
 | `identification.rs` | File-name cleaning and TMDB scoring that identify a torrent |
 | `placing.rs` | Placing each video file of a torrent on a film, on episodes or on nothing, one TMDB search per group of names; `fetch_target`, the file a fetch checks |
-| `tmdb_client.rs` | TMDB search, details, show status, air dates |
+| `tmdb_client.rs` | TMDB search, details, show status, air dates, episode ids; `PacedRequests`, the pacing and retries Cinemeta's client shares |
+| `cinemeta.rs` | Cinemeta client: a show's episodes in IMDb's numbering with TMDB's id of each, and IMDb ids found by a title's name |
+| `numbering.rs` | The translation between the search's episode numbers (IMDb's) and TMDB's, and the reading of a release's file names by it; no I/O |
+| `renumber.rs` | `Refresher`, which reads each show's translation from Cinemeta and TMDB when it is due and stores it, then places a show's copies by a new translation and brings it into force (`Refresher::place_again`) |
 | `vfs.rs` | In-memory `Movies/` and `Shows/` tree, built from each video file's placement; episode names, `parse_se_all` |
 | `dav_fs.rs` | WebDAV view of the VFS; proxies CDN bytes; triggers repair |
 | `repair.rs` | Repair state machine and instant repair |
 | `reacquire.rs` | `materialise`, for the instant repair only |
 | `read_activity.rs` | `ReadActivity`: the in-memory read tracker behind the idle gates and the start-up grace |
-| `scraper.rs` | `Scraper` trait and `TorrentioScraper` |
+| `scraper.rs` | `Scraper` trait, `TorrentioScraper`, and `NumberedScraper`, which asks for an episode by the search's number |
 | `release.rs` | Release-name parser, `score` / `rank`, `quality_rank`, `is_target_improvement` |
 | `releases.rs` | The release list of a title: one search for a film or an episode, every release found in `rank`'s order with the hard-filtered ones after, the marks a title's page shows on each, DMM's choice, and whether a release can be picked |
 | `probe.rs` | MKV/MP4 track reader that checks audio and subtitle languages |
@@ -82,7 +85,7 @@ Each module has a page under `docs/modules/`, named after it.
 ## Background tasks (the scheduler model, SP2)
 
 `main.rs` spawns `scheduler::run`, which spins up cooperating independent jobs over the shared `AppState`.
-The periodic jobs are driven by the `scheduler::periodic` primitive (run immediately, then `interval` after each tick completes, a fixed-delay cadence, until shutdown).
+The periodic jobs are driven by `scheduler::periodic_or_nudged` (run immediately, then `interval` after each tick completes, a fixed-delay cadence, until shutdown).
 The reconcile job and the episode monitor use `periodic_or_nudged`, which also runs the job at once when `AppState::reconcile_nudge` changes.
 The pick job (`picking::run_once`) uses it too, every `WATCHLIST_SYNC_INTERVAL_SECS` and at once on `AppState::pick_nudge`, which a pick, `observe` once a pick's copy passed, and the end of each reconcile run send; it fetches, checks and swaps in a release an admin picked (`docs/modules/picking.md`).
 The upgrade job uses `scheduler::upgrade_schedule`, which passes only while the engine is on and whose first pass waits out the read-activity start-up grace.
@@ -109,12 +112,14 @@ The jobs:
   See `docs/modules/tasks.md`.
   Implemented in `tasks.rs`.
 - **Reconcile job** = `scheduler::reconcile_job` (every `WATCHLIST_SYNC_INTERVAL_SECS`, or at once on a nudge).
-  It applies the list rules (`watchlist::maintain_lists`), then `reconcile_wanted` fetches listed movies and, once the library is idle, removes each torrent that holds a title nobody has listed for `REMOVAL_DELAY_SECS` and no title that is kept (`keeping.rs`).
+  It first reads the episode numberings that are due (`renumber::Refresher`), before it takes the run gate; a Cinemeta or a TMDB that does not answer ends that read and not the run.
+  It applies the list rules (`watchlist::maintain_lists`), then places again the copies of each show whose newly read translation is not yet in force and brings it into force (`renumber::Refresher::place_again`), then `reconcile_wanted` fetches listed movies and, once the library is idle, removes each torrent that holds a title nobody has listed for `REMOVAL_DELAY_SECS` and no title that is kept (`keeping.rs`).
   Last, it starts a pass on its own task, one at a time, that fetches the record of each listed title whose record is missing or has no name (`scheduler::TitleNamer`), so a listed title is named on the cards without waiting for the scan loop's daily pass, unless TMDB refuses it permanently or answers without a name.
   The pass's wait on a slow TMDB holds up no run, though a run's own fetches still ask TMDB as they go, and a run that finds a pass still going starts none and has that pass take the lists once more before it ends.
 - **Episode monitor** = `monitor_episodes` (every `EPISODE_CHECK_INTERVAL_SECS`, or at once on a nudge).
   It fetches the aired episodes of listed shows, and takes a show off the list of each user who has finished it.
   For each listed show it reaches with an aired set complete but for seasons TMDB answers 404 for, it writes the episodes it planned to fetch to `episode_plans`, which the pages read for each episode's state.
+  It leaves a new show alone until the reconcile job's `renumber::Refresher` has tried once to read its episode numbers, and that read then wakes it.
   It removes no library content.
   Each run of either job starts at most `FETCH_BUDGET_PER_RUN` searches, titles added in the UI first.
 - **Jellyfin watch sync** = `scheduler::jellyfin_job`, which runs `jellyfin_sync::sync_and_maintain_lists` (every `JELLYFIN_SYNC_INTERVAL_SECS`, dropping to once an hour while events from Jellyfin's Webhook plugin arrive).
@@ -129,6 +134,7 @@ The jobs:
 - **Account move** = `account_move::run_once` (every 15 minutes, or at once on `AppState::scan_nudge`, which a switch to another debrid account sends): while a move waits for releases, it asks the new account for at most ten of them per run and settles those whose check has ended (`docs/modules/account_move.md`).
 
 The scan tick, the reconcile run, the episode monitor's run, the upgrade pass, the account move's run and an instant repair a WebDAV read starts each hold `AppState::run_gate` for reading from start to end, and a switch to another debrid account takes it for writing, so no run lists one account and acts after the switch to another; while a switch waits, the runs stop at their next title, episode, candidate, copy or stage, and an instant repair waits for the gate within its own 30 s bound.
+The reconcile run's reading of episode numberings comes before its hold, since it reads nothing of the account.
 
 Every job always runs: the upgrade job passes only while `UPGRADE_INTERVAL_SECS` is not 0, and the Jellyfin watch sync reads only while a Jellyfin client is set.
 The scan tick, the reconcile run, the episode monitor's run and the upgrade pass each ask `Connections::ready_to_run` first, and do nothing while no provider or no TMDB key is set.
@@ -139,7 +145,7 @@ A stored token or release search that no client can be built from counts as miss
 
 The database records when first-start setup was finished (`Store::setup_finished_at`).
 Until it is, the service fetches nothing, and removes nothing from the library except in the two cases below that finish work the engine had already begun, so no title is removed for being on no list before an admin has finished setup.
-`watchlist::maintain_lists`, `watchlist::assign_direct_adds`, `reconcile_wanted`, `monitor_episodes` and `run_upgrade_once` return at once.
+`watchlist::maintain_lists`, `watchlist::assign_direct_adds`, `reconcile_wanted`, `monitor_episodes`, `run_upgrade_once`, `renumber::Refresher::run` and `renumber::Refresher::place_again` return at once.
 At start-up and once a day the scan tick warns that setup is not finished, and the upgrade engine's start-up line says it waits for setup.
 The scan tick reads the record on every tick.
 While setup is not finished, it turns the engine's fetching off right before `observe` (`AcquisitionEngine::set_fetching_enabled`), so `acquire` adds nothing and `observe` reaps no dead or stuck `Verified` copy.
@@ -189,7 +195,7 @@ Otherwise watch state comes from Jellyfin, through the sync, the webhook's event
 ## Persistence
 
 Embedded `redb` database (`metadata.db`), created automatically on first run.
-Some tables can be rebuilt: `torrent_infos` (what the scan caches of each listed torrent), `blacklist` (TTL'd; losing it only lets rejected releases be tried again), `upgrade_checks` (the upgrade cursor), `sessions` (losing it signs everyone out), `titles` (TMDB's details of each title, fetched again, except an IMDB id an earlier build's setup imported from Trakt that TMDB does not return, which is lost with the table; the daily maintenance drops a record nothing names unless it holds an IMDB id), `fetch_misses` (losing it lets a search that found nothing run again), `episode_plans` (the episodes the episode monitor last planned to fetch for each listed show; its next run writes them again), `staging` (open staging intents of upgrade candidates and acquisitions; losing it only forgets adds cut off before they were checked or recorded, which the account mirror may then adopt), `removed_hashes` (the hashes the reconcile job, a fetch, dedup or `observe` removed in the last day; losing it only lets the mirror adopt a deleted copy from a listing fetched before its removal) and `stuck_since` (since when each unfinished torrent has been stuck, `unfinished.rs`; losing it starts each one's time again from the next listing).
+Some tables can be rebuilt: `torrent_infos` (what the scan caches of each listed torrent), `blacklist` (TTL'd; losing it only lets rejected releases be tried again), `upgrade_checks` (the upgrade cursor), `sessions` (losing it signs everyone out), `titles` (TMDB's details of each title, fetched again, except an IMDB id an earlier build's setup imported from Trakt that TMDB does not return, which is lost with the table; the daily maintenance drops a record nothing names unless it holds an IMDB id), `fetch_misses` (losing it lets a search that found nothing run again), `episode_plans` (the episodes the episode monitor last planned to fetch for each listed show; its next run writes them again), `numbering` (each show's translation between the search's episode numbers and TMDB's, `renumber.rs`; the reconcile job reads a show with no row again), `staging` (open staging intents of upgrade candidates and acquisitions; losing it only forgets adds cut off before they were checked or recorded, which the account mirror may then adopt), `removed_hashes` (the hashes the reconcile job, a fetch, dedup or `observe` removed in the last day; losing it only lets the mirror adopt a deleted copy from a listing fetched before its removal) and `stuck_since` (since when each unfinished torrent has been stuck, `unfinished.rs`; losing it starts each one's time again from the next listing).
 The rest are authoritative and exist nowhere else: `torrents` (each torrent's record: how it arrived, the titles it holds, what each of its files is a copy of, with its quality), `corrections` (what a person said a release's files are, by its hash; it outlives the record and a move to another debrid account keeps it), `turned_away` (the releases an admin turned away, for everything or for one episode), `pick_requests` (the picks of releases, one per film or episode searched), `slot_picks` (the mark of a pick on each slot it filled, live while the slot names its release), `selection`, `users`, `watchlist`, `list_left`, `leaving`, `watch_state`, `ui_settings` (the settings record, the setup draft, the designated user, the webhook secret and the `stall_timeout_raised` row, which records the stall timeout's one raise) and the time setup finished in `meta`.
 `turned_away`, `pick_requests` and `slot_picks` never expire, and a move to another debrid account keeps them, as it keeps `corrections`.
 Schema v10 holds the torrent's record in place of the `owned_hashes`, `authoritative_ids` and `matches` tables of version 9, and a start on a version 9 file converts it in one step after saving a copy of it as `metadata.db.v9` (`docs/design/database.md`).

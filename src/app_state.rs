@@ -1,10 +1,11 @@
 use crate::acquire::AcquisitionEngine;
+use crate::cinemeta::CinemetaClient;
 use crate::config::{ConfigHandle, EnvOnly};
 use crate::connections::{Connections, JellyfinHolder, SavesGuard};
 use crate::error::AppError;
 use crate::provider::DebridProvider;
 use crate::repair::RepairManager;
-use crate::scraper::Scraper;
+use crate::scraper::{NumberedScraper, Scraper};
 use crate::settings::Settings;
 use crate::store::Store;
 use crate::tmdb_client::TmdbClient;
@@ -93,6 +94,9 @@ pub struct AppState {
     pub provider: Arc<dyn DebridProvider>,
     /// TMDB: the connections' client (`Connections::tmdb`), whose key can be replaced in place.
     pub tmdb_client: Arc<TmdbClient>,
+    /// Cinemeta: one client for the life of the process. No setting names it, so a save replaces
+    /// nothing here.
+    pub cinemeta: Arc<CinemetaClient>,
     pub vfs: Arc<RwLock<DebridVfs>>,
     pub store: Store,
     pub repair_manager: Arc<RepairManager>,
@@ -108,7 +112,9 @@ pub struct AppState {
     /// moment with `get`, and finds none while Jellyfin is not set.
     pub jellyfin_client: JellyfinHolder,
     pub http_client: reqwest::Client,
-    /// The release search: the connections' holder (`Connections::scraper`).
+    /// The release search: the connections' holder (`Connections::scraper`), behind the translation
+    /// of each episode into the search's number ([`NumberedScraper`]). The engine has the same one,
+    /// so every search names an episode by TMDB's number.
     pub scraper: Arc<dyn Scraper>,
     pub engine: Arc<AcquisitionEngine>,
     /// Proxy read-activity tracker (SP3) — stamped by `dav_fs` reads; read by every idle-gated
@@ -168,7 +174,7 @@ impl AppState {
     /// from counts as missing, with a warning that names it and never its value
     /// (`Connections::new`). A password reset in `env` is dropped, so the values kept never hold
     /// the password; `main` takes it out first and applies it itself. Only a client no stored value
-    /// can break (the TMDB client, the CDN client) failing to build is the error.
+    /// can break (the TMDB, Cinemeta and CDN clients) failing to build is the error.
     pub fn build(store: Store, stored: &Settings, env: EnvOnly) -> Result<Self, AppError> {
         let (_, env) = env.take_password_reset();
         let config = stored.to_config(&env);
@@ -189,8 +195,20 @@ impl AppState {
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .map_err(|e| AppError::Config(format!("Failed to build CDN HTTP client: {e}")))?;
+        #[cfg(not(test))]
+        let cinemeta = CinemetaClient::new()?;
+        // Cinemeta asks for no key, so a unit test's state is kept off it here: every request goes
+        // to a port nothing listens on.
+        #[cfg(test)]
+        let cinemeta = {
+            let nothing = crate::test_loopback::closed_port().base;
+            CinemetaClient::with_base_urls(&nothing, &nothing)
+        };
         let provider: Arc<dyn DebridProvider> = connections.provider.clone();
-        let scraper: Arc<dyn Scraper> = connections.scraper.clone();
+        let scraper: Arc<dyn Scraper> = Arc::new(NumberedScraper {
+            inner: connections.scraper.clone(),
+            store: store.clone(),
+        });
         let validator: Arc<dyn crate::acquire::TitleValidator> =
             Arc::new(crate::acquire::TmdbTitleValidator {
                 tmdb: connections.tmdb.clone(),
@@ -218,6 +236,7 @@ impl AppState {
         Ok(AppState {
             provider: provider.clone(),
             tmdb_client: connections.tmdb.clone(),
+            cinemeta: Arc::new(cinemeta),
             vfs: Arc::new(RwLock::new(DebridVfs::new())),
             store,
             repair_manager: Arc::new(RepairManager::new(provider).with_run_gate(run_gate.clone())),
@@ -920,6 +939,16 @@ mod tests {
         assert!(Arc::ptr_eq(&bare.config.get(), &config));
     }
 
+    /// A state a test builds as start-up does cannot reach Cinemeta, which needs no key and so,
+    /// unlike TMDB, would answer it.
+    #[tokio::test]
+    async fn a_state_built_in_a_test_sends_cinemeta_to_loopback() {
+        let app = AppState::build(Store::in_memory(), &settings("tok1", None), env()).unwrap();
+        for address in app.cinemeta.addresses() {
+            assert!(address.starts_with("http://127.0.0.1:9/"), "{address}");
+        }
+    }
+
     /// Decision 3 of Task 10: a change of debrid account starts the first read of the library
     /// again, so setup's library step waits for the new account to be read.
     #[tokio::test]
@@ -936,6 +965,137 @@ mod tests {
         assert!(!scan.is_done());
         assert_eq!(scan.progress(), (0, 0));
         assert!(!scan.has_failed());
+    }
+
+    /// Every search of the app asks for an episode by the search's number: an acquire, the release
+    /// list, a pick, an upgrade and the title page's check of what is available. Money Heist's
+    /// TMDB season 3 is the search's season 5. The check asks for a show's first episode, so it
+    /// has a show whose S01E01 the search calls S02E01.
+    #[tokio::test]
+    async fn every_search_of_the_app_is_translated() {
+        use crate::numbering::fixtures::{money_heist, of_pairs, row_in_force};
+        use crate::picking::{PickRequest, PickScope, PickState};
+        use crate::provider::MockProvider;
+        use crate::release::Holds;
+        use crate::scraper::{MediaKind, MockScraper};
+        use crate::test_loopback::{serve_fn, Reply};
+        use crate::torrents::{fixtures, TitleRef};
+        use crate::ui::test_support::{body_text, get, person, session, signed};
+        use crate::vfs::MediaType;
+        const MONEY_HEIST: u64 = 71446;
+        const LATER: u64 = 8;
+
+        let store = Store::in_memory();
+        crate::tasks::test_support::finish_setup(&store).await;
+        let mut app = AppState::build(store.clone(), &settings("tok1", None), env()).unwrap();
+        let mock = Arc::new(MockScraper::default());
+        app.connections.scraper.set(Some(mock.clone()));
+        app.connections.provider.set(Some(Arc::new(MockProvider {
+            torrents: vec![crate::rd_client::Torrent {
+                id: "th1".into(),
+                hash: "h1".into(),
+                status: "downloaded".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })));
+        let tmdb = serve_fn(|_| {
+            Reply::json(
+                200,
+                r#"{"name":"A show","first_air_date":"2017-05-02","original_language":"es"}"#,
+            )
+        })
+        .await;
+        app.tmdb_client =
+            Arc::new(TmdbClient::with_base_url("k".into(), tmdb.base.clone()).unwrap());
+        app.read_activity = Arc::new(crate::read_activity::ReadActivity::without_startup_grace());
+
+        for (show, imdb_id, numbering) in [
+            (MONEY_HEIST, "tt6468322", money_heist()),
+            (LATER, "tt0000008", of_pairs(&[((2, 1), (1, 1))])),
+        ] {
+            let row = row_in_force(imdb_id, numbering);
+            store.put_numbering(show, row).await.unwrap();
+            let title = crate::titles::TitleRecord {
+                title: "A show".into(),
+                imdb_id: Some(imdb_id.into()),
+                fetched_at: crate::now_unix_secs(),
+                ..Default::default()
+            };
+            store.put_title(MediaType::Show, show, title).await.unwrap();
+        }
+        let asked = || {
+            let mut finds = std::mem::take(&mut *mock.calls.lock().unwrap());
+            finds.dedup();
+            finds
+        };
+        let by = |imdb_id: &str, s, e| vec![(imdb_id.to_string(), Some(s), Some(e))];
+
+        let hint = Some("tt6468322".to_string());
+        let req = crate::tasks::build_acquire_request(
+            &app.tmdb_client,
+            MONEY_HEIST,
+            MediaKind::Series,
+            Some(2),
+            Some(9),
+            hint,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        app.engine.acquire(req).await;
+        assert_eq!(asked(), by("tt6468322", 4, 1), "an acquire");
+
+        let mut show = fixtures::show(MONEY_HEIST, "A show", "2017");
+        show.imdb_id = "tt6468322".into();
+        let mut file = fixtures::episode_file("S03E09.mkv", 1_000_000, MONEY_HEIST, &[(3, 9)]);
+        file.quality = None;
+        store
+            .put_torrent(
+                "h1".into(),
+                fixtures::added_directly(vec![show], vec![file]),
+            )
+            .await
+            .unwrap();
+        let ui = crate::ui::UiService::new(app.clone());
+        let ada = person(&store, "Ada", crate::users::Role::Admin).await;
+        let token = session(&store, &ada).await;
+        let page = |path: String| {
+            let answer = ui.handle(signed(get(&path), &token));
+            async move { body_text(answer.await).await }
+        };
+        let list = format!("/ui/title/s/{MONEY_HEIST}?releases=1&season=3&episode=9");
+        page(list).await;
+        assert_eq!(asked(), by("tt6468322", 5, 9), "the release list");
+
+        page(format!("/ui/title/s/{LATER}/availability")).await;
+        assert_eq!(asked(), by("tt0000008", 2, 1), "what is available");
+
+        let pick = PickRequest {
+            scope: PickScope {
+                title: TitleRef {
+                    kind: MediaKind::Series,
+                    tmdb_id: MONEY_HEIST,
+                },
+                episode: Some((3, 2)),
+            },
+            hash: "h2".into(),
+            holds: Holds::ThisEpisode,
+            passed_over: vec![],
+            by: ada.id.clone(),
+            by_name: "Ada".into(),
+            at: crate::now_unix_secs(),
+            state: PickState::Waiting,
+            fetch_retakes: 0,
+            check_put_off_at: None,
+            over_the_cap: false,
+        };
+        store.put_pick_request(pick).await.unwrap();
+        crate::picking::run_once(&app).await;
+        assert_eq!(asked(), by("tt6468322", 5, 2), "a pick");
+
+        crate::upgrade::run_upgrade_once(&app).await;
+        assert_eq!(asked(), by("tt6468322", 5, 9), "an upgrade");
     }
 
     /// Rule 3: a start hands the engine the stuck times the database holds, so a restart does not

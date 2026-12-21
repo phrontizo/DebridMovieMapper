@@ -1,9 +1,10 @@
 use crate::error::AppError;
 use crate::provider::ProviderKind;
 use crate::release::RawCandidate;
+use crate::store::Store;
 use async_trait::async_trait;
 use regex::Regex;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use tracing::{debug, warn};
 
 /// Movie vs series — the two Stremio stream endpoints.
@@ -113,17 +114,7 @@ pub struct TorrentioScraper {
 }
 
 impl TorrentioScraper {
-    pub fn new(
-        override_url: Option<String>,
-        provider: ProviderKind,
-        token: &str,
-        http: reqwest::Client,
-    ) -> Self {
-        Self::from_base_url(Self::build_base_url(override_url, provider, token), http)
-    }
-
-    /// A scraper whose searches go to `base_url`, an address [`Self::build_base_url`] or
-    /// [`search_base_url`] gave.
+    /// A scraper whose searches go to `base_url`, an address [`search_base_url`] gave.
     pub fn from_base_url(base_url: String, http: reqwest::Client) -> Self {
         Self {
             base_url,
@@ -139,23 +130,6 @@ impl TorrentioScraper {
     pub fn with_min_interval(mut self, min_interval: std::time::Duration) -> Self {
         self.limiter = crate::ratelimit::AdaptiveRateLimiter::with_min_interval(min_interval);
         self
-    }
-
-    /// Override (trimmed) wins; else Torrentio templated as `<provider>=<token>` (further options
-    /// are `|`-separated). The live scraper test guards the syntax. An override pasted as the
-    /// addon's manifest URL (`<base>/manifest.json`, what a Stremio configure page hands out) has
-    /// the suffix dropped: kept, every stream URL would 404, which reads as "no streams". A blank
-    /// override counts as none, as `Config` treats a blank `SCRAPER_ADDON_URL`, so a caller that
-    /// passes the variable through unfiltered never gets an empty base URL.
-    pub fn build_base_url(
-        override_url: Option<String>,
-        provider: ProviderKind,
-        token: &str,
-    ) -> String {
-        match override_url.filter(|u| !u.trim().is_empty()) {
-            Some(u) => addon_base_url(&u),
-            None => torrentio_base_url(provider, token),
-        }
     }
 
     pub fn stream_url(
@@ -177,7 +151,7 @@ impl TorrentioScraper {
 }
 
 /// The base address of a release search set as `override_url` (`SCRAPER_ADDON_URL`), trimmed, with
-/// a trailing `/manifest.json` dropped ([`TorrentioScraper::build_base_url`]).
+/// a trailing `/manifest.json` dropped ([`search_base_url`]).
 fn addon_base_url(override_url: &str) -> String {
     const MANIFEST: &str = "/manifest.json";
     let mut base = override_url.trim().trim_end_matches('/');
@@ -203,7 +177,7 @@ fn torrentio_base_url(provider: ProviderKind, token: &str) -> String {
 }
 
 /// The base address of the release search the settings describe: the address set as
-/// `override_url` when it is not blank ([`TorrentioScraper::build_base_url`]'s override), else
+/// `override_url` when it is not blank, trimmed and with a trailing `/manifest.json` dropped, else
 /// Torrentio for `provider` and its token, else none, with no provider set. It holds the token in
 /// the second case, so it is never logged.
 pub fn search_base_url(
@@ -425,18 +399,59 @@ impl Scraper for TorrentioScraper {
     }
 }
 
+/// The release search as the service uses it: an episode named by TMDB's number is asked for by the
+/// search's own. A show with no translation in force is asked for by TMDB's numbers, and so is an
+/// episode the search does not have.
+pub struct NumberedScraper {
+    pub inner: Arc<dyn Scraper>,
+    /// Where the translations in force are kept ([`Store::numberings`]).
+    pub store: Store,
+}
+
+#[async_trait]
+impl Scraper for NumberedScraper {
+    async fn find(
+        &self,
+        imdb_id: &str,
+        kind: MediaKind,
+        season: Option<u32>,
+        episode: Option<u32>,
+    ) -> Result<Vec<RawCandidate>, AppError> {
+        let (season, episode) = match (kind, season, episode) {
+            (MediaKind::Series, Some(s), Some(e)) => {
+                let numberings = self.store.numberings();
+                let (s, e) = numberings
+                    .by_imdb(imdb_id)
+                    .map_or((s, e), |numbering| numbering.asked_as((s, e)));
+                (Some(s), Some(e))
+            }
+            _ => (season, episode),
+        };
+        self.inner.find(imdb_id, kind, season, episode).await
+    }
+
+    #[cfg(test)]
+    fn base_url(&self) -> Option<String> {
+        self.inner.base_url()
+    }
+}
+
+/// One `find` call a [`MockScraper`] got: the IMDB id, the season and the episode.
+#[cfg(test)]
+pub type MockFind = (String, Option<u32>, Option<u32>);
+
 /// Test-only scraper returning canned candidates, and recording what it was asked.
 #[cfg(test)]
 #[derive(Default)]
 pub struct MockScraper {
     pub candidates: Vec<RawCandidate>,
-    /// The IMDB id of each `find` call, in call order. Build with `..Default::default()`.
-    pub calls: std::sync::Mutex<Vec<String>>,
+    /// Each `find` call, in call order. Build with `..Default::default()`.
+    pub calls: std::sync::Mutex<Vec<MockFind>>,
 }
 
 #[cfg(test)]
 impl MockScraper {
-    fn log(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+    fn log(&self) -> std::sync::MutexGuard<'_, Vec<MockFind>> {
         self.calls
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -444,6 +459,11 @@ impl MockScraper {
 
     /// The IMDB ids `find` was asked for, in order.
     pub fn asked(&self) -> Vec<String> {
+        self.log().iter().map(|(id, _, _)| id.clone()).collect()
+    }
+
+    /// Every `find` call, in order.
+    pub fn finds(&self) -> Vec<MockFind> {
         self.log().clone()
     }
 
@@ -460,10 +480,10 @@ impl Scraper for MockScraper {
         &self,
         imdb_id: &str,
         _kind: MediaKind,
-        _season: Option<u32>,
-        _episode: Option<u32>,
+        season: Option<u32>,
+        episode: Option<u32>,
     ) -> Result<Vec<RawCandidate>, AppError> {
-        self.log().push(imdb_id.to_string());
+        self.log().push((imdb_id.to_string(), season, episode));
         Ok(self.candidates.clone())
     }
 }
@@ -472,8 +492,7 @@ impl Scraper for MockScraper {
 mod tests {
     use super::*;
 
-    /// The release search's address is the address set when one is (as `build_base_url` reads
-    /// it), else Torrentio with the provider's token, else none.
+    /// The release search's address is the address set when one is, else Torrentio with the provider's token, else none.
     #[test]
     fn search_base_url_takes_the_address_then_the_provider_then_none() {
         let tb = Some((ProviderKind::TorBox, "TB_KEY"));
@@ -499,7 +518,7 @@ mod tests {
 
     #[test]
     fn templates_realdebrid_url_from_provider_and_token() {
-        let base = TorrentioScraper::build_base_url(None, ProviderKind::RealDebrid, "TOKEN123");
+        let base = search_base_url(None, Some((ProviderKind::RealDebrid, "TOKEN123"))).unwrap();
         assert_eq!(base, "https://torrentio.strem.fun/realdebrid=TOKEN123");
     }
 
@@ -536,30 +555,13 @@ mod tests {
     }
 
     #[test]
-    fn templates_torbox_url() {
-        let base = TorrentioScraper::build_base_url(None, ProviderKind::TorBox, "TB_KEY");
-        assert_eq!(base, "https://torrentio.strem.fun/torbox=TB_KEY");
-    }
-
-    #[test]
     fn override_url_is_used_verbatim_trimming_trailing_slash() {
-        let base = TorrentioScraper::build_base_url(
-            Some("https://my.host/comet/abc/".into()),
-            ProviderKind::RealDebrid,
-            "TOKEN",
-        );
+        let base = search_base_url(
+            Some("https://my.host/comet/abc/"),
+            Some((ProviderKind::RealDebrid, "TOKEN")),
+        )
+        .unwrap();
         assert_eq!(base, "https://my.host/comet/abc");
-    }
-
-    #[test]
-    fn blank_override_url_falls_back_to_the_templated_torrentio_url() {
-        // A blank override (`SCRAPER_ADDON_URL=` passed through unfiltered) would otherwise give an
-        // empty base, and every scrape would request a relative URL and fail.
-        for blank in ["", "   ", "\t\n"] {
-            let base =
-                TorrentioScraper::build_base_url(Some(blank.into()), ProviderKind::TorBox, "tok");
-            assert_eq!(base, "https://torrentio.strem.fun/torbox=tok", "{blank:?}");
-        }
     }
 
     #[test]
@@ -571,11 +573,8 @@ mod tests {
             "https://example.invalid/realdebrid=TOKEN/manifest.json/",
             " https://example.invalid/realdebrid=TOKEN/Manifest.JSON ",
         ] {
-            let base = TorrentioScraper::build_base_url(
-                Some(pasted.into()),
-                ProviderKind::RealDebrid,
-                "OTHER",
-            );
+            let base =
+                search_base_url(Some(pasted), Some((ProviderKind::RealDebrid, "OTHER"))).unwrap();
             assert_eq!(
                 base, "https://example.invalid/realdebrid=TOKEN",
                 "{pasted:?}"
@@ -817,32 +816,31 @@ mod tests {
         assert!(build_http_client(Some("HTTPS://proxy.example:8443")).is_ok());
     }
 
+    /// Money Heist's TMDB season 3 is the search's season 5. A film, a show whose numbers are the
+    /// same in both and an episode the search does not have are asked for as they are.
     #[tokio::test]
-    async fn mock_scraper_returns_canned_and_records_each_imdb_id_asked() {
-        let mock = std::sync::Arc::new(MockScraper {
-            candidates: vec![RawCandidate {
-                name: "n".into(),
-                description: "d".into(),
-                info_hash: "h".into(),
-                file_idx: None,
-                file_name: None,
-            }],
-            ..Default::default()
-        });
-        assert_eq!(mock.call_count(), 0);
-        let scraper: std::sync::Arc<dyn Scraper> = mock.clone();
-        let got = scraper
-            .find("tt1", MediaKind::Movie, None, None)
-            .await
-            .unwrap();
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[0].info_hash, "h");
-        scraper
-            .find("tt2", MediaKind::Series, Some(1), Some(2))
-            .await
-            .unwrap();
-        assert_eq!(mock.asked(), vec!["tt1".to_string(), "tt2".to_string()]);
-        assert_eq!(mock.call_count(), 2);
+    async fn numbered_scraper_asks_for_the_searchs_episode() {
+        use crate::numbering::fixtures::{money_heist, row_in_force};
+        let store = Store::in_memory();
+        let row = row_in_force("tt6468322", money_heist());
+        store.put_numbering(71446, row).await.unwrap();
+        let mock = std::sync::Arc::new(MockScraper::default());
+        let scraper = NumberedScraper {
+            inner: mock.clone(),
+            store,
+        };
+        let ep = |s, e| (Some(s), Some(e));
+        for (id, kind, asked, reached) in [
+            ("tt6468322", MediaKind::Series, ep(3, 9), ep(5, 9)),
+            ("tt6468322", MediaKind::Series, ep(1, 14), ep(1, 14)),
+            ("tt0000001", MediaKind::Series, ep(3, 9), ep(3, 9)),
+            ("tt0000002", MediaKind::Movie, (None, None), (None, None)),
+        ] {
+            scraper.find(id, kind, asked.0, asked.1).await.unwrap();
+            let last = mock.finds().pop().unwrap();
+            assert_eq!(last, (id.to_string(), reached.0, reached.1), "{asked:?}");
+        }
+        assert_eq!(mock.call_count(), 4);
     }
 
     /// A loopback HTTP server that answers every request with a fixed status + body.
@@ -905,12 +903,7 @@ mod tests {
     const ONE_STREAM: &str = r#"{"streams":[{"name":"x","title":"y","infoHash":"abcdef0123456789abcdef0123456789abcdef01"}]}"#;
 
     fn scraper_at(url: String) -> TorrentioScraper {
-        TorrentioScraper::new(
-            Some(url),
-            ProviderKind::TorBox,
-            "tok",
-            reqwest::Client::new(),
-        )
+        TorrentioScraper::from_base_url(url, reqwest::Client::new())
     }
 
     /// A malformed IMDB id is never put into the (token-bearing) addon URL path: `find` returns no
@@ -1003,14 +996,7 @@ mod tests {
         // The 404-vs-other status classification in `find` is load-bearing (404 → "no streams",
         // anything else retriable → Err so the engine retries rather than seeing silent zero
         // candidates) and was only covered by the live test. Pin it offline against a loopback server.
-        let s = |url: String| {
-            TorrentioScraper::new(
-                Some(url),
-                ProviderKind::RealDebrid,
-                "tok",
-                reqwest::Client::new(),
-            )
-        };
+        let s = |url: String| TorrentioScraper::from_base_url(url, reqwest::Client::new());
         // 404 = unknown id → Ok(empty).
         let s404 = s(spawn_status_server("404 Not Found", "").await);
         assert!(s404

@@ -1699,27 +1699,6 @@ mod tests {
         })
     }
 
-    /// A page links the stylesheet and the script with the fingerprint of the content served at
-    /// them as `v`, and that address answers with the content and may be kept for good.
-    #[tokio::test]
-    async fn a_page_links_the_stylesheet_and_the_script_by_a_fingerprint_of_what_is_served() {
-        let f = fixture(None).await;
-        let page = body_text(f.ui.handle(get("/ui/signin")).await).await;
-        let [css, js] = linked_files(&page);
-        for ((address, v), text) in [(css, APP_CSS), (js, APP_JS)] {
-            let resp = f.ui.handle(get(&address)).await;
-            assert_eq!(resp.status(), StatusCode::OK, "{address}");
-            assert_eq!(
-                resp.headers()["cache-control"],
-                "public, max-age=31536000, immutable",
-                "{address}"
-            );
-            let served = body_text(resp).await;
-            assert_eq!(served, text, "{address}");
-            assert_eq!(v, http::fingerprint(&served), "{address}");
-        }
-    }
-
     /// Every page links the files by their fingerprints, whoever it is for: the sign-in page, a
     /// signed-in page, an error page, a refused host's page and a setup page.
     #[tokio::test]

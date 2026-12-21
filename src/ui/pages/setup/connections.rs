@@ -2215,6 +2215,7 @@ mod tests {
                     bytes: 4_000_000_000,
                     placement: crate::torrents::Placement::Film { tmdb_id: 1 },
                     quality: rec.quality.clone(),
+                    numbering: Default::default(),
                 }]),
                 ..crate::torrents::TorrentRecord::single_title(&rec)
             };
@@ -2303,7 +2304,8 @@ mod tests {
 
         let (_stop, shutdown) = tokio::sync::watch::channel(false);
         let namer = crate::scheduler::TitleNamer::new(shutdown);
-        crate::scheduler::reconcile_job(&app, &namer, crate::now_unix_secs()).await;
+        let refresher = crate::renumber::Refresher::default();
+        crate::scheduler::reconcile_job(&app, &refresher, &namer, crate::now_unix_secs()).await;
         assert_eq!(scraper.call_count(), 0, "the reconcile run fetches nothing");
         assert_eq!(store.all_list_entries().await, entries, "nothing on a list");
         assert!(store.all_leaving().await.is_empty(), "no leaving time");

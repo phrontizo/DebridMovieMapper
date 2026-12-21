@@ -9,12 +9,15 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::acquire::{count_feature_videos, requested_episode_file, FEATURE_MIN_BYTES};
+use crate::acquire::{
+    count_feature_videos, named_target, requested_episode_file, FEATURE_MIN_BYTES,
+};
 use crate::corrections::{by_listed_path, Correction};
 use crate::identification::{
     clean_name, identification_name, identify_name, identify_torrent, is_generic_title_given_year,
     is_show_guess, normalize_title, Identification,
 };
+use crate::numbering::{FileNumbering, Numbering, Numberings};
 use crate::rd_client::{TorrentFile, TorrentInfo};
 use crate::schema_v10::{film_placements, held_title_of, show_placements};
 use crate::scraper::MediaKind;
@@ -87,6 +90,7 @@ pub async fn place_torrent(
     fetched: Option<&AcquireRequest>,
     known: &Placed,
     corrections: &[Correction],
+    numberings: &Numberings,
     tmdb: &TmdbClient,
     tmdb_down: &AtomicBool,
 ) -> Placing {
@@ -106,7 +110,19 @@ pub async fn place_torrent(
         .collect();
     let groups = named_groups(info);
     let one_group = groups.len() == 1;
-    let target = fetched.and_then(|req| Some((req, index_of(info, fetch_target(info, req)?)?)));
+    let target = fetched.and_then(|req| {
+        let checked = match req.kind {
+            MediaKind::Series => match numberings.of(req.tmdb_id) {
+                // The file the check took, read as the check read the release: without the
+                // corrected files, which do not choose its numbering. None when that reading has
+                // no file for the episode, whatever a reading with them would give.
+                Some(numbering) => named_target(info, req, corrections, Some(numbering)),
+                None => fetch_target(info, req, None),
+            },
+            MediaKind::Movie => fetch_target(info, req, None),
+        };
+        Some((req, index_of(info, checked?)?))
+    });
 
     let mut identified = Vec::new();
     let mut searched = HashMap::new();
@@ -167,7 +183,12 @@ pub async fn place_torrent(
         })
         .chain(corrected_away)
         .collect();
-    let (found, mut placements) = place_identified(info, identified, &held_films, checked);
+    let shows = ShowsRead {
+        numberings,
+        fetched,
+        kept: &kept,
+    };
+    let (found, mut placements) = place_identified(info, identified, &held_films, checked, &shows);
     let files: Vec<FileRecord> = info
         .files
         .iter()
@@ -185,16 +206,20 @@ pub async fn place_torrent(
                     bytes: file.bytes,
                     placement: correction.to.clone(),
                     quality,
+                    numbering: correction.numbering,
                 });
             }
             match kept.get(file.path.as_str()) {
                 Some(kept) => Some((*kept).clone()),
-                None => placements.remove(&i).map(|placement| FileRecord {
-                    path: file.path.clone(),
-                    bytes: file.bytes,
-                    placement,
-                    quality: None,
-                }),
+                None => placements
+                    .remove(&i)
+                    .map(|(placement, numbering)| FileRecord {
+                        path: file.path.clone(),
+                        bytes: file.bytes,
+                        placement,
+                        quality: None,
+                        numbering,
+                    }),
             }
         })
         .collect();
@@ -246,7 +271,6 @@ fn sizes_unknown(
 /// names are not weak ([`FileName`]) and give something to search are grouped by key. When they
 /// make one group or none, the whole torrent is one group. When they make two or more, each other
 /// file is a group of its own.
-#[cfg(test)]
 pub(crate) fn name_groups(info: &TorrentInfo) -> Vec<Vec<usize>> {
     named_groups(info)
         .into_iter()
@@ -322,9 +346,10 @@ fn named_groups(info: &TorrentInfo) -> Vec<(Vec<usize>, Search)> {
 pub(crate) fn fetch_target<'a>(
     info: &'a TorrentInfo,
     req: &AcquireRequest,
+    numbering: Option<&Numbering>,
 ) -> Option<&'a TorrentFile> {
     if req.kind == MediaKind::Series {
-        let (_, _, path) = requested_episode_file(info, req)?;
+        let (_, _, path) = requested_episode_file(info, req, numbering)?;
         return info
             .files
             .iter()
@@ -529,16 +554,18 @@ fn place_identified(
     identified: Vec<(Option<HeldTitle>, Vec<usize>)>,
     held_films: &HashSet<u64>,
     checked: Option<usize>,
-) -> (Vec<HeldTitle>, HashMap<usize, Placement>) {
+    shows: &ShowsRead<'_>,
+) -> (Vec<HeldTitle>, HashMap<usize, (Placement, FileNumbering)>) {
     let mut placements = HashMap::new();
     let mut titles: Vec<(HeldTitle, Vec<usize>)> = Vec::new();
     for (title, files) in identified {
         let Some(title) = title else {
-            placements.extend(
-                files
-                    .into_iter()
-                    .map(|i| (i, Placement::Nothing { beside: None })),
-            );
+            placements.extend(files.into_iter().map(|i| {
+                (
+                    i,
+                    (Placement::Nothing { beside: None }, FileNumbering::AsNamed),
+                )
+            }));
             continue;
         };
         match titles
@@ -579,11 +606,67 @@ fn place_identified(
                 })
                 .collect(),
             MediaKind::Movie => film_placements(&videos, title.tmdb_id),
-            MediaKind::Series => show_placements(info, &videos, title.tmdb_id),
+            MediaKind::Series => {
+                placements.extend(shows.place(info, title.tmdb_id, files));
+                continue;
+            }
         };
-        placements.extend(files.iter().copied().zip(placed));
+        let as_named = placed.into_iter().map(|p| (p, FileNumbering::AsNamed));
+        placements.extend(files.iter().copied().zip(as_named));
     }
     (titles.into_iter().map(|(t, _)| t).collect(), placements)
+}
+
+/// What a show's new files are read with ([`ShowsRead::place`]): the shows' translations, the
+/// request the torrent was fetched for and the files the record keeps, which no correction names.
+struct ShowsRead<'a> {
+    numberings: &'a Numberings,
+    fetched: Option<&'a AcquireRequest>,
+    kept: &'a HashMap<&'a str, &'a FileRecord>,
+}
+
+impl ShowsRead<'_> {
+    /// The placement of each of `files`, new files of `info` identified as the show `tmdb_id`, by
+    /// its index in `info.files`. They are read in one numbering with the files the record keeps on
+    /// or beside the show, since the release's files choose it together, under the show's
+    /// translation and for the episode the torrent was fetched for when it names this show
+    /// ([`show_placements`]). Only `files` take what the reading gives: a kept file keeps its
+    /// placement.
+    fn place(
+        &self,
+        info: &TorrentInfo,
+        tmdb_id: u64,
+        files: &[usize],
+    ) -> Vec<(usize, (Placement, FileNumbering))> {
+        let show = TitleRef {
+            kind: MediaKind::Series,
+            tmdb_id,
+        };
+        let of_the_show = |placement: &Placement| match placement {
+            Placement::Episodes { tmdb_id: id, .. } => *id == tmdb_id,
+            Placement::Nothing { beside } => *beside == Some(show),
+            Placement::Film { .. } => false,
+        };
+        let read: Vec<usize> = (0..info.files.len())
+            .filter(|i| {
+                files.contains(i)
+                    || self
+                        .kept
+                        .get(info.files[*i].path.as_str())
+                        .is_some_and(|kept| of_the_show(&kept.placement))
+            })
+            .collect();
+        let videos: Vec<&TorrentFile> = read.iter().map(|&i| &info.files[i]).collect();
+        let searched = self
+            .fetched
+            .filter(|req| req.kind == MediaKind::Series && req.tmdb_id == tmdb_id)
+            .and_then(crate::acquire::searched_episode);
+        let numbering = self.numberings.of(tmdb_id);
+        read.into_iter()
+            .zip(show_placements(info, &videos, tmdb_id, numbering, searched))
+            .filter(|(i, _)| files.contains(i))
+            .collect()
+    }
 }
 
 /// The titles `files` are placed on or beside: those of `stored` as a correction or the record
@@ -777,6 +860,7 @@ mod tests {
             None,
             &nothing_placed(),
             &[],
+            &Numberings::default(),
             tmdb,
             &AtomicBool::new(false),
         )
@@ -1308,6 +1392,7 @@ mod tests {
                 Some(&wanted),
                 &nothing_placed(),
                 &[],
+                &Numberings::default(),
                 &tmdb,
                 &AtomicBool::new(false)
             )
@@ -1343,6 +1428,7 @@ mod tests {
                 Some(&wanted),
                 &known,
                 &[],
+                &Numberings::default(),
                 &tmdb,
                 &AtomicBool::new(false)
             )
@@ -1378,6 +1464,7 @@ mod tests {
                 Some(&wanted),
                 &known,
                 &[],
+                &Numberings::default(),
                 &tmdb,
                 &AtomicBool::new(false)
             )
@@ -2061,6 +2148,7 @@ mod tests {
                 Some(&wanted),
                 &nothing_placed(),
                 &[],
+                &Numberings::default(),
                 &tmdb,
                 &AtomicBool::new(false)
             )
@@ -2091,6 +2179,7 @@ mod tests {
                 Some(&wanted),
                 &nothing_placed(),
                 &[],
+                &Numberings::default(),
                 &tmdb,
                 &AtomicBool::new(false)
             )
@@ -2130,6 +2219,7 @@ mod tests {
                 Some(&wanted),
                 &nothing_placed(),
                 &[],
+                &Numberings::default(),
                 &tmdb,
                 &AtomicBool::new(false)
             )
@@ -2171,6 +2261,7 @@ mod tests {
                 None,
                 &nothing_placed(),
                 &[],
+                &Numberings::default(),
                 &tmdb,
                 &AtomicBool::new(false)
             )
@@ -2194,6 +2285,7 @@ mod tests {
                 None,
                 &nothing_placed(),
                 &[],
+                &Numberings::default(),
                 &tmdb,
                 &AtomicBool::new(false)
             )
@@ -2219,7 +2311,16 @@ mod tests {
 
         let down = AtomicBool::new(true);
         assert_eq!(
-            place_torrent(&set, None, &nothing_placed(), &[], &tmdb, &down).await,
+            place_torrent(
+                &set,
+                None,
+                &nothing_placed(),
+                &[],
+                &Numberings::default(),
+                &tmdb,
+                &down
+            )
+            .await,
             Placing::TmdbUnavailable
         );
         assert_eq!(
@@ -2230,7 +2331,16 @@ mod tests {
 
         let down = AtomicBool::new(false);
         assert_eq!(
-            place_torrent(&set, None, &nothing_placed(), &[], &tmdb, &down).await,
+            place_torrent(
+                &set,
+                None,
+                &nothing_placed(),
+                &[],
+                &Numberings::default(),
+                &tmdb,
+                &down
+            )
+            .await,
             Placing::TmdbUnavailable
         );
         assert!(searches(&server).contains(&"Quantum of Solace".to_string()));
@@ -2261,7 +2371,16 @@ mod tests {
         };
 
         assert_eq!(
-            place_torrent(&info, None, &known, &[], &tmdb, &AtomicBool::new(false)).await,
+            place_torrent(
+                &info,
+                None,
+                &known,
+                &[],
+                &Numberings::default(),
+                &tmdb,
+                &AtomicBool::new(false)
+            )
+            .await,
             Placing::Done(known.clone())
         );
         assert_eq!(searches(&server), Vec::<String>::new());
@@ -2282,7 +2401,16 @@ mod tests {
         };
 
         assert_eq!(
-            place_torrent(&lapsed, None, &known, &[], &tmdb, &AtomicBool::new(false)).await,
+            place_torrent(
+                &lapsed,
+                None,
+                &known,
+                &[],
+                &Numberings::default(),
+                &tmdb,
+                &AtomicBool::new(false)
+            )
+            .await,
             Placing::Done(known.clone())
         );
         assert_eq!(searches(&server), Vec::<String>::new());
@@ -2314,6 +2442,7 @@ mod tests {
                 None,
                 &known,
                 &[],
+                &Numberings::default(),
                 &tmdb,
                 &AtomicBool::new(false)
             )
@@ -2329,6 +2458,7 @@ mod tests {
                 None,
                 &known,
                 &[],
+                &Numberings::default(),
                 &tmdb,
                 &AtomicBool::new(false)
             )
@@ -2365,7 +2495,16 @@ mod tests {
             &[(PACK_E01, 1_200_000_000), (PACK_E03, 1_300_000_000)],
         );
         assert_eq!(
-            place_torrent(&info, None, &known, &[], &tmdb, &AtomicBool::new(false)).await,
+            place_torrent(
+                &info,
+                None,
+                &known,
+                &[],
+                &Numberings::default(),
+                &tmdb,
+                &AtomicBool::new(false)
+            )
+            .await,
             Placing::Done(Placed {
                 titles: vec![stored_show(11, "Some Show", "2019")],
                 files: vec![first, episode_file(PACK_E03, 1_300_000_000, 11, &[(1, 3)])],
@@ -2388,7 +2527,16 @@ mod tests {
         for (new, bytes) in [(SD, 3 * GB), (UHD, 20 * GB)] {
             let info = torrent("Skyfall.2012", &[(HD, 9 * GB), (new, bytes)]);
             assert_eq!(
-                place_torrent(&info, None, &known, &[], &tmdb, &AtomicBool::new(false)).await,
+                place_torrent(
+                    &info,
+                    None,
+                    &known,
+                    &[],
+                    &Numberings::default(),
+                    &tmdb,
+                    &AtomicBool::new(false)
+                )
+                .await,
                 Placing::Done(Placed {
                     titles: known.titles.clone(),
                     files: vec![
@@ -2429,7 +2577,16 @@ mod tests {
         let mut files = known.files.clone();
         files.push(film_file(BOND_CASINO, 8 * GB, 36557));
         assert_eq!(
-            place_torrent(&info, None, &known, &[], &tmdb, &AtomicBool::new(false)).await,
+            place_torrent(
+                &info,
+                None,
+                &known,
+                &[],
+                &Numberings::default(),
+                &tmdb,
+                &AtomicBool::new(false)
+            )
+            .await,
             Placing::Done(Placed { titles, files })
         );
         let searched = searches(&server);
@@ -2463,7 +2620,16 @@ mod tests {
         let mut files = known.files.clone();
         files.push(film_file(EXTRA_FILM, 9 * GB, 37724));
         assert_eq!(
-            place_torrent(&info, None, &known, &[], &tmdb, &AtomicBool::new(false)).await,
+            place_torrent(
+                &info,
+                None,
+                &known,
+                &[],
+                &Numberings::default(),
+                &tmdb,
+                &AtomicBool::new(false)
+            )
+            .await,
             Placing::Done(Placed {
                 titles: vec![stored_show(11, "Some Show", "2019"), skyfall()],
                 files,
@@ -2522,6 +2688,7 @@ mod tests {
                 None,
                 &nothing_placed(),
                 &[to_inception(MISNAMED, 9 * GB)],
+                &Numberings::default(),
                 &tmdb,
                 &AtomicBool::new(false)
             )
@@ -2548,6 +2715,7 @@ mod tests {
                 Some(&wanted),
                 &nothing_placed(),
                 &[to_inception(CHECKED, 7 * GB)],
+                &Numberings::default(),
                 &tmdb,
                 &AtomicBool::new(false)
             )
@@ -2579,6 +2747,7 @@ mod tests {
                 Some(&wanted),
                 &nothing_placed(),
                 &[to_inception(MISNAMED, 9 * GB)],
+                &Numberings::default(),
                 &tmdb,
                 &AtomicBool::new(false)
             )
@@ -2623,6 +2792,7 @@ mod tests {
                 Some(&wanted),
                 &nothing_placed(),
                 &[nothing],
+                &Numberings::default(),
                 &tmdb,
                 &AtomicBool::new(false)
             )
@@ -2660,6 +2830,7 @@ mod tests {
                 Some(&wanted),
                 &nothing_placed(),
                 &[to_inception(UHD, 20 * GB)],
+                &Numberings::default(),
                 &tmdb,
                 &AtomicBool::new(false)
             )
@@ -2698,6 +2869,7 @@ mod tests {
                 None,
                 &known,
                 &[to_inception(MISNAMED, 9 * GB)],
+                &Numberings::default(),
                 &tmdb,
                 &AtomicBool::new(false)
             )
@@ -2729,6 +2901,7 @@ mod tests {
                 None,
                 &nothing_placed(),
                 &[to_inception(BOND_SKYFALL, 9 * GB)],
+                &Numberings::default(),
                 &tmdb,
                 &AtomicBool::new(false)
             )
@@ -2764,6 +2937,7 @@ mod tests {
                 None,
                 &nothing_placed(),
                 &[nothing],
+                &Numberings::default(),
                 &tmdb,
                 &AtomicBool::new(false)
             )
@@ -2797,6 +2971,7 @@ mod tests {
                 None,
                 &nothing_placed(),
                 &[to_skyfall],
+                &Numberings::default(),
                 &tmdb,
                 &AtomicBool::new(false)
             )
@@ -2829,6 +3004,7 @@ mod tests {
                 None,
                 &known,
                 &[to_inception(MISNAMED, 9 * GB)],
+                &Numberings::default(),
                 &tmdb,
                 &AtomicBool::new(false)
             )
@@ -2854,6 +3030,7 @@ mod tests {
                 None,
                 &nothing_placed(),
                 std::slice::from_ref(&correction),
+                &Numberings::default(),
                 &tmdb,
                 &AtomicBool::new(false)
             )
@@ -2869,6 +3046,7 @@ mod tests {
                 None,
                 &nothing_placed(),
                 &[correction],
+                &Numberings::default(),
                 &tmdb,
                 &AtomicBool::new(false)
             )
@@ -2886,6 +3064,7 @@ mod tests {
                 None,
                 &nothing_placed(),
                 &[],
+                &Numberings::default(),
                 &tmdb,
                 &AtomicBool::new(false)
             )
@@ -2908,6 +3087,7 @@ mod tests {
                 None,
                 &nothing_placed(),
                 &[elsewhere],
+                &Numberings::default(),
                 &tmdb,
                 &AtomicBool::new(false)
             )
@@ -2940,7 +3120,7 @@ mod tests {
     }
 
     fn target_path(info: &TorrentInfo, req: &AcquireRequest) -> Option<String> {
-        fetch_target(info, req).map(|f| f.path.clone())
+        fetch_target(info, req, None).map(|f| f.path.clone())
     }
 
     #[test]
@@ -3078,6 +3258,235 @@ mod tests {
         assert_eq!(
             target_path(&codeless, &ninth).as_deref(),
             Some("Some.Show.S04.1080p/Season 04/E09 - The Reunion.mkv")
+        );
+    }
+
+    const MONEY_HEIST: Answer = ("tv", "Money Heist", 71446, "Money Heist", "2017-05-02");
+
+    fn money_heist() -> HeldTitle {
+        found(MediaKind::Series, 71446, "Money Heist", "2017")
+    }
+
+    /// Money Heist's translation, in force.
+    fn money_heist_numbering() -> Numberings {
+        let row = crate::numbering::fixtures::row_in_force(
+            "tt6468322",
+            crate::numbering::fixtures::money_heist(),
+        );
+        Numberings::from_rows(&[(71446, row)])
+    }
+
+    /// The files of `info`, fetched for `fetched` or added directly, placed with the corrections
+    /// `corrections` while Money Heist's translation is in force.
+    async fn placed_with_money_heist(
+        info: &TorrentInfo,
+        fetched: Option<&AcquireRequest>,
+        corrections: &[crate::corrections::Correction],
+        tmdb: &TmdbClient,
+    ) -> Placed {
+        match place_torrent(
+            info,
+            fetched,
+            &nothing_placed(),
+            corrections,
+            &money_heist_numbering(),
+            tmdb,
+            &AtomicBool::new(false),
+        )
+        .await
+        {
+            Placing::Done(placed) => placed,
+            other => panic!("{}: {other:?}", info.filename),
+        }
+    }
+
+    /// The file at `path` placed on Money Heist's TMDB `episodes`, which its name numbers
+    /// otherwise.
+    fn translated(path: &str, bytes: u64, episodes: &[(u32, u32)]) -> FileRecord {
+        FileRecord {
+            numbering: FileNumbering::Translated,
+            ..episode_file(path, bytes, 71446, episodes)
+        }
+    }
+
+    /// Rule 8 of the numbering design: a pack of the search's season 5, added directly, is in the
+    /// search's numbering, so each file is placed on TMDB's season 3.
+    #[tokio::test]
+    async fn a_pack_of_part_5_is_placed_on_season_3() {
+        let (_server, tmdb) = tmdb(&[MONEY_HEIST], &[]).await;
+        let paths: Vec<String> = (1..=10)
+            .map(|e| format!("Money.Heist.S05.1080p/Money.Heist.S05E{e:02}.1080p.mkv"))
+            .collect();
+        let files: Vec<(&str, u64)> = paths.iter().map(|p| (p.as_str(), GB)).collect();
+        let info = torrent("Money.Heist.S05.1080p", &files);
+        let placed = placed_with_money_heist(&info, None, &[], &tmdb).await;
+        assert_eq!(placed.titles, vec![money_heist()]);
+        let expected: Vec<FileRecord> = paths
+            .iter()
+            .zip(1..)
+            .map(|(path, e)| translated(path, GB, &[(3, e)]))
+            .collect();
+        assert_eq!(placed.files, expected);
+    }
+
+    /// Netflix's cut of TMDB's season 1 is the search's seasons 1 and 2, none of whose episodes
+    /// TMDB lists. A file of it added directly is read in the search's numbering and placed on no
+    /// episode, beside the show.
+    #[tokio::test]
+    async fn a_netflix_cut_file_added_directly_is_placed_on_nothing() {
+        const FILE: &str = "Money.Heist.S01E05.1080p.mkv";
+        let (_server, tmdb) = tmdb(&[MONEY_HEIST], &[]).await;
+        let info = torrent(FILE, &[(FILE, GB)]);
+        let placed = placed_with_money_heist(&info, None, &[], &tmdb).await;
+        assert_eq!(placed.titles, vec![money_heist()]);
+        assert_eq!(
+            placed.files,
+            vec![FileRecord {
+                numbering: FileNumbering::NotInTmdb,
+                ..beside(FILE, GB, MediaKind::Series, 71446)
+            }]
+        );
+    }
+
+    /// Rule 8: a release fetched for a TMDB episode the search lacks was found by TMDB's own
+    /// number, so a name TMDB also lists is read as TMDB's.
+    #[tokio::test]
+    async fn a_release_fetched_for_an_episode_the_search_lacks_is_read_as_named() {
+        const FILE: &str = "Money.Heist.S01E05.1080p.mkv";
+        let (_server, tmdb) = tmdb(&[], &[]).await;
+        let info = torrent(FILE, &[(FILE, GB)]);
+        let fetched = request(
+            MediaKind::Series,
+            71446,
+            "Money Heist",
+            "2017",
+            Some((1, 5)),
+        );
+        let placed = placed_with_money_heist(&info, Some(&fetched), &[], &tmdb).await;
+        assert_eq!(placed.files, vec![episode_file(FILE, GB, 71446, &[(1, 5)])]);
+    }
+
+    /// Rule 9: a corrected file is placed as its correction says, and takes no part in choosing
+    /// the release's numbering. Its name `S07E01`, which the search lacks, would have the others
+    /// read as TMDB's.
+    #[tokio::test]
+    async fn a_correction_outranks_the_translation() {
+        const CORRECTED: &str = "Money.Heist.Pack/Money.Heist.S07E01.1080p.mkv";
+        const OTHER: &str = "Money.Heist.Pack/Money.Heist.S05E02.1080p.mkv";
+        let (_server, tmdb) = tmdb(&[MONEY_HEIST], &[]).await;
+        let info = torrent("Money.Heist.Pack", &[(CORRECTED, GB), (OTHER, GB)]);
+        let to = Placement::Episodes {
+            tmdb_id: 71446,
+            episodes: vec![(3, 1)],
+        };
+        let correction = crate::corrections::Correction {
+            title: Some(stored_show(71446, "Money Heist", "2017")),
+            ..crate::corrections::fixtures::correction(
+                CORRECTED,
+                GB,
+                Placement::Nothing { beside: None },
+                to,
+            )
+        };
+        let placed = placed_with_money_heist(&info, None, &[correction], &tmdb).await;
+        assert_eq!(
+            placed.files,
+            vec![
+                episode_file(CORRECTED, GB, 71446, &[(3, 1)]),
+                translated(OTHER, GB, &[(3, 2)]),
+            ]
+        );
+    }
+
+    /// The file a fetch checked is found as the check found it, without the corrected files. Read
+    /// with the corrected `S07E01`, which the search lacks, the other file would be TMDB's S03E01,
+    /// the episode fetched; read without it, the file is the search's S03E01, TMDB's S02E01, so
+    /// the fetch names no file, and TMDB is searched for the release by its names, which place
+    /// the file on the episode that reading gives.
+    #[tokio::test]
+    async fn the_fetched_file_is_found_without_the_corrected_files() {
+        const CORRECTED: &str = "Money.Heist.Pack/Money.Heist.S07E01.1080p.mkv";
+        const OTHER: &str = "Money.Heist.Pack/Money.Heist.S03E01.1080p.mkv";
+        let (server, tmdb) = tmdb(&[MONEY_HEIST], &[]).await;
+        let info = torrent("Money.Heist.Pack", &[(CORRECTED, GB), (OTHER, GB)]);
+        let correction = crate::corrections::fixtures::correction(
+            CORRECTED,
+            GB,
+            Placement::Nothing { beside: None },
+            Placement::Nothing { beside: None },
+        );
+        let req = request(
+            MediaKind::Series,
+            71446,
+            "Money Heist",
+            "2017",
+            Some((3, 1)),
+        );
+        let placed = placed_with_money_heist(&info, Some(&req), &[correction], &tmdb).await;
+        assert!(
+            searches(&server).contains(&"Money Heist".to_string()),
+            "{:?}",
+            searches(&server)
+        );
+        assert_eq!(
+            placed.titles.iter().map(|t| t.tmdb_id).collect::<Vec<_>>(),
+            [71446]
+        );
+        assert_eq!(
+            placed.files.iter().find(|f| f.path == OTHER),
+            Some(&translated(OTHER, GB, &[(2, 1)]))
+        );
+    }
+
+    /// A file of the fetched show whose name gives no title is a name group of its own, and the
+    /// placing reads it apart from the show's titled files, as the check does. Read with
+    /// `Money.Heist.S10E01`, a number the search lacks, it would be TMDB's S05E02, which TMDB
+    /// does not have; read alone it is the search's S05E02, TMDB's S03E02, the episode fetched.
+    #[tokio::test]
+    async fn a_file_in_a_name_group_of_its_own_is_read_as_the_check_reads_it() {
+        const TITLED: &str = "Money.Heist.S10E01.1080p.mkv";
+        const OTHER: &str = "Other.Show.S01E01.1080p.mkv";
+        const BARE: &str = "S05E02.1080p.mkv";
+        let (_server, tmdb) = tmdb(&[MONEY_HEIST], &[]).await;
+        let info = torrent("Mixed.Pack", &[(TITLED, GB), (OTHER, GB), (BARE, GB)]);
+        assert_eq!(
+            name_groups(&info).len(),
+            3,
+            "each file is a group of its own"
+        );
+        let req = request(
+            MediaKind::Series,
+            71446,
+            "Money Heist",
+            "2017",
+            Some((3, 2)),
+        );
+        let numbering = money_heist_numbering();
+        let checked = crate::acquire::read_release(&info, &[], numbering.of(71446), Some((3, 2)));
+        assert_eq!(checked.episodes_of(BARE), [(3, 2)]);
+        let placed = placed_with_money_heist(&info, Some(&req), &[], &tmdb).await;
+        assert_eq!(
+            placed.files.iter().find(|f| f.path == BARE),
+            Some(&translated(BARE, GB, &[(3, 2)]))
+        );
+    }
+
+    /// Rule 8: a release is read in one numbering for each show it holds. Some Show has no
+    /// translation, so its file is read as named beside Money Heist's translated one.
+    #[tokio::test]
+    async fn two_shows_in_one_release_are_each_read_in_their_own_numbering() {
+        const HEIST: &str = "Mixed.Pack/Money.Heist.S05E01.1080p.mkv";
+        const SOME: &str = "Mixed.Pack/Some.Show.S05E01.1080p.mkv";
+        let (_server, tmdb) = tmdb(&[MONEY_HEIST, SOME_SHOW], &[]).await;
+        let info = torrent("Mixed.Pack", &[(HEIST, GB), (SOME, GB)]);
+        let placed = placed_with_money_heist(&info, None, &[], &tmdb).await;
+        assert_eq!(placed.titles, vec![money_heist(), some_show()]);
+        assert_eq!(
+            placed.files,
+            vec![
+                translated(HEIST, GB, &[(3, 1)]),
+                episode_file(SOME, GB, 11, &[(5, 1)]),
+            ]
         );
     }
 }

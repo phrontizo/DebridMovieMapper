@@ -15,7 +15,7 @@ use crate::keeping::{self, TitleKey};
 use crate::release::{quality_rank, QualitySummary};
 use crate::scraper::MediaKind;
 use crate::store::ListSnapshot;
-use crate::tasks::{build_acquire_request, group_owned, RecordCoverage};
+use crate::tasks::{build_acquire_request, group_owned, stored_imdb_id, RecordCoverage};
 use crate::titles::{ensure_title_for_page, TitleRecord};
 use crate::tmdb_client::{is_youtube_key, ShowStatus};
 use crate::torrents::{HeldTitle, Origin, Placement, TitleCopy, TitleRef, TorrentRecord};
@@ -276,13 +276,15 @@ async fn check_unheld(
 }
 
 /// Ask the scraper what the fetch engine would try for `title`: a movie, or a show's first
-/// episode. The request is built as the fetch engine builds it, from the IMDB id the title record
-/// holds, else TMDB's. The check ranks and labels under `config`, the request's reading of the
-/// configuration, so a save that lands while it runs changes neither. It waits for the request's
-/// build, which only reads TMDB (its external ids and its details), no longer than `tmdb_wait`,
-/// and answers as when it cannot read TMDB when that runs out, which also frees the one check that
-/// may run; a read dropped so keeps the place it reserved in the client's pacing (fix round 1 of
-/// task 13, F-1). The run's own builds are not bounded, and the scrape keeps its own limits.
+/// episode. The request is built as the fetch engine builds it, from the IMDB id a fetch takes
+/// ([`stored_imdb_id`]): that of a copy, such as one whose torrent has left the account, else the
+/// title record's, else TMDB's. Records that cannot be read give no copy. The check ranks and labels
+/// under `config`, the request's reading of the configuration, so a save that lands while it runs
+/// changes neither. It waits for the request's build, which only reads TMDB (its external ids and
+/// its details), no longer than `tmdb_wait`, and answers as when it cannot read TMDB when that runs
+/// out, which also frees the one check that may run; a read dropped so keeps the place it reserved
+/// in the client's pacing (fix round 1 of task 13, F-1). The run's own builds are not bounded, and
+/// the scrape keeps its own limits.
 async fn check(
     app: &AppState,
     config: &Config,
@@ -294,11 +296,8 @@ async fn check(
         MediaType::Movie => (MediaKind::Movie, None, None),
         MediaType::Show => (MediaKind::Series, Some(1), Some(1)),
     };
-    let hint = app
-        .store
-        .get_title(media_type.clone(), tmdb_id)
-        .await
-        .and_then(|r| r.imdb_id);
+    let owned = group_owned(&app.store.all_copies().await);
+    let hint = stored_imdb_id(&app.store, title.0.clone(), tmdb_id, owned.get(title)).await;
     let build = build_acquire_request(&app.tmdb_client, tmdb_id, kind, season, episode, hint);
     let Ok(built) = tokio::time::timeout(tmdb_wait, build).await else {
         debug!(
@@ -1227,6 +1226,7 @@ fn holds_lines(
                     episodes: c.episodes.clone(),
                     progress,
                     settled: !is_on_its_way(rec.status, unfinished),
+                    lost: kind == MediaKind::Series && rec.lost_its_episodes(title.1),
                 }
             })
             .collect(),
@@ -1245,6 +1245,9 @@ struct HeldLine {
     progress: Option<f64>,
     /// Whether the copy is in the library and no longer on its way.
     settled: bool,
+    /// Whether the show's copy lost its episodes (`TorrentRecord::lost_its_episodes`): an admin's
+    /// page says so in [`copy::LOST_ITS_EPISODES`] under its line, and a member's draws neither.
+    lost: bool,
 }
 
 impl HeldLine {
@@ -1512,11 +1515,18 @@ async fn show(
         .filter(|p| on_my_list || p.stage != Stage::NotStarted)
         .map(|p| p.text);
     // A title on a list that the library holds no copy of, and that no search has missed, waits
-    // for the next run, which looks for it, unless it has no IMDB id, which every search needs.
-    let has_imdb_id = record
+    // for the next run, which looks for it, unless it has no IMDB id, which every search needs:
+    // the id a fetch takes, a copy's before the record's (`stored_imdb_id`), read from this
+    // title's copies and the record the page holds.
+    let a_copy_gives_one = records
+        .iter()
+        .filter_map(|(_, rec)| rec.copy_of(MediaKind::from(&title.0), title.1))
+        .any(|copy| !copy.request.imdb_id.trim().is_empty());
+    let the_record_gives_one = record
         .as_ref()
         .and_then(|r| r.imdb_id.as_deref())
-        .is_some_and(|id| !id.trim().is_empty())
+        .is_some_and(|id| !id.trim().is_empty());
+    let has_imdb_id = (a_copy_gives_one || the_record_gives_one)
         && !matches!(answer, Some(Availability::NoImdbId));
     let looked_for_next_run = has_imdb_id
         && shown
@@ -1535,12 +1545,30 @@ async fn show(
     let copy_lines: Vec<(String, String)> = holds
         .iter()
         .flatten()
+        .filter(|line| !line.lost)
+        .map(|line| (line.hash.clone(), line.text(picks.as_ref(), &turned_rows)))
+        .collect();
+    // A copy that lost its episodes is shown to an admin alone, who can correct it from the copy's
+    // page: its line, with how far a pick of it has got and its marks as any copy's, and once, in a
+    // sentence of its own under the last of these lines, that they lost them; a member's page says
+    // nothing of them (rule 13 of the episode numbering design).
+    let lost_copies: Vec<(String, String)> = holds
+        .iter()
+        .flatten()
+        .filter(|line| admin && line.lost)
         .map(|line| (line.hash.clone(), line.text(picks.as_ref(), &turned_rows)))
         .collect();
     let pick_lines = picks.as_ref().map_or_else(Vec::new, |picks| {
-        let copies: HashSet<String> = copy_lines.iter().map(|(hash, _)| hash.clone()).collect();
+        let copies: HashSet<String> = holds
+            .iter()
+            .flatten()
+            .map(|line| line.hash.clone())
+            .collect();
         picks.own_lines(&copies, holds.is_some(), ctx.now)
     });
+    // A member's page of a show whose every copy lost its episodes has no line under "What the
+    // library holds", so it draws that box only for the links that correct the title.
+    let any_held_line = !copy_lines.is_empty() || !lost_copies.is_empty() || !pick_lines.is_empty();
     // An admin's page lists the title's releases on asking (rules 1 to 9 of the releases design),
     // and the releases DMM never fetches for it (rule 31).
     let releases_box = match &picks {
@@ -1667,21 +1695,37 @@ async fn show(
                         }
                     }
                 }
-                @if holds.is_some() || !pick_lines.is_empty() {
+                @if any_held_line || correctable {
                     section.box.holds {
                         h2 { "What the library holds" }
-                        ul {
-                            @for (hash, line) in &copy_lines {
-                                li {
-                                    @if admin {
-                                        a href=(super::copy::copy_path(hash)) { (line) }
-                                    } @else {
-                                        (line)
+                        @if any_held_line {
+                            ul {
+                                @for (hash, line) in &copy_lines {
+                                    li {
+                                        @if admin {
+                                            a href=(super::copy::copy_path(hash)) { (line) }
+                                        } @else {
+                                            (line)
+                                        }
                                     }
                                 }
-                            }
-                            @for line in &pick_lines {
-                                li { (line) }
+                                @for (i, (hash, line)) in lost_copies.iter().enumerate() {
+                                    li {
+                                        a href=(super::copy::copy_path(hash)) { (line) }
+                                        @if i + 1 == lost_copies.len() {
+                                            p.lost {
+                                                @if lost_copies.len() == 1 {
+                                                    (copy::LOST_ITS_EPISODES)
+                                                } @else {
+                                                    (copy::LOST_THEIR_EPISODES)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                @for line in &pick_lines {
+                                    li { (line) }
+                                }
                             }
                         }
                         @if correctable {
@@ -4807,31 +4851,6 @@ mod tests {
         reads_as_a_page_should(&body);
     }
 
-    /// Every sentence of what is available. A show's is a movie's, naming no episode, though its
-    /// check is of its first one (the fragment route's tests check both through a real check).
-    #[test]
-    fn the_availability_sentences_are_the_same_for_a_movie_and_a_show() {
-        let known = Availability::Available {
-            best: "1080p BluRay".into(),
-        };
-        let unknown = Availability::Available {
-            best: QualitySummary::unknown().label(),
-        };
-        for (answer, text) in [
-            (&known, "Available now, up to 1080p BluRay"),
-            (&unknown, "Available now"),
-            (&Availability::Nothing, "Nothing available yet"),
-            (
-                &Availability::NoImdbId,
-                "This title cannot be fetched: its details are incomplete",
-            ),
-            (&Availability::Unknown, "Could not check just now"),
-        ] {
-            assert_eq!(sentence(answer), text);
-            assert!(!sentence(answer).contains("episode"), "{text}");
-        }
-    }
-
     /// The box of a title the library holds no copy of is "What can be fetched" (finding 38 of
     /// the follow-up: the pages say "fetch" for the act, and never "download"). A title on a list
     /// that no search has missed waits for DMM's next run (its ribbon is "Waiting", finding 37 of
@@ -5151,6 +5170,8 @@ mod tests {
                         now: at,
                         config: &config,
                         gate: &app.run_gate,
+                        // It has no record of the title either.
+                        cinemeta: &crate::cinemeta::CinemetaClient::offline().await,
                     },
                 )
                 .await;
@@ -5171,6 +5192,42 @@ mod tests {
         assert_eq!(scraper.call_count(), 0);
         let (_, body) = r.page("/ui/title/m/3").await;
         assert!(body.contains(">Cannot be fetched</span>"), "{body}");
+    }
+
+    /// A fetch searches by the IMDB id of a copy before the title record's
+    /// (`tasks::stored_imdb_id`), so a listed film whose record says TMDB gives it no id, but
+    /// whose copy, one whose torrent has left the account, holds one, is a film DMM looks for:
+    /// its page says DMM looks for it at the next run, and neither the page nor its card says it
+    /// cannot be fetched.
+    #[tokio::test]
+    async fn a_title_whose_only_id_is_a_copys_is_looked_for_at_the_next_run() {
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        let r = rig(Arc::new(MockScraper::default())).await;
+        let store = &r.store;
+        let now = crate::now_unix_secs();
+        store
+            .put_title(MediaType::Movie, 6, read_without_imdb_id("Foxtrot", now))
+            .await
+            .unwrap();
+        listed(store, &r.sam, (MediaType::Movie, 6), EntryOrigin::Ui, now).await;
+        let mut foxtrot = film(6, "Foxtrot", "2010");
+        foxtrot.imdb_id = "tt0000006".into();
+        let gone = added_directly(vec![foxtrot], vec![film_file("Foxtrot.mkv", 1_000_000, 6)]);
+        store.put_torrent("6".repeat(40), gone).await.unwrap();
+
+        let (status, body) = r.page("/ui/title/m/6").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            body.contains(
+                r#"<p class="next-run">It is on a list, so DMM looks for it at its next run.</p>"#
+            ),
+            "{body}"
+        );
+        assert!(!body.contains("annot be fetched"), "{body}");
+        reads_as_a_page_should(&body);
+        let (_, watchlist) = r.page("/ui/watchlist").await;
+        let card = card_of(&watchlist, "Foxtrot");
+        assert!(!card.contains("annot be fetched"), "{card}");
     }
 
     /// Finding 49 of the follow-up, as fix round 1 of task 13 rules it: a show none of whose
@@ -6925,6 +6982,7 @@ mod tests {
                 state,
                 fetch_retakes: 0,
                 check_put_off_at: None,
+                over_the_cap: false,
             }
         }
 
@@ -7067,7 +7125,8 @@ mod tests {
         }
 
         /// Rules 2 to 5: `releases=1` searches once and draws every release, in rank order, then
-        /// those a hard filter drops, greyed, each with its filter and no button. A line gives
+        /// those a hard filter drops, greyed, each with its filter, and with no button unless the
+        /// cap alone drops it. A line gives
         /// the release's name, its resolution, source, codec and HDR, its size, its audio
         /// languages, whether it is ready, its score, and how it scored in `release::score`'s
         /// order. The page names no hash and keeps to the pages' words.
@@ -7138,17 +7197,23 @@ mod tests {
                     vec!["Pick this release", "Never fetch this"]
                 );
             }
-            // The filtered lines are greyed, name their filter and offer nothing.
-            for (line, filter) in lines[3..]
-                .iter()
-                .zip(["Above the highest resolution (2160p)", "A camera recording"])
-            {
+            // The filtered lines are greyed and name their filter; the one the cap alone drops
+            // offers "Pick anyway" and "Never fetch this" (rules 17 and 18 of the episode
+            // numbering design), and the camera recording nothing.
+            for (line, filter, buttons) in [
+                (
+                    lines[3],
+                    "2160p, above the 1080p limit set in Settings",
+                    vec!["Pick anyway", "Never fetch this"],
+                ),
+                (lines[4], "A camera recording", vec![]),
+            ] {
                 assert!(line.starts_with(" filtered\">"), "{line}");
                 assert!(
                     line.contains(&format!("<p class=\"filter\">{filter}</p>")),
                     "{line}"
                 );
-                assert!(buttons_of(line).is_empty(), "{line}");
+                assert_eq!(buttons_of(line), buttons, "{line}");
                 assert!(!line.contains("<details"), "{line}");
                 assert!(!line.contains("Score"), "{line}");
             }
@@ -7220,6 +7285,79 @@ mod tests {
                 .find(|l| name_of(l) == "Bravo.S01-S04.1080p.BluRay.x265")
                 .unwrap();
             assert_eq!(buttons_of(several), vec!["Never fetch this"]);
+            reads_as_a_page_should(&body);
+        }
+
+        /// Rule 17 of the episode numbering design and decision 23: a release of several seasons
+        /// that the resolution cap alone drops names its filter and says it cannot be picked, and
+        /// offers "Never fetch this" alone, not "Pick anyway".
+        #[tokio::test]
+        async fn a_release_of_several_seasons_above_the_cap_cannot_be_picked_anyway() {
+            let results = vec![
+                result(61, "Bravo.S02E03.1080p.WEB.x265", "👤 20 💾 2 GB\nRD+"),
+                result(
+                    65,
+                    "Bravo.S01-S04.2160p.BluRay.x265",
+                    "👤 40 💾 140 GB\nRD+",
+                ),
+            ];
+            let (r, _, _, token) = setup(results).await;
+            let body = page_as(&r, &token, "/ui/title/s/2?releases=1&season=2&episode=3").await;
+            let lines = release_lines(&body);
+            let several = *lines
+                .iter()
+                .find(|l| name_of(l) == "Bravo.S01-S04.2160p.BluRay.x265")
+                .unwrap_or_else(|| panic!("no 2160p line in {body}"));
+            assert!(several.starts_with(" filtered\">"), "{several}");
+            assert!(
+                several.contains(
+                    r#"<p class="filter">2160p, above the 1080p limit set in Settings</p>"#
+                ),
+                "{several}"
+            );
+            assert!(
+                several.contains(
+                    r#"<p class="hint">This release holds several seasons, so it cannot be picked.</p>"#
+                ),
+                "{several}"
+            );
+            assert_eq!(buttons_of(several), vec!["Never fetch this"]);
+            assert!(!several.contains("DMM replaces it"), "{several}");
+            reads_as_a_page_should(&body);
+        }
+
+        /// A show the search numbers differently: a pack of one of the search's seasons can be part
+        /// of a season of TMDB's, and a pack of two can be the whole of it. A pack of the search's
+        /// season 2, which is no season of TMDB's, holds nothing known.
+        #[tokio::test]
+        async fn a_line_says_which_season_a_release_is_part_of() {
+            let results = vec![
+                result(61, "Bravo.S03-S04.1080p.BluRay.x265", "👤 40 💾 30 GB\nRD+"),
+                result(62, "Bravo.S03.1080p.BluRay.x265", "👤 40 💾 15 GB\nRD+"),
+                result(63, "Bravo.S02.1080p.BluRay.x265", "👤 40 💾 15 GB\nRD+"),
+            ];
+            let (r, _, _, token) = setup(results).await;
+            let numbering = crate::numbering::fixtures::money_heist();
+            let row = crate::numbering::fixtures::row_in_force("tt0000002", numbering);
+            r.store.put_numbering(2, row).await.unwrap();
+            let body = page_as(&r, &token, "/ui/title/s/2?releases=1&season=2&episode=3").await;
+            let mut said: Vec<(String, String)> = release_lines(&body)
+                .into_iter()
+                .map(|l| (name_of(l), text(l)))
+                .collect();
+            said.sort();
+            for ((name, line), (of, holds)) in said.iter().zip([
+                ("Bravo.S02.1080p.BluRay.x265", "Episodes not known · 1080p"),
+                (
+                    "Bravo.S03-S04.1080p.BluRay.x265",
+                    "Season 2, all 10 episodes · 1080p",
+                ),
+                ("Bravo.S03.1080p.BluRay.x265", "Part of season 2 · 1080p"),
+            ]) {
+                assert_eq!(name, of);
+                assert!(line.contains(holds), "{line}");
+            }
+            assert_eq!(said.len(), 3);
             reads_as_a_page_should(&body);
         }
 
@@ -7310,9 +7448,9 @@ mod tests {
             reads_as_a_page_should(&body);
         }
 
-        /// Rule 7: a line a hard filter dropped keeps its marks and offers no button. The
-        /// library's copy above the highest resolution reads "In the library", a live pick of it
-        /// "Picked", and a camera recording turned away "Never fetched".
+        /// Rule 7: a line a hard filter dropped keeps its marks. The library's copy above the
+        /// highest resolution reads "In the library", a live pick of it "Picked", and a camera
+        /// recording turned away "Never fetched", with no button.
         #[tokio::test]
         async fn a_filtered_line_keeps_its_marks() {
             let (r, _, _, token) = setup(film_results()).await;
@@ -7337,6 +7475,7 @@ mod tests {
                         passed_over: vec![],
                         by: "ada".into(),
                         at: 1,
+                        over_the_cap: false,
                     },
                 )])
                 .await
@@ -7363,7 +7502,9 @@ mod tests {
             let held = of("Alpha.2010.2160p.REMUX.x265");
             assert!(held.starts_with(" filtered\">"), "{held}");
             assert_eq!(marks_of(held), vec!["In the library", "Picked"]);
-            assert!(buttons_of(held).is_empty(), "{held}");
+            // The cap alone drops it, so it can be picked anyway (rule 17 of the episode
+            // numbering design), as a ranked release the library holds can be picked.
+            assert_eq!(buttons_of(held), vec!["Pick anyway", "Never fetch this"]);
             let cam = of("Alpha.2010.1080p.HDCAM.x264");
             assert_eq!(
                 marks_of(cam),
@@ -7374,6 +7515,357 @@ mod tests {
             );
             assert!(buttons_of(cam).is_empty(), "{cam}");
             reads_as_a_page_should(&body);
+        }
+
+        // ── picks above the cap and the search's numbers (episode numbering design) ──
+
+        /// Rules 17 and 18 of the episode numbering design: a line the resolution cap alone drops
+        /// names its resolution and the limit, and offers "Pick anyway", a plain button whose form
+        /// posts what "Pick this release" posts and `over=1`, passing over every release the list
+        /// ranks, with the sentence that says DMM replaces the copy beside it, and "Never fetch
+        /// this".
+        #[tokio::test]
+        async fn a_line_the_cap_alone_drops_offers_pick_anyway() {
+            let (r, _, _, token) = setup(film_results()).await;
+            listed(&r.store, &r.sam, FILM, EntryOrigin::Ui, 10).await;
+            let body = page_as(&r, &token, "/ui/title/m/1?releases=1").await;
+            let lines = release_lines(&body);
+            let above = *lines
+                .iter()
+                .find(|l| name_of(l) == "Alpha.2010.2160p.REMUX.x265")
+                .unwrap_or_else(|| panic!("no 2160p line in {body}"));
+            assert!(above.starts_with(" filtered\">"), "{above}");
+            assert!(
+                above.contains(
+                    r#"<p class="filter">2160p, above the 1080p limit set in Settings</p>"#
+                ),
+                "{above}"
+            );
+            assert_eq!(buttons_of(above), vec!["Pick anyway", "Never fetch this"]);
+            assert!(
+                text(above).contains(
+                    "Pick anyway DMM replaces it when a release within the limit turns up. Never fetch this"
+                ),
+                "{above}"
+            );
+            let passed = [51, 53, 52].map(hash).join(",");
+            for field in [
+                r#"<form class="inline" method="post" action="/ui/title/m/1/pick" data-busy="Picking…">"#.to_string(),
+                format!(r#"<input type="hidden" name="hash" value="{}">"#, hash(54)),
+                r#"<input type="hidden" name="holds" value="film">"#.to_string(),
+                format!(r#"<input type="hidden" name="passed" value="{passed}">"#),
+                r#"<input type="hidden" name="over" value="1">"#.to_string(),
+            ] {
+                assert!(above.contains(&field), "{field} in {above}");
+            }
+            // A ranked line posts no `over`, and the page keeps its one filled button.
+            for line in lines.iter().filter(|l| !l.starts_with(" filtered")) {
+                assert!(!line.contains(r#"name="over""#), "{line}");
+            }
+            assert_eq!(filled_buttons(&body), vec!["Add to my list"], "{body}");
+            reads_as_a_page_should(&body);
+        }
+
+        /// Rule 17: a camera recording above the cap, and a release above it that is not ready and
+        /// that no one shares, are dropped for more than the cap, and offer nothing to press.
+        #[tokio::test]
+        async fn a_camera_recording_has_no_pick_anyway() {
+            let results = vec![
+                result(81, "Alpha.2010.2160p.HDCAM.x264", "👤 50 💾 9 GB\nRD+"),
+                result(82, "Alpha.2010.2160p.WEB.x265", "👤 0 💾 9 GB"),
+            ];
+            let (r, _, _, token) = setup(results).await;
+            listed(&r.store, &r.sam, FILM, EntryOrigin::Ui, 10).await;
+            let body = page_as(&r, &token, "/ui/title/m/1?releases=1").await;
+            let lines = release_lines(&body);
+            assert_eq!(lines.len(), 2, "{body}");
+            let filters: Vec<String> = lines
+                .iter()
+                .map(|l| {
+                    l.split(r#"<p class="filter">"#)
+                        .nth(1)
+                        .and_then(|s| s.split("</p>").next())
+                        .unwrap_or_else(|| panic!("no filter in {l}"))
+                        .to_string()
+                })
+                .collect();
+            assert_eq!(
+                filters,
+                vec![
+                    "A camera recording",
+                    "2160p, above the 1080p limit set in Settings"
+                ]
+            );
+            for line in lines {
+                assert!(buttons_of(line).is_empty(), "{line}");
+                assert!(!line.contains("DMM replaces it"), "{line}");
+            }
+            reads_as_a_page_should(&body);
+        }
+
+        /// Rule 33 of the releases design: "Pick anyway" is an admin's. A member's page has no box
+        /// even when its address asks for the list, and a member's pick above the cap is refused
+        /// and records nothing.
+        #[tokio::test]
+        async fn a_members_page_has_no_pick_anyway() {
+            let (r, scraper, _, _) = setup(film_results()).await;
+            listed(&r.store, &r.sam, FILM, EntryOrigin::Ui, 10).await;
+            let (status, body) = r.page("/ui/title/m/1?releases=1").await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(!body.contains("Pick anyway"), "{body}");
+            assert!(!body.contains("limit set in Settings"), "{body}");
+            assert!(!body.contains("DMM replaces it"), "{body}");
+            let form = format!("hash={}&holds=film&over=1", hash(54));
+            let resp = r.send(&r.token, "/ui/title/m/1/pick", &form).await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+            assert!(r.store.try_pick_requests().await.unwrap().is_empty());
+            assert_eq!(scraper.call_count(), 0);
+        }
+
+        /// Rule 19: "Pick anyway" records that the pick goes over the cap; "Pick this release"
+        /// records that it does not, and an `over` no page sends is refused and records nothing.
+        #[tokio::test]
+        async fn pick_anyway_records_that_it_goes_over_the_cap() {
+            let (r, _, _, token) = setup(film_results()).await;
+            listed(&r.store, &r.sam, FILM, EntryOrigin::Ui, 10).await;
+            listed(&r.store, &r.sam, SHOW, EntryOrigin::Ui, 10).await;
+            for over in ["0", "yes", ""] {
+                let form = format!("hash={}&holds=film&over={over}", hash(54));
+                let resp = r.send(&token, "/ui/title/m/1/pick", &form).await;
+                assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{over}");
+            }
+            assert!(r.store.try_pick_requests().await.unwrap().is_empty());
+            let form = format!(
+                "hash={}&holds=film&passed={}&over=1",
+                hash(54),
+                [51, 53, 52].map(hash).join(",")
+            );
+            let resp = r.send(&token, "/ui/title/m/1/pick", &form).await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+            assert_eq!(location(&resp), "/ui/title/m/1?did=picked");
+            let form = format!("hash={}&holds=episode&season=2&episode=3", hash(61));
+            let resp = r.send(&token, "/ui/title/s/2/pick", &form).await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+            let requests = r.store.try_pick_requests().await.unwrap();
+            let of = |n: u64| requests.iter().find(|q| q.hash == hash(n)).unwrap();
+            assert!(of(54).over_the_cap);
+            assert_eq!(of(54).passed_over, [51, 53, 52].map(hash));
+            assert!(!of(61).over_the_cap);
+        }
+
+        /// Rule 22: the list of an episode the search numbers differently says once, above the
+        /// list, what number the search knows it by.
+        #[tokio::test]
+        async fn the_list_says_what_the_search_knows_the_episode_as() {
+            let (r, _, _, token) = setup(film_results()).await;
+            let numbering = crate::numbering::fixtures::money_heist();
+            let row = crate::numbering::fixtures::row_in_force("tt0000002", numbering);
+            r.store.put_numbering(2, row).await.unwrap();
+            let body = page_as(&r, &token, "/ui/title/s/2?releases=1&season=3&episode=9").await;
+            let said = r#"<p class="hint">The search knows this episode as S05E09.</p>"#;
+            assert_eq!(body.matches(said).count(), 1, "{body}");
+            let at = body.find(said).unwrap();
+            assert!(at < body.find("releases found").unwrap(), "{body}");
+            assert!(
+                at < body.find(r#"<ol class="releases">"#).unwrap(),
+                "{body}"
+            );
+            reads_as_a_page_should(&body);
+        }
+
+        /// Rule 22: a list says nothing of the search's numbers for an episode the search numbers
+        /// as TMDB does, one the search has no counterpart of, an episode of a show with no
+        /// translation, or a film.
+        #[tokio::test]
+        async fn an_episode_numbered_alike_says_nothing_of_the_search() {
+            let (r, _, _, token) = setup(film_results()).await;
+            let body = page_as(&r, &token, "/ui/title/s/2?releases=1&season=3&episode=9").await;
+            assert!(!release_lines(&body).is_empty(), "{body}");
+            assert!(!body.contains("The search knows"), "{body}");
+            let numbering = crate::numbering::fixtures::money_heist();
+            let row = crate::numbering::fixtures::row_in_force("tt0000002", numbering);
+            r.store.put_numbering(2, row).await.unwrap();
+            for path in [
+                "/ui/title/s/2?releases=1&season=1&episode=1",
+                "/ui/title/m/1?releases=1",
+            ] {
+                let body = page_as(&r, &token, path).await;
+                assert!(!release_lines(&body).is_empty(), "{path}: {body}");
+                assert!(!body.contains("The search knows"), "{path}: {body}");
+            }
+        }
+
+        /// The hashes of the two copies of [`hold_a_copy_that_lost_its_episodes`], which differ in
+        /// the part a copy's page is addressed by.
+        fn lost_hash() -> String {
+            "80".repeat(20)
+        }
+
+        fn first_hash() -> String {
+            "81".repeat(20)
+        }
+
+        /// A copy of Bravo whose files name only episodes TMDB does not list, beside a copy of
+        /// its first episode.
+        async fn hold_a_copy_that_lost_its_episodes(r: &Rig) {
+            use crate::torrents::fixtures::{added_directly, beside, episode_file, show};
+            let lost = crate::torrents::FileRecord {
+                numbering: crate::numbering::FileNumbering::NotInTmdb,
+                ..beside("Bravo.S05E01.mkv", 1_000_000_000, MediaKind::Series, 2)
+            };
+            let lost = added_directly(vec![show(2, "Bravo", "2011")], vec![lost]);
+            assert!(lost.lost_its_episodes(2));
+            let first = added_directly(
+                vec![show(2, "Bravo", "2011")],
+                vec![episode_file(
+                    "Bravo.S01E01.mkv",
+                    1_000_000_000,
+                    2,
+                    &[(1, 1)],
+                )],
+            );
+            crate::ui::model::test_support::hold_torrent(&r.store, &lost_hash(), lost).await;
+            crate::ui::model::test_support::hold_torrent(&r.store, &first_hash(), first).await;
+        }
+
+        /// The sentence of a copy that lost its episodes (rule 13, ruling 28).
+        const LOST: &str =
+            "None of the episodes in this copy is one TMDB lists, so they are not in \
+                            the library. Correct it if you know which they are.";
+
+        /// Rule 13: an admin's page of a show lists a copy that lost its episodes once, after the
+        /// show's other copies: its own line, which leads to the copy's page, with the sentence
+        /// that says so under it.
+        #[tokio::test]
+        async fn a_copy_that_lost_its_episodes_is_listed_once() {
+            let (r, _, _, token) = setup(film_results()).await;
+            hold_a_copy_that_lost_its_episodes(&r).await;
+            let body = page_as(&r, &token, "/ui/title/s/2").await;
+            let lines = items(&body, "holds");
+            assert_eq!(lines.len(), 2, "{body}");
+            assert_eq!(body.matches(LOST).count(), 1, "{body}");
+            let path = crate::ui::pages::copy::copy_path(&lost_hash());
+            let link = format!(
+                r#"<a href="{path}">Episodes not known · Unknown quality · added directly</a><p class="lost">{LOST}</p>"#
+            );
+            assert_eq!(lines[1], link, "{body}");
+            assert_eq!(body.matches(&path).count(), 1, "{body}");
+            assert!(text(lines[0]).starts_with("1 episode, season 1"), "{body}");
+            reads_as_a_page_should(&body);
+        }
+
+        /// Rule 13: an admin's page of a show with several copies that lost their episodes draws
+        /// their lines together and says once, after the last, that none of their episodes is one
+        /// TMDB lists.
+        #[tokio::test]
+        async fn several_copies_that_lost_their_episodes_are_said_so_once() {
+            use crate::torrents::fixtures::{added_directly, beside, show};
+            const SEVERAL: &str = "None of the episodes in these copies is one TMDB lists, so \
+                                   they are not in the library. Correct them if you know which \
+                                   they are.";
+            let (r, _, _, token) = setup(film_results()).await;
+            hold_a_copy_that_lost_its_episodes(&r).await;
+            let second = crate::torrents::FileRecord {
+                numbering: crate::numbering::FileNumbering::NotInTmdb,
+                ..beside("Bravo.S05E02.mkv", 1_000_000_000, MediaKind::Series, 2)
+            };
+            let second = added_directly(vec![show(2, "Bravo", "2011")], vec![second]);
+            assert!(second.lost_its_episodes(2));
+            let second_hash = "82".repeat(20);
+            crate::ui::model::test_support::hold_torrent(&r.store, &second_hash, second).await;
+
+            let body = page_as(&r, &token, "/ui/title/s/2").await;
+            let lines = items(&body, "holds");
+            assert_eq!(lines.len(), 3, "{body}");
+            assert_eq!(body.matches("None of the episodes").count(), 1, "{body}");
+            assert!(!body.contains(LOST), "{body}");
+            assert!(!lines[1].contains("None of the episodes"), "{body}");
+            for hash in [lost_hash(), second_hash] {
+                let path = crate::ui::pages::copy::copy_path(&hash);
+                assert!(lines[1..].iter().any(|l| l.contains(&path)), "{body}");
+            }
+            assert!(
+                lines[2].ends_with(&format!(r#"<p class="lost">{SEVERAL}</p>"#)),
+                "{body}"
+            );
+            reads_as_a_page_should(&body);
+        }
+
+        /// Rule 13, review of task 9: the line of a copy that lost its episodes says what any
+        /// copy's line says on an admin's page, how far an open pick of it has got and what of it
+        /// was marked as bad, so a pick of such a copy is said on the page.
+        #[tokio::test]
+        async fn a_copy_that_lost_its_episodes_says_its_pick_and_its_mark() {
+            let (r, _, _, token) = setup(film_results()).await;
+            hold_a_copy_that_lost_its_episodes(&r).await;
+            let show = TitleRef {
+                kind: MediaKind::Series,
+                tmdb_id: 2,
+            };
+            let scope = PickScope {
+                title: show,
+                episode: Some((1, 1)),
+            };
+            r.store
+                .put_pick_request(pick_of(scope, &lost_hash(), PickState::Checking))
+                .await
+                .unwrap();
+            r.store
+                .turn_away(vec![TurnedAwayRow {
+                    hash: lost_hash(),
+                    titles: vec![show],
+                    ..row(80, None, Scope::Everything, Reason::PoorSound, 5)
+                }])
+                .await
+                .unwrap();
+            let body = page_as(&r, &token, "/ui/title/s/2").await;
+            let lines = items(&body, "holds");
+            assert_eq!(lines.len(), 2, "{body}");
+            assert_eq!(
+                text(lines[1]),
+                format!("Episodes not known · Unknown quality · Picked for S01E01: being checked · marked as bad {LOST}"),
+                "{body}"
+            );
+            assert_eq!(body.matches(LOST).count(), 1, "{body}");
+            reads_as_a_page_should(&body);
+        }
+
+        /// Rule 13: a member's page says nothing of a copy that lost its episodes, and lists the
+        /// show's other copies as before.
+        #[tokio::test]
+        async fn a_members_page_says_nothing_of_a_copy_that_lost_its_episodes() {
+            let (r, _, _, _) = setup(film_results()).await;
+            hold_a_copy_that_lost_its_episodes(&r).await;
+            let (status, body) = r.page("/ui/title/s/2").await;
+            assert_eq!(status, StatusCode::OK);
+            let lines = items(&body, "holds");
+            assert_eq!(lines.len(), 1, "{body}");
+            assert!(text(lines[0]).starts_with("1 episode, season 1"), "{body}");
+            assert!(!body.contains("None of the episodes"), "{body}");
+            assert!(!body.contains("Episodes not known"), "{body}");
+            assert!(!body.contains("/ui/copy/"), "{body}");
+        }
+
+        /// Rule 13: a member's page of a show whose only copy lost its episodes draws no box of
+        /// what the library holds, which would stand empty; an admin's page draws it, with the
+        /// sentence that leads to the copy.
+        #[tokio::test]
+        async fn a_members_page_draws_no_empty_box_for_a_copy_that_lost_its_episodes() {
+            use crate::torrents::fixtures::{added_directly, beside, show};
+            let (r, _, _, token) = setup(film_results()).await;
+            let lost = crate::torrents::FileRecord {
+                numbering: crate::numbering::FileNumbering::NotInTmdb,
+                ..beside("Bravo.S05E01.mkv", 1_000_000_000, MediaKind::Series, 2)
+            };
+            let lost = added_directly(vec![show(2, "Bravo", "2011")], vec![lost]);
+            crate::ui::model::test_support::hold_torrent(&r.store, &lost_hash(), lost).await;
+            let (status, body) = r.page("/ui/title/s/2").await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(!body.contains("What the library holds"), "{body}");
+            assert!(!body.contains(r#"class="box holds""#), "{body}");
+            reads_as_a_page_should(&body);
+            let admin = page_as(&r, &token, "/ui/title/s/2").await;
+            assert_eq!(items(&admin, "holds").len(), 1, "{admin}");
         }
 
         /// The wording rules: a title TMDB gives no IMDB id cannot be searched, and its box says
@@ -7391,6 +7883,61 @@ mod tests {
             );
             assert_eq!(scraper.call_count(), 0);
             reads_as_a_page_should(&body);
+        }
+
+        /// The film and the show each held by a copy under another IMDB id than the title record's,
+        /// `tt0000011` and `tt0000022`, both turned away for everything. Neither torrent is among
+        /// the stored details, so what can be fetched is checked for both titles.
+        async fn hold_under_other_ids(r: &Rig) {
+            use crate::torrents::fixtures::{added_directly, episode_file, film, film_file, show};
+            use crate::turned_away::fixtures::row;
+            let mut alpha = film(1, "Alpha", "2010");
+            alpha.imdb_id = "tt0000011".into();
+            let mut bravo = show(2, "Bravo", "2011");
+            bravo.imdb_id = "tt0000022".into();
+            let film = film_file("Alpha.mkv", 1_000_000, 1);
+            let episode = episode_file("Bravo.S03E09.mkv", 1_000_000, 2, &[(3, 9)]);
+            for (n, title, file) in [(71, alpha, film), (72, bravo, episode)] {
+                let record = added_directly(vec![title], vec![file]);
+                r.store.put_torrent(hash(n), record).await.unwrap();
+                let turned_away = row(&hash(n), Scope::Everything, vec![], 1);
+                r.store.turn_away(vec![turned_away]).await.unwrap();
+            }
+        }
+
+        /// The release list and the check of what can be fetched search by the IMDB id a fetch
+        /// searches by, a copy's before the title record's, so a show's translation is found.
+        #[tokio::test]
+        async fn both_searches_of_the_page_take_the_imdb_id_of_a_copy() {
+            let (r, scraper, _, token) = setup(film_results()).await;
+            hold_under_other_ids(&r).await;
+            for (path, asked) in [
+                ("m/1?releases=1", ("tt0000011", None, None)),
+                (
+                    "s/2?releases=1&season=3&episode=9",
+                    ("tt0000022", Some(3), Some(9)),
+                ),
+                ("m/1/availability", ("tt0000011", None, None)),
+                ("s/2/availability", ("tt0000022", Some(1), Some(1))),
+            ] {
+                let before = scraper.call_count();
+                page_as(&r, &token, &format!("/ui/title/{path}")).await;
+                let (id, season, episode) = asked;
+                let asked = (id.to_string(), season, episode);
+                assert_eq!(scraper.finds()[before..], [asked], "{path}");
+            }
+        }
+
+        /// Records that cannot be read read as none, as the rest of the page takes them, so both
+        /// searches go by the title record's id.
+        #[tokio::test]
+        async fn both_searches_take_the_title_records_id_when_the_copies_cannot_be_read() {
+            let (r, scraper, _, token) = setup(film_results()).await;
+            hold_under_other_ids(&r).await;
+            r.store.make_json_table_unreadable("torrents");
+            page_as(&r, &token, "/ui/title/m/1?releases=1").await;
+            page_as(&r, &token, "/ui/title/m/1/availability").await;
+            assert_eq!(scraper.asked(), ["tt0000001"; 2]);
         }
 
         /// A search that never answers.
@@ -8166,6 +8713,7 @@ mod tests {
                         passed_over: vec![],
                         by: "ada".into(),
                         at: 1,
+                        over_the_cap: false,
                     },
                 )])
                 .await

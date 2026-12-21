@@ -96,6 +96,12 @@ The same fresh read defers the swap when the staged release was turned away for 
 `acquire`'s reap of a lapsed copy keeps a copy an open pick request names, since the pick job bounds that pick; a copy only a live mark names is reaped, and its mark goes with it.
 The pick job's swap writes no slot onto a torrent the account's listing does not hold, and a pick whose copy stays missing for a day fails.
 A pick above `MAX_RESOLUTION` stays while `ALLOW_RESOLUTION_DOWNGRADE` is off, since replacing it is a corrective downgrade.
+A pick an admin made above the cap with "Pick anyway" is the exception (rules 17 to 21 of the numbering design, `docs/superpowers/specs/2026-12-16-episode-numbering-design.md`).
+The release list lets an admin pick a release the resolution cap alone drops; a camera recording, a release neither ready nor shared and one of several seasons stay unpickable.
+The pick job takes it only while the search still drops it for the cap alone, and records its copy at its own resolution.
+Its marks say it went over the cap, and the copy is a stopgap: the upgrade engine replaces it with the best ready release within the cap that passes its probe and that the pick did not pass over, whatever `ALLOW_RESOLUTION_DOWNGRADE` says, and prunes it.
+The pick passed over every release the list ranked, so only a release found later can replace it.
+Dedup and the repoint keep a stopgap in its slot as any pick, and another copy above the cap keeps the rule above.
 An upgrade swap's prune compares copies as dedup does, so it keeps a torrent that holds another title's live pick while that title is kept.
 When the marks or the pick requests cannot be read, the repoint and dedup move and remove nothing that tick, the upgrade pass defers the title, and a swap prunes nothing.
 An upgrade swap's prune reads the open picks again under `redundant_removal`, so a pick opened while the pass ran keeps its copy.
@@ -146,6 +152,23 @@ A show's copies are the files placed on its episodes, whatever else their torren
 A torrent whose files all sit beside a show, with no episode read (rule 42), is never replaced as that show's copy.
 A show swap deletes a torrent only as rule 40 allows: while another kept title needs it, or while it was added directly and holds a file DMM could not place (rule 31), the slot moves and the torrent stays.
 Pack correction leaves such an over-ceiling pack as it is.
+Neither pack correction nor consolidation looks for a pack of a season the search has as two or more of its own, since none holds the whole season (`docs/modules/upgrade.md`).
+
+## Episode numbers
+
+The search numbers episodes as IMDb does, and for some shows TMDB numbers them otherwise: TMDB's season 3 of Money Heist is the search's season 5.
+DMM names an episode by TMDB's number throughout, and every search is translated in one place (`scraper::NumberedScraper`) by what `renumber.rs` keeps stored.
+The first search for a new show could bring the wrong episodes, so the episode monitor fetches the show only once its numbers were read or a read was tried and failed (`docs/modules/renumber.md`).
+Until then the show spends none of the fetch budget, and its next search is not pushed back.
+
+A translation read is not used at once.
+The reconcile job first places the show's copies again by it, then brings it into force for the searches and the placing alike (`renumber::Refresher::place_again`).
+It waits while a copy of the show is being checked, while a pick of it is open, and, when a copy would move, while a torrent of the show is being read; a read of another title holds nothing back.
+A show that has waited a day says so once in the log.
+Meanwhile the episode monitor fetches nothing of the show, and no scan tick's placing, account mirror write or account move writes a record by a translation that is no longer in force.
+Placing again deletes nothing and moves no correction, play, turned-away row or mark of a search that found nothing.
+It clears each slot whose file no longer sits on that episode, and the episode monitor and the repoint fill it as any empty slot.
+A copy whose files name only episodes TMDB does not list, such as a single of Netflix's Part 2 of Money Heist, is left with no episode: it supplies none, so the episodes are fetched, and dedup and the upgrade's prunes keep it until its show leaves.
 
 ## Dedup
 
@@ -176,13 +199,18 @@ After a second miss it is repeated weekly.
 A search that could not finish (`TemporarilyUnavailable`, `ProviderBusy`) records nothing and is tried on the next run.
 Once an add finds the provider busy, the run adds nothing more.
 A title with no IMDB id anywhere cannot be searched, since Torrentio is IMDB-keyed.
-When a run learns that for certain (`build_acquire_request` gives `Ok(None)`), the reconcile job for a movie and the episode monitor for the episode it tried record a mark against that slot (`FetchMiss::no_imdb_id`), which is paced as a miss: TMDB is asked again a day later, then weekly.
+When neither a copy, the title record nor TMDB gives one, the run searches Cinemeta's catalogue by the title's name and takes the id of the first of three records that names the title's TMDB id (`titles::find_imdb_id`, rule 14 of the episode numbering design).
+An id the run found, at TMDB or at Cinemeta, is stored in the title record and the title's torrent records before anything searches by it, and the title's marks go.
+A film is then fetched in the same run.
+A show is fetched only once the numbering refresher has tried to read its numbers under the stored id (ruling 20): until then the monitor gives back the search's unit, records nothing and wakes the reconcile job, whose refresher reads it.
+When a run learns that the title has no id for certain (`build_acquire_request` gives `Ok(None)` and Cinemeta names none), the reconcile job for a movie and the episode monitor for the episode it tried record a mark against that slot (`FetchMiss::no_imdb_id`), which is paced as a miss: TMDB and Cinemeta are asked again a day later, then weekly.
 The id is the title's, so a mark counts on from the title's other marks, whichever episodes hold them, and a show whose marked episode left what is wanted still waits a week after its second mark.
 Until a mark is due, no slot of its title is admitted, so the title spends none of the budget; for a show, the monitor's other episodes wait with the one it tried.
-A TMDB failure (`Err`) records nothing, and the next run tries the title again.
+A failure of TMDB or of Cinemeta (`Err`) records nothing, and the next run tries the title again.
 A later search of any slot of the title that starts ends every mark of the title, on whichever of its slots, and keeps its misses: then `Acquired` and `Pending` clear the slot's record, `NoAcceptableRelease` records a miss for the slot, and `TemporarilyUnavailable` or `ProviderBusy` leave the slot as the mark's end left it.
 The web UI reads the marks: a listed title with no copy in the library and a mark is "Cannot be fetched" (`docs/modules/ui.md`).
-Before any run has tried a listed title the library holds no copy of, the web UI reads its title record instead: one TMDB gave with no IMDB id is "Cannot be fetched" too, and no page writes a mark, so only the runs pace a title (`titles::says_no_imdb_id`, `docs/modules/ui.md`).
+Before any run has tried a listed title the library holds no copy of, the web UI reads its title record instead: one TMDB gave with no IMDB id, of which no copy, present or gone, gives one, is "Cannot be fetched" too, and no page writes a mark, so only the runs pace a title (`titles::says_no_imdb_id`, `docs/modules/ui.md`).
+The page does not ask Cinemeta, so such a title reads "Cannot be fetched" until a run has tried it, even when the run then finds its id there.
 The budget counts searches started: a title the pacer refuses spends nothing, and one whose request cannot be built still spends one unit on the run that finds it out.
 Only these two jobs use the pacer.
 `observe`'s re-scrape of a rejected or dead copy and the upgrade engine's searches are not limited by it.

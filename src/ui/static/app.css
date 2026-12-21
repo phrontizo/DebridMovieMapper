@@ -1571,6 +1571,13 @@ code {
   font-size: var(--size-body);
 }
 
+/* The sentence that says a copy lost its episodes sits close under the copy's line, which it
+   explains. */
+.holds li > .lost {
+  flex-basis: 100%;
+  margin: 0 0 var(--space-1);
+}
+
 .box ul {
   margin: 0;
   padding: 0;
@@ -1724,7 +1731,9 @@ ol.releases {
   font-size: var(--size-body);
 }
 
-/* A release a hard filter dropped is greyed: it can be read, and nothing on it can be pressed. */
+/* A release a hard filter dropped is greyed: it can be read, and nothing on it can be pressed but
+   for one the resolution limit alone drops, whose "Pick anyway" and "Never fetch this" are buttons
+   as on any line. */
 .release.filtered {
   color: var(--text-dim);
 }
@@ -1771,6 +1780,8 @@ ol.releases {
   font-variant-numeric: tabular-nums;
 }
 
+/* The sentence beside "Pick anyway" sits level with the buttons, and wraps under them on a phone. */
 .release .actions {
+  align-items: center;
   margin: var(--space-1) 0 0;
 }

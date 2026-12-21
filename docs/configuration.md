@@ -66,7 +66,7 @@ The full descriptions are in the README's table.
   Setting **both** stops the start that seeds the record, with "Set only one of RD_API_TOKEN or TORBOX_API_KEY, not both".
   The record keeps the provider and its token, whichever variable it came from, and the page names the provider and takes its token.
 - `SCRAPER_ADDON_URL` (default: auto-templated from the provider token) — override the Torrentio/Stremio addon base URL.
-  A pasted addon manifest URL (`…/manifest.json`) is accepted; `TorrentioScraper::build_base_url` drops the suffix.
+  A pasted addon manifest URL (`…/manifest.json`) is accepted; `scraper::search_base_url` drops the suffix.
   The seed stores the address unchecked.
   A stored address that is not an http(s) address with a host (`scraper::check_search_address`) leaves the release search off at start, with the warning "The stored release search cannot be used (…), so no release search is set until it is changed", whose reason never holds the address (`Connections::new`, `docs/modules/connections.md`).
   The Settings page refuses such an address, typed or kept, so the admin changes or clears it there.

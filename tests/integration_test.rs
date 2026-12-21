@@ -2,6 +2,10 @@
 //! Real-Debrid when `RD_API_TOKEN` is set and TorBox when `TORBOX_API_KEY` is set (a blank token
 //! counts as unset). They need `TMDB_API_KEY` too, skip when neither provider token is set, and only
 //! read the account: every provider call goes through `common::ReadOnlyProvider`.
+//! `cinemeta_live_money_heist`, `cinemeta_live_search_finds_money_heist_by_name` and
+//! `torrentio_live_answers_money_heist_by_the_searchs_number` read no account and run whether or
+//! not a provider token is set: they ask Cinemeta, and the first and last TMDB, with
+//! `TMDB_API_KEY`, and the last Torrentio.
 //! `INTEGRATION_TEST_LIMIT=N` identifies only the first N downloaded torrents of each account.
 //!
 //! Each provider's identifications are cached between runs in its own `Store` under Cargo's scratch
@@ -17,16 +21,21 @@
 mod common;
 
 use common::{label, token_var, INFO_NOT_FOUND_BACKOFF};
+use debridmoviemapper::cinemeta::CinemetaClient;
 use debridmoviemapper::error::AppError;
 use debridmoviemapper::identification::{fallback_metadata, identify_torrent};
+use debridmoviemapper::numbering::{draw, Drawn, Numbering, NumberingRow};
 use debridmoviemapper::placing::{place_torrent, Placing};
 use debridmoviemapper::provider::{
     torrent_info_retrying_not_found, DebridProvider, FileLocator, ProviderKind,
 };
 use debridmoviemapper::rd_client::{AddMagnetResponse, Torrent, TorrentFile, TorrentInfo};
-use debridmoviemapper::scraper::MediaKind;
+use debridmoviemapper::release::RawCandidate;
+use debridmoviemapper::scraper::{
+    build_http_client, MediaKind, NumberedScraper, Scraper, TorrentioScraper,
+};
 use debridmoviemapper::store::Store;
-use debridmoviemapper::tmdb_client::{track_search_failures, TmdbClient};
+use debridmoviemapper::tmdb_client::{track_search_failures, SeasonEpisode, TmdbClient};
 use debridmoviemapper::torrents::{HeldTitle, Placed, Placement};
 use debridmoviemapper::vfs::{
     is_video_file, DebridVfs, EpisodeNames, MediaMetadata, MediaType, ShownTorrent, VfsNode,
@@ -37,7 +46,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use tokio::sync::OnceCell;
 
 /// Identified torrents: each torrent's info with the metadata identification gave it.
@@ -101,7 +110,17 @@ async fn placed_as_the_scan_places(identified: Identified, tmdb: &TmdbClient) ->
     let tmdb_down = AtomicBool::new(false);
     let mut shown = Vec::with_capacity(identified.len());
     for (info, _) in identified {
-        match place_torrent(&info, None, &nothing, &[], tmdb, &tmdb_down).await {
+        match place_torrent(
+            &info,
+            None,
+            &nothing,
+            &[],
+            &Default::default(),
+            tmdb,
+            &tmdb_down,
+        )
+        .await
+        {
             Placing::Done(placed) => shown.push(ShownTorrent {
                 fallback: fallback_metadata(&info),
                 info,
@@ -1569,4 +1588,151 @@ fn collect_locators(name: &str, node: &VfsNode, files: &mut HashMap<(String, Str
             VfsNode::VirtualFile { .. } => {}
         }
     }
+}
+
+/// Money Heist (TMDB 71446, IMDb tt6468322) is numbered in five parts by the search (Cinemeta, as
+/// Torrentio has it) and in three seasons by TMDB. Parts 3 to 5 are TMDB episodes by id, and the
+/// 22 episodes of parts 1 and 2 are a cut TMDB does not list. The translation `numbering::draw`
+/// makes of the two lists asks TMDB's S03E09 as the search's S05E09, and finds 26 episodes in
+/// both. Read-only: it asks Cinemeta and TMDB, and needs `TMDB_API_KEY` alone.
+#[tokio::test]
+#[ignore]
+async fn cinemeta_live_money_heist() {
+    let (numbering, episodes) = money_heist_translation().await;
+    assert_eq!(numbering.asked_as((3, 9)), (5, 9));
+    let in_both = episodes
+        .iter()
+        .filter(|e| e.season > 0 && numbering.has_counterpart((e.season, e.episode)))
+        .count();
+    assert_eq!(in_both, 26);
+}
+
+/// Money Heist's TMDB id and IMDb id.
+const MONEY_HEIST: (u64, &str) = (71446, "tt6468322");
+
+/// The translation `numbering::draw` makes of Money Heist's lists at Cinemeta and TMDB, with
+/// TMDB's episodes.
+async fn money_heist_translation() -> (Numbering, Vec<SeasonEpisode>) {
+    let (show, imdb_id) = MONEY_HEIST;
+    let cinemeta = CinemetaClient::new().expect("a Cinemeta client");
+    let search = cinemeta
+        .show(imdb_id)
+        .await
+        .expect("Cinemeta answered")
+        .expect("Cinemeta has the show");
+    let tmdb = common::tmdb_client();
+    let mut episodes = Vec::new();
+    for (season, _) in tmdb.show_season_counts(show).await.expect("TMDB's seasons") {
+        let listed = tmdb.season_episodes(show, season).await;
+        episodes.extend(listed.expect("TMDB's episodes of a season"));
+    }
+    let Drawn::Differs(numbering) = draw(&search, show, &episodes) else {
+        panic!("the two lists gave no translation");
+    };
+    (numbering, episodes)
+}
+
+/// Rule 14 of the episode numbering design: a title TMDB gives no IMDb id for is looked up in
+/// Cinemeta's catalogue by its name, and the record of each result says which TMDB title it is.
+/// A search for "Money Heist" finds `tt6468322`, whose record names TMDB's 71446. Read-only: it
+/// asks Cinemeta alone, and needs no token.
+#[tokio::test]
+#[ignore]
+async fn cinemeta_live_search_finds_money_heist_by_name() {
+    let (show, imdb_id) = MONEY_HEIST;
+    let cinemeta = CinemetaClient::new().expect("a Cinemeta client");
+    let found = cinemeta
+        .search(MediaKind::Series, "Money Heist")
+        .await
+        .expect("Cinemeta answered the search");
+    assert!(found.iter().any(|id| id == imdb_id), "{found:?}");
+    let tmdb_id = cinemeta
+        .tmdb_id(MediaKind::Series, imdb_id)
+        .await
+        .expect("Cinemeta answered for the record");
+    assert_eq!(tmdb_id, Some(show));
+}
+
+/// The release search as `NumberedScraper` makes it, recording each search it passes on.
+struct Recording {
+    inner: TorrentioScraper,
+    asked: Mutex<Vec<(Option<u32>, Option<u32>)>>,
+}
+
+#[async_trait::async_trait]
+impl Scraper for Recording {
+    async fn find(
+        &self,
+        imdb_id: &str,
+        kind: MediaKind,
+        season: Option<u32>,
+        episode: Option<u32>,
+    ) -> Result<Vec<RawCandidate>, AppError> {
+        self.asked.lock().unwrap().push((season, episode));
+        self.inner.find(imdb_id, kind, season, episode).await
+    }
+}
+
+/// With Money Heist's translation in force, a search for TMDB's S03E09 goes to Torrentio as the
+/// search's S05E09, and Torrentio answers it with releases of that episode. Read-only: it asks
+/// Cinemeta, TMDB and Torrentio, and adds nothing to any account. It searches through the
+/// configured provider's Torrentio address (`SCRAPER_ADDON_URL`, or Torrentio with the provider's
+/// token) when a provider token is set, else through Torrentio's plain address, so it needs
+/// `TMDB_API_KEY` alone.
+#[tokio::test]
+#[ignore]
+async fn torrentio_live_answers_money_heist_by_the_searchs_number() {
+    let (show, imdb_id) = MONEY_HEIST;
+    let (numbering, _) = money_heist_translation().await;
+    let (store, path) = scratch_store("money_heist_search");
+    let row = NumberingRow {
+        imdb_id: imdb_id.into(),
+        fetched_at: 1,
+        read: Some(numbering.clone()),
+        in_force: Some(numbering),
+        problem: None,
+    };
+    store
+        .put_numbering(show, row)
+        .await
+        .expect("the row written");
+    let http = build_http_client(None).expect("an HTTP client");
+    let provider = common::token("RD_API_TOKEN")
+        .map(|t| (ProviderKind::RealDebrid, t))
+        .or_else(|| common::token("TORBOX_API_KEY").map(|t| (ProviderKind::TorBox, t)));
+    let torrentio = match provider {
+        Some((kind, token)) => TorrentioScraper::from_base_url(
+            debridmoviemapper::scraper::search_base_url(
+                common::token("SCRAPER_ADDON_URL").as_deref(),
+                Some((kind, &token)),
+            )
+            .expect("a provider is set"),
+            http,
+        ),
+        None => TorrentioScraper::from_base_url("https://torrentio.strem.fun".into(), http),
+    };
+    let recording = Arc::new(Recording {
+        inner: torrentio,
+        asked: Mutex::new(Vec::new()),
+    });
+    let search = NumberedScraper {
+        inner: recording.clone(),
+        store: store.clone(),
+    };
+
+    let found = search
+        .find(imdb_id, MediaKind::Series, Some(3), Some(9))
+        .await;
+    drop(store);
+    let _ = std::fs::remove_file(&path);
+
+    let found = found.expect("Torrentio answered");
+    assert_eq!(*recording.asked.lock().unwrap(), [(Some(5), Some(9))]);
+    assert!(found.len() > 1, "{} releases", found.len());
+    let names_the_episode = found.iter().any(|c| {
+        [&c.description, c.file_name.as_deref().unwrap_or_default()]
+            .iter()
+            .any(|text| text.to_ascii_uppercase().contains("S05E09"))
+    });
+    assert!(names_the_episode, "no release names S05E09");
 }

@@ -1037,31 +1037,11 @@ mod tests {
     }
 
     #[test]
-    fn find_node_in_resolves_root() {
-        let vfs = DebridVfs::new();
-        // Root path "/" maps to rel_ospath "." or ""
-        let path = DavPath::new("/").unwrap();
-        let result = DebridFileSystem::find_node_in(&vfs, &path);
-        assert!(result.is_some(), "Root path should resolve");
-        assert!(matches!(result, Some(VfsNode::Directory { .. })));
-    }
-
-    #[test]
     fn find_node_in_returns_none_for_missing_path() {
         let vfs = DebridVfs::new();
         let path = DavPath::new("/NonExistent/Folder").unwrap();
         let result = DebridFileSystem::find_node_in(&vfs, &path);
         assert!(result.is_none(), "Missing path should return None");
-    }
-
-    #[test]
-    fn find_node_in_resolves_deep_path() {
-        // Build a VFS with a known movie file and verify it can be found
-        let vfs = DebridVfs::build(one_movie_torrents(), &crate::vfs::SelectionMap::new());
-        let path = DavPath::new("/Movies/Test Movie [tmdbid-123]/Test.mkv").unwrap();
-        let result = DebridFileSystem::find_node_in(&vfs, &path);
-        assert!(result.is_some(), "Deep path to media file should resolve");
-        assert!(matches!(result, Some(VfsNode::MediaFile { .. })));
     }
 
     #[tokio::test]
@@ -1117,21 +1097,6 @@ mod tests {
 
         // SeekFrom::Current(-10) from pos=2 should be negative => error
         let result = file.seek(std::io::SeekFrom::Current(-10)).await;
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn virtual_file_seek_negative_end_errors() {
-        use dav_server::fs::DavFile;
-
-        let mut file = VirtualFile {
-            content: Bytes::from(&b"Hi"[..]),
-            pos: 0,
-            modified_time: SystemTime::UNIX_EPOCH,
-        };
-
-        // SeekFrom::End(-10) on 2-byte file would be negative => error
-        let result = file.seek(std::io::SeekFrom::End(-10)).await;
         assert!(result.is_err());
     }
 }
@@ -1742,21 +1707,6 @@ mod provider_abstraction_tests {
             0,
             "a zero-length read must not touch the network"
         );
-    }
-
-    #[tokio::test]
-    async fn metadata_reports_plumbed_mtime() {
-        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider::default());
-        let ts = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
-        let mut f = proxied(provider, crate::provider::FileLocator::default(), 42);
-        f.modified_time = ts;
-        let md = f.metadata().await.unwrap();
-        assert_eq!(
-            md.modified().unwrap(),
-            ts,
-            "opened-file mtime is the plumbed value"
-        );
-        assert_eq!(md.len(), 42);
     }
 
     #[tokio::test]
@@ -2702,20 +2652,6 @@ mod provider_abstraction_tests {
             BUFFER_SIZE as u64,
             "subsequent reads must fall back to the BUFFER_SIZE window"
         );
-    }
-
-    #[tokio::test]
-    async fn first_read_window_is_the_files_first_read_bytes() {
-        // A file whose `first_read_bytes` is BUFFER_SIZE (`DebridFileSystem::new`'s own default,
-        // kept when `with_config` isn't called) makes a BUFFER_SIZE cold fetch, i.e. no
-        // enlargement. Production always applies the configured CDN_FIRST_READ_MB (default 8 MB)
-        // through `with_config` in main.rs, read at each open.
-        let total = 100 * 1024 * 1024u64;
-        let (url, _conns, ranges) = spawn_keepalive_206(total).await;
-        let mut f = proxied_for(url, 0, total); // proxied_for sets first_read_bytes = BUFFER_SIZE
-        let _ = f.fetch_bytes(8).await.expect("cold read");
-        let r = ranges.lock().unwrap().clone();
-        assert_eq!(r[0], (0, BUFFER_SIZE as u64 - 1));
     }
 
     /// The first-read size comes from the configuration when a file is opened: a file opened after

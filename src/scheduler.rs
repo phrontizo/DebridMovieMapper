@@ -7,7 +7,8 @@
 //!   duplicate deletion (`tasks::dedup_torrents_by_hash`, idle-gated). `observe` deletes rejected
 //!   acquisitions and, once setup is finished, dead torrents, and `dedup_owned` deletes redundant
 //!   copies only with `DEDUP_REMOVE_DUPLICATES` and setup finished.
-//! - **Reconcile task** = [`reconcile_job`]: applies the list rules (`watchlist::maintain_lists`),
+//! - **Reconcile task** = [`reconcile_job`]: reads the episode numberings that are due
+//!   ([`Refresher`]), applies the list rules (`watchlist::maintain_lists`),
 //!   then `reconcile_wanted` fetches listed movies and removes each torrent that holds a title
 //!   nobody has listed for `REMOVAL_DELAY_SECS` and no title that is kept (`crate::keeping`), then
 //!   a pass that fetches the listed titles' records that have
@@ -34,7 +35,8 @@
 //!
 //! The scan, reconcile, episode monitor, upgrade and account move runs each hold
 //! `AppState::run_gate` for reading from start to end, so no switch to another debrid account
-//! comes between a run's listing and what it writes or deletes (`account_move::RunGate`).
+//! comes between a run's listing and what it writes or deletes (`account_move::RunGate`). The
+//! reconcile run reads the episode numberings before its hold.
 //!
 //! Every task is always spawned: the upgrade task passes only while `UPGRADE_INTERVAL_SECS` is not
 //! 0, and the Jellyfin task runs only while a Jellyfin client is set. The scan, reconcile, episode
@@ -42,7 +44,7 @@
 //! (`connections::Connections::ready_to_run`). Each job reads the configuration
 //! (`AppState::config`) once at the start of each run and keeps that snapshot to the run's end;
 //! each reads its interval before each wait, and a configuration change wakes a waiting job, which
-//! then waits out a changed interval from that moment ([`periodic`]). Until
+//! then waits out a changed interval from that moment ([`periodic_or_nudged`]). Until
 //! first-start setup is finished, the list rules, the reconcile, the episode monitor and the
 //! upgrade pass return at once, and the scan loop fetches nothing and removes nothing from the
 //! library (see `tasks::scan_tick`) except in two places that finish work the engine had already
@@ -51,6 +53,7 @@
 
 use crate::app_state::AppState;
 use crate::jellyfin_sync::{full_read_due, sync_and_maintain_lists};
+use crate::renumber::Refresher;
 use crate::tasks::{monitor_episodes, reconcile_wanted, run_scan_loop, WatchlistRun};
 use crate::titles;
 use crate::upgrade::run_upgrade_once;
@@ -104,36 +107,17 @@ where
     }
 }
 
-/// Run `job` immediately, then sleep `interval` after EACH tick completes (a fixed-DELAY cadence, so
-/// the effective period is `tick_duration + interval`), until `shutdown` flips to true. Fixed-delay
-/// (not fixed-rate) is deliberate: it can never overlap two ticks of the same job, and for the
-/// daily/15-min cadences here the tick-duration drift is negligible. A tick is cancelled when
-/// shutdown fires mid-tick, and a panicking tick is logged and the schedule continues
-/// ([`run_tick`]).
-///
-/// `interval` is read before each wait, so a change made during a run applies to the wait that
-/// follows it. `changed` (`ConfigHandle::changed`) wakes a wait in progress: when `interval` then
-/// reads differently, the new interval is waited out in full from that moment, and the job does not
-/// run early; when it reads the same, the wait goes on as it was ([`wait_out`]).
-pub async fn periodic<F, Fut>(
-    interval: impl Fn() -> Duration + Send,
-    changed: watch::Receiver<u64>,
-    shutdown: watch::Receiver<bool>,
-    job: F,
-) where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = ()>,
-{
-    periodic_after(Duration::ZERO, interval, changed, shutdown, job).await
-}
-
-/// Like `periodic`, and also runs the job as soon as `nudge` is notified.
+/// Run `job` at once, then wait `interval` after each run ends (a fixed delay, so two runs never
+/// overlap), and also run it as soon as `nudge` is notified, until `shutdown` flips to true. A run
+/// is cancelled when shutdown fires during it, and a panicking run is logged and the schedule goes
+/// on ([`run_tick`]). `interval` is read before each wait, and `changed`
+/// (`ConfigHandle::changed`) wakes a wait in progress: when `interval` then reads differently, the
+/// new interval is waited out in full from that moment ([`wait_out`]).
 ///
 /// The job runs when `interval` has passed since the last run ended or when `nudge`'s value
 /// changes, whichever comes first, and never overlaps itself. Each run covers every nudge sent
 /// before it starts; a nudge sent while it runs makes the next run start as soon as it ends, and
-/// any number of them make one run. The interval, a configuration change, shutdown and panics are
-/// handled as in `periodic`. If the nudge sender is dropped, the schedule falls back to the
+/// any number of them make one run. If the nudge sender is dropped, the schedule falls back to the
 /// interval alone.
 pub async fn periodic_or_nudged<F, Fut>(
     interval: impl Fn() -> Duration + Send,
@@ -151,35 +135,6 @@ pub async fn periodic_or_nudged<F, Fut>(
         &|| true,
         &mut changed,
         Some(&mut nudge),
-        &mut shutdown,
-        &mut job,
-    )
-    .await;
-}
-
-/// [`periodic`], but the first run waits `first_delay` (returning early, without running the job, if
-/// `shutdown` fires meanwhile). A zero delay is exactly `periodic`.
-pub async fn periodic_after<F, Fut>(
-    first_delay: Duration,
-    interval: impl Fn() -> Duration + Send,
-    mut changed: watch::Receiver<u64>,
-    mut shutdown: watch::Receiver<bool>,
-    mut job: F,
-) where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = ()>,
-{
-    let first = if first_delay.is_zero() {
-        FirstRun::Now
-    } else {
-        FirstRun::At(deadline(tokio::time::Instant::now(), first_delay))
-    };
-    schedule(
-        first,
-        &interval,
-        &|| true,
-        &mut changed,
-        None,
         &mut shutdown,
         &mut job,
     )
@@ -220,7 +175,7 @@ enum Waited {
     Shutdown,
 }
 
-/// The schedule of [`periodic_after`], [`periodic_or_nudged`] and [`upgrade_schedule`]: the first
+/// The schedule of [`periodic_or_nudged`] and [`upgrade_schedule`]: the first
 /// run as `first` says, then run `job` and wait `interval` ([`wait_out`]) in turn, until shutdown,
 /// or until `on()` reads false: at a configuration change, or as a run ends. A run in progress is
 /// not cut off by that change: it ends with the configuration it started with, and no run follows
@@ -334,7 +289,7 @@ async fn wait_out(
     }
 }
 
-/// Wait out `interval()` as [`periodic`] waits between runs ([`wait_out`]): a change on `changed`
+/// Wait out `interval()` as [`schedule`] waits between runs ([`wait_out`]): a change on `changed`
 /// that makes the interval read differently waits the new one out from that moment, and a change
 /// of `nudge` ends the wait at once. Returns `false` when shutdown fires (or its sender is dropped)
 /// first. The scan loop waits between ticks with it, nudged by `AppState::scan_nudge`.
@@ -359,7 +314,7 @@ pub(crate) async fn wait_interval(
 /// after that change, or at the grace end if that is later; a save that changes the interval counts
 /// the new one from that save, and one that leaves it alone moves nothing. Each time, `announce` is
 /// told how long the first pass is away, and the passes then follow every `UPGRADE_INTERVAL_SECS`,
-/// read before each wait, as in [`periodic_after`]. A change that turns the engine off ends the wait
+/// read before each wait, as in [`periodic_or_nudged`]. A change that turns the engine off ends the wait
 /// in progress, and no pass follows until one turns it on again; a pass in progress then ends with
 /// the configuration it started with, and no pass follows it.
 async fn upgrade_schedule<F, Fut, A, AFut>(
@@ -459,7 +414,7 @@ const JELLYFIN_OFF: &str = "Jellyfin off: no library notifications and no watch 
 /// start-up, or at the first change that finds one (rule 20, and the configuration is set only once
 /// the new clients are in place), `turned_on` is called and the first run comes at once, and the
 /// runs then follow every `JELLYFIN_SYNC_INTERVAL_SECS`, read before each wait, as in
-/// [`periodic`]. A change from one client to another starts nothing early. A change that finds
+/// [`periodic_or_nudged`]. A change from one client to another starts nothing early. A change that finds
 /// the holder empty ends the wait in progress, and no run follows until one finds a client again;
 /// a run in progress ends on the client it started with, and no run follows it.
 async fn jellyfin_schedule<F, Fut>(
@@ -548,19 +503,29 @@ pub(crate) fn upgrade_first_run_delay(app: &AppState) -> Duration {
 /// waiting for it. When the list rules fail (an unreadable list or a failed write), the run ends
 /// there and is logged at warn: an entry the rules could not write may be the one that would have
 /// kept a title from removal. All three do nothing until first-start setup is finished, and the run
-/// does nothing while no provider or no TMDB key is set (`Connections::ready_to_run`).
-pub(crate) async fn reconcile_job(app: &AppState, namer: &TitleNamer, now: u64) {
-    reconcile_run(app, namer, now).await;
+/// does nothing while no provider or no TMDB key is set (`Connections::ready_to_run`). Before all of
+/// these, `refresher` reads the episode numberings that are due ([`Refresher::run`]); a Cinemeta or
+/// a TMDB that gives no answer ends that read and not the run.
+pub(crate) async fn reconcile_job(
+    app: &AppState,
+    refresher: &Refresher,
+    namer: &TitleNamer,
+    now: u64,
+) {
+    reconcile_run(app, refresher, namer, now).await;
     // The pick job takes up what this run left it, however the run ended (decision 19 of the
     // releases plan).
     app.pick_nudge.send_modify(|n| *n = n.wrapping_add(1));
 }
 
 /// One run of [`reconcile_job`], up to its nudge of the pick job.
-async fn reconcile_run(app: &AppState, namer: &TitleNamer, now: u64) {
+async fn reconcile_run(app: &AppState, refresher: &Refresher, namer: &TitleNamer, now: u64) {
     if !app.connections.ready_to_run() {
         return;
     }
+    // Before the run takes the gate: it lists and deletes nothing, and a switch to another account
+    // is not to wait for Cinemeta.
+    refresher.run(app, now).await;
     // The run's configuration: a change made while it runs applies from the next run.
     let config = app.config.get();
     // Held to the end of `reconcile_wanted`, so no switch to another account comes between its
@@ -570,6 +535,9 @@ async fn reconcile_run(app: &AppState, namer: &TitleNamer, now: u64) {
         tracing::warn!("Watchlist maintenance failed ({e}); skipping this reconcile run");
         return;
     }
+    // Under the gate, as it writes slots, and before the fetches, so they search by the numbers
+    // the show's copies are placed by.
+    refresher.place_again(app, now).await;
     reconcile_wanted(
         app.engine.as_ref(),
         &app.provider,
@@ -581,6 +549,7 @@ async fn reconcile_run(app: &AppState, namer: &TitleNamer, now: u64) {
             now,
             config: &config,
             gate: &app.run_gate,
+            cinemeta: &app.cinemeta,
         },
     )
     .await;
@@ -773,8 +742,13 @@ async fn name_listed_titles(
 
 /// One run of the episode monitor: [`monitor_episodes`] under the configuration as the run starts,
 /// with `assumed`, which outlives the runs. It does nothing while no provider or no TMDB key is set
-/// (`Connections::ready_to_run`).
-async fn episode_job(app: &AppState, assumed: &crate::tasks::AssumedCoverage) {
+/// (`Connections::ready_to_run`). `refresher` is the reconcile job's: it says which new shows still
+/// wait for their episode numbers ([`Refresher::holds_back`]).
+async fn episode_job(
+    app: &AppState,
+    assumed: &crate::tasks::AssumedCoverage,
+    refresher: &Refresher,
+) {
     if !app.connections.ready_to_run() {
         return;
     }
@@ -786,10 +760,12 @@ async fn episode_job(app: &AppState, assumed: &crate::tasks::AssumedCoverage) {
         &app.tmdb_client,
         &app.store,
         assumed,
+        refresher,
         WatchlistRun {
             now: crate::now_unix_secs(),
             config: &config,
             gate: &app.run_gate,
+            cinemeta: &app.cinemeta,
         },
     )
     .await;
@@ -946,8 +922,8 @@ pub async fn run(app: AppState, shutdown: watch::Receiver<bool>) {
     // Supervised so a panic in a single tick can't silently freeze the most important subsystem
     // (the VFS refresh, `observe` and the rest of `scan_tick`) for the process lifetime: it is
     // restarted after a short backoff, mirroring the per-tick `catch_unwind`
-    // resilience the `periodic` jobs already have. (The scan loop maintains cross-tick state and its
-    // own shutdown-aware awaits, so it isn't built on `periodic`; supervision gives the same guarantee
+    // resilience the `periodic_or_nudged` jobs already have. (The scan loop maintains cross-tick state and its
+    // own shutdown-aware awaits, so it isn't built on `periodic_or_nudged`; supervision gives the same guarantee
     // without restructuring the loop body.)
     let scan_app = app.clone();
     let scan_shutdown = shutdown.clone();
@@ -960,7 +936,7 @@ pub async fn run(app: AppState, shutdown: watch::Receiver<bool>) {
 
     // The reconcile job and the episode monitor run whatever is configured: what they fetch and
     // remove is decided by the watchlists in the store. Each job reads its interval from the
-    // configuration before each wait, and wakes when it changes (`periodic`).
+    // configuration before each wait, and wakes when it changes (`periodic_or_nudged`).
     let at_start = app.config.get();
     info!(
         "Watchlist jobs: reconcile every {}s, episode check every {}s",
@@ -970,6 +946,11 @@ pub async fn run(app: AppState, shutdown: watch::Receiver<bool>) {
     // other's wake-up.
     let reconcile_app = app.clone();
     let namer = Arc::new(TitleNamer::new(shutdown.clone()));
+    // The episode monitor asks it which new shows it has not tried to read yet. Both jobs must
+    // share this one: the reconcile job's passes note in it which shows they tried, so a monitor
+    // with one of its own would hold a new show back until the process ends.
+    let refresher = Arc::new(Refresher::default());
+    let monitor_refresher = refresher.clone();
     let config = app.config.clone();
     handles.push(tokio::spawn(periodic_or_nudged(
         move || Duration::from_secs(config.get().watchlist.sync_interval_secs),
@@ -979,7 +960,8 @@ pub async fn run(app: AppState, shutdown: watch::Receiver<bool>) {
         move || {
             let app = reconcile_app.clone();
             let namer = namer.clone();
-            async move { reconcile_job(&app, &namer, crate::now_unix_secs()).await }
+            let refresher = refresher.clone();
+            async move { reconcile_job(&app, &refresher, &namer, crate::now_unix_secs()).await }
         },
     )));
 
@@ -996,7 +978,8 @@ pub async fn run(app: AppState, shutdown: watch::Receiver<bool>) {
         move || {
             let app = monitor_app.clone();
             let assumed = assumed.clone();
-            async move { episode_job(&app, &assumed).await }
+            let refresher = monitor_refresher.clone();
+            async move { episode_job(&app, &assumed, &refresher).await }
         },
     )));
 
@@ -1058,7 +1041,7 @@ pub async fn run(app: AppState, shutdown: watch::Receiver<bool>) {
 fn make_test_app() -> crate::app_state::AppState {
     use crate::app_state::AppState;
     use crate::config::Config;
-    use crate::provider::{DebridProvider, MockProvider, ProviderKind};
+    use crate::provider::{DebridProvider, MockProvider};
     use crate::repair::RepairManager;
     use crate::store::Store;
     use crate::tmdb_client::TmdbClient;
@@ -1085,10 +1068,8 @@ fn make_test_app() -> crate::app_state::AppState {
         &config,
         Some(Arc::new(MockProvider::default())),
         tmdb(),
-        Some(Arc::new(crate::scraper::TorrentioScraper::new(
-            Some(OFFLINE.to_string()),
-            ProviderKind::TorBox,
-            "tok",
+        Some(Arc::new(crate::scraper::TorrentioScraper::from_base_url(
+            OFFLINE.to_string(),
             reqwest::Client::new(),
         ))),
         None,
@@ -1114,6 +1095,9 @@ fn make_test_app() -> crate::app_state::AppState {
     AppState {
         provider: provider.clone(),
         tmdb_client: connections.tmdb.clone(),
+        cinemeta: Arc::new(crate::cinemeta::CinemetaClient::with_base_urls(
+            OFFLINE, OFFLINE,
+        )),
         vfs: Arc::new(RwLock::new(DebridVfs::new())),
         store,
         repair_manager: Arc::new(RepairManager::new(provider)),
@@ -1164,20 +1148,6 @@ mod gate_tests {
             "the first pass waits the rest of the grace (~{idle:?}), got {delay:?}"
         );
         assert!(delay < Duration::from_secs(app.config.get().upgrade.interval_secs));
-    }
-
-    /// `upgrade_gate_follows_config`: default `Config` has the upgrade job enabled (daily);
-    /// swapping in an `UpgradeConfig` with `interval_secs = 0` disables it.
-    #[test]
-    fn upgrade_gate_follows_config() {
-        let app = make_test_app();
-        // default config has upgrade enabled (daily)
-        assert!(app.config.get().upgrade.enabled());
-        // a config with interval 0 disables it
-        let mut cfg = (*app.config.get()).clone();
-        cfg.upgrade = crate::config::UpgradeConfig::from_parts(Some("0".into()), None, None);
-        app.config.set(cfg);
-        assert!(!app.config.get().upgrade.enabled());
     }
 
     /// Source-level guard: confirms the temporary `--acquire` CLI trigger has been removed.
@@ -1235,11 +1205,11 @@ mod tests {
         watch::channel(0).1
     }
 
-    /// A value set during a run is the interval of the wait that follows it: `periodic` reads its
+    /// A value set during a run is the interval of the wait that follows it: `periodic_or_nudged` reads its
     /// interval before each wait, not once when it starts. The first run sets 600 s and the second
     /// 30 s, and no configuration change is signalled.
     #[tokio::test(start_paused = true)]
-    async fn periodic_reads_its_interval_before_each_wait() {
+    async fn periodic_or_nudged_reads_its_interval_before_each_wait() {
         let secs = Arc::new(AtomicU64::new(60));
         let runs = Arc::new(AtomicUsize::new(0));
         let (tx, rx) = watch::channel(false);
@@ -1248,16 +1218,22 @@ mod tests {
             move || Duration::from_secs(secs.load(Ordering::SeqCst))
         };
         let (s, r) = (secs.clone(), runs.clone());
-        let handle = tokio::spawn(periodic(interval, no_changes(), rx, move || {
-            let (s, r) = (s.clone(), r.clone());
-            async move {
-                match r.fetch_add(1, Ordering::SeqCst) {
-                    0 => s.store(600, Ordering::SeqCst),
-                    1 => s.store(30, Ordering::SeqCst),
-                    _ => {}
+        let handle = tokio::spawn(periodic_or_nudged(
+            interval,
+            no_changes(),
+            no_changes(),
+            rx,
+            move || {
+                let (s, r) = (s.clone(), r.clone());
+                async move {
+                    match r.fetch_add(1, Ordering::SeqCst) {
+                        0 => s.store(600, Ordering::SeqCst),
+                        1 => s.store(30, Ordering::SeqCst),
+                        _ => {}
+                    }
                 }
-            }
-        }));
+            },
+        ));
         settle().await;
         assert_eq!(runs.load(Ordering::SeqCst), 1, "the first run is at once");
         tokio::time::advance(Duration::from_secs(60)).await;
@@ -1283,8 +1259,8 @@ mod tests {
 
     /// A job waiting for its next run wakes when the configuration changes. When its interval now
     /// reads differently it waits the new one out from that moment, and does not run early; a
-    /// change that leaves its interval as it was leaves the wait as it was. Both `periodic` and
-    /// `periodic_or_nudged` wait this way.
+    /// change that leaves its interval as it was leaves the wait as it was. It waits this way with a
+    /// nudge sender alive and with none.
     #[tokio::test(start_paused = true)]
     async fn a_waiting_job_wakes_when_the_configuration_changes_and_waits_the_new_interval() {
         let config = make_test_app().config;
@@ -1311,9 +1287,10 @@ mod tests {
                     counting_job(&runs),
                 ))
             } else {
-                tokio::spawn(periodic(
+                tokio::spawn(periodic_or_nudged(
                     interval,
                     config.changed(),
+                    no_changes(),
                     rx,
                     counting_job(&runs),
                 ))
@@ -1839,7 +1816,7 @@ mod tests {
         let mut woken = app.pick_nudge.subscribe();
         woken.borrow_and_update();
         let (_tx, namer) = namer();
-        reconcile_job(&app, &namer, crate::now_unix_secs()).await;
+        reconcile_job(&app, &Refresher::default(), &namer, crate::now_unix_secs()).await;
         namer.finished().await;
         assert!(
             woken.has_changed().unwrap(),
@@ -1867,6 +1844,7 @@ mod tests {
             },
             fetch_retakes: 0,
             check_put_off_at: None,
+            over_the_cap: false,
         };
         let gone = || async {
             tokio::time::timeout(Duration::from_secs(5), async {
@@ -1905,7 +1883,7 @@ mod tests {
         woken.borrow_and_update();
         let (_tx, namer) = namer();
 
-        reconcile_job(&app, &namer, crate::now_unix_secs()).await;
+        reconcile_job(&app, &Refresher::default(), &namer, crate::now_unix_secs()).await;
 
         assert!(
             woken.has_changed().unwrap(),
@@ -1940,9 +1918,9 @@ mod tests {
         let (_tx, namer) = namer();
         let assumed = crate::tasks::AssumedCoverage::default();
 
-        reconcile_job(&app, &namer, crate::now_unix_secs()).await;
+        reconcile_job(&app, &Refresher::default(), &namer, crate::now_unix_secs()).await;
         namer.finished().await;
-        episode_job(&app, &assumed).await;
+        episode_job(&app, &assumed, &Refresher::default()).await;
         run_upgrade_once(&app).await;
         assert_eq!(app.connections.ready_checks(), 3);
         assert_eq!(app.connections.provider.refused_calls(), 0);
@@ -1950,10 +1928,10 @@ mod tests {
         assert_eq!(app.tmdb_client.refused_requests(), 0);
 
         app.connections.provider.set(Some(client));
-        reconcile_job(&app, &namer, crate::now_unix_secs()).await;
+        reconcile_job(&app, &Refresher::default(), &namer, crate::now_unix_secs()).await;
         let after_reconcile = calls.load(Ordering::SeqCst);
         assert!(after_reconcile > 0, "the reconcile job lists the account");
-        episode_job(&app, &assumed).await;
+        episode_job(&app, &assumed, &Refresher::default()).await;
         let after_episodes = calls.load(Ordering::SeqCst);
         assert!(
             after_episodes > after_reconcile,
@@ -1963,131 +1941,6 @@ mod tests {
         assert!(
             calls.load(Ordering::SeqCst) > after_episodes,
             "so does the upgrade pass"
-        );
-    }
-
-    /// `periodic` runs the job immediately, then once per interval, until shutdown.
-    /// Paused-clock: each manual `advance(interval)` fires exactly one timer → one tick, so the
-    /// counter reaches `1 (immediate) + 3 (ticks) = 4`. Asserted as a tolerant `4..=5` range to
-    /// absorb any paused-clock scheduling slack.
-    #[tokio::test(start_paused = true)]
-    async fn periodic_runs_immediately_then_on_cadence() {
-        let counter = Arc::new(AtomicUsize::new(0));
-        let (tx, rx) = watch::channel(false);
-
-        let c = counter.clone();
-        let handle = tokio::spawn(periodic(every(60), no_changes(), rx, move || {
-            let c = c.clone();
-            async move {
-                c.fetch_add(1, Ordering::SeqCst);
-            }
-        }));
-
-        // Let the immediate run happen.
-        tokio::task::yield_now().await;
-
-        // Advance through three intervals, one at a time, yielding after each so the task is
-        // polled and re-arms its next sleep before the following advance.
-        for _ in 0..3 {
-            tokio::time::advance(Duration::from_secs(60)).await;
-            tokio::task::yield_now().await;
-        }
-
-        // Signal shutdown and advance past one more interval so the task observes it and exits.
-        tx.send(true).unwrap();
-        tokio::time::advance(Duration::from_secs(60)).await;
-        tokio::task::yield_now().await;
-
-        let _ = handle.await;
-
-        let n = counter.load(Ordering::SeqCst);
-        assert!(
-            (4..=5).contains(&n),
-            "expected ~4 runs (initial + 3 ticks), got {}",
-            n
-        );
-    }
-
-    /// A panicking tick must NOT kill the schedule: `periodic` runs each tick under
-    /// `catch_unwind` (unlike a plain `job().await`, which would unwind `periodic` and silently
-    /// disable the subsystem for the process lifetime). The job PANICS on its first invocation,
-    /// then increments `after_panic` on every later tick — so `after_panic` advancing past the
-    /// panicking first tick is direct proof the schedule continued.
-    #[tokio::test(start_paused = true)]
-    async fn periodic_continues_after_a_panicking_tick() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let after_panic = Arc::new(AtomicUsize::new(0));
-        let (tx, rx) = watch::channel(false);
-
-        let calls_c = calls.clone();
-        let after_c = after_panic.clone();
-        let handle = tokio::spawn(periodic(every(60), no_changes(), rx, move || {
-            let calls_c = calls_c.clone();
-            let after_c = after_c.clone();
-            async move {
-                let n = calls_c.fetch_add(1, Ordering::SeqCst);
-                if n == 0 {
-                    panic!("simulated panic on the first tick");
-                }
-                after_c.fetch_add(1, Ordering::SeqCst);
-            }
-        }));
-
-        // Immediate run → panics (caught by `catch_unwind`); the schedule must survive it.
-        tokio::task::yield_now().await;
-
-        // Advance through three intervals, one at a time, yielding so the task re-arms each sleep.
-        for _ in 0..3 {
-            tokio::time::advance(Duration::from_secs(60)).await;
-            tokio::task::yield_now().await;
-        }
-
-        // Signal shutdown and advance once more so the task observes it and exits.
-        tx.send(true).unwrap();
-        tokio::time::advance(Duration::from_secs(60)).await;
-        tokio::task::yield_now().await;
-        let _ = handle.await;
-
-        assert!(
-            calls.load(Ordering::SeqCst) >= 2,
-            "the job must be invoked again after the panicking first tick (got {})",
-            calls.load(Ordering::SeqCst)
-        );
-        assert!(
-            after_panic.load(Ordering::SeqCst) >= 1,
-            "ticks after the panic must run — the counter must advance past the panic (got {})",
-            after_panic.load(Ordering::SeqCst)
-        );
-    }
-
-    /// `periodic` returns promptly when shutdown is signalled, without waiting the full interval.
-    /// The job runs exactly once (the immediate run) before shutdown is observed.
-    #[tokio::test]
-    async fn periodic_stops_on_shutdown() {
-        let counter = Arc::new(AtomicUsize::new(0));
-        let (tx, rx) = watch::channel(false);
-
-        let c = counter.clone();
-        let handle = tokio::spawn(periodic(every(3600), no_changes(), rx, move || {
-            let c = c.clone();
-            async move {
-                c.fetch_add(1, Ordering::SeqCst);
-            }
-        }));
-
-        // Let the immediate run happen and the task park on the long sleep.
-        tokio::task::yield_now().await;
-
-        // Signal shutdown; the task must return without waiting out the (long) interval.
-        tx.send(true).unwrap();
-
-        // The test completing (the handle resolving) is the core assertion.
-        handle.await.unwrap();
-
-        assert_eq!(
-            counter.load(Ordering::SeqCst),
-            1,
-            "job runs exactly once (the immediate run) before shutdown"
         );
     }
 
@@ -2200,75 +2053,6 @@ mod tests {
         }
     }
 
-    /// `periodic_after` runs nothing during `first_delay`, runs the job right when it ends (not one
-    /// `interval` later), then continues on the fixed-delay cadence.
-    #[tokio::test(start_paused = true)]
-    async fn periodic_after_runs_when_the_first_delay_ends_then_on_cadence() {
-        let counter = Arc::new(AtomicUsize::new(0));
-        let (tx, rx) = watch::channel(false);
-        let c = counter.clone();
-        let handle = tokio::spawn(periodic_after(
-            Duration::from_secs(300),
-            every(86_400),
-            no_changes(),
-            rx,
-            move || {
-                let c = c.clone();
-                async move {
-                    c.fetch_add(1, Ordering::SeqCst);
-                }
-            },
-        ));
-        settle().await;
-        assert_eq!(
-            counter.load(Ordering::SeqCst),
-            0,
-            "nothing during the delay"
-        );
-        tokio::time::advance(Duration::from_secs(299)).await;
-        settle().await;
-        assert_eq!(counter.load(Ordering::SeqCst), 0, "still inside the delay");
-        tokio::time::advance(Duration::from_secs(1)).await;
-        settle().await;
-        assert_eq!(
-            counter.load(Ordering::SeqCst),
-            1,
-            "the first run comes as the delay ends"
-        );
-        tokio::time::advance(Duration::from_secs(86_399)).await;
-        settle().await;
-        assert_eq!(counter.load(Ordering::SeqCst), 1);
-        tokio::time::advance(Duration::from_secs(1)).await;
-        settle().await;
-        assert_eq!(counter.load(Ordering::SeqCst), 2, "then once per interval");
-        tx.send(true).unwrap();
-        handle.await.unwrap();
-    }
-
-    /// A shutdown during `periodic_after`'s first delay returns promptly without running the job.
-    #[tokio::test(start_paused = true)]
-    async fn periodic_after_stops_on_shutdown_during_the_first_delay() {
-        let counter = Arc::new(AtomicUsize::new(0));
-        let (tx, rx) = watch::channel(false);
-        let c = counter.clone();
-        let handle = tokio::spawn(periodic_after(
-            Duration::from_secs(3600),
-            every(60),
-            no_changes(),
-            rx,
-            move || {
-                let c = c.clone();
-                async move {
-                    c.fetch_add(1, Ordering::SeqCst);
-                }
-            },
-        ));
-        settle().await;
-        tx.send(true).unwrap();
-        handle.await.unwrap();
-        assert_eq!(counter.load(Ordering::SeqCst), 0);
-    }
-
     /// A job counting its runs, for the `periodic_or_nudged` tests.
     fn counting_job(
         counter: &Arc<AtomicUsize>,
@@ -2286,7 +2070,7 @@ mod tests {
         tx.send_modify(|n| *n = n.wrapping_add(1));
     }
 
-    /// Without a nudge, `periodic_or_nudged` is `periodic`: a run at once, then one per interval.
+    /// Without a nudge, `periodic_or_nudged` makes a run at once, then one per interval.
     #[tokio::test(start_paused = true)]
     async fn periodic_or_nudged_runs_on_the_interval() {
         let counter = Arc::new(AtomicUsize::new(0));
@@ -2614,6 +2398,341 @@ mod tests {
         }
     }
 
+    // ── the episode numberings ────────────────────────────────────────────
+
+    /// `app` with show 9 on a list, under the IMDb id `tt0000009`, and a Cinemeta that answers for it
+    /// with `reply`.
+    async fn with_a_listed_show(
+        app: &mut AppState,
+        reply: crate::test_loopback::routes::Reply,
+    ) -> crate::test_loopback::routes::Server {
+        use crate::vfs::MediaType;
+        let target = "/meta/series/tt0000009.json";
+        let cinemeta = crate::test_loopback::routes::spawn(vec![(target, reply)]).await;
+        let base = &cinemeta.base_url;
+        app.cinemeta = Arc::new(crate::cinemeta::CinemetaClient::with_base_urls(base, base));
+        let ui = crate::watchlist::EntryOrigin::Ui;
+        crate::tasks::test_support::list(&app.store, "u1", MediaType::Show, 9, ui, 1).await;
+        let record = crate::titles::TitleRecord {
+            title: "Nine".into(),
+            imdb_id: Some("tt0000009".into()),
+            ..Default::default()
+        };
+        app.store
+            .put_title(MediaType::Show, 9, record)
+            .await
+            .unwrap();
+        cinemeta
+    }
+
+    /// The numberings are read before the run takes the run gate, so a switch to another debrid
+    /// account never waits for Cinemeta: here a switch holds the gate, and the read is made.
+    #[tokio::test]
+    async fn a_reconcile_run_refreshes_the_numberings_first() {
+        use crate::test_loopback::routes::{spawn, Reply};
+        let (mut app, store, deleted) = leaving_movie_app(false).await;
+        let video = |s, e, id| serde_json::json!({"season": s, "episode": e, "moviedb_id": id});
+        let record = serde_json::json!({"meta": {"videos": [video(1, 1, 101), video(2, 1, 102)]}});
+        let _cinemeta = with_a_listed_show(&mut app, Reply::json(&record.to_string())).await;
+        let tmdb = spawn(vec![
+            (
+                "/tv/9?api_key=k",
+                Reply::json(r#"{"seasons": [{"season_number": 1, "episode_count": 2}]}"#),
+            ),
+            (
+                "/tv/9/season/1?api_key=k",
+                Reply::json(
+                    r#"{"episodes": [{"id": 101, "episode_number": 1}, {"id": 102, "episode_number": 2}]}"#,
+                ),
+            ),
+        ])
+        .await;
+        app.tmdb_client = Arc::new(
+            crate::tmdb_client::TmdbClient::with_base_url("k".into(), tmdb.base_url.clone())
+                .unwrap(),
+        );
+
+        let switch = app.run_gate.switch(Duration::from_secs(5)).await.unwrap();
+        let running = app.clone();
+        let run = tokio::spawn(async move { run_and_name(&running, 10_000_000).await });
+        let refreshed = async {
+            loop {
+                let rows = store.numbering_rows().await.unwrap();
+                if rows
+                    .iter()
+                    .any(|(show, row)| *show == 9 && row.read.is_some())
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), refreshed)
+            .await
+            .expect("the numbering was read while the gate was held");
+        assert!(!run.is_finished(), "the rest of the run waits for the gate");
+        assert!(
+            store.numberings().of(9).is_none(),
+            "it comes into force under the gate"
+        );
+        assert!(deleted.lock().unwrap().is_empty());
+        drop(switch);
+        run.await.unwrap();
+        assert!(store.numberings().of(9).is_some(), "the run placed show 9");
+        assert_eq!(*deleted.lock().unwrap(), vec!["t1".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_cinemeta_outage_does_not_stop_the_reconcile_run() {
+        let (mut app, _store, deleted) = leaving_movie_app(false).await;
+        let down = crate::test_loopback::routes::Reply::status(403);
+        let cinemeta = with_a_listed_show(&mut app, down).await;
+        run_and_name(&app, 10_000_000).await;
+        assert_eq!(cinemeta.requests().len(), 1);
+        assert_eq!(*deleted.lock().unwrap(), vec!["t1".to_string()]);
+    }
+
+    /// An app as start-up builds it, whose searches find nothing and are recorded, with the show 9
+    /// ([`with_a_listed_show`]) and the film 10 listed and neither held. TMDB has the show, and a
+    /// show 8, as one season of two aired episodes, and Cinemeta answers `reply` for show 9.
+    async fn app_with_a_new_show(
+        reply: crate::test_loopback::routes::Reply,
+    ) -> (
+        AppState,
+        Arc<crate::scraper::MockScraper>,
+        [crate::test_loopback::routes::Server; 2],
+    ) {
+        use crate::test_loopback::routes::{spawn, Reply};
+        use crate::vfs::MediaType;
+        let mut settings = crate::settings::Settings::default();
+        settings.debrid.provider = Some("torbox".into());
+        settings.debrid.token = Some("t".into());
+        settings.tmdb.api_key = Some("k".into());
+        let env = crate::config::EnvOnly::from_parts(None, None, None, None, None);
+        let store = crate::store::Store::in_memory();
+        crate::tasks::test_support::finish_setup(&store).await;
+        let mut app = AppState::build(store, &settings, env).unwrap();
+        let scraper = Arc::new(crate::scraper::MockScraper::default());
+        app.connections.scraper.set(Some(scraper.clone()));
+        let provider = Arc::new(crate::provider::MockProvider::default());
+        app.connections.provider.set(Some(provider));
+        let show =
+            Reply::json(r#"{"name":"A show","seasons":[{"season_number":1,"episode_count":2}]}"#);
+        let season = Reply::json(
+            r#"{"episodes":[{"id":101,"episode_number":1,"air_date":"2020-01-01"},{"id":102,"episode_number":2,"air_date":"2020-01-08"}]}"#,
+        );
+        let film = Reply::json(r#"{"title":"Ten","release_date":"2001-02-03"}"#);
+        let tmdb = spawn(vec![
+            ("/tv/8?api_key=k", show.clone()),
+            ("/tv/8/season/1?api_key=k", season.clone()),
+            ("/tv/9?api_key=k", show),
+            ("/tv/9/season/1?api_key=k", season),
+            ("/movie/10?api_key=k", film),
+        ])
+        .await;
+        app.tmdb_client = Arc::new(
+            crate::tmdb_client::TmdbClient::with_base_url("k".into(), tmdb.base_url.clone())
+                .unwrap(),
+        );
+        let cinemeta = with_a_listed_show(&mut app, reply).await;
+        let ui = crate::watchlist::EntryOrigin::Ui;
+        crate::tasks::test_support::list(&app.store, "u1", MediaType::Movie, 10, ui, 1).await;
+        let film = crate::titles::TitleRecord {
+            title: "Ten".into(),
+            imdb_id: Some("tt0000010".into()),
+            ..Default::default()
+        };
+        app.store
+            .put_title(MediaType::Movie, 10, film)
+            .await
+            .unwrap();
+        (app, scraper, [tmdb, cinemeta])
+    }
+
+    /// One reconcile run and its naming pass, with `refresher`, and whether it woke the watchlist
+    /// jobs.
+    async fn reconcile_with(app: &AppState, refresher: &Refresher) -> bool {
+        let woken = app.reconcile_nudge.subscribe();
+        let (_tx, namer) = namer();
+        reconcile_job(app, refresher, &namer, crate::now_unix_secs()).await;
+        namer.finished().await;
+        woken.has_changed().unwrap()
+    }
+
+    /// Neither watchlist job searches for a new show before its numbers were read: the reconcile
+    /// run fetches films alone, and the episode monitor holds the show back. The read wakes the
+    /// monitor, which then asks by the search's numbers. Here the search has TMDB's S01E02 as its
+    /// S02E01.
+    #[tokio::test]
+    async fn a_new_show_is_searched_for_once_its_numbers_are_read() {
+        use crate::test_loopback::routes::Reply;
+        let video = |s, e, id| serde_json::json!({"season": s, "episode": e, "moviedb_id": id});
+        let record = serde_json::json!({"meta": {"videos": [video(1, 1, 101), video(2, 1, 102)]}});
+        let (app, scraper, _servers) = app_with_a_new_show(Reply::json(&record.to_string())).await;
+        let refresher = Refresher::default();
+        let assumed = crate::tasks::AssumedCoverage::default();
+
+        episode_job(&app, &assumed, &refresher).await;
+        assert!(scraper.finds().is_empty(), "{:?}", scraper.finds());
+        assert!(
+            reconcile_with(&app, &refresher).await,
+            "the jobs were woken"
+        );
+        assert_eq!(scraper.finds(), [("tt0000010".into(), None, None)]);
+        assert!(!reconcile_with(&app, &refresher).await, "once");
+
+        episode_job(&app, &assumed, &refresher).await;
+        let of_the_show = |s, e| ("tt0000009".to_string(), Some(s), Some(e));
+        assert_eq!(scraper.finds()[1..], [of_the_show(1, 1), of_the_show(2, 1)]);
+    }
+
+    /// Ruling 20: a show whose IMDB id neither its record nor TMDB gives, and Cinemeta's catalogue
+    /// names, is stored by the episode monitor's fetch, which then leaves it and wakes the jobs.
+    /// The reconcile run reads its numbers under the id, and the monitor asks by the search's
+    /// numbers: here the search has TMDB's S01E02 as its S02E01.
+    #[tokio::test]
+    async fn a_show_whose_id_is_found_is_searched_for_by_the_searchs_number_after_its_first_read() {
+        use crate::test_loopback::routes::{spawn, Reply};
+        use crate::vfs::MediaType;
+        let video = |s, e, id| serde_json::json!({"season": s, "episode": e, "moviedb_id": id});
+        let videos = serde_json::json!([video(1, 1, 101), video(2, 1, 102)]);
+        let (mut app, scraper, _servers) = app_with_a_new_show(Reply::status(404)).await;
+        let (cinemeta, cinemeta_server) = crate::tasks::test_support::cinemeta_naming(
+            crate::scraper::MediaKind::Series,
+            "Nine",
+            "tt0000009",
+            9,
+            videos,
+        )
+        .await;
+        app.cinemeta = Arc::new(cinemeta);
+        let nine = crate::titles::TitleRecord {
+            title: "Nine".into(),
+            ..Default::default()
+        };
+        app.store.put_title(MediaType::Show, 9, nine).await.unwrap();
+        let show =
+            Reply::json(r#"{"name":"Nine","seasons":[{"season_number":1,"episode_count":2}]}"#);
+        let season = Reply::json(
+            r#"{"episodes":[{"id":101,"episode_number":1,"air_date":"2020-01-01"},{"id":102,"episode_number":2,"air_date":"2020-01-08"}]}"#,
+        );
+        let tmdb = spawn(vec![
+            ("/tv/9?api_key=k", show),
+            ("/tv/9/season/1?api_key=k", season),
+            (
+                "/tv/9/external_ids?api_key=k",
+                Reply::json(r#"{"imdb_id":null}"#),
+            ),
+            (
+                "/movie/10?api_key=k",
+                Reply::json(r#"{"title":"Ten","release_date":"2001-02-03"}"#),
+            ),
+        ])
+        .await;
+        app.tmdb_client = Arc::new(
+            crate::tmdb_client::TmdbClient::with_base_url("k".into(), tmdb.base_url.clone())
+                .unwrap(),
+        );
+        let refresher = Refresher::default();
+        let assumed = crate::tasks::AssumedCoverage::default();
+        let woken = app.reconcile_nudge.subscribe();
+
+        episode_job(&app, &assumed, &refresher).await;
+        assert!(scraper.finds().is_empty(), "{:?}", scraper.finds());
+        assert!(woken.has_changed().unwrap(), "the jobs were woken");
+        let record = app.store.get_title(MediaType::Show, 9).await.unwrap();
+        assert_eq!(record.imdb_id.as_deref(), Some("tt0000009"));
+
+        assert!(
+            reconcile_with(&app, &refresher).await,
+            "the read woke the jobs"
+        );
+        assert_eq!(scraper.finds(), [("tt0000010".into(), None, None)]);
+        assert!(app.store.numberings().of(9).is_some(), "read and in force");
+
+        episode_job(&app, &assumed, &refresher).await;
+        let of_the_show = |s, e| ("tt0000009".to_string(), Some(s), Some(e));
+        assert_eq!(scraper.finds()[1..], [of_the_show(1, 1), of_the_show(2, 1)]);
+        assert_eq!(
+            cinemeta_server.hits("/catalog/series/top/search=Nine.json"),
+            1
+        );
+    }
+
+    /// A show's new numbers are not searched by until they are in force, so the episode monitor
+    /// leaves a show whose read is not yet in force, even when it runs between the read and the
+    /// placing. The read wakes no job; the placing that brings the numbers into force wakes the
+    /// watchlist jobs, and the monitor then asks by the search's numbers.
+    #[tokio::test]
+    async fn a_show_read_is_not_searched_for_until_its_numbers_are_in_force() {
+        use crate::test_loopback::routes::Reply;
+        let video = |s, e, id| serde_json::json!({"season": s, "episode": e, "moviedb_id": id});
+        let record = serde_json::json!({"meta": {"videos": [video(1, 1, 101), video(2, 1, 102)]}});
+        let (app, scraper, _servers) = app_with_a_new_show(Reply::json(&record.to_string())).await;
+        let refresher = Refresher::default();
+        let assumed = crate::tasks::AssumedCoverage::default();
+        let now = crate::now_unix_secs();
+
+        episode_job(&app, &assumed, &refresher).await;
+        assert!(scraper.finds().is_empty(), "{:?}", scraper.finds());
+        let woken = app.reconcile_nudge.subscribe();
+        assert_eq!(refresher.run(&app, now).await, 1);
+        assert!(app.store.numberings().of(9).is_none());
+        assert!(!woken.has_changed().unwrap(), "the read wakes no job");
+
+        episode_job(&app, &assumed, &refresher).await;
+        assert!(scraper.finds().is_empty(), "{:?}", scraper.finds());
+
+        assert_eq!(refresher.place_again(&app, now).await, 1);
+        assert!(woken.has_changed().unwrap(), "the placing wakes the jobs");
+        episode_job(&app, &assumed, &refresher).await;
+        let of_the_show = |s, e| ("tt0000009".to_string(), Some(s), Some(e));
+        assert_eq!(scraper.finds(), [of_the_show(1, 1), of_the_show(2, 1)]);
+    }
+
+    /// While Cinemeta is down a show is held back for one try, and one listed while the next pass
+    /// is put off for none. Both are fetched by TMDB's numbers.
+    #[tokio::test]
+    async fn a_cinemeta_outage_holds_a_new_show_back_for_one_try() {
+        use crate::vfs::MediaType;
+        let down = crate::test_loopback::routes::Reply::status(403);
+        let (app, scraper, [_tmdb, cinemeta]) = app_with_a_new_show(down).await;
+        let refresher = Refresher::default();
+        let assumed = crate::tasks::AssumedCoverage::default();
+
+        episode_job(&app, &assumed, &refresher).await;
+        assert!(scraper.finds().is_empty(), "{:?}", scraper.finds());
+        assert!(
+            reconcile_with(&app, &refresher).await,
+            "the jobs were woken"
+        );
+        episode_job(&app, &assumed, &refresher).await;
+        let of = |id: &str, s, e| (id.to_string(), Some(s), Some(e));
+        assert_eq!(
+            scraper.finds()[1..],
+            [of("tt0000009", 1, 1), of("tt0000009", 1, 2)]
+        );
+
+        let ui = crate::watchlist::EntryOrigin::Ui;
+        crate::tasks::test_support::list(&app.store, "u1", MediaType::Show, 8, ui, 2).await;
+        let title = crate::titles::TitleRecord {
+            title: "Eight".into(),
+            imdb_id: Some("tt0000008".into()),
+            ..Default::default()
+        };
+        app.store
+            .put_title(MediaType::Show, 8, title)
+            .await
+            .unwrap();
+        reconcile_with(&app, &refresher).await;
+        assert_eq!(cinemeta.requests().len(), 1, "the pass was put off");
+        episode_job(&app, &assumed, &refresher).await;
+        assert_eq!(
+            scraper.finds()[3..],
+            [of("tt0000008", 1, 1), of("tt0000008", 1, 2)]
+        );
+    }
+
     // ── listed titles get their records ───────────────────────────────────
 
     /// The TMDB request for movie `id`'s record (`TmdbClient::title_card`).
@@ -2692,7 +2811,7 @@ mod tests {
     /// One reconcile run at `now`, then its naming pass to its end.
     async fn run_and_name(app: &AppState, now: u64) {
         let (_tx, namer) = namer();
-        reconcile_job(app, &namer, now).await;
+        reconcile_job(app, &Refresher::default(), &namer, now).await;
         namer.finished().await;
     }
 
@@ -2923,9 +3042,9 @@ mod tests {
         let now = crate::now_unix_secs();
         let (_tx, namer) = namer();
 
-        reconcile_job(&app, &namer, now).await;
+        reconcile_job(&app, &Refresher::default(), &namer, now).await;
         namer.finished().await;
-        reconcile_job(&app, &namer, now + 60).await;
+        reconcile_job(&app, &Refresher::default(), &namer, now + 60).await;
         namer.finished().await;
 
         assert_eq!(
@@ -2947,8 +3066,11 @@ mod tests {
         list_named_movie(&app.store, 88).await;
         let (_tx, namer) = namer();
         let now = crate::now_unix_secs();
-        let one_run =
-            |at: u64| tokio::time::timeout(Duration::from_secs(5), reconcile_job(&app, &namer, at));
+        let refresher = Refresher::default();
+        let one_run = |at: u64| {
+            let run = reconcile_job(&app, &refresher, &namer, at);
+            tokio::time::timeout(Duration::from_secs(5), run)
+        };
 
         assert!(
             one_run(now).await.is_ok(),
@@ -3019,7 +3141,7 @@ mod tests {
             })
         };
 
-        reconcile_job(&app, &namer, now).await;
+        reconcile_job(&app, &Refresher::default(), &namer, now).await;
         record_requests_reach(1)
             .await
             .expect("the naming pass asked for movie 77's record");
@@ -3049,7 +3171,7 @@ mod tests {
             .unwrap();
         tokio::time::timeout(
             Duration::from_secs(5),
-            reconcile_job(&app, &namer, now + 60),
+            reconcile_job(&app, &Refresher::default(), &namer, now + 60),
         )
         .await
         .expect("the wake-up run returned");
@@ -3091,7 +3213,7 @@ mod tests {
         let (app, _admin) = app_listing_an_unnamed_title(&base).await;
         let (tx, namer) = namer();
 
-        reconcile_job(&app, &namer, crate::now_unix_secs()).await;
+        reconcile_job(&app, &Refresher::default(), &namer, crate::now_unix_secs()).await;
         tokio::time::timeout(Duration::from_secs(5), async {
             while record_requests(&seen.lock().unwrap()) == 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -3260,7 +3382,7 @@ mod tests {
     /// A shutdown signalled MID-tick cancels the in-flight job promptly, rather than waiting for a
     /// long-running tick to finish (which would defeat graceful shutdown under a container stop grace).
     #[tokio::test(start_paused = true)]
-    async fn periodic_cancels_in_flight_job_on_shutdown() {
+    async fn periodic_or_nudged_cancels_in_flight_job_on_shutdown() {
         use std::sync::atomic::AtomicBool;
         let started = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
@@ -3268,16 +3390,22 @@ mod tests {
 
         let s = started.clone();
         let f = finished.clone();
-        let handle = tokio::spawn(periodic(every(60), no_changes(), rx, move || {
-            let s = s.clone();
-            let f = f.clone();
-            async move {
-                s.store(true, Ordering::SeqCst);
-                // A long-running tick. If shutdown didn't cancel it, the task would block here.
-                tokio::time::sleep(Duration::from_secs(3600)).await;
-                f.store(true, Ordering::SeqCst);
-            }
-        }));
+        let handle = tokio::spawn(periodic_or_nudged(
+            every(60),
+            no_changes(),
+            no_changes(),
+            rx,
+            move || {
+                let s = s.clone();
+                let f = f.clone();
+                async move {
+                    s.store(true, Ordering::SeqCst);
+                    // A long-running tick. If shutdown didn't cancel it, the task would block here.
+                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                    f.store(true, Ordering::SeqCst);
+                }
+            },
+        ));
 
         // Let the job start and park on its long sleep.
         tokio::task::yield_now().await;

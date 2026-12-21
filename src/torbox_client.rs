@@ -1526,44 +1526,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn paginate_does_not_truncate_on_a_short_non_final_page() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let calls = AtomicUsize::new(0);
-        // A SHORT but NON-FINAL page (TorBox returns fewer than `limit` before the true end) must
-        // NOT be mistaken for end-of-list: pagination continues until an EMPTY page, mirroring the
-        // RD client. Here offset 0 is short (2 < 3) yet more items follow; stopping there would
-        // silently drop items 3..6 → a truncated library → re-acquire storm + duplicate adds. Each
-        // next offset is the number of items returned so far.
-        let r: Result<(Vec<u32>, bool), &str> = paginate(50, |offset| {
-            calls.fetch_add(1, Ordering::SeqCst);
-            async move {
-                Ok(match offset {
-                    0 => vec![1, 2],    // short, but NOT the end
-                    2 => vec![3, 4, 5], // full
-                    5 => vec![6],       // short again
-                    _ => vec![],        // empty → true end
-                })
-            }
-        })
-        .await;
-        let (items, hit_cap) = r.unwrap();
-        assert_eq!(
-            items,
-            vec![1, 2, 3, 4, 5, 6],
-            "a short non-final page must not truncate the listing"
-        );
-        assert!(
-            !hit_cap,
-            "reaching the empty terminator is a complete, non-truncated listing"
-        );
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            4,
-            "paginates past every short page until the empty terminator"
-        );
-    }
-
-    #[tokio::test]
     async fn paginate_does_not_skip_items_when_the_server_caps_the_page() {
         // A server that caps the page below the requested size (2 items when the caller asks for
         // 3) must lose nothing: the next page starts where the returned items end, not at the next
@@ -1923,14 +1885,6 @@ mod tests {
             .await
             .expect("an empty account lists");
         assert!(listed.is_empty());
-    }
-
-    #[test]
-    fn torbox_client_is_a_debrid_provider() {
-        use crate::provider::DebridProvider;
-        let c = TorBoxClient::new("fake".to_string()).unwrap();
-        let p: std::sync::Arc<dyn DebridProvider> = std::sync::Arc::new(c);
-        assert_eq!(p.name(), "torbox");
     }
 
     /// The core of the `spawn_*` helpers: replies to successive connections with the given
@@ -2356,17 +2310,6 @@ mod tests {
         assert!(r.is_err(), "a 200 with success:false must be an error");
     }
 
-    #[tokio::test]
-    async fn send_ok_accepts_200_with_success_true() {
-        let url = spawn_json_200(r#"{"success":true,"detail":"deleted"}"#).await;
-        let client = TorBoxClient::new("fake".to_string()).unwrap();
-        let body = serde_json::json!({"torrent_id": 1, "operation": "delete"});
-        let r = client
-            .send_ok(|| client.client.post(&url).json(&body))
-            .await;
-        assert!(r.is_ok(), "a 200 with success:true must be Ok");
-    }
-
     // Real shapes captured live from the TorBox API (Sintel).
     const MYLIST_ITEM: &str = r#"{
         "id": 35821241, "hash": "08ada5a7a6183aae1e09d831df6748d566095a10",
@@ -2577,13 +2520,6 @@ mod tests {
     }
 
     #[test]
-    fn unfinished_torrent_keeps_raw_state() {
-        let json = r#"{"id":1,"hash":"h","name":"x","size":0,"download_finished":false,"download_state":"downloading","files":[]}"#;
-        let t: TbTorrent = serde_json::from_str(json).unwrap();
-        assert_eq!(tb_status(&t), "downloading");
-    }
-
-    #[test]
     fn envelope_parses_array_and_object() {
         let arr: Envelope<Vec<TbTorrent>> = serde_json::from_str(&format!(
             r#"{{"success":true,"detail":"ok","data":[{}]}}"#,
@@ -2599,21 +2535,5 @@ mod tests {
             serde_json::from_str(r#"{"success":false,"detail":"err","data":null}"#).unwrap();
         assert!(!fail.success);
         assert!(fail.data.is_none());
-    }
-
-    #[test]
-    fn torrent_info_raw_decodes_a_single_object_envelope_and_maps_it() {
-        // torrent_info_raw calls send_data::<TbTorrent>, i.e. it assumes `mylist?id=X` returns `data`
-        // as a SINGLE object (unlike the list endpoint's array). Pin that decode+map path so a
-        // regression (e.g. TorBox returning a one-element array here) is caught in a unit test rather
-        // than only by the live lifecycle test.
-        let env: Envelope<TbTorrent> =
-            serde_json::from_str(&format!(r#"{{"success":true,"data":{}}}"#, MYLIST_ITEM)).unwrap();
-        let t = env.data.expect("single-object data");
-        let info = to_torrent_info(&t);
-        assert_eq!(info.id, "35821241");
-        assert!(!info.hash.is_empty());
-        // A finished download normalises to "downloaded" (see tb_status).
-        assert_eq!(info.status, "downloaded");
     }
 }

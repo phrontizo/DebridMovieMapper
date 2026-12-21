@@ -79,11 +79,13 @@ fn scraper_for(kind: ProviderKind, provider_token: &str) -> Arc<dyn Scraper> {
         .timeout(Duration::from_secs(30))
         .build()
         .unwrap();
-    Arc::new(TorrentioScraper::new(
+    Arc::new(TorrentioScraper::from_base_url(
         // Trimmed and blank-as-unset, as the service reads it.
-        common::token("SCRAPER_ADDON_URL"),
-        kind,
-        provider_token,
+        debridmoviemapper::scraper::search_base_url(
+            common::token("SCRAPER_ADDON_URL").as_deref(),
+            Some((kind, provider_token)),
+        )
+        .expect("a provider is set"),
         http,
     ))
 }
@@ -137,7 +139,17 @@ async fn lifecycle_steps(
         files: Vec::new(),
     };
     let tmdb_down = std::sync::atomic::AtomicBool::new(false);
-    let placed = match place_torrent(&info, None, &nothing, &[], tmdb, &tmdb_down).await {
+    let placed = match place_torrent(
+        &info,
+        None,
+        &nothing,
+        &[],
+        &Default::default(),
+        tmdb,
+        &tmdb_down,
+    )
+    .await
+    {
         Placing::Done(placed) => placed,
         Placing::TmdbUnavailable => panic!("[{label}] placing Sintel asked TMDB, which failed"),
         Placing::SizesUnknown => unreachable!("no correction was given"),
@@ -355,7 +367,16 @@ async fn run_acquire(kind: ProviderKind, provider_token: String, label: &str) {
                 .get_torrent_info(&t.id)
                 .await
                 .expect("get_torrent_info for the acquired torrent");
-            let placing = place_torrent(&info, request.as_ref(), &known, &[], &tmdb, &tmdb_down);
+            let numberings = Default::default();
+            let placing = place_torrent(
+                &info,
+                request.as_ref(),
+                &known,
+                &[],
+                &numberings,
+                &tmdb,
+                &tmdb_down,
+            );
             let placed = match placing.await {
                 Placing::Done(placed) => placed,
                 Placing::TmdbUnavailable => {
@@ -670,10 +691,13 @@ async fn run_watchlist(kind: ProviderKind, provider_token: String, label: &str) 
     let config = with_delay(0);
     let a_day = with_delay(86_400);
     let gate = debridmoviemapper::account_move::RunGate::default();
+    // Asked only for a title TMDB gives no IMDB id, which Sintel is not.
+    let cinemeta = debridmoviemapper::cinemeta::CinemetaClient::new().expect("a Cinemeta client");
     let run = || WatchlistRun {
         now: debridmoviemapper::now_unix_secs(),
         config: &config,
         gate: &gate,
+        cinemeta: &cinemeta,
     };
 
     let imdb = common::SINTEL_IMDB;
@@ -821,7 +845,16 @@ async fn run_watchlist(kind: ProviderKind, provider_token: String, label: &str) 
             files: Vec::new(),
         };
         let tmdb_down = std::sync::atomic::AtomicBool::new(false);
-        let placing = place_torrent(&infos[0], Some(&request), &unread, &[], &tmdb, &tmdb_down);
+        let numberings = Default::default();
+        let placing = place_torrent(
+            &infos[0],
+            Some(&request),
+            &unread,
+            &[],
+            &numberings,
+            &tmdb,
+            &tmdb_down,
+        );
         let placed = match placing.await {
             Placing::Done(placed) => placed,
             Placing::TmdbUnavailable => {
