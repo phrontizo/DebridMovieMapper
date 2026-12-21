@@ -29,7 +29,7 @@ use tracing::{debug, info, warn};
 /// another, would fare no better. A switch to another debrid account waiting for the run gate ends
 /// the pass the same way ([`move_waits`]).
 #[derive(Debug)]
-enum UpgradeSkip {
+pub(crate) enum UpgradeSkip {
     Deferred(String),
     NoChange(String),
     Busy(String),
@@ -922,8 +922,9 @@ fn upgrade_batch<T>(mut queue: Vec<(u64, bool, T)>, budget: Option<usize>) -> Ve
 /// legacy episode whose group's representative was acquired after the field existed, or a mirror
 /// record that joined later). One fetch then fills every record, so it is never repeated for that
 /// group. Holds a per-tick memory of a transient TMDB failure so an outage costs one (slow, retrying)
-/// fetch per tick rather than one per title.
-struct LanguageBackfill<F> {
+/// fetch per tick rather than one per title. The reading job (`language_check`) fetches the
+/// languages of the titles it is about to judge with one of its own.
+pub(crate) struct LanguageBackfill<F> {
     fetch: F,
     /// Set once a transient TMDB failure is seen this tick: later titles that need a backfill are
     /// deferred without another fetch.
@@ -935,7 +936,7 @@ where
     F: Fn(u64, MediaType) -> Fut,
     Fut: Future<Output = Result<TitleDetails, reqwest::Error>>,
 {
-    fn new(fetch: F) -> Self {
+    pub(crate) fn new(fetch: F) -> Self {
         Self {
             fetch,
             tmdb_unavailable: false,
@@ -950,7 +951,7 @@ where
     /// so no staging probe runs with the original-only rule (which could blacklist correct
     /// spoken-language releases for the blacklist TTL); its cursor stays unstamped and it is
     /// retried next tick.
-    async fn run(
+    pub(crate) async fn run(
         &mut self,
         app: &AppState,
         tmdb_id: u64,
@@ -969,7 +970,7 @@ where
         match (self.fetch)(tmdb_id, media_type.clone()).await {
             Ok(details) => {
                 debug!(
-                    "upgrade: tmdb {} backfilled languages (original {:?}, spoken {:?})",
+                    "languages: tmdb {} backfilled (original {:?}, spoken {:?})",
                     tmdb_id, details.original_language, details.spoken_languages
                 );
                 persist_title_languages(
@@ -987,7 +988,7 @@ where
             // languages (the pre-backfill rule). A rejected key is not permanent: it defers below.
             Err(e) if crate::tmdb_client::error_is_permanent(&e) => {
                 debug!(
-                    "upgrade: tmdb {} language backfill refused ({}); proceeding with the recorded languages",
+                    "languages: tmdb {} backfill refused ({}); its recorded languages stay as they are",
                     tmdb_id, e
                 );
                 Ok(())
@@ -1313,7 +1314,7 @@ async fn persist_title_languages(
             .await
         {
             debug!(
-                "upgrade: persisting TMDB languages for {} failed ({}); retrying next visit",
+                "languages: persisting TMDB languages for {} failed ({}); retrying next visit",
                 short_hash(h),
                 e
             );

@@ -32,22 +32,25 @@
 //! - **Account move task** = `account_move::run_once`: asks the new account for the releases a move
 //!   to another debrid account noted. Cadence: `account_move::RUN_EVERY`, or at once on
 //!   `AppState::scan_nudge`, which a switch sends.
+//! - **Reading task** = `language_check::run_once`: reads the sound and subtitle tracks of the
+//!   files nobody has read, and deletes nothing. Cadence: `language_check::RUN_EVERY`, or at once
+//!   on `AppState::scan_nudge`.
 //!
-//! The scan, reconcile, episode monitor, upgrade and account move runs each hold
+//! The scan, reconcile, episode monitor, upgrade, account move and reading runs each hold
 //! `AppState::run_gate` for reading from start to end, so no switch to another debrid account
 //! comes between a run's listing and what it writes or deletes (`account_move::RunGate`). The
 //! reconcile run reads the episode numberings before its hold.
 //!
 //! Every task is always spawned: the upgrade task passes only while `UPGRADE_INTERVAL_SECS` is not
 //! 0, and the Jellyfin task runs only while a Jellyfin client is set. The scan, reconcile, episode
-//! monitor and upgrade runs do nothing while no provider or no TMDB key is set
+//! monitor, upgrade and reading runs do nothing while no provider or no TMDB key is set
 //! (`connections::Connections::ready_to_run`). Each job reads the configuration
 //! (`AppState::config`) once at the start of each run and keeps that snapshot to the run's end;
 //! each reads its interval before each wait, and a configuration change wakes a waiting job, which
 //! then waits out a changed interval from that moment ([`periodic_or_nudged`]). Until
-//! first-start setup is finished, the list rules, the reconcile, the episode monitor and the
-//! upgrade pass return at once, and the scan loop fetches nothing and removes nothing from the
-//! library (see `tasks::scan_tick`) except in two places that finish work the engine had already
+//! first-start setup is finished, the list rules, the reconcile, the episode monitor, the upgrade
+//! pass and the reading run return at once, and the scan loop fetches nothing and removes nothing
+//! from the library (see `tasks::scan_tick`) except in two places that finish work the engine had already
 //! begun: `observe` settles acquisitions in flight and deletes a copy it rejects (without fetching
 //! a replacement), and the staging sweep deletes torrents the engine added and never recorded.
 
@@ -1001,6 +1004,23 @@ pub async fn run(app: AppState, shutdown: watch::Receiver<bool>) {
             let app = move_app.clone();
             async move {
                 crate::account_move::run_once(&app).await;
+            }
+        },
+    )));
+
+    // The reading job: reads the tracks of the files nobody has read, a few each run, every
+    // `RUN_EVERY` and at once when the scan is nudged. A run with nothing to read asks no service.
+    let read_app = app.clone();
+    let tries = Arc::new(crate::language_check::Tries::default());
+    handles.push(tokio::spawn(periodic_or_nudged(
+        || crate::language_check::RUN_EVERY,
+        app.config.changed(),
+        app.scan_nudge.subscribe(),
+        shutdown.clone(),
+        move || {
+            let (app, tries) = (read_app.clone(), tries.clone());
+            async move {
+                crate::language_check::run_once(&app, &tries).await;
             }
         },
     )));

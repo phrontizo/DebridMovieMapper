@@ -154,7 +154,7 @@ pub struct SlotRepoint {
 /// `AUDIO_LANGUAGE` resolved against the title's recorded languages (the served record's, else any
 /// owned record of the title's) — the test the upgrade engine applies before it stages a release,
 /// and dedup before it counts one copy as making another redundant ([`copy_tags_wrong_audio`]).
-/// Mirror copies are never probed, so a better-ranked wrong-language copy would otherwise take
+/// No fetch checked a mirror copy, so a better-ranked wrong-language copy would otherwise take
 /// every slot it provides. Under the default `AUDIO_LANGUAGE=original` the test is inert for a title
 /// with no recorded language, as it is for acquisition; an explicit `AUDIO_LANGUAGE` applies it to
 /// every title.
@@ -532,8 +532,8 @@ pub(crate) fn title_audio_prefs(
 /// other than the title's: [`crate::release::wrong_audio_language`] under `audio` (the prefs
 /// resolved for the title, [`title_audio_prefs`]) on the copy's torrent name, the file name and
 /// every directory above it, one per line so no tag runs across a `/` (a pack may tag a season's
-/// language on its folder only). Mirror copies are never probed, so the tags are all there is. The
-/// selection planner never moves a slot onto such a file, and dedup never lets it make a
+/// language on its folder only). It goes by the tags alone, not by the tracks the reading job stored
+/// (`language_check`). The selection planner never moves a slot onto such a file, and dedup never lets it make a
 /// right-language copy redundant.
 pub(crate) fn copy_tags_wrong_audio(
     torrent: &TorrentInfo,
@@ -2335,8 +2335,7 @@ mod tests {
 
     /// A copy tagged only with another audio language never takes a slot from the copy it serves,
     /// exactly as the upgrade engine never stages one (`release::wrong_audio_language` under the
-    /// title's resolved `AUDIO_LANGUAGE`): mirror copies are never probed, so the tag is all there
-    /// is.
+    /// title's resolved `AUDIO_LANGUAGE`).
     /// A copy that also carries the title's language, or no language tag, still takes the slot, and
     /// under the default `AUDIO_LANGUAGE=original` with no language recorded for the title the check
     /// is inert.

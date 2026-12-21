@@ -3,7 +3,8 @@
 What the sound and subtitle languages of a file in the library mean.
 The rule numbers are those of the design `docs/superpowers/specs/2026-12-21-checking-unread-files-design.md`.
 The module does no I/O: it takes the tracks `probe.rs` parsed and answers how the file counts.
-Each check of a fetch stores the tracks it read (`acquire.md`), but nothing judges the stored tracks yet.
+Each check of a fetch stores the tracks it read (`acquire.md`), and the reading job stores those of the files no fetch checked (`language_check.md`).
+The job counts what it finds for its log line, and nothing else judges the stored tracks yet.
 
 ## A reading
 
@@ -11,6 +12,13 @@ A `Reading` holds the tracks read from one file, when they were read (`at`), the
 It holds the tracks and not a verdict, so a changed setting, or a correction that moves the file to another title, needs no new read (rule 14).
 A file whose tracks could not be parsed has a reading with no tracks.
 The store keeps the readings in its `file_languages` table (`store.md`), and `Readings` is all of them, by lowercased hash, then path.
+
+## Which files are read
+
+`files_to_read` gives the files of a torrent's record that the reading job reads, whether it has read them yet or not (rule 1).
+Each is an MKV or MP4 placed as a film or on an episode, in a `Verified` record that counts and whose files are read.
+A torrent DMM fetched that holds a single copy has none, because the check of its fetch read that copy.
+The copies are counted before the container is looked at, so in a fetched pack of one MKV and one AVI the MKV is read.
 
 ## A decision to keep a file
 

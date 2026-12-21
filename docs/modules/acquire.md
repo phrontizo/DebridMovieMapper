@@ -11,6 +11,12 @@ A save that lands in the middle of an `acquire` does not change that call's pref
 `probe_file` and `audio_unchecked`, which the upgrade engine calls, take the prefs from the caller, so a pass probes under the configuration it started with.
 Whenever a probe gives tracks, `verify_file` stores them with the file's listed size (`Store::put_reading`) before it judges them, so the checks of `observe`, of the upgrade's staging and of a pick each leave a reading, also for a release they then reject (`a_fetch_check_stores_what_it_read`, `a_staged_upgrade_rejected_for_its_sound_stores_what_was_read`).
 A probe that fails stores nothing, and a reading that cannot be stored is logged and changes no verdict (`a_reading_that_cannot_be_stored_changes_no_verdict`).
+`read_tracks` reads and stores the tracks of a library file for the reading job, and judges nothing (`language_check.md`).
+It resolves the file once and probes it once, and answers a `TrackRead` (`reading_a_library_file_stores_it_and_tells_a_busy_service_from_no_answer`).
+A file that cannot be parsed is `Read` with no tracks and stored so, since a second read would find the same.
+A 429 on the resolve is `Busy`.
+Any other failed resolve is `NoAnswer`, and so is a read that is cut short, after which the provider forgets the address it gave (`DebridProvider::invalidate`).
+Tracks that cannot be stored are `NoAnswer` too, so the job waits longer between its tries of the file (`a_library_file_read_and_not_stored_gave_no_answer`).
 `rank_candidates` is the scrape, blacklist filter and rank that `acquire` starts with, on its own: it returns the candidates `acquire` would try, best first, and adds and records nothing.
 `acquire` runs the same steps through the private `scrape_and_rank`, which also returns how many candidates the scrape found, so its log lines read as they did before.
 `rank_candidates` does not look at the fetching flag, since a scrape adds nothing, and a failed scrape is its error; `acquire` logs that error at warn and answers `TemporarilyUnavailable`.

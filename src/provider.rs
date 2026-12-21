@@ -350,6 +350,11 @@ pub struct MockProvider {
     /// test can tell which file of a torrent was resolved: the flat `resolved_url` is the same for
     /// every file.
     pub resolve_by_link: bool,
+    /// Torrent ids whose `resolve_url` answers an error with this HTTP status, so a test can tell
+    /// a busy service (429) from a refusal.
+    pub resolve_status: std::collections::HashMap<String, u16>,
+    /// Records the torrent id of every `resolve_url` call, in call order.
+    pub resolve_calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     /// What `account_id` answers: this id, or with none (the default) a 503, as from a provider
     /// that is down. Shared, so a test can bring the provider back between two calls.
     pub account_id: std::sync::Arc<std::sync::Mutex<Option<String>>>,
@@ -433,6 +438,14 @@ impl DebridProvider for MockProvider {
         Ok(())
     }
     async fn resolve_url(&self, loc: &FileLocator) -> Result<String, crate::error::AppError> {
+        self.resolve_calls
+            .lock()
+            .unwrap()
+            .push(loc.torrent_id.clone());
+        if let Some(&status) = self.resolve_status.get(&loc.torrent_id) {
+            let status = reqwest::StatusCode::from_u16(status).expect("a status code");
+            return Err(synthetic_status_error(status, b"resolve refused").into());
+        }
         if self.resolve_by_link {
             return loc.link.clone().ok_or(crate::error::AppError::Unavailable);
         }

@@ -2293,8 +2293,9 @@ pub(crate) fn media_type_of(kind: MediaKind) -> MediaType {
 ///
 /// A summary is flagged `unverified` iff the file isn't MKV/MP4 — a container the probe can never
 /// read (e.g. `.avi`), so the upgrade pass may replace it with an equal-quality checked copy. A
-/// mirrored MKV/MP4 was never probed either, but is assumed fine: flagging every mirror copy would
-/// churn the whole library through the upgrade pass.
+/// mirrored MKV/MP4 has not been probed either, but is assumed fine until the reading job has read
+/// it (`language_check`): flagging every mirror copy would churn the whole library through the
+/// upgrade pass.
 ///
 /// [`QualitySummary::of_owned`]: crate::release::QualitySummary::of_owned
 fn mirror_quality(
@@ -6617,8 +6618,8 @@ mod tests {
         assert_eq!(over_untagged.resolution, 2160);
         assert!(!crate::release::is_unknown_quality(&over, 1080));
         assert!(!crate::release::is_unknown_quality(&over_untagged, 1080));
-        // A mirrored MKV/MP4 was never probed but is assumed fine (flagging every mirror copy would
-        // churn the whole library through the upgrade pass) → not flagged.
+        // A mirrored MKV/MP4 has not been probed but is assumed fine until it is read (flagging every
+        // mirror copy would churn the whole library through the upgrade pass) → not flagged.
         assert!(!q.unverified, "a mirrored .mkv is not flagged unverified");
         let mp4 = quality("Movie.2020.1080p.BluRay.x264.mp4");
         assert!(!mp4.unverified, "a mirrored .mp4 is not flagged unverified");

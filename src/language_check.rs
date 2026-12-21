@@ -1,0 +1,1189 @@
+//! The reading job (rules 1 to 8 of the design
+//! `docs/superpowers/specs/2026-12-21-checking-unread-files-design.md`): it reads the sound and
+//! subtitle tracks of the library's files that nobody has read, a few at a time, and stores them
+//! (`Store::put_reading`). It adds, deletes and replaces nothing. What the tracks mean is
+//! `languages.rs`.
+
+use crate::acquire::{lang_req, TrackRead};
+use crate::app_state::AppState;
+use crate::config::AudioReq;
+use crate::keeping::TitleKey;
+use crate::languages::{files_to_read, judge, Readings, Standing, Why};
+use crate::rd_client::TorrentInfo;
+use crate::scraper::MediaKind;
+use crate::store::AcquireRequest;
+use crate::tasks::media_type_of;
+use crate::tmdb_client::TitleDetails;
+use crate::torrents::{Origin, TitleRef, TorrentRecord};
+use crate::upgrade::LanguageBackfill;
+use crate::vfs::{emittable_video_files, locator_for_selected, MediaType};
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+use tracing::{debug, info, warn};
+
+/// How often the scheduler runs [`run_once`].
+pub const RUN_EVERY: Duration = Duration::from_secs(900);
+
+/// How many files one run asks the debrid service for at most. A file that gives no answer counts,
+/// so a service that is down is asked no more often than one that works.
+pub const FILES_PER_RUN: usize = 30;
+
+/// How many tries with no answer a file has before it waits [`WAIT_SECS`] between tries.
+const TRIES_BEFORE_A_WAIT: u32 = 3;
+
+/// How long a file waits for its next try after [`TRIES_BEFORE_A_WAIT`] of them.
+const WAIT_SECS: u64 = 86_400;
+
+/// The files whose tries gave no answer (rule 6): by lowercased hash and path, how many tries and
+/// when the last was. Kept in memory, so a restart forgets them.
+#[derive(Default)]
+pub struct Tries(Mutex<HashMap<(String, String), (u32, u64)>>);
+
+impl Tries {
+    fn all(&self) -> MutexGuard<'_, HashMap<(String, String), (u32, u64)>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// How many tries of the file gave no answer.
+    fn count(&self, hash: &str, path: &str) -> u32 {
+        self.all()
+            .get(&(hash.to_string(), path.to_string()))
+            .map_or(0, |(count, _)| *count)
+    }
+
+    /// Whether the file is waiting out the day after its last try.
+    fn waits(&self, hash: &str, path: &str, now: u64) -> bool {
+        self.all()
+            .get(&(hash.to_string(), path.to_string()))
+            .is_some_and(|(count, last)| {
+                *count >= TRIES_BEFORE_A_WAIT && now.saturating_sub(*last) < WAIT_SECS
+            })
+    }
+
+    /// Count a try at `now` that gave no answer.
+    fn note(&self, hash: &str, path: &str, now: u64) {
+        let mut all = self.all();
+        let tries = all.entry((hash.to_string(), path.to_string())).or_default();
+        *tries = (tries.0.saturating_add(1), now);
+    }
+
+    /// Forget the file, which was read.
+    fn forget(&self, hash: &str, path: &str) {
+        self.all().remove(&(hash.to_string(), path.to_string()));
+    }
+}
+
+/// A file to read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DueFile {
+    /// The torrent's hash, in lower case.
+    pub hash: String,
+    pub path: String,
+    pub bytes: u64,
+    /// The title the file is placed on.
+    pub kind: MediaKind,
+    pub tmdb_id: u64,
+}
+
+/// The files to read, in the order to read them (rules 1 to 3, 5 and 6): those of [`unread`] that
+/// their torrent serves. `serving` is `tasks::serving_torrents`, which leaves out a torrent that is
+/// hidden or not finished. A file its torrent does not list under the path in the record has no
+/// address to read it by, so it is left out as well. Every key is a lowercased hash.
+pub(crate) fn due_files(
+    records: &[(String, TorrentRecord)],
+    readings: &Readings,
+    serving: &HashMap<String, &TorrentInfo>,
+    leaving: &HashSet<TitleKey>,
+    unreadable_corrections: &HashSet<String>,
+    tries: &Tries,
+    now: u64,
+) -> Vec<DueFile> {
+    unread(
+        records,
+        readings,
+        leaving,
+        unreadable_corrections,
+        tries,
+        now,
+    )
+    .into_iter()
+    .filter_map(|(hash, path, title)| {
+        let listed = emittable_video_files(serving.get(&hash)?)
+            .into_iter()
+            .find(|f| f.path == path)?;
+        Some(DueFile {
+            hash,
+            path: listed.path.clone(),
+            bytes: listed.bytes,
+            kind: title.kind,
+            tmdb_id: title.tmdb_id,
+        })
+    })
+    .collect()
+}
+
+/// What the records alone say is to be read: the lowercased hash, the path and the title of each
+/// file the job reads ([`files_to_read`]) that has no reading, unless its title is leaving, its
+/// release's corrections cannot be read, or it waits for its next try. A file with fewer tries that
+/// gave no answer comes first, then those of the torrents added by hand, then those of the torrent
+/// that came to the library last.
+fn unread<'a>(
+    records: &'a [(String, TorrentRecord)],
+    readings: &Readings,
+    leaving: &HashSet<TitleKey>,
+    unreadable_corrections: &HashSet<String>,
+    tries: &Tries,
+    now: u64,
+) -> Vec<(String, &'a str, TitleRef)> {
+    let mut unread = Vec::new();
+    for (hash, record) in records {
+        let hash = hash.to_ascii_lowercase();
+        if unreadable_corrections.contains(&hash) {
+            continue;
+        }
+        let read = readings.get(&hash);
+        for file in files_to_read(record) {
+            let Some(title) = file.placement.title() else {
+                continue;
+            };
+            if read.is_some_and(|files| files.contains_key(&file.path))
+                || leaving.contains(&(media_type_of(title.kind), title.tmdb_id))
+                || tries.waits(&hash, &file.path, now)
+            {
+                continue;
+            }
+            let order = (
+                tries.count(&hash, &file.path),
+                record.origin == Origin::Fetched,
+                Reverse(record.in_library_since()),
+            );
+            unread.push((order, (hash.clone(), file.path.as_str(), title)));
+        }
+    }
+    unread.sort_by_key(|(order, _)| *order);
+    unread.into_iter().map(|(_, file)| file).collect()
+}
+
+/// Read up to [`FILES_PER_RUN`] of the library's files that nobody has read, one after another, and
+/// store their tracks. Returns how many were read.
+///
+/// It holds `AppState::run_gate` for reading and ends at the next file while a switch to another
+/// debrid account waits. It does nothing before setup is finished, while no provider or no TMDB key
+/// is set, when the records, the lists or the corrections cannot be read, or on a suspect empty
+/// listing. It lists the account only when the records say a file is to be read. A file that gives
+/// no answer is asked for once a run and noted in `tries`, and a service that throttles ends the
+/// run. The files are read by the probe and not through WebDAV, so they never count as playback
+/// (`AppState::read_activity`), and the run waits for no idle library: it deletes nothing.
+pub async fn run_once(app: &AppState, tries: &Tries) -> usize {
+    run_once_with(app, tries, |tmdb_id, media_type| {
+        app.tmdb_client.details(tmdb_id, media_type)
+    })
+    .await
+}
+
+/// [`run_once`] with `fetch_details` as TMDB.
+async fn run_once_with<F, Fut>(app: &AppState, tries: &Tries, fetch_details: F) -> usize
+where
+    F: Fn(u64, MediaType) -> Fut,
+    Fut: Future<Output = Result<TitleDetails, reqwest::Error>>,
+{
+    let _run = app.run_gate.run().await;
+    if app.store.setup_finished_at().await.is_none() || !app.connections.ready_to_run() {
+        return 0;
+    }
+    let config = app.config.get();
+    let prefs = &config.acquisition.prefs;
+    let records = match app.store.try_all_torrents().await {
+        Ok(records) => records,
+        Err(e) => {
+            warn!("languages: the records could not be read ({e}); trying again at the next run");
+            return 0;
+        }
+    };
+    let leaving: HashSet<TitleKey> = match app.store.list_snapshot().await {
+        Ok(lists) => crate::keeping::listed_and_leaving(&lists)
+            .1
+            .into_keys()
+            .collect(),
+        Err(e) => {
+            warn!("languages: the lists could not be read ({e}); trying again at the next run");
+            return 0;
+        }
+    };
+    let unreadable = match app.store.try_all_corrections().await {
+        Ok(corrections) => corrections.unreadable,
+        Err(e) => {
+            warn!(
+                "languages: the corrections could not be read ({e}); trying again at the next run"
+            );
+            return 0;
+        }
+    };
+    let readings = app.store.all_readings().await;
+    let now = crate::now_unix_secs();
+    if unread(&records, &readings, &leaving, &unreadable, tries, now).is_empty() {
+        return 0;
+    }
+    let listing = match app.provider.get_torrents().await {
+        Ok(listing) => listing,
+        Err(e) => {
+            warn!("languages: the account could not be listed ({e}); trying again at the next run");
+            return 0;
+        }
+    };
+    if crate::tasks::listing_is_suspect(&app.store, &listing).await {
+        warn!("languages: the account's listing is empty while the library is not; trying again at the next run");
+        return 0;
+    }
+    let infos = match app.store.try_all_infos().await {
+        Ok(infos) => infos,
+        Err(e) => {
+            warn!(
+                "languages: the file lists could not be read ({e}); trying again at the next run"
+            );
+            return 0;
+        }
+    };
+    let hidden = app.repair_manager.hidden_torrent_ids().await;
+    // A cached file list whose torrent id is no longer listed, or is hidden, would only give an
+    // address that no longer resolves.
+    let ids: HashSet<&str> = listing
+        .iter()
+        .filter(|t| !hidden.contains(&t.id))
+        .map(|t| t.id.as_str())
+        .collect();
+    let serving = crate::tasks::serving_torrents(
+        &listing,
+        &hidden,
+        infos.values().filter(|i| ids.contains(i.id.as_str())),
+    );
+    let due = due_files(
+        &records,
+        &readings,
+        &serving,
+        &leaving,
+        &unreadable,
+        tries,
+        now,
+    );
+
+    let mut titles = TitleLanguages {
+        app,
+        records: records
+            .iter()
+            .map(|(hash, record)| (hash.to_ascii_lowercase(), record))
+            .collect(),
+        backfill: LanguageBackfill::new(fetch_details),
+        fetched: HashMap::new(),
+    };
+    let (mut asked, mut read, mut wrong_sound, mut no_subtitles) = (0, 0, 0, 0);
+    for file in &due {
+        if asked == FILES_PER_RUN {
+            break;
+        }
+        if app.run_gate.switch_waiting() {
+            debug!("languages: a switch to another debrid account waits; the run ends here");
+            break;
+        }
+        let Some(locator) = serving
+            .get(&file.hash)
+            .and_then(|info| locator_for_selected(info, &file.hash, &file.path))
+        else {
+            continue;
+        };
+        // Only the title's own sound needs the title's languages.
+        let request = if prefs.audio == AudioReq::Original {
+            titles.request(file).await
+        } else {
+            titles.recorded(file).ok_or(NoLanguages::NotNow)
+        };
+        let request = match request {
+            Ok(request) => request,
+            Err(NoLanguages::NotNow) => continue,
+            Err(NoLanguages::Refused) => {
+                tries.note(&file.hash, &file.path, now);
+                continue;
+            }
+        };
+        asked += 1;
+        match app.engine.read_tracks(&locator, file.bytes).await {
+            TrackRead::Read(tracks) => {
+                tries.forget(&file.hash, &file.path);
+                read += 1;
+                let unknown = app.engine.audio_unchecked(prefs, &request);
+                match judge(&tracks, &lang_req(prefs, &request), unknown) {
+                    Standing::WrongSound => wrong_sound += 1,
+                    Standing::Unchecked(Why::Subtitles) => no_subtitles += 1,
+                    _ => {}
+                }
+            }
+            TrackRead::NoAnswer => tries.note(&file.hash, &file.path, now),
+            TrackRead::Busy => {
+                debug!("languages: the debrid service is busy; the run ends here");
+                break;
+            }
+        }
+    }
+    if read > 0 {
+        info!(
+            "languages: read {} file(s): {} with the wrong sound, {} without the wanted subtitles; {} still due",
+            read,
+            wrong_sound,
+            no_subtitles,
+            due.len() - read
+        );
+    }
+    read
+}
+
+/// Why a title's files are not read in a run: under the title's own sound, a file is read only once
+/// the languages to judge it by are known (rule 12).
+#[derive(Clone, Copy)]
+enum NoLanguages {
+    /// TMDB could not be reached.
+    NotNow,
+    /// TMDB refuses the title, as it does an id it does not know. It counts as a try of each file,
+    /// so after a few runs the title is asked about once a day and not at every run.
+    Refused,
+}
+
+/// The languages of the titles whose files a run reads. TMDB is asked at most once for a title, and
+/// for none after an outage.
+struct TitleLanguages<'a, F> {
+    app: &'a AppState,
+    /// The run's records, by lowercased hash.
+    records: HashMap<String, &'a TorrentRecord>,
+    backfill: LanguageBackfill<F>,
+    /// What TMDB gave for each title asked about.
+    fetched: HashMap<TitleKey, Result<AcquireRequest, NoLanguages>>,
+}
+
+impl<F, Fut> TitleLanguages<'_, F>
+where
+    F: Fn(u64, MediaType) -> Fut,
+    Fut: Future<Output = Result<TitleDetails, reqwest::Error>>,
+{
+    /// The request for the title of `file`, with the languages its record has.
+    fn recorded(&self, file: &DueFile) -> Option<AcquireRequest> {
+        self.records
+            .get(&file.hash)?
+            .request_for(file.kind, file.tmdb_id)
+    }
+
+    /// The request for the title of `file` with the title's languages, fetched from TMDB and
+    /// stored in every record that holds the title when the file's own record has never had them.
+    async fn request(&mut self, file: &DueFile) -> Result<AcquireRequest, NoLanguages> {
+        let copy = self
+            .records
+            .get(&file.hash)
+            .and_then(|r| r.copy_of(file.kind, file.tmdb_id));
+        let Some(mut copy) = copy else {
+            return Err(NoLanguages::NotNow);
+        };
+        if copy.request.spoken_languages.is_some() {
+            return Ok(copy.request);
+        }
+        let media_type = media_type_of(file.kind);
+        let key = (media_type.clone(), file.tmdb_id);
+        if let Some(fetched) = self.fetched.get(&key) {
+            return fetched.clone();
+        }
+        let holders: Vec<String> = self
+            .records
+            .iter()
+            .filter(|(_, r)| r.holds(file.kind, file.tmdb_id))
+            .map(|(hash, _)| hash.clone())
+            .collect();
+        let asked = self
+            .backfill
+            .run(self.app, file.tmdb_id, &media_type, &holders, &mut copy)
+            .await;
+        let fetched = match asked {
+            Err(_) => Err(NoLanguages::NotNow),
+            Ok(()) if copy.request.spoken_languages.is_none() => Err(NoLanguages::Refused),
+            Ok(()) => Ok(copy.request),
+        };
+        self.fetched.insert(key, fetched.clone());
+        fetched
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::account_move::RunGate;
+    use crate::acquire::{AcquisitionEngine, Prober, TmdbTitleValidator};
+    use crate::config::SubReq;
+    use crate::languages::fixtures::{mkv, reading};
+    use crate::probe::{ProbeError, Track};
+    use crate::provider::{synthetic_status_error, MockProvider};
+    use crate::rd_client::{Torrent, TorrentFile};
+    use crate::store::{ListTable, OwnedStatus, Store};
+    use crate::tasks::test_support::{app_before_setup, finish_setup};
+    use crate::test_log::capture_async;
+    use crate::torrents::fixtures::{
+        added_directly, beside, episode_file, fetched, film, film_file, show, unplaced,
+    };
+    use crate::torrents::{Files, HeldTitle};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    const NOW: u64 = 1_900_000_000;
+    const DAY: u64 = 86_400;
+    const MB: u64 = 1_000_000;
+
+    /// `title` with its languages fetched: English.
+    fn in_english(title: HeldTitle) -> HeldTitle {
+        HeldTitle {
+            spoken_languages: Some(vec!["en".into()]),
+            ..title
+        }
+    }
+
+    fn a_film(tmdb_id: u64) -> HeldTitle {
+        in_english(film(tmdb_id, "Film", "2001"))
+    }
+
+    fn a_show() -> HeldTitle {
+        in_english(show(7, "Show", "2001"))
+    }
+
+    /// The path of the film `tmdb_id`'s file.
+    fn path_of(tmdb_id: u64) -> String {
+        format!("Film.{tmdb_id}.mkv")
+    }
+
+    /// A torrent added by hand that holds the one film `tmdb_id`.
+    fn by_hand(tmdb_id: u64) -> TorrentRecord {
+        added_directly(
+            vec![a_film(tmdb_id)],
+            vec![film_file(&path_of(tmdb_id), 900 * MB, tmdb_id)],
+        )
+    }
+
+    /// The torrent `hash` of `rec` as the debrid service gives it: its id is `t-<hash>`, and each
+    /// file has the address `cdn:<path>`.
+    fn info_of(hash: &str, rec: &TorrentRecord) -> TorrentInfo {
+        let Files::Read(files) = &rec.files else {
+            panic!("files read");
+        };
+        TorrentInfo {
+            id: format!("t-{hash}"),
+            hash: hash.into(),
+            status: "downloaded".into(),
+            files: (1u32..)
+                .zip(files)
+                .map(|(id, f)| TorrentFile {
+                    id,
+                    path: f.path.clone(),
+                    bytes: f.bytes,
+                    selected: 1,
+                })
+                .collect(),
+            links: files.iter().map(|f| format!("cdn:{}", f.path)).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// What [`due_files`] is asked with.
+    #[derive(Default)]
+    struct Given {
+        records: Vec<(&'static str, TorrentRecord)>,
+        readings: Readings,
+        /// The hashes that serve nothing.
+        hidden: Vec<&'static str>,
+        leaving: HashSet<TitleKey>,
+        unreadable_corrections: HashSet<String>,
+        tries: Tries,
+        now: u64,
+    }
+
+    impl Given {
+        fn of(records: Vec<(&'static str, TorrentRecord)>) -> Given {
+            Given {
+                records,
+                now: NOW,
+                ..Given::default()
+            }
+        }
+
+        /// Store a reading of the file `path` of `hash`.
+        fn read(&mut self, hash: &str, path: &str) {
+            self.readings
+                .entry(hash.into())
+                .or_default()
+                .insert(path.into(), reading(&["eng"], &["eng"]));
+        }
+
+        fn due_files(&self) -> Vec<DueFile> {
+            let infos: Vec<TorrentInfo> = self
+                .records
+                .iter()
+                .filter(|(hash, rec)| rec.files_read() && !self.hidden.contains(hash))
+                .map(|(hash, rec)| info_of(hash, rec))
+                .collect();
+            let serving = infos.iter().map(|i| (i.hash.clone(), i)).collect();
+            let records: Vec<(String, TorrentRecord)> = self
+                .records
+                .iter()
+                .map(|(hash, rec)| (hash.to_string(), rec.clone()))
+                .collect();
+            due_files(
+                &records,
+                &self.readings,
+                &serving,
+                &self.leaving,
+                &self.unreadable_corrections,
+                &self.tries,
+                self.now,
+            )
+        }
+
+        /// The paths of the files due, in the order to read them.
+        fn due(&self) -> Vec<String> {
+            self.due_files().into_iter().map(|f| f.path).collect()
+        }
+    }
+
+    #[test]
+    fn a_mirrored_mkv_is_due_and_a_fetched_single_is_not() {
+        let title = a_film(2);
+        let single = fetched(
+            &title,
+            vec![title.clone()],
+            vec![film_file("Fetched.mkv", 900 * MB, 2)],
+        );
+        let given = Given::of(vec![("aa", by_hand(1)), ("bb", single)]);
+        assert_eq!(
+            given.due_files(),
+            [DueFile {
+                hash: "aa".into(),
+                path: "Film.1.mkv".into(),
+                bytes: 900 * MB,
+                kind: MediaKind::Movie,
+                tmdb_id: 1,
+            }]
+        );
+    }
+
+    /// A film that came along in the torrent of another counts as a file of a pack.
+    #[test]
+    fn every_file_of_a_fetched_pack_but_the_one_checked_is_due() {
+        let title = a_show();
+        let pack = fetched(
+            &title,
+            vec![title.clone(), a_film(1)],
+            vec![
+                episode_file("S01E01.mkv", MB, 7, &[(1, 1)]),
+                episode_file("S01E02.mp4", MB, 7, &[(1, 2)]),
+                episode_file("S01E03E04.mkv", MB, 7, &[(1, 3), (1, 4)]),
+                film_file("Film.1.mkv", MB, 1),
+            ],
+        );
+        let mut given = Given::of(vec![("aa", pack)]);
+        given.read("aa", "S01E01.mkv");
+        assert_eq!(given.due(), ["S01E02.mp4", "S01E03E04.mkv", "Film.1.mkv"]);
+        assert_eq!(given.due_files()[0].kind, MediaKind::Series);
+        assert_eq!(given.due_files()[0].tmdb_id, 7);
+    }
+
+    #[test]
+    fn an_avi_a_file_placed_on_nothing_and_a_pending_copy_are_not_due() {
+        let files = vec![
+            film_file("Film.1.avi", 900 * MB, 1),
+            beside("Extra.mkv", 9 * MB, MediaKind::Movie, 1),
+            unplaced("Home.Video.mkv", 9 * MB),
+        ];
+        let unsettled = |change: fn(&mut TorrentRecord)| {
+            let mut rec = by_hand(1);
+            change(&mut rec);
+            rec
+        };
+        let given = Given::of(vec![
+            ("aa", added_directly(vec![a_film(1)], files)),
+            ("bb", unsettled(|r| r.status = OwnedStatus::Pending)),
+            ("cc", unsettled(|r| r.shown_only = true)),
+            (
+                "dd",
+                unsettled(|r| {
+                    r.files = Files::Unread {
+                        episodes: vec![],
+                        quality: None,
+                    }
+                }),
+            ),
+        ]);
+        assert_eq!(given.due(), Vec::<String>::new());
+    }
+
+    /// Only the leaving title's file of a set is passed over.
+    #[test]
+    fn a_leaving_title_a_hidden_copy_and_unreadable_corrections_are_passed_over() {
+        let set = added_directly(
+            vec![a_film(1), a_film(2)],
+            vec![
+                film_file("Film.1.mkv", MB, 1),
+                film_file("Film.2.mkv", MB, 2),
+            ],
+        );
+        let mut given = Given::of(vec![
+            ("aa", set),
+            ("bb", by_hand(3)),
+            ("cc", by_hand(4)),
+            ("dd", by_hand(5)),
+        ]);
+        given.leaving = HashSet::from([(MediaType::Movie, 1)]);
+        given.hidden = vec!["bb"];
+        given.unreadable_corrections = HashSet::from(["cc".to_string()]);
+        assert_eq!(given.due(), ["Film.2.mkv", "Film.5.mkv"]);
+    }
+
+    /// A torrent an account move wrote again is as new as when it first came to the library.
+    #[test]
+    fn hand_added_files_come_first_then_the_newest_torrent() {
+        let at = |rec: TorrentRecord, added_at: u64| TorrentRecord { added_at, ..rec };
+        let pack = |name: &str| {
+            let title = a_show();
+            fetched(
+                &title,
+                vec![title.clone()],
+                vec![
+                    episode_file(&format!("{name}.S01E01.mkv"), MB, 7, &[(1, 1)]),
+                    episode_file(&format!("{name}.S01E02.mkv"), MB, 7, &[(1, 2)]),
+                ],
+            )
+        };
+        let moved = TorrentRecord {
+            first_written: Some(50),
+            ..at(pack("Moved"), 900)
+        };
+        let given = Given::of(vec![
+            ("aa", at(pack("Old"), 100)),
+            ("bb", moved),
+            ("cc", at(pack("New"), 200)),
+            ("dd", at(by_hand(1), 10)),
+            ("ee", at(by_hand(2), 20)),
+        ]);
+        assert_eq!(
+            given.due(),
+            [
+                "Film.2.mkv",
+                "Film.1.mkv",
+                "New.S01E01.mkv",
+                "New.S01E02.mkv",
+                "Old.S01E01.mkv",
+                "Old.S01E02.mkv",
+                "Moved.S01E01.mkv",
+                "Moved.S01E02.mkv",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_file_that_gave_no_answer_comes_after_those_not_tried_and_after_three_tries_waits_a_day() {
+        let title = a_show();
+        let pack = fetched(
+            &title,
+            vec![title.clone()],
+            vec![
+                episode_file("S01E01.mkv", MB, 7, &[(1, 1)]),
+                episode_file("S01E02.mkv", MB, 7, &[(1, 2)]),
+            ],
+        );
+        let mut given = Given::of(vec![("aa", by_hand(1)), ("bb", pack)]);
+        given.tries.note("aa", "Film.1.mkv", NOW);
+        assert_eq!(given.due(), ["S01E01.mkv", "S01E02.mkv", "Film.1.mkv"]);
+
+        given.tries.note("aa", "Film.1.mkv", NOW);
+        given.tries.note("bb", "S01E01.mkv", NOW);
+        assert_eq!(given.due(), ["S01E02.mkv", "S01E01.mkv", "Film.1.mkv"]);
+
+        given.tries.note("aa", "Film.1.mkv", NOW);
+        assert_eq!(given.due(), ["S01E02.mkv", "S01E01.mkv"]);
+        given.now = NOW + DAY - 1;
+        assert_eq!(given.due(), ["S01E02.mkv", "S01E01.mkv"]);
+        given.now = NOW + DAY;
+        assert_eq!(given.due(), ["S01E02.mkv", "S01E01.mkv", "Film.1.mkv"]);
+
+        // Each later try waits a day too.
+        given.tries.note("aa", "Film.1.mkv", NOW + DAY);
+        assert_eq!(given.due(), ["S01E02.mkv", "S01E01.mkv"]);
+    }
+
+    /// Rule 2.
+    #[test]
+    fn a_file_a_correction_places_becomes_due() {
+        let title = a_film(1);
+        let mut release = fetched(
+            &title,
+            vec![title.clone()],
+            vec![
+                film_file("Film.1.mkv", 900 * MB, 1),
+                unplaced("Film.2.mkv", 900 * MB),
+            ],
+        );
+        let mut given = Given::of(vec![("aa", release.clone())]);
+        given.read("aa", "Film.1.mkv");
+        assert_eq!(given.due(), Vec::<String>::new());
+
+        release.titles.push(a_film(2));
+        let Files::Read(files) = &mut release.files else {
+            panic!("files read");
+        };
+        files[1] = film_file("Film.2.mkv", 900 * MB, 2);
+        given.records = vec![("aa", release)];
+        assert_eq!(given.due(), ["Film.2.mkv"]);
+    }
+
+    /// A file the listing gives no address for costs no request: one it does not list under the
+    /// path the record has, or does not select.
+    #[test]
+    fn a_file_the_listing_does_not_serve_is_not_due() {
+        let rec = by_hand(1);
+        let records = vec![("aa".to_string(), rec.clone())];
+        let due = |info: &TorrentInfo| {
+            due_files(
+                &records,
+                &Readings::new(),
+                &HashMap::from([("aa".to_string(), info)]),
+                &HashSet::new(),
+                &HashSet::new(),
+                &Tries::default(),
+                NOW,
+            )
+            .len()
+        };
+        let listed = info_of("aa", &rec);
+        assert_eq!(due(&listed), 1);
+        let mut elsewhere = listed.clone();
+        elsewhere.files[0].path = "Folder/Film.1.mkv".into();
+        assert_eq!(due(&elsewhere), 0);
+        let mut unselected = listed;
+        unselected.files[0].selected = 0;
+        assert_eq!(due(&unselected), 0);
+    }
+
+    /// A prober that gives the tracks set for an address, and English sound and subtitles for any
+    /// other.
+    #[derive(Default)]
+    struct Reader {
+        tracks: HashMap<String, Vec<Track>>,
+        /// The paths probed, in order.
+        read: Mutex<Vec<String>>,
+        running: AtomicUsize,
+        /// The most probes that ran at once.
+        most_at_once: AtomicUsize,
+        /// Each probe has a switch to another account wait for this gate before it answers.
+        moving: Mutex<Option<Arc<RunGate>>>,
+    }
+
+    impl Reader {
+        fn read(&self) -> Vec<String> {
+            self.read.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Prober for Reader {
+        async fn probe(&self, url: &str) -> Result<Vec<Track>, ProbeError> {
+            let running = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most_at_once.fetch_max(running, Ordering::SeqCst);
+            let path = url.trim_start_matches("cdn:").to_string();
+            self.read.lock().unwrap().push(path.clone());
+            let moving = self.moving.lock().unwrap().clone();
+            if let Some(gate) = moving {
+                let switched = gate.clone();
+                tokio::spawn(
+                    async move { switched.switch(Duration::from_secs(60)).await.is_some() },
+                );
+                while !gate.switch_waiting() {
+                    tokio::task::yield_now().await;
+                }
+            }
+            tokio::task::yield_now().await;
+            self.running.fetch_sub(1, Ordering::SeqCst);
+            Ok(self
+                .tracks
+                .get(&path)
+                .cloned()
+                .unwrap_or_else(|| mkv(&["eng"], &["eng"])))
+        }
+    }
+
+    /// An app before setup whose library holds `records`, each listed by the debrid service as
+    /// [`info_of`] gives it unless `change` says otherwise, and whose files `reader` reads. The
+    /// sound wanted is the title's own, and the subtitles English.
+    async fn app_before(
+        records: Vec<(String, TorrentRecord)>,
+        change: impl FnOnce(&mut MockProvider),
+        reader: Arc<Reader>,
+    ) -> (AppState, Arc<MockProvider>) {
+        let store = Store::in_memory();
+        let infos: Vec<TorrentInfo> = records.iter().map(|(h, r)| info_of(h, r)).collect();
+        let mut provider = MockProvider {
+            torrents: infos
+                .iter()
+                .map(|i| Torrent {
+                    id: i.id.clone(),
+                    hash: i.hash.clone(),
+                    status: "downloaded".into(),
+                    ..Default::default()
+                })
+                .collect(),
+            resolve_by_link: true,
+            ..Default::default()
+        };
+        change(&mut provider);
+        let provider = Arc::new(provider);
+        for (hash, rec) in records {
+            store.put_torrent(hash, rec).await.unwrap();
+        }
+        store
+            .put_infos(infos.into_iter().map(|i| (i.id.clone(), i)).collect())
+            .await
+            .unwrap();
+        let mut app = app_before_setup(store, provider.clone(), None, false).await;
+        app.engine = Arc::new(AcquisitionEngine::new(
+            app.provider.clone(),
+            app.scraper.clone(),
+            Arc::new(TmdbTitleValidator {
+                tmdb: app.tmdb_client.clone(),
+            }),
+            reader,
+            app.store.clone(),
+            app.config.clone(),
+        ));
+        want(&app, AudioReq::Original);
+        (app, provider)
+    }
+
+    /// Have `app` want the sound `audio` and English subtitles.
+    fn want(app: &AppState, audio: AudioReq) {
+        let mut config = (*app.config.get()).clone();
+        config.acquisition.prefs.audio = audio;
+        config.acquisition.prefs.subtitle = SubReq::Lang("en".into());
+        app.config.set(config);
+    }
+
+    /// [`app_before`] with setup finished.
+    async fn app_with(
+        records: Vec<(String, TorrentRecord)>,
+        change: impl FnOnce(&mut MockProvider),
+        reader: Arc<Reader>,
+    ) -> (AppState, Arc<MockProvider>) {
+        let (app, provider) = app_before(records, change, reader).await;
+        finish_setup(&app.store).await;
+        (app, provider)
+    }
+
+    /// The films `ids`, each in a torrent added by hand whose hash is `h<id>`, three digits long.
+    fn films(ids: std::ops::RangeInclusive<u64>) -> Vec<(String, TorrentRecord)> {
+        ids.map(|id| (format!("h{id:03}"), by_hand(id))).collect()
+    }
+
+    fn unchanged(_: &mut MockProvider) {}
+
+    /// How many files have a reading.
+    async fn stored(app: &AppState) -> usize {
+        app.store
+            .all_readings()
+            .await
+            .values()
+            .map(HashMap::len)
+            .sum()
+    }
+
+    #[tokio::test]
+    async fn a_run_reads_thirty_files_one_after_another() {
+        let reader = Arc::new(Reader::default());
+        let (app, provider) = app_with(films(1..=40), unchanged, reader.clone()).await;
+        let tries = Tries::default();
+
+        assert_eq!(run_once(&app, &tries).await, 30);
+        assert_eq!(stored(&app).await, 30);
+        assert_eq!(reader.read().len(), 30);
+        assert_eq!(reader.most_at_once.load(Ordering::SeqCst), 1);
+        let film = &app.store.all_readings().await["h001"]["Film.1.mkv"];
+        assert_eq!(film.bytes, 900 * MB);
+        assert_eq!(film.tracks, mkv(&["eng"], &["eng"]));
+
+        assert_eq!(run_once(&app, &tries).await, 10);
+        assert_eq!(stored(&app).await, 40);
+        assert_eq!(provider.resolve_calls.lock().unwrap().len(), 40);
+    }
+
+    /// A file that gives no answer costs one request in a run and one of its thirty, so an outage
+    /// is not asked about every file of the library.
+    #[tokio::test]
+    async fn a_service_that_answers_nothing_is_asked_once_for_thirty_files() {
+        let reader = Arc::new(Reader::default());
+        let (app, provider) = app_with(
+            films(1..=40),
+            |p| p.resolve_status = (1..=40).map(|id| (format!("t-h{id:03}"), 401)).collect(),
+            reader.clone(),
+        )
+        .await;
+        let tries = Tries::default();
+
+        assert_eq!(run_once(&app, &tries).await, 0);
+        let asked: Vec<String> = provider.resolve_calls.lock().unwrap().clone();
+        assert_eq!(asked.len(), 30);
+        assert_eq!(asked.iter().collect::<HashSet<_>>().len(), 30);
+
+        // The ten not tried yet come first in the next run.
+        assert_eq!(run_once(&app, &tries).await, 0);
+        let asked = provider.resolve_calls.lock().unwrap()[30..].to_vec();
+        assert_eq!(asked.len(), 30);
+        assert!(asked[..10].iter().all(|id| id.as_str() > "t-h030"));
+        assert!(reader.read().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_busy_service_ends_the_run() {
+        let reader = Arc::new(Reader::default());
+        let (app, provider) = app_with(
+            films(1..=4),
+            |p| p.resolve_status = HashMap::from([("t-h002".into(), 429)]),
+            reader.clone(),
+        )
+        .await;
+        let tries = Tries::default();
+        assert_eq!(run_once(&app, &tries).await, 1);
+        assert_eq!(
+            *provider.resolve_calls.lock().unwrap(),
+            ["t-h001", "t-h002"]
+        );
+        assert_eq!(
+            tries.count("h002", "Film.2.mkv"),
+            0,
+            "a busy service says nothing about the file"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_run_waits_for_setup_and_a_suspect_listing() {
+        let reader = Arc::new(Reader::default());
+        let (app, provider) = app_before(films(1..=1), unchanged, reader.clone()).await;
+        let tries = Tries::default();
+        assert_eq!(run_once(&app, &tries).await, 0);
+        assert_eq!(provider.get_torrents_calls.load(Ordering::SeqCst), 0);
+        finish_setup(&app.store).await;
+        assert_eq!(run_once(&app, &tries).await, 1);
+
+        let reader = Arc::new(Reader::default());
+        let (app, provider) = app_with(films(1..=1), |p| p.torrents = vec![], reader.clone()).await;
+        assert_eq!(run_once(&app, &tries).await, 0);
+        assert_eq!(provider.get_torrents_calls.load(Ordering::SeqCst), 1);
+        assert!(reader.read().is_empty());
+    }
+
+    /// A leaving title cannot be told from another then.
+    #[tokio::test]
+    async fn a_run_reads_nothing_while_the_lists_cannot_be_read() {
+        let reader = Arc::new(Reader::default());
+        let (app, _) = app_with(films(1..=1), unchanged, reader.clone()).await;
+        app.store.put_undecodable_list_row(ListTable::Leaving);
+        assert_eq!(run_once(&app, &Tries::default()).await, 0);
+        assert!(reader.read().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_waiting_move_ends_the_run_at_the_next_file() {
+        let reader = Arc::new(Reader::default());
+        let (app, _) = app_with(films(1..=3), unchanged, reader.clone()).await;
+        *reader.moving.lock().unwrap() = Some(app.run_gate.clone());
+        assert_eq!(run_once(&app, &Tries::default()).await, 1);
+        assert_eq!(reader.read(), ["Film.1.mkv"]);
+        assert_eq!(stored(&app).await, 1, "the file in hand is still stored");
+    }
+
+    /// Ruling I and rule 12: under the title's own sound, a title whose languages were never fetched
+    /// waits for them, even when its original language is recorded. TMDB is asked once a run for
+    /// each title. An outage is no try of its files; a refusal is one, so a title TMDB does not
+    /// know is not asked about at every run for good.
+    #[tokio::test]
+    async fn a_title_whose_languages_tmdb_cannot_give_waits() {
+        let unfetched = || {
+            let mut rec = by_hand(1);
+            rec.titles = vec![film(1, "Film", "2001")];
+            rec
+        };
+        let library = || {
+            vec![
+                ("h001".to_string(), unfetched()),
+                ("h001b".to_string(), unfetched()),
+                ("h002".to_string(), by_hand(2)),
+            ]
+        };
+        let asked = AtomicUsize::new(0);
+        let failing = |status: u16| {
+            let asked = &asked;
+            move |tmdb_id: u64, media_type: MediaType| {
+                assert_eq!((tmdb_id, media_type), (1, MediaType::Movie));
+                asked.fetch_add(1, Ordering::SeqCst);
+                let status = reqwest::StatusCode::from_u16(status).unwrap();
+                std::future::ready(Err(synthetic_status_error(status, b"no languages")))
+            }
+        };
+        for (status, tries_noted) in [(503, 0), (404, 1)] {
+            let reader = Arc::new(Reader::default());
+            let (app, _) = app_with(library(), unchanged, reader.clone()).await;
+            let tries = Tries::default();
+            asked.store(0, Ordering::SeqCst);
+            assert_eq!(run_once_with(&app, &tries, failing(status)).await, 1);
+            assert_eq!(reader.read(), ["Film.2.mkv"], "{status}");
+            assert_eq!(asked.load(Ordering::SeqCst), 1, "{status}");
+            for hash in ["h001", "h001b"] {
+                assert_eq!(tries.count(hash, "Film.1.mkv"), tries_noted, "{status}");
+            }
+
+            // With the languages: both files are read, and both records keep the languages.
+            let known = |_, _| {
+                std::future::ready(Ok(TitleDetails {
+                    title: "Film".into(),
+                    year: None,
+                    original_language: Some("en".into()),
+                    spoken_languages: vec!["en".into(), "fr".into()],
+                }))
+            };
+            assert_eq!(run_once_with(&app, &tries, known).await, 2, "{status}");
+            for hash in ["h001", "h001b"] {
+                let rec = app.store.get_torrent(hash.into()).await.unwrap();
+                assert_eq!(
+                    rec.titles[0].spoken_languages,
+                    Some(vec!["en".to_string(), "fr".to_string()])
+                );
+            }
+        }
+
+        // A sound language of the admin's own needs none of the title's.
+        let reader = Arc::new(Reader::default());
+        let (app, _) = app_with(library(), unchanged, reader.clone()).await;
+        want(&app, AudioReq::Lang("en".into()));
+        assert_eq!(
+            run_once_with(&app, &Tries::default(), failing(503)).await,
+            3
+        );
+    }
+
+    /// The upgrade engine, dedup and the removals wait for files that are played, not for these.
+    #[tokio::test]
+    async fn a_read_does_not_count_as_playback() {
+        let (app, _) = app_with(films(1..=1), unchanged, Arc::new(Reader::default())).await;
+        assert_eq!(run_once(&app, &Tries::default()).await, 1);
+        assert!(app.read_activity.all_idle(Duration::from_secs(3600)).await);
+    }
+
+    #[tokio::test]
+    async fn nothing_due_asks_the_provider_nothing() {
+        let (app, provider) = app_with(films(1..=2), unchanged, Arc::new(Reader::default())).await;
+        let tries = Tries::default();
+        assert_eq!(run_once(&app, &tries).await, 2);
+        assert_eq!(provider.get_torrents_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(run_once(&app, &tries).await, 0);
+        assert_eq!(provider.get_torrents_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(provider.resolve_calls.lock().unwrap().len(), 2);
+    }
+
+    /// The torrent left the account, or was listed again under another id, after the run listed it.
+    #[tokio::test]
+    async fn a_torrent_that_left_or_changed_its_id_does_not_stop_the_run() {
+        let reader = Arc::new(Reader::default());
+        let (app, _) = app_with(
+            films(1..=2),
+            |p| {
+                p.resolve_by_link = false;
+                p.unavailable_torrent_ids = HashSet::from(["t-h001".to_string()]);
+                p.resolved_url = Some("cdn:Film.2.mkv".into());
+            },
+            reader.clone(),
+        )
+        .await;
+        let tries = Tries::default();
+        assert_eq!(run_once(&app, &tries).await, 1);
+        assert_eq!(reader.read(), ["Film.2.mkv"]);
+        let readings = app.store.all_readings().await;
+        assert!(!readings.contains_key("h001"));
+        assert!(readings.contains_key("h002"));
+        assert_eq!(tries.count("h001", "Film.1.mkv"), 1);
+        assert_eq!(tries.count("h002", "Film.2.mkv"), 0);
+    }
+
+    /// The cached file list of a torrent whose id is no longer listed would only give a dead
+    /// address.
+    #[tokio::test]
+    async fn a_run_asks_for_no_hidden_copy_and_by_no_old_id() {
+        let reader = Arc::new(Reader::default());
+        let (app, provider) = app_with(
+            films(1..=3),
+            |p| p.torrents[1].id = "t-new".into(),
+            reader.clone(),
+        )
+        .await;
+        app.repair_manager
+            .set_state_for_test("t-h001", crate::repair::RepairState::Broken)
+            .await;
+        assert_eq!(run_once(&app, &Tries::default()).await, 1);
+        assert_eq!(*provider.resolve_calls.lock().unwrap(), ["t-h003"]);
+    }
+
+    #[tokio::test]
+    async fn the_run_says_what_it_read() {
+        let path = |e: u32| format!("S01E{e:03}.mkv");
+        let pack = added_directly(
+            vec![a_show()],
+            (1..=352)
+                .map(|e| episode_file(&path(e), MB, 7, &[(1, e)]))
+                .collect(),
+        );
+        let mut reader = Reader::default();
+        for e in 1..=4 {
+            reader.tracks.insert(path(e), mkv(&["rus"], &["eng"]));
+        }
+        for e in 5..=6 {
+            reader.tracks.insert(path(e), mkv(&["eng"], &["rus"]));
+        }
+        // Unchecked for its tracks, which the line does not count.
+        reader.tracks.insert(path(7), vec![]);
+        let (app, _) = app_with(vec![("aa".into(), pack)], unchanged, Arc::new(reader)).await;
+        let (read, logs) =
+            capture_async(tracing::Level::INFO, run_once(&app, &Tries::default())).await;
+        assert_eq!(read, 30);
+        assert!(
+            logs.contains(
+                "read 30 file(s): 4 with the wrong sound, 2 without the wanted subtitles; 322 still due"
+            ),
+            "{logs}"
+        );
+        assert_eq!(logs.lines().count(), 1, "{logs}");
+
+        let (app, _) = app_with(
+            films(1..=1),
+            |p| p.resolve_by_link = false,
+            Arc::new(Reader::default()),
+        )
+        .await;
+        let (read, logs) =
+            capture_async(tracing::Level::INFO, run_once(&app, &Tries::default())).await;
+        assert_eq!((read, logs.as_str()), (0, ""));
+    }
+
+    #[tokio::test]
+    async fn the_scheduler_runs_the_job() {
+        let (app, _) = app_with(films(1..=1), unchanged, Arc::new(Reader::default())).await;
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let jobs = tokio::spawn(crate::scheduler::run(app.clone(), shutdown));
+        let read = tokio::time::timeout(Duration::from_secs(20), async {
+            while stored(&app).await == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        stop.send(true).unwrap();
+        jobs.await.unwrap();
+        read.expect("the job read the file");
+    }
+}

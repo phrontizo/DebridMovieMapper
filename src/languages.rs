@@ -8,6 +8,9 @@ use crate::probe::{
     is_known_language_code, lang_eq, to_iso639_2, verify, wanted_sound, LangReq, Track, TrackKind,
     Verify,
 };
+use crate::release::Container;
+use crate::store::OwnedStatus;
+use crate::torrents::{FileRecord, Origin, TorrentRecord};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -80,6 +83,26 @@ pub enum Why {
     Tracks,
     /// The languages of the file's title were never fetched, so the wanted sound is not known.
     LanguageUnknown,
+}
+
+/// The files of `record` that the reading job reads, whether it has read them yet or not (rule 1):
+/// each file placed as a film or on an episode whose container the probe can parse, in a `Verified`
+/// record that counts. A torrent DMM fetched that holds a single copy has none, since the check of
+/// its fetch read that copy. A file the job does not read is never [`Standing::Due`].
+pub fn files_to_read(record: &TorrentRecord) -> Vec<&FileRecord> {
+    if !record.counts() || record.status != OwnedStatus::Verified {
+        return Vec::new();
+    }
+    let mut copies: Vec<&FileRecord> = record
+        .read_files()
+        .iter()
+        .filter(|f| f.placement.title().is_some())
+        .collect();
+    if record.origin == Origin::Fetched && copies.len() < 2 {
+        return Vec::new();
+    }
+    copies.retain(|f| Container::from_name(&f.path).is_verifiable());
+    copies
 }
 
 /// What a file with these tracks counts as for `req`, the current settings with the languages of the

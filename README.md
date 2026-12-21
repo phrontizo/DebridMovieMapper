@@ -751,7 +751,7 @@ A swap or prune waits while a player is reading one of the copies it changes (a 
 
 - `src/main.rs`: Entry point — loads the settings record (or seeds one from the environment on a database that has none), initialises shared state, starts the scheduler and the listener that serves WebDAV and routes `/ui` to the web UI.
 - `src/provider.rs`: The `DebridProvider` trait and `FileLocator`; the provider selection a first start's seed uses (`choose_provider`).
-- `src/scheduler.rs`: Spawns the cooperating background jobs, every one of them always: the scan loop, the reconcile job, the episode monitor, the Jellyfin watch sync (which reads while Jellyfin is configured), the upgrade job (which runs a pass unless `UPGRADE_INTERVAL_SECS=0`) and the account move.
+- `src/scheduler.rs`: Spawns the cooperating background jobs, every one of them always: the scan loop, the reconcile job, the episode monitor, the Jellyfin watch sync (which reads while Jellyfin is configured), the upgrade job (which runs a pass unless `UPGRADE_INTERVAL_SECS=0`), the account move and the reading job.
 - `src/tasks.rs`: Background jobs — the scan loop (polls the active provider, identifies new torrents, updates the VFS) plus the reconcile job and the episode monitor (`reconcile_wanted`, `monitor_episodes`).
 - `src/acquire.rs`: The `AcquisitionEngine` — optimistic add (`acquire`) plus the asynchronous resolver (`observe`) that selects, validates, probes, and finalises each candidate.
 - `src/upgrade.rs`: Daily quality-upgrade + full-season consolidation engine (the whole library each pass, copies of unknown or unchecked quality first; a swap or prune waits while a copy it changes is being read).
@@ -760,6 +760,8 @@ A swap or prune waits while a player is reading one of the copies it changes (a 
 - `src/selection.rs`: switches a library slot to a better copy already in the account (the scan loop runs it after dedup).
 - `src/release.rs`: Parses candidates into `ReleaseInfo` and scores/ranks them with the quality preferences.
 - `src/probe.rs`: Hand-rolled MKV/MP4 track reader — fetches the first 4 MB of a CDN URL to verify audio/subtitle languages, plus one targeted read when the track list lies further in: a trailing MP4 `moov` at its exact offset (falling back to the file's last 4 MB when that read fails), or up to 8 MB from the start of an MKV whose `Tracks` element runs past the first 4 MB.
+- `src/languages.rs`: What a file's sound and subtitle languages count as against the current settings.
+- `src/language_check.rs`: The reading job, which reads the languages of the library's files that nobody has read.
 - `src/read_activity.rs`: In-memory proxy read-activity tracker, per torrent, that holds back swaps, prunes and removals while a file is being read (with a start-up grace).
 - `src/wanted.rs`: Pure reconcile-core — diffs each title's listers against owned content and emits acquire/remove decisions (the removal lifecycle rules).
 - `src/watchlist.rs`: The watchlist entry types and the pure list rules (started watching, finished), plus `maintain_lists` and `assign_direct_adds`, which apply them to the store.
@@ -807,6 +809,7 @@ A scheduler spawns cooperating periodic jobs. Each runs immediately on startup a
 3. **Episode Monitor**: Acquires every missing aired episode of a listed show (a newly added show's whole run and new airings), and takes a show off the list of each user who has finished it. Repeats every `EPISODE_CHECK_INTERVAL_SECS` (default: 3600 seconds). Each run of the reconcile job and the episode monitor starts at most `FETCH_BUDGET_PER_RUN` searches, titles added in the web UI first, and a search that found nothing is not repeated for a day (a week after a second miss)
 4. **Jellyfin Watch Sync** *(only when Jellyfin is configured)*: Reads what each linked user has played, then applies the list rules. Repeats every `JELLYFIN_SYNC_INTERVAL_SECS` (default: 300 seconds), or hourly while the Webhook plugin sends events
 5. **Upgrade Engine** *(on by default; disable with `UPGRADE_INTERVAL_SECS=0`)*: Re-scores owned titles and upgrades them to meaningfully-better cached releases; consolidates scattered per-episode torrents into full-season cached packs. Idle-gated — never swaps or prunes a file being actively streamed. Repeats every `UPGRADE_INTERVAL_SECS` (default: 86 400 seconds / daily)
+6. **Reading Job**: Reads the sound and subtitle languages of the MKV and MP4 files DMM has not checked, which are those of torrents you added yourself and the other files of a pack it fetched. It reads at most 30 files every 15 minutes, for most of them the first 4 MB, and changes nothing in the library. What it found is one line in the log
 
 ### On-Demand Repair
 

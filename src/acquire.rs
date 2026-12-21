@@ -931,6 +931,38 @@ pub enum VerifyResult {
     Defer,
 }
 
+/// What a read of a library file's tracks gave ([`AcquisitionEngine::read_tracks`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TrackRead {
+    /// The tracks, now stored as the file's reading; none when the file cannot be parsed.
+    Read(Vec<Track>),
+    /// Nothing about the file: its address did not resolve, the read was cut short, or what was
+    /// read could not be stored.
+    NoAnswer,
+    /// The debrid service is throttling, so the next file would fare no better.
+    Busy,
+}
+
+/// Whether a failed resolve says the debrid service is throttling (a 429 that outlasted the
+/// client's retries).
+fn says_busy(e: &AppError) -> bool {
+    match e {
+        AppError::RateLimited => true,
+        AppError::Http(e) => crate::provider::is_provider_busy(e),
+        _ => false,
+    }
+}
+
+/// The languages a file is checked for: those `prefs` want, for the title `req` names.
+pub(crate) fn lang_req(prefs: &QualityPrefs, req: &AcquireRequest) -> probe::LangReq {
+    probe::LangReq {
+        audio: prefs.audio.clone(),
+        subtitle: prefs.subtitle.clone(),
+        original_language: req.original_language.clone(),
+        spoken_languages: req.spoken_languages.clone().unwrap_or_default(),
+    }
+}
+
 /// Number of consecutive deferred (transient-CDN) probes for a downloaded-but-Pending torrent
 /// before `observe` stops re-probing it every scan tick and switches to the `VERIFY_BACKOFF`
 /// cadence. The release is NEVER accepted unverified — accepting could freeze a wrong-language
@@ -2126,12 +2158,7 @@ impl AcquisitionEngine {
                 return VerifyResult::Defer;
             }
         };
-        let langreq = probe::LangReq {
-            audio: prefs.audio.clone(),
-            subtitle: prefs.subtitle.clone(),
-            original_language: req.original_language.clone(),
-            spoken_languages: req.spoken_languages.clone().unwrap_or_default(),
-        };
+        let langreq = lang_req(prefs, req);
         match self.prober.probe(&url).await {
             Ok(tracks) => {
                 let (hash, path) = (locator.hash.clone(), locator.file_path.clone());
@@ -2166,6 +2193,46 @@ impl AcquisitionEngine {
                 VerifyResult::Defer
             }
         }
+    }
+
+    /// Read the tracks of the library's file at `locator`, of `bytes`, and store them
+    /// (`Store::put_reading`), for the reading job (`language_check`). It judges nothing, resolves
+    /// the file once and probes it once. A file that cannot be parsed is stored with no tracks,
+    /// since a second read would find the same.
+    pub(crate) async fn read_tracks(&self, locator: &FileLocator, bytes: u64) -> TrackRead {
+        let named = short_hash(&locator.hash);
+        let url = match self.provider.resolve_url(locator).await {
+            Ok(url) => url,
+            Err(e) if says_busy(&e) => return TrackRead::Busy,
+            Err(e) => {
+                debug!("languages: a file of {named} did not resolve ({e})");
+                return TrackRead::NoAnswer;
+            }
+        };
+        let tracks = match self.prober.probe(&url).await {
+            Ok(tracks) => tracks,
+            Err(ProbeError::Transient) => {
+                // The provider may have cached an address the CDN no longer serves.
+                self.provider.invalidate(locator).await;
+                return TrackRead::NoAnswer;
+            }
+            Err(
+                e @ (ProbeError::Corrupt | ProbeError::Unsupported | ProbeError::TracksNotFound),
+            ) => {
+                debug!("languages: a file of {named} cannot be parsed ({e:?})");
+                Vec::new()
+            }
+        };
+        let (hash, path) = (locator.hash.clone(), locator.file_path.clone());
+        let stored = self
+            .store
+            .put_reading(hash, path, bytes, tracks.clone(), now_secs())
+            .await;
+        if let Err(e) = stored {
+            warn!("languages: the tracks of a file of {named} could not be stored ({e})");
+            return TrackRead::NoAnswer;
+        }
+        TrackRead::Read(tracks)
     }
 
     /// Settle the torrent `observe` checked ([`Store::settle_fetched`]) and write the `selection`
@@ -12058,6 +12125,106 @@ mod tests {
             }
             assert!(readings.is_empty(), "{readings:?}");
         }
+    }
+
+    /// The read of a library file stores what it gave, no tracks for a file that cannot be parsed
+    /// (rule 11's decision that such a file is not read again). A read that gives no answer stores
+    /// nothing, and drops the address it failed on. A service that throttles is told apart from
+    /// any other failed resolve, and is asked for no file.
+    #[tokio::test]
+    async fn reading_a_library_file_stores_it_and_tells_a_busy_service_from_no_answer() {
+        use crate::languages::fixtures::mkv;
+        const PATH: &str = "Movie.2023.1080p.x265.mkv";
+        let tracks = mkv(&["rus"], &[]);
+        for (resolve, probed, want, dropped) in [
+            (None, Ok(tracks.clone()), TrackRead::Read(tracks), 0),
+            (None, Err(ProbeError::Corrupt), TrackRead::Read(vec![]), 0),
+            (
+                None,
+                Err(ProbeError::Unsupported),
+                TrackRead::Read(vec![]),
+                0,
+            ),
+            (
+                None,
+                Err(ProbeError::TracksNotFound),
+                TrackRead::Read(vec![]),
+                0,
+            ),
+            (None, Err(ProbeError::Transient), TrackRead::NoAnswer, 1),
+            (Some(429), Ok(vec![]), TrackRead::Busy, 0),
+            (Some(401), Ok(vec![]), TrackRead::NoAnswer, 0),
+        ] {
+            let st = store();
+            let provider = Arc::new(MockProvider {
+                resolved_url: Some("https://cdn/file".into()),
+                resolve_status: resolve.map(|s| ("t1".to_string(), s)).into_iter().collect(),
+                ..Default::default()
+            });
+            let eng = engine(
+                provider.clone(),
+                Arc::new(MockScraper::default()),
+                Arc::new(OkValidator(true)),
+                Arc::new(CannedProber(probed.clone())),
+                st.clone(),
+            );
+            let locator = FileLocator {
+                hash: "H1".into(),
+                torrent_id: "t1".into(),
+                file_path: PATH.into(),
+                ..Default::default()
+            };
+            let case = format!("{resolve:?} {probed:?}");
+
+            let read = eng.read_tracks(&locator, 10).await;
+
+            assert_eq!(read, want, "{case}");
+            assert_eq!(
+                provider.resolve_calls.lock().unwrap().len(),
+                1,
+                "{case}: asked once"
+            );
+            assert_eq!(
+                provider
+                    .invalidate_calls
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                dropped,
+                "{case}"
+            );
+            let stored = st
+                .all_readings()
+                .await
+                .remove("h1")
+                .and_then(|mut files| files.remove(PATH))
+                .map(|r| (r.bytes, r.tracks));
+            match want {
+                TrackRead::Read(tracks) => assert_eq!(stored, Some((10, tracks)), "{case}"),
+                _ => assert_eq!(stored, None, "{case}"),
+            }
+        }
+        assert!(says_busy(&AppError::RateLimited));
+        assert!(!says_busy(&AppError::Unavailable));
+    }
+
+    /// A file whose tracks could not be stored is still unread, so the job counts the try and waits
+    /// longer after each instead of reading it again at every run.
+    #[tokio::test]
+    async fn a_library_file_read_and_not_stored_gave_no_answer() {
+        let (st, switch) = crate::store::fail_writes::fail_after_arm_store();
+        let per_commit = crate::store::fail_writes::syncs_per_commit(&st, &switch).await;
+        switch.arm_after(0, per_commit);
+        let eng = engine(
+            provider_returning("downloaded", "h1"),
+            Arc::new(MockScraper::default()),
+            Arc::new(OkValidator(true)),
+            Arc::new(CannedProber(Ok(crate::languages::fixtures::mkv(
+                &["eng"],
+                &[],
+            )))),
+            st,
+        );
+        let read = eng.read_tracks(&FileLocator::default(), 10).await;
+        assert_eq!(read, TrackRead::NoAnswer);
     }
 
     /// The verdict comes from what was read, stored or not.

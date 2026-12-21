@@ -52,7 +52,8 @@ Each module has a page under `docs/modules/`, named after it.
 | `release.rs` | Release-name parser, `score` / `rank`, `quality_rank`, `is_target_improvement` |
 | `releases.rs` | The release list of a title: one search for a film or an episode, every release found in `rank`'s order with the hard-filtered ones after, the marks a title's page shows on each, DMM's choice, and whether a release can be picked |
 | `probe.rs` | MKV/MP4 track reader that checks audio and subtitle languages |
-| `languages.rs` | What the tracks read from a file in the library count as against the current language settings (`judge`), and which copy may replace which for it (`may_replace`); no I/O |
+| `languages.rs` | What the tracks read from a file in the library count as against the current language settings (`judge`), which files are to be read (`files_to_read`), and which copy may replace which for it (`may_replace`); no I/O |
+| `language_check.rs` | The reading job: reads the sound and subtitle tracks of the files nobody has read (`run_once`), a few per run |
 | `acquire.rs` | `AcquisitionEngine`: optimistic `acquire`, and `observe`, which settles `Pending` torrents |
 | `unfinished.rs` | `Unfinished`: the torrents the last listing showed unfinished, and since when each has been stuck |
 | `selection.rs` | Points `selection` slots at the best copy present |
@@ -133,12 +134,14 @@ The jobs:
   Disable by setting `UPGRADE_INTERVAL_SECS=0`.
   Implemented in `upgrade.rs`.
 - **Account move** = `account_move::run_once` (every 15 minutes, or at once on `AppState::scan_nudge`, which a switch to another debrid account sends): while a move waits for releases, it asks the new account for at most ten of them per run and settles those whose check has ended (`docs/modules/account_move.md`).
+- **Reading job** = `language_check::run_once` (every 15 minutes, or at once on `AppState::scan_nudge`): it reads the sound and subtitle tracks of at most thirty files that nobody has read, and stores them.
+  It deletes and replaces nothing (`docs/modules/language_check.md`).
 
-The scan tick, the reconcile run, the episode monitor's run, the upgrade pass, the account move's run and an instant repair a WebDAV read starts each hold `AppState::run_gate` for reading from start to end, and a switch to another debrid account takes it for writing, so no run lists one account and acts after the switch to another; while a switch waits, the runs stop at their next title, episode, candidate, copy or stage, and an instant repair waits for the gate within its own 30 s bound.
+The scan tick, the reconcile run, the episode monitor's run, the upgrade pass, the account move's run, the reading job's run and an instant repair a WebDAV read starts each hold `AppState::run_gate` for reading from start to end, and a switch to another debrid account takes it for writing, so no run lists one account and acts after the switch to another; while a switch waits, the runs stop at their next title, episode, candidate, copy, file or stage, and an instant repair waits for the gate within its own 30 s bound.
 The reconcile run's reading of episode numberings comes before its hold, since it reads nothing of the account.
 
 Every job always runs: the upgrade job passes only while `UPGRADE_INTERVAL_SECS` is not 0, and the Jellyfin watch sync reads only while a Jellyfin client is set.
-The scan tick, the reconcile run, the episode monitor's run and the upgrade pass each ask `Connections::ready_to_run` first, and do nothing while no provider or no TMDB key is set.
+The scan tick, the reconcile run, the episode monitor's run, the upgrade pass and the reading job's run each ask `Connections::ready_to_run` first, and do nothing while no provider or no TMDB key is set.
 The service starts without them and serves the web UI and the library as the database last held it, which is empty on a fresh install; while no provider is set none of its files can be read, and a read fails without starting a repair (`docs/modules/connections.md`).
 A stored token or release search that no client can be built from counts as missing, and the log says which, never its value.
 
