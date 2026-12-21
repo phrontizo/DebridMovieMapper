@@ -4055,6 +4055,45 @@ mod tests {
         )
     }
 
+    /// Store a reading of each file of [`a_set_on_real_debrid`] and an admin's decision to keep it,
+    /// under the paths the old account lists.
+    async fn read_and_kept(store: &Store) {
+        for (path, bytes) in [
+            ("/One.2001.2160p.mkv", 9 * GB),
+            ("/Two.2002.720p.mkv", 2 * GB),
+        ] {
+            store
+                .put_reading("set".into(), path.into(), bytes, vec![], 1)
+                .await
+                .unwrap();
+            let keep = crate::languages::Keep {
+                by: "a1".into(),
+                by_name: "Alex".into(),
+                at: 1,
+                bytes,
+                ended_for: vec![],
+            };
+            store
+                .keep_files("set".into(), vec![(path.into(), keep)])
+                .await
+                .unwrap();
+        }
+    }
+
+    /// Rules 9 and 36: the readings and the kept files of the set are stored under the paths its
+    /// torrent has under its own folder, and no other.
+    async fn assert_read_and_kept_under_its_folder(store: &Store) {
+        let sorted = |mut paths: Vec<String>| {
+            paths.sort();
+            paths
+        };
+        let named = ["Set/One.2001.2160p.mkv", "Set/Two.2002.720p.mkv"];
+        let readings = store.all_readings().await.remove("set").unwrap();
+        assert_eq!(sorted(readings.into_keys().collect()), named);
+        let keeps = store.try_all_keeps().await.unwrap().remove("set").unwrap();
+        assert_eq!(sorted(keeps.into_keys().collect()), named);
+    }
+
     /// The movie folders of the tree the scan builds from `rec`, the record of the torrent `info`
     /// lists, as it shows a torrent whose files are read (`tasks::listed_torrent`).
     fn movie_folders(info: &TorrentInfo, rec: &TorrentRecord) -> Vec<String> {
@@ -4073,10 +4112,12 @@ mod tests {
     /// Ruling 25: a set moved from Real-Debrid, which lists a torrent's files without its folder,
     /// to TorBox, which lists them under it, has its files named as TorBox lists them when the add
     /// returns the listing. Each file keeps its placement and its quality, and the tree gives each
-    /// film a folder of its own, as the old account's did.
+    /// film a folder of its own, as the old account's did. What was read from each file, and the
+    /// decision to keep it, are found under the new name.
     #[tokio::test]
     async fn a_set_moved_to_the_other_debrid_service_keeps_a_folder_for_each_film() {
         let store = Store::in_memory();
+        read_and_kept(&store).await;
         let mut app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
         for id in [1, 2] {
             listed(&store, MediaKind::Movie, id).await;
@@ -4114,14 +4155,17 @@ mod tests {
             movie_folders(&torbox, &moved),
             ["One [tmdbid-1]", "Two [tmdbid-2]"]
         );
+        assert_read_and_kept_under_its_folder(&store).await;
     }
 
     /// Ruling 25: when the add returns no file list, as for a release the new account must fetch
     /// first, the files are named as the new account lists them once `observe` has its listing,
-    /// before it checks and settles the torrent, and the tree then gives each film its folder.
+    /// before it checks and settles the torrent, and the tree then gives each film its folder. The
+    /// readings and the kept files are named with them.
     #[tokio::test]
     async fn a_moved_set_listed_only_after_the_add_is_named_as_listed_by_observe() {
         let store = Store::in_memory();
+        read_and_kept(&store).await;
         let mut app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
         for id in [1, 2] {
             listed(&store, MediaKind::Movie, id).await;
@@ -4178,6 +4222,7 @@ mod tests {
             movie_folders(&torbox, &settled),
             ["One [tmdbid-1]", "Two [tmdbid-2]"]
         );
+        assert_read_and_kept_under_its_folder(&store).await;
     }
 
     /// Rule 44, judged alike when the move notes a torrent and when a run looks at it again: a

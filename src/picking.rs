@@ -2356,8 +2356,8 @@ mod job_tests {
         assert!(store.get_torrent("hold".into()).await.is_none());
     }
 
-    /// A probe that hears English and, as it runs, arms `switch` so the commit after the next
-    /// fails.
+    /// A probe that hears English and, as it runs, arms `switch` to let two more commits through,
+    /// the reading's and the settled copy's, and fail the next.
     struct ArmingProber {
         switch: crate::store::fail_writes::WriteFailSwitch,
         per_commit: usize,
@@ -2365,7 +2365,7 @@ mod job_tests {
     #[async_trait]
     impl Prober for ArmingProber {
         async fn probe(&self, _url: &str) -> Result<Vec<Track>, ProbeError> {
-            self.switch.arm_after(1, self.per_commit);
+            self.switch.arm_after(2, self.per_commit);
             Ok(vec![Track {
                 kind: TrackKind::Audio,
                 language: Some("eng".into()),

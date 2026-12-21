@@ -348,7 +348,9 @@ impl AppState {
     /// ([`Self::build_settings`]), save the record, then put the new clients in place and set the
     /// configuration ([`Self::put_built`]), in that order. `saves` is the saves lock the caller
     /// holds from before its build to after its configuration set. If a client cannot be built, or
-    /// the record cannot be written, the error is returned and nothing has changed. The caller runs
+    /// the record cannot be written, the error is returned and nothing has changed. A record that
+    /// names another sound or subtitle language than the running configuration is stored with the
+    /// time of the change (`Store::languages_changed_at`). The caller runs
     /// it in a task its own caller cannot cut short ([`Self::change_settings`], and the switches in
     /// `account_move` and `jellyfin_move`), so the write is never left without the swap.
     pub(crate) async fn put_settings(
@@ -357,7 +359,16 @@ impl AppState {
         new: Settings,
     ) -> Result<(), AppError> {
         let built = self.build_settings(saves, &new)?;
-        crate::settings::save(&self.store, &new).await?;
+        let running = self.config.get();
+        if crate::languages::same_languages(
+            &built.config.acquisition.prefs,
+            &running.acquisition.prefs,
+        ) {
+            crate::settings::save(&self.store, &new).await?;
+        } else {
+            let now = crate::now_unix_secs();
+            crate::settings::save_with_new_languages(&self.store, &new, now).await?;
+        }
         self.put_built(saves, built);
         Ok(())
     }
@@ -666,6 +677,97 @@ mod tests {
         let after = clients(&app);
         assert!(Arc::ptr_eq(&after.0, &before.0), "the same provider client");
         assert!(Arc::ptr_eq(&after.2, &before.2), "the same Jellyfin client");
+    }
+
+    /// Rule 14: for a day after a save changes the sound or the subtitle language nothing is
+    /// replaced or deleted for its languages, so the save notes when it was. One that names the same
+    /// languages notes nothing, nor does one made before first-start setup is finished, or one that
+    /// stores a database's first record.
+    #[tokio::test]
+    async fn changing_a_language_notes_when() {
+        let started = crate::now_unix_secs();
+        let wanting = |code: &str| {
+            let mut s = settings("tok1", None);
+            s.quality.audio_language = code.into();
+            s.quality.subtitle_language = code.into();
+            s
+        };
+        let mut old = wanting("en");
+
+        // The first settings of a database, setup finished or not.
+        for setup_finished in [false, true] {
+            let store = Store::in_memory();
+            if setup_finished {
+                store.mark_setup_finished(1).await.unwrap();
+            }
+            let app = AppState::build(store.clone(), &old, env()).unwrap();
+            let saves = app.connections.lock_saves().await;
+            app.put_settings(&saves, wanting("fr")).await.unwrap();
+            assert_eq!(store.languages_changed_at().await.unwrap(), None);
+        }
+
+        let store = Store::in_memory();
+        crate::settings::save(&store, &old).await.unwrap();
+        let app = AppState::build(store.clone(), &old, env()).unwrap();
+        // During first-start setup nothing is deleted or replaced yet.
+        save_whole(&app, wanting("fr")).await.unwrap();
+        assert_eq!(store.languages_changed_at().await.unwrap(), None);
+        save_whole(&app, old.clone()).await.unwrap();
+        store.mark_setup_finished(1).await.unwrap();
+
+        save_whole(&app, wanting("eng")).await.unwrap();
+        old.quality.max_resolution = "720p".into();
+        save_whole(&app, old.clone()).await.unwrap();
+        assert_eq!(
+            store.languages_changed_at().await.unwrap(),
+            None,
+            "the languages are the same"
+        );
+
+        // Each of the two settings alone, and the subtitles asked for no more.
+        let mut sound = old.clone();
+        sound.quality.audio_language = "fr".into();
+        let mut subtitles = old.clone();
+        subtitles.quality.subtitle_language = "fr".into();
+        let mut no_subtitles = old.clone();
+        no_subtitles.quality.subtitle_language = "none".into();
+        for new in [sound, subtitles, no_subtitles] {
+            store
+                .set_ui_setting("languages_changed_at", "1".into())
+                .await
+                .unwrap();
+            save_whole(&app, new.clone()).await.unwrap();
+            let changed = store.languages_changed_at().await.unwrap().unwrap();
+            assert!(changed >= started, "{:?}", new.quality);
+            assert_eq!(crate::settings::load(&store).await.unwrap(), Some(new));
+            save_whole(&app, old.clone()).await.unwrap();
+        }
+
+        // A time that does not read is not taken for no change.
+        store
+            .set_ui_setting("languages_changed_at", "yesterday".into())
+            .await
+            .unwrap();
+        assert!(store.languages_changed_at().await.is_err());
+    }
+
+    /// A language change the store refuses leaves neither the record nor its time.
+    #[tokio::test]
+    async fn a_language_change_the_store_refuses_notes_no_time() {
+        let (store, switch) = crate::store::fail_writes::fail_after_arm_store();
+        let old = settings("tok1", None);
+        crate::settings::save(&store, &old).await.unwrap();
+        store.mark_setup_finished(1).await.unwrap();
+        let app = AppState::build(store.clone(), &old, env()).unwrap();
+        let mut new = old.clone();
+        new.quality.audio_language = "fr".into();
+        let per_commit = crate::store::fail_writes::syncs_per_commit(&store, &switch).await;
+        switch.arm_after(0, per_commit);
+        assert!(save_whole(&app, new).await.is_err());
+        switch.disarm();
+        let reopened = switch.reopen();
+        assert_eq!(reopened.languages_changed_at().await.unwrap(), None);
+        assert_eq!(crate::settings::load(&reopened).await.unwrap(), Some(old));
     }
 
     /// Wait until `done` holds, for at most ten seconds.

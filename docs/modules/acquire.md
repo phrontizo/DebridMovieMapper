@@ -9,6 +9,8 @@ The scan tick stops it so while a switch to another debrid account waits (`accou
 The configuration gives the quality prefs, `MAX_ACQUIRE_ATTEMPTS`, `STALL_TIMEOUT_SECS` and `ACQUIRE_DEAD_TIMEOUT_SECS`, and the re-acquire `observe` starts for a copy it rejects runs under `observe`'s configuration.
 A save that lands in the middle of an `acquire` does not change that call's preferences (`a_run_keeps_the_configuration_it_started_with`).
 `probe_file` and `audio_unchecked`, which the upgrade engine calls, take the prefs from the caller, so a pass probes under the configuration it started with.
+Whenever a probe gives tracks, `verify_file` stores them with the file's listed size (`Store::put_reading`) before it judges them, so the checks of `observe`, of the upgrade's staging and of a pick each leave a reading, also for a release they then reject (`a_fetch_check_stores_what_it_read`, `a_staged_upgrade_rejected_for_its_sound_stores_what_was_read`).
+A probe that fails stores nothing, and a reading that cannot be stored is logged and changes no verdict (`a_reading_that_cannot_be_stored_changes_no_verdict`).
 `rank_candidates` is the scrape, blacklist filter and rank that `acquire` starts with, on its own: it returns the candidates `acquire` would try, best first, and adds and records nothing.
 `acquire` runs the same steps through the private `scrape_and_rank`, which also returns how many candidates the scrape found, so its log lines read as they did before.
 `rank_candidates` does not look at the fetching flag, since a scrape adds nothing, and a failed scrape is its error; `acquire` logs that error at warn and answers `TemporarilyUnavailable`.
@@ -81,6 +83,7 @@ Until it is complete it stays `Pending` (`a_re_added_lapsed_copy_added_directly_
 A lapsed copy added directly that was still `Pending`, a move's not yet settled, is checked as a move's is.
 `observe` never sets a re-added copy aside as a set, even when the add brought back no file list or the process has restarted since (`a_re_added_lapsed_set_whose_file_list_came_late_is_not_set_aside`, `a_re_added_lapsed_set_is_not_set_aside_after_a_restart`).
 When the add returns the file list, a record whose files are read has them named as the new account lists them first (ruling 25, `TorrentRecord::name_files_as_listed`).
+The release's stored readings and kept files are named so before the record is written, whether or not its files are read (`Store::name_languages_as_listed`); a failure is logged, and `observe` tries again for a torrent a move brought over.
 It is written through `Store::put_torrent_if_absent`, and over the record of a lapsed copy that `acquire` adds again, the only record a fetch adds a hash under.
 A hash recorded by someone else between the second look and the write keeps its record, and the torrent the add returned is left to it.
 The selection picks the file `placing::fetch_target` checks for a film, the largest video unless the torrent holds several of feature length, and every video for a show (`select_ids_for`).
@@ -154,6 +157,7 @@ A file the release's corrections place supplies the episodes its correction name
 The lists are read once a tick, and only while such a torrent with its files read is there; a read that fails leaves those torrents for the next tick.
 A torrent a move brought over has its read files named as the new account lists them as soon as `observe` has its listing, when the add did not have it (ruling 25, `Store::name_files_as_listed`).
 When that write fails, `observe` checks and settles nothing of the torrent in that tick, so it is never settled under the old paths, and the next tick names its files again (`a_failed_renaming_leaves_a_moved_torrent_for_the_next_tick`).
+`observe` names the stored readings and kept files of such a torrent in the same step and waits the same way when that write fails, even when the record's files already have the listed names (`a_moved_torrent_waits_until_its_kept_file_is_named_as_listed`).
 When nothing is selected yet, `observe` selects what the add selects (`select_ids_for_record`): the files of a record whose files are read, else the files a fetch selects.
 A record that is only shown (rule 7) is never settled or removed.
 When `fail_and_reacquire` removes a torrent, it blacklists the hash for the title the torrent was checked against, unless it sets a set aside.

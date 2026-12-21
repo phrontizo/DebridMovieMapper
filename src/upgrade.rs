@@ -8786,6 +8786,36 @@ mod tests {
         );
     }
 
+    /// Rule 10: a staged release the probe rejects for its sound is deleted, and what was read from
+    /// it is stored all the same.
+    #[tokio::test]
+    async fn a_staged_upgrade_rejected_for_its_sound_stores_what_was_read() {
+        let store = mem_store().await;
+        put_movie_copy(&store, 27205, "tt1", "hold").await;
+        let scraper = Arc::new(MockScraper {
+            candidates: vec![remux_candidate()],
+            ..Default::default()
+        });
+        let info = remux_info();
+        let (path, bytes) = (info.files[0].path.clone(), info.files[0].bytes);
+        let provider = Arc::new(staging_mock(vec![hold_torrent()], info));
+        let tracks = crate::languages::fixtures::mkv(&["ita"], &["eng"]);
+        let prober = Arc::new(CannedProber(Ok(tracks.clone())));
+        let app = app_with_prober(scraper, provider, store.clone(), prober);
+
+        run_upgrade_once(&app).await;
+
+        assert!(
+            store
+                .is_blacklisted(MediaKind::Movie, 27205, "hnew".into())
+                .await
+        );
+        let readings = store.all_readings().await;
+        let read = &readings["hnew"][&path];
+        assert_eq!((read.bytes, &read.tracks), (bytes, &tracks));
+        assert_eq!(readings.len(), 1);
+    }
+
     /// A prober whose tracks can't be read (`Unsupported` → `VerifyResult::Accept`): the release's
     /// languages are unchecked.
     fn unverifiable_prober() -> Arc<dyn crate::acquire::Prober> {
@@ -15197,8 +15227,8 @@ mod tests {
         // If a `put_selection` repoint fails partway, the prune MUST be deferred — a scattered episode
         // whose slot still points at the about-to-be-deleted hash must never be orphaned. Nothing may
         // be deleted on the provider: the pack's own records have committed, so the staged pack is
-        // left for the duplicate-dedup pass. The store lets the staging intent's and the pack's record
-        // commits through and fails from the first repoint on.
+        // left for the duplicate-dedup pass. The store lets the commits of the staging intent, the
+        // probe's reading and the pack's record through and fails from the first repoint on.
         let (store, switch) = fail_after_arm_store();
         seed_two_scattered_episodes(&store).await;
         let per_commit = syncs_per_commit(&store, &switch).await;
@@ -15221,9 +15251,10 @@ mod tests {
         });
         let app = app_with(scraper, provider, store.clone());
 
-        // Arm AFTER seeding: the staging intent (opened, then given the torrent id) and the pack's
-        // record (written, then the intent closed) commit; the selection repoint fails.
-        switch.arm_after(4, per_commit);
+        // Arm AFTER seeding: the staging intent (opened, then given the torrent id), the probe's
+        // reading and the pack's record (written, then the intent closed) commit; the selection
+        // repoint fails.
+        switch.arm_after(5, per_commit);
         let res = consolidate_show_seasons(
             &UpgradePass::new(&app),
             SHOW_TMDB,
@@ -15306,9 +15337,10 @@ mod tests {
             provider,
             store.clone(),
         );
-        // The staging intent commits (opened, then given the torrent id); the record write fails.
+        // The staging intent (opened, then given the torrent id) and the probe's reading commit; the
+        // record write fails.
         let per_commit = syncs_per_commit(&store, &switch).await;
-        switch.arm_after(2, per_commit);
+        switch.arm_after(3, per_commit);
         let res = consolidate_show_seasons(
             &UpgradePass::new(&app),
             SHOW_TMDB,
@@ -15363,9 +15395,10 @@ mod tests {
             provider,
             store.clone(),
         );
-        // The staging intent commits (opened, then given the torrent id); the record write fails.
+        // The staging intent (opened, then given the torrent id) and the probe's reading commit; the
+        // record write fails.
         let per_commit = syncs_per_commit(&store, &switch).await;
-        switch.arm_after(2, per_commit);
+        switch.arm_after(3, per_commit);
         let res = try_upgrade_movie(
             &UpgradePass::new(&app),
             27205,
@@ -15387,9 +15420,10 @@ mod tests {
         // torrent is deleted, and the old singleton keeps its record and slot.
         let (store, switch) = fail_after_arm_store();
         let h = show_harness_singleton_720_ep_in(store.clone(), false).await;
-        // The staging intent commits (opened, then given the torrent id); the record write fails.
+        // The staging intent (opened, then given the torrent id) and the probe's reading commit; the
+        // record write fails.
         let per_commit = syncs_per_commit(&store, &switch).await;
-        switch.arm_after(2, per_commit);
+        switch.arm_after(3, per_commit);
         let res = stage_episode_candidate(
             &UpgradePass::new(&h.app),
             h.tmdb,
@@ -15505,9 +15539,10 @@ mod tests {
             h.pack_hash.clone(),
             store.get_owned(h.pack_hash.clone()).await.unwrap(),
         )];
-        // The staging intent commits (opened, then given the torrent id); the record write fails.
+        // The staging intent (opened, then given the torrent id) and the probe's reading commit; the
+        // record write fails.
         let per_commit = syncs_per_commit(&store, &switch).await;
-        switch.arm_after(2, per_commit);
+        switch.arm_after(3, per_commit);
         let deferred = correct_over_ceiling_packs(
             &UpgradePass::new(&h.app),
             h.tmdb,

@@ -700,8 +700,8 @@ pub async fn load(store: &Store) -> Result<Option<Settings>, AppError> {
 }
 
 /// The record's stored form: its JSON text, which the store keeps as the `ui_settings` value under
-/// [`SETTINGS_KEY`]. [`save`], `Store::begin_account_move` and `Store::begin_server_move` all store
-/// what this gives. The error names no value.
+/// [`SETTINGS_KEY`]. [`save`], [`save_with_new_languages`], `Store::begin_account_move` and
+/// `Store::begin_server_move` all store what this gives. The error names no value.
 pub(crate) fn encode(s: &Settings) -> Result<String, AppError> {
     serde_json::to_string(s)
         .map_err(|_| AppError::Task("the settings record does not encode".to_string()))
@@ -710,6 +710,17 @@ pub(crate) fn encode(s: &Settings) -> Result<String, AppError> {
 /// Store `s` as the record.
 pub async fn save(store: &Store, s: &Settings) -> Result<(), AppError> {
     store.set_ui_setting(SETTINGS_KEY, encode(s)?).await
+}
+
+/// [`save`] of a record that names another sound or subtitle language than the running
+/// configuration, which stores `at` with it as the time of the change
+/// (`Store::save_settings_with_new_languages`).
+pub(crate) async fn save_with_new_languages(
+    store: &Store,
+    s: &Settings,
+    at: u64,
+) -> Result<(), AppError> {
+    store.save_settings_with_new_languages(encode(s)?, at).await
 }
 
 /// The error for a raise of the stall timeout the store could not write, saying what the operator

@@ -3,13 +3,21 @@
 What the sound and subtitle languages of a file in the library mean.
 The rule numbers are those of the design `docs/superpowers/specs/2026-12-21-checking-unread-files-design.md`.
 The module does no I/O: it takes the tracks `probe.rs` parsed and answers how the file counts.
-No job uses it yet.
+Each check of a fetch stores the tracks it read (`acquire.md`), but nothing judges the stored tracks yet.
 
 ## A reading
 
 A `Reading` holds the tracks read from one file, when they were read (`at`), the file's size (`bytes`) and when the upgrade engine last searched for a replacement and found nothing (`searched_at`).
 It holds the tracks and not a verdict, so a changed setting, or a correction that moves the file to another title, needs no new read (rule 14).
 A file whose tracks could not be parsed has a reading with no tracks.
+The store keeps the readings in its `file_languages` table (`store.md`), and `Readings` is all of them, by lowercased hash, then path.
+
+## A decision to keep a file
+
+A `Keep` is an admin's decision to keep one file whatever its languages are (rules 33 to 37): the admin's id and name, when they decided, the file's size, and the slots the decision has ended for (`ended_for`).
+The store keeps them in its `kept_files` table, and `Keeps` is all of them, by lowercased hash, then path.
+A row that does not decode is `None` there, and its file counts as kept.
+No page makes such a decision yet.
 
 ## How a file counts
 
@@ -62,6 +70,7 @@ The first line that applies decides:
 ## Waits
 
 `settling` is true for `SETTLE_SECS` (a day) after a language setting changed (rule 14).
+`same_languages` says whether two sets of preferences want the same languages, comparing codes as `probe::lang_eq` does, and a save for which it says no stores the time of the change (`app_state.md`).
 `search_due` says whether a file with the wrong sound is searched for again (rule 30): at once when it never was, `SEARCH_AGAIN_SECS` (a week) after a search that found nothing, or as soon as the day after a change is over.
 A change counts only when its day was still running at the last search, or began after it: a later search already used the new setting.
 

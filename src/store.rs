@@ -1,7 +1,9 @@
 use crate::corrections::{AllCorrections, Away, Correction};
 use crate::error::AppError;
 use crate::fetch_pacing::FetchMiss;
+use crate::languages::{Keep, Keeps, Reading, Readings};
 use crate::numbering::{NumberingRow, Numberings};
+use crate::probe::Track;
 use crate::rd_client::TorrentInfo;
 use crate::short_hash;
 use crate::titles::TitleRecord;
@@ -189,6 +191,19 @@ const SLOT_PICKS_TABLE: BytesTable = TableDefinition::new("slot_picks");
 /// one. Added without a schema bump: `ensure_schema` creates it on every open, and an older build
 /// never opens it.
 const NUMBERING_TABLE: BytesTable = TableDefinition::new("numbering");
+/// The tracks read from each file ([`crate::languages`]): [`file_key`] ->
+/// serde_json(`languages::Reading`). Rebuildable: a file with no row counts as unread. A row
+/// outlives the torrent's record and is never removed, and a move to another debrid account keeps
+/// it ([`Store::name_languages_as_listed`]). Added without a schema bump, as `turned_away` is.
+const FILE_LANGUAGES_TABLE: BytesTable = TableDefinition::new("file_languages");
+/// The files an admin keeps whatever their languages are ([`crate::languages`]): [`file_key`] ->
+/// serde_json(`languages::Keep`). Authoritative: a row is removed only by "Stop keeping it",
+/// outlives the torrent's record, and a move to another debrid account keeps it, as it keeps
+/// `file_languages`. Added without a schema bump, as `turned_away` is.
+const KEPT_FILES_TABLE: BytesTable = TableDefinition::new("kept_files");
+/// `ui_settings` key: unix secs, in decimal, when a save last changed the language settings
+/// ([`Store::languages_changed_at`]).
+const LANGUAGES_CHANGED_KEY: &str = "languages_changed_at";
 
 /// The key of a `turned_away` row.
 fn turned_away_key(hash: &str, scope: crate::turned_away::Scope) -> String {
@@ -201,6 +216,110 @@ fn turned_away_key(hash: &str, scope: crate::turned_away::Scope) -> String {
             episode,
         } => format!("{hash}|{show}|{season}|{episode}"),
     }
+}
+
+/// The key of a `file_languages` or `kept_files` row: `<hash>|<path>`, the hash in lower case. The
+/// path can hold a `|` too, so only the first one ends the hash.
+fn file_key(hash: &str, path: &str) -> String {
+    format!("{}|{path}", hash.to_ascii_lowercase())
+}
+
+/// Every row of `def`, a table keyed by [`file_key`], by hash, then path. A row that does not
+/// decode is `None`, and `means` says in its error line what that makes of the file. A read that
+/// fails as a whole fails the call.
+fn file_rows<T: serde::de::DeserializeOwned>(
+    db: &Database,
+    def: BytesTable,
+    means: &str,
+) -> Result<HashMap<String, HashMap<String, Option<T>>>, AppError> {
+    let txn = db.begin_read().map_err(db_err)?;
+    let table = txn.open_table(def).map_err(db_err)?;
+    let mut out: HashMap<String, HashMap<String, Option<T>>> = HashMap::new();
+    for row in table.iter().map_err(db_err)? {
+        let (k, v) = row.map_err(db_err)?;
+        let key = k.value();
+        let (hash, path) = key.split_once('|').unwrap_or((key, ""));
+        let value = serde_json::from_slice::<T>(v.value()).ok();
+        if value.is_none() {
+            let (table, release) = (def.name(), short_hash(hash));
+            error!("a {table} row of {release} does not decode; {means}");
+        }
+        out.entry(hash.to_string())
+            .or_default()
+            .insert(path.to_string(), value);
+    }
+    Ok(out)
+}
+
+/// The path and the stored value of each row of the release `hash` in `table`, a table keyed by
+/// [`file_key`].
+fn rows_of_release(
+    table: &impl ReadableTable<&'static str, &'static [u8]>,
+    hash: &str,
+) -> Result<Vec<(String, Vec<u8>)>, AppError> {
+    let prefix = file_key(hash, "");
+    let mut rows = Vec::new();
+    for row in table.range(prefix.as_str()..).map_err(db_err)? {
+        let (k, v) = row.map_err(db_err)?;
+        let Some(path) = k.value().strip_prefix(&prefix) else {
+            break;
+        };
+        rows.push((path.to_string(), v.value().to_vec()));
+    }
+    Ok(rows)
+}
+
+/// The rows of the release `hash` in `table`, a table keyed by [`file_key`], that `info` lists
+/// under another path, each as `(old path, new path, value)`. A row's file is found by its name and
+/// the size `bytes` reads from its value (`torrents::pair_with_listing`); one whose value does not
+/// decode has no size to go by, and stays where it is.
+fn listed_elsewhere<T: serde::de::DeserializeOwned>(
+    table: &impl ReadableTable<&'static str, &'static [u8]>,
+    hash: &str,
+    info: &TorrentInfo,
+    bytes: impl Fn(&T) -> u64,
+) -> Result<Vec<(String, String, Vec<u8>)>, AppError> {
+    let mut rows = rows_of_release(table, hash)?;
+    let mut sizes = Vec::new();
+    rows.retain(|(_, value)| {
+        let size = serde_json::from_slice::<T>(value).ok().map(|v| bytes(&v));
+        sizes.extend(size);
+        size.is_some()
+    });
+    let files: Vec<(&str, u64)> = rows
+        .iter()
+        .map(|(path, _)| path.as_str())
+        .zip(sizes)
+        .collect();
+    let listed_at = crate::torrents::pair_with_listing(info, &files);
+    Ok(rows
+        .into_iter()
+        .zip(listed_at)
+        .filter_map(|((path, value), at)| {
+            let listed = &info.files[at?].path;
+            (*listed != path).then(|| (path, listed.clone(), value))
+        })
+        .collect())
+}
+
+/// Move the rows `moved` ([`listed_elsewhere`]) of the release `hash` in `def` to their new paths,
+/// in `txn`.
+fn move_file_rows(
+    txn: &redb::WriteTransaction,
+    def: BytesTable,
+    hash: &str,
+    moved: &[(String, String, Vec<u8>)],
+) -> Result<(), AppError> {
+    let mut table = txn.open_table(def).map_err(db_err)?;
+    for (old, _, _) in moved {
+        table.remove(file_key(hash, old).as_str()).map_err(db_err)?;
+    }
+    for (_, new, value) in moved {
+        table
+            .insert(file_key(hash, new).as_str(), value.as_slice())
+            .map_err(db_err)?;
+    }
+    Ok(())
 }
 
 /// Whether the stored request `stored` is the pick `expected`: the same release, picked at the
@@ -2157,6 +2276,8 @@ impl Store {
             write_txn.open_table(PICK_REQUESTS_TABLE)?; // create if absent
             write_txn.open_table(SLOT_PICKS_TABLE)?; // create if absent
             write_txn.open_table(NUMBERING_TABLE)?; // create if absent
+            write_txn.open_table(FILE_LANGUAGES_TABLE)?; // create if absent
+            write_txn.open_table(KEPT_FILES_TABLE)?; // create if absent
             let mut meta = write_txn.open_table(META_TABLE)?; // create if absent
 
             // Only (re)stamp when the version actually advanced (fresh DB reads version 0, or a
@@ -7532,6 +7653,293 @@ impl Store {
         txn.commit().unwrap();
     }
 
+    // ── what each file holds, and the files an admin keeps ───────────────────
+
+    /// Store the tracks read at `at` from the file `path`, of `bytes`, of the release `hash`, in
+    /// place of an earlier reading, whose `searched_at` it keeps.
+    pub async fn put_reading(
+        &self,
+        hash: String,
+        path: String,
+        bytes: u64,
+        tracks: Vec<Track>,
+        at: u64,
+    ) -> Result<(), AppError> {
+        self.write_reading(hash, path, move |stored| {
+            Some(Reading {
+                at,
+                bytes,
+                tracks,
+                searched_at: stored.and_then(|r| r.searched_at),
+            })
+        })
+        .await
+    }
+
+    /// Note on the reading of the file `path` of the release `hash` that a search at `at` found no
+    /// replacement for the file. A file with no reading gets none.
+    pub async fn note_searched(&self, hash: String, path: String, at: u64) -> Result<(), AppError> {
+        self.write_reading(hash, path, move |stored| {
+            stored.map(|r| Reading {
+                searched_at: Some(at),
+                ..r
+            })
+        })
+        .await
+    }
+
+    /// Store what `next` makes of the reading of the file `path` of the release `hash`, in one
+    /// read-modify-write transaction, and nothing when it gives `None`. It is given `None` for a
+    /// file with no row and for a row that does not decode, which is no reading (rule 11 of the
+    /// unread-files design).
+    async fn write_reading(
+        &self,
+        hash: String,
+        path: String,
+        next: impl FnOnce(Option<Reading>) -> Option<Reading> + Send + 'static,
+    ) -> Result<(), AppError> {
+        let key = file_key(&hash, &path);
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<(), AppError> {
+            let txn = db.begin_write().map_err(db_err)?;
+            {
+                let mut table = txn.open_table(FILE_LANGUAGES_TABLE).map_err(db_err)?;
+                let stored = table
+                    .get(key.as_str())
+                    .map_err(db_err)?
+                    .and_then(|raw| serde_json::from_slice::<Reading>(raw.value()).ok());
+                let Some(reading) = next(stored) else {
+                    return Ok(());
+                };
+                let row = serde_json::to_vec(&reading)
+                    .map_err(|_| AppError::Task("a reading does not encode".into()))?;
+                table.insert(key.as_str(), row.as_slice()).map_err(db_err)?;
+            }
+            txn.commit().map_err(db_err)
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
+    /// Every stored reading. A row that does not decode is logged and left out, so its file counts
+    /// as unread, and a read that fails as a whole is logged and gives none (rule 11 of the
+    /// unread-files design).
+    pub async fn all_readings(&self) -> Readings {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            file_rows::<Reading>(&db, FILE_LANGUAGES_TABLE, "its file counts as unread")
+        })
+        .await;
+        let rows = Self::flatten_join_app(result)
+            .inspect_err(|e| error!("all_readings: {e}"))
+            .unwrap_or_default();
+        let mut out = Readings::new();
+        for (hash, files) in rows {
+            let read: HashMap<String, Reading> = files
+                .into_iter()
+                .filter_map(|(path, reading)| Some((path, reading?)))
+                .collect();
+            if !read.is_empty() {
+                out.insert(hash, read);
+            }
+        }
+        out
+    }
+
+    /// Keep each `(path, decision)` of `files` of the release `hash`, in one transaction, each in
+    /// place of an earlier decision about the file.
+    pub async fn keep_files(
+        &self,
+        hash: String,
+        files: Vec<(String, Keep)>,
+    ) -> Result<(), AppError> {
+        let rows = files
+            .iter()
+            .map(|(path, keep)| {
+                let row = serde_json::to_vec(keep)
+                    .map_err(|_| AppError::Task("a decision to keep does not encode".into()))?;
+                Ok((file_key(&hash, path), row))
+            })
+            .collect::<Result<Vec<_>, AppError>>()?;
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
+            let txn = db.begin_write()?;
+            {
+                let mut table = txn.open_table(KEPT_FILES_TABLE)?;
+                for (key, row) in &rows {
+                    table.insert(key.as_str(), row.as_slice())?;
+                }
+            }
+            txn.commit()?;
+            Ok(())
+        })
+        .await;
+        Self::flatten_join(result)
+    }
+
+    /// "Stop keeping it" (rule 37 of the unread-files design): delete the decision to keep the file
+    /// `path` of the release `hash`, or, with no path, every file of it, a row that does not decode
+    /// included. Answers whether there was one.
+    pub async fn stop_keeping(&self, hash: String, path: Option<String>) -> Result<bool, AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<bool, AppError> {
+            let txn = db.begin_write().map_err(db_err)?;
+            let removed = {
+                let mut table = txn.open_table(KEPT_FILES_TABLE).map_err(db_err)?;
+                let paths = match path {
+                    Some(path) => vec![path],
+                    None => rows_of_release(&table, &hash)?
+                        .into_iter()
+                        .map(|(path, _)| path)
+                        .collect(),
+                };
+                let mut removed = false;
+                for path in &paths {
+                    removed |= table
+                        .remove(file_key(&hash, path).as_str())
+                        .map_err(db_err)?
+                        .is_some();
+                }
+                removed
+            };
+            txn.commit().map_err(db_err)?;
+            Ok(removed)
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
+    /// End the decision to keep the file `path` of the release `hash` for the slot `slot` alone
+    /// (rule 37 of the unread-files design): the row stays, naming the slot in its `ended_for`. A
+    /// file with no row changes nothing. A row that does not decode is an error, since the slots it
+    /// ended for already cannot be read.
+    pub async fn end_keep_for(
+        &self,
+        hash: String,
+        path: String,
+        slot: String,
+    ) -> Result<(), AppError> {
+        let key = file_key(&hash, &path);
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let ctx = "end_keep_for";
+            Self::update_json::<Keep>(&db, KEPT_FILES_TABLE, &key, ctx, move |keep| {
+                let ends = !keep.ended_for.contains(&slot);
+                if ends {
+                    keep.ended_for.push(slot);
+                }
+                ends
+            })
+            .map(|_| ())
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
+    /// Every decision to keep a file. A row that does not decode is logged and given as `None`: its
+    /// file counts as kept. A read that fails as a whole fails the call, and nothing may then be
+    /// replaced or deleted for its languages (rule 36 of the unread-files design).
+    pub async fn try_all_keeps(&self) -> Result<Keeps, AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            file_rows::<Keep>(&db, KEPT_FILES_TABLE, "its file counts as kept")
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
+    /// Name the files of the release `hash` in `file_languages` and `kept_files` as `info`, the
+    /// debrid account's listing of it, lists them, in one transaction, whether the release has a
+    /// record or not: another debrid service lists the same files under other paths (rules 9 and 36
+    /// of the unread-files design). A row whose file the listing does not hold stays as it is, and
+    /// so does one that does not decode. With nothing to rename it writes nothing.
+    pub async fn name_languages_as_listed(
+        &self,
+        hash: String,
+        info: TorrentInfo,
+    ) -> Result<(), AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<(), AppError> {
+            let read = |r: &Reading| r.bytes;
+            let kept = |k: &Keep| k.bytes;
+            {
+                let txn = db.begin_read().map_err(db_err)?;
+                let readings = txn.open_table(FILE_LANGUAGES_TABLE).map_err(db_err)?;
+                let keeps = txn.open_table(KEPT_FILES_TABLE).map_err(db_err)?;
+                if listed_elsewhere(&readings, &hash, &info, read)?.is_empty()
+                    && listed_elsewhere(&keeps, &hash, &info, kept)?.is_empty()
+                {
+                    return Ok(());
+                }
+            }
+            let txn = db.begin_write().map_err(db_err)?;
+            let readings = {
+                let table = txn.open_table(FILE_LANGUAGES_TABLE).map_err(db_err)?;
+                listed_elsewhere(&table, &hash, &info, read)?
+            };
+            move_file_rows(&txn, FILE_LANGUAGES_TABLE, &hash, &readings)?;
+            let keeps = {
+                let table = txn.open_table(KEPT_FILES_TABLE).map_err(db_err)?;
+                listed_elsewhere(&table, &hash, &info, kept)?
+            };
+            move_file_rows(&txn, KEPT_FILES_TABLE, &hash, &keeps)?;
+            txn.commit().map_err(db_err)
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
+    /// Store `settings`, the text of the settings record, with `at` as the time the language
+    /// settings changed, in one transaction. The time is left out for a database's first record,
+    /// and while first-start setup is unfinished: nothing is deleted or replaced before then, and
+    /// the time would hold the library still for a day after it.
+    pub(crate) async fn save_settings_with_new_languages(
+        &self,
+        settings: String,
+        at: u64,
+    ) -> Result<(), AppError> {
+        let settings_row = ui_setting_row(&settings)?;
+        let at_row = ui_setting_row(&at.to_string())?;
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
+            let txn = db.begin_write()?;
+            {
+                let setup_finished = txn
+                    .open_table(META_TABLE)?
+                    .get(SETUP_FINISHED_KEY)?
+                    .is_some_and(|v| v.value() != 0);
+                let mut ui = txn.open_table(UI_SETTINGS_TABLE)?;
+                let had_record = ui
+                    .insert(crate::settings::SETTINGS_KEY, settings_row.as_slice())?
+                    .is_some();
+                if setup_finished && had_record {
+                    ui.insert(LANGUAGES_CHANGED_KEY, at_row.as_slice())?;
+                }
+            }
+            txn.commit()?;
+            Ok(())
+        })
+        .await;
+        Self::flatten_join(result)
+    }
+
+    /// When a save last changed the sound or subtitle language, `None` when none has since setup
+    /// finished. A read that fails, or a time that does not read, is an error and not `None`, which
+    /// would end the day in which nothing is replaced or deleted for its languages (rule 14 of the
+    /// unread-files design).
+    pub async fn languages_changed_at(&self) -> Result<Option<u64>, AppError> {
+        self.try_ui_setting(LANGUAGES_CHANGED_KEY)
+            .await?
+            .map(|at| {
+                at.parse().map_err(|_| {
+                    AppError::Task(format!(
+                        "ui_settings row {LANGUAGES_CHANGED_KEY} does not decode"
+                    ))
+                })
+            })
+            .transpose()
+    }
+
     /// Test-only: production removes a slot only with the record its entry names
     /// ([`Store::forget_torrent`], which matches the slot inside its transaction), never by key from a
     /// snapshot that a concurrent repoint may have outdated.
@@ -7971,8 +8379,8 @@ impl Store {
     /// the old account's ids), the searches that found nothing and the stuck times its listings
     /// counted (`stuck_since`). The users and their sessions,
     /// lists and watch state, the leaving times, the title records, the blacklist, the upgrade
-    /// cursor, the corrections, the turned-away releases, the pick requests, the picks' slot marks
-    /// and the episode numberings are kept. On `Err` nothing changed.
+    /// cursor, the corrections, the turned-away releases, the pick requests, the picks' slot marks,
+    /// the episode numberings, the readings and the kept files are kept. On `Err` nothing changed.
     pub async fn begin_account_move(
         &self,
         state: crate::account_move::MoveState,
@@ -17558,6 +17966,318 @@ mod tests {
         assert_eq!(version, 10);
     }
 
+    // ── what each file holds, and the files an admin keeps ───────────────────
+
+    use crate::languages::fixtures::mkv;
+
+    /// A decision of "Alex" to keep a file of `bytes`.
+    fn keep(bytes: u64) -> Keep {
+        Keep {
+            by: "a1".into(),
+            by_name: "Alex".into(),
+            at: 10,
+            bytes,
+            ended_for: vec![],
+        }
+    }
+
+    /// The paths in `files`, sorted.
+    fn paths<T>(files: &HashMap<String, T>) -> Vec<&str> {
+        let mut out: Vec<&str> = files.keys().map(String::as_str).collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// A listing of files, each `(path, bytes)`.
+    fn listed_as(files: &[(&str, u64)]) -> TorrentInfo {
+        TorrentInfo {
+            files: files
+                .iter()
+                .map(|(path, bytes)| crate::rd_client::TorrentFile {
+                    id: 1,
+                    path: path.to_string(),
+                    bytes: *bytes,
+                    selected: 1,
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reading_comes_back_under_its_hash_in_any_case_and_its_path() {
+        let st = Store::in_memory();
+        // A path may hold the character that ends the hash in the key.
+        let path = "Show|2/E01 | Pilot.mkv";
+        let tracks = mkv(&["rus", "eng*"], &["eng"]);
+        st.put_reading("AAAA".into(), path.into(), 100, tracks.clone(), 5)
+            .await
+            .unwrap();
+        st.put_reading("aaaa".into(), "E02.mkv".into(), 7, vec![], 6)
+            .await
+            .unwrap();
+        let reading = |at, bytes, tracks| Reading {
+            at,
+            bytes,
+            tracks,
+            searched_at: None,
+        };
+        assert_eq!(
+            st.all_readings().await,
+            HashMap::from([(
+                "aaaa".to_string(),
+                HashMap::from([
+                    (path.to_string(), reading(5, 100, tracks)),
+                    ("E02.mkv".to_string(), reading(6, 7, vec![])),
+                ])
+            )])
+        );
+    }
+
+    /// Rule 11: such a row is no reading, so the file is read again, and that reading takes its
+    /// place. A table that cannot be read holds no readings.
+    #[tokio::test]
+    async fn a_reading_that_does_not_decode_is_no_reading_and_is_written_over() {
+        let st = Store::in_memory();
+        st.put_reading("aaaa".into(), "E01.mkv".into(), 1, vec![], 5)
+            .await
+            .unwrap();
+        st.put_raw_row("file_languages", "aaaa|E02.mkv", b"not a reading");
+        assert_eq!(paths(&st.all_readings().await["aaaa"]), ["E01.mkv"]);
+
+        // It is not a reading a search can be noted on either.
+        st.note_searched("aaaa".into(), "E02.mkv".into(), 6)
+            .await
+            .unwrap();
+        assert_eq!(paths(&st.all_readings().await["aaaa"]), ["E01.mkv"]);
+
+        st.put_reading("aaaa".into(), "E02.mkv".into(), 2, vec![], 7)
+            .await
+            .unwrap();
+        assert_eq!(
+            paths(&st.all_readings().await["aaaa"]),
+            ["E01.mkv", "E02.mkv"]
+        );
+
+        st.make_json_table_unreadable("file_languages");
+        assert!(st.all_readings().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reading_a_file_again_keeps_when_it_was_searched_for() {
+        let st = Store::in_memory();
+        // A file with no reading has nothing to note a search on.
+        st.note_searched("aaaa".into(), "Film.mkv".into(), 3)
+            .await
+            .unwrap();
+        assert!(st.all_readings().await.is_empty());
+
+        st.put_reading("aaaa".into(), "Film.mkv".into(), 1, vec![], 5)
+            .await
+            .unwrap();
+        st.note_searched("AAAA".into(), "Film.mkv".into(), 6)
+            .await
+            .unwrap();
+        let tracks = mkv(&["rus"], &[]);
+        st.put_reading("aaaa".into(), "Film.mkv".into(), 1, tracks.clone(), 7)
+            .await
+            .unwrap();
+        assert_eq!(
+            st.all_readings().await["aaaa"]["Film.mkv"],
+            Reading {
+                at: 7,
+                bytes: 1,
+                tracks,
+                searched_at: Some(6),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_kept_row_that_does_not_decode_still_keeps_its_file() {
+        let st = Store::in_memory();
+        st.keep_files("AAAA".into(), vec![("a|b.mkv".into(), keep(1))])
+            .await
+            .unwrap();
+        st.put_raw_row("kept_files", "bbbb|Film.mkv", b"not a decision");
+        assert_eq!(
+            st.try_all_keeps().await.unwrap(),
+            HashMap::from([
+                (
+                    "aaaa".to_string(),
+                    HashMap::from([("a|b.mkv".to_string(), Some(keep(1)))])
+                ),
+                (
+                    "bbbb".to_string(),
+                    HashMap::from([("Film.mkv".to_string(), None)])
+                ),
+            ])
+        );
+        // What the row says cannot be read, so it cannot be changed, only ended.
+        assert!(st
+            .end_keep_for("bbbb".into(), "Film.mkv".into(), "m|1".into())
+            .await
+            .is_err());
+        assert!(st
+            .stop_keeping("bbbb".into(), Some("Film.mkv".into()))
+            .await
+            .unwrap());
+
+        st.make_json_table_unreadable("kept_files");
+        assert!(st.try_all_keeps().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn stop_keeping_with_no_path_ends_every_file_of_the_copy() {
+        let st = Store::in_memory();
+        let files = |names: &[&str]| -> Vec<(String, Keep)> {
+            names.iter().map(|n| (n.to_string(), keep(1))).collect()
+        };
+        st.keep_files("aaaa".into(), files(&["E01.mkv", "E02.mkv", "E03.mkv"]))
+            .await
+            .unwrap();
+        st.keep_files("aaaab".into(), files(&["E01.mkv"]))
+            .await
+            .unwrap();
+        st.put_raw_row("kept_files", "aaaa|E04.mkv", b"not a decision");
+
+        // One file, then the rest.
+        let one = Some("E02.mkv".to_string());
+        assert!(st.stop_keeping("AAAA".into(), one.clone()).await.unwrap());
+        assert!(!st.stop_keeping("AAAA".into(), one).await.unwrap());
+        assert_eq!(
+            paths(&st.try_all_keeps().await.unwrap()["aaaa"]),
+            ["E01.mkv", "E03.mkv", "E04.mkv"]
+        );
+        assert!(st.stop_keeping("AAAA".into(), None).await.unwrap());
+        assert!(!st.stop_keeping("aaaa".into(), None).await.unwrap());
+        // Another release whose hash starts the same keeps its file.
+        assert_eq!(paths(&st.try_all_keeps().await.unwrap()), ["aaaab"]);
+    }
+
+    #[tokio::test]
+    async fn ending_a_keep_for_its_only_slot_keeps_the_row_and_names_the_slot() {
+        let st = Store::in_memory();
+        st.keep_files("aaaa".into(), vec![("Film.mkv".into(), keep(1))])
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            st.end_keep_for("AAAA".into(), "Film.mkv".into(), "m|1".into())
+                .await
+                .unwrap();
+        }
+        // A file that is not kept has nothing to end.
+        st.end_keep_for("aaaa".into(), "Other.mkv".into(), "m|1".into())
+            .await
+            .unwrap();
+        let ended = Keep {
+            ended_for: vec!["m|1".into()],
+            ..keep(1)
+        };
+        assert_eq!(
+            st.try_all_keeps().await.unwrap(),
+            HashMap::from([(
+                "aaaa".to_string(),
+                HashMap::from([("Film.mkv".to_string(), Some(ended))])
+            )])
+        );
+    }
+
+    /// Rules 9 and 36: another debrid service lists the same files under other folders. The store
+    /// holds no record of the release here.
+    #[tokio::test]
+    async fn a_move_renames_readings_and_kept_files_by_name_and_size() {
+        let st = Store::in_memory();
+        for (path, bytes) in [("Show/E01.mkv", 100), ("Show/E02.mkv", 200)] {
+            st.put_reading("aaaa".into(), path.into(), bytes, mkv(&["rus"], &[]), bytes)
+                .await
+                .unwrap();
+            st.keep_files("aaaa".into(), vec![(path.into(), keep(bytes))])
+                .await
+                .unwrap();
+        }
+        st.note_searched("aaaa".into(), "Show/E01.mkv".into(), 6)
+            .await
+            .unwrap();
+        st.put_reading("bbbb".into(), "Show/E01.mkv".into(), 100, vec![], 1)
+            .await
+            .unwrap();
+        st.put_raw_row("kept_files", "aaaa|Show/E03.mkv", b"not a decision");
+        assert!(st.get_torrent("aaaa".into()).await.is_none());
+
+        // The second file is of another size, so it is not the one that was read.
+        let listed = listed_as(&[("Show.S01/E01.mkv", 100), ("Show.S01/E02.mkv", 201)]);
+        for _ in 0..2 {
+            st.name_languages_as_listed("AAAA".into(), listed.clone())
+                .await
+                .unwrap();
+            let readings = st.all_readings().await;
+            assert_eq!(
+                paths(&readings["aaaa"]),
+                ["Show.S01/E01.mkv", "Show/E02.mkv"]
+            );
+            let moved = &readings["aaaa"]["Show.S01/E01.mkv"];
+            assert_eq!((moved.at, moved.searched_at), (100, Some(6)));
+            assert_eq!(paths(&readings["bbbb"]), ["Show/E01.mkv"]);
+            let keeps = st.try_all_keeps().await.unwrap();
+            assert_eq!(
+                paths(&keeps["aaaa"]),
+                ["Show.S01/E01.mkv", "Show/E02.mkv", "Show/E03.mkv"]
+            );
+            assert_eq!(keeps["aaaa"]["Show.S01/E01.mkv"], Some(keep(100)));
+        }
+    }
+
+    /// The readings and the decisions to keep are renamed together or not at all.
+    #[tokio::test]
+    async fn a_renaming_that_fails_leaves_both_tables_as_they_were() {
+        let (st, switch) = fail_writes::fail_after_arm_store();
+        st.put_reading("aaaa".into(), "Show/E01.mkv".into(), 100, vec![], 1)
+            .await
+            .unwrap();
+        st.keep_files("aaaa".into(), vec![("Show/E01.mkv".into(), keep(100))])
+            .await
+            .unwrap();
+        let per_commit = fail_writes::syncs_per_commit(&st, &switch).await;
+        switch.arm_after(0, per_commit);
+        let listed = listed_as(&[("Show.S01/E01.mkv", 100)]);
+        assert!(st
+            .name_languages_as_listed("aaaa".into(), listed)
+            .await
+            .is_err());
+        switch.disarm();
+        let reopened = switch.reopen();
+        assert_eq!(
+            paths(&reopened.all_readings().await["aaaa"]),
+            ["Show/E01.mkv"]
+        );
+        assert_eq!(
+            paths(&reopened.try_all_keeps().await.unwrap()["aaaa"]),
+            ["Show/E01.mkv"]
+        );
+    }
+
+    #[tokio::test]
+    async fn opening_a_v10_database_adds_the_two_tables() {
+        let names = ["file_languages", "kept_files"];
+        let earlier = TempDb::new("languages_earlier_v10");
+        {
+            let db = Database::create(&earlier.path).unwrap();
+            let txn = db.begin_write().unwrap();
+            txn.open_table(META_TABLE)
+                .unwrap()
+                .insert(SCHEMA_VERSION_KEY, &10u64)
+                .unwrap();
+            txn.commit().unwrap();
+        }
+        drop(Store::open(&earlier.path).unwrap());
+        let (tables, version) = tables_and_version(&earlier.path);
+        for name in names {
+            assert!(tables.contains(&name.to_string()), "{name} {tables:?}");
+        }
+        assert_eq!(version, 10);
+    }
+
     /// The write of `slot`'s pick: `expected` to `new`, marked by a pick of `new`'s hash.
     fn pick_write(slot: &str, expected: Option<&str>, new: &str) -> PickSlotWrite {
         PickSlotWrite {
@@ -18305,6 +19025,37 @@ mod account_move_tests {
         assert_eq!(
             store.try_all_corrections().await.unwrap().by_hash,
             HashMap::from([("aaaa".to_string(), corrections)])
+        );
+    }
+
+    /// What a file holds, and a decision to keep it, hold in any debrid account.
+    #[tokio::test]
+    async fn a_move_keeps_the_readings_and_the_kept_files() {
+        let store = Store::in_memory();
+        library(&store).await;
+        store
+            .put_reading("aaaa".into(), "Film.mkv".into(), 1, vec![], 5)
+            .await
+            .unwrap();
+        let kept = Keep {
+            by: "a1".into(),
+            by_name: "Alex".into(),
+            at: 6,
+            bytes: 1,
+            ended_for: vec![],
+        };
+        store
+            .keep_files("aaaa".into(), vec![("Film.mkv".into(), kept.clone())])
+            .await
+            .unwrap();
+        store
+            .begin_account_move(one_waiting(), &new_account())
+            .await
+            .unwrap();
+        assert_eq!(store.all_readings().await["aaaa"]["Film.mkv"].at, 5);
+        assert_eq!(
+            store.try_all_keeps().await.unwrap()["aaaa"]["Film.mkv"],
+            Some(kept)
         );
     }
 

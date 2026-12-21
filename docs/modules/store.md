@@ -89,6 +89,10 @@ The `ui_settings` table holds string values keyed by setting name (`ui_setting`,
 In tests, `fail_ui_setting_row_reads(Some(key))` makes every `try_ui_setting_row` of that key fail, and `None` lets the reads through again.
 `put_raw_ui_setting_row` and `raw_ui_setting_row` are its `#[cfg(test)]` helpers, which write and read a row's bytes as they are.
 Another value, under `account_move::MOVE_KEY`, is the state of a move to another debrid account as JSON text (`account_move.md`).
+A third, under `languages_changed_at`, is the unix time a save last changed the sound or subtitle language.
+`save_settings_with_new_languages(settings, at)` writes it with the settings record in one transaction (`app_state.md`).
+It leaves the time out for a database's first record, and while first-start setup is unfinished, since nothing is deleted or replaced before then.
+`languages_changed_at` reads it, and fails on a time that does not read, because "never changed" would let copies be replaced on the day of a change (rule 14 of the design `docs/superpowers/specs/2026-12-21-checking-unread-files-design.md`).
 
 `begin_account_move(state, settings)` begins such a move in one write transaction (rule 31).
 It stores `state` under `MOVE_KEY` and `settings` as the settings record (its text from `settings::encode`), each encoded as `set_ui_setting` encodes a value (`ui_setting_row`), and empties every table that holds the old account's records alone: `torrents`, `selection`, `staging` (with this process's notes of its intents, dropped once the transaction commits), `removed_hashes`, `torrent_infos`, `fetch_misses` and `stuck_since` (the old account's listings counted its times, and the new account may list the same hashes, so a row left behind could carry an old run on after a restart; `a_move_forgets_the_stuck_times`).
@@ -98,6 +102,7 @@ It keeps `corrections` too: what a person said a release's files are holds in an
 It keeps `turned_away`, `pick_requests` and `slot_picks` as well: a release an admin turned away or picked is the same release in any account (`a_move_keeps_the_turned_away_releases_the_pick_requests_and_the_marks`).
 A mark is not live while the move has emptied its slot, and is live again once the slot names its release in the new account.
 It keeps `numbering`: how a show's episodes are numbered does not depend on the account (`a_move_keeps_the_numberings`).
+It keeps `file_languages` and `kept_files`: a file holds the same languages in any account, and stays kept (`a_move_keeps_the_readings_and_the_kept_files`).
 It keeps `blacklist` and `upgrade_checks` too: a release a check rejected for a title is the same release in any account, and the cursor only orders the upgrade pass, whose rows for titles no longer owned the scan loop's daily prune drops.
 `meta` is kept as well, since it names no copy.
 A transaction that fails changes nothing (`a_move_forgets_the_old_accounts_records_and_keeps_the_users`, `a_move_that_fails_to_commit_changes_nothing`).
@@ -218,6 +223,27 @@ So a pick ends when its slot is given another release or its copy goes, and the 
 `observe` and the selection repoint write through them, so neither puts `put_selection`'s silent drop of a mark on a pick.
 `swap_in_pick_slots(writes)` is the pick job's swap: one transaction that writes every `PickSlotWrite` (a slot, the entry it held when read, the new entry and the mark), and writes nothing, answering `false`, when any slot no longer holds what was read, so a swap that does not land leaves no mark behind (`a_pick_is_swapped_into_its_slots_with_its_marks_or_not_at_all`).
 `stored_slot_picks` and `make_json_table_unreadable` are `#[cfg(test)]` helpers; `make_corrections_table_unreadable` and `make_selection_table_unreadable` call the second.
+The `file_languages` and `kept_files` tables hold what was read from each file and which files an admin keeps whatever their languages are (`languages.md`).
+`ensure_schema` creates them with no schema bump (`opening_a_v10_database_adds_the_two_tables`).
+Both are keyed by `<hash>|<path>`, the hash in lower case; a path can hold a `|` itself, so only the first one ends the hash.
+A row of either outlives the torrent's record.
+`file_languages` holds a JSON `languages::Reading`.
+`put_reading(hash, path, bytes, tracks, at)` writes one in place of the file's earlier reading and keeps that one's `searched_at` (`reading_a_file_again_keeps_when_it_was_searched_for`).
+`note_searched(hash, path, at)` sets `searched_at` on a reading, and does nothing for a file that has none.
+`all_readings` reads the table by hash, then path.
+A row that does not decode is logged and left out, and the file's next reading is written over it (`a_reading_that_does_not_decode_is_no_reading_and_is_written_over`).
+A table that cannot be read is logged and gives no readings (rule 11 of the unread-files design).
+`kept_files` holds a JSON `languages::Keep`.
+`keep_files(hash, files)` writes several decisions for one release in one transaction.
+`stop_keeping(hash, path)` deletes the decision for one file, or for every file of the release when it is given no path, and answers whether there was one (`stop_keeping_with_no_path_ends_every_file_of_the_copy`).
+`end_keep_for(hash, path, slot)` ends a decision for one slot: the row stays and names the slot in `ended_for` (`ending_a_keep_for_its_only_slot_keeps_the_row_and_names_the_slot`).
+`try_all_keeps` reads the table by hash, then path, and gives `None` for a row that does not decode, whose file still counts as kept (`a_kept_row_that_does_not_decode_still_keeps_its_file`).
+`stop_keeping` deletes such a row, and `end_keep_for` fails on it.
+A table that cannot be read fails `try_all_keeps`, and nothing may then be replaced or deleted for its languages (rule 36).
+`name_languages_as_listed(hash, info)` names a release's files in both tables as a debrid account's listing names them, in one transaction, matching each by its path, else by its name and size (`torrents::pair_with_listing`).
+It needs no record of the release (`a_move_renames_readings_and_kept_files_by_name_and_size`).
+A row whose file is not in the listing stays as it is, and so does a row that does not decode, which has no size to match by.
+With nothing to rename it opens no write transaction.
 `blacklist_entries_for(kind, tmdb_id)` reads one title's blacklist as `blacklisted_hashes_for` does, giving each hash its reason as the blacklist stores it and its `at`.
 `blacklist_remove(kind, tmdb_id, hash)` removes that title's entry for the hash and leaves the hash's entries for other titles.
 Three more tables hold watch state, title details and fetch misses, created by `ensure_schema` with no migration step.

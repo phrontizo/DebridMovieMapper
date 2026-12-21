@@ -914,6 +914,14 @@ pub fn locator_for(info: &TorrentInfo, hash: &str, path: &str) -> FileLocator {
     })
 }
 
+/// The size of the file `info` lists at `path`, 0 when it lists none there.
+fn listed_bytes(info: &TorrentInfo, path: &str) -> u64 {
+    info.files
+        .iter()
+        .find(|f| f.path == path)
+        .map_or(0, |f| f.bytes)
+}
+
 /// The verdict of probing a cached file's tracks against the language requirement.
 /// `pub` so the upgrade/consolidation engine can apply the same probe gate as acquisition.
 pub enum VerifyResult {
@@ -1863,6 +1871,19 @@ impl AcquisitionEngine {
         // it otherwise for a move's.
         if let Some(info) = &adding.info {
             record.name_files_as_listed(info);
+            // The readings and the kept files are named with them, before the record is written: a
+            // crash between the two leaves them under the names the next add gives.
+            if let Err(e) = self
+                .store
+                .name_languages_as_listed(hash.to_string(), info.clone())
+                .await
+            {
+                warn!(
+                    "acquire: tmdb {} — the readings and kept files of {} could not be named as the debrid service lists them ({e})",
+                    req.tmdb_id,
+                    short_hash(hash)
+                );
+            }
         }
         // The file a correction places on the film is the one selected (rule 16 of the re-match
         // design). When the corrections cannot be read nothing is selected here; `observe` selects
@@ -2077,13 +2098,18 @@ impl AcquisitionEngine {
         req: &AcquireRequest,
     ) -> VerifyResult {
         let locator = locator_for(info, hash, file_path);
-        self.verify_file(prefs, &locator, req).await
+        let bytes = listed_bytes(info, file_path);
+        self.verify_file(prefs, &locator, bytes, req).await
     }
 
+    /// Read the tracks of the file at `locator`, of `bytes`, and judge them for `req`. The tracks
+    /// are stored whatever the verdict (`Store::put_reading`), so the file is not read again
+    /// (rule 10 of the unread-files design); a store that cannot be written changes no verdict.
     async fn verify_file(
         &self,
         prefs: &QualityPrefs,
         locator: &FileLocator,
+        bytes: u64,
         req: &AcquireRequest,
     ) -> VerifyResult {
         let url = match self.provider.resolve_url(locator).await {
@@ -2105,12 +2131,25 @@ impl AcquisitionEngine {
             spoken_languages: req.spoken_languages.clone().unwrap_or_default(),
         };
         match self.prober.probe(&url).await {
-            Ok(tracks) => match probe::verify(&tracks, &langreq) {
-                Verify::Pass => VerifyResult::Pass,
-                Verify::FailAudio => VerifyResult::Reject("BadAudio"),
-                Verify::FailSubtitle => VerifyResult::Reject("BadSubtitle"),
-                Verify::Inconclusive => VerifyResult::Accept,
-            },
+            Ok(tracks) => {
+                let (hash, path) = (locator.hash.clone(), locator.file_path.clone());
+                if let Err(e) = self
+                    .store
+                    .put_reading(hash, path, bytes, tracks.clone(), now_secs())
+                    .await
+                {
+                    warn!(
+                        "verify: tmdb {} hash {}: the languages read from its file could not be stored: {e}",
+                        req.tmdb_id, short_hash(&locator.hash)
+                    );
+                }
+                match probe::verify(&tracks, &langreq) {
+                    Verify::Pass => VerifyResult::Pass,
+                    Verify::FailAudio => VerifyResult::Reject("BadAudio"),
+                    Verify::FailSubtitle => VerifyResult::Reject("BadSubtitle"),
+                    Verify::Inconclusive => VerifyResult::Accept,
+                }
+            }
             Err(ProbeError::Corrupt) => VerifyResult::Reject("Corrupt"),
             Err(ProbeError::Unsupported) | Err(ProbeError::TracksNotFound) => VerifyResult::Accept,
             Err(ProbeError::Transient) => {
@@ -2922,6 +2961,21 @@ impl AcquisitionEngine {
                     }
                 }
             }
+            // The readings and the kept files are named so too, whether the record needed it or
+            // not: the add may have named the record's files and failed at these.
+            if brought_by_a_move {
+                if let Err(e) = self
+                    .store
+                    .name_languages_as_listed(hash.clone(), info.clone())
+                    .await
+                {
+                    warn!(
+                        "observe: hash {}: its readings and kept files could not be named as the new account lists them ({e}); trying again next tick",
+                        short_hash(hash)
+                    );
+                    continue;
+                }
+            }
             // Rules 35 and 36: a film's release whose whole file list, before anything is
             // selected, holds more than one feature-sized video holds several films. The fetch
             // judges a release by the file list the add returns; one it could not judge (its list
@@ -3262,8 +3316,9 @@ impl AcquisitionEngine {
                 }
             }
             let locator = locator_for(&info, hash, &selected_path);
+            let bytes = listed_bytes(&info, &selected_path);
             match self
-                .verify_file(&config.acquisition.prefs, &locator, req)
+                .verify_file(&config.acquisition.prefs, &locator, bytes, req)
                 .await
             {
                 // The tracks couldn't be read, so the release's own name is the only evidence of
@@ -11961,6 +12016,74 @@ mod tests {
         );
     }
 
+    /// Rule 10: the check of a fetch stores the tracks it read, whatever its verdict, under the
+    /// file's path and size as the debrid service lists it, so the file is not read a second time.
+    /// A probe that gave no tracks stores nothing.
+    #[tokio::test]
+    async fn a_fetch_check_stores_what_it_read() {
+        use crate::languages::fixtures::mkv;
+        let started = now_secs();
+        for (probed, kept) in [
+            (Ok(mkv(&["eng"], &["eng"])), true),
+            (Ok(mkv(&["rus"], &[])), false),
+            (Err(ProbeError::Transient), true),
+        ] {
+            let st = store();
+            seed_pending_with_quality(&st).await;
+            let eng = engine(
+                provider_returning("downloaded", "h1"),
+                Arc::new(MockScraper::default()),
+                Arc::new(OkValidator(true)),
+                Arc::new(CannedProber(probed.clone())),
+                st.clone(),
+            );
+            eng.observe(&[torrent("tid_h1", "h1", "downloaded", 100.0)])
+                .await;
+            assert_eq!(st.get_owned("h1".into()).await.is_some(), kept);
+
+            let mut readings = st.all_readings().await;
+            let read = readings
+                .remove("h1")
+                .and_then(|mut files| files.remove("Movie.2023.1080p.x265.mkv"));
+            match probed {
+                Ok(tracks) => {
+                    let read = read.expect("what the check read is stored");
+                    assert!(read.at >= started);
+                    assert_eq!((read.bytes, read.tracks), (10, tracks));
+                }
+                Err(_) => assert_eq!(read, None),
+            }
+            assert!(readings.is_empty(), "{readings:?}");
+        }
+    }
+
+    /// The verdict comes from what was read, stored or not.
+    #[tokio::test]
+    async fn a_reading_that_cannot_be_stored_changes_no_verdict() {
+        use crate::languages::fixtures::mkv;
+        let (st, switch) = crate::store::fail_writes::fail_after_arm_store();
+        let per_commit = crate::store::fail_writes::syncs_per_commit(&st, &switch).await;
+        switch.arm_after(0, per_commit);
+        for (sound, passes) in [("eng", true), ("rus", false)] {
+            let provider = provider_returning("downloaded", "h1");
+            let info = provider.get_torrent_info("tid_h1").await.unwrap();
+            let eng = engine(
+                provider,
+                Arc::new(MockScraper::default()),
+                Arc::new(OkValidator(true)),
+                Arc::new(CannedProber(Ok(mkv(&[sound], &[])))),
+                st.clone(),
+            );
+            let verdict = eng
+                .probe_file(&prefs(), &info, "h1", "Movie.2023.1080p.x265.mkv", &req())
+                .await;
+            assert_eq!(matches!(verdict, VerifyResult::Pass), passes);
+            assert_eq!(matches!(verdict, VerifyResult::Reject("BadAudio")), !passes);
+        }
+        switch.disarm();
+        assert!(switch.reopen().all_readings().await.is_empty());
+    }
+
     /// Run one `observe` tick over a downloaded torrent `hd` named `torrent_name`, whose one file
     /// `file_path` is in a container the probe can't read. The torrent is owned `Pending` for S01E06
     /// of an English-original show titled `title`. Returns the store and the provider.
@@ -13498,6 +13621,79 @@ mod tests {
         assert_eq!(
             *next_tick.urls.lock().unwrap(),
             vec!["https://cdn/part-2".to_string()]
+        );
+    }
+
+    /// Rule 36: a moved torrent whose record names its files as the new account lists them, but
+    /// whose kept file is still stored under its old path, as when the first write went in and the
+    /// second did not, is not settled before the kept file is renamed: settled, it would lose the
+    /// decision to keep the file.
+    #[tokio::test]
+    async fn a_moved_torrent_waits_until_its_kept_file_is_named_as_listed() {
+        let (st, switch) = crate::store::fail_writes::fail_after_arm_store();
+        crate::tasks::test_support::list(
+            &st,
+            "alex",
+            crate::vfs::MediaType::Movie,
+            165,
+            crate::watchlist::EntryOrigin::Ui,
+            1,
+        )
+        .await;
+        let moved = TorrentRecord {
+            origin: Origin::AddedDirectly,
+            fetched_for: None,
+            ..placed_set_for_part_two(OwnedStatus::Pending, None)
+        };
+        st.put_torrent("hset".into(), moved).await.unwrap();
+        let kept = crate::languages::Keep {
+            by: "a1".into(),
+            by_name: "Alex".into(),
+            at: 1,
+            bytes: 28_000_000_000,
+            ended_for: vec![],
+        };
+        // As the other debrid service listed the set: under the torrent's own folder.
+        st.keep_files(
+            "hset".into(),
+            vec![(format!("Trilogy{PART_TWO_FILE}"), kept.clone())],
+        )
+        .await
+        .unwrap();
+        waiting_in_a_move(&st, "hset").await;
+        let provider = provider_of_the_set("downloaded");
+        let observed = |st: &Store| {
+            let eng = engine(
+                provider.clone(),
+                Arc::new(MockScraper::default()),
+                Arc::new(OkValidator(true)),
+                Arc::new(RecordingProber::default()),
+                st.clone(),
+            );
+            let torrents = provider.torrents.clone();
+            async move { eng.observe(&torrents).await }
+        };
+        let per_commit = crate::store::fail_writes::syncs_per_commit(&st, &switch).await;
+        switch.arm_after(0, per_commit);
+
+        observed(&st).await;
+
+        switch.disarm();
+        let reopened = switch.reopen();
+        assert_eq!(
+            reopened.get_torrent("hset".into()).await.map(|r| r.status),
+            Some(OwnedStatus::Pending)
+        );
+
+        observed(&reopened).await;
+
+        assert_eq!(
+            reopened.get_torrent("hset".into()).await.map(|r| r.status),
+            Some(OwnedStatus::Verified)
+        );
+        assert_eq!(
+            reopened.try_all_keeps().await.unwrap()["hset"],
+            HashMap::from([(PART_TWO_FILE.to_string(), Some(kept))])
         );
     }
 

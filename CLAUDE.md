@@ -52,7 +52,7 @@ The crate is a binary (`main.rs`) and a library (`mapper.rs` is the lib root). `
 
 On a WebDAV read, `dav_fs.rs` resolves the file's `FileLocator` to a CDN URL (`provider.resolve_url`) and proxies the bytes through a read-ahead buffer. When the resolve returns `AppError::Unavailable`, or the CDN keeps answering 5xx, a synchronous instant repair (`repair.rs`, bounded to 30 s) re-adds the torrent by hash. Only those two fail over to repair: a 401/403 or a 429 on resolve fails the read.
 
-State is an embedded redb database (`metadata.db`). All access goes through `store.rs` (`Store`); modules never open transactions inline. The `torrents` (one `TorrentRecord` per torrent), `corrections` (what a person said a release's files are; it outlives the record), `turned_away` (releases an admin turned away), `pick_requests`, `slot_picks` (a pick's mark on a slot, live while the slot names its hash), `selection`, `users`, `watchlist`, `list_left`, `leaving`, `watch_state` and `ui_settings` tables are authoritative and exist nowhere else.
+State is an embedded redb database (`metadata.db`). All access goes through `store.rs` (`Store`); modules never open transactions inline. The `torrents` (one `TorrentRecord` per torrent), `corrections` (what a person said a release's files are; it outlives the record), `turned_away` (releases an admin turned away), `pick_requests`, `slot_picks` (a pick's mark on a slot, live while the slot names its hash), `kept_files` (files an admin keeps whatever their languages are), `selection`, `users`, `watchlist`, `list_left`, `leaving`, `watch_state` and `ui_settings` tables are authoritative and exist nowhere else.
 
 The modules, by area (`docs/architecture.md` has a table of what each holds):
 

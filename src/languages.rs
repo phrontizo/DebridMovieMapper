@@ -3,11 +3,13 @@
 //! read from a file are judged against the current settings and its title's languages each time the
 //! answer is used. No I/O.
 
+use crate::config::{AudioReq, QualityPrefs, SubReq};
 use crate::probe::{
     is_known_language_code, lang_eq, to_iso639_2, verify, wanted_sound, LangReq, Track, TrackKind,
     Verify,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// What was read from one file. The tracks are stored and not what they mean, so a changed setting
 /// or a file moved to another title needs no new read (rule 14).
@@ -24,6 +26,28 @@ pub struct Reading {
     #[serde(default)]
     pub searched_at: Option<u64>,
 }
+
+/// Every stored reading: by lowercased hash, then path.
+pub type Readings = HashMap<String, HashMap<String, Reading>>;
+
+/// An admin's decision to keep one file whatever its languages are (rules 33 to 37).
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Keep {
+    /// The admin's user id.
+    pub by: String,
+    /// Their name when they chose it, which a page still shows once the user is gone.
+    pub by_name: String,
+    pub at: u64,
+    /// The file's size, which with its name finds the file again in another debrid service's list.
+    pub bytes: u64,
+    /// The slots of the film or episodes the decision has ended for (rule 37).
+    #[serde(default)]
+    pub ended_for: Vec<String>,
+}
+
+/// Every stored decision to keep a file: by lowercased hash, then path. `None` is a row that does
+/// not decode: its file counts as kept.
+pub type Keeps = HashMap<String, HashMap<String, Option<Keep>>>;
 
 /// What a file counts as wherever copies are compared (rule 12).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -125,6 +149,21 @@ pub const SETTLE_SECS: u64 = 86_400;
 /// How long after a search that found no replacement the next one waits (rule 30).
 pub const SEARCH_AGAIN_SECS: u64 = 7 * 86_400;
 
+/// Whether two sets of preferences want the same sound and subtitle languages, however each code is
+/// written: `en` and `eng` are one language. A save that changes them starts the day of
+/// [`settling`].
+pub fn same_languages(a: &QualityPrefs, b: &QualityPrefs) -> bool {
+    let sound = match (&a.audio, &b.audio) {
+        (AudioReq::Lang(a), AudioReq::Lang(b)) => lang_eq(a, b),
+        (a, b) => a == b,
+    };
+    let subtitles = match (&a.subtitle, &b.subtitle) {
+        (SubReq::Lang(a), SubReq::Lang(b)) => lang_eq(a, b),
+        (a, b) => a == b,
+    };
+    sound && subtitles
+}
+
 /// Whether the day after the last change of a language setting, at `changed_at`, is still running.
 pub fn settling(changed_at: Option<u64>, now: u64) -> bool {
     changed_at.is_some_and(|changed| now < changed.saturating_add(SETTLE_SECS))
@@ -180,7 +219,6 @@ pub(crate) mod fixtures {
 mod tests {
     use super::fixtures::{mkv, reading};
     use super::*;
-    use crate::config::{AudioReq, SubReq};
 
     /// Sound `original` and subtitles `en`, for a title in `language`.
     fn title_in(language: &str) -> LangReq {
