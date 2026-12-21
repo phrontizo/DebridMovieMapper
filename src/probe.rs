@@ -318,7 +318,8 @@ const MACROLANGUAGES: &[(&str, &[&str])] = &[
 /// `mul` (multiple languages) or `und` (undetermined). The 2-letter set is complete, so `false` for
 /// one means it is no language. Rare ISO 639-2 codes with no 2-letter form (`haw`, Hawaiian) aren't
 /// listed, so for a 3-letter code `false` means only that it is not one of these. `config` uses it
-/// to vet `AUDIO_LANGUAGE` / `SUBTITLE_LANGUAGE`.
+/// to vet `AUDIO_LANGUAGE` / `SUBTITLE_LANGUAGE`, and `languages::judge` to tell a sound track in
+/// another language from one whose tag it cannot read.
 pub fn is_known_language_code(code: &str) -> bool {
     let c = code.trim().to_ascii_lowercase();
     match c.len() {

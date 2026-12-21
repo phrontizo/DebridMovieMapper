@@ -3,7 +3,10 @@
 //! read from a file are judged against the current settings and its title's languages each time the
 //! answer is used. No I/O.
 
-use crate::probe::{lang_eq, verify, wanted_sound, LangReq, Track, TrackKind, Verify};
+use crate::probe::{
+    is_known_language_code, lang_eq, to_iso639_2, verify, wanted_sound, LangReq, Track, TrackKind,
+    Verify,
+};
 use serde::{Deserialize, Serialize};
 
 /// What was read from one file. The tracks are stored and not what they mean, so a changed setting
@@ -30,7 +33,7 @@ pub enum Standing {
     Passed {
         stated: bool,
     },
-    /// Every sound track states a language, and none is wanted.
+    /// Every sound track states a language the probe knows, and none is wanted.
     WrongSound,
     Unchecked(Why),
     /// Readable, and no reading yet (rule 16).
@@ -46,7 +49,8 @@ pub enum Standing {
 pub enum Why {
     /// The wanted subtitles are missing.
     Subtitles,
-    /// The sound fails, and one of its tracks has an assumed language (rule 13).
+    /// The sound fails, but one of its tracks has an assumed language (rule 13) or a tag that names
+    /// no language the probe knows, and may be in the wanted one.
     AssumedSound,
     /// There is no sound track, or no track could be read.
     Tracks,
@@ -65,10 +69,10 @@ pub fn judge(tracks: &[Track], req: &LangReq, language_unknown: bool) -> Standin
         Verify::FailAudio => {
             if sound(tracks).next().is_none() {
                 Standing::Unchecked(Why::Tracks)
-            } else if sound(tracks).any(|t| t.assumed) {
-                Standing::Unchecked(Why::AssumedSound)
-            } else {
+            } else if sound(tracks).all(names_a_language) {
                 Standing::WrongSound
+            } else {
+                Standing::Unchecked(Why::AssumedSound)
             }
         }
         Verify::FailSubtitle => Standing::Unchecked(Why::Subtitles),
@@ -82,6 +86,17 @@ fn sound(tracks: &[Track]) -> impl Iterator<Item = &Track> {
     tracks.iter().filter(|t| t.kind == TrackKind::Audio)
 }
 
+/// Whether a track states one language the probe knows, so that it is evidence of a wrong one. An
+/// assumed language is not stated, `mul`, `und` and `zxx` name no language, and a code the probe
+/// does not know may be another spelling of the wanted one (`fil` for `tl`, `eng-us`).
+fn names_a_language(track: &Track) -> bool {
+    !track.assumed
+        && track.language.as_deref().is_some_and(|code| {
+            is_known_language_code(code)
+                && !["mul", "und", "zxx"].contains(&to_iso639_2(code).as_str())
+        })
+}
+
 /// Whether a sound track states one of the languages in `wants`, which an assumed one does not.
 fn states_one_of(tracks: &[Track], wants: &[String]) -> bool {
     sound(tracks)
@@ -90,12 +105,14 @@ fn states_one_of(tracks: &[Track], wants: &[String]) -> bool {
         .any(|language| wants.iter().any(|want| lang_eq(language, want)))
 }
 
-/// Whether a copy of standing `new` may make one of standing `old` redundant, quality aside.
+/// Whether a copy of standing `new` may make one of standing `old` redundant, quality aside. A copy
+/// that was read and did not pass never costs one that passed.
 pub fn may_replace(new: Standing, old: Standing) -> bool {
-    use Standing::{Due, Kept, Passed, WrongSound};
+    use Standing::{Due, Kept, Passed, Unchecked, WrongSound};
     match (new, old) {
         (WrongSound | Due | Kept, _) | (_, Kept) => false,
         (new, WrongSound) => matches!(new, Passed { .. }),
+        (Unchecked(_), Passed { .. }) => false,
         (Passed { stated: false }, Passed { stated: true }) => false,
         _ => true,
     }
@@ -241,6 +258,22 @@ mod tests {
     }
 
     #[test]
+    fn sound_that_fails_by_a_tag_that_names_no_known_language_is_unchecked() {
+        let unchecked = Standing::Unchecked(Why::AssumedSound);
+        // Several languages, none, one with no code, a private code, and a form the probe does not
+        // read, which here is the wanted language.
+        for tag in ["mul", "zxx", "mis", "qaa", "eng-us"] {
+            assert_eq!(judged(&[tag], &["eng"]), unchecked, "{tag}");
+        }
+        // TMDB says Tagalog where the file says Filipino.
+        let tagalog = title_in("tl");
+        assert_eq!(judge(&mkv(&["fil"], &["eng"]), &tagalog, false), unchecked);
+        // One such track is enough, whatever the track beside it states.
+        assert_eq!(judged(&["rus", "mul"], &["eng"]), unchecked);
+        assert_eq!(judged(&["rus", "fre"], &["eng"]), Standing::WrongSound);
+    }
+
+    #[test]
     fn a_title_whose_languages_were_never_fetched_leaves_a_file_unchecked() {
         // What `AcquisitionEngine::audio_unchecked` answers true for: no language recorded at all.
         let mut req = title_in("en");
@@ -281,24 +314,31 @@ mod tests {
         let stated = Standing::Passed { stated: true };
         let unstated = Standing::Passed { stated: false };
         let wrong = Standing::WrongSound;
-        let unchecked = Standing::Unchecked(Why::Subtitles);
         let unjudged = Standing::Unjudged;
         let due = Standing::Due;
         let kept = Standing::Kept;
-        let olds = [stated, unstated, wrong, unchecked, unjudged, due, kept];
-        // A row is a new copy, and its answers are for `olds` in that order.
-        let table = [
-            (stated, [true, true, true, true, true, true, false]),
-            (unstated, [false, true, true, true, true, true, false]),
-            (wrong, [false; 7]),
-            (unchecked, [true, true, false, true, true, true, false]),
-            (unjudged, [true, true, false, true, true, true, false]),
-            (due, [false; 7]),
-            (kept, [false; 7]),
-        ];
-        for (new, answers) in table {
-            for (old, answer) in olds.into_iter().zip(answers) {
-                assert_eq!(may_replace(new, old), answer, "{new:?} for {old:?}");
+        for why in [
+            Why::Subtitles,
+            Why::AssumedSound,
+            Why::Tracks,
+            Why::LanguageUnknown,
+        ] {
+            let unchecked = Standing::Unchecked(why);
+            let olds = [stated, unstated, wrong, unchecked, unjudged, due, kept];
+            // A row is a new copy, and its answers are for `olds` in that order.
+            let table = [
+                (stated, [true, true, true, true, true, true, false]),
+                (unstated, [false, true, true, true, true, true, false]),
+                (wrong, [false; 7]),
+                (unchecked, [false, false, false, true, true, true, false]),
+                (unjudged, [true, true, false, true, true, true, false]),
+                (due, [false; 7]),
+                (kept, [false; 7]),
+            ];
+            for (new, answers) in table {
+                for (old, answer) in olds.into_iter().zip(answers) {
+                    assert_eq!(may_replace(new, old), answer, "{new:?} for {old:?}");
+                }
             }
         }
     }

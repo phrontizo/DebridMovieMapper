@@ -20,16 +20,22 @@ It runs `probe::verify`, the check a fetch gets, and turns the answer into a `St
 |---|---|
 | `Passed { stated: true }` | the check passes and a sound track states a wanted language, or no sound language is asked for |
 | `Passed { stated: false }` | the check passes only by a sound track that states no language, or by an assumed one |
-| `WrongSound` | every sound track states a language, and none is wanted |
+| `WrongSound` | every sound track states a language the probe knows, and none is wanted |
 | `Unchecked(Tracks)` | no track was read, or none of them is a sound track and a sound language is wanted |
 | `Unchecked(LanguageUnknown)` | the title's languages were never fetched |
-| `Unchecked(AssumedSound)` | no sound track passes, and at least one has an assumed language |
+| `Unchecked(AssumedSound)` | no sound track passes, and at least one has an assumed language or a tag that names no language the probe knows |
 | `Unchecked(Subtitles)` | the sound passes and the wanted subtitles are missing |
 
 A file for which several rows hold gets `Unchecked(LanguageUnknown)` first, unless it has no tracks at all, and then the failure of its sound before that of its subtitles.
 
 An assumed language is the English an MKV track has when it carries no language element (`Track::assumed`, `probe.md`).
 Many old rips leave the element out whatever the language is, so such a track never makes the sound wrong (rule 13).
+
+A tag names a language the probe knows when `probe::is_known_language_code` knows it and it is not `mul` (several languages), `und` (undetermined) or `zxx` (no speech).
+Any other tag may stand for the wanted language: `fil` on a film TMDB lists as `tl`, the withdrawn `scr` for Croatian, `eng-us` in the old MKV element, or a private code such as `qaa`.
+One such track is enough to leave a failing file unchecked, so a Russian dub with a music track tagged `zxx` is unchecked too, and so is a dub in a rare language outside the probe's tables, such as `haw`.
+A fetch is stricter: `verify` still rejects a release for these tags.
+
 `stated` is about the sound only: a subtitle track with no language passes, as it does for a fetch, and changes nothing else.
 
 A silent title (TMDB's `xx`) asks for no sound language, so none of its copies has the wrong sound, whatever its tracks say.
@@ -47,8 +53,11 @@ The first line that applies decides:
 1. A `WrongSound`, `Due` or `Kept` copy makes no other redundant (rules 16, 20 and 35).
 2. Nothing makes a `Kept` copy redundant (rule 34).
 3. Only a `Passed` copy makes a `WrongSound` one redundant (rule 18).
-4. A copy that passed with no stated language does not make one redundant whose wanted language is stated (rule 15).
-5. Any other copy may.
+4. An `Unchecked` copy does not make a `Passed` one redundant, whatever their resolutions.
+   Otherwise a 1080p file found to lack the wanted subtitles would cost the library a checked 720p copy.
+5. A copy that passed with no stated language does not make one redundant whose wanted language is stated (rule 15).
+6. Any other copy may.
+   An `Unjudged` one, such as an AVI, may therefore still make a `Passed` one redundant.
 
 ## Waits
 
