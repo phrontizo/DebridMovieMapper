@@ -52,6 +52,7 @@ Each module has a page under `docs/modules/`, named after it.
 | `release.rs` | Release-name parser, `score` / `rank`, `quality_rank`, `is_target_improvement` |
 | `releases.rs` | The release list of a title: one search for a film or an episode, every release found in `rank`'s order with the hard-filtered ones after, the marks a title's page shows on each, DMM's choice, and whether a release can be picked |
 | `probe.rs` | MKV/MP4 track reader that checks audio and subtitle languages |
+| `languages.rs` | What the tracks read from a file in the library count as against the current language settings (`judge`), and which copy may replace which for it (`may_replace`); no I/O |
 | `acquire.rs` | `AcquisitionEngine`: optimistic `acquire`, and `observe`, which settles `Pending` torrents |
 | `unfinished.rs` | `Unfinished`: the torrents the last listing showed unfinished, and since when each has been stuck |
 | `selection.rs` | Points `selection` slots at the best copy present |

@@ -6,6 +6,7 @@
 //! `Range` header and streams from byte 0). Before the fix the probe required `206` and mapped
 //! TorBox's `200` to `Transient`, so every TorBox probe deferred forever; now it accepts a `200`
 //! for the offset-0 front read (mirroring `dav_fs::fetch_cdn_range`, which always handled it).
+//! It also checks that a sound track was read, so that `languages::judge` can judge the file.
 //!
 //! Uses the Creative-Commons *Sintel* torrent (cached on both services), and cleans up after itself,
 //! also when a step fails. Each sub-test skips cleanly if its token (`RD_API_TOKEN` /
@@ -22,7 +23,9 @@ use common::{
     SINTEL_HASH,
 };
 use debridmoviemapper::acquire::locator_for;
-use debridmoviemapper::probe::{probe_tracks, ProbeError, Track};
+use debridmoviemapper::config::{AudioReq, SubReq};
+use debridmoviemapper::languages::{judge, Standing, Why};
+use debridmoviemapper::probe::{probe_tracks, LangReq, ProbeError, Track};
 use debridmoviemapper::provider::{DebridProvider, ProviderKind};
 use debridmoviemapper::vfs::is_video_file;
 use std::sync::Arc;
@@ -44,12 +47,24 @@ async fn run_probe(provider: Arc<dyn DebridProvider>, label: &str) {
         "[{label}] probe deferred (Transient) — the CDN's range response was NOT read; \
          this is exactly the bug the 200-handling fix addresses"
     );
-    match outcome {
+    match &outcome {
         Ok(tracks) => println!("[{label}] probe OK — {} track(s) parsed", tracks.len()),
         Err(e) => {
             println!("[{label}] probe reached a non-deferring verdict: {e:?} (fetch succeeded)")
         }
     }
+    // A file whose tracks could not be parsed is judged as one with no tracks.
+    let english = LangReq {
+        audio: AudioReq::Original,
+        subtitle: SubReq::Lang("en".into()),
+        original_language: Some("en".into()),
+        spoken_languages: vec!["en".into()],
+    };
+    assert_ne!(
+        judge(&outcome.unwrap_or_default(), &english, false),
+        Standing::Unchecked(Why::Tracks),
+        "[{label}] no sound track was read from Sintel, so its languages can't be judged"
+    );
 }
 
 /// Add Sintel, wait until its video file resolves to a CDN url, and probe that url.

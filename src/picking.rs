@@ -1085,6 +1085,7 @@ mod job_tests {
         Arc::new(CannedProber(Ok(vec![Track {
             kind: TrackKind::Audio,
             language: Some(language.into()),
+            assumed: false,
         }])))
     }
 
@@ -2043,6 +2044,7 @@ mod job_tests {
             Ok(vec![Track {
                 kind: TrackKind::Audio,
                 language: Some("eng".into()),
+                assumed: false,
             }])
         }
     }
@@ -2206,6 +2208,7 @@ mod job_tests {
             Ok(vec![Track {
                 kind: TrackKind::Audio,
                 language: Some(self.language.into()),
+                assumed: false,
             }])
         }
     }
@@ -2299,6 +2302,7 @@ mod job_tests {
             Ok(vec![Track {
                 kind: TrackKind::Audio,
                 language: Some("eng".into()),
+                assumed: false,
             }])
         }
     }
@@ -2365,6 +2369,7 @@ mod job_tests {
             Ok(vec![Track {
                 kind: TrackKind::Audio,
                 language: Some("eng".into()),
+                assumed: false,
             }])
         }
     }
@@ -2625,6 +2630,7 @@ mod job_tests {
             Ok(vec![Track {
                 kind: TrackKind::Audio,
                 language: Some("eng".into()),
+                assumed: false,
             }])
         }
     }
@@ -3590,6 +3596,7 @@ mod job_tests {
             Ok(vec![Track {
                 kind: TrackKind::Audio,
                 language: Some("eng".into()),
+                assumed: false,
             }])
         }
     }

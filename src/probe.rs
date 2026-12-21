@@ -1,7 +1,8 @@
 use crate::config::{AudioReq, SubReq};
+use serde::{Deserialize, Serialize};
 use tracing::debug;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TrackKind {
     Audio,
     Subtitle,
@@ -9,10 +10,15 @@ pub enum TrackKind {
     Other,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Track {
     pub kind: TrackKind,
     pub language: Option<String>,
+    /// An MKV track with no language element, which the format says is English. [`verify`] takes it
+    /// as stated; `languages::judge` does not, since many files leave the element out whatever the
+    /// language is.
+    #[serde(default)]
+    pub assumed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -380,6 +386,23 @@ fn check_lang(tracks: &[Track], kind: TrackKind, wants: &[String]) -> LangCheck 
     }
 }
 
+/// The sound languages `req` takes: an explicit one, an explicit set, or, for the default
+/// `Original`, the title's TMDB original language plus its spoken languages (the same set
+/// `QualityPrefs::with_resolved_audio` ranks with). `None` when it asks for none: nothing is known,
+/// or a language it takes is no language (TMDB `xx`: a dialogue-free title has no wrong audio
+/// language).
+pub(crate) fn wanted_sound(req: &LangReq) -> Option<Vec<String>> {
+    let wanted = match &req.audio {
+        AudioReq::Lang(l) => vec![l.clone()],
+        AudioReq::AnyOf(v) => v.clone(),
+        AudioReq::Original => crate::config::original_audio_languages(
+            req.original_language.as_deref(),
+            &req.spoken_languages,
+        ),
+    };
+    (!wanted.is_empty() && !wanted.iter().any(|w| is_no_language(w))).then_some(wanted)
+}
+
 /// Verify parsed tracks against the requirement. Reject only on *positive* evidence of a
 /// violation (a track tagged with a non-matching language, or the required track positively
 /// absent). Untagged tracks (no language metadata) are inconclusive — not a failure — so a
@@ -393,20 +416,7 @@ pub fn verify(tracks: &[Track], req: &LangReq) -> Verify {
     if tracks.is_empty() {
         return Verify::Inconclusive;
     }
-    // The acceptable audio languages: an explicit one, an explicit set, or — for the default
-    // `Original` — the title's TMDB original language plus its spoken languages (the same set
-    // `QualityPrefs::with_resolved_audio` ranks with). Empty = nothing known → no audio
-    // requirement, and so is a no-language want (TMDB `xx`: a dialogue-free title has no wrong
-    // audio language).
-    let want_audio: Vec<String> = match &req.audio {
-        AudioReq::Lang(l) => vec![l.clone()],
-        AudioReq::AnyOf(v) => v.clone(),
-        AudioReq::Original => crate::config::original_audio_languages(
-            req.original_language.as_deref(),
-            &req.spoken_languages,
-        ),
-    };
-    if !want_audio.is_empty() && !want_audio.iter().any(|w| is_no_language(w)) {
+    if let Some(want_audio) = wanted_sound(req) {
         if let LangCheck::Fail = check_lang(tracks, TrackKind::Audio, &want_audio) {
             return Verify::FailAudio;
         }
@@ -730,6 +740,7 @@ fn parse_mkv_track_entry(buf: &[u8], start: usize, end: usize) -> Result<Track, 
         }
         pos = p_end;
     }
+    let assumed = bcp47.is_none() && !saw_language;
     Ok(Track {
         kind,
         // LanguageBCP47 wins when present. Otherwise, Matroska spec: a track with NO Language
@@ -740,6 +751,7 @@ fn parse_mkv_track_entry(buf: &[u8], start: usize, end: usize) -> Result<Track, 
             None if saw_language => language,
             None => Some("eng".to_string()),
         },
+        assumed,
     })
 }
 
@@ -873,6 +885,7 @@ fn parse_mp4_trak(buf: &[u8], start: usize, end: usize) -> Result<Track, ProbeEr
             return Ok(Track {
                 kind: TrackKind::Other,
                 language: None,
+                assumed: false,
             })
         }
     };
@@ -899,7 +912,11 @@ fn parse_mp4_trak(buf: &[u8], start: usize, end: usize) -> Result<Track, ProbeEr
         }
         pos = b_end;
     }
-    Ok(Track { kind, language })
+    Ok(Track {
+        kind,
+        language,
+        assumed: false,
+    })
 }
 
 fn find_mp4_child(
@@ -2289,10 +2306,12 @@ mod tests {
             Track {
                 kind: TrackKind::Audio,
                 language: Some("jpn".into()),
+                assumed: false,
             },
             Track {
                 kind: TrackKind::Subtitle,
                 language: Some("eng".into()),
+                assumed: false,
             },
         ];
         let req = LangReq {
@@ -2327,10 +2346,12 @@ mod tests {
             Track {
                 kind: TrackKind::Video,
                 language: None,
+                assumed: false,
             },
             Track {
                 kind: TrackKind::Audio,
                 language: None,
+                assumed: false,
             },
         ];
         let req = LangReq {
@@ -2403,9 +2424,9 @@ mod tests {
         );
     }
 
-    /// The language of a one-track MKV whose audio TrackEntry carries the given `Language` and
+    /// The one track of an MKV whose audio TrackEntry carries the given `Language` and
     /// `LanguageBCP47` elements (each omitted when `None`).
-    fn mkv_audio_language(legacy: Option<&str>, bcp47: Option<&str>) -> Option<String> {
+    fn mkv_audio_track(legacy: Option<&str>, bcp47: Option<&str>) -> Track {
         let mut audio = ebml_elem(0x83, &[2]);
         if let Some(l) = legacy {
             audio.extend(ebml_elem(0x22B59C, l.as_bytes()));
@@ -2418,7 +2439,50 @@ mod tests {
         bytes.extend(segment);
         let tracks = parse_mkv_tracks(&bytes).expect("parse");
         assert_eq!(tracks.len(), 1);
-        tracks[0].language.clone()
+        tracks[0].clone()
+    }
+
+    /// The language of [`mkv_audio_track`]'s track.
+    fn mkv_audio_language(legacy: Option<&str>, bcp47: Option<&str>) -> Option<String> {
+        mkv_audio_track(legacy, bcp47).language
+    }
+
+    fn audio_track(language: Option<&str>, assumed: bool) -> Track {
+        Track {
+            kind: TrackKind::Audio,
+            language: language.map(str::to_string),
+            assumed,
+        }
+    }
+
+    #[test]
+    fn an_mkv_track_with_no_language_element_is_assumed_english() {
+        assert_eq!(mkv_audio_track(None, None), audio_track(Some("eng"), true));
+    }
+
+    #[test]
+    fn an_mkv_track_tagged_eng_is_stated() {
+        let stated = audio_track(Some("eng"), false);
+        assert_eq!(mkv_audio_track(Some("eng"), None), stated);
+        // Either language element states it.
+        let stated = audio_track(Some("en"), false);
+        assert_eq!(mkv_audio_track(None, Some("en")), stated);
+    }
+
+    #[test]
+    fn an_mkv_track_tagged_und_is_neither() {
+        let neither = audio_track(None, false);
+        assert_eq!(mkv_audio_track(Some("und"), None), neither);
+        assert_eq!(mkv_audio_track(None, Some("und")), neither);
+    }
+
+    #[test]
+    fn an_mp4_track_is_never_assumed() {
+        let bytes = mp4_with(&[(b"soun", packed("eng")), (b"soun", packed("und"))]);
+        assert_eq!(
+            parse_mp4_tracks(&bytes).expect("parse"),
+            [audio_track(Some("eng"), false), audio_track(None, false)]
+        );
     }
 
     #[test]
@@ -2486,10 +2550,12 @@ mod tests {
             Track {
                 kind: TrackKind::Audio,
                 language: Some("ita".into()),
+                assumed: false,
             },
             Track {
                 kind: TrackKind::Audio,
                 language: None,
+                assumed: false,
             },
         ];
         let req = LangReq {
@@ -2514,10 +2580,12 @@ mod tests {
             Track {
                 kind: TrackKind::Audio,
                 language: Some("eng".into()),
+                assumed: false,
             },
             Track {
                 kind: TrackKind::Subtitle,
                 language: None,
+                assumed: false,
             },
         ];
         assert_eq!(verify(&untagged_sub, &req), Verify::Pass);
@@ -2526,10 +2594,12 @@ mod tests {
             Track {
                 kind: TrackKind::Audio,
                 language: Some("eng".into()),
+                assumed: false,
             },
             Track {
                 kind: TrackKind::Subtitle,
                 language: Some("fre".into()),
+                assumed: false,
             },
         ];
         assert_eq!(verify(&wrong_sub, &req), Verify::FailSubtitle);
@@ -2624,6 +2694,7 @@ mod tests {
         let tracks = vec![Track {
             kind: TrackKind::Audio,
             language: Some("deu".into()),
+            assumed: false,
         }];
         let req = LangReq {
             audio: AudioReq::Original,
@@ -2638,6 +2709,7 @@ mod tests {
         vec![Track {
             kind: TrackKind::Audio,
             language: Some("eng".into()),
+            assumed: false,
         }]
     }
 
@@ -2656,6 +2728,7 @@ mod tests {
         let ger = vec![Track {
             kind: TrackKind::Audio,
             language: Some("ger".into()),
+            assumed: false,
         }];
         assert_eq!(verify(&ger, &req), Verify::FailAudio);
     }
@@ -2675,6 +2748,7 @@ mod tests {
         vec![Track {
             kind: TrackKind::Audio,
             language: Some(lang.into()),
+            assumed: false,
         }]
     }
 
@@ -2755,6 +2829,7 @@ mod tests {
         let ger = vec![Track {
             kind: TrackKind::Audio,
             language: Some("deu".into()),
+            assumed: false,
         }];
         assert_eq!(verify(&ger, &req), Verify::FailAudio);
     }

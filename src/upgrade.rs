@@ -6867,6 +6867,7 @@ mod tests {
         Arc::new(CannedProber(Ok(vec![Track {
             kind: TrackKind::Audio,
             language: None,
+            assumed: false,
         }])))
     }
 
@@ -8751,6 +8752,7 @@ mod tests {
         let prober: Arc<dyn crate::acquire::Prober> = Arc::new(CannedProber(Ok(vec![Track {
             kind: TrackKind::Audio,
             language: Some("ita".into()),
+            assumed: false,
         }])));
         let app = app_with_prober(scraper, provider, store.clone(), prober);
 
@@ -8937,6 +8939,7 @@ mod tests {
             Arc::new(CannedProber(Ok(vec![Track {
                 kind: TrackKind::Audio,
                 language: Some("eng".into()),
+                assumed: false,
             }]))),
         )
         .await;
@@ -9032,6 +9035,7 @@ mod tests {
         let prober: Arc<dyn crate::acquire::Prober> = Arc::new(CannedProber(Ok(vec![Track {
             kind: TrackKind::Audio,
             language: Some("eng".into()),
+            assumed: false,
         }])));
         let app = app_with_prober(scraper, provider, store.clone(), prober);
 
@@ -9428,6 +9432,7 @@ mod tests {
         let prober: Arc<dyn crate::acquire::Prober> = Arc::new(CannedProber(Ok(vec![Track {
             kind: TrackKind::Audio,
             language: Some("eng".into()),
+            assumed: false,
         }])));
         app_with_prober(scraper, provider, store.clone(), prober)
     }
@@ -27213,6 +27218,7 @@ mod tests {
         let italian: Arc<dyn crate::acquire::Prober> = Arc::new(CannedProber(Ok(vec![Track {
             kind: TrackKind::Audio,
             language: Some("ita".into()),
+            assumed: false,
         }])));
         let app = app_with_prober(
             Arc::new(MockScraper {
@@ -27968,6 +27974,7 @@ mod tests {
             Ok(vec![Track {
                 kind: TrackKind::Audio,
                 language: None,
+                assumed: false,
             }])
         }
     }

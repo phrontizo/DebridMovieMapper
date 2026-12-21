@@ -9208,6 +9208,7 @@ mod tests {
             Arc::new(CannedProber(Ok(vec![Track {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("eng".into()),
+                assumed: false,
             }]))),
             st.clone(),
         );
@@ -9287,6 +9288,7 @@ mod tests {
             Arc::new(CannedProber(Ok(vec![Track {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("eng".into()),
+                assumed: false,
             }]))),
             st.clone(),
         );
@@ -9400,6 +9402,7 @@ mod tests {
             Arc::new(CannedProber(Ok(vec![Track {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("eng".into()),
+                assumed: false,
             }]))),
             st.clone(),
         );
@@ -9465,6 +9468,7 @@ mod tests {
                 Arc::new(CannedProber(Ok(vec![Track {
                     kind: crate::probe::TrackKind::Audio,
                     language: Some("eng".into()),
+                    assumed: false,
                 }]))),
                 st.clone(),
             );
@@ -9517,6 +9521,7 @@ mod tests {
             Arc::new(CannedProber(Ok(vec![Track {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("eng".into()),
+                assumed: false,
             }]))),
             st.clone(),
         );
@@ -10790,6 +10795,7 @@ mod tests {
             Arc::new(CannedProber(Ok(vec![Track {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("rus".into()),
+                assumed: false,
             }]))),
             st.clone(),
         );
@@ -10844,6 +10850,7 @@ mod tests {
             Arc::new(CannedProber(Ok(vec![Track {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("eng".into()),
+                assumed: false,
             }]))),
             st.clone(),
         );
@@ -11841,6 +11848,7 @@ mod tests {
             Arc::new(CannedProber(Ok(vec![Track {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("fra".into()),
+                assumed: false,
             }]))),
             st.clone(),
         );
@@ -11887,6 +11895,7 @@ mod tests {
             Arc::new(CannedProber(Ok(vec![Track {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("eng".into()),
+                assumed: false,
             }]))),
             st.clone(),
         );
@@ -12082,6 +12091,7 @@ mod tests {
             Arc::new(CannedProber(Ok(vec![Track {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("eng".into()),
+                assumed: false,
             }]))),
             st.clone(),
         );
@@ -13785,6 +13795,7 @@ mod tests {
         let prober = Arc::new(CannedProber(Ok(vec![Track {
             kind: crate::probe::TrackKind::Audio,
             language: Some("fra".into()),
+            assumed: false,
         }])));
         let (provider, validator) = corrected_copy_checked(
             &st,
@@ -15940,6 +15951,7 @@ mod tests {
             vec![Track {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("eng".into()),
+                assumed: false,
             }]
         } else {
             vec![]
@@ -16122,6 +16134,7 @@ mod tests {
             Ok(vec![Track {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("eng".into()),
+                assumed: false,
             }])
         }
     }
@@ -16320,6 +16333,7 @@ mod tests {
             Arc::new(CannedProber(Ok(vec![Track {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("eng".into()),
+                assumed: false,
             }]))),
             st.clone(),
         );
