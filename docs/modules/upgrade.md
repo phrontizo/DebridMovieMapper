@@ -268,12 +268,14 @@ A file an admin keeps is not waited for.
 Pack correction, rule 26 and consolidation read every file the swap puts in a slot and every other file the scan will place on an episode of the show (`pack_files_to_read`, `check_staged_pack`), so none of the pack's files is left due a read.
 Only the files in a slot must pass.
 A file in no slot that fails has its reading stored and costs the pack nothing (`a_good_pack_with_a_russian_file_outside_its_slots_is_taken`).
+When the scan gives such a file the slot of an episode it alone holds, the next visit searches for that file by itself, and nothing else changes.
 The first file in a slot has the title check as well.
 The visit of a show reads the stored readings once (`UpgradePass::readings_of`), and a file with a stored reading is judged by it and not read again, so a visit after one that was put off reads only the files left (`a_read_with_no_answer_defers_the_pack_and_the_next_visit_reads_only_what_is_missing`).
 A reading is stored under the path the provider lists, which is the path the check looks up, on Real-Debrid and on TorBox alike (`a_pack_read_on_one_pass_is_not_read_again_on_the_next`).
 A file in a slot with the wrong sound or without the wanted subtitles deletes and blacklists the pack, and the old copies keep their slots (`a_pack_with_one_russian_file_is_not_taken`).
 A file in a slot whose tracks cannot be parsed, or that holds no track, deletes the pack without blacklisting it (`a_pack_with_one_file_that_cannot_be_parsed_is_deleted_and_not_blacklisted`, `a_pack_with_one_file_with_no_tracks_is_deleted_and_not_blacklisted`).
-Its files never change, so the pack is remembered for the show and season until a restart, as `NOT_SEASON_PACKS` remembers packs consolidation cannot use, and is not staged again (ruling AA).
+Its files never change, so the pack is remembered for the show and season until a restart (`UNREADABLE_PACKS`, ruling AA), and neither consolidation nor a pack's replacement stages it again.
+That memory is kept apart from `NOT_SEASON_PACKS`, which only consolidation reads: a pack consolidation cannot use, for instance one missing an aired episode, may still replace a pack with the wrong sound whole (`a_pack_consolidation_cannot_use_still_replaces_a_pack_with_the_wrong_sound`).
 A pack that passes only as unchecked, because no language is known for the show, is not remembered.
 A read that gives no answer deletes the pack too, and it is tried again on a later visit.
 Files the scan places on no episode are not read, nor in consolidation those of an episode an admin keeps a file of.

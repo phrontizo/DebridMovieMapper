@@ -1788,7 +1788,7 @@ async fn check_title(
 /// The pack passes when every file the swap puts in a slot passes. At the first that does not, it
 /// is deleted. It is blacklisted for a file with the wrong title, the wrong sound or no wanted
 /// subtitles, and not for a file whose tracks cannot be parsed ([`StagedReject::NextCandidate`]
-/// either way); such a pack is remembered for the season instead ([`NOT_SEASON_PACKS`], ruling AA).
+/// either way); such a pack is remembered for the season instead ([`UNREADABLE_PACKS`], ruling AA).
 /// A file in no slot that does not pass costs the pack nothing. A read of any file that gives no
 /// answer defers the pack.
 async fn check_staged_pack(
@@ -1862,7 +1862,7 @@ async fn check_staged_pack(
         // the languages may come.
         let prefs = &app.config.acquisition.prefs;
         if fail == FileFail::Unverifiable && !app.engine.audio_unchecked(prefs, &req) {
-            remember_not_a_season_pack(app, tmdb_id, *season, staged.hash);
+            remember_unreadable_pack(app, tmdb_id, *season, staged.hash);
         }
         return Err(turn_down(app, &staged, MediaKind::Series, tmdb_id, fail).await);
     }
@@ -5273,30 +5273,38 @@ static EPISODE_RANGE_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock
 
 /// Consolidation candidates that staged and turned out unusable as a pack for a season
 /// (multi-season, missing one of its aired episodes, or holding a file that reads below an owned
-/// copy of its episode), and packs of consolidation or of a pack's replacement with a file the swap
-/// would put in a slot whose tracks cannot be parsed ([`check_staged_pack`], ruling AA of the
-/// unread-files plan), as `(tmdb_id, season, lowercased hash)`. A torrent's files never change
+/// copy of its episode), as `(tmdb_id, season, lowercased hash)`. A torrent's files never change
 /// and a season's aired set only grows, so such a candidate is skipped without staging for the rest
 /// of the process's life (staging it again would only repeat the add + poll + delete on every
 /// visit). The owned copies can get worse meanwhile (an episode `observe` reaps, or a user deletes,
 /// fetched again at what is cached), and a pack dropped for a file below the old copy then waits
 /// for a restart: a consolidation is put off, and no copy is lost. In memory only: kept out of the
 /// acquisition blacklist, which would also keep the pack from being acquired for one of its
-/// episodes. Scoped to one `AppState` (by its `engine`; a `Weak` keeps the address from being
-/// reused), so separate states never share entries.
-type NotSeasonPacks = Vec<(
+/// episodes. Only consolidation reads it: a pack it cannot use may still replace a pack whole
+/// (rule 26 of the unread-files design, pack correction). Scoped to one `AppState` (by its
+/// `engine`; a `Weak` keeps the address from being reused), so separate states never share
+/// entries.
+static NOT_SEASON_PACKS: std::sync::Mutex<PackMemo> = std::sync::Mutex::new(Vec::new());
+
+/// Packs with a file a swap would put in a slot whose tracks cannot be parsed
+/// ([`check_staged_pack`], ruling AA of the unread-files plan), as `(tmdb_id, season, lowercased
+/// hash)`. Their files never change, so neither consolidation nor a pack's replacement stages one
+/// again for the season until a restart. In memory only, and scoped as [`NOT_SEASON_PACKS`] is.
+static UNREADABLE_PACKS: std::sync::Mutex<PackMemo> = std::sync::Mutex::new(Vec::new());
+
+/// A memory of packs per `AppState` ([`NOT_SEASON_PACKS`], [`UNREADABLE_PACKS`]).
+type PackMemo = Vec<(
     std::sync::Weak<crate::acquire::AcquisitionEngine>,
     std::collections::HashSet<(u64, u32, String)>,
 )>;
-static NOT_SEASON_PACKS: std::sync::Mutex<NotSeasonPacks> = std::sync::Mutex::new(Vec::new());
 
-/// Run `f` on this `AppState`'s [`NOT_SEASON_PACKS`] entry, dropping the entries of states that are
-/// gone.
-fn with_not_season_packs<R>(
+/// Run `f` on this `AppState`'s entry of `memo`, dropping the entries of states that are gone.
+fn with_pack_memo<R>(
+    memo: &std::sync::Mutex<PackMemo>,
     app: &AppState,
     f: impl FnOnce(&mut std::collections::HashSet<(u64, u32, String)>) -> R,
 ) -> R {
-    let mut memo = NOT_SEASON_PACKS
+    let mut memo = memo
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     memo.retain(|(w, _)| w.strong_count() > 0);
@@ -5316,14 +5324,30 @@ fn with_not_season_packs<R>(
 
 /// Whether `hash` already staged as unusable for `season` ([`NOT_SEASON_PACKS`]).
 fn known_not_a_season_pack(app: &AppState, tmdb_id: u64, season: u32, hash: &str) -> bool {
-    with_not_season_packs(app, |m| {
+    with_pack_memo(&NOT_SEASON_PACKS, app, |m| {
         m.contains(&(tmdb_id, season, hash.to_ascii_lowercase()))
     })
 }
 
 /// Remember that `hash` is unusable as a pack for `season` ([`NOT_SEASON_PACKS`]).
 fn remember_not_a_season_pack(app: &AppState, tmdb_id: u64, season: u32, hash: &str) {
-    with_not_season_packs(app, |m| {
+    with_pack_memo(&NOT_SEASON_PACKS, app, |m| {
+        m.insert((tmdb_id, season, hash.to_ascii_lowercase()));
+    });
+}
+
+/// Whether `hash` was deleted for `season` for a file whose tracks cannot be parsed
+/// ([`UNREADABLE_PACKS`]).
+fn known_unreadable_pack(app: &AppState, tmdb_id: u64, season: u32, hash: &str) -> bool {
+    with_pack_memo(&UNREADABLE_PACKS, app, |m| {
+        m.contains(&(tmdb_id, season, hash.to_ascii_lowercase()))
+    })
+}
+
+/// Remember that `hash` was deleted for `season` for a file whose tracks cannot be parsed
+/// ([`UNREADABLE_PACKS`]).
+fn remember_unreadable_pack(app: &AppState, tmdb_id: u64, season: u32, hash: &str) {
+    with_pack_memo(&UNREADABLE_PACKS, app, |m| {
         m.insert((tmdb_id, season, hash.to_ascii_lowercase()));
     });
 }
@@ -6592,7 +6616,7 @@ async fn replace_pack(
         if app
             .engine
             .upgrade_was_undone(&(MediaType::Show, tmdb_id), &hash)
-            || known_not_a_season_pack(app, tmdb_id, season, &hash)
+            || known_unreadable_pack(app, tmdb_id, season, &hash)
         {
             continue;
         }
@@ -8011,6 +8035,7 @@ async fn consolidate_show_seasons(
             // Nor one dropped before because dedup would have deleted it again (ruling V).
             if blacklist.contains(&hash)
                 || known_not_a_season_pack(app, tmdb_id, season, &r.info_hash)
+                || known_unreadable_pack(app, tmdb_id, season, &r.info_hash)
                 || corrected_away
                     .get(&hash)
                     .is_some_and(|away| refuses_season(away, season))
@@ -14411,6 +14436,12 @@ mod tests {
             readings["hold"][path].searched_at
         }
 
+        /// When a search last found nothing for the file `path` of `hash`.
+        async fn searched_in(&self, hash: &str, path: &str) -> Option<u64> {
+            let readings = self.app.store.all_readings().await;
+            readings.get(hash)?.get(path)?.searched_at
+        }
+
         /// Note that the last search for that file was `ago` seconds ago.
         async fn searched_ago(&self, path: &str, ago: u64) {
             self.app
@@ -15852,28 +15883,83 @@ mod tests {
 
     /// Ruling Z: only the files the swap puts in a slot must pass. A file of the pack the scan
     /// places on an episode with no slot is read and stored, and its Russian sound costs the pack
-    /// nothing: the pack is taken and nothing is blacklisted.
+    /// nothing: the pack is taken and nothing is blacklisted. The scan then gives that file the
+    /// slot of the episode it alone holds, and the next day changes nothing. Its one cost is a
+    /// search for that file the next day, beside the daily search for the first episode that a
+    /// pack whose third file is in English has too.
     #[tokio::test]
     async fn a_good_pack_with_a_russian_file_outside_its_slots_is_taken() {
-        let pair = [E1, E2];
-        let offers = vec![pack_offer(
-            "hpack",
-            "1080p.WEB-DL",
-            &[
-                (E1, Some(english())),
-                (E2, Some(english())),
-                (E3, Some(russian())),
-            ],
-        )];
-        let shelf = Shelf::with_slots(vec![russian_pack(&pair, q1080_web())], offers).await;
-        shelf.visit_the_show().await;
-        assert_eq!(shelf.added(), ["hpack"]);
-        assert_eq!(shelf.holds().await, ["hpack"]);
-        assert!(!shelf.blacklisted("hpack").await);
-        let readings = shelf.app.store.all_readings().await;
-        let third = "S.S01.1080p.WEB-DL/S.S01E03.1080p.WEB-DL.mkv";
-        let stored = readings.get("hpack").and_then(|files| files.get(third));
-        assert_eq!(stored.map(|r| r.tracks.clone()), Some(russian().tracks));
+        for third_sound in [russian(), english()] {
+            let in_russian = third_sound == russian();
+            let case = format!("third file in Russian: {in_russian}");
+            let pair = [E1, E2];
+            let offers = vec![pack_offer(
+                "hpack",
+                "1080p.WEB-DL",
+                &[
+                    (E1, Some(english())),
+                    (E2, Some(english())),
+                    (E3, Some(third_sound.clone())),
+                ],
+            )];
+            let shelf = Shelf::with_slots(vec![russian_pack(&pair, q1080_web())], offers).await;
+            shelf.visit_the_show().await;
+            assert_eq!(shelf.added(), ["hpack"], "{case}");
+            assert_eq!(shelf.holds().await, ["hpack"], "{case}");
+            assert!(!shelf.blacklisted("hpack").await, "{case}");
+            let third = "S.S01.1080p.WEB-DL/S.S01E03.1080p.WEB-DL.mkv";
+            let readings = shelf.app.store.all_readings().await;
+            let stored = readings.get("hpack").and_then(|files| files.get(third));
+            let stored = stored.map(|r| r.tracks.clone());
+            assert_eq!(stored, Some(third_sound.tracks), "{case}");
+            shelf.scan().await;
+            shelf.asked();
+            the_next_day_changes_nothing(&shelf, &season(3), &case).await;
+            let mut asked = vec![episode_wanted(E1)];
+            if in_russian {
+                asked.insert(0, episode_wanted(E3));
+            }
+            assert_eq!(shelf.asked(), asked, "{case}");
+            let noted = shelf.searched_in("hpack", third).await.is_some();
+            assert_eq!(noted, in_russian, "{case}");
+        }
+    }
+
+    /// Ruling AA keeps its own memory. A season held as a pack in Russian of its first ten
+    /// episodes, and a single in English of the eleventh. Rule 26 searched for the pack a few days
+    /// ago, so on the first day consolidation stages the pack in English of the ten, finds the
+    /// eleventh missing and drops it for consolidation. Once the week is out, rule 26 still takes
+    /// it in place of the pack in Russian.
+    #[tokio::test]
+    async fn a_pack_consolidation_cannot_use_still_replaces_a_pack_with_the_wrong_sound() {
+        let ten = season(10);
+        let eleven = season(11);
+        let offers = vec![pack_offer("hpack", "1080p.WEB-DL", &in_english_pack(&ten))];
+        let copies = vec![
+            russian_pack(&ten, q1080_web()),
+            single("h11", (1, 11), q720_web(), english()),
+        ];
+        let shelf = Shelf::with_slots(copies, offers).await;
+        shelf.airs(&eleven);
+        for &episode in &ten {
+            shelf
+                .searched_ago(&Shelf::old_path(episode), 3 * 86_400)
+                .await;
+        }
+        shelf.day().await;
+        assert_eq!(shelf.added(), ["hpack"], "consolidation stages it");
+        assert_eq!(shelf.holds().await, ["h11", "hold"]);
+        for &episode in &ten {
+            shelf
+                .searched_ago(&Shelf::old_path(episode), 8 * 86_400)
+                .await;
+        }
+        shelf.day().await;
+        assert_eq!(shelf.added(), ["hpack", "hpack"], "rule 26 takes it");
+        let (holds, slots) = left_of(&shelf, &eleven).await;
+        assert_eq!(holds, ["h11", "hpack"]);
+        assert!(slots[..10].iter().all(|slot| slot == "hpack"), "{slots:?}");
+        assert_eq!(slots[10], "h11");
     }
 
     /// A pack serves its second episode in Russian, and a single in English takes its place. A
