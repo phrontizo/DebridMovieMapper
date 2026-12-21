@@ -58,6 +58,9 @@ struct Tried {
     /// How many of the last reads in a row found nothing to parse. A try with no answer sets it
     /// back to 0.
     unparsed: u32,
+    /// How many were answered with busy. A 429 can be about this file alone, and it ends the run,
+    /// so the file goes behind those not asked yet.
+    busy: u32,
 }
 
 impl Tries {
@@ -65,26 +68,37 @@ impl Tries {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// How the file's tries went, for the order and the waits. A file whose last read found nothing
-    /// to parse did answer, so it counts as not tried: it keeps its place and is read again in the
-    /// next run. Its tries with no answer count again after another of them.
+    /// How the file's tries went.
     fn of(&self, hash: &str, path: &str) -> Tried {
         self.all()
             .get(&(hash.to_string(), path.to_string()))
-            .filter(|tried| tried.unparsed == 0)
             .copied()
             .unwrap_or_default()
     }
 
-    /// How many tries of the file gave no answer ([`Self::of`]).
+    /// How many tries of the file gave no answer, for the order and the waits. It is 0 for a file
+    /// whose last read found nothing to parse, which did answer: those tries neither move it back
+    /// nor make it wait. They count again after another try with no answer.
     fn count(&self, hash: &str, path: &str) -> u32 {
-        self.of(hash, path).no_answer
+        let tried = self.of(hash, path);
+        if tried.unparsed > 0 {
+            0
+        } else {
+            tried.no_answer
+        }
     }
 
-    /// Whether the file is waiting out the day after its last try.
+    /// The file's place in the order, the lowest first: its tries with no answer ([`Self::count`])
+    /// and its busy answers.
+    fn place(&self, hash: &str, path: &str) -> u32 {
+        self.count(hash, path)
+            .saturating_add(self.of(hash, path).busy)
+    }
+
+    /// Whether the file is waiting out the day after its last try with no answer.
     fn waits(&self, hash: &str, path: &str, now: u64) -> bool {
-        let tried = self.of(hash, path);
-        tried.no_answer >= TRIES_BEFORE_A_WAIT && now.saturating_sub(tried.at) < WAIT_SECS
+        self.count(hash, path) >= TRIES_BEFORE_A_WAIT
+            && now.saturating_sub(self.of(hash, path).at) < WAIT_SECS
     }
 
     /// Count a try at `now` that gave no answer.
@@ -95,6 +109,7 @@ impl Tries {
             no_answer: tried.no_answer.saturating_add(1),
             at: now,
             unparsed: 0,
+            busy: tried.busy,
         };
     }
 
@@ -104,6 +119,14 @@ impl Tries {
         let tried = all.entry((hash.to_string(), path.to_string())).or_default();
         tried.unparsed = tried.unparsed.saturating_add(1);
         tried.unparsed
+    }
+
+    /// Count a busy answer, which moves the file back in the order ([`Self::place`]) and does
+    /// nothing else.
+    fn note_busy(&self, hash: &str, path: &str) {
+        let mut all = self.all();
+        let tried = all.entry((hash.to_string(), path.to_string())).or_default();
+        tried.busy = tried.busy.saturating_add(1);
     }
 
     /// Forget the file, which was read.
@@ -164,8 +187,8 @@ pub(crate) fn due_files(
 /// What the records alone say is to be read: the lowercased hash, the path and the title of each
 /// file the job reads ([`files_to_read`]) that has no reading, unless its title is leaving, its
 /// release's corrections cannot be read, or it waits for its next try. A file with fewer tries that
-/// gave no answer comes first, then those of the torrents added by hand, then those of the torrent
-/// that came to the library last.
+/// gave no answer or a busy one comes first ([`Tries::place`]), then those of the torrents added by
+/// hand, then those of the torrent that came to the library last.
 fn unread<'a>(
     records: &'a [(String, TorrentRecord)],
     readings: &Readings,
@@ -192,7 +215,7 @@ fn unread<'a>(
                 continue;
             }
             let order = (
-                tries.count(&hash, &file.path),
+                tries.place(&hash, &file.path),
                 record.origin == Origin::Fetched,
                 Reverse(record.in_library_since()),
             );
@@ -211,10 +234,10 @@ fn unread<'a>(
 /// is set, when the records, the lists or the corrections cannot be read, or on a suspect empty
 /// listing. It lists the account only when the records say a file is to be read. A file that gives
 /// no answer is asked for once a run and noted in `tries`. Three of them in a row end the run, and
-/// so does a service or a CDN that throttles, of which nothing is noted. A file that cannot be
-/// parsed is stored with no tracks once three runs in a row found that. The files are read by the
-/// probe and not through WebDAV, so they never count as playback (`AppState::read_activity`), and
-/// the run waits for no idle library: it deletes nothing.
+/// so does a service or a CDN that throttles, which only moves the file it was asked for behind
+/// those not asked yet. A file that cannot be parsed is stored with no tracks once three runs in a
+/// row found that. The files are read by the probe and not through WebDAV, so they never count as
+/// playback (`AppState::read_activity`), and the run waits for no idle library: it deletes nothing.
 pub async fn run_once(app: &AppState, tries: &Tries) -> usize {
     run_once_with(app, tries, |tmdb_id, media_type| {
         app.tmdb_client.details(tmdb_id, media_type)
@@ -388,6 +411,7 @@ where
                 }
             }
             TrackRead::Busy => {
+                tries.note_busy(&file.hash, &file.path);
                 debug!("languages: the debrid service is busy; the run ends here");
                 break;
             }
@@ -802,6 +826,35 @@ mod tests {
         assert_eq!(tries.note_unparsed("aa", "Film.1.mkv"), 1);
     }
 
+    /// Ruling Q. Any number of busy answers puts a file behind those not asked yet, and it waits no
+    /// day for them. They are none of the three tries before a wait, and neither count towards nor
+    /// break the three reads that found nothing to parse. The file's reading clears them.
+    #[test]
+    fn a_busy_answer_moves_a_file_back_and_counts_for_nothing_else() {
+        let given = Given::of(vec![("aa", by_hand(1)), ("bb", by_hand(2))]);
+        let tries = &given.tries;
+        for _ in 0..4 {
+            tries.note_busy("aa", "Film.1.mkv");
+            assert_eq!(given.due(), ["Film.2.mkv", "Film.1.mkv"]);
+        }
+
+        assert_eq!(tries.note_unparsed("aa", "Film.1.mkv"), 1);
+        tries.note_busy("aa", "Film.1.mkv");
+        assert_eq!(given.due(), ["Film.2.mkv", "Film.1.mkv"]);
+        assert_eq!(tries.note_unparsed("aa", "Film.1.mkv"), 2);
+
+        for _ in 0..2 {
+            tries.note("aa", "Film.1.mkv", NOW);
+        }
+        tries.note_busy("aa", "Film.1.mkv");
+        assert_eq!(given.due(), ["Film.2.mkv", "Film.1.mkv"]);
+        tries.note("aa", "Film.1.mkv", NOW);
+        assert_eq!(given.due(), ["Film.2.mkv"]);
+
+        tries.forget("aa", "Film.1.mkv");
+        assert_eq!(given.due(), ["Film.1.mkv", "Film.2.mkv"]);
+    }
+
     /// Rule 2.
     #[test]
     fn a_file_a_correction_places_becomes_due() {
@@ -1113,6 +1166,33 @@ mod tests {
         assert_eq!(provider.invalidate_calls.load(Ordering::SeqCst), 0);
     }
 
+    /// Ruling Q: a 429 can be about one file, such as a limit on an address somebody is playing. It
+    /// ends the run, and the next run asks for the others first, whether the CDN or the debrid
+    /// service gave it.
+    #[tokio::test]
+    async fn a_file_that_is_always_busy_does_not_keep_the_others_unread() {
+        for by_the_cdn in [true, false] {
+            let reader = Arc::new(Reader::default());
+            if by_the_cdn {
+                reader.fail("Film.1.mkv", Some(ProbeError::Busy));
+            }
+            let throttle = |p: &mut MockProvider| {
+                if !by_the_cdn {
+                    p.resolve_status = HashMap::from([("t-h001".into(), 429)]);
+                }
+            };
+            let (app, provider) = app_with(films(1..=3), throttle, reader.clone()).await;
+            let tries = Tries::default();
+            assert_eq!(run_once(&app, &tries).await, 0, "by the CDN: {by_the_cdn}");
+            assert_eq!(run_once(&app, &tries).await, 2, "by the CDN: {by_the_cdn}");
+            assert_eq!(
+                *provider.resolve_calls.lock().unwrap(),
+                ["t-h001", "t-h002", "t-h003", "t-h001"],
+                "by the CDN: {by_the_cdn}"
+            );
+        }
+    }
+
     /// Ruling O: one failed request can make a good file look like one with no tracks, so that is
     /// stored only when three runs in a row found it. The file keeps its place in the order
     /// meanwhile, and is read once in each of the three.
@@ -1214,7 +1294,7 @@ mod tests {
         assert_eq!(
             tries.count("h002", "Film.2.mkv"),
             0,
-            "a busy service says nothing about the file"
+            "a busy answer is no try with no answer"
         );
     }
 

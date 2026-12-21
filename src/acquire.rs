@@ -942,7 +942,7 @@ pub(crate) enum TrackRead {
     /// Nothing about the file: its address did not resolve, the read was cut short, or what was
     /// read could not be stored.
     NoAnswer,
-    /// The debrid service or its CDN is throttling, so the next file would fare no better.
+    /// The debrid service or its CDN is throttling: the account as a whole, or this file alone.
     Busy,
 }
 
