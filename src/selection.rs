@@ -97,6 +97,8 @@ pub(crate) struct DecidedTables {
     /// The day after a language setting changed is still running, in which no slot moves and no
     /// copy is removed (rule 14 of the unread-files design).
     pub settling: bool,
+    /// When a language setting last changed ([`Store::languages_changed_at`]).
+    pub languages_changed_at: Option<u64>,
 }
 
 impl DecidedTables {
@@ -136,7 +138,8 @@ impl DecidedTables {
         let turned_away = store.try_turned_away().await?;
         let mut picks = store.try_live_slot_picks().await?;
         let keeps = store.try_all_keeps().await?;
-        let settling = crate::languages::settling(store.languages_changed_at().await?, now);
+        let languages_changed_at = store.languages_changed_at().await?;
+        let settling = crate::languages::settling(languages_changed_at, now);
         let judged = Judged::of(records, &store.try_all_readings().await?, &keeps, prefs);
         // A pick does not hold a slot whose file has the wrong sound (rule 22 of the unread-files
         // design), so no reader of the marks sees its mark. In the day after a language setting
@@ -158,6 +161,7 @@ impl DecidedTables {
             open_picks: HashSet::new(),
             judged,
             settling,
+            languages_changed_at,
         })
     }
 

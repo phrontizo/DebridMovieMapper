@@ -219,6 +219,8 @@ struct JudgedFile {
     standing: Standing,
     /// `standing` comes from its tracks.
     read: bool,
+    /// When a search for a replacement last found nothing ([`Reading::searched_at`]).
+    searched_at: Option<u64>,
     /// An admin keeps the file, for every slot but these.
     kept_but_for: Option<Vec<String>>,
 }
@@ -240,8 +242,8 @@ struct Stored<'a> {
 
 impl Stored<'_> {
     /// What was read from the file. `None` too for a reading that does not decode.
-    fn tracks(&self, path: &str) -> Option<&[Track]> {
-        Some(&self.readings?.get(path)?.as_ref()?.tracks)
+    fn reading(&self, path: &str) -> Option<&Reading> {
+        self.readings?.get(path)?.as_ref()
     }
 
     /// The slots the decision to keep the file has ended for, or `None` when nobody keeps it. A row
@@ -259,10 +261,11 @@ impl Stored<'_> {
         unread: Standing,
         judge: impl Fn(&[Track]) -> Standing,
     ) -> JudgedFile {
-        let read = self.tracks(path).map(judge);
+        let reading = self.reading(path);
         JudgedFile {
-            standing: read.unwrap_or(unread),
-            read: read.is_some(),
+            standing: reading.map_or(unread, |r| judge(&r.tracks)),
+            read: reading.is_some(),
+            searched_at: reading.and_then(|r| r.searched_at),
             kept_but_for: self.kept_but_for(path),
         }
     }
@@ -309,7 +312,7 @@ fn requests_by_title(records: &[(String, TorrentRecord)]) -> HashMap<TitleId, Ac
 }
 
 /// The slots of the film or the episodes a file is placed on.
-fn slots_of(placement: &Placement) -> Vec<String> {
+pub(crate) fn slots_of(placement: &Placement) -> Vec<String> {
     match placement {
         Placement::Film { tmdb_id } => vec![movie_slot(*tmdb_id)],
         Placement::Episodes { tmdb_id, episodes } => episodes
@@ -404,6 +407,12 @@ impl Judged {
             .collect()
     }
 
+    /// When a search for a replacement of the file last found nothing it could take.
+    pub(crate) fn searched_at(&self, hash: &str, path: &str) -> Option<u64> {
+        let torrent = self.torrents.get(&hash.to_ascii_lowercase())?;
+        torrent.files.get(path)?.searched_at
+    }
+
     /// Whether the tracks of the file state a wanted language, so it is no dub whatever its name
     /// says.
     pub(crate) fn states_the_language(&self, hash: &str, path: &str) -> bool {
@@ -460,14 +469,21 @@ impl Judged {
     }
 }
 
-/// What a file with these tracks counts as on the title `req` names ([`judge`]). Under the sound
+/// Whether the wanted sound of the title `req` names is not known for certain: under the sound
 /// setting `original`, a title whose spoken languages were never fetched may be in one DMM does not
-/// know of, so a file whose sound fails is unchecked.
+/// know of.
+pub(crate) fn sound_not_known(prefs: &QualityPrefs, req: &AcquireRequest) -> bool {
+    prefs.audio == AudioReq::Original && req.spoken_languages.is_none()
+}
+
+/// What a file with these tracks counts as on the title `req` names ([`judge`]). While the wanted
+/// sound is not known for certain ([`sound_not_known`]), a file whose sound fails is unchecked.
 fn judge_as(tracks: &[Track], req: &AcquireRequest, prefs: &QualityPrefs) -> Standing {
     let unknown = audio_unchecked(prefs, req);
-    let half_known = prefs.audio == AudioReq::Original && req.spoken_languages.is_none();
     match judge(tracks, &lang_req(prefs, req), unknown) {
-        Standing::WrongSound | Standing::Unchecked(Why::AssumedSound) if half_known => {
+        Standing::WrongSound | Standing::Unchecked(Why::AssumedSound)
+            if sound_not_known(prefs, req) =>
+        {
             Standing::Unchecked(Why::LanguageUnknown)
         }
         standing => standing,
