@@ -70,7 +70,8 @@ The first line that applies decides:
 ## Waits
 
 `settling` is true for `SETTLE_SECS` (a day) after a language setting changed (rule 14).
-`same_languages` says whether two sets of preferences want the same languages, comparing codes as `probe::lang_eq` does, and a save for which it says no stores the time of the change (`app_state.md`).
+`same_languages` says whether two sets of preferences want the same languages, and a save for which it says no stores the time of the change (`app_state.md`).
+It compares the codes `probe::to_iso639_2` gives, so `en` and `eng` are one language while `zh` and `yue` are two, since a file that passes for `zh` can fail for `yue` (`a_change_of_the_code_is_a_change_of_language`).
 `search_due` says whether a file with the wrong sound is searched for again (rule 30): at once when it never was, `SEARCH_AGAIN_SECS` (a week) after a search that found nothing, or as soon as the day after a change is over.
 A change counts only when its day was still running at the last search, or began after it: a later search already used the new setting.
 

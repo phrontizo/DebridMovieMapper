@@ -1871,15 +1871,17 @@ impl AcquisitionEngine {
         // it otherwise for a move's.
         if let Some(info) = &adding.info {
             record.name_files_as_listed(info);
-            // The readings and the kept files are named with them, before the record is written: a
-            // crash between the two leaves them under the names the next add gives.
+            // The kept files and the readings are named with them, before the record is written: a
+            // crash between the two leaves them under the names the next add gives. When it fails,
+            // it is done before the record's files are read (`tasks::place_listed`), or by
+            // `observe` for a move's.
             if let Err(e) = self
                 .store
                 .name_languages_as_listed(hash.to_string(), info.clone())
                 .await
             {
                 warn!(
-                    "acquire: tmdb {} — the readings and kept files of {} could not be named as the debrid service lists them ({e})",
+                    "acquire: tmdb {} — the kept files of {} could not be named as the debrid service lists them ({e})",
                     req.tmdb_id,
                     short_hash(hash)
                 );
@@ -2961,8 +2963,9 @@ impl AcquisitionEngine {
                     }
                 }
             }
-            // The readings and the kept files are named so too, whether the record needed it or
-            // not: the add may have named the record's files and failed at these.
+            // The kept files and the readings are named so too, whether the record needed it or
+            // not: the add may have named the record's files and failed at these. Only the kept
+            // files hold the torrent back: settled, it could lose the decision to keep one.
             if brought_by_a_move {
                 if let Err(e) = self
                     .store
@@ -2970,7 +2973,7 @@ impl AcquisitionEngine {
                     .await
                 {
                     warn!(
-                        "observe: hash {}: its readings and kept files could not be named as the new account lists them ({e}); trying again next tick",
+                        "observe: hash {}: its kept files could not be named as the new account lists them ({e}); trying again next tick",
                         short_hash(hash)
                     );
                     continue;
@@ -13662,12 +13665,13 @@ mod tests {
         .unwrap();
         waiting_in_a_move(&st, "hset").await;
         let provider = provider_of_the_set("downloaded");
-        let observed = |st: &Store| {
+        let first_tick = Arc::new(RecordingProber::default());
+        let observed = |st: &Store, prober: Arc<RecordingProber>| {
             let eng = engine(
                 provider.clone(),
                 Arc::new(MockScraper::default()),
                 Arc::new(OkValidator(true)),
-                Arc::new(RecordingProber::default()),
+                prober,
                 st.clone(),
             );
             let torrents = provider.torrents.clone();
@@ -13676,16 +13680,22 @@ mod tests {
         let per_commit = crate::store::fail_writes::syncs_per_commit(&st, &switch).await;
         switch.arm_after(0, per_commit);
 
-        observed(&st).await;
+        observed(&st, first_tick.clone()).await;
 
         switch.disarm();
+        assert!(
+            first_tick.urls.lock().unwrap().is_empty(),
+            "nothing is checked in the tick whose renaming failed"
+        );
         let reopened = switch.reopen();
         assert_eq!(
             reopened.get_torrent("hset".into()).await.map(|r| r.status),
             Some(OwnedStatus::Pending)
         );
 
-        observed(&reopened).await;
+        // Rule 11: readings that cannot be read hold no torrent back.
+        reopened.make_json_table_unreadable("file_languages");
+        observed(&reopened, Arc::default()).await;
 
         assert_eq!(
             reopened.get_torrent("hset".into()).await.map(|r| r.status),

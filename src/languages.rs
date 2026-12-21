@@ -150,15 +150,17 @@ pub const SETTLE_SECS: u64 = 86_400;
 pub const SEARCH_AGAIN_SECS: u64 = 7 * 86_400;
 
 /// Whether two sets of preferences want the same sound and subtitle languages, however each code is
-/// written: `en` and `eng` are one language. A save that changes them starts the day of
+/// written: `en` and `eng` are one language. `zh` and `yue` are two, though `lang_eq` matches them:
+/// a file can pass for the one and fail for the other. A save that changes them starts the day of
 /// [`settling`].
 pub fn same_languages(a: &QualityPrefs, b: &QualityPrefs) -> bool {
+    let same = |a: &str, b: &str| to_iso639_2(a) == to_iso639_2(b);
     let sound = match (&a.audio, &b.audio) {
-        (AudioReq::Lang(a), AudioReq::Lang(b)) => lang_eq(a, b),
+        (AudioReq::Lang(a), AudioReq::Lang(b)) => same(a, b),
         (a, b) => a == b,
     };
     let subtitles = match (&a.subtitle, &b.subtitle) {
-        (SubReq::Lang(a), SubReq::Lang(b)) => lang_eq(a, b),
+        (SubReq::Lang(a), SubReq::Lang(b)) => same(a, b),
         (a, b) => a == b,
     };
     sound && subtitles
@@ -378,6 +380,36 @@ mod tests {
                     assert_eq!(may_replace(new, old), answer, "{new:?} for {old:?}");
                 }
             }
+        }
+    }
+
+    /// Two spellings of one code are one language. Any other change is a change, also one between a
+    /// macrolanguage and its member, after which a file that passed can fail.
+    #[test]
+    fn a_change_of_the_code_is_a_change_of_language() {
+        let wanting = |sound: &str, subtitles: &str| QualityPrefs {
+            audio: AudioReq::Lang(sound.into()),
+            subtitle: SubReq::Lang(subtitles.into()),
+            ..crate::config::AcquisitionConfig::default().prefs
+        };
+        for (old, new, same) in [
+            ("en", "eng", true),
+            ("fra", "fre", true),
+            ("zh", "yue", false),
+            ("no", "nob", false),
+            ("en", "fr", false),
+        ] {
+            let before = wanting(old, old);
+            assert_eq!(
+                same_languages(&before, &wanting(new, old)),
+                same,
+                "{old} to {new}"
+            );
+            assert_eq!(
+                same_languages(&before, &wanting(old, new)),
+                same,
+                "{old} to {new}"
+            );
         }
     }
 

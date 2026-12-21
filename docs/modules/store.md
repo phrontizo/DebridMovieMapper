@@ -240,10 +240,13 @@ A table that cannot be read is logged and gives no readings (rule 11 of the unre
 `try_all_keeps` reads the table by hash, then path, and gives `None` for a row that does not decode, whose file still counts as kept (`a_kept_row_that_does_not_decode_still_keeps_its_file`).
 `stop_keeping` deletes such a row, and `end_keep_for` fails on it.
 A table that cannot be read fails `try_all_keeps`, and nothing may then be replaced or deleted for its languages (rule 36).
-`name_languages_as_listed(hash, info)` names a release's files in both tables as a debrid account's listing names them, in one transaction, matching each by its path, else by its name and size (`torrents::pair_with_listing`).
+`name_languages_as_listed(hash, info)` names a release's files in both tables as a debrid account's listing names them, matching each by its path, else by its name and size (`torrents::pair_with_listing`).
 It needs no record of the release (`a_move_renames_readings_and_kept_files_by_name_and_size`).
+When rows at two paths name one listed file, the one with the newer `at` stays, at the listed path, and the other is deleted (`the_edges_of_a_renaming`).
 A row whose file is not in the listing stays as it is, and so does a row that does not decode, which has no size to match by.
-With nothing to rename it opens no write transaction.
+Each table is renamed in a transaction of its own, `kept_files` first, and with nothing to rename neither opens one to write.
+A `kept_files` table that cannot be read or written fails the call and leaves both tables as they were (`a_renaming_that_fails_leaves_both_tables_as_they_were`).
+A `file_languages` table that cannot be is logged and passed over (rule 11, `only_a_decision_to_keep_that_cannot_be_renamed_fails_the_renaming`).
 `blacklist_entries_for(kind, tmdb_id)` reads one title's blacklist as `blacklisted_hashes_for` does, giving each hash its reason as the blacklist stores it and its `at`.
 `blacklist_remove(kind, tmdb_id, hash)` removes that title's entry for the hash and leaves the hash's entries for other titles.
 Three more tables hold watch state, title details and fetch misses, created by `ensure_schema` with no migration step.

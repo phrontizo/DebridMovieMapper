@@ -269,57 +269,122 @@ fn rows_of_release(
     Ok(rows)
 }
 
-/// The rows of the release `hash` in `table`, a table keyed by [`file_key`], that `info` lists
-/// under another path, each as `(old path, new path, value)`. A row's file is found by its name and
-/// the size `bytes` reads from its value (`torrents::pair_with_listing`); one whose value does not
-/// decode has no size to go by, and stays where it is.
+/// A row of a table keyed by [`file_key`] that names one file of a release, as a renaming reads it.
+struct FileRow {
+    path: String,
+    value: Vec<u8>,
+    /// The file's size, and when the row was written, from `value`.
+    bytes: u64,
+    at: u64,
+}
+
+/// The rows that name one listed file, of which one or more is not at the path it is listed at.
+struct Renamed {
+    /// Where the rows are now.
+    from: Vec<String>,
+    /// Where the file is listed.
+    to: String,
+    /// The value of the newest of the rows, the one that stays.
+    value: Vec<u8>,
+}
+
+/// The rows of the release `hash` in `table`, a table keyed by [`file_key`], to rename so that each
+/// is at the path `info` lists its file at. A row's file is found by its path, else by its name and
+/// size (`torrents::pair_with_listing`). When every listed file of a row's name and size has a row
+/// already, the row is another one of the closest of them, and the newest of a file's rows stays,
+/// the one at the listed path or closest to it when they are as new. `size_and_time` reads a row's
+/// size and time from its value; a row whose value does not decode has none, and stays where it is.
 fn listed_elsewhere<T: serde::de::DeserializeOwned>(
     table: &impl ReadableTable<&'static str, &'static [u8]>,
     hash: &str,
     info: &TorrentInfo,
-    bytes: impl Fn(&T) -> u64,
-) -> Result<Vec<(String, String, Vec<u8>)>, AppError> {
-    let mut rows = rows_of_release(table, hash)?;
-    let mut sizes = Vec::new();
-    rows.retain(|(_, value)| {
-        let size = serde_json::from_slice::<T>(value).ok().map(|v| bytes(&v));
-        sizes.extend(size);
-        size.is_some()
-    });
-    let files: Vec<(&str, u64)> = rows
-        .iter()
-        .map(|(path, _)| path.as_str())
-        .zip(sizes)
-        .collect();
-    let listed_at = crate::torrents::pair_with_listing(info, &files);
-    Ok(rows
+    size_and_time: impl Fn(&T) -> (u64, u64),
+) -> Result<Vec<Renamed>, AppError> {
+    let mut unpaired: Vec<FileRow> = rows_of_release(table, hash)?
         .into_iter()
-        .zip(listed_at)
-        .filter_map(|((path, value), at)| {
-            let listed = &info.files[at?].path;
-            (*listed != path).then(|| (path, listed.clone(), value))
+        .filter_map(|(path, value)| {
+            let (bytes, at) = size_and_time(&serde_json::from_slice::<T>(&value).ok()?);
+            Some(FileRow {
+                path,
+                value,
+                bytes,
+                at,
+            })
+        })
+        .collect();
+    // The rows of each listed file, by its index in the listing, the closest first. Each round
+    // gives a listed file one more row at most.
+    let mut rows_of: HashMap<usize, Vec<FileRow>> = HashMap::new();
+    loop {
+        let files: Vec<(&str, u64)> = unpaired
+            .iter()
+            .map(|row| (row.path.as_str(), row.bytes))
+            .collect();
+        let listed_at = crate::torrents::pair_with_listing(info, &files);
+        if listed_at.iter().all(Option::is_none) {
+            break;
+        }
+        let mut left = Vec::new();
+        for (row, at) in unpaired.into_iter().zip(listed_at) {
+            match at {
+                Some(i) => rows_of.entry(i).or_default().push(row),
+                None => left.push(row),
+            }
+        }
+        unpaired = left;
+    }
+    Ok(rows_of
+        .into_iter()
+        .filter_map(|(i, rows)| {
+            let to = info.files[i].path.clone();
+            if rows.iter().all(|row| row.path == to) {
+                return None;
+            }
+            let from = rows.iter().map(|row| row.path.clone()).collect();
+            let newest = rows
+                .into_iter()
+                .reduce(|kept, row| if row.at > kept.at { row } else { kept })?;
+            Some(Renamed {
+                from,
+                to,
+                value: newest.value,
+            })
         })
         .collect())
 }
 
-/// Move the rows `moved` ([`listed_elsewhere`]) of the release `hash` in `def` to their new paths,
-/// in `txn`.
-fn move_file_rows(
-    txn: &redb::WriteTransaction,
+/// Rename the rows of the release `hash` in `def` as [`listed_elsewhere`] gives them, in one
+/// transaction. With nothing to rename it opens no write transaction.
+fn name_rows_as_listed<T: serde::de::DeserializeOwned>(
+    db: &Database,
     def: BytesTable,
     hash: &str,
-    moved: &[(String, String, Vec<u8>)],
+    info: &TorrentInfo,
+    size_and_time: impl Fn(&T) -> (u64, u64),
 ) -> Result<(), AppError> {
-    let mut table = txn.open_table(def).map_err(db_err)?;
-    for (old, _, _) in moved {
-        table.remove(file_key(hash, old).as_str()).map_err(db_err)?;
+    {
+        let txn = db.begin_read().map_err(db_err)?;
+        let table = txn.open_table(def).map_err(db_err)?;
+        if listed_elsewhere(&table, hash, info, &size_and_time)?.is_empty() {
+            return Ok(());
+        }
     }
-    for (_, new, value) in moved {
-        table
-            .insert(file_key(hash, new).as_str(), value.as_slice())
-            .map_err(db_err)?;
+    let txn = db.begin_write().map_err(db_err)?;
+    {
+        let mut table = txn.open_table(def).map_err(db_err)?;
+        let renamed = listed_elsewhere(&table, hash, info, &size_and_time)?;
+        for path in renamed.iter().flat_map(|r| &r.from) {
+            table
+                .remove(file_key(hash, path).as_str())
+                .map_err(db_err)?;
+        }
+        for r in &renamed {
+            table
+                .insert(file_key(hash, &r.to).as_str(), r.value.as_slice())
+                .map_err(db_err)?;
+        }
     }
-    Ok(())
+    txn.commit().map_err(db_err)
 }
 
 /// Whether the stored request `stored` is the pick `expected`: the same release, picked at the
@@ -3121,8 +3186,8 @@ impl Store {
     /// changed record is re-serialised and written back, and the result is `Ok(Some(changed))`. A
     /// record that won't deserialise or re-serialise is an `Err` (`AppError::Task`, prefixed with
     /// `ctx`), never a phantom `Ok`: the transaction is dropped without committing, so the caller
-    /// learns the change did not land. Every table it updates is keyed by hash, and the error names
-    /// the release by its first eight characters.
+    /// learns the change did not land. Every table it updates has keys that are a hash or begin with
+    /// one ([`file_key`]), and the error names the release by its first eight characters.
     fn update_json<T: serde::Serialize + serde::de::DeserializeOwned>(
         db: &Database,
         def: BytesTable,
@@ -7848,11 +7913,16 @@ impl Store {
         Self::flatten_join_app(result)
     }
 
-    /// Name the files of the release `hash` in `file_languages` and `kept_files` as `info`, the
-    /// debrid account's listing of it, lists them, in one transaction, whether the release has a
-    /// record or not: another debrid service lists the same files under other paths (rules 9 and 36
-    /// of the unread-files design). A row whose file the listing does not hold stays as it is, and
-    /// so does one that does not decode. With nothing to rename it writes nothing.
+    /// Name the files of the release `hash` in `kept_files` and `file_languages` as `info`, the
+    /// debrid account's listing of it, lists them, whether the release has a record or not: another
+    /// debrid service lists the same files under other paths (rules 9 and 36 of the unread-files
+    /// design). Of two rows that name one file the newer stays. A row whose file the listing does
+    /// not hold stays as it is, and so does one that does not decode. With nothing to rename it
+    /// writes nothing.
+    ///
+    /// Each table is renamed in a transaction of its own, `kept_files` first, and only that one can
+    /// fail the call: readings that cannot be renamed are logged and passed over, and their files
+    /// count as unread (rule 11).
     pub async fn name_languages_as_listed(
         &self,
         hash: String,
@@ -7860,30 +7930,16 @@ impl Store {
     ) -> Result<(), AppError> {
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<(), AppError> {
-            let read = |r: &Reading| r.bytes;
-            let kept = |k: &Keep| k.bytes;
-            {
-                let txn = db.begin_read().map_err(db_err)?;
-                let readings = txn.open_table(FILE_LANGUAGES_TABLE).map_err(db_err)?;
-                let keeps = txn.open_table(KEPT_FILES_TABLE).map_err(db_err)?;
-                if listed_elsewhere(&readings, &hash, &info, read)?.is_empty()
-                    && listed_elsewhere(&keeps, &hash, &info, kept)?.is_empty()
-                {
-                    return Ok(());
-                }
+            let kept = |k: &Keep| (k.bytes, k.at);
+            name_rows_as_listed(&db, KEPT_FILES_TABLE, &hash, &info, kept)?;
+            let read = |r: &Reading| (r.bytes, r.at);
+            if let Err(e) = name_rows_as_listed(&db, FILE_LANGUAGES_TABLE, &hash, &info, read) {
+                error!(
+                    "the readings of {} could not be named as the debrid service lists its files ({e}); those files count as unread",
+                    short_hash(&hash)
+                );
             }
-            let txn = db.begin_write().map_err(db_err)?;
-            let readings = {
-                let table = txn.open_table(FILE_LANGUAGES_TABLE).map_err(db_err)?;
-                listed_elsewhere(&table, &hash, &info, read)?
-            };
-            move_file_rows(&txn, FILE_LANGUAGES_TABLE, &hash, &readings)?;
-            let keeps = {
-                let table = txn.open_table(KEPT_FILES_TABLE).map_err(db_err)?;
-                listed_elsewhere(&table, &hash, &info, kept)?
-            };
-            move_file_rows(&txn, KEPT_FILES_TABLE, &hash, &keeps)?;
-            txn.commit().map_err(db_err)
+            Ok(())
         })
         .await;
         Self::flatten_join_app(result)
@@ -18228,7 +18284,148 @@ mod tests {
         }
     }
 
-    /// The readings and the decisions to keep are renamed together or not at all.
+    /// The edges of the renaming: which row takes which listed file, and which row stays where two
+    /// name one file. Each case gives the rows as `(path, size, at)`, the listing, and the rows
+    /// after it. Both tables are renamed by one rule.
+    #[tokio::test]
+    async fn the_edges_of_a_renaming() {
+        type Row = (&'static str, u64, u64);
+        type Case = (
+            &'static str,
+            &'static [Row],
+            &'static [(&'static str, u64)],
+            &'static [Row],
+        );
+        let cases: [Case; 6] = [
+            (
+                "two files of one name and size each keep to their own folder",
+                &[("Show/S1/E01.mkv", 9, 1), ("Show/S2/E01.mkv", 9, 2)],
+                &[("S2/E01.mkv", 9), ("S1/E01.mkv", 9)],
+                &[("S1/E01.mkv", 9, 1), ("S2/E01.mkv", 9, 2)],
+            ),
+            (
+                "one row and two files of its name and size",
+                &[("Show/S2/E01.mkv", 9, 2)],
+                &[("S1/E01.mkv", 9), ("S2/E01.mkv", 9)],
+                &[("S2/E01.mkv", 9, 2)],
+            ),
+            (
+                "the row at the listed path is the newer",
+                &[("Film.mkv", 9, 5), ("Old/Film.mkv", 9, 4)],
+                &[("Film.mkv", 9)],
+                &[("Film.mkv", 9, 5)],
+            ),
+            (
+                "the row at the old path is the newer",
+                &[("Film.mkv", 9, 5), ("Old/Film.mkv", 9, 6)],
+                &[("Film.mkv", 9)],
+                &[("Film.mkv", 9, 6)],
+            ),
+            (
+                "two old paths and none listed, the closer of them older",
+                &[("A/B/Film.mkv", 9, 1), ("C/Film.mkv", 9, 3)],
+                &[("B/Film.mkv", 9)],
+                &[("B/Film.mkv", 9, 3)],
+            ),
+            (
+                "a listing with no files",
+                &[("Film.mkv", 9, 5), ("Old/Film.mkv", 9, 6)],
+                &[],
+                &[("Film.mkv", 9, 5), ("Old/Film.mkv", 9, 6)],
+            ),
+        ];
+        for (case, before, listed, after) in cases {
+            let st = Store::in_memory();
+            for &(path, bytes, at) in before {
+                st.put_reading("aaaa".into(), path.into(), bytes, vec![], at)
+                    .await
+                    .unwrap();
+                let kept = Keep { at, ..keep(bytes) };
+                st.keep_files("aaaa".into(), vec![(path.into(), kept)])
+                    .await
+                    .unwrap();
+            }
+            st.name_languages_as_listed("aaaa".into(), listed_as(listed))
+                .await
+                .unwrap();
+            let mut readings: Vec<(String, u64, u64)> = st.all_readings().await["aaaa"]
+                .iter()
+                .map(|(path, r)| (path.clone(), r.bytes, r.at))
+                .collect();
+            readings.sort();
+            let mut keeps: Vec<(String, u64, u64)> = st.try_all_keeps().await.unwrap()["aaaa"]
+                .iter()
+                .map(|(path, k)| {
+                    (
+                        path.clone(),
+                        k.as_ref().unwrap().bytes,
+                        k.as_ref().unwrap().at,
+                    )
+                })
+                .collect();
+            keeps.sort();
+            let after: Vec<(String, u64, u64)> = after
+                .iter()
+                .map(|&(path, bytes, at)| (path.to_string(), bytes, at))
+                .collect();
+            assert_eq!(keeps, after, "{case}");
+            assert_eq!(readings, after, "{case}");
+        }
+    }
+
+    /// Rule 11: readings that cannot be read or written are no readings, so they fail no renaming.
+    /// Decisions to keep that cannot be read or written do (rule 36).
+    #[tokio::test]
+    async fn only_a_decision_to_keep_that_cannot_be_renamed_fails_the_renaming() {
+        let listed = listed_as(&[("Show.S01/E01.mkv", 100)]);
+        let with_rows = |st: Store, reading: bool, kept: bool| async move {
+            if reading {
+                st.put_reading("aaaa".into(), "Show/E01.mkv".into(), 100, vec![], 1)
+                    .await
+                    .unwrap();
+            }
+            if kept {
+                st.keep_files("aaaa".into(), vec![("Show/E01.mkv".into(), keep(100))])
+                    .await
+                    .unwrap();
+            }
+            st
+        };
+
+        let st = with_rows(Store::in_memory(), false, true).await;
+        st.make_json_table_unreadable("file_languages");
+        st.name_languages_as_listed("aaaa".into(), listed.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            paths(&st.try_all_keeps().await.unwrap()["aaaa"]),
+            ["Show.S01/E01.mkv"]
+        );
+
+        let st = with_rows(Store::in_memory(), true, false).await;
+        st.make_json_table_unreadable("kept_files");
+        assert!(st
+            .name_languages_as_listed("aaaa".into(), listed.clone())
+            .await
+            .is_err());
+
+        // Only a reading is to be renamed, and it cannot be written.
+        let (st, switch) = fail_writes::fail_after_arm_store();
+        let st = with_rows(st, true, false).await;
+        let per_commit = fail_writes::syncs_per_commit(&st, &switch).await;
+        switch.arm_after(0, per_commit);
+        st.name_languages_as_listed("aaaa".into(), listed)
+            .await
+            .unwrap();
+        switch.disarm();
+        assert_eq!(
+            paths(&switch.reopen().all_readings().await["aaaa"]),
+            ["Show/E01.mkv"]
+        );
+    }
+
+    /// When the decisions to keep cannot be renamed, the readings stay under the old names too, and
+    /// the next try renames both.
     #[tokio::test]
     async fn a_renaming_that_fails_leaves_both_tables_as_they_were() {
         let (st, switch) = fail_writes::fail_after_arm_store();

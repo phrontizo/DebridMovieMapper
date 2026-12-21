@@ -72,8 +72,9 @@ So is one DMM fetched that the new account already holds, as after a move back t
 One added directly that the new account already holds gets no record from the move: the move counts it as brought over, and the mirror takes it up as added directly and unchecked, as before the move, since a failed check would delete the user's own copy.
 So a torrent added directly that the move adds to the new account is still recorded as added directly once `observe` settles it, and a set comes over once, whatever it holds (rule 43).
 Its files are named as the new account lists them, matched by path, else by name and size, since Real-Debrid and TorBox list one torrent's files under different paths (ruling 25).
-The languages read from its files (`file_languages`) and the files an admin keeps (`kept_files`) are kept by the move and named the same way, for a torrent the move brings over (`Store::name_languages_as_listed`).
-One the mirror takes up instead has them only under the paths the new account lists, so what was stored under other paths is not found for it.
+The languages read from its files (`file_languages`) and the files an admin keeps (`kept_files`) are kept by the move and named the same way (`Store::name_languages_as_listed`).
+The mirror does so for a torrent it takes up, before it writes the record (`the_mirror_names_the_kept_files_of_a_torrent_it_records_as_listed`).
+It leaves one whose kept files cannot be named for a later pass, since it records a torrent only once (`the_mirror_leaves_a_torrent_whose_kept_files_cannot_be_named_for_the_next_pass`).
 A torrent that holds a title waiting for the designated user, on no list and with no leaving time when the move started, is asked for too, and that title starts no leaving time, so the list maintenance gives it to the designated user as it would have before the move (`docs/modules/account_move.md`).
 `observe` checks a torrent added directly by the largest copy of the first title it holds that is on a list (decision 5), which a mirror copy never was, and a release it rejects is deleted in the new account and given up.
 One whose files are read and that has no such copy, such as a season pack whose files name no episode, is brought over unchecked: once the new account holds all of it, `observe` marks it `Verified` with the quality of its copy unchecked.

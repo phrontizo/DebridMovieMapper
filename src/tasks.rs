@@ -154,12 +154,13 @@ enum Unplaced {
 /// and with the release's corrections, which decide for the files they name (rule 6 of the re-match
 /// design). A record then takes what placing gave, each new copy with the quality of its own file
 /// ([`give_new_copies_quality`]): one whose files were unread through [`Store::place_unread`], its
-/// status unchanged, and one whose files are read through [`Store::replace_files`], which writes
-/// only a change. A torrent with no record is left to the account mirror, and one that DMM removed
-/// within the listing's lag is not placed afresh (ruling 9): what the scan remembers of it comes
-/// back as it is. A release whose corrections row does not decode has none of its files placed
-/// ([`Unplaced::CorrectionsUnread`]). An [`Unplaced`] error says why nothing was placed; nothing
-/// is written then.
+/// status unchanged, once its kept files are named as `info` lists them
+/// ([`Store::name_languages_as_listed`]), and one whose files are read through
+/// [`Store::replace_files`], which writes only a change. A torrent with no record is left to the
+/// account mirror, and one that DMM removed within the listing's lag is not placed afresh (ruling
+/// 9): what the scan remembers of it comes back as it is. A release whose corrections row does not
+/// decode has none of its files placed ([`Unplaced::CorrectionsUnread`]). An [`Unplaced`] error
+/// says why nothing was placed; nothing is written then.
 async fn place_listed(
     placer: &Placer<'_>,
     info: &crate::rd_client::TorrentInfo,
@@ -240,10 +241,26 @@ async fn place_listed(
     };
     give_new_copies_quality(info, &mut placed_record, &known, placer.prefs);
     let placed = placed_record.placed().unwrap_or(placed);
-    let written = placer
-        .store
-        .write_placing(hash.clone(), placed.clone(), rec.files_read(), read_by)
-        .await;
+    // The kept files and the readings of a record whose files are read for the first time are named
+    // as this account lists them before that, since its add may have returned no list. When it
+    // fails the files stay unread, as when the write itself fails, and the next tick tries again.
+    let named = if rec.files_read() {
+        Ok(())
+    } else {
+        placer
+            .store
+            .name_languages_as_listed(hash.clone(), info.clone())
+            .await
+    };
+    let written = match named {
+        Ok(()) => {
+            placer
+                .store
+                .write_placing(hash.clone(), placed.clone(), rec.files_read(), read_by)
+                .await
+        }
+        Err(e) => Err(e),
+    };
     if let Ok(None) = written {
         debug!(
             "scan: the episode numbers of a show of {} changed while its files were placed; placing them at the next tick",
@@ -2767,6 +2784,10 @@ async fn fill_held_imdb_id(store: &Store, kind: MediaKind, tmdb_id: u64, imdb: S
 /// once, a title already owned is not reported, and neither is a title of a fetched torrent's
 /// record that starts to count (rule 27).
 ///
+/// Before it records a torrent it names the files an admin keeps, and what was read from each, as
+/// `current_data` lists them ([`Store::name_languages_as_listed`]). A torrent whose kept files
+/// cannot be named is left for a later pass.
+///
 /// Each placing of `current_data` was read by `numberings`, the episode numberings in force when
 /// the tick read them. A torrent with no record is recorded only while each show it holds has that
 /// numbering in force, checked as it is written ([`Store::put_torrent_if_absent_by`], ruling 24 of
@@ -3080,6 +3101,19 @@ pub(crate) async fn record_mirror_owned(
                     .filter(|title| title.kind == MediaKind::Series)
                     .map(|title| (title.tmdb_id, numberings.of(title.tmdb_id).cloned()))
                     .collect();
+                // The files an admin keeps, and what was read from each, may be stored under the
+                // paths another account listed. They are named before the record is written, since
+                // this pass records a torrent once and nothing would name them later.
+                if let Err(e) = store
+                    .name_languages_as_listed(hash.clone(), info.clone())
+                    .await
+                {
+                    warn!(
+                        "mirror: the kept files of {} could not be named as the debrid service lists them ({e}); recording it in a later pass",
+                        short_hash(&hash)
+                    );
+                    continue;
+                }
                 // Write ONLY if no record that counts exists, ATOMICALLY: the per-title TMDB lookup
                 // above is an await point, so a concurrent `engine.acquire` (separate scheduler task)
                 // could have written a fetched record for this hash since the snapshot was taken. A
@@ -7662,6 +7696,18 @@ mod tests {
         Store::in_memory()
     }
 
+    /// An admin's decision to keep the file of [`mirror_movie`]'s size at `path`.
+    fn kept_at(path: &str) -> Vec<(String, crate::languages::Keep)> {
+        let keep = crate::languages::Keep {
+            by: "a1".into(),
+            by_name: "Alex".into(),
+            at: 1,
+            bytes: 100,
+            ended_for: vec![],
+        };
+        vec![(path.into(), keep)]
+    }
+
     /// A present, identified movie torrent of `tmdb_id` for the account-mirror tests.
     fn mirror_movie(hash: &str, tmdb_id: u64) -> (crate::rd_client::TorrentInfo, MediaMetadata) {
         (
@@ -7894,6 +7940,61 @@ mod tests {
             pass.new_titles,
             [(MediaType::Movie, 604), (MediaType::Movie, 605)]
         );
+    }
+
+    /// Rule 36: a torrent a user added to the new account by hand is recorded by the mirror, and the
+    /// decision to keep its file, stored under the path the old account listed, is found under the
+    /// new one, as what was read from the file is.
+    #[tokio::test]
+    async fn the_mirror_names_the_kept_files_of_a_torrent_it_records_as_listed() {
+        let store = mirror_test_store();
+        let old = "Film (1999)/Film (1999).mkv";
+        store.keep_files("aaa".into(), kept_at(old)).await.unwrap();
+        store
+            .put_reading("aaa".into(), old.into(), 100, vec![], 1)
+            .await
+            .unwrap();
+
+        mirror_pass_new_titles(
+            &store,
+            &TmdbClient::offline().await,
+            &crate::config::AcquisitionConfig::default().prefs,
+            &[mirror_movie("AAA", 603)],
+            crate::now_unix_secs(),
+        )
+        .await;
+
+        assert!(store.get_torrent("aaa".into()).await.is_some());
+        let keeps = store.try_all_keeps().await.unwrap();
+        assert_eq!(keeps["aaa"].keys().collect::<Vec<_>>(), ["Film (1999).mkv"]);
+        let readings = store.all_readings().await;
+        assert_eq!(
+            readings["aaa"].keys().collect::<Vec<_>>(),
+            ["Film (1999).mkv"]
+        );
+    }
+
+    /// The mirror records a torrent once, so one whose decisions to keep cannot be renamed is left
+    /// for the next pass. Readings that cannot be read hold nothing back (rule 11).
+    #[tokio::test]
+    async fn the_mirror_leaves_a_torrent_whose_kept_files_cannot_be_named_for_the_next_pass() {
+        let store = mirror_test_store();
+        let tmdb = TmdbClient::offline().await;
+        let prefs = crate::config::AcquisitionConfig::default().prefs;
+        let current = [mirror_movie("aaa", 603)];
+        store.make_json_table_unreadable("file_languages");
+        store.make_json_table_unreadable("kept_files");
+
+        let new =
+            mirror_pass_new_titles(&store, &tmdb, &prefs, &current, crate::now_unix_secs()).await;
+        assert!(store.get_torrent("aaa".into()).await.is_none());
+        assert!(new.is_empty(), "{new:?}");
+
+        store.make_json_table_readable("kept_files");
+        let new =
+            mirror_pass_new_titles(&store, &tmdb, &prefs, &current, crate::now_unix_secs()).await;
+        assert!(store.get_torrent("aaa".into()).await.is_some());
+        assert_eq!(new, [(MediaType::Movie, 603)]);
     }
 
     /// A permanent TMDB answer (a 404 for one title) is no outage: the next title is still looked up.
@@ -21974,6 +22075,67 @@ mod scan_tick_tests {
         assert_eq!(record("hextra").await.unwrap().placed(), Some(placed));
 
         assert!(server.requests().is_empty(), "TMDB was not asked");
+    }
+
+    /// Rule 36: a release fetched again in another account, whose add returned no file list, has
+    /// its kept file named as that account lists it before its record's files are read. When that
+    /// fails the files stay unread, and the next tick tries both again.
+    #[tokio::test]
+    async fn a_records_files_are_not_read_before_its_kept_files_are_named_as_listed() {
+        let store = Store::in_memory();
+        let tmdb = TmdbClient::offline().await;
+        let prefs = crate::config::AcquisitionConfig::default().prefs;
+        let down = std::sync::atomic::AtomicBool::new(false);
+        let removed_lately = std::collections::HashSet::new();
+        let placer = Placer {
+            store: &store,
+            tmdb: &tmdb,
+            prefs: &prefs,
+            tmdb_down: &down,
+            removed_lately: &removed_lately,
+            corrections: &Default::default(),
+            numberings: &Default::default(),
+        };
+        let mut fetched = movie_record(4, OwnedStatus::Verified, 1080);
+        fetched.origin = Origin::Fetched;
+        store.put_owned("h4".into(), fetched).await.unwrap();
+        let name = "Film.Four.2001.1080p.mkv";
+        let listed = info("t4", "h4", &[(name, 2 * GB)]);
+        let keep = crate::languages::Keep {
+            by: "a1".into(),
+            by_name: "Alex".into(),
+            at: 1,
+            bytes: 2 * GB,
+            ended_for: vec![],
+        };
+        // Readings that cannot be read hold nothing back (rule 11).
+        store.make_json_table_unreadable("file_languages");
+
+        store.make_json_table_unreadable("kept_files");
+        let rec = store.get_torrent("h4".into()).await.unwrap();
+        let shown = place_listed(&placer, &listed, Some(&rec), None).await;
+        assert!(shown.is_ok(), "it is shown all the same: {shown:?}");
+        let left = store.get_torrent("h4".into()).await.unwrap();
+        assert!(!left.files_read());
+        assert!(
+            matches!(
+                listed_torrent(listed.clone(), Some(&left), None, false),
+                Listed::ToPlace
+            ),
+            "the next tick places its files"
+        );
+
+        store.make_json_table_readable("kept_files");
+        store
+            .keep_files("h4".into(), vec![(format!("Film Four/{name}"), keep)])
+            .await
+            .unwrap();
+        place_listed(&placer, &listed, Some(&left), None)
+            .await
+            .unwrap();
+        assert!(store.get_torrent("h4".into()).await.unwrap().files_read());
+        let keeps = store.try_all_keeps().await.unwrap();
+        assert_eq!(keeps["h4"].keys().collect::<Vec<_>>(), [name]);
     }
 
     /// Ruling 23: a placing writes nothing when the numbering of a show it concerns came into force
