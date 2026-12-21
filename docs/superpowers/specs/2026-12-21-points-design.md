@@ -1,0 +1,176 @@
+# Points an admin sets: design
+
+Status: approved by the owner on 21 December 2026.
+
+This is stage 2, part 5 of `2026-11-28-watchlists-web-ui-design.md`, which the owner added on 21 December 2026.
+It is built after part 4 (`2026-12-21-checking-unread-files-design.md`) and uses what that part stores.
+
+## Why
+
+DMM ranks releases by points that are fixed in the code.
+An admin can only switch two of them on or off: HEVC (+5,000) and HDR (+3,000), and HDR and Dolby Vision count as one thing.
+
+The owner watched *Gattaca* on a player that showed its Dolby Vision copy in bad colours, and had no way to tell DMM to prefer another kind.
+Changing the points would not have been enough either, because they mostly order the releases DMM may fetch.
+A copy in the library is replaced only by a higher resolution, or a higher source at the same resolution, that also has more points, and which of two copies stays is decided by resolution and then by source.
+
+Counted by file name on hydra on 21 December 2026, 124 films hold 5 files in Dolby Vision, each with an HDR picture beside it, and 2 in HDR alone.
+Episode files carry a name DMM gives them, so theirs cannot be counted this way.
+
+## Goals
+
+- An admin gives points, positive or negative, to each resolution, source, codec and kind of picture.
+- The same points decide which release is fetched, which copy serves, which copy is replaced and which duplicate goes.
+- An admin can rule a kind out.
+- With the points DMM starts with, the library is treated almost as it is today.
+- A mistyped number can be put back before it costs a copy.
+
+## Non-goals
+
+- Points per user, per title or per show.
+- Points for sound formats, file size, seeders or release groups.
+- Converting a picture. DMM serves the file as it is.
+- Finding out what a player or a television supports.
+- Points in the environment. `PREFER_HEVC` and `PREFER_HDR` go on seeding a new database, and no variable is added.
+
+## Anti-goals
+
+- A copy that is fetched for its points and then deleted by another rule, every day.
+- A change of settings that replaces most of the library at once.
+- A film with no copy at all, because its only copy is of a kind that was ruled out.
+
+## Approaches
+
+The owner was shown the choice between points for new releases only and points for the library too, and agreed to the second on 21 December 2026.
+
+1. One total for everything (chosen). Every place that compares two copies or releases compares their points.
+   It replaces the fixed order of resolution and source, so all the places that compare must change together.
+2. Points for new releases only. It is a small change, but a copy already in the library stays whatever the admin sets.
+3. The fixed order, with switches to avoid HDR and Dolby Vision. It would have solved *Gattaca* and nothing else the owner asked for.
+
+Where a rule below says "my call", the owner has not decided it.
+
+## The design
+
+### The points
+
+1. The Settings page has a group "Points", after "Quality".
+   It has a whole number from -10,000 to 10,000 and a tick "Never" for each of these kinds:
+
+   | | Kinds, with the points DMM starts with |
+   |---|---|
+   | Resolution | 2160p 2,160; 1440p 1,440; 1080p 1,080; 720p 720; 576p 576; 480p and lower 480 |
+   | Source | Remux 80; BluRay 60; WEB 30; HDTV 10 |
+   | Codec | HEVC 15; AV1 0; H.264 0; another 0 |
+   | Picture | SDR 0; HDR10 0; HDR10+ 0; HLG 0; Dolby Vision with an HDR10 picture 0; Dolby Vision only 0 |
+
+2. The group also holds "Replace a copy when another scores at least this much more", a whole number from 1 to 10,000 that starts at 20.
+   The rules below call it the step.
+3. The points of a release or a copy are the sum of its four kinds.
+4. These numbers differ from the example the owner saw (HEVC 50, a step of 100), under which a BluRay would never have been replaced by a Remux.
+   With HEVC at 15 and a step of 20, a better source replaces a copy of the same codec, and HEVC alone replaces nothing, as today (my call).
+   Two things change:
+   - When DMM fetches a title, a better source now comes before HEVC. Today a WEB release in HEVC comes before a BluRay in H.264, a BluRay in HEVC before a Remux in H.264, and HDTV in HEVC before WEB in H.264. New titles will therefore more often be Remuxes, which are large files.
+   - A copy in HEVC is no longer replaced by one in H.264 of the next better source. Size and seeders can bring that about today.
+
+   An admin who wants HEVC first gives it 35, and DMM then also replaces H.264 copies with HEVC ones of the same source.
+5. The switches "HEVC" and "HDR" leave the page.
+   A database where HEVC was off starts with 0 for it, and one where HDR was on starts with 4 for each HDR and Dolby Vision kind, so that HEVC and HDR together still stay under the step.
+
+### Kinds that are not known
+
+6. A release whose name gives no codec counts as the lowest points of that row.
+   One whose name says nothing of its picture counts as SDR until its file is read.
+7. A copy or release whose resolution or source is not known counts as the lowest points in every row but the one of the two that is known (my call).
+   A known one of the same resolution therefore never has fewer points, and at equal points the known one comes first.
+   An unknown one never replaces a copy whose resolution and source are both known, as today.
+8. "Never" rules out only what a name or a file says. A name that says nothing is not ruled out.
+
+### What comes before the points
+
+9. These stay as they are and are asked first: the highest resolution, camera recordings, releases an admin turned away, the language checks of part 4, files an admin keeps, and whether a release is ready at the debrid service.
+   A ready release is still taken before one that is not, whatever their points.
+10. Among releases that are equally ready, one whose name gives only other languages comes after every one that does not, where today it loses 50,000 points (my call).
+11. Between releases of equal points, a known source comes first, and then today's sum decides: 2,000 for a file DMM can check, up to 3,000 for size and up to 2,000 for seeders.
+    That sum never decides a replacement.
+12. A pick is replaced as today: only by a release that was not passed over when it was picked, and then under rule 18.
+    A pick above the highest resolution, or of a kind ruled out, is replaced by any such release that is within the limit and not ruled out, whatever the points.
+    The owner chose that for picks above the highest resolution, and I have applied it to ruled-out kinds (my call).
+
+### Finding out the kind
+
+13. Before DMM has a file, the kinds come from the release's name.
+    Dolby Vision without a mention of HDR counts as "only" for a WEB release, and as "with an HDR10 picture" for a BluRay or Remux, whose discs always carry one (my call).
+14. When DMM reads a file's tracks (part 4), it also reads the codec, the picture and the size of the image from the same bytes, at no extra request, and stores them with the languages.
+    For Dolby Vision that is its profile and whether another picture is in the file.
+    HDR10+ is not in the part DMM reads, so a file that reads as HDR10 is HDR10+ when its name says so.
+15. What the file says wins over its name for the codec and the picture.
+    A file that says nothing about them is judged by its own name, then its folders', then the release's.
+    Resolution and source are found as today, from the release and the file's own name, whichever is lower. The size of the image is used only when no name gives a resolution (my call).
+16. A file read before this build has no picture stored.
+    It is read once more, and so is a fetched torrent with a single copy, both after every file that was never read (my call).
+    On hydra that takes about a day and a half in the background.
+    The languages stored for such a file stay valid meanwhile, so part 4 goes on as before.
+17. A stored reading belongs to the release, so it is used wherever that release turns up again, in a search too.
+    A release that is fetched or staged, read, and found to be of a ruled-out kind or not worth the step is dropped.
+    From then on it is ranked by what its file says, so it is not fetched again for a name that promised more.
+    Nothing is written on a list of bad releases, and when an admin changes the points it is judged by the new ones.
+
+### In the library
+
+18. A copy is replaced by a ready release that passes its checks and scores at least the step more, whatever the two resolutions are.
+    With the points DMM starts with, a lower resolution never wins: a step down costs at least 96 points, and the other kinds together give at most 85, or 89 where HDR was on.
+19. No copy is replaced, deleted or moved out of its slot for its points before its own file and the other one have been read for their picture, or have been found unreadable (my call).
+    A file in a container DMM cannot read, such as AVI, is judged by its name.
+    So for the first day and a half after this build, few copies are replaced and few duplicates go.
+    A copy with the wrong sound does not wait for this.
+20. A slot is served from the copy with the most points, and removing duplicates keeps that copy.
+    At equal points a known copy comes before an unknown one, and then a checked one before an unchecked one.
+    A slot leaves a checked copy for an unchecked one only when the unchecked one's resolution has more points, as today.
+21. An unchecked copy is replaced by a checked release with at least as many points, and so is a copy whose resolution or source is not known by one with both known.
+22. A copy of a ruled-out kind serves only when no other copy can, except one with the wrong sound or one an admin turned away, which rank below it.
+    It sets no bar for the release that replaces it: any checked release that is not ruled out will do, and the copy stays until there is one.
+    It still counts as owned, so its title is not fetched as missing.
+23. Single episodes are gathered into a pack when no episode loses as much as the step, episodes of a ruled-out kind left aside.
+    Splitting an episode off again needs the whole step, so a pack is not gathered and split in turn.
+24. A pack is replaced by another pack when every episode it serves either gains the step or is of a ruled-out kind.
+    Otherwise its episodes are looked at one by one, as today.
+25. In a pack that was added by hand and whose episodes have no slot, only episodes of a ruled-out kind are replaced, as part 4 does for the wrong sound.
+    More points alone do not open such a pack, as today (my call).
+26. A copy above the highest resolution is replaced under the switch it is under today, by the release with the most points.
+
+### Changing the points
+
+27. A change of the points, a "Never" or the step takes effect at once for what DMM fetches next.
+    For a day, no copy in the library is replaced, deleted or moved out of its slot, as after a language change in part 4.
+    Setting the old numbers back within the day leaves nothing behind.
+    The first start of this build counts as such a change, since the order changes with it.
+28. From this build on, one upgrade pass replaces at most 20 copies for any reason, a pack counting as one (my call).
+    Files with the wrong sound go first, then ruled-out kinds, then the other titles in the order of today, the one checked longest ago first.
+    Part 4 limits only its own replacements. `UPGRADE_BUDGET_PER_TICK`, which limits how many titles a pass looks at, stays.
+29. Saving a change that affects copies in the library opens a confirming screen first. It says:
+    - how many copies are of a kind now ruled out;
+    - how many copies lose points, and how many gain;
+    - how many titles will be served from another copy they already have, and how many duplicates will be deleted for it;
+    - how many files have not been read yet and are counted by their names.
+
+    It cannot say how many copies will be replaced, because that depends on the releases each search finds, and it says so.
+30. The points are never stored with a copy.
+    They are worked out from its kinds whenever they are used, so no record needs rewriting after a change.
+
+### On the pages
+
+31. "How it scored" on a title's releases lists the four kinds with their points and the total, and says which kind rules a release out.
+    A release with a stored reading says that its kinds come from the file.
+32. A release of a ruled-out kind can still be picked, with "Pick anyway" and the sentence that DMM replaces it later, as one above the highest resolution.
+33. A copy's page shows each file's kinds and points, and says when a kind came from the name only.
+34. Beside "Never" the page says that a title with no other release stays without a copy until one appears.
+    Beside AV1 it says that many players cannot play it.
+
+## Left to the builder
+
+- The layout of the group, within `DESIGN.md`. It must be usable on a phone and without a script.
+- How the kinds are stored, as long as no schema version is needed.
+- What happens to the `score` stored in a copy's quality, which nothing may use for a comparison once this is built.
+- Which file's reading stands for a release that holds several, as long as an episode is judged by its own file where that one was read.
+- The order of the work, as long as no build between tasks compares copies one way in one place and another way elsewhere.
