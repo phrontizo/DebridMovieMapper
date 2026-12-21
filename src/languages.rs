@@ -219,6 +219,8 @@ struct JudgedFile {
     standing: Standing,
     /// `standing` comes from its tracks.
     read: bool,
+    /// When it was read ([`Reading::at`]).
+    read_at: Option<u64>,
     /// When a search for a replacement last found nothing ([`Reading::searched_at`]).
     searched_at: Option<u64>,
     /// An admin keeps the file, for every slot but these.
@@ -265,6 +267,7 @@ impl Stored<'_> {
         JudgedFile {
             standing: reading.map_or(unread, |r| judge(&r.tracks)),
             read: reading.is_some(),
+            read_at: reading.map(|r| r.at),
             searched_at: reading.and_then(|r| r.searched_at),
             kept_but_for: self.kept_but_for(path),
         }
@@ -422,6 +425,21 @@ impl Judged {
             .is_some_and(|file| file.read && file.standing == Standing::Passed { stated: true })
     }
 
+    /// Whether the reading job is still going through the torrent `hash` at `now`: one of its files
+    /// is due a read, and its newest reading is under [`HALF_READ_WAIT_SECS`] old. None of its
+    /// files is then replaced for its sound, so a pack that turns out to have the wrong sound
+    /// throughout is replaced by one pack and not file by file (planning decision 3 of the
+    /// unread-files plan).
+    pub(crate) fn still_being_read(&self, hash: &str, now: u64) -> bool {
+        let Some(torrent) = self.torrents.get(&hash.to_ascii_lowercase()) else {
+            return false;
+        };
+        let files = || torrent.files.values();
+        let due = files().any(|f| f.standing == Standing::Due && f.kept_but_for.is_none());
+        let newest = files().filter_map(|f| f.read_at).max();
+        due && newest.is_some_and(|at| now < at.saturating_add(HALF_READ_WAIT_SECS))
+    }
+
     /// Whether an admin keeps a file of the torrent, whose torrent is then never removed for
     /// another copy (rule 34).
     pub(crate) fn holds_a_kept_file(&self, hash: &str) -> bool {
@@ -568,6 +586,10 @@ pub const SETTLE_SECS: u64 = 86_400;
 
 /// How long after a search that found no replacement the next one waits (rule 30).
 pub const SEARCH_AGAIN_SECS: u64 = 7 * 86_400;
+
+/// How long after a torrent's newest reading its files with the wrong sound wait for the reading
+/// job to read the rest of it ([`Judged::still_being_read`]).
+pub const HALF_READ_WAIT_SECS: u64 = 86_400;
 
 /// Whether two sets of preferences want the same sound and subtitle languages, however each code is
 /// written: `en` and `eng` are one language. `zh` and `yue` are two, though `lang_eq` matches them:
@@ -1084,6 +1106,37 @@ mod tests {
             (false, [wrong, wrong])
         );
         assert_eq!(under(None), (true, [kept, kept]));
+    }
+
+    /// Planning decision 3: a torrent is still being read while one of its files is due a read and
+    /// its newest reading is under a day old.
+    #[test]
+    fn a_torrent_is_still_being_read_for_a_day_after_its_newest_reading() {
+        let show = in_english(show(7, "A Show", "2020"));
+        let files = vec![
+            episode_file("S01E01.mkv", 1, 7, &[(1, 1)]),
+            episode_file("S01E02.mkv", 1, 7, &[(1, 2)]),
+        ];
+        let records = [("a".to_string(), added_directly(vec![show], files))];
+        let now = 10 * HALF_READ_WAIT_SECS;
+        let read_at = |at: u64| Reading {
+            at,
+            ..reading(&["rus"], &["eng"])
+        };
+        let being_read = |rows: Vec<(&str, &str, Reading)>| {
+            let judged = Judged::of(&records, &readings(rows), &Keeps::new(), &prefs());
+            judged.still_being_read("A", now)
+        };
+        assert!(!being_read(vec![]), "nothing read yet");
+        let an_hour_ago = read_at(now - 3600);
+        assert!(being_read(vec![("a", "S01E01.mkv", an_hour_ago.clone())]));
+        let a_day_ago = read_at(now - HALF_READ_WAIT_SECS);
+        assert!(!being_read(vec![("a", "S01E01.mkv", a_day_ago)]));
+        let both = vec![
+            ("a", "S01E01.mkv", an_hour_ago.clone()),
+            ("a", "S01E02.mkv", an_hour_ago),
+        ];
+        assert!(!being_read(both), "read throughout");
     }
 
     #[test]

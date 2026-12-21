@@ -121,5 +121,7 @@ The planners rank that copy of the record, and it is never written back (`as_jud
 It compares the codes `probe::to_iso639_2` gives, so `en` and `eng` are one language while `zh` and `yue` are two, since a file that passes for `zh` can fail for `yue` (`a_change_of_the_code_is_a_change_of_language`).
 `search_due` says whether a file with the wrong sound is searched for again (rule 30): at once when it never was, `SEARCH_AGAIN_SECS` (a week) after a search that found nothing, or as soon as the day after a change is over.
 A change counts only when its day was still running at the last search, or began after it: a later search already used the new setting.
+`Judged::still_being_read` says whether the reading job is still going through a torrent: one of its files that nobody keeps is due a read, and its newest reading is less than `HALF_READ_WAIT_SECS` (a day) old.
+The upgrade pass then replaces none of its files for its sound, so a pack in the wrong language throughout is replaced by one pack (planning decision 3 of the unread-files plan, `a_torrent_is_still_being_read_for_a_day_after_its_newest_reading`).
 
 `languages::fixtures`, for tests only, builds the tracks and the readings the tests of other modules share.

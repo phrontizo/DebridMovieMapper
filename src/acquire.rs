@@ -962,6 +962,17 @@ fn says_busy(e: &AppError) -> bool {
     }
 }
 
+/// The verdict a check of a file with these `tracks` gives for `langreq`, whether they were read
+/// just now or stored from an earlier read.
+pub(crate) fn verdict_on(tracks: &[Track], langreq: &probe::LangReq) -> VerifyResult {
+    match probe::verify(tracks, langreq) {
+        Verify::Pass => VerifyResult::Pass,
+        Verify::FailAudio => VerifyResult::Reject("BadAudio"),
+        Verify::FailSubtitle => VerifyResult::Reject("BadSubtitle"),
+        Verify::Inconclusive => VerifyResult::Accept,
+    }
+}
+
 /// The languages a file is checked for: those `prefs` want, for the title `req` names.
 pub(crate) fn lang_req(prefs: &QualityPrefs, req: &AcquireRequest) -> probe::LangReq {
     probe::LangReq {
@@ -2213,12 +2224,7 @@ impl AcquisitionEngine {
                         req.tmdb_id, short_hash(&locator.hash)
                     );
                 }
-                match probe::verify(&tracks, &langreq) {
-                    Verify::Pass => VerifyResult::Pass,
-                    Verify::FailAudio => VerifyResult::Reject("BadAudio"),
-                    Verify::FailSubtitle => VerifyResult::Reject("BadSubtitle"),
-                    Verify::Inconclusive => VerifyResult::Accept,
-                }
+                verdict_on(&tracks, &langreq)
             }
             Err(ProbeError::Corrupt) => VerifyResult::Reject("Corrupt"),
             Err(ProbeError::Unsupported) | Err(ProbeError::TracksNotFound) => VerifyResult::Accept,
