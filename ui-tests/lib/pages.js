@@ -64,8 +64,11 @@ export const householdPages = [
   page('copy-change-episode', (s) => `${s.copies.corrected}/change?file=0&to=s.302`, false),
   page('copy-change-confirm', (s) => `${s.copies.corrected}/change?file=0&to=m.301`, false),
   page('copy-undo-confirm', (s) => `${s.copies.corrected}/undo?file=1`, false),
-  // The form that marks one episode file of a pack as bad, whose other file Alex marked already,
+  // The page of a pack whose episode files each say what DMM read of their languages: one passed,
+  // one has the wrong sound, one lacks the wanted subtitles and one is not checked yet. Then the
+  // form that marks one episode file of that pack as bad, whose other file Alex marked already,
   // with its five reasons; and a film's copy Alex marked as bad, whose search found nothing else.
+  page('copy-pack', (s) => s.copies.pack, false),
   page('copy-bad-form', (s) => `${s.copies.pack}/bad?file=2`, false),
   page('copy-marked-bad', (s) => s.copies.marked_bad, false),
   // The releases of a title, which only an admin's page lists: those of a film the library holds,

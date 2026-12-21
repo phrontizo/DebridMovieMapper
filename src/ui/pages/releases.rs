@@ -881,8 +881,9 @@ fn audio_words(codes: &[String]) -> Option<String> {
     (!names.is_empty()).then(|| format!("Audio: {}", in_a_sentence(&names)))
 }
 
-/// The English name of a language code `release::parse` reads from a release's name.
-fn language_name(code: &str) -> Option<&'static str> {
+/// The English name of a language code `release::parse` reads from a release's name, or that
+/// `probe::to_iso639_2` makes of a track's code, which a copy's page names.
+pub(super) fn language_name(code: &str) -> Option<&'static str> {
     Some(match code {
         "eng" => "English",
         "fre" => "French",

@@ -68,16 +68,20 @@ pub(crate) const RESOLUTION_SENTENCE: &str = "A change can bring a deletion forw
      raise it, the upgrade engine can replace copies with ones of a higher resolution. When you \
      lower it while copies above the highest resolution are replaced (under upgrades and \
      clean-up), the copies above the new limit are replaced. A copy that is replaced is deleted.";
-/// Rule 10, beside the audio language.
-pub(crate) const AUDIO_SENTENCE: &str = "A change can bring a deletion forward. Removing \
-     duplicates chooses which copy to keep by the audio language, and the upgrade engine which \
-     release to adopt, so a copy already in the library can be deleted. Each copy still being \
-     checked is also checked against the new language, and one that fails is deleted.";
-/// Rule 10, beside the subtitle language.
-pub(crate) const SUBTITLE_SENTENCE: &str = "A change can bring a deletion forward. Each copy \
-     still being checked is checked against the new language, and one that fails is deleted. The \
-     upgrade engine adopts only a release that passes this check, so after a change it can adopt \
-     a release the old language held back, and it deletes the copy that release replaces.";
+/// Rule 10, beside the audio language, with rules 14 and 29 of the unread-files design: a change
+/// reaches the copies the library has once a day has passed.
+pub(crate) const AUDIO_SENTENCE: &str = "A change also applies to the copies the library \
+     already has, a day after you make it. Until then no copy is replaced or removed as a \
+     duplicate, so you can put it back. After that, the upgrade engine replaces the copies whose \
+     sound is not in the new language, at most 20 a run. Each copy still being checked is checked \
+     against the new language at once, and one that fails is deleted.";
+/// Rule 10, beside the subtitle language, with rules 14, 24 and 29 of the unread-files design.
+pub(crate) const SUBTITLE_SENTENCE: &str = "A change also applies to the copies the library \
+     already has, a day after you make it. Until then no copy is replaced or removed as a \
+     duplicate, so you can put it back. After that, the upgrade engine replaces the copies without \
+     subtitles in the new language when it finds one with the same picture or better, at most 20 \
+     a run. Each copy still being checked is checked against the new language at once, and one \
+     that fails is deleted.";
 /// Rule 10, beside the removal delay.
 pub(crate) const REMOVAL_DELAY_SENTENCE: &str = "A title on no list leaves the library this long \
      after its last entry came off. Shortening it brings forward the removal of every title \
@@ -2406,20 +2410,18 @@ mod tests {
                 "{field}: the sentence describes the field"
             );
         }
-        // A change of audio language can delete a copy already in the library, through the
-        // removal of duplicates and the upgrade engine; one of subtitle language through the
-        // upgrade engine. Each says so, besides what it does to a copy being checked.
-        assert!(
-            AUDIO_SENTENCE.contains("Removing duplicates")
-                && AUDIO_SENTENCE.contains("upgrade engine")
-                && AUDIO_SENTENCE.contains("already in the library"),
-            "{AUDIO_SENTENCE}"
-        );
-        assert!(
-            SUBTITLE_SENTENCE.contains("upgrade engine")
-                && SUBTITLE_SENTENCE.contains("still being checked"),
-            "{SUBTITLE_SENTENCE}"
-        );
+        // A change of either language reaches the copies the library already has, a day later,
+        // through the removal of duplicates and the upgrade engine. Each says so, besides what it
+        // does to a copy being checked.
+        for sentence in [AUDIO_SENTENCE, SUBTITLE_SENTENCE] {
+            assert!(
+                sentence.contains("removed as a duplicate")
+                    && sentence.contains("upgrade engine")
+                    && sentence.contains("the library already has")
+                    && sentence.contains("still being checked"),
+                "{sentence}"
+            );
+        }
         // With removing duplicates off, a second copy of the same release still goes.
         assert!(DEDUP_SENTENCE.contains("same release"), "{DEDUP_SENTENCE}");
         // The original naming keeps a file's own name except for an episode file a person
@@ -2463,6 +2465,37 @@ mod tests {
             block(&body, "stall_timeout_secs")
         );
         assert_page_wording(&body);
+    }
+
+    /// Rules 14 and 29 of the unread-files design: each language field says that a change reaches
+    /// the copies the library already has, a day later and at most 20 a run, and what it does to a
+    /// copy still being checked.
+    #[tokio::test]
+    async fn the_language_fields_say_a_change_reaches_the_copies_the_library_has() {
+        let f = fixture().await;
+        let (_, body) = f.get("/ui/settings").await;
+        for (field, sentence) in [
+            (
+                "audio_language",
+                "A change also applies to the copies the library already has, a day after you \
+                 make it. Until then no copy is replaced or removed as a duplicate, so you can \
+                 put it back. After that, the upgrade engine replaces the copies whose sound is \
+                 not in the new language, at most 20 a run. Each copy still being checked is \
+                 checked against the new language at once, and one that fails is deleted.",
+            ),
+            (
+                "subtitle_language",
+                "A change also applies to the copies the library already has, a day after you \
+                 make it. Until then no copy is replaced or removed as a duplicate, so you can \
+                 put it back. After that, the upgrade engine replaces the copies without \
+                 subtitles in the new language when it finds one with the same picture or \
+                 better, at most 20 a run. Each copy still being checked is checked against the \
+                 new language at once, and one that fails is deleted.",
+            ),
+        ] {
+            let field_block = block(&body, field);
+            assert!(field_block.contains(sentence), "{field}: {field_block}");
+        }
     }
 
     /// The page wording: "the library", never "torrent", "debrid" or "cached". The page may name

@@ -531,6 +531,8 @@ A copy is one torrent in your debrid account.
 An admin can say what a copy's files really are when DMM read them wrong.
 Every copy has a page of its own, which only admins see: on a title's page, each line under "What the library holds" leads to it, and so does the card of an item DMM could not identify.
 The page lists every file the debrid service holds for the copy, with its size and what DMM shows it as: a film, episodes of a show, a file beside a title, or nothing.
+Under each film or episode file it says which sound and subtitle languages DMM read in it, such as "Sound: English, Russian. Subtitles: English.", or that DMM has not checked them yet.
+A file whose sound is not in `AUDIO_LANGUAGE`, or that lacks the subtitles `SUBTITLE_LANGUAGE` asks for, says so, and says that DMM replaces it when it finds a better release; with the upgrade engine off, nothing replaces it, and the page says only what is wrong.
 Each video file has "Change", which searches TMDB for the film or show it really is, as you type, as Search does, and "Not a film or an episode"; each title the copy holds has both as well, for all its files at once.
 A show chosen for one file asks for the season and the episode, filled in from the file's name, and a range when the file holds more than one episode.
 Before anything changes, a screen says what the change does: what the files become, which titles come off or go on whose list, whether DMM fetches the old title again, and whose plays move.
