@@ -48,7 +48,7 @@ An episode that only a turned-away singleton serves is not upgraded, and the epi
 Nor is one whose singleton is turned away while the copy its slot names cannot be read as a copy of the show, since then nothing sets a bar (`a_turned_away_singleton_beside_a_slot_copy_that_cannot_be_read_sets_no_bar`).
 The pack-served phase skips an episode whose pack is turned away for it, since the slot names the pack and nothing else sets a bar there; phase (1) has judged a singleton of the episode, and with none the episode monitor fetches it (`a_pack_turned_away_for_an_episode_sets_no_bar_for_it`).
 
-**Picks** (rules 17 to 20 of the releases design) are read with the turned-away releases, once for the pass (`UpgradePass::decided`, through `selection::DecidedTables::read`): the live pick marks and the picks still open.
+**Picks** (rules 17 to 20 of the releases design) are read with the turned-away releases, once for the pass (`UpgradePass::decided`, through `selection::DecidedTables::read`): the live pick marks and the picks still open, with the files an admin keeps and what the languages of each file count as.
 Every later step of the pass uses that read (`the_pass_reads_the_picks_once`).
 A read that fails is not kept, and that title defers with nothing staged (`a_title_whose_picks_cannot_be_read_is_deferred`); the next step reads them again (`the_pass_does_not_keep_a_read_of_the_picks_that_failed`).
 A mark on a copy turned away for its slot holds nothing here either (`live_pick`).
@@ -202,7 +202,14 @@ When the records or the lists cannot be read, nothing is pruned and the slot sti
 A torrent that holds another title's live pick stays while that title is kept, though another copy serves it as well (`a_set_holding_another_film_s_pick_stays_after_a_swap`).
 A copy turned away covers nothing, so a swap never prunes the last copy of a kept title that is not turned away (`a_set_stays_after_a_swap_while_the_other_copy_of_its_kept_film_is_turned_away`).
 An open pick's copy serves nothing.
-When the turned-away releases, the marks or the pick requests cannot be read, nothing is pruned.
+When the turned-away releases, the marks, the pick requests, the files an admin keeps or the slots cannot be read, nothing is pruned.
+
+**The languages of a replaced copy** can keep it too (rules 14 to 18 and 34 of `docs/superpowers/specs/2026-12-21-checking-unread-files-design.md`).
+A torrent with a file an admin keeps is never pruned (`a_swap_never_deletes_the_torrent_of_a_kept_file`).
+A replaced torrent also stays when it holds a copy of the swapped title whose place no copy left may take by `languages::may_replace` (`tasks::irreplaceable_torrents`, `a_swap_deletes_only_a_copy_the_new_one_may_replace`).
+The copies left are the new one and every other that can serve, less those turned away for the film or the episode and the copies of open picks (`a_swap_deletes_a_copy_that_any_copy_left_may_replace`).
+The probe before a swap reads one file, so the other files of a new pack are unread and cost no checked copy: consolidation moves the slots to the pack and keeps those singles, and dedup removes them once the reading job has read the pack's files (`a_swap_onto_an_unread_pack_deletes_no_checked_one`).
+For a day after a language setting changed a swap prunes nothing (`a_language_changed_and_put_back_within_the_day_changes_nothing`).
 
 **Nothing is staged that dedup would remove again** (ruling 29).
 Dedup ranks copies by what their files show, at `selection::served_rank`, and knows nothing of why the upgrade preferred the new one.
@@ -213,6 +220,7 @@ A candidate is not staged when each of those copies is held by a kept torrent at
 The film pass asks about the torrents `supersede_hashes` gives, and with a live pick also counts each copy above the pick that dedup counts as serving, which the swap does not replace, as staying.
 Phase (1) asks about the singleton, and consolidation, before its first candidate of a season is staged, about each owned copy all of whose episodes are aired ones of the season, judged over those aired episodes.
 A copy turned away for the film or episode, or an open pick's copy, gives no rank, since dedup weighs neither against a new copy (`a_copy_turned_away_that_stays_does_not_hold_back_an_upgrade`).
+Nor does a copy whose file has the wrong sound or is unchecked, since dedup lets neither cost the new one, which passes its check (`a_staying_copy_that_did_not_pass_holds_nothing_against_a_new_one`).
 The question deletes nothing, so it takes no lock: the swap asks rule 40 again under `AppState::redundant_removal`.
 A handler a test drives without a pass reads an empty listing, under which no torrent serves, as pack correction (3) asks its own question.
 An ordinary upgrade to a better copy is still staged, and only the slot moves (`an_unchecked_copy_that_stays_is_not_replaced_by_a_copy_dedup_would_remove`, `an_unchecked_episode_that_stays_is_not_replaced_by_a_copy_dedup_would_remove`, `a_corrective_downgrade_is_not_staged_over_a_set_another_kept_film_needs`, `a_pack_of_equal_rank_is_not_staged_over_singles_that_stay`, `an_upgrade_to_a_better_copy_is_staged_though_the_set_it_replaces_stays`).

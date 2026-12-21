@@ -4,7 +4,8 @@ What the sound and subtitle languages of a file in the library mean.
 The rule numbers are those of the design `docs/superpowers/specs/2026-12-21-checking-unread-files-design.md`.
 The module does no I/O: it takes the tracks `probe.rs` parsed and answers how the file counts.
 Each check of a fetch stores the tracks it read (`acquire.md`), and the reading job stores those of the files no fetch checked (`language_check.md`).
-The job counts what it finds for its log line, and nothing else judges the stored tracks yet.
+The job counts what it finds for its log line.
+The selection repoint, dedup, `observe`'s pack gate and an upgrade's prune ask what each file counts as before they compare quality (`selection.md`, `tasks.md`, `acquire.md`, `upgrade.md`).
 
 ## A reading
 
@@ -74,6 +75,42 @@ The first line that applies decides:
 5. A copy that passed with no stated language does not make one redundant whose wanted language is stated (rule 15).
 6. Any other copy may.
    An `Unjudged` one, such as an AVI, may therefore still make a `Passed` one redundant.
+
+## Which copy takes a slot
+
+`takes_slot(new, cur)` says whether the standings of two files decide which of them serves a slot, and answers nothing when quality is to decide (`takes_slot_table`).
+A `Kept` file takes the slot from any other and gives it to none (rule 34).
+A `WrongSound` file takes no slot from another, and gives its own to any that is not `WrongSound` (rule 17).
+A `Due` file takes no slot from a `Passed` one (rule 16).
+Every other pair goes by quality, so a 1080p `Unchecked` copy takes the slot of a 720p `Passed` one, and `may_replace` keeps both.
+
+## The library as judged
+
+`Judged::of` judges every file of the counting records at once, from the stored readings, the decisions to keep and the current settings.
+Each file is judged for the title it is placed on, with the languages of whichever copy of that title has the most of them, since the record of a torrent added by hand lacks them until they are fetched (`a_title_s_languages_come_from_any_copy_that_has_them`).
+
+A file with a reading is judged by its tracks.
+One without is judged by how it came:
+
+- It is `Due` when `files_to_read` names it (`a_file_is_judged_by_its_tracks_and_is_due_without_a_reading`).
+- The one copy of a torrent DMM fetched passed the check of its fetch, so it is `Passed { stated: true }`, or `Unjudged` when its quality is marked `unverified` (`a_file_the_job_does_not_read_is_judged_by_how_it_came`).
+- Any other file is `Unjudged`.
+
+The scan places the files of a new torrent a little after it arrives, and an upgrade's swap comes before that.
+Until they are placed, a file with a reading is judged for the title the torrent was fetched for.
+Every other MKV or MP4 in it is `Due`, unless the torrent was fetched for a film or a single episode and has no reading (`a_torrent_the_scan_has_not_placed_is_judged_by_what_was_read`).
+So the files of a new pack that its check did not read cost no copy.
+
+Under the sound setting `original`, a title with no `spoken_languages` has never had its languages fetched, and its record may lack a language it is spoken in.
+`Judged` therefore counts a sound failure of such a title as `Unchecked(LanguageUnknown)`, and leaves a pass a pass (`a_sound_failure_waits_for_the_title_s_spoken_languages`).
+
+A kept file is `Kept` for each slot its decision has not ended for, and is judged as any other for the rest (`a_kept_file_is_kept_for_the_slots_its_keep_has_not_ended_for`).
+`holds_a_kept_file` answers for the whole torrent.
+It also holds for a kept file placed on no title, so that its torrent is not removed.
+
+`as_judged` gives a record whose files have `quality.unverified` set as their tracks say: false for `Passed`, true for `Unchecked`, and as recorded for the rest (rule 19).
+The planners rank that copy of the record, and it is never written back (`as_judged_sets_only_what_the_tracks_answer`).
+`states_the_language` is true for a file whose tracks state a wanted language, and the test of a file's name for a dub is then not made (rule 21).
 
 ## Waits
 

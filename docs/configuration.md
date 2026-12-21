@@ -157,6 +157,7 @@ The first start writes the record whatever it lacks, so after a start that lacke
   A value that is set and is no boolean word seeds `false`, the dry run the builds before fell back to, with a warning that says so; for this variable alone the fallback is not the default.
   Removal is additionally idle-gated (`UPGRADE_IDLE_SECS`, incl. its start-up grace) so it never interrupts an active stream.
   A torrent is removed whole, and only when every film or episode of a kept title that it holds is also served by another torrent at the **same or better quality** (quality first: resolution, then source tier, then checked before unchecked, an untagged axis counting as the lowest; see `docs/modules/tasks.md`).
+  The languages read from the files come before quality: a copy with the wrong sound, or one nobody has read, makes no other redundant, and for a day after a language setting changed nothing is removed (`docs/modules/languages.md`).
   A copy added directly gets no protection, unless its torrent holds a file DMM could not place (rule 31 of the torrent-holds-files design) or is a set DMM could not split (ruling 23 of its plan).
   Only settled (`Verified`) copies whose files DMM has read take part (rule 25): a `Pending` acquisition, or a torrent whose files are unread, is neither removed nor allowed to displace one.
   A torrent that holds a title with a record added within `UPGRADE_IDLE_SECS` (`tasks::fresh_dedup_groups`, e.g. an upgrade stage in flight) is left out of the plan, dry-run log included, until the window passes.

@@ -84,7 +84,7 @@ Consolidation's check that no file of the pack plays below an owned copy reads t
 
 **Picks** (rules 17 to 20 of the releases design): a pick's mark on a slot is live while the slot names the picked hash (`Store::try_live_slot_picks`).
 The selection repoint never moves a slot a live mark holds, and dedup counts the marked copy as serving its film or episode better than any other, so it never removes it and removes a better copy that only duplicates it.
-A mark on a copy since turned away for its slot holds nothing.
+A mark on a copy since turned away for its slot holds nothing, nor does one on a file with the wrong sound, and a file an admin keeps takes the slot from a pick ("Copies with the wrong languages" below).
 A copy of a pick still open, requested and not failed, is left alone: the repoint gives it no slot and keeps a slot it serves, and dedup neither removes it nor lets it make another copy redundant, until the pick job swaps it in.
 The upgrade engine defers a title with such a copy, as it defers a film with a `Pending` copy.
 The upgrade engine still upgrades a pick, judged against the picked copy's own quality, and never moves a slot to a release the admin passed over for it while the mark is live: the film path, the per-episode phases, pack correction and consolidation all leave such a release out.
@@ -185,8 +185,27 @@ Nor is a torrent whose files DMM has not read (rule 25).
 A copy of a release whose corrections row does not decode is left out of dedup altogether, as a copy repair hides is: the tree does not serve it, so it makes no other copy redundant and is not removed (ruling 10 of the re-match plan).
 The selection repoint does not move a slot onto such a copy either.
 A pick or a turned-away release changes how dedup compares copies (rules 18 and 25 of the releases design, under "Turned-away releases" and "Picks" above).
+So do the languages read from the two files (next section).
 A set DMM could not split is protected too, and the list rule never removes it either (ruling 23 of the plan, `docs/design/watchlists.md`): a torrent added directly that DMM reads as one film, with another video of 700 MB or more beside the film or beside nothing whose name is not the film's own title and year.
 Dedup removes nothing before first-start setup is finished, on a suspect listing, while the library is being read, or while `DEDUP_REMOVE_DUPLICATES` is off.
+
+## Copies with the wrong languages
+
+A check of a fetch and the reading job store the sound and subtitle tracks of each file, and `languages.rs` judges them against the current settings each time (`docs/modules/languages.md`).
+The rules are those of `docs/superpowers/specs/2026-12-21-checking-unread-files-design.md`.
+
+A copy with the wrong sound ranks below every other copy of its film or episode that is not turned away, whatever its resolution.
+It serves only while nothing else can, and the selection repoint moves its slot to any other copy, or gives a film with no slot one on another copy.
+A pick does not hold a slot for such a file (rule 22).
+It still counts as owned, so neither the reconcile job nor the episode monitor fetches the title as missing (`a_film_owned_only_with_the_wrong_sound_is_not_fetched_as_missing`, `a_show_owned_only_with_the_wrong_sound_is_not_fetched_as_missing`).
+
+Which copy serves and which copy may be deleted are two questions.
+A slot goes by resolution between a checked copy and an unchecked one, but an unchecked copy lets neither dedup nor a swap delete a checked one.
+Only a copy that passed lets them delete one with the wrong sound, and a file nobody has read yet lets them delete nothing.
+An AVI, whose tracks cannot be read, competes by quality as it always did.
+An admin's decision to keep a file puts it in its slot before any other copy, and its torrent is not removed as a duplicate or after a swap (rule 34).
+
+For a day after a language setting changed, no slot moves for it, dedup plans nothing and a swap prunes nothing, so a mistaken setting can be put back (rule 14).
 
 ## Fetch budget and back-off
 

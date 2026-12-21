@@ -603,11 +603,12 @@ pub(crate) fn pick_slot_files(
 
 /// What people said of the releases that `observe` reads as it settles a copy: the corrections of
 /// the copy's files (rule 16 of the re-match design), and the releases an admin turned away (rule
-/// 29 of the releases design).
+/// 29 of the releases design). With them the settings the sound of a file is judged by.
 #[derive(Clone, Copy)]
 struct Said<'a> {
     corrections: &'a [Correction],
     turned_away: &'a crate::turned_away::TurnedAway,
+    prefs: &'a QualityPrefs,
 }
 
 /// `ACQUIRE_DEAD_TIMEOUT_SECS` from `config`.
@@ -964,6 +965,16 @@ pub(crate) fn lang_req(prefs: &QualityPrefs, req: &AcquireRequest) -> probe::Lan
         original_language: req.original_language.clone(),
         spoken_languages: req.spoken_languages.clone().unwrap_or_default(),
     }
+}
+
+/// Whether a check of a file for `req` checks no audio language at all: under
+/// `AUDIO_LANGUAGE=original`, with the title's languages never fetched and no original language
+/// recorded, the wanted set is empty and `probe::verify` skips the audio check, so its `Pass`
+/// proves nothing about the audio.
+pub(crate) fn audio_unchecked(prefs: &QualityPrefs, req: &AcquireRequest) -> bool {
+    prefs.audio == crate::config::AudioReq::Original
+        && req.spoken_languages.is_none()
+        && crate::config::original_audio_languages(req.original_language.as_deref(), &[]).is_empty()
 }
 
 /// Number of consecutive deferred (transient-CDN) probes for a downloaded-but-Pending torrent
@@ -2268,7 +2279,9 @@ impl AcquisitionEngine {
     /// A copy takes the slot of a film or an episode its release is turned away for (rule 29 of
     /// the releases design) only when the slot is empty or already names it, never one another
     /// copy holds (ruling 9). An episode's slot held by a copy turned away for that episode goes to
-    /// this copy whatever their quality (rule 25).
+    /// this copy whatever their quality (rule 25). Between two copies that are not turned away the
+    /// languages of the two files, judged by the settings `prefs`, come before their quality
+    /// ([`crate::languages::takes_slot`]).
     async fn record_verified(
         &self,
         hash: &str,
@@ -2281,6 +2294,7 @@ impl AcquisitionEngine {
         let Said {
             corrections,
             turned_away,
+            prefs,
         } = said;
         let req = &settling.req;
         // Compute the episode set for a series (this hash's `provides` — the season-pack churn fix);
@@ -2426,12 +2440,14 @@ impl AcquisitionEngine {
                 .await;
             }
             MediaKind::Series => {
+                // What the languages of the library's files count as, read once a slot needs it.
+                let mut judged: Option<Option<crate::selection::DecidedTables>> = None;
                 for (s, e, path) in &eps {
                     let slot = crate::store::episode_slot(id, *s, *e);
                     let turned_away_for_it =
                         turned_away.refuses(hash, MediaKind::Series, id, &[(*s, *e)]);
                     let existing = self.store.get_selection(slot.clone()).await;
-                    let unless = existing
+                    let mut unless = existing
                         .as_ref()
                         .map(|existing| existing.hash.clone())
                         .filter(|held| {
@@ -2489,17 +2505,43 @@ impl AcquisitionEngine {
                             {
                                 true
                             }
+                            // Before the quality, the languages of the two files: a kept file
+                            // keeps its slot, one with the wrong sound gives it up to any other,
+                            // and this copy takes none with the wrong sound, nor with a file nobody
+                            // has read from a checked one (rules 16, 17 and 34 of the unread-files
+                            // design). While they cannot be told the slot stays.
                             Some(old) => {
-                                let old_quality = crate::selection::episode_slot_quality(
-                                    &old,
-                                    id,
-                                    &existing.file_path,
-                                );
-                                (new_quality.is_some() || old_quality.is_some())
-                                    && crate::selection::takes_slot_from(
-                                        (new_quality.as_ref(), path),
-                                        (old_quality, &existing.file_path),
-                                    )
+                                if judged.is_none() {
+                                    judged = Some(self.judged_for_a_slot(prefs).await);
+                                }
+                                if let Some(Some(tables)) = &judged {
+                                    let standing = |hash: &str, path: &str| {
+                                        tables.judged.standing(hash, path, &slot)
+                                    };
+                                    let by_sound = crate::languages::takes_slot(
+                                        standing(hash, path),
+                                        standing(&existing.hash, &existing.file_path),
+                                    );
+                                    // The mark of a pick with the wrong sound holds nothing.
+                                    if tables.void_picks.contains(&slot) {
+                                        unless = Some(existing.hash.clone());
+                                    }
+                                    by_sound.unwrap_or_else(|| {
+                                        let old = tables.judged.as_judged(&existing.hash, &old);
+                                        let old_quality = crate::selection::episode_slot_quality(
+                                            &old,
+                                            id,
+                                            &existing.file_path,
+                                        );
+                                        (new_quality.is_some() || old_quality.is_some())
+                                            && crate::selection::takes_slot_from(
+                                                (new_quality.as_ref(), path),
+                                                (old_quality, &existing.file_path),
+                                            )
+                                    })
+                                } else {
+                                    false
+                                }
                             }
                         },
                     };
@@ -2518,6 +2560,37 @@ impl AcquisitionEngine {
             }
         }
         true
+    }
+
+    /// What each file of the library counts as under `prefs`, read now for a slot another copy
+    /// serves. `None`, and no such slot is taken, when it cannot be read or a language setting
+    /// changed less than a day ago (rule 14 of the unread-files design).
+    async fn judged_for_a_slot(
+        &self,
+        prefs: &QualityPrefs,
+    ) -> Option<crate::selection::DecidedTables> {
+        let read = async {
+            let records = self.store.try_all_torrents().await?;
+            let now = now_secs();
+            crate::selection::DecidedTables::read_all_but_open_picks(
+                &self.store,
+                &records,
+                prefs,
+                now,
+            )
+            .await
+        };
+        match read.await {
+            Ok(tables) if tables.settling => {
+                debug!("observe: a language setting changed less than a day ago; no slot moves to the copy just checked");
+                None
+            }
+            Ok(tables) => Some(tables),
+            Err(e) => {
+                warn!("observe: what an admin decided could not be read ({e}); no slot another copy serves moves to the copy just checked");
+                None
+            }
+        }
     }
 
     /// Write `entry` to `slot` as `record_verified` writes the slots of a copy it settled, unless a
@@ -3461,6 +3534,7 @@ impl AcquisitionEngine {
                             Said {
                                 corrections: corrected,
                                 turned_away,
+                                prefs: &config.acquisition.prefs,
                             },
                         )
                         .await
@@ -4004,16 +4078,11 @@ impl AcquisitionEngine {
         release::wrong_audio_language(&named, &prefs)
     }
 
-    /// Whether a probe of a file for `req` checked no audio language at all: under
-    /// `AUDIO_LANGUAGE=original`, with the title's languages never fetched and no original language
-    /// recorded, the wanted set is empty and `probe::verify` skips the audio check, so its `Pass`
-    /// proves nothing about the audio. The upgrade engine asks the same, with the prefs of its own
-    /// pass, before it stages or adopts anything (`upgrade::staging_probe`).
+    /// Whether a probe of a file for `req` checked no audio language at all ([`audio_unchecked`]).
+    /// The upgrade engine asks the same, with the prefs of its own pass, before it stages or adopts
+    /// anything (`upgrade::staging_probe`).
     pub(crate) fn audio_unchecked(&self, prefs: &QualityPrefs, req: &AcquireRequest) -> bool {
-        prefs.audio == crate::config::AudioReq::Original
-            && req.spoken_languages.is_none()
-            && crate::config::original_audio_languages(req.original_language.as_deref(), &[])
-                .is_empty()
+        audio_unchecked(prefs, req)
     }
 
     /// Whether a single-film release of `req`'s film is still untried (rule 35): one the search
@@ -16288,7 +16357,16 @@ mod tests {
         pack_q: Option<crate::release::QualitySummary>,
         checked: bool,
     ) -> Store {
-        let st = store();
+        run_pack_gate_in(store(), single_q, pack_q, checked).await
+    }
+
+    /// [`run_pack_gate_probed`] over the store `st`.
+    async fn run_pack_gate_in(
+        st: Store,
+        single_q: Option<crate::release::QualitySummary>,
+        pack_q: Option<crate::release::QualitySummary>,
+        checked: bool,
+    ) -> Store {
         let base = AcquireRequest {
             imdb_id: "tt1".into(),
             tmdb_id: 27205,
@@ -16393,6 +16471,91 @@ mod tests {
         ])
         .await;
         st
+    }
+
+    /// Which copy serves S01E01 once the pack settled, with the single at `single` and the pack at
+    /// `pack` pixels, the tracks of their files for the episode read as given, and `ready` run on
+    /// the store before.
+    async fn first_episode_served_by(
+        (single, single_read): (u16, Option<&[&str]>),
+        (pack, pack_read): (u16, Option<&[&str]>),
+        ready: impl AsyncFnOnce(&Store),
+    ) -> String {
+        let q = |resolution: u16| {
+            Some(crate::release::QualitySummary {
+                cached: true,
+                source_tier: 6_000,
+                resolution,
+                score: 1,
+                unverified: false,
+            })
+        };
+        let st = store();
+        let read = [
+            ("hsingle", "E01.single.mkv", single_read),
+            ("hpack", "Show.S01E01.mkv", pack_read),
+        ];
+        for (hash, path, sound) in read {
+            let Some(sound) = sound else { continue };
+            let tracks = crate::languages::fixtures::mkv(sound, &["eng"]);
+            st.put_reading(hash.into(), path.into(), 1, tracks, 1)
+                .await
+                .unwrap();
+        }
+        ready(&st).await;
+        let st = run_pack_gate_in(st, q(single), q(pack), true).await;
+        let slot = |e| st.get_selection(crate::store::episode_slot(27205, 1, e));
+        assert_eq!(
+            slot(2).await.unwrap().hash,
+            "hpack",
+            "an empty slot is taken"
+        );
+        slot(1).await.unwrap().hash
+    }
+
+    /// Rule 17 in `observe`'s gate, before the quality: a holder with the wrong sound gives its slot
+    /// to a worse file, and an unread file takes none from a checked holder.
+    #[tokio::test]
+    async fn observe_pack_slot_gate_asks_the_sound_before_the_quality() {
+        let (eng, rus): (Option<&[&str]>, Option<&[&str]>) = (Some(&["eng"]), Some(&["rus"]));
+        for (single, pack, served_by) in [
+            ((1080, rus), (720, eng), "hpack"),
+            ((1080, rus), (720, None), "hpack"),
+            ((1080, rus), (1080, rus), "hsingle"),
+            ((720, eng), (1080, None), "hsingle"),
+            ((720, eng), (1080, eng), "hpack"),
+            ((720, eng), (1080, rus), "hsingle"),
+            ((720, None), (1080, None), "hpack"),
+        ] {
+            let served = first_episode_served_by(single, pack, async |_| {}).await;
+            assert_eq!(served, served_by, "{single:?} and {pack:?}");
+        }
+    }
+
+    /// The gate leaves the slot of a kept file, moves none in the day after a language setting
+    /// changed, and none while what an admin keeps cannot be read.
+    #[tokio::test]
+    async fn observe_pack_slot_gate_leaves_a_kept_file_and_waits_out_a_changed_setting() {
+        let (eng, rus): (Option<&[&str]>, Option<&[&str]>) = (Some(&["eng"]), Some(&["rus"]));
+        let keep = async |st: &Store| {
+            let keep = crate::languages::fixtures::keep(&[]);
+            st.keep_files("hsingle".into(), vec![("E01.single.mkv".into(), keep)])
+                .await
+                .unwrap();
+        };
+        let served = first_episode_served_by((720, rus), (1080, eng), keep).await;
+        assert_eq!(served, "hsingle");
+        for (ago, served_by) in [(6 * 3600, "hsingle"), (2 * 86_400, "hpack")] {
+            let changed = async |st: &Store| {
+                let at = (now_secs() - ago).to_string();
+                st.set_ui_setting("languages_changed_at", at).await.unwrap();
+            };
+            let served = first_episode_served_by((720, rus), (1080, eng), changed).await;
+            assert_eq!(served, served_by, "{ago}");
+        }
+        let unreadable = async |st: &Store| st.make_json_table_unreadable("kept_files");
+        let served = first_episode_served_by((720, rus), (1080, eng), unreadable).await;
+        assert_eq!(served, "hsingle");
     }
 
     /// The gate ranks like the scan loop's selection repoint (quality first, the score only within
@@ -16619,6 +16782,11 @@ mod tests {
         )
         .await
         .unwrap();
+        // The pack's file for the single's episode was read, so quality decides the slot.
+        let tracks = crate::languages::fixtures::mkv(&["eng"], &["eng"]);
+        st.put_reading("hpack".into(), "Show.S01E01.mkv".into(), 1, tracks, 1)
+            .await
+            .unwrap();
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
             torrent_info: Some(TI {
                 id: "tid_hpack".into(),

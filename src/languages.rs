@@ -3,16 +3,18 @@
 //! read from a file are judged against the current settings and its title's languages each time the
 //! answer is used. No I/O.
 
+use crate::acquire::{audio_unchecked, lang_req};
 use crate::config::{AudioReq, QualityPrefs, SubReq};
 use crate::probe::{
     is_known_language_code, lang_eq, to_iso639_2, verify, wanted_sound, LangReq, Track, TrackKind,
     Verify,
 };
-use crate::release::Container;
-use crate::store::OwnedStatus;
-use crate::torrents::{FileRecord, Origin, TorrentRecord};
+use crate::release::{Container, QualitySummary};
+use crate::scraper::MediaKind;
+use crate::store::{episode_slot, movie_slot, AcquireRequest, OwnedStatus};
+use crate::torrents::{FileRecord, Files, Origin, Placement, TitleRef, TorrentRecord};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// What was read from one file. The tracks are stored and not what they mean, so a changed setting
 /// or a file moved to another title needs no new read (rule 14).
@@ -165,6 +167,369 @@ pub fn may_replace(new: Standing, old: Standing) -> bool {
     }
 }
 
+/// What the standings of two copies' files say of which serves a slot, before their quality is
+/// asked (rules 16, 17 and 34): `Some(true)` when a file of standing `new` takes the slot from one
+/// of standing `cur`, `Some(false)` when it does not, and `None` when quality decides.
+pub(crate) fn takes_slot(new: Standing, cur: Standing) -> Option<bool> {
+    use Standing::{Due, Kept, Passed, WrongSound};
+    match (new, cur) {
+        (_, Kept) => Some(false),
+        (Kept, _) => Some(true),
+        (WrongSound, _) => Some(false),
+        (_, WrongSound) => Some(true),
+        (Due, Passed { .. }) => Some(false),
+        _ => None,
+    }
+}
+
+/// What each file of the library counts as under the current settings: the stored tracks judged for
+/// the title each file is placed on, and the decisions to keep one.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Judged {
+    /// By lowercased hash.
+    torrents: HashMap<String, JudgedTorrent>,
+}
+
+/// One torrent's files, as [`Judged`] holds them.
+#[derive(Debug, Clone, Default)]
+struct JudgedTorrent {
+    /// By path.
+    files: HashMap<String, JudgedFile>,
+    /// While the scan has not placed the torrent's files: what a file that is not in `files`
+    /// counts as.
+    unplaced: Option<Standing>,
+    /// An admin keeps one of its files.
+    keeps: bool,
+}
+
+/// One file, as [`Judged`] holds it.
+#[derive(Debug, Clone)]
+struct JudgedFile {
+    /// What it counts as when nobody keeps it.
+    standing: Standing,
+    /// `standing` comes from its tracks.
+    read: bool,
+    /// An admin keeps the file, for every slot but these.
+    kept_but_for: Option<Vec<String>>,
+}
+
+impl JudgedFile {
+    /// Whether a decision to keep it holds `slot`.
+    fn kept_for(&self, slot: &str) -> bool {
+        self.kept_but_for
+            .as_ref()
+            .is_some_and(|ended| !ended.iter().any(|s| s == slot))
+    }
+}
+
+/// What the store holds of one torrent's files.
+struct Stored<'a> {
+    readings: Option<&'a HashMap<String, Reading>>,
+    keeps: Option<&'a HashMap<String, Option<Keep>>>,
+}
+
+impl Stored<'_> {
+    fn tracks(&self, path: &str) -> Option<&[Track]> {
+        Some(&self.readings?.get(path)?.tracks)
+    }
+
+    /// The slots the decision to keep the file has ended for, or `None` when nobody keeps it. A row
+    /// that does not decode has ended for none.
+    fn kept_but_for(&self, path: &str) -> Option<Vec<String>> {
+        let keep = self.keeps?.get(path)?;
+        Some(keep.as_ref().map_or(Vec::new(), |k| k.ended_for.clone()))
+    }
+
+    /// The file at `path`, its tracks judged by `judge` when it was read, else counting as
+    /// `unread`.
+    fn judged(
+        &self,
+        path: &str,
+        unread: Standing,
+        judge: impl Fn(&[Track]) -> Standing,
+    ) -> JudgedFile {
+        let read = self.tracks(path).map(judge);
+        JudgedFile {
+            standing: read.unwrap_or(unread),
+            read: read.is_some(),
+            kept_but_for: self.kept_but_for(path),
+        }
+    }
+
+    /// Whether an admin keeps a file of `rec`. A decision to keep a file placed on a title holds
+    /// until it has ended for each of its slots, and any other until it has ended for one.
+    fn keep_one_of(&self, rec: &TorrentRecord) -> bool {
+        self.keeps.into_iter().flat_map(|k| k.keys()).any(|path| {
+            let ended = self.kept_but_for(path).unwrap_or_default();
+            let placed = rec.read_files().iter().find(|f| f.path == *path);
+            let slots = placed.map_or(Vec::new(), |f| slots_of(&f.placement));
+            if slots.is_empty() {
+                ended.is_empty()
+            } else {
+                slots.iter().any(|slot| !ended.contains(slot))
+            }
+        })
+    }
+}
+
+/// A title, as `(is a film, TMDB id)`.
+type TitleId = (bool, u64);
+
+fn title_id(title: TitleRef) -> TitleId {
+    (title.kind == MediaKind::Movie, title.tmdb_id)
+}
+
+/// The request for each title the counting records hold, from the record that has the most of its
+/// languages, the first of several.
+fn requests_by_title(records: &[(String, TorrentRecord)]) -> HashMap<TitleId, AcquireRequest> {
+    let known = |r: &AcquireRequest| (r.original_language.is_some(), r.spoken_languages.is_some());
+    let mut out: HashMap<TitleId, AcquireRequest> = HashMap::new();
+    for (_, copy) in crate::torrents::copies(records) {
+        let request = copy.request;
+        let id = (request.kind == MediaKind::Movie, request.tmdb_id);
+        if out
+            .get(&id)
+            .is_none_or(|best| known(&request) > known(best))
+        {
+            out.insert(id, request);
+        }
+    }
+    out
+}
+
+/// The slots of the film or the episodes a file is placed on.
+fn slots_of(placement: &Placement) -> Vec<String> {
+    match placement {
+        Placement::Film { tmdb_id } => vec![movie_slot(*tmdb_id)],
+        Placement::Episodes { tmdb_id, episodes } => episodes
+            .iter()
+            .map(|&(season, episode)| episode_slot(*tmdb_id, season, episode))
+            .collect(),
+        Placement::Nothing { .. } => Vec::new(),
+    }
+}
+
+impl Judged {
+    /// Judge the files of `records` by `readings`, `keeps` and the settings `prefs`, each for the
+    /// title it is placed on, with the languages any copy of that title has. A record that is only
+    /// shown is left out.
+    ///
+    /// A file with no reading is due when the reading job reads it ([`files_to_read`]). The one copy
+    /// of a torrent DMM fetched passed the check of its fetch, unless its quality is marked
+    /// unverified (rule 18). Any other is not judged. While the scan has not placed a torrent's
+    /// files, those that were read are judged for the title it was fetched for, and the others are
+    /// due unless the torrent is such a single copy.
+    pub(crate) fn of(
+        records: &[(String, TorrentRecord)],
+        readings: &Readings,
+        keeps: &Keeps,
+        prefs: &QualityPrefs,
+    ) -> Judged {
+        let requests = requests_by_title(records);
+        let judge = |tracks: &[Track], title: TitleRef| {
+            let request = requests.get(&title_id(title));
+            request.map_or(Standing::Unjudged, |r| judge_as(tracks, r, prefs))
+        };
+        let counting = records.iter().filter(|(_, rec)| rec.counts());
+        let torrents = counting
+            .map(|(hash, rec)| {
+                let hash = hash.to_ascii_lowercase();
+                let stored = Stored {
+                    readings: readings.get(&hash),
+                    keeps: keeps.get(&hash),
+                };
+                let (files, unplaced) = match &rec.files {
+                    Files::Read(files) => (placed_files(rec, files, &stored, judge), None),
+                    Files::Unread { episodes, quality } => {
+                        let single = episodes.len() < 2 && rec.titles.len() == 1;
+                        let unread = if !single || stored.readings.is_some() {
+                            Standing::Due
+                        } else {
+                            checked_at_its_fetch(rec, quality.as_ref()).unwrap_or(Standing::Due)
+                        };
+                        (unplaced_files(rec, &stored, unread, judge), Some(unread))
+                    }
+                };
+                let keeps = stored.keep_one_of(rec);
+                let judged = JudgedTorrent {
+                    files,
+                    unplaced,
+                    keeps,
+                };
+                (hash, judged)
+            })
+            .collect();
+        Judged { torrents }
+    }
+
+    /// What the file `path` of the torrent `hash` counts as for `slot`. A kept file whose keep has
+    /// ended for `slot` is judged as any other. A file it does not know is `Unjudged`.
+    pub(crate) fn standing(&self, hash: &str, path: &str, slot: &str) -> Standing {
+        let Some(torrent) = self.torrents.get(&hash.to_ascii_lowercase()) else {
+            return Standing::Unjudged;
+        };
+        match torrent.files.get(path) {
+            Some(file) if file.kept_for(slot) => Standing::Kept,
+            Some(file) => file.standing,
+            None if Container::from_name(path).is_verifiable() => {
+                torrent.unplaced.unwrap_or(Standing::Unjudged)
+            }
+            None => Standing::Unjudged,
+        }
+    }
+
+    /// Every standing a file of the torrent `hash` may have for `slot` while the scan has not placed
+    /// its files, when nothing says which file serves the slot.
+    pub(crate) fn unplaced(&self, hash: &str, slot: &str) -> Vec<Standing> {
+        let Some(torrent) = self.torrents.get(&hash.to_ascii_lowercase()) else {
+            return vec![Standing::Unjudged];
+        };
+        torrent
+            .files
+            .keys()
+            .map(|path| self.standing(hash, path, slot))
+            .chain(torrent.unplaced)
+            .collect()
+    }
+
+    /// Whether the tracks of the file state a wanted language, so it is no dub whatever its name
+    /// says.
+    pub(crate) fn states_the_language(&self, hash: &str, path: &str) -> bool {
+        self.torrents
+            .get(&hash.to_ascii_lowercase())
+            .and_then(|torrent| torrent.files.get(path))
+            .is_some_and(|file| file.read && file.standing == Standing::Passed { stated: true })
+    }
+
+    /// Whether an admin keeps a file of the torrent, whose torrent is then never removed for
+    /// another copy (rule 34).
+    pub(crate) fn holds_a_kept_file(&self, hash: &str) -> bool {
+        self.torrents
+            .get(&hash.to_ascii_lowercase())
+            .is_some_and(|torrent| torrent.keeps)
+    }
+
+    /// `rec` with each file's `quality.unverified` as judged: false when it passed, true when it is
+    /// unchecked. A kept file keeps its own, and so does one with any other standing. Never written
+    /// back.
+    pub(crate) fn as_judged(&self, hash: &str, rec: &TorrentRecord) -> TorrentRecord {
+        let mut rec = rec.clone();
+        let Some(torrent) = self.torrents.get(&hash.to_ascii_lowercase()) else {
+            return rec;
+        };
+        let Files::Read(files) = &mut rec.files else {
+            return rec;
+        };
+        for file in files {
+            let Some(judged) = torrent.files.get(&file.path) else {
+                continue;
+            };
+            let kept = slots_of(&file.placement).iter().any(|s| judged.kept_for(s));
+            if let (Some(quality), false) = (&mut file.quality, kept) {
+                match judged.standing {
+                    Standing::Passed { .. } => quality.unverified = false,
+                    Standing::Unchecked(_) => quality.unverified = true,
+                    _ => {}
+                }
+            }
+        }
+        rec
+    }
+
+    /// `records`, each [as judged](Self::as_judged), for a planner that ranks their files.
+    pub(crate) fn all_as_judged(
+        &self,
+        records: &[(String, TorrentRecord)],
+    ) -> Vec<(String, TorrentRecord)> {
+        records
+            .iter()
+            .map(|(hash, rec)| (hash.clone(), self.as_judged(hash, rec)))
+            .collect()
+    }
+}
+
+/// What a file with these tracks counts as on the title `req` names ([`judge`]). Under the sound
+/// setting `original`, a title whose spoken languages were never fetched may be in one DMM does not
+/// know of, so a file whose sound fails is unchecked.
+fn judge_as(tracks: &[Track], req: &AcquireRequest, prefs: &QualityPrefs) -> Standing {
+    let unknown = audio_unchecked(prefs, req);
+    let half_known = prefs.audio == AudioReq::Original && req.spoken_languages.is_none();
+    match judge(tracks, &lang_req(prefs, req), unknown) {
+        Standing::WrongSound | Standing::Unchecked(Why::AssumedSound) if half_known => {
+            Standing::Unchecked(Why::LanguageUnknown)
+        }
+        standing => standing,
+    }
+}
+
+/// What the one copy of a torrent DMM fetched counts as without a reading: it passed the check of
+/// its fetch, unless `quality` marks it as unverified. `None` for a torrent DMM did not fetch, or
+/// has not checked yet.
+fn checked_at_its_fetch(rec: &TorrentRecord, quality: Option<&QualitySummary>) -> Option<Standing> {
+    (rec.origin == Origin::Fetched && rec.status == OwnedStatus::Verified).then(|| {
+        if quality.is_some_and(|q| q.unverified) {
+            Standing::Unjudged
+        } else {
+            Standing::Passed { stated: true }
+        }
+    })
+}
+
+/// The files of `rec`, `files`, that are placed on a title, each judged by `judge` for it.
+fn placed_files(
+    rec: &TorrentRecord,
+    files: &[FileRecord],
+    stored: &Stored<'_>,
+    judge: impl Fn(&[Track], TitleRef) -> Standing,
+) -> HashMap<String, JudgedFile> {
+    let due: HashSet<&str> = files_to_read(rec).iter().map(|f| f.path.as_str()).collect();
+    let placed: Vec<(&FileRecord, TitleRef)> = files
+        .iter()
+        .filter_map(|f| Some((f, f.placement.title()?)))
+        .collect();
+    let single = placed.len() == 1;
+    placed
+        .into_iter()
+        .map(|(file, title)| {
+            let unread = if due.contains(file.path.as_str()) {
+                Standing::Due
+            } else if single && Container::from_name(&file.path).is_verifiable() {
+                checked_at_its_fetch(rec, file.quality.as_ref()).unwrap_or(Standing::Unjudged)
+            } else {
+                Standing::Unjudged
+            };
+            let judged = stored.judged(&file.path, unread, |tracks| judge(tracks, title));
+            (file.path.clone(), judged)
+        })
+        .collect()
+}
+
+/// The files of `rec`, which the scan has not placed yet, that the store holds something of, each
+/// judged by `judge` for the title the torrent was fetched for. One that was not read counts as
+/// `unread`.
+fn unplaced_files(
+    rec: &TorrentRecord,
+    stored: &Stored<'_>,
+    unread: Standing,
+    judge: impl Fn(&[Track], TitleRef) -> Standing,
+) -> HashMap<String, JudgedFile> {
+    let Some(held) = rec.primary() else {
+        return HashMap::new();
+    };
+    let title = TitleRef {
+        kind: held.kind,
+        tmdb_id: held.tmdb_id,
+    };
+    let read = stored.readings.into_iter().flat_map(|r| r.keys());
+    let kept = stored.keeps.into_iter().flat_map(|k| k.keys());
+    read.chain(kept)
+        .map(|path| {
+            let judged = stored.judged(path, unread, |tracks| judge(tracks, title));
+            (path.clone(), judged)
+        })
+        .collect()
+}
+
 /// How long after a change of a language setting nothing is replaced or deleted for its languages
 /// (rule 14).
 pub const SETTLE_SECS: u64 = 86_400;
@@ -238,12 +603,81 @@ pub(crate) mod fixtures {
             searched_at: None,
         }
     }
+
+    /// The settings the tests judge under: sound `original`, subtitles `en`.
+    pub(crate) fn prefs() -> QualityPrefs {
+        QualityPrefs {
+            audio: AudioReq::Original,
+            subtitle: SubReq::Lang("en".into()),
+            ..crate::config::AcquisitionConfig::default().prefs
+        }
+    }
+
+    /// `title` with its languages fetched: made in English.
+    pub(crate) fn in_english(title: crate::torrents::HeldTitle) -> crate::torrents::HeldTitle {
+        crate::torrents::HeldTitle {
+            original_language: Some("en".into()),
+            spoken_languages: Some(vec!["en".into()]),
+            ..title
+        }
+    }
+
+    /// The stored readings `rows` names: a hash, a path and what the file's tracks are.
+    pub(crate) fn readings(rows: Vec<(&str, &str, Reading)>) -> Readings {
+        let mut readings = Readings::new();
+        for (hash, path, reading) in rows {
+            let files = readings.entry(hash.into()).or_default();
+            files.insert(path.into(), reading);
+        }
+        readings
+    }
+
+    /// Store English sound and subtitles as the reading of every file of the library that has none
+    /// and that the reading job reads, as a library stands once the job has been through it.
+    pub(crate) async fn read_every_file(store: &crate::store::Store) {
+        let read = store.all_readings().await;
+        for (hash, rec) in store.all_torrents().await {
+            for file in files_to_read(&rec) {
+                if read.get(&hash).is_some_and(|r| r.contains_key(&file.path)) {
+                    continue;
+                }
+                let tracks = mkv(&["eng"], &["eng"]);
+                store
+                    .put_reading(hash.clone(), file.path.clone(), file.bytes, tracks, 1)
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
+    /// The decision of the admin "a1" to keep a file, ended for the slots `ended_for`.
+    pub(crate) fn keep(ended_for: &[&str]) -> Keep {
+        Keep {
+            by: "a1".into(),
+            by_name: "Ada".into(),
+            at: 1,
+            bytes: 1,
+            ended_for: ended_for.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    /// The stored decisions to keep `files`, each a hash and a path.
+    pub(crate) fn kept(files: &[(&str, &str)]) -> Keeps {
+        let mut keeps = Keeps::new();
+        for (hash, path) in files {
+            let rows = keeps.entry(hash.to_string()).or_default();
+            rows.insert(path.to_string(), Some(keep(&[])));
+        }
+        keeps
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::fixtures::{mkv, reading};
+    use super::fixtures::{in_english, keep, mkv, prefs, reading, readings};
     use super::*;
+    use crate::torrents::fixtures::{added_directly, episode_file, fetched, film, film_file, show};
+    use crate::torrents::HeldTitle;
 
     /// Sound `original` and subtitles `en`, for a title in `language`.
     fn title_in(language: &str) -> LangReq {
@@ -404,6 +838,236 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn takes_slot_table() {
+        let passed = Standing::Passed { stated: true };
+        let unstated = Standing::Passed { stated: false };
+        let wrong = Standing::WrongSound;
+        let unchecked = Standing::Unchecked(Why::Subtitles);
+        let unjudged = Standing::Unjudged;
+        let due = Standing::Due;
+        let kept = Standing::Kept;
+        let (yes, no) = (Some(true), Some(false));
+        let curs = [passed, unstated, wrong, unchecked, unjudged, due, kept];
+        // A row is the copy that would take the slot, and its answers are for `curs` in that order.
+        let table = [
+            (passed, [None, None, yes, None, None, None, no]),
+            (unstated, [None, None, yes, None, None, None, no]),
+            (wrong, [no; 7]),
+            (unchecked, [None, None, yes, None, None, None, no]),
+            (unjudged, [None, None, yes, None, None, None, no]),
+            (due, [no, no, yes, None, None, None, no]),
+            (kept, [yes, yes, yes, yes, yes, yes, no]),
+        ];
+        for (new, answers) in table {
+            for (cur, answer) in curs.into_iter().zip(answers) {
+                assert_eq!(takes_slot(new, cur), answer, "{new:?} from {cur:?}");
+            }
+        }
+    }
+
+    // ── what each file of the library counts as ─────────────────────────────────
+
+    const FILM: u64 = 37724;
+    const PATH: &str = "Film/Film.mkv";
+
+    fn quality(unverified: bool) -> Option<QualitySummary> {
+        Some(QualitySummary {
+            cached: true,
+            source_tier: 6_000,
+            resolution: 1080,
+            score: 1,
+            unverified,
+        })
+    }
+
+    /// A torrent added directly that holds the film `title`, its one file at `path`.
+    fn film_added(title: HeldTitle, path: &str) -> TorrentRecord {
+        let file = FileRecord {
+            quality: quality(false),
+            ..film_file(path, 1, FILM)
+        };
+        added_directly(vec![title], vec![file])
+    }
+
+    fn skyfall() -> HeldTitle {
+        in_english(film(FILM, "Skyfall", "2012"))
+    }
+
+    /// What the file `PATH` of the torrent "a" counts as for the film's slot.
+    fn standing_of(records: &[(String, TorrentRecord)], readings: &Readings) -> Standing {
+        Judged::of(records, readings, &Keeps::new(), &prefs()).standing(
+            "A",
+            PATH,
+            &movie_slot(FILM),
+        )
+    }
+
+    #[test]
+    fn a_file_is_judged_by_its_tracks_and_is_due_without_a_reading() {
+        let records = [("A".to_string(), film_added(skyfall(), PATH))];
+        let wrong = readings(vec![("a", PATH, reading(&["rus"], &["eng"]))]);
+        assert_eq!(standing_of(&records, &wrong), Standing::WrongSound);
+        assert_eq!(standing_of(&records, &Readings::new()), Standing::Due);
+        // A file or a torrent it does not know is not judged.
+        let judged = Judged::of(&records, &wrong, &Keeps::new(), &prefs());
+        let slot = movie_slot(FILM);
+        assert_eq!(judged.standing("a", "Other.mkv", &slot), Standing::Unjudged);
+        assert_eq!(judged.standing("b", PATH, &slot), Standing::Unjudged);
+    }
+
+    /// A container the probe cannot parse is not judged, and the one copy of a torrent DMM fetched
+    /// passed the check of its fetch unless that check is marked as not made (rule 18).
+    #[test]
+    fn a_file_the_job_does_not_read_is_judged_by_how_it_came() {
+        let avi = "Film/Film.avi";
+        let added = [("a".to_string(), film_added(skyfall(), avi))];
+        let judged = Judged::of(&added, &Readings::new(), &Keeps::new(), &prefs());
+        let slot = movie_slot(FILM);
+        assert_eq!(judged.standing("a", avi, &slot), Standing::Unjudged);
+
+        for (path, unverified, counts_as) in [
+            (PATH, false, Standing::Passed { stated: true }),
+            (PATH, true, Standing::Unjudged),
+            (avi, false, Standing::Unjudged),
+        ] {
+            let file = FileRecord {
+                quality: quality(unverified),
+                ..film_file(path, 1, FILM)
+            };
+            let one = fetched(&skyfall(), vec![skyfall()], vec![file]);
+            let records = [("a".to_string(), one)];
+            let judged = Judged::of(&records, &Readings::new(), &Keeps::new(), &prefs());
+            assert_eq!(judged.standing("a", path, &slot), counts_as, "{path}");
+        }
+    }
+
+    /// A copy whose record lacks the title's languages is judged by those another copy has.
+    #[test]
+    fn a_title_s_languages_come_from_any_copy_that_has_them() {
+        let unknown = HeldTitle {
+            original_language: None,
+            spoken_languages: None,
+            ..skyfall()
+        };
+        let rus = readings(vec![("a", PATH, reading(&["rus"], &["eng"]))]);
+        let alone = [("a".to_string(), film_added(unknown, PATH))];
+        assert_eq!(
+            standing_of(&alone, &rus),
+            Standing::Unchecked(Why::LanguageUnknown)
+        );
+        let [alone] = alone;
+        let beside = [
+            alone,
+            ("b".to_string(), film_added(skyfall(), "Other/Film.mkv")),
+        ];
+        assert_eq!(standing_of(&beside, &rus), Standing::WrongSound);
+    }
+
+    /// While the spoken languages of a title were never fetched, a file whose sound fails is
+    /// unchecked. One that passes passes.
+    #[test]
+    fn a_sound_failure_waits_for_the_title_s_spoken_languages() {
+        let half_known = HeldTitle {
+            spoken_languages: None,
+            ..skyfall()
+        };
+        let records = [("a".to_string(), film_added(half_known, PATH))];
+        let rus = readings(vec![("a", PATH, reading(&["rus"], &["eng"]))]);
+        assert_eq!(
+            standing_of(&records, &rus),
+            Standing::Unchecked(Why::LanguageUnknown)
+        );
+        let eng = readings(vec![("a", PATH, reading(&["eng"], &["eng"]))]);
+        assert_eq!(
+            standing_of(&records, &eng),
+            Standing::Passed { stated: true }
+        );
+    }
+
+    /// Rule 34: a kept file is not judged, and once its keep has ended for a slot it is judged
+    /// there as any other. A keep that does not decode has ended for none.
+    #[test]
+    fn a_kept_file_is_kept_for_the_slots_its_keep_has_not_ended_for() {
+        let show = in_english(show(7, "A Show", "2020"));
+        let both = episode_file("S01E01E02.mkv", 1, 7, &[(1, 1), (1, 2)]);
+        let records = [("a".to_string(), added_directly(vec![show], vec![both]))];
+        let rus = readings(vec![("a", "S01E01E02.mkv", reading(&["rus"], &["eng"]))]);
+        let slots = [episode_slot(7, 1, 1), episode_slot(7, 1, 2)];
+        let under = |row: Option<Keep>| {
+            let rows = HashMap::from([("S01E01E02.mkv".to_string(), row)]);
+            let keeps = Keeps::from([("a".to_string(), rows)]);
+            let judged = Judged::of(&records, &rus, &keeps, &prefs());
+            let of = |slot: &String| judged.standing("a", "S01E01E02.mkv", slot);
+            (judged.holds_a_kept_file("A"), slots.each_ref().map(of))
+        };
+        let (kept, wrong) = (Standing::Kept, Standing::WrongSound);
+        assert_eq!(under(Some(keep(&[]))), (true, [kept, kept]));
+        assert_eq!(under(Some(keep(&[&slots[0]]))), (true, [wrong, kept]));
+        assert_eq!(
+            under(Some(keep(&[&slots[0], &slots[1]]))),
+            (false, [wrong, wrong])
+        );
+        assert_eq!(under(None), (true, [kept, kept]));
+    }
+
+    #[test]
+    fn as_judged_sets_only_what_the_tracks_answer() {
+        let unverified = |tracks: Option<Reading>, was: bool| {
+            let mut rec = film_added(skyfall(), PATH);
+            let Files::Read(files) = &mut rec.files else {
+                unreachable!()
+            };
+            files[0].quality = quality(was);
+            let rows = tracks.map(|t| ("a", PATH, t)).into_iter().collect();
+            let records = [("a".to_string(), rec.clone())];
+            let judged = Judged::of(&records, &readings(rows), &Keeps::new(), &prefs());
+            let judged = judged.as_judged("A", &rec);
+            judged.read_files()[0].quality.as_ref().unwrap().unverified
+        };
+        assert!(!unverified(Some(reading(&["eng"], &["eng"])), true));
+        assert!(unverified(Some(reading(&["eng"], &[])), false));
+        // Due, or with the wrong sound: as stored.
+        for was in [true, false] {
+            assert_eq!(unverified(None, was), was);
+            assert_eq!(unverified(Some(reading(&["rus"], &[])), was), was);
+        }
+    }
+
+    /// Before the scan has placed a torrent's files, the ones that were read are judged for the
+    /// title it was fetched for, and a pack's others are due.
+    #[test]
+    fn a_torrent_the_scan_has_not_placed_is_judged_by_what_was_read() {
+        let title = in_english(show(7, "A Show", "2020"));
+        let unread = |episodes: Vec<(u32, u32)>, unverified: bool| TorrentRecord {
+            files: Files::Unread {
+                episodes,
+                quality: quality(unverified),
+            },
+            ..fetched(&title, vec![title.clone()], vec![])
+        };
+        let of = |rec: TorrentRecord, rows| {
+            let records = [("a".to_string(), rec)];
+            let judged = Judged::of(&records, &readings(rows), &Keeps::new(), &prefs());
+            let slot = episode_slot(7, 1, 1);
+            (
+                judged.standing("a", "S01E01.mkv", &slot),
+                judged.standing("a", "S01E02.mkv", &slot),
+            )
+        };
+        let passed = Standing::Passed { stated: true };
+        let eng = || vec![("a", "S01E01.mkv", reading(&["eng"], &["eng"]))];
+        let pack = vec![(1, 1), (1, 2)];
+        assert_eq!(
+            of(unread(pack.clone(), false), eng()),
+            (passed, Standing::Due)
+        );
+        assert_eq!(of(unread(vec![(1, 1)], false), vec![]).0, passed);
+        assert_eq!(of(unread(vec![(1, 1)], true), vec![]).0, Standing::Unjudged);
+        let rus = vec![("a", "S01E01.mkv", reading(&["rus"], &["eng"]))];
+        assert_eq!(of(unread(pack, false), rus).0, Standing::WrongSound);
     }
 
     /// Two spellings of one code are one language. Any other change is a change, also one between a
