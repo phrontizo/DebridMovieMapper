@@ -206,10 +206,12 @@ When the turned-away releases, the marks, the pick requests, the files an admin 
 
 **The languages of a replaced copy** can keep it too (rules 14 to 18 and 34 of `docs/superpowers/specs/2026-12-21-checking-unread-files-design.md`).
 A torrent with a file an admin keeps is never pruned (`a_swap_never_deletes_the_torrent_of_a_kept_file`).
-A replaced torrent also stays when it holds a copy of the swapped title whose place no copy left may take by `languages::may_replace` (`tasks::irreplaceable_torrents`, `a_swap_deletes_only_a_copy_the_new_one_may_replace`).
-The copies left are the new one and every other that can serve, less those turned away for the film or the episode and the copies of open picks (`a_swap_deletes_a_copy_that_any_copy_left_may_replace`).
+A replaced torrent also stays when it holds a copy of the swapped title whose place no copy left may take (`tasks::irreplaceable_torrents`).
+The new copy may when `languages::may_replace` lets it, since the visit has compared their quality (`a_swap_deletes_only_a_copy_the_new_one_may_replace`).
+Any other copy that can serve must also serve the film or the episode at least as well, as dedup compares the two (`a_swap_deletes_a_copy_another_copy_left_serves_as_well`), so a 480p copy that happens to be there costs no checked 720p one (`a_worse_copy_left_lets_a_swap_delete_no_copy`).
+Copies turned away for the film or the episode and the copies of open picks do not count.
 The probe before a swap reads one file, so the other files of a new pack are unread and cost no checked copy: consolidation moves the slots to the pack and keeps those singles, and dedup removes them once the reading job has read the pack's files (`a_swap_onto_an_unread_pack_deletes_no_checked_one`).
-For a day after a language setting changed a swap prunes nothing (`a_language_changed_and_put_back_within_the_day_changes_nothing`).
+For a day after a language setting changed a swap prunes nothing (`a_language_changed_and_put_back_within_the_day_changes_nothing`), and a visit counts every replaced torrent as staying when it asks what to stage (below).
 
 **Nothing is staged that dedup would remove again** (ruling 29).
 Dedup ranks copies by what their files show, at `selection::served_rank`, and knows nothing of why the upgrade preferred the new one.
@@ -222,6 +224,15 @@ Phase (1) asks about the singleton, and consolidation, before its first candidat
 A copy turned away for the film or episode, or an open pick's copy, gives no rank, since dedup weighs neither against a new copy (`a_copy_turned_away_that_stays_does_not_hold_back_an_upgrade`).
 Nor does a copy whose file has the wrong sound or is unchecked, since dedup lets neither cost the new one, which passes its check (`a_staying_copy_that_did_not_pass_holds_nothing_against_a_new_one`).
 The question deletes nothing, so it takes no lock: the swap asks rule 40 again under `AppState::redundant_removal`.
+A visit knows the languages of a release only once it is staged, so `apply_upgrade` asks again between the check and the swap, for a film, a single episode and an over-ceiling pack (ruling V of the unread-files plan).
+`undone_by_dedup` runs dedup's own planner on the library as the swap would leave it, with the new copy's files placed as the scan will place them (`LibraryNow`).
+When dedup would delete the new copy for one that stays, the release is rolled back and the next one is tried (`a_release_dedup_would_remove_again_is_dropped_before_the_swap_and_remembered`, `the_release_after_a_dropped_one_is_tried`).
+So a copy above the cap that states its language waits for a release that states one too, with downgrades on and as a stopgap.
+The engine remembers the dropped release for its title until DMM restarts (`AcquisitionEngine::upgrade_was_undone`) and does not blacklist it, since a title with no copy may take it.
+A release that ranks higher than each copy that stays is adopted beside them, and the next visit adds nothing (`a_better_release_with_no_stated_language_is_adopted_beside_the_old_copy`).
+A release dropped because a language setting changed while it was staged is not remembered (`no_copy_above_the_cap_is_replaced_in_the_day_after_a_language_setting_changed`).
+While the cached file lists cannot be read the swap waits (`a_swap_waits_while_the_cached_file_lists_cannot_be_read`).
+The question is asked whatever `DEDUP_REMOVE_DUPLICATES` says.
 A handler a test drives without a pass reads an empty listing, under which no torrent serves, as pack correction (3) asks its own question.
 An ordinary upgrade to a better copy is still staged, and only the slot moves (`an_unchecked_copy_that_stays_is_not_replaced_by_a_copy_dedup_would_remove`, `an_unchecked_episode_that_stays_is_not_replaced_by_a_copy_dedup_would_remove`, `a_corrective_downgrade_is_not_staged_over_a_set_another_kept_film_needs`, `a_pack_of_equal_rank_is_not_staged_over_singles_that_stay`, `an_upgrade_to_a_better_copy_is_staged_though_the_set_it_replaces_stays`).
 Asked before staging, as pack correction's question is too, `prunable_after_swap` logs what would stay after a swap rather than what a swap keeps (`Asked::BeforeStaging`).

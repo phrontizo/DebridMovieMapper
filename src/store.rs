@@ -7786,19 +7786,24 @@ impl Store {
         Self::flatten_join_app(result)
     }
 
-    /// Every stored reading. A row that does not decode is logged and left out, so its file counts
-    /// as unread, and a read that fails as a whole is logged and gives none (rule 11 of the
-    /// unread-files design).
-    pub async fn all_readings(&self) -> Readings {
+    /// Every stored reading. A row that does not decode is logged and given as `None`: its file is
+    /// read again. A read that fails as a whole fails the call, and nothing may then be replaced or
+    /// deleted for its languages, since a file whose reading is missing can count as one that passed
+    /// (rule 11 of the unread-files design).
+    pub async fn try_all_readings(&self) -> Result<Readings, AppError> {
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || {
-            file_rows::<Reading>(&db, FILE_LANGUAGES_TABLE, "its file counts as unread")
+            file_rows::<Reading>(&db, FILE_LANGUAGES_TABLE, "its file is read again")
         })
         .await;
-        let rows = Self::flatten_join_app(result)
-            .inspect_err(|e| error!("all_readings: {e}"))
-            .unwrap_or_default();
-        let mut out = Readings::new();
+        Self::flatten_join_app(result)
+    }
+
+    /// Test helper: every reading that decodes, and none when the table cannot be read.
+    #[cfg(test)]
+    pub(crate) async fn all_readings(&self) -> HashMap<String, HashMap<String, Reading>> {
+        let rows = self.try_all_readings().await.unwrap_or_default();
+        let mut out = HashMap::new();
         for (hash, files) in rows {
             let read: HashMap<String, Reading> = files
                 .into_iter()
@@ -18091,7 +18096,7 @@ mod tests {
     }
 
     /// Rule 11: such a row is no reading, so the file is read again, and that reading takes its
-    /// place. A table that cannot be read holds no readings.
+    /// place. The caller hears of the row, and of a table that cannot be read.
     #[tokio::test]
     async fn a_reading_that_does_not_decode_is_no_reading_and_is_written_over() {
         let st = Store::in_memory();
@@ -18099,6 +18104,9 @@ mod tests {
             .await
             .unwrap();
         st.put_raw_row("file_languages", "aaaa|E02.mkv", b"not a reading");
+        let rows = &st.try_all_readings().await.unwrap()["aaaa"];
+        assert!(rows["E01.mkv"].is_some());
+        assert_eq!(rows["E02.mkv"], None);
         assert_eq!(paths(&st.all_readings().await["aaaa"]), ["E01.mkv"]);
 
         // It is not a reading a search can be noted on either.
@@ -18116,7 +18124,7 @@ mod tests {
         );
 
         st.make_json_table_unreadable("file_languages");
-        assert!(st.all_readings().await.is_empty());
+        assert!(st.try_all_readings().await.is_err());
     }
 
     #[tokio::test]

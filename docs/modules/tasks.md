@@ -51,7 +51,9 @@ A copy with the wrong sound makes no other redundant, and is redundant itself be
 A copy whose file nobody has read makes no other redundant either, so a torrent added by hand costs no copy until the reading job has read it (`two_unread_copies_delete_neither`, `an_unread_1080p_pack_deletes_no_checked_720p_copy`).
 An unchecked copy costs neither one that passed nor one with the wrong sound (`an_unchecked_copy_deletes_no_wrong_sound_one_and_no_checked_one`).
 One that passed with no language stated costs none that states a wanted one (`a_copy_that_passes_with_no_stated_language_deletes_no_copy_that_states_it`).
+A fetched MKV or MP4 marked `unverified` with no reading is unchecked too (`a_fetched_copy_whose_tracks_were_not_found_deletes_no_checked_one`).
 An AVI, whose tracks nobody can read, costs what it did by rank alone (`an_avi_deletes_what_it_deletes_today`).
+An AVI may cost a checked copy and an unchecked MKV the AVI, so the plan can hold both; the last check before the deletes, against the copies left, then keeps the checked copy of a kept title and logs a warning (`a_checked_copy_stays_when_the_copy_that_would_cost_it_goes_too`).
 The files are compared one by one, so a pack with one file in the wrong language stays while it alone holds another kept episode (`a_pack_with_one_wrong_file_stays_while_it_alone_holds_another_episode`).
 The test is inert under `AUDIO_LANGUAGE=original` for a title with no recorded language.
 Dedup never consults `MAX_RESOLUTION` (a copy above it is never ranked down for it), so it never trades resolution down (a corrective downgrade stays the upgrade engine's job under `ALLOW_RESOLUTION_DOWNGRADE`).
@@ -73,7 +75,8 @@ A copy of a title nobody keeps is never needed, so it keeps no torrent, even whe
 How a copy arrived plays no other part (`dedup_removes_a_worse_duplicate_whatever_way_it_arrived`, `dedup_removes_a_covered_show_pack_whatever_way_it_arrived`).
 What an admin decided comes before quality (rules 18, 25 and 29 of the releases design).
 `dedup_owned` reads it once per pass through `selection::DecidedTables::read`: the turned-away releases, the live pick marks, the pick requests and the files an admin keeps, with what the languages of each file count as.
-A copy turned away for its film or episode serves it worse than any other copy, so it makes no other copy redundant, and any copy that is not turned away makes it redundant (`a_turned_away_copy_makes_no_other_copy_redundant`).
+A copy turned away for its film or episode serves it worse than any other copy, so it makes no other copy redundant, and any copy that is not turned away makes it redundant when the languages of the two files allow it (`a_turned_away_copy_makes_no_other_copy_redundant`).
+It stays beside a copy nobody has read, and when it passed also beside one that did not, or that states no wanted language where it does.
 A torrent turned away for something it holds is still no candidate while a `selection` slot names it, so it serves until the repoint has moved its slots to replacements that passed their checks (`a_copy_marked_bad_stays_until_a_replacement_serves_its_slot`).
 It stays while it holds the only copy of another kept episode or title, as any torrent does (`a_pack_bad_for_one_episode_stays_while_it_is_the_only_copy_of_another_kept_episode`, `a_set_turned_away_stays_while_another_kept_title_needs_it`).
 The copy a live mark names for a slot serves that film or episode better than any other copy, so every other copy of it is redundant, and the marked torrent is never a candidate (`a_picked_copy_is_kept_over_a_better_one`, `dedup_keeps_the_picked_copy_and_deletes_the_better_one`).
@@ -81,7 +84,7 @@ A mark on a copy turned away for its slot, or on a file with the wrong sound, co
 A torrent with a file an admin keeps is never a candidate, and the kept file makes no other copy redundant (rules 34 and 35 of the unread-files design, `the_torrent_of_a_kept_file_is_never_removed_nor_makes_another_redundant`).
 The copy of an open pick (a request that has not failed, decision 20 of the releases plan) serves nothing in dedup, as a `Pending` copy does, so it is neither removed nor makes the copy it is to replace redundant before the pick job swaps it in (`a_copy_of_an_open_pick_is_never_removed`).
 When any of those tables cannot be read, nothing is planned that pass and a warning says so (`dedup_removes_nothing_while_a_decided_table_cannot_be_read`, `keeps_that_cannot_be_read_delete_nothing`).
-Stored readings that cannot be read leave their files unread, which make nothing redundant.
+The stored readings are one of those tables, since a dub DMM fetched counts as passed without its reading; one that does not decode leaves its file unread, which makes nothing redundant (`a_reading_that_cannot_be_read_deletes_nothing`).
 Nothing is planned, and no dry run logged, for a day after a language setting changed (rule 14 of that design, `dedup_removes_nothing_for_a_day_after_a_language_setting_changed`).
 A torrent that holds a title with a record added within `UPGRADE_IDLE_SECS` (`fresh_dedup_groups`: an upgrade swap may be in flight) is left out of the plan, dry-run log included, until the window passes.
 Where dedup prefers the old copy it would otherwise delete the just-staged one while the swap prunes the old one, losing both: a corrective downgrade, an over-ceiling pack correction, or a consolidation pack of equal quality rank but a lower score than the singles it covers.

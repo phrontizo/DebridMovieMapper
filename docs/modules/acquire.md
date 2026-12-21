@@ -249,6 +249,8 @@ Before that comparison the gate asks what the languages of the two files count a
 A holder with the wrong sound gives the slot up, a picked one too, and a kept file keeps it.
 The pack takes no slot with a file that has the wrong sound, nor with an unread one from a checked copy.
 A slot another copy holds stays with it while the records or what an admin decided cannot be read, and for a day after a language setting changed (`observe_pack_slot_gate_leaves_a_kept_file_and_waits_out_a_changed_setting`).
+A film's slot goes to the copy just checked, except that it stays with a file an admin keeps for the film, and with any other copy while the kept files cannot be read (rule 34, `observe_leaves_a_film_slot_a_kept_file_holds`).
+A kept file whose copy is turned away for the film gives the slot up.
 The old holder's file counts at its own quality, read as the selection repoint reads the file a slot serves (`selection::episode_slot_quality`: a file its record does not place on the show at the copy's quality), so that pass does not move the slot back on the old holder's account.
 The pack's file counts at the quality the settle wrote, its copy's, which a fetch gives every file of its copy; a torrent a move brought over keeps each file's own (rule 45), and where the file it offers differs from its copy the repoint can move the slot once, deleting nothing); on fail — `fail_and_reacquire` deletes the hash under every listing id of it (`observe`'s `ids_by_hash`).
 Only once every delete has succeeded does it blacklist the hash, drop its records (`Store::forget_torrent`) and re-scrape for the next candidate.

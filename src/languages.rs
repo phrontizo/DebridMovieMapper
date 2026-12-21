@@ -32,8 +32,9 @@ pub struct Reading {
     pub searched_at: Option<u64>,
 }
 
-/// Every stored reading: by lowercased hash, then path.
-pub type Readings = HashMap<String, HashMap<String, Reading>>;
+/// Every stored reading: by lowercased hash, then path. `None` is a row that does not decode: its
+/// file is read again, and until then it is due (rule 11).
+pub type Readings = HashMap<String, HashMap<String, Option<Reading>>>;
 
 /// An admin's decision to keep one file whatever its languages are (rules 33 to 37).
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -81,7 +82,7 @@ pub enum Why {
     /// The sound fails, but one of its tracks has an assumed language (rule 13) or a tag that names
     /// no language the probe knows, and may be in the wanted one.
     AssumedSound,
-    /// There is no sound track, or no track could be read.
+    /// There is no sound track, or no track could be read, at the check of its fetch or since.
     Tracks,
     /// The languages of the file's title were never fetched, so the wanted sound is not known.
     LanguageUnknown,
@@ -90,8 +91,13 @@ pub enum Why {
 /// The files of `record` that the reading job reads, whether it has read them yet or not (rule 1):
 /// each file placed as a film or on an episode whose container the probe can parse, in a `Verified`
 /// record that counts. A torrent DMM fetched that holds a single copy has none, since the check of
-/// its fetch read that copy. A file the job does not read is never [`Standing::Due`].
-pub fn files_to_read(record: &TorrentRecord) -> Vec<&FileRecord> {
+/// its fetch read that copy, unless `stored`, the readings of the torrent, hold a row that does not
+/// decode and none of that copy (rule 11). Once the scan has placed a file, it is never
+/// [`Standing::Due`] unless the job reads it.
+pub fn files_to_read<'a>(
+    record: &'a TorrentRecord,
+    stored: Option<&HashMap<String, Option<Reading>>>,
+) -> Vec<&'a FileRecord> {
     if !record.counts() || record.status != OwnedStatus::Verified {
         return Vec::new();
     }
@@ -101,7 +107,11 @@ pub fn files_to_read(record: &TorrentRecord) -> Vec<&FileRecord> {
         .filter(|f| f.placement.title().is_some())
         .collect();
     if record.origin == Origin::Fetched && copies.len() < 2 {
-        return Vec::new();
+        // A damaged row keeps the path of another debrid service's list, so it may be this file's
+        // whatever path it names (`Store::name_languages_as_listed`).
+        let damaged = stored.is_some_and(|rows| rows.values().any(Option::is_none));
+        let read = |f: &FileRecord| stored?.get(&f.path)?.as_ref();
+        copies.retain(|f| damaged && read(f).is_none());
     }
     copies.retain(|f| Container::from_name(&f.path).is_verifiable());
     copies
@@ -224,13 +234,14 @@ impl JudgedFile {
 
 /// What the store holds of one torrent's files.
 struct Stored<'a> {
-    readings: Option<&'a HashMap<String, Reading>>,
+    readings: Option<&'a HashMap<String, Option<Reading>>>,
     keeps: Option<&'a HashMap<String, Option<Keep>>>,
 }
 
 impl Stored<'_> {
+    /// What was read from the file. `None` too for a reading that does not decode.
     fn tracks(&self, path: &str) -> Option<&[Track]> {
-        Some(&self.readings?.get(path)?.tracks)
+        Some(&self.readings?.get(path)?.as_ref()?.tracks)
     }
 
     /// The slots the decision to keep the file has ended for, or `None` when nobody keeps it. A row
@@ -314,11 +325,12 @@ impl Judged {
     /// title it is placed on, with the languages any copy of that title has. A record that is only
     /// shown is left out.
     ///
-    /// A file with no reading is due when the reading job reads it ([`files_to_read`]). The one copy
-    /// of a torrent DMM fetched passed the check of its fetch, unless its quality is marked
-    /// unverified (rule 18). Any other is not judged. While the scan has not placed a torrent's
-    /// files, those that were read are judged for the title it was fetched for, and the others are
-    /// due unless the torrent is such a single copy.
+    /// A file with no reading, or one that does not decode, is due when the reading job reads it
+    /// ([`files_to_read`]). The one copy of a torrent DMM fetched passed the check of its fetch, and
+    /// is unchecked when its quality is marked unverified (rule 18, [`checked_at_its_fetch`]). Any
+    /// other is not judged. While the scan has not placed a torrent's files, those that were read
+    /// are judged for the title it was fetched for, and the others are due unless the torrent is
+    /// such a single copy.
     pub(crate) fn of(
         records: &[(String, TorrentRecord)],
         readings: &Readings,
@@ -462,13 +474,14 @@ fn judge_as(tracks: &[Track], req: &AcquireRequest, prefs: &QualityPrefs) -> Sta
     }
 }
 
-/// What the one copy of a torrent DMM fetched counts as without a reading: it passed the check of
-/// its fetch, unless `quality` marks it as unverified. `None` for a torrent DMM did not fetch, or
-/// has not checked yet.
+/// What the one copy of a torrent DMM fetched counts as without a reading, in a container the probe
+/// can parse: it passed the check of its fetch, or it is unchecked when `quality` marks it as
+/// unverified, since that check found no tracks. `None` for a torrent DMM did not fetch, or has not
+/// checked yet.
 fn checked_at_its_fetch(rec: &TorrentRecord, quality: Option<&QualitySummary>) -> Option<Standing> {
     (rec.origin == Origin::Fetched && rec.status == OwnedStatus::Verified).then(|| {
         if quality.is_some_and(|q| q.unverified) {
-            Standing::Unjudged
+            Standing::Unchecked(Why::Tracks)
         } else {
             Standing::Passed { stated: true }
         }
@@ -482,7 +495,10 @@ fn placed_files(
     stored: &Stored<'_>,
     judge: impl Fn(&[Track], TitleRef) -> Standing,
 ) -> HashMap<String, JudgedFile> {
-    let due: HashSet<&str> = files_to_read(rec).iter().map(|f| f.path.as_str()).collect();
+    let due: HashSet<&str> = files_to_read(rec, stored.readings)
+        .iter()
+        .map(|f| f.path.as_str())
+        .collect();
     let placed: Vec<(&FileRecord, TitleRef)> = files
         .iter()
         .filter_map(|f| Some((f, f.placement.title()?)))
@@ -627,7 +643,7 @@ pub(crate) mod fixtures {
         let mut readings = Readings::new();
         for (hash, path, reading) in rows {
             let files = readings.entry(hash.into()).or_default();
-            files.insert(path.into(), reading);
+            files.insert(path.into(), Some(reading));
         }
         readings
     }
@@ -637,7 +653,7 @@ pub(crate) mod fixtures {
     pub(crate) async fn read_every_file(store: &crate::store::Store) {
         let read = store.all_readings().await;
         for (hash, rec) in store.all_torrents().await {
-            for file in files_to_read(&rec) {
+            for file in files_to_read(&rec, None) {
                 if read.get(&hash).is_some_and(|r| r.contains_key(&file.path)) {
                     continue;
                 }
@@ -919,7 +935,8 @@ mod tests {
     }
 
     /// A container the probe cannot parse is not judged, and the one copy of a torrent DMM fetched
-    /// passed the check of its fetch unless that check is marked as not made (rule 18).
+    /// passed the check of its fetch, or is unchecked when that check is marked as not made (rule
+    /// 18, ruling U).
     #[test]
     fn a_file_the_job_does_not_read_is_judged_by_how_it_came() {
         let avi = "Film/Film.avi";
@@ -930,8 +947,9 @@ mod tests {
 
         for (path, unverified, counts_as) in [
             (PATH, false, Standing::Passed { stated: true }),
-            (PATH, true, Standing::Unjudged),
+            (PATH, true, Standing::Unchecked(Why::Tracks)),
             (avi, false, Standing::Unjudged),
+            (avi, true, Standing::Unjudged),
         ] {
             let file = FileRecord {
                 quality: quality(unverified),
@@ -941,6 +959,45 @@ mod tests {
             let records = [("a".to_string(), one)];
             let judged = Judged::of(&records, &Readings::new(), &Keeps::new(), &prefs());
             assert_eq!(judged.standing("a", path, &slot), counts_as, "{path}");
+        }
+    }
+
+    /// Ruling T: the one copy of a torrent DMM fetched is due and read again when a reading of the
+    /// torrent does not decode and it has no other, also under a path another debrid service
+    /// listed it at. An AVI is never read.
+    #[test]
+    fn a_fetched_copy_whose_reading_does_not_decode_is_due() {
+        let slot = movie_slot(FILM);
+        let passed = Standing::Passed { stated: true };
+        let eng = || Some(reading(&["eng"], &["eng"]));
+        for (path, rows, counts_as, reads) in [
+            (PATH, vec![(PATH, None)], Standing::Due, true),
+            (PATH, vec![("Old.mkv", None)], Standing::Due, true),
+            (PATH, vec![("Old.mkv", None), (PATH, eng())], passed, false),
+            (PATH, vec![(PATH, eng())], passed, false),
+            (
+                "Film.avi",
+                vec![("Film.avi", None)],
+                Standing::Unjudged,
+                false,
+            ),
+        ] {
+            let file = FileRecord {
+                quality: quality(false),
+                ..film_file(path, 1, FILM)
+            };
+            let one = fetched(&skyfall(), vec![skyfall()], vec![file]);
+            let case = format!("{path}: {rows:?}");
+            let rows = rows.into_iter().map(|(p, r)| (p.to_string(), r)).collect();
+            assert_eq!(
+                files_to_read(&one, Some(&rows)).len(),
+                usize::from(reads),
+                "{case}"
+            );
+            let records = [("a".to_string(), one)];
+            let stored = Readings::from([("a".to_string(), rows)]);
+            let judged = Judged::of(&records, &stored, &Keeps::new(), &prefs());
+            assert_eq!(judged.standing("a", path, &slot), counts_as, "{case}");
         }
     }
 
@@ -1065,7 +1122,10 @@ mod tests {
             (passed, Standing::Due)
         );
         assert_eq!(of(unread(vec![(1, 1)], false), vec![]).0, passed);
-        assert_eq!(of(unread(vec![(1, 1)], true), vec![]).0, Standing::Unjudged);
+        assert_eq!(
+            of(unread(vec![(1, 1)], true), vec![]).0,
+            Standing::Unchecked(Why::Tracks)
+        );
         let rus = vec![("a", "S01E01.mkv", reading(&["rus"], &["eng"]))];
         assert_eq!(of(unread(pack, false), rus).0, Standing::WrongSound);
     }

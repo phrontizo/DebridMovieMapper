@@ -414,6 +414,11 @@ pub struct AcquisitionEngine {
     /// `known_sets`, and not on the title's blacklist: a hash blacklisted for any title counts for
     /// nothing in the account mirror, and the set may well be added by hand for its other films.
     sets_lacking_films: std::sync::Mutex<HashSet<(String, u64)>>,
+    /// The releases an upgrade dropped before its swap because dedup would have deleted them again,
+    /// each by its title and lowercased hash ([`Self::upgrade_was_undone`]). In memory, like
+    /// `known_sets`, and not on the title's blacklist: nothing is wrong with the release, and a
+    /// title with no copy left may take it.
+    undone_upgrades: std::sync::Mutex<HashSet<(crate::keeping::TitleKey, String)>>,
     /// Wakes the reconcile job and the episode monitor (`scheduler::periodic_or_nudged`), which
     /// `AppState::reconcile_nudge` shares ([`Self::reconcile_nudge`]).
     reconcile_nudge: tokio::sync::watch::Sender<u64>,
@@ -1040,6 +1045,7 @@ impl AcquisitionEngine {
             fetching_enabled: std::sync::atomic::AtomicBool::new(true),
             known_sets: std::sync::Mutex::new(HashSet::new()),
             sets_lacking_films: std::sync::Mutex::new(HashSet::new()),
+            undone_upgrades: std::sync::Mutex::new(HashSet::new()),
             reconcile_nudge: tokio::sync::watch::channel(0).0,
             pick_nudge: tokio::sync::watch::channel(0).0,
             #[cfg(test)]
@@ -1092,6 +1098,27 @@ impl AcquisitionEngine {
     fn note_lacks_the_film(&self, hash: &str, tmdb_id: u64) {
         self.sets_lacking()
             .insert((hash.to_ascii_lowercase(), tmdb_id));
+    }
+
+    /// Whether an upgrade of `title` dropped the release `hash` before its swap, because dedup
+    /// would have deleted it again for a copy the swap leaves (ruling V of the unread-files plan).
+    pub(crate) fn upgrade_was_undone(&self, title: &crate::keeping::TitleKey, hash: &str) -> bool {
+        self.undone()
+            .contains(&(title.clone(), hash.to_ascii_lowercase()))
+    }
+
+    /// Note that an upgrade of `title` dropped the release `hash` so
+    /// ([`Self::upgrade_was_undone`]).
+    pub(crate) fn note_undone_upgrade(&self, title: &crate::keeping::TitleKey, hash: &str) {
+        self.undone()
+            .insert((title.clone(), hash.to_ascii_lowercase()));
+    }
+
+    /// The upgrades dropped so, for a moment's read or write.
+    fn undone(&self) -> std::sync::MutexGuard<'_, HashSet<(crate::keeping::TitleKey, String)>> {
+        self.undone_upgrades
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// The sets known to lack a film, for a moment's read or write.
@@ -2278,10 +2305,11 @@ impl AcquisitionEngine {
     /// supplies the episodes they name, and none its name gives (rule 16 of the re-match design).
     /// A copy takes the slot of a film or an episode its release is turned away for (rule 29 of
     /// the releases design) only when the slot is empty or already names it, never one another
-    /// copy holds (ruling 9). An episode's slot held by a copy turned away for that episode goes to
-    /// this copy whatever their quality (rule 25). Between two copies that are not turned away the
-    /// languages of the two files, judged by the settings `prefs`, come before their quality
-    /// ([`crate::languages::takes_slot`]).
+    /// copy holds (ruling 9). A film's slot stays with a file an admin keeps
+    /// ([`Self::keeps_the_film_slot`]). An episode's slot held by a copy turned away for that episode
+    /// goes to this copy whatever their quality (rule 25). Between two copies that are not turned
+    /// away the languages of the two files, judged by the settings `prefs`, come before their
+    /// quality ([`crate::languages::takes_slot`]).
     async fn record_verified(
         &self,
         hash: &str,
@@ -2388,8 +2416,8 @@ impl AcquisitionEngine {
             .and_then(|rec| rec.quality_of(req.kind, req.tmdb_id).cloned());
 
         // Write the selection slot(s). For a MOVIE the acquire path is authoritative for the single
-        // title slot (re-acquire repoints to the fresh copy), so write it unless the copy is turned
-        // away for the film and another copy holds the slot. For a SERIES
+        // title slot (re-acquire repoints to the fresh copy), so write it unless another copy holds
+        // the slot and this one is turned away for the film or that one's file is kept. For a SERIES
         // pack, DON'T let a pack take a sibling-episode slot that already serves a different,
         // BETTER release: it would serve a worse file, and the scan loop's selection repoint would
         // move the slot straight back. `provides` (set above) already covers the whole pack
@@ -2425,6 +2453,16 @@ impl AcquisitionEngine {
                         short_hash(hash)
                     );
                     return true;
+                }
+                // Nor does any copy take the slot from a file an admin keeps for the film (rule 34
+                // of the unread-files design), unless that copy is turned away for it.
+                if let Some(held) = existing.as_ref().filter(|held| {
+                    !held.hash.eq_ignore_ascii_case(hash)
+                        && !turned_away.refuses(&held.hash, MediaKind::Movie, id, &[])
+                }) {
+                    if self.keeps_the_film_slot(&slot, id, held, prefs).await {
+                        return true;
+                    }
                 }
                 let unless = existing
                     .map(|existing| existing.hash)
@@ -2560,6 +2598,39 @@ impl AcquisitionEngine {
             }
         }
         true
+    }
+
+    /// Whether the slot `slot` of the film `tmdb_id` stays with `held`, the copy that serves it,
+    /// because an admin keeps that copy's file for the film: the film's copy in its torrent, which
+    /// the library plays whatever file the slot names. It stays too when what is kept cannot be
+    /// read. A copy with no record any more keeps no slot.
+    async fn keeps_the_film_slot(
+        &self,
+        slot: &str,
+        tmdb_id: u64,
+        held: &crate::store::SelectionEntry,
+        prefs: &QualityPrefs,
+    ) -> bool {
+        let Some(rec) = self.store.get_torrent(held.hash.clone()).await else {
+            return false;
+        };
+        let keeps = match self.store.try_all_keeps().await {
+            Ok(keeps) => keeps,
+            Err(e) => {
+                warn!("observe: tmdb {tmdb_id} the files an admin keeps could not be read ({e}); the film's slot stays with another copy");
+                return true;
+            }
+        };
+        let path = rec
+            .film_copy(tmdb_id)
+            .map_or(held.file_path.clone(), |copy| copy.path.clone());
+        let records = [(held.hash.clone(), rec)];
+        let judged = crate::languages::Judged::of(&records, &Default::default(), &keeps, prefs);
+        let kept = judged.standing(&held.hash, &path, slot) == crate::languages::Standing::Kept;
+        if kept {
+            debug!("observe: tmdb {tmdb_id} an admin keeps the file its slot names; the slot stays with it");
+        }
+        kept
     }
 
     /// What each file of the library counts as under `prefs`, read now for a slot another copy
@@ -9696,6 +9767,80 @@ mod tests {
                 st.try_live_slot_picks().await.unwrap().len(),
                 usize::from(picked)
             );
+        }
+    }
+
+    /// Rule 34 of the unread-files design: a copy `observe` settles takes no film slot from a file
+    /// an admin keeps, nor from any other copy while what is kept cannot be read. A keep that has
+    /// ended for the film holds nothing, and nor does one on a copy turned away for it, as with a
+    /// pick. An empty slot is taken whatever can be read.
+    #[tokio::test]
+    async fn observe_leaves_a_film_slot_a_kept_file_holds() {
+        use crate::languages::fixtures::keep;
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        let slot = crate::store::movie_slot(27205);
+        for (case, held_by) in [
+            ("not kept", "h1"),
+            ("kept", "hkept"),
+            ("ended", "h1"),
+            ("turned away", "h1"),
+            ("unreadable", "hkept"),
+            ("unreadable, no slot", "h1"),
+        ] {
+            let st = store();
+            st.put_owned(
+                "h1".into(),
+                TitleCopy {
+                    request: req(),
+                    origin: Origin::Fetched,
+                    added_at: now_secs(),
+                    status: OwnedStatus::Pending,
+                    provides: vec![],
+                    quality: None,
+                },
+            )
+            .await
+            .unwrap();
+            let title = film(27205, "Inception", "2010");
+            let held = added_directly(vec![title], vec![film_file("Kept.mkv", 1, 27205)]);
+            st.put_torrent("hkept".into(), held).await.unwrap();
+            if case != "unreadable, no slot" {
+                // The slot names another file than the film's, which the library plays all the same.
+                let entry = crate::store::SelectionEntry {
+                    hash: "hkept".into(),
+                    file_path: "stale.mkv".into(),
+                };
+                st.put_selection(slot.clone(), entry).await.unwrap();
+            }
+            if case != "not kept" {
+                let ended: &[&str] = if case == "ended" { &[&slot] } else { &[] };
+                st.keep_files("hkept".into(), vec![("Kept.mkv".into(), keep(ended))])
+                    .await
+                    .unwrap();
+            }
+            if case == "turned away" {
+                turn_away(&st, "hkept", crate::turned_away::Scope::Everything).await;
+            }
+            if case.starts_with("unreadable") {
+                st.make_json_table_unreadable("kept_files");
+            }
+            let eng = engine(
+                provider_returning("downloaded", "h1"),
+                Arc::new(MockScraper::default()),
+                Arc::new(OkValidator(true)),
+                Arc::new(CannedProber(Ok(vec![Track {
+                    kind: crate::probe::TrackKind::Audio,
+                    language: Some("eng".into()),
+                    assumed: false,
+                }]))),
+                st.clone(),
+            );
+            eng.observe(&[torrent("tid_h1", "h1", "downloaded", 100.0)])
+                .await;
+            let status = st.get_owned("h1".into()).await.unwrap().status;
+            assert_eq!(status, OwnedStatus::Verified, "{case}");
+            let named = st.get_selection(slot.clone()).await.unwrap().hash;
+            assert_eq!(named, held_by, "{case}");
         }
     }
 

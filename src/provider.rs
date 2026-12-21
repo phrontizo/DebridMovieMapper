@@ -321,6 +321,9 @@ pub struct MockProvider {
     /// `fail_get_torrents`), so a test can fail a LATER listing — e.g. the upgrade engine's post-stage
     /// prune listing — while an earlier one (its pre-add presence check) succeeds.
     pub fail_get_torrents_after: Option<usize>,
+    /// When `true`, `get_torrents` also lists every torrent added (with `torrent_info_by_id`, whose
+    /// ids are infohashes) and none that was deleted, as an account does over several passes.
+    pub lists_what_changed: bool,
     /// Counts `get_torrents` calls (drives `fail_get_torrents_after`).
     pub get_torrents_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// When `true`, `delete_torrent` returns a `reqwest::Error` (still recording the attempted id)
@@ -378,6 +381,18 @@ impl DebridProvider for MockProvider {
         if self.fail_get_torrents || self.fail_get_torrents_after.is_some_and(|ok| call >= ok) {
             // Drive an immediate URL-parse failure to produce a reqwest::Error without any I/O.
             return reqwest::Client::new().get("").send().await.map(|_| vec![]);
+        }
+        if self.lists_what_changed {
+            let deleted = self.deleted.lock().unwrap();
+            let added = self.added.lock().unwrap();
+            let added = added.iter().map(|hash| Torrent {
+                id: hash.clone(),
+                hash: hash.clone(),
+                status: "downloaded".into(),
+                ..Default::default()
+            });
+            let all = self.torrents.iter().cloned().chain(added);
+            return Ok(all.filter(|t| !deleted.contains(&t.id)).collect());
         }
         Ok(self.torrents.clone())
     }

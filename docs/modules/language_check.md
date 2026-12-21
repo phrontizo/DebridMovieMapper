@@ -12,8 +12,8 @@ A fetch reads the one file it checks, so without this job nobody knows the langu
 A file is due when all of these hold:
 
 - `languages::files_to_read` names it (rule 1): it is an MKV or MP4 placed as a film or on an episode, in a `Verified` record that counts, and its torrent was added by hand or holds more than one such copy (`a_mirrored_mkv_is_due_and_a_fetched_single_is_not`, `every_file_of_a_fetched_pack_but_the_one_checked_is_due`).
-- It has no reading (`Store::all_readings`).
-  A reading that does not decode counts as none, so its file is read again (rule 11).
+- It has no reading (`Store::try_all_readings`).
+  A reading that does not decode counts as none, so its file is read again, that of a fetched single too, and the new reading replaces the row (rule 11, `a_reading_that_does_not_decode_is_read_again_once`).
 - Its title is not leaving, and its release's corrections row, if it has one, decodes (rule 3).
 - Its torrent is one the library can serve (`tasks::serving_torrents`): listed as finished and not hidden by the instant repair.
 - The torrent's file list has it at the path in the record (`a_file_the_listing_does_not_serve_is_not_due`).
@@ -32,7 +32,7 @@ It holds `AppState::run_gate` for reading and ends at the next file while a swit
 It looks for a waiting switch again between the TMDB lookup of a title and the read of its file, since TMDB can take longer than a switch waits (`a_move_that_comes_while_tmdb_is_asked_ends_the_run_before_the_file`).
 
 It does nothing before first-start setup is finished, or while no provider or no TMDB key is set.
-It also does nothing when the records, the lists, the corrections or the file lists cannot be read, or on a listing that failed or is suspect (`tasks::listing_is_suspect`), and logs why at warn.
+It also does nothing when the records, the lists, the corrections, the readings or the file lists cannot be read, or on a listing that failed or is suspect (`tasks::listing_is_suspect`), and logs why at warn (`a_run_reads_nothing_while_the_readings_cannot_be_read`).
 It works out what to read from the records first and lists the account only when there is something, so a library that is read costs the debrid service nothing (`nothing_due_asks_the_provider_nothing`).
 A cached file list is used only while the listing still has its torrent id, because a file resolved by an old id gives no address.
 

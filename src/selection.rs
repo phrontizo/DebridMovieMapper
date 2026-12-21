@@ -104,8 +104,9 @@ impl DecidedTables {
     /// files of `records`, the torrent records as just read, under `prefs` at `now`. A pick is open
     /// while its request has not failed: its copy, once in the library, is left alone until the
     /// pick job swaps it in (decision 20 of the releases plan). Any read that fails as a whole
-    /// fails the call, and the caller then moves and removes nothing (decision 11), except the
-    /// stored readings: unread, they leave each file as one nobody has read.
+    /// fails the call, and the caller then moves and removes nothing (decision 11). That holds for
+    /// the stored readings too: without its reading a copy DMM fetched would count as one that
+    /// passed (rule 11 of the unread-files design).
     pub(crate) async fn read(
         store: &Store,
         records: &[(String, TorrentRecord)],
@@ -136,7 +137,7 @@ impl DecidedTables {
         let mut picks = store.try_live_slot_picks().await?;
         let keeps = store.try_all_keeps().await?;
         let settling = crate::languages::settling(store.languages_changed_at().await?, now);
-        let judged = Judged::of(records, &store.all_readings().await, &keeps, prefs);
+        let judged = Judged::of(records, &store.try_all_readings().await?, &keeps, prefs);
         // A pick does not hold a slot whose file has the wrong sound (rule 22 of the unread-files
         // design), so no reader of the marks sees its mark. In the day after a language setting
         // changed it still does, since the change may be put back.
@@ -692,13 +693,18 @@ pub(crate) fn plan_missing_film_slots(
     let by_title = servable_copies(records, &present_by_hash, decided.judged);
     let all_copies = crate::torrents::copies(records);
     let title_langs = title_language_requests(&all_copies);
+    let holders = film_holders(records, &present_by_hash);
     let mut out = Vec::new();
     for (&(is_movie, tmdb), copies) in &by_title {
         let slot = crate::store::movie_slot(tmdb);
         if !is_movie || slotted.contains(slot.as_str()) {
             continue;
         }
-        let Some((shown, shown_file)) = largest_holder(records, &present_by_hash, tmdb) else {
+        // A film one torrent holds has no other copy to give the slot to.
+        let Some(holders) = holders.get(&tmdb).filter(|held| held.len() > 1) else {
+            continue;
+        };
+        let Some((shown, shown_file)) = largest_holder(holders, tmdb) else {
             continue;
         };
         if decided.open(&shown) {
@@ -731,22 +737,39 @@ pub(crate) fn plan_missing_film_slots(
     out
 }
 
-/// The torrent the VFS serves the film `tmdb` from while no slot names one, by lowercased hash,
-/// with the path of its copy of the film: of the present torrents whose record holds the film, the
-/// one with the most bytes of it, then the smaller hash. A torrent of one title counts with its
-/// whole size and one of several with its listed copy of the film, as the VFS counts them
-/// (`vfs`, `GroupMember::bytes_of_film`). A record with no copy of the film gives an empty path.
-fn largest_holder<'a>(
+/// A present torrent whose record holds a film: its lowercased hash, record and file list.
+type FilmHolder<'a> = (String, &'a TorrentRecord, &'a TorrentInfo);
+
+/// The present torrents whose record holds each film, by the film's TMDB id.
+fn film_holders<'a>(
     records: &'a [(String, TorrentRecord)],
-    present_by_hash: &HashMap<String, &TorrentInfo>,
-    tmdb: u64,
-) -> Option<(String, &'a str)> {
-    records
+    present_by_hash: &HashMap<String, &'a TorrentInfo>,
+) -> HashMap<u64, Vec<FilmHolder<'a>>> {
+    let mut holders: HashMap<u64, Vec<FilmHolder<'a>>> = HashMap::new();
+    for (hash, rec) in records {
+        let hash = hash.to_ascii_lowercase();
+        let Some(&torrent) = present_by_hash.get(&hash) else {
+            continue;
+        };
+        for title in &rec.titles {
+            if title.kind == crate::scraper::MediaKind::Movie {
+                let held = holders.entry(title.tmdb_id).or_default();
+                held.push((hash.clone(), rec, torrent));
+            }
+        }
+    }
+    holders
+}
+
+/// The torrent the VFS serves the film `tmdb` from while no slot names one, by lowercased hash,
+/// with the path of its copy of the film: of `holders`, the present torrents that hold it, the one
+/// with the most bytes of it, then the smaller hash. A torrent of one title counts with its whole
+/// size and one of several with its listed copy of the film, as the VFS counts them (`vfs`,
+/// `GroupMember::bytes_of_film`). A record with no copy of the film gives an empty path.
+fn largest_holder<'a>(holders: &[FilmHolder<'a>], tmdb: u64) -> Option<(String, &'a str)> {
+    holders
         .iter()
-        .filter(|(_, rec)| rec.holds(crate::scraper::MediaKind::Movie, tmdb))
-        .filter_map(|(hash, rec)| {
-            let hash = hash.to_ascii_lowercase();
-            let torrent = present_by_hash.get(&hash)?;
+        .filter_map(|(hash, rec, torrent)| {
             let files = crate::vfs::emittable_video_files(torrent);
             if files.is_empty() {
                 return None;
@@ -761,7 +784,7 @@ fn largest_holder<'a>(
             Some((bytes, hash, path))
         })
         .max_by(|(a, hash_a, _), (b, hash_b, _)| a.cmp(b).then_with(|| hash_b.cmp(hash_a)))
-        .map(|(_, hash, path)| (hash, path))
+        .map(|(_, hash, path)| (hash.clone(), path))
 }
 
 /// Per title (`(is_movie, tmdb_id)`), the request of the first owned record (present or not) that
@@ -3987,7 +4010,6 @@ mod tests {
 
     use crate::languages::fixtures::{in_english, kept, reading, readings};
     use crate::languages::{Keeps, Reading, Readings};
-    use crate::torrents::fixtures::fetched;
 
     const FILM: u64 = 37724;
 
@@ -4023,7 +4045,7 @@ mod tests {
         for (hash, reading) in rows {
             out.entry(hash.into())
                 .or_default()
-                .insert(path_of(hash), reading);
+                .insert(path_of(hash), Some(reading));
         }
         out
     }
@@ -4479,28 +4501,41 @@ mod tests {
         }
     }
 
-    /// Readings that cannot be read are no readings: a file added by hand is due, and a copy DMM
-    /// fetched passed the check of its fetch.
+    /// Rule 11 and ruling T: a reading that cannot be read is no pass. DMM fetched the Russian 1080p
+    /// copy, and somebody added the English 720p one, which serves. While the readings table cannot
+    /// be read no table is, so no slot moves. A row that does not decode makes its own file due,
+    /// though the check of its fetch passed, and a due file takes no slot from a checked one.
     #[tokio::test]
-    async fn readings_that_cannot_be_read_leave_a_hand_added_file_due() {
+    async fn a_reading_that_cannot_be_read_moves_no_slot() {
         let prefs = crate::languages::fixtures::prefs();
-        let (mut records, _) = film_held(&[("added", 1080)]);
-        let title = in_english(film(FILM, "Skyfall", "2012"));
-        let file = rated(film_file("got/Film.mkv", 1, FILM), q(1080, 6_000, 1));
-        let got = fetched(&title, vec![title.clone()], vec![file]);
-        records.push(("got".into(), got));
-        let store = stored(&records, "added", vec![("added", russian())]).await;
-        store.make_json_table_unreadable("file_languages");
-        let tables = DecidedTables::read(&store, &records, &prefs, 1)
-            .await
-            .unwrap();
-        let of = |hash: &str| {
-            tables
-                .judged
-                .standing(hash, &path_of(hash), &movie_slot(FILM))
-        };
-        assert_eq!(of("added"), Standing::Due);
-        assert_eq!(of("got"), Standing::Passed { stated: true });
+        let (mut records, listing) = film_held(&[("big", 1080), ("small", 720)]);
+        records[0].1.origin = Origin::Fetched;
+        let slot = movie_slot(FILM);
+        for damaged in ["nothing", "a row", "the table"] {
+            let rows = vec![("big", russian()), ("small", english())];
+            let store = stored(&records, "small", rows).await;
+            match damaged {
+                "a row" => {
+                    let key = format!("big|{}", path_of("big"));
+                    store.put_raw_row("file_languages", &key, b"not a reading");
+                }
+                "the table" => store.make_json_table_unreadable("file_languages"),
+                _ => {}
+            }
+            let read = DecidedTables::read(&store, &records, &prefs, 1).await;
+            assert_eq!(read.is_err(), damaged == "the table", "{damaged}");
+            if let Ok(tables) = read {
+                let of = |hash: &str| tables.judged.standing(hash, &path_of(hash), &slot);
+                let big = match damaged {
+                    "a row" => Standing::Due,
+                    _ => Standing::WrongSound,
+                };
+                assert_eq!(of("big"), big, "{damaged}");
+                assert_eq!(of("small"), Standing::Passed { stated: true });
+            }
+            let served = served_after(&store, &listing, &prefs).await;
+            assert_eq!(served, "small", "{damaged}");
+        }
     }
 
     /// Rule 14: for the day after a language setting changed no slot moves, and a missing episode

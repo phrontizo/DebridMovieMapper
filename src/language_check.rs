@@ -204,11 +204,11 @@ fn unread<'a>(
             continue;
         }
         let read = readings.get(&hash);
-        for file in files_to_read(record) {
+        for file in files_to_read(record, read) {
             let Some(title) = file.placement.title() else {
                 continue;
             };
-            if read.is_some_and(|files| files.contains_key(&file.path))
+            if read.is_some_and(|files| files.get(&file.path).is_some_and(Option::is_some))
                 || leaving.contains(&(media_type_of(title.kind), title.tmdb_id))
                 || tries.waits(&hash, &file.path, now)
             {
@@ -283,7 +283,13 @@ where
             return 0;
         }
     };
-    let readings = app.store.all_readings().await;
+    let readings = match app.store.try_all_readings().await {
+        Ok(readings) => readings,
+        Err(e) => {
+            warn!("languages: the readings could not be read ({e}); trying again at the next run");
+            return 0;
+        }
+    };
     let now = crate::now_unix_secs();
     if unread(&records, &readings, &leaving, &unreadable, tries, now).is_empty() {
         return 0;
@@ -605,7 +611,7 @@ mod tests {
             self.readings
                 .entry(hash.into())
                 .or_default()
-                .insert(path.into(), reading(&["eng"], &["eng"]));
+                .insert(path.into(), Some(reading(&["eng"], &["eng"])));
         }
 
         fn due_files(&self) -> Vec<DueFile> {
@@ -1212,6 +1218,39 @@ mod tests {
         assert_eq!((film.bytes, film.tracks.len()), (900 * MB, 0));
         assert_eq!(run_once(&app, &tries).await, 0);
         assert_eq!(reader.read().len(), 63);
+    }
+
+    /// Rule 11 and ruling T: a reading that does not decode is read again, also of the one copy of a
+    /// torrent DMM fetched, which the job reads for no other reason, and the new one replaces it.
+    #[tokio::test]
+    async fn a_reading_that_does_not_decode_is_read_again_once() {
+        let title = a_film(1);
+        let single = |id: u64| {
+            let file = film_file(&path_of(id), 900 * MB, id);
+            fetched(&title, vec![a_film(id)], vec![file])
+        };
+        let records = vec![("h001".to_string(), single(1)), ("h002".into(), single(2))];
+        let reader = Arc::new(Reader::default());
+        let (app, _) = app_with(records, unchanged, reader.clone()).await;
+        app.store
+            .put_raw_row("file_languages", "h001|Film.1.mkv", b"not a reading");
+        let tries = Tries::default();
+
+        assert_eq!(run_once(&app, &tries).await, 1);
+        let film = &app.store.all_readings().await["h001"]["Film.1.mkv"];
+        assert_eq!(film.tracks, mkv(&["eng"], &["eng"]));
+        assert_eq!(run_once(&app, &tries).await, 0);
+        assert_eq!(reader.read(), ["Film.1.mkv"]);
+    }
+
+    /// While the readings table cannot be read it is not known what is unread, so nothing is.
+    #[tokio::test]
+    async fn a_run_reads_nothing_while_the_readings_cannot_be_read() {
+        let reader = Arc::new(Reader::default());
+        let (app, _) = app_with(films(1..=2), unchanged, reader.clone()).await;
+        app.store.make_json_table_unreadable("file_languages");
+        assert_eq!(run_once(&app, &Tries::default()).await, 0);
+        assert!(reader.read().is_empty());
     }
 
     #[tokio::test]

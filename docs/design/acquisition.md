@@ -130,6 +130,7 @@ After a swap, a torrent that held a replaced copy goes only when no other kept t
 A copy serves a title there only as dedup counts it, and every torrent the upgrade pass deletes gets a removal mark, as one `acquire` deletes does.
 Nor does the film pass, the single-episode phase or consolidation stage a release that dedup would remove again: when a torrent the swap would replace stays under rule 40 with a copy dedup ranks at least as high as the release, the release is not staged (ruling 29).
 That covers an unchecked copy of a higher source tier, a corrective downgrade whose copy above the ceiling sits in a set another kept title needs, and a pack of the same rank as singles that all stay.
+Once a release for a film, a single episode or an over-ceiling pack is staged and its languages are known, the swap asks the same of dedup's own planner, drops a release dedup would delete, remembers it until DMM restarts and tries the next one.
 A title that only came along in torrents DMM fetched for other titles is not upgraded while nobody lists it (rule 27).
 A pass holds the run gate from before its listing to its end, and ends at its next title while a switch to another debrid account waits for it (`docs/modules/account_move.md`).
 
@@ -203,6 +204,9 @@ Which copy serves and which copy may be deleted are two questions.
 A slot goes by resolution between a checked copy and an unchecked one, but an unchecked copy lets neither dedup nor a swap delete a checked one.
 Only a copy that passed lets them delete one with the wrong sound, and a file nobody has read yet lets them delete nothing.
 An AVI, whose tracks cannot be read, competes by quality as it always did.
+A fetched MKV or MP4 in which the check found no tracks is unchecked.
+After a swap, a copy other than the new one lets the old copy go only when it also serves at least as well, as dedup compares them.
+While the stored readings cannot be read no slot moves, no upgrade is staged and nothing is deleted as a duplicate; a single reading that does not decode makes its file unread until the reading job has read it again.
 An admin's decision to keep a file puts it in its slot before any other copy, and its torrent is not removed as a duplicate or after a swap (rule 34).
 
 For a day after a language setting changed, no slot moves for it, dedup plans nothing and a swap prunes nothing, so a mistaken setting can be put back (rule 14).

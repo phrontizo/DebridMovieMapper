@@ -13,12 +13,14 @@ A `Reading` holds the tracks read from one file, when they were read (`at`), the
 It holds the tracks and not a verdict, so a changed setting, or a correction that moves the file to another title, needs no new read (rule 14).
 A file whose tracks could not be parsed in three runs of the reading job in a row has a reading with no tracks (`language_check.md`).
 The store keeps the readings in its `file_languages` table (`store.md`), and `Readings` is all of them, by lowercased hash, then path.
+A row that does not decode is `None` there, and its file is `Due`.
 
 ## Which files are read
 
 `files_to_read` gives the files of a torrent's record that the reading job reads, whether it has read them yet or not (rule 1).
 Each is an MKV or MP4 placed as a film or on an episode, in a `Verified` record that counts and whose files are read.
 A torrent DMM fetched that holds a single copy has none, because the check of its fetch read that copy.
+When a reading of such a torrent does not decode and it has no other of that copy, the copy is read again (rule 11, `a_fetched_copy_whose_reading_does_not_decode_is_due`).
 The copies are counted before the container is looked at, so in a fetched pack of one MKV and one AVI the MKV is read.
 
 ## A decision to keep a file
@@ -93,7 +95,7 @@ A file with a reading is judged by its tracks.
 One without is judged by how it came:
 
 - It is `Due` when `files_to_read` names it (`a_file_is_judged_by_its_tracks_and_is_due_without_a_reading`).
-- The one copy of a torrent DMM fetched passed the check of its fetch, so it is `Passed { stated: true }`, or `Unjudged` when its quality is marked `unverified` (`a_file_the_job_does_not_read_is_judged_by_how_it_came`).
+- The one copy of a torrent DMM fetched passed the check of its fetch, so it is `Passed { stated: true }`, or `Unchecked(Tracks)` when its quality is marked `unverified` (`a_file_the_job_does_not_read_is_judged_by_how_it_came`).
 - Any other file is `Unjudged`.
 
 The scan places the files of a new torrent a little after it arrives, and an upgrade's swap comes before that.

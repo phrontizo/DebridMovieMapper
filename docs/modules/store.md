@@ -230,9 +230,9 @@ A row of either outlives the torrent's record.
 `file_languages` holds a JSON `languages::Reading`.
 `put_reading(hash, path, bytes, tracks, at)` writes one in place of the file's earlier reading and keeps that one's `searched_at` (`reading_a_file_again_keeps_when_it_was_searched_for`).
 `note_searched(hash, path, at)` sets `searched_at` on a reading, and does nothing for a file that has none.
-`all_readings` reads the table by hash, then path.
-A row that does not decode is logged and left out, and the file's next reading is written over it (`a_reading_that_does_not_decode_is_no_reading_and_is_written_over`).
-A table that cannot be read is logged and gives no readings (rule 11 of the unread-files design).
+`try_all_readings` reads the table by hash, then path.
+A row that does not decode is logged and given as `None`, and the file's next reading is written over it (`a_reading_that_does_not_decode_is_no_reading_and_is_written_over`).
+A table that cannot be read fails `try_all_readings`, and nothing may then be replaced or deleted for its languages (rule 11 of the unread-files design).
 `kept_files` holds a JSON `languages::Keep`.
 `keep_files(hash, files)` writes several decisions for one release in one transaction.
 `stop_keeping(hash, path)` deletes the decision for one file, or for every file of the release when it is given no path, and answers whether there was one (`stop_keeping_with_no_path_ends_every_file_of_the_copy`).

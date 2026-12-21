@@ -47,8 +47,8 @@ A slot such a copy serves moves to the best other copy, a worse one too, one slo
 A slot only turned-away copies can serve stays where it is (`a_slot_a_turned_away_copy_alone_can_serve_stays`).
 A mark on a copy turned away for its slot holds nothing, so the slot moves as for any turned-away copy.
 The copy of an open pick (decision 20 of the releases plan) takes no slot, and a slot it already serves stays, until the pick job swaps it in (`an_open_pick_s_copy_is_left_to_the_pick_job`).
-When the turned-away releases, the marks, the pick requests or the decisions to keep a file cannot be read, the executor moves and creates no slot that tick and logs at warn (decision 11, `the_executor_moves_no_slot_while_a_decided_table_cannot_be_read`, `keeps_that_cannot_be_read_move_nothing`).
-Readings that cannot be read stop nothing: each file they would answer for counts as unread (`readings_that_cannot_be_read_leave_a_hand_added_file_due`).
+When the turned-away releases, the marks, the pick requests, the decisions to keep a file or the readings cannot be read, the executor moves and creates no slot that tick and logs at warn (decision 11, `the_executor_moves_no_slot_while_a_decided_table_cannot_be_read`, `keeps_that_cannot_be_read_move_nothing`).
+A single reading that does not decode makes its file count as unread until the reading job has read it again (`a_reading_that_cannot_be_read_moves_no_slot`).
 The languages of the two files come next, before quality (`languages::takes_slot`, rules 16 to 23 and 34 of `docs/superpowers/specs/2026-12-21-checking-unread-files-design.md`).
 A slot whose file has the wrong sound moves to any copy that has not, a worse one too (`a_1080p_russian_copy_gives_its_slot_to_a_720p_english_one`, `an_unchecked_copy_takes_the_slot_of_a_wrong_sound_one`).
 No slot moves onto a file with the wrong sound, unless it leaves a turned-away copy and no other can serve it (`only_a_wrong_sound_and_a_turned_away_copy_the_wrong_sound_one_serves`).
