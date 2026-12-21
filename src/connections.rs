@@ -1268,10 +1268,8 @@ mod tests {
         provider.invalidate(&FileLocator::default()).await;
         assert_eq!(provider.refused_calls(), 6);
 
-        let search: Arc<dyn Scraper> = Arc::new(TorrentioScraper::new(
-            None,
-            ProviderKind::RealDebrid,
-            TOKEN,
+        let search: Arc<dyn Scraper> = Arc::new(TorrentioScraper::from_base_url(
+            crate::scraper::search_base_url(None, Some((ProviderKind::RealDebrid, TOKEN))).unwrap(),
             reqwest::Client::new(),
         ));
         let scraper = SwitchScraper::new(Some(search));

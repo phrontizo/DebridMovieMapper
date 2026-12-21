@@ -114,17 +114,7 @@ pub struct TorrentioScraper {
 }
 
 impl TorrentioScraper {
-    pub fn new(
-        override_url: Option<String>,
-        provider: ProviderKind,
-        token: &str,
-        http: reqwest::Client,
-    ) -> Self {
-        Self::from_base_url(Self::build_base_url(override_url, provider, token), http)
-    }
-
-    /// A scraper whose searches go to `base_url`, an address [`Self::build_base_url`] or
-    /// [`search_base_url`] gave.
+    /// A scraper whose searches go to `base_url`, an address [`search_base_url`] gave.
     pub fn from_base_url(base_url: String, http: reqwest::Client) -> Self {
         Self {
             base_url,
@@ -140,23 +130,6 @@ impl TorrentioScraper {
     pub fn with_min_interval(mut self, min_interval: std::time::Duration) -> Self {
         self.limiter = crate::ratelimit::AdaptiveRateLimiter::with_min_interval(min_interval);
         self
-    }
-
-    /// Override (trimmed) wins; else Torrentio templated as `<provider>=<token>` (further options
-    /// are `|`-separated). The live scraper test guards the syntax. An override pasted as the
-    /// addon's manifest URL (`<base>/manifest.json`, what a Stremio configure page hands out) has
-    /// the suffix dropped: kept, every stream URL would 404, which reads as "no streams". A blank
-    /// override counts as none, as `Config` treats a blank `SCRAPER_ADDON_URL`, so a caller that
-    /// passes the variable through unfiltered never gets an empty base URL.
-    pub fn build_base_url(
-        override_url: Option<String>,
-        provider: ProviderKind,
-        token: &str,
-    ) -> String {
-        match override_url.filter(|u| !u.trim().is_empty()) {
-            Some(u) => addon_base_url(&u),
-            None => torrentio_base_url(provider, token),
-        }
     }
 
     pub fn stream_url(
@@ -178,7 +151,7 @@ impl TorrentioScraper {
 }
 
 /// The base address of a release search set as `override_url` (`SCRAPER_ADDON_URL`), trimmed, with
-/// a trailing `/manifest.json` dropped ([`TorrentioScraper::build_base_url`]).
+/// a trailing `/manifest.json` dropped ([`search_base_url`]).
 fn addon_base_url(override_url: &str) -> String {
     const MANIFEST: &str = "/manifest.json";
     let mut base = override_url.trim().trim_end_matches('/');
@@ -204,7 +177,7 @@ fn torrentio_base_url(provider: ProviderKind, token: &str) -> String {
 }
 
 /// The base address of the release search the settings describe: the address set as
-/// `override_url` when it is not blank ([`TorrentioScraper::build_base_url`]'s override), else
+/// `override_url` when it is not blank, trimmed and with a trailing `/manifest.json` dropped, else
 /// Torrentio for `provider` and its token, else none, with no provider set. It holds the token in
 /// the second case, so it is never logged.
 pub fn search_base_url(
@@ -519,8 +492,7 @@ impl Scraper for MockScraper {
 mod tests {
     use super::*;
 
-    /// The release search's address is the address set when one is (as `build_base_url` reads
-    /// it), else Torrentio with the provider's token, else none.
+    /// The release search's address is the address set when one is, else Torrentio with the provider's token, else none.
     #[test]
     fn search_base_url_takes_the_address_then_the_provider_then_none() {
         let tb = Some((ProviderKind::TorBox, "TB_KEY"));
@@ -546,7 +518,7 @@ mod tests {
 
     #[test]
     fn templates_realdebrid_url_from_provider_and_token() {
-        let base = TorrentioScraper::build_base_url(None, ProviderKind::RealDebrid, "TOKEN123");
+        let base = search_base_url(None, Some((ProviderKind::RealDebrid, "TOKEN123"))).unwrap();
         assert_eq!(base, "https://torrentio.strem.fun/realdebrid=TOKEN123");
     }
 
@@ -583,30 +555,13 @@ mod tests {
     }
 
     #[test]
-    fn templates_torbox_url() {
-        let base = TorrentioScraper::build_base_url(None, ProviderKind::TorBox, "TB_KEY");
-        assert_eq!(base, "https://torrentio.strem.fun/torbox=TB_KEY");
-    }
-
-    #[test]
     fn override_url_is_used_verbatim_trimming_trailing_slash() {
-        let base = TorrentioScraper::build_base_url(
-            Some("https://my.host/comet/abc/".into()),
-            ProviderKind::RealDebrid,
-            "TOKEN",
-        );
+        let base = search_base_url(
+            Some("https://my.host/comet/abc/"),
+            Some((ProviderKind::RealDebrid, "TOKEN")),
+        )
+        .unwrap();
         assert_eq!(base, "https://my.host/comet/abc");
-    }
-
-    #[test]
-    fn blank_override_url_falls_back_to_the_templated_torrentio_url() {
-        // A blank override (`SCRAPER_ADDON_URL=` passed through unfiltered) would otherwise give an
-        // empty base, and every scrape would request a relative URL and fail.
-        for blank in ["", "   ", "\t\n"] {
-            let base =
-                TorrentioScraper::build_base_url(Some(blank.into()), ProviderKind::TorBox, "tok");
-            assert_eq!(base, "https://torrentio.strem.fun/torbox=tok", "{blank:?}");
-        }
     }
 
     #[test]
@@ -618,11 +573,8 @@ mod tests {
             "https://example.invalid/realdebrid=TOKEN/manifest.json/",
             " https://example.invalid/realdebrid=TOKEN/Manifest.JSON ",
         ] {
-            let base = TorrentioScraper::build_base_url(
-                Some(pasted.into()),
-                ProviderKind::RealDebrid,
-                "OTHER",
-            );
+            let base =
+                search_base_url(Some(pasted), Some((ProviderKind::RealDebrid, "OTHER"))).unwrap();
             assert_eq!(
                 base, "https://example.invalid/realdebrid=TOKEN",
                 "{pasted:?}"
@@ -951,12 +903,7 @@ mod tests {
     const ONE_STREAM: &str = r#"{"streams":[{"name":"x","title":"y","infoHash":"abcdef0123456789abcdef0123456789abcdef01"}]}"#;
 
     fn scraper_at(url: String) -> TorrentioScraper {
-        TorrentioScraper::new(
-            Some(url),
-            ProviderKind::TorBox,
-            "tok",
-            reqwest::Client::new(),
-        )
+        TorrentioScraper::from_base_url(url, reqwest::Client::new())
     }
 
     /// A malformed IMDB id is never put into the (token-bearing) addon URL path: `find` returns no
@@ -1049,14 +996,7 @@ mod tests {
         // The 404-vs-other status classification in `find` is load-bearing (404 → "no streams",
         // anything else retriable → Err so the engine retries rather than seeing silent zero
         // candidates) and was only covered by the live test. Pin it offline against a loopback server.
-        let s = |url: String| {
-            TorrentioScraper::new(
-                Some(url),
-                ProviderKind::RealDebrid,
-                "tok",
-                reqwest::Client::new(),
-            )
-        };
+        let s = |url: String| TorrentioScraper::from_base_url(url, reqwest::Client::new());
         // 404 = unknown id → Ok(empty).
         let s404 = s(spawn_status_server("404 Not Found", "").await);
         assert!(s404

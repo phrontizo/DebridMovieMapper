@@ -1,8 +1,8 @@
 # `scheduler.rs`
 
-`periodic` primitive (+ `periodic_after`, the same with a delayed first run, and `periodic_or_nudged`, which also runs the job as soon as its `watch::Receiver<u64>` sees a new value) + `run` that spawns the cooperating periodic jobs over `AppState`.
+`periodic_or_nudged`, which runs a job at once, then once per interval, and also as soon as its `watch::Receiver<u64>` sees a new value, and `run`, which spawns the cooperating periodic jobs over `AppState`.
 Each schedule takes its interval as a function and calls it before each wait, so a value changed during a run is the interval of the wait that follows it (`periodic_reads_its_interval_before_each_wait`).
-`periodic`, `periodic_or_nudged` and `periodic_after` also take a `ConfigHandle::changed` receiver, and `upgrade_schedule` takes the handle and subscribes itself; the change receiver wakes a wait in progress when the configuration changes (`wait_out`).
+`periodic_or_nudged` also takes a `ConfigHandle::changed` receiver, and `upgrade_schedule` takes the handle and subscribes itself; the change receiver wakes a wait in progress when the configuration changes (`wait_out`).
 When the interval then reads differently, the job waits the new interval out in full from that moment, and does not run early; when it reads the same, the wait goes on as it was (`a_waiting_job_wakes_when_the_configuration_changes_and_waits_the_new_interval`).
 The scan loop waits between ticks the same way (`wait_interval`, `tasks.md`), and a change of `AppState::scan_nudge` ends its wait at once.
 `run` always spawns the scan loop, the reconcile job (`reconcile_job`, every `WATCHLIST_SYNC_INTERVAL_SECS`), the episode monitor (`episode_job`, which runs `tasks::monitor_episodes`, every `EPISODE_CHECK_INTERVAL_SECS`), the Jellyfin job (`jellyfin_task`, on `jellyfin_schedule`), the upgrade job (`upgrade_schedule`) and the account move's job, each reading its interval from `AppState::config` before each wait.

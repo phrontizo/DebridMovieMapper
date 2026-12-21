@@ -1701,9 +1701,14 @@ async fn torrentio_live_answers_money_heist_by_the_searchs_number() {
         .map(|t| (ProviderKind::RealDebrid, t))
         .or_else(|| common::token("TORBOX_API_KEY").map(|t| (ProviderKind::TorBox, t)));
     let torrentio = match provider {
-        Some((kind, token)) => {
-            TorrentioScraper::new(common::token("SCRAPER_ADDON_URL"), kind, &token, http)
-        }
+        Some((kind, token)) => TorrentioScraper::from_base_url(
+            debridmoviemapper::scraper::search_base_url(
+                common::token("SCRAPER_ADDON_URL").as_deref(),
+                Some((kind, &token)),
+            )
+            .expect("a provider is set"),
+            http,
+        ),
         None => TorrentioScraper::from_base_url("https://torrentio.strem.fun".into(), http),
     };
     let recording = Arc::new(Recording {

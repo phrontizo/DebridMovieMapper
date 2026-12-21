@@ -79,11 +79,13 @@ fn scraper_for(kind: ProviderKind, provider_token: &str) -> Arc<dyn Scraper> {
         .timeout(Duration::from_secs(30))
         .build()
         .unwrap();
-    Arc::new(TorrentioScraper::new(
+    Arc::new(TorrentioScraper::from_base_url(
         // Trimmed and blank-as-unset, as the service reads it.
-        common::token("SCRAPER_ADDON_URL"),
-        kind,
-        provider_token,
+        debridmoviemapper::scraper::search_base_url(
+            common::token("SCRAPER_ADDON_URL").as_deref(),
+            Some((kind, provider_token)),
+        )
+        .expect("a provider is set"),
         http,
     ))
 }

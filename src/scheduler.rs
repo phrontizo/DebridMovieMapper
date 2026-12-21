@@ -44,7 +44,7 @@
 //! (`connections::Connections::ready_to_run`). Each job reads the configuration
 //! (`AppState::config`) once at the start of each run and keeps that snapshot to the run's end;
 //! each reads its interval before each wait, and a configuration change wakes a waiting job, which
-//! then waits out a changed interval from that moment ([`periodic`]). Until
+//! then waits out a changed interval from that moment ([`periodic_or_nudged`]). Until
 //! first-start setup is finished, the list rules, the reconcile, the episode monitor and the
 //! upgrade pass return at once, and the scan loop fetches nothing and removes nothing from the
 //! library (see `tasks::scan_tick`) except in two places that finish work the engine had already
@@ -107,36 +107,17 @@ where
     }
 }
 
-/// Run `job` immediately, then sleep `interval` after EACH tick completes (a fixed-DELAY cadence, so
-/// the effective period is `tick_duration + interval`), until `shutdown` flips to true. Fixed-delay
-/// (not fixed-rate) is deliberate: it can never overlap two ticks of the same job, and for the
-/// daily/15-min cadences here the tick-duration drift is negligible. A tick is cancelled when
-/// shutdown fires mid-tick, and a panicking tick is logged and the schedule continues
-/// ([`run_tick`]).
-///
-/// `interval` is read before each wait, so a change made during a run applies to the wait that
-/// follows it. `changed` (`ConfigHandle::changed`) wakes a wait in progress: when `interval` then
-/// reads differently, the new interval is waited out in full from that moment, and the job does not
-/// run early; when it reads the same, the wait goes on as it was ([`wait_out`]).
-pub async fn periodic<F, Fut>(
-    interval: impl Fn() -> Duration + Send,
-    changed: watch::Receiver<u64>,
-    shutdown: watch::Receiver<bool>,
-    job: F,
-) where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = ()>,
-{
-    periodic_after(Duration::ZERO, interval, changed, shutdown, job).await
-}
-
-/// Like `periodic`, and also runs the job as soon as `nudge` is notified.
+/// Run `job` at once, then wait `interval` after each run ends (a fixed delay, so two runs never
+/// overlap), and also run it as soon as `nudge` is notified, until `shutdown` flips to true. A run
+/// is cancelled when shutdown fires during it, and a panicking run is logged and the schedule goes
+/// on ([`run_tick`]). `interval` is read before each wait, and `changed`
+/// (`ConfigHandle::changed`) wakes a wait in progress: when `interval` then reads differently, the
+/// new interval is waited out in full from that moment ([`wait_out`]).
 ///
 /// The job runs when `interval` has passed since the last run ended or when `nudge`'s value
 /// changes, whichever comes first, and never overlaps itself. Each run covers every nudge sent
 /// before it starts; a nudge sent while it runs makes the next run start as soon as it ends, and
-/// any number of them make one run. The interval, a configuration change, shutdown and panics are
-/// handled as in `periodic`. If the nudge sender is dropped, the schedule falls back to the
+/// any number of them make one run. If the nudge sender is dropped, the schedule falls back to the
 /// interval alone.
 pub async fn periodic_or_nudged<F, Fut>(
     interval: impl Fn() -> Duration + Send,
@@ -154,35 +135,6 @@ pub async fn periodic_or_nudged<F, Fut>(
         &|| true,
         &mut changed,
         Some(&mut nudge),
-        &mut shutdown,
-        &mut job,
-    )
-    .await;
-}
-
-/// [`periodic`], but the first run waits `first_delay` (returning early, without running the job, if
-/// `shutdown` fires meanwhile). A zero delay is exactly `periodic`.
-pub async fn periodic_after<F, Fut>(
-    first_delay: Duration,
-    interval: impl Fn() -> Duration + Send,
-    mut changed: watch::Receiver<u64>,
-    mut shutdown: watch::Receiver<bool>,
-    mut job: F,
-) where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = ()>,
-{
-    let first = if first_delay.is_zero() {
-        FirstRun::Now
-    } else {
-        FirstRun::At(deadline(tokio::time::Instant::now(), first_delay))
-    };
-    schedule(
-        first,
-        &interval,
-        &|| true,
-        &mut changed,
-        None,
         &mut shutdown,
         &mut job,
     )
@@ -223,7 +175,7 @@ enum Waited {
     Shutdown,
 }
 
-/// The schedule of [`periodic_after`], [`periodic_or_nudged`] and [`upgrade_schedule`]: the first
+/// The schedule of [`periodic_or_nudged`] and [`upgrade_schedule`]: the first
 /// run as `first` says, then run `job` and wait `interval` ([`wait_out`]) in turn, until shutdown,
 /// or until `on()` reads false: at a configuration change, or as a run ends. A run in progress is
 /// not cut off by that change: it ends with the configuration it started with, and no run follows
@@ -337,7 +289,7 @@ async fn wait_out(
     }
 }
 
-/// Wait out `interval()` as [`periodic`] waits between runs ([`wait_out`]): a change on `changed`
+/// Wait out `interval()` as [`schedule`] waits between runs ([`wait_out`]): a change on `changed`
 /// that makes the interval read differently waits the new one out from that moment, and a change
 /// of `nudge` ends the wait at once. Returns `false` when shutdown fires (or its sender is dropped)
 /// first. The scan loop waits between ticks with it, nudged by `AppState::scan_nudge`.
@@ -362,7 +314,7 @@ pub(crate) async fn wait_interval(
 /// after that change, or at the grace end if that is later; a save that changes the interval counts
 /// the new one from that save, and one that leaves it alone moves nothing. Each time, `announce` is
 /// told how long the first pass is away, and the passes then follow every `UPGRADE_INTERVAL_SECS`,
-/// read before each wait, as in [`periodic_after`]. A change that turns the engine off ends the wait
+/// read before each wait, as in [`periodic_or_nudged`]. A change that turns the engine off ends the wait
 /// in progress, and no pass follows until one turns it on again; a pass in progress then ends with
 /// the configuration it started with, and no pass follows it.
 async fn upgrade_schedule<F, Fut, A, AFut>(
@@ -462,7 +414,7 @@ const JELLYFIN_OFF: &str = "Jellyfin off: no library notifications and no watch 
 /// start-up, or at the first change that finds one (rule 20, and the configuration is set only once
 /// the new clients are in place), `turned_on` is called and the first run comes at once, and the
 /// runs then follow every `JELLYFIN_SYNC_INTERVAL_SECS`, read before each wait, as in
-/// [`periodic`]. A change from one client to another starts nothing early. A change that finds
+/// [`periodic_or_nudged`]. A change from one client to another starts nothing early. A change that finds
 /// the holder empty ends the wait in progress, and no run follows until one finds a client again;
 /// a run in progress ends on the client it started with, and no run follows it.
 async fn jellyfin_schedule<F, Fut>(
@@ -970,8 +922,8 @@ pub async fn run(app: AppState, shutdown: watch::Receiver<bool>) {
     // Supervised so a panic in a single tick can't silently freeze the most important subsystem
     // (the VFS refresh, `observe` and the rest of `scan_tick`) for the process lifetime: it is
     // restarted after a short backoff, mirroring the per-tick `catch_unwind`
-    // resilience the `periodic` jobs already have. (The scan loop maintains cross-tick state and its
-    // own shutdown-aware awaits, so it isn't built on `periodic`; supervision gives the same guarantee
+    // resilience the `periodic_or_nudged` jobs already have. (The scan loop maintains cross-tick state and its
+    // own shutdown-aware awaits, so it isn't built on `periodic_or_nudged`; supervision gives the same guarantee
     // without restructuring the loop body.)
     let scan_app = app.clone();
     let scan_shutdown = shutdown.clone();
@@ -984,7 +936,7 @@ pub async fn run(app: AppState, shutdown: watch::Receiver<bool>) {
 
     // The reconcile job and the episode monitor run whatever is configured: what they fetch and
     // remove is decided by the watchlists in the store. Each job reads its interval from the
-    // configuration before each wait, and wakes when it changes (`periodic`).
+    // configuration before each wait, and wakes when it changes (`periodic_or_nudged`).
     let at_start = app.config.get();
     info!(
         "Watchlist jobs: reconcile every {}s, episode check every {}s",
@@ -1089,7 +1041,7 @@ pub async fn run(app: AppState, shutdown: watch::Receiver<bool>) {
 fn make_test_app() -> crate::app_state::AppState {
     use crate::app_state::AppState;
     use crate::config::Config;
-    use crate::provider::{DebridProvider, MockProvider, ProviderKind};
+    use crate::provider::{DebridProvider, MockProvider};
     use crate::repair::RepairManager;
     use crate::store::Store;
     use crate::tmdb_client::TmdbClient;
@@ -1116,10 +1068,8 @@ fn make_test_app() -> crate::app_state::AppState {
         &config,
         Some(Arc::new(MockProvider::default())),
         tmdb(),
-        Some(Arc::new(crate::scraper::TorrentioScraper::new(
-            Some(OFFLINE.to_string()),
-            ProviderKind::TorBox,
-            "tok",
+        Some(Arc::new(crate::scraper::TorrentioScraper::from_base_url(
+            OFFLINE.to_string(),
             reqwest::Client::new(),
         ))),
         None,
@@ -1255,11 +1205,11 @@ mod tests {
         watch::channel(0).1
     }
 
-    /// A value set during a run is the interval of the wait that follows it: `periodic` reads its
+    /// A value set during a run is the interval of the wait that follows it: `periodic_or_nudged` reads its
     /// interval before each wait, not once when it starts. The first run sets 600 s and the second
     /// 30 s, and no configuration change is signalled.
     #[tokio::test(start_paused = true)]
-    async fn periodic_reads_its_interval_before_each_wait() {
+    async fn periodic_or_nudged_reads_its_interval_before_each_wait() {
         let secs = Arc::new(AtomicU64::new(60));
         let runs = Arc::new(AtomicUsize::new(0));
         let (tx, rx) = watch::channel(false);
@@ -1268,16 +1218,22 @@ mod tests {
             move || Duration::from_secs(secs.load(Ordering::SeqCst))
         };
         let (s, r) = (secs.clone(), runs.clone());
-        let handle = tokio::spawn(periodic(interval, no_changes(), rx, move || {
-            let (s, r) = (s.clone(), r.clone());
-            async move {
-                match r.fetch_add(1, Ordering::SeqCst) {
-                    0 => s.store(600, Ordering::SeqCst),
-                    1 => s.store(30, Ordering::SeqCst),
-                    _ => {}
+        let handle = tokio::spawn(periodic_or_nudged(
+            interval,
+            no_changes(),
+            no_changes(),
+            rx,
+            move || {
+                let (s, r) = (s.clone(), r.clone());
+                async move {
+                    match r.fetch_add(1, Ordering::SeqCst) {
+                        0 => s.store(600, Ordering::SeqCst),
+                        1 => s.store(30, Ordering::SeqCst),
+                        _ => {}
+                    }
                 }
-            }
-        }));
+            },
+        ));
         settle().await;
         assert_eq!(runs.load(Ordering::SeqCst), 1, "the first run is at once");
         tokio::time::advance(Duration::from_secs(60)).await;
@@ -1303,8 +1259,8 @@ mod tests {
 
     /// A job waiting for its next run wakes when the configuration changes. When its interval now
     /// reads differently it waits the new one out from that moment, and does not run early; a
-    /// change that leaves its interval as it was leaves the wait as it was. Both `periodic` and
-    /// `periodic_or_nudged` wait this way.
+    /// change that leaves its interval as it was leaves the wait as it was. It waits this way with a
+    /// nudge sender alive and with none.
     #[tokio::test(start_paused = true)]
     async fn a_waiting_job_wakes_when_the_configuration_changes_and_waits_the_new_interval() {
         let config = make_test_app().config;
@@ -1331,9 +1287,10 @@ mod tests {
                     counting_job(&runs),
                 ))
             } else {
-                tokio::spawn(periodic(
+                tokio::spawn(periodic_or_nudged(
                     interval,
                     config.changed(),
+                    no_changes(),
                     rx,
                     counting_job(&runs),
                 ))
@@ -1987,131 +1944,6 @@ mod tests {
         );
     }
 
-    /// `periodic` runs the job immediately, then once per interval, until shutdown.
-    /// Paused-clock: each manual `advance(interval)` fires exactly one timer → one tick, so the
-    /// counter reaches `1 (immediate) + 3 (ticks) = 4`. Asserted as a tolerant `4..=5` range to
-    /// absorb any paused-clock scheduling slack.
-    #[tokio::test(start_paused = true)]
-    async fn periodic_runs_immediately_then_on_cadence() {
-        let counter = Arc::new(AtomicUsize::new(0));
-        let (tx, rx) = watch::channel(false);
-
-        let c = counter.clone();
-        let handle = tokio::spawn(periodic(every(60), no_changes(), rx, move || {
-            let c = c.clone();
-            async move {
-                c.fetch_add(1, Ordering::SeqCst);
-            }
-        }));
-
-        // Let the immediate run happen.
-        tokio::task::yield_now().await;
-
-        // Advance through three intervals, one at a time, yielding after each so the task is
-        // polled and re-arms its next sleep before the following advance.
-        for _ in 0..3 {
-            tokio::time::advance(Duration::from_secs(60)).await;
-            tokio::task::yield_now().await;
-        }
-
-        // Signal shutdown and advance past one more interval so the task observes it and exits.
-        tx.send(true).unwrap();
-        tokio::time::advance(Duration::from_secs(60)).await;
-        tokio::task::yield_now().await;
-
-        let _ = handle.await;
-
-        let n = counter.load(Ordering::SeqCst);
-        assert!(
-            (4..=5).contains(&n),
-            "expected ~4 runs (initial + 3 ticks), got {}",
-            n
-        );
-    }
-
-    /// A panicking tick must NOT kill the schedule: `periodic` runs each tick under
-    /// `catch_unwind` (unlike a plain `job().await`, which would unwind `periodic` and silently
-    /// disable the subsystem for the process lifetime). The job PANICS on its first invocation,
-    /// then increments `after_panic` on every later tick — so `after_panic` advancing past the
-    /// panicking first tick is direct proof the schedule continued.
-    #[tokio::test(start_paused = true)]
-    async fn periodic_continues_after_a_panicking_tick() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let after_panic = Arc::new(AtomicUsize::new(0));
-        let (tx, rx) = watch::channel(false);
-
-        let calls_c = calls.clone();
-        let after_c = after_panic.clone();
-        let handle = tokio::spawn(periodic(every(60), no_changes(), rx, move || {
-            let calls_c = calls_c.clone();
-            let after_c = after_c.clone();
-            async move {
-                let n = calls_c.fetch_add(1, Ordering::SeqCst);
-                if n == 0 {
-                    panic!("simulated panic on the first tick");
-                }
-                after_c.fetch_add(1, Ordering::SeqCst);
-            }
-        }));
-
-        // Immediate run → panics (caught by `catch_unwind`); the schedule must survive it.
-        tokio::task::yield_now().await;
-
-        // Advance through three intervals, one at a time, yielding so the task re-arms each sleep.
-        for _ in 0..3 {
-            tokio::time::advance(Duration::from_secs(60)).await;
-            tokio::task::yield_now().await;
-        }
-
-        // Signal shutdown and advance once more so the task observes it and exits.
-        tx.send(true).unwrap();
-        tokio::time::advance(Duration::from_secs(60)).await;
-        tokio::task::yield_now().await;
-        let _ = handle.await;
-
-        assert!(
-            calls.load(Ordering::SeqCst) >= 2,
-            "the job must be invoked again after the panicking first tick (got {})",
-            calls.load(Ordering::SeqCst)
-        );
-        assert!(
-            after_panic.load(Ordering::SeqCst) >= 1,
-            "ticks after the panic must run — the counter must advance past the panic (got {})",
-            after_panic.load(Ordering::SeqCst)
-        );
-    }
-
-    /// `periodic` returns promptly when shutdown is signalled, without waiting the full interval.
-    /// The job runs exactly once (the immediate run) before shutdown is observed.
-    #[tokio::test]
-    async fn periodic_stops_on_shutdown() {
-        let counter = Arc::new(AtomicUsize::new(0));
-        let (tx, rx) = watch::channel(false);
-
-        let c = counter.clone();
-        let handle = tokio::spawn(periodic(every(3600), no_changes(), rx, move || {
-            let c = c.clone();
-            async move {
-                c.fetch_add(1, Ordering::SeqCst);
-            }
-        }));
-
-        // Let the immediate run happen and the task park on the long sleep.
-        tokio::task::yield_now().await;
-
-        // Signal shutdown; the task must return without waiting out the (long) interval.
-        tx.send(true).unwrap();
-
-        // The test completing (the handle resolving) is the core assertion.
-        handle.await.unwrap();
-
-        assert_eq!(
-            counter.load(Ordering::SeqCst),
-            1,
-            "job runs exactly once (the immediate run) before shutdown"
-        );
-    }
-
     /// `supervise` restarts a panicking loop until it returns cleanly (the panic-resilience the
     /// scan task relies on). The factory panics on its first two runs, then returns `Ok(())`.
     #[tokio::test(start_paused = true)]
@@ -2221,75 +2053,6 @@ mod tests {
         }
     }
 
-    /// `periodic_after` runs nothing during `first_delay`, runs the job right when it ends (not one
-    /// `interval` later), then continues on the fixed-delay cadence.
-    #[tokio::test(start_paused = true)]
-    async fn periodic_after_runs_when_the_first_delay_ends_then_on_cadence() {
-        let counter = Arc::new(AtomicUsize::new(0));
-        let (tx, rx) = watch::channel(false);
-        let c = counter.clone();
-        let handle = tokio::spawn(periodic_after(
-            Duration::from_secs(300),
-            every(86_400),
-            no_changes(),
-            rx,
-            move || {
-                let c = c.clone();
-                async move {
-                    c.fetch_add(1, Ordering::SeqCst);
-                }
-            },
-        ));
-        settle().await;
-        assert_eq!(
-            counter.load(Ordering::SeqCst),
-            0,
-            "nothing during the delay"
-        );
-        tokio::time::advance(Duration::from_secs(299)).await;
-        settle().await;
-        assert_eq!(counter.load(Ordering::SeqCst), 0, "still inside the delay");
-        tokio::time::advance(Duration::from_secs(1)).await;
-        settle().await;
-        assert_eq!(
-            counter.load(Ordering::SeqCst),
-            1,
-            "the first run comes as the delay ends"
-        );
-        tokio::time::advance(Duration::from_secs(86_399)).await;
-        settle().await;
-        assert_eq!(counter.load(Ordering::SeqCst), 1);
-        tokio::time::advance(Duration::from_secs(1)).await;
-        settle().await;
-        assert_eq!(counter.load(Ordering::SeqCst), 2, "then once per interval");
-        tx.send(true).unwrap();
-        handle.await.unwrap();
-    }
-
-    /// A shutdown during `periodic_after`'s first delay returns promptly without running the job.
-    #[tokio::test(start_paused = true)]
-    async fn periodic_after_stops_on_shutdown_during_the_first_delay() {
-        let counter = Arc::new(AtomicUsize::new(0));
-        let (tx, rx) = watch::channel(false);
-        let c = counter.clone();
-        let handle = tokio::spawn(periodic_after(
-            Duration::from_secs(3600),
-            every(60),
-            no_changes(),
-            rx,
-            move || {
-                let c = c.clone();
-                async move {
-                    c.fetch_add(1, Ordering::SeqCst);
-                }
-            },
-        ));
-        settle().await;
-        tx.send(true).unwrap();
-        handle.await.unwrap();
-        assert_eq!(counter.load(Ordering::SeqCst), 0);
-    }
-
     /// A job counting its runs, for the `periodic_or_nudged` tests.
     fn counting_job(
         counter: &Arc<AtomicUsize>,
@@ -2307,7 +2070,7 @@ mod tests {
         tx.send_modify(|n| *n = n.wrapping_add(1));
     }
 
-    /// Without a nudge, `periodic_or_nudged` is `periodic`: a run at once, then one per interval.
+    /// Without a nudge, `periodic_or_nudged` makes a run at once, then one per interval.
     #[tokio::test(start_paused = true)]
     async fn periodic_or_nudged_runs_on_the_interval() {
         let counter = Arc::new(AtomicUsize::new(0));
@@ -3619,7 +3382,7 @@ mod tests {
     /// A shutdown signalled MID-tick cancels the in-flight job promptly, rather than waiting for a
     /// long-running tick to finish (which would defeat graceful shutdown under a container stop grace).
     #[tokio::test(start_paused = true)]
-    async fn periodic_cancels_in_flight_job_on_shutdown() {
+    async fn periodic_or_nudged_cancels_in_flight_job_on_shutdown() {
         use std::sync::atomic::AtomicBool;
         let started = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
@@ -3627,16 +3390,22 @@ mod tests {
 
         let s = started.clone();
         let f = finished.clone();
-        let handle = tokio::spawn(periodic(every(60), no_changes(), rx, move || {
-            let s = s.clone();
-            let f = f.clone();
-            async move {
-                s.store(true, Ordering::SeqCst);
-                // A long-running tick. If shutdown didn't cancel it, the task would block here.
-                tokio::time::sleep(Duration::from_secs(3600)).await;
-                f.store(true, Ordering::SeqCst);
-            }
-        }));
+        let handle = tokio::spawn(periodic_or_nudged(
+            every(60),
+            no_changes(),
+            no_changes(),
+            rx,
+            move || {
+                let s = s.clone();
+                let f = f.clone();
+                async move {
+                    s.store(true, Ordering::SeqCst);
+                    // A long-running tick. If shutdown didn't cancel it, the task would block here.
+                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                    f.store(true, Ordering::SeqCst);
+                }
+            },
+        ));
 
         // Let the job start and park on its long sleep.
         tokio::task::yield_now().await;

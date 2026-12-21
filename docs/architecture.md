@@ -31,7 +31,7 @@ Each module has a page under `docs/modules/`, named after it.
 | `settings.rs` | The settings record: its seed from the environment, load and save, `to_config`, the Settings page's form functions, and the decisions whether a new connection is the same account or server or a move (`debrid_change`, `jellyfin_change`) |
 | `app_state.rs` | `AppState`: the shared handles the jobs carry; `AppState::build` for start-up and `change_settings`, the save of the settings record |
 | `connections.rs` | The provider, TMDB, Jellyfin and release search connections, each in a holder whose client can be replaced or absent |
-| `scheduler.rs` | `periodic` / `periodic_after`, and `run`, which spawns the jobs |
+| `scheduler.rs` | `periodic_or_nudged`, and `run`, which spawns the jobs |
 | `tasks.rs` | Scan loop (`scan_tick`), account mirror, dedup, reapers and backfills; `reconcile_wanted`, `monitor_episodes` |
 | `provider.rs` | `DebridProvider` trait, `FileLocator`, provider selection, `MockProvider` |
 | `rd_client.rs` | Real-Debrid client |
@@ -85,7 +85,7 @@ Each module has a page under `docs/modules/`, named after it.
 ## Background tasks (the scheduler model, SP2)
 
 `main.rs` spawns `scheduler::run`, which spins up cooperating independent jobs over the shared `AppState`.
-The periodic jobs are driven by the `scheduler::periodic` primitive (run immediately, then `interval` after each tick completes, a fixed-delay cadence, until shutdown).
+The periodic jobs are driven by `scheduler::periodic_or_nudged` (run immediately, then `interval` after each tick completes, a fixed-delay cadence, until shutdown).
 The reconcile job and the episode monitor use `periodic_or_nudged`, which also runs the job at once when `AppState::reconcile_nudge` changes.
 The pick job (`picking::run_once`) uses it too, every `WATCHLIST_SYNC_INTERVAL_SECS` and at once on `AppState::pick_nudge`, which a pick, `observe` once a pick's copy passed, and the end of each reconcile run send; it fetches, checks and swaps in a release an admin picked (`docs/modules/picking.md`).
 The upgrade job uses `scheduler::upgrade_schedule`, which passes only while the engine is on and whose first pass waits out the read-activity start-up grace.

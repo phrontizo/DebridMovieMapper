@@ -512,7 +512,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // bounded-grace drain would only delay shutdown for connections that are about to be re-opened
     // anyway. We DO wait for the background scheduler to stop, but its jobs are not drained: the
     // periodic reconcile / episode / upgrade jobs are cancelled at the await point they are parked on as
-    // soon as the shutdown signal flips (`scheduler::periodic`), and only the scan loop runs on to
+    // soon as the shutdown signal flips (`scheduler::periodic_or_nudged`), and only the scan loop runs on to
     // its own next shutdown check. An upgrade candidate cut off mid-staging, or an acquisition cut
     // off between its add and its `Pending` record, keeps its staging intent, so the next start's
     // staging sweep deletes it (`upgrade::sweep_staging_intents`).
