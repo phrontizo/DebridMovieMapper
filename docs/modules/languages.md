@@ -10,7 +10,7 @@ The job counts what it finds for its log line, and nothing else judges the store
 
 A `Reading` holds the tracks read from one file, when they were read (`at`), the file's size (`bytes`) and when the upgrade engine last searched for a replacement and found nothing (`searched_at`).
 It holds the tracks and not a verdict, so a changed setting, or a correction that moves the file to another title, needs no new read (rule 14).
-A file whose tracks could not be parsed has a reading with no tracks.
+A file whose tracks could not be parsed in three runs of the reading job in a row has a reading with no tracks (`language_check.md`).
 The store keeps the readings in its `file_languages` table (`store.md`), and `Readings` is all of them, by lowercased hash, then path.
 
 ## Which files are read

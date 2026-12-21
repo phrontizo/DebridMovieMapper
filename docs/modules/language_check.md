@@ -26,9 +26,10 @@ A torrent an account move wrote again keeps the time it first came (`TorrentReco
 
 ## A run
 
-The scheduler runs `run_once` every `RUN_EVERY` (15 minutes), and at once when the scan is nudged (`scheduler.md`).
+The scheduler runs `run_once` every `RUN_EVERY` (15 minutes), and nothing wakes it earlier (`scheduler.md`), so a file a correction places is read up to 15 minutes later.
 A run asks the debrid service for at most `FILES_PER_RUN` (30) files, one after another (`a_run_reads_thirty_files_one_after_another`).
 It holds `AppState::run_gate` for reading and ends at the next file while a switch to another debrid account waits (`a_waiting_move_ends_the_run_at_the_next_file`).
+It looks for a waiting switch again between the TMDB lookup of a title and the read of its file, since TMDB can take longer than a switch waits (`a_move_that_comes_while_tmdb_is_asked_ends_the_run_before_the_file`).
 
 It does nothing before first-start setup is finished, or while no provider or no TMDB key is set.
 It also does nothing when the records, the lists, the corrections or the file lists cannot be read, or on a listing that failed or is suspect (`tasks::listing_is_suspect`), and logs why at warn.
@@ -46,12 +47,34 @@ Files left unchecked for another reason are in the first number only.
 ## A file that gives no answer
 
 A file whose address does not resolve, whose read is cut short or whose tracks cannot be stored has been tried and not read.
-It is asked for once in a run and counts as one of the thirty, so a service that refuses everything is asked for thirty files a run at most (`a_service_that_answers_nothing_is_asked_once_for_thirty_files`).
+It is asked for once in a run and counts as one of the thirty.
 `Tries` counts such tries for each file (rule 6).
 A file with fewer of them is read first, so one bad file does not hold up the rest, and after three a file waits a day between tries.
 The counts are kept in memory, and a restart forgets them.
 
-A service that answers that it is busy ends the run, and the file it was asked for gets no try noted, since the answer says nothing about the file (`a_busy_service_ends_the_run`).
+Three such files in a row end the run, because the service, or the way to it, is out then (`three_files_in_a_row_with_no_answer_end_the_run`).
+A file that was read, or that could not be parsed, starts that count again (`an_answer_between_failures_lets_the_run_go_on_to_its_thirtieth_file`).
+The three count as tries like any other.
+Without that they would come first again in every later run, and three files that never answer would keep the rest of the library unread.
+In a long outage each run moves three files behind those not tried yet, and in a small library a file may then wait up to a day after the service is back.
+
+A 429, from the debrid service for the address or from its CDN for the file, ends the run (`a_busy_service_ends_the_run`, `a_busy_cdn_ends_the_run`).
+No try is noted, since the answer says nothing about the file.
+
+The provider's cached address of a file is dropped only when the CDN refused it with a 403, 404 or 410 (`a_failed_read_is_a_try_and_only_a_refused_address_is_dropped`).
+Players share that cache, and a timeout or a 5xx says nothing against the address.
+
+## A file that cannot be parsed
+
+A file in which the probe finds nothing to parse may have no tracks it can read, but one failed request inside the probe, or an error page sent with a 200, looks the same.
+The run stores nothing for it at first, so the file stays due.
+Once three runs in a row have found that, the third stores a reading with no tracks, and the file is not read again (`a_file_that_cannot_be_parsed_is_stored_with_no_tracks_after_three_runs`).
+
+Such a read is an answer, so it is none of the three tries after which a file waits a day.
+The file keeps the place in the order it would have untried, and is read in each of the next runs whatever its earlier tries were (`a_file_whose_last_read_found_nothing_to_parse_keeps_its_place`).
+A try with no answer in between starts the count of three again, and from then on the file's tries with no answer decide its place and its waits as before (`a_read_with_no_answer_starts_the_count_of_unparsed_reads_again`).
+A busy service changes neither count.
+When the empty reading cannot be stored, that is a try with no answer (`an_unparsed_file_that_cannot_be_stored_is_a_try_with_no_answer`).
 
 ## The languages of the title
 

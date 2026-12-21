@@ -131,9 +131,8 @@ pub struct AppState {
     /// end of each run. [`Self::build`] takes it from the engine
     /// (`AcquisitionEngine::pick_nudge`), as `reconcile_nudge`.
     pub pick_nudge: tokio::sync::watch::Sender<u64>,
-    /// Runs the scan loop's next tick at once, and the next runs of the account move and the
-    /// reading job, as `reconcile_nudge` runs the watchlist jobs. A switch to another debrid
-    /// account nudges it.
+    /// Runs the scan loop's next tick at once, and the account move's next run, as
+    /// `reconcile_nudge` runs the watchlist jobs. A switch to another debrid account nudges it.
     pub scan_nudge: tokio::sync::watch::Sender<u64>,
     /// Held for reading by every run that reads the debrid account and then writes records or
     /// sends deletes, and for writing by a switch to another account (`account_move::RunGate`).

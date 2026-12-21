@@ -12,7 +12,7 @@
 A test `AppState` built by hand makes a channel of its own, so a test that wants `observe`'s nudge subscribes to the engine's.
 `pick_nudge` is one of the same kind that runs the pick job early (`picking.md`): a pick request sends it, `observe` once a pick's copy passed, and the reconcile job at the end of each run.
 `AppState::build` takes it from the engine too (`AcquisitionEngine::pick_nudge`).
-`scan_nudge` is one of the same kind that runs the scan loop's next tick and the next runs of the account move and the reading job at once; a switch to another debrid account nudges it (`account_move.md`).
+`scan_nudge` is one of the same kind that runs the scan loop's next tick and the account move's next run at once; a switch to another debrid account nudges it (`account_move.md`).
 `run_gate` is the `account_move::RunGate` every run that reads the debrid account and then writes records or deletes holds for reading, and a switch to another account takes for writing.
 `jellyfin_gate` is a second `RunGate`, for the Jellyfin server: every run that reads the server and then writes the store, or reads the store and then writes the server, holds it for reading, and a move to another server takes it for writing (`jellyfin_move.md`).
 `redundant_removal` is a `tokio::sync::Mutex<()>` held while a pass judges which torrents other torrents make redundant and deletes them (ruling 27 of the torrent-holds-files plan): by dedup (`tasks::dedup_owned`) from its read of the records to its last delete, by an upgrade's swap (`upgrade::apply_upgrade`) from before its read re-check to the swap's last delete, and by consolidation (`upgrade::consolidate_show_seasons`) from before a season's post-stage read check to the last delete of its prune.

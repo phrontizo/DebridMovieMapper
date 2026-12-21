@@ -13,9 +13,10 @@ Whenever a probe gives tracks, `verify_file` stores them with the file's listed 
 A probe that fails stores nothing, and a reading that cannot be stored is logged and changes no verdict (`a_reading_that_cannot_be_stored_changes_no_verdict`).
 `read_tracks` reads and stores the tracks of a library file for the reading job, and judges nothing (`language_check.md`).
 It resolves the file once and probes it once, and answers a `TrackRead` (`reading_a_library_file_stores_it_and_tells_a_busy_service_from_no_answer`).
-A file that cannot be parsed is `Read` with no tracks and stored so, since a second read would find the same.
-A 429 on the resolve is `Busy`.
-Any other failed resolve is `NoAnswer`, and so is a read that is cut short, after which the provider forgets the address it gave (`DebridProvider::invalidate`).
+A file in which nothing could be parsed is `Unparsed`, and nothing is stored for it: the job stores a reading with no tracks through `store_tracks` once three runs in a row got that answer.
+A 429 on the resolve or from the CDN is `Busy`.
+Any other failed resolve is `NoAnswer`, and so is any other failed read.
+The provider forgets the address it gave (`DebridProvider::invalidate`) only when the CDN refused it with a 403, 404 or 410, because players share that address; `verify_file` has it forgotten after every failed read.
 Tracks that cannot be stored are `NoAnswer` too, so the job waits longer between its tries of the file (`a_library_file_read_and_not_stored_gave_no_answer`).
 `rank_candidates` is the scrape, blacklist filter and rank that `acquire` starts with, on its own: it returns the candidates `acquire` would try, best first, and adds and records nothing.
 `acquire` runs the same steps through the private `scrape_and_rank`, which also returns how many candidates the scrape found, so its log lines read as they did before.
@@ -268,6 +269,7 @@ A pass also drops the figure of a copy whose record another job removed, and aft
 A probe that keeps coming back **`Transient`** (CDN momentarily unavailable) is re-probed every tick for the first `MAX_VERIFY_ATTEMPTS`, then on a `VERIFY_BACKOFF` (1h) cadence — it is **never accepted unverified** (so a wrong-language release can't freeze into the library); it is treated as effectively broken and replaced (blacklist + re-acquire) only by a re-probe that still defers once it is past `VERIFY_DEADLINE_SECS` (24h, anchored on the persisted `added_at`) and has itself been deferring for at least `VERIFY_DEADLINE_MIN_DEFER` (2 h; in memory, so a restart starts it over).
 So a download that took longer than a day gets at least one back-off re-probe after the fast burst, and a release is never replaced without a fresh failed probe.
 A Transient probe also drops the provider's cached CDN URL (`invalidate`).
+`Busy` (a 429) and `Refused` (a 403, 404 or 410) count as `Transient` in all of this (`a_fetch_check_defers_on_a_busy_cdn_and_a_refused_address_as_on_a_cut_read`).
 
 `set_fetching_enabled` turns the engine's fetching on or off, and it is on when the engine is built.
 `tasks::scan_tick` sets it right before `observe` on every tick whose listing comes back, from whether first-start setup is finished (`Store::setup_finished_at`).

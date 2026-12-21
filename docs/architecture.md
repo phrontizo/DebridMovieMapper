@@ -134,7 +134,7 @@ The jobs:
   Disable by setting `UPGRADE_INTERVAL_SECS=0`.
   Implemented in `upgrade.rs`.
 - **Account move** = `account_move::run_once` (every 15 minutes, or at once on `AppState::scan_nudge`, which a switch to another debrid account sends): while a move waits for releases, it asks the new account for at most ten of them per run and settles those whose check has ended (`docs/modules/account_move.md`).
-- **Reading job** = `language_check::run_once` (every 15 minutes, or at once on `AppState::scan_nudge`): it reads the sound and subtitle tracks of at most thirty files that nobody has read, and stores them.
+- **Reading job** = `language_check::run_once` (every 15 minutes): it reads the sound and subtitle tracks of at most thirty files that nobody has read, and stores them.
   It deletes and replaces nothing (`docs/modules/language_check.md`).
 
 The scan tick, the reconcile run, the episode monitor's run, the upgrade pass, the account move's run, the reading job's run and an instant repair a WebDAV read starts each hold `AppState::run_gate` for reading from start to end, and a switch to another debrid account takes it for writing, so no run lists one account and acts after the switch to another; while a switch waits, the runs stop at their next title, episode, candidate, copy, file or stage, and an instant repair waits for the gate within its own 30 s bound.

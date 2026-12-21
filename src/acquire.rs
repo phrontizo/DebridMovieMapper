@@ -934,12 +934,15 @@ pub enum VerifyResult {
 /// What a read of a library file's tracks gave ([`AcquisitionEngine::read_tracks`]).
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum TrackRead {
-    /// The tracks, now stored as the file's reading; none when the file cannot be parsed.
+    /// The tracks, now stored as the file's reading.
     Read(Vec<Track>),
+    /// No track could be parsed from what came back. Nothing is stored for it, since one failed
+    /// request, or an error page sent as a file, looks the same.
+    Unparsed,
     /// Nothing about the file: its address did not resolve, the read was cut short, or what was
     /// read could not be stored.
     NoAnswer,
-    /// The debrid service is throttling, so the next file would fare no better.
+    /// The debrid service or its CDN is throttling, so the next file would fare no better.
     Busy,
 }
 
@@ -2181,7 +2184,7 @@ impl AcquisitionEngine {
             }
             Err(ProbeError::Corrupt) => VerifyResult::Reject("Corrupt"),
             Err(ProbeError::Unsupported) | Err(ProbeError::TracksNotFound) => VerifyResult::Accept,
-            Err(ProbeError::Transient) => {
+            Err(ProbeError::Transient | ProbeError::Busy | ProbeError::Refused) => {
                 debug!(
                     "verify: probe transient for tmdb {} hash {} (file_id={}) — fetched url ok but the probe window read failed; defer",
                     req.tmdb_id, short_hash(&locator.hash), locator.file_id
@@ -2196,9 +2199,10 @@ impl AcquisitionEngine {
     }
 
     /// Read the tracks of the library's file at `locator`, of `bytes`, and store them
-    /// (`Store::put_reading`), for the reading job (`language_check`). It judges nothing, resolves
-    /// the file once and probes it once. A file that cannot be parsed is stored with no tracks,
-    /// since a second read would find the same.
+    /// ([`Self::store_tracks`]), for the reading job (`language_check`). It judges nothing, resolves
+    /// the file once and probes it once. Nothing is stored for a file that cannot be parsed, which
+    /// is the job's to decide. The address the provider cached is dropped only when the CDN refused
+    /// it: players share it, and a timeout or a 5xx says nothing against it.
     pub(crate) async fn read_tracks(&self, locator: &FileLocator, bytes: u64) -> TrackRead {
         let named = short_hash(&locator.hash);
         let url = match self.provider.resolve_url(locator).await {
@@ -2209,27 +2213,41 @@ impl AcquisitionEngine {
                 return TrackRead::NoAnswer;
             }
         };
-        let tracks = match self.prober.probe(&url).await {
-            Ok(tracks) => tracks,
-            Err(ProbeError::Transient) => {
-                // The provider may have cached an address the CDN no longer serves.
+        match self.prober.probe(&url).await {
+            Ok(tracks) => self.store_tracks(locator, bytes, tracks).await,
+            Err(ProbeError::Busy) => TrackRead::Busy,
+            Err(ProbeError::Transient) => TrackRead::NoAnswer,
+            Err(ProbeError::Refused) => {
                 self.provider.invalidate(locator).await;
-                return TrackRead::NoAnswer;
+                TrackRead::NoAnswer
             }
             Err(
                 e @ (ProbeError::Corrupt | ProbeError::Unsupported | ProbeError::TracksNotFound),
             ) => {
-                debug!("languages: a file of {named} cannot be parsed ({e:?})");
-                Vec::new()
+                debug!("languages: a file of {named} could not be parsed ({e:?})");
+                TrackRead::Unparsed
             }
-        };
+        }
+    }
+
+    /// Store `tracks` as the reading of the library's file at `locator`, of `bytes`: `Read` with
+    /// them, or `NoAnswer` when they cannot be stored, which leaves the file unread.
+    pub(crate) async fn store_tracks(
+        &self,
+        locator: &FileLocator,
+        bytes: u64,
+        tracks: Vec<Track>,
+    ) -> TrackRead {
         let (hash, path) = (locator.hash.clone(), locator.file_path.clone());
         let stored = self
             .store
             .put_reading(hash, path, bytes, tracks.clone(), now_secs())
             .await;
         if let Err(e) = stored {
-            warn!("languages: the tracks of a file of {named} could not be stored ({e})");
+            warn!(
+                "languages: the tracks of a file of {} could not be stored ({e})",
+                short_hash(&locator.hash)
+            );
             return TrackRead::NoAnswer;
         }
         TrackRead::Read(tracks)
@@ -12127,10 +12145,46 @@ mod tests {
         }
     }
 
-    /// The read of a library file stores what it gave, no tracks for a file that cannot be parsed
-    /// (rule 11's decision that such a file is not read again). A read that gives no answer stores
-    /// nothing, and drops the address it failed on. A service that throttles is told apart from
-    /// any other failed resolve, and is asked for no file.
+    /// A probe that the CDN throttled or refused defers a fetch's check, stores nothing and drops
+    /// the address, as one that was cut short does.
+    #[tokio::test]
+    async fn a_fetch_check_defers_on_a_busy_cdn_and_a_refused_address_as_on_a_cut_read() {
+        for failed in [ProbeError::Transient, ProbeError::Busy, ProbeError::Refused] {
+            let st = store();
+            let info = provider_returning("downloaded", "h1")
+                .get_torrent_info("tid_h1")
+                .await
+                .unwrap();
+            let provider = Arc::new(MockProvider {
+                resolved_url: Some("https://cdn/file".into()),
+                ..Default::default()
+            });
+            let eng = engine(
+                provider.clone(),
+                Arc::new(MockScraper::default()),
+                Arc::new(OkValidator(true)),
+                Arc::new(CannedProber(Err(failed))),
+                st.clone(),
+            );
+            let verdict = eng
+                .probe_file(&prefs(), &info, "h1", "Movie.2023.1080p.x265.mkv", &req())
+                .await;
+            assert!(matches!(verdict, VerifyResult::Defer), "{failed:?}");
+            assert_eq!(
+                provider
+                    .invalidate_calls
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "{failed:?}"
+            );
+            assert!(st.all_readings().await.is_empty(), "{failed:?}");
+        }
+    }
+
+    /// The read of a library file stores the tracks it gave, and nothing when none could be parsed,
+    /// which is an answer of its own (ruling O). A resolve or a CDN that throttles is told apart
+    /// from any other failure. The address is dropped only when the CDN refused it: players share
+    /// it, and nothing else speaks against it.
     #[tokio::test]
     async fn reading_a_library_file_stores_it_and_tells_a_busy_service_from_no_answer() {
         use crate::languages::fixtures::mkv;
@@ -12138,20 +12192,17 @@ mod tests {
         let tracks = mkv(&["rus"], &[]);
         for (resolve, probed, want, dropped) in [
             (None, Ok(tracks.clone()), TrackRead::Read(tracks), 0),
-            (None, Err(ProbeError::Corrupt), TrackRead::Read(vec![]), 0),
-            (
-                None,
-                Err(ProbeError::Unsupported),
-                TrackRead::Read(vec![]),
-                0,
-            ),
+            (None, Err(ProbeError::Corrupt), TrackRead::Unparsed, 0),
+            (None, Err(ProbeError::Unsupported), TrackRead::Unparsed, 0),
             (
                 None,
                 Err(ProbeError::TracksNotFound),
-                TrackRead::Read(vec![]),
+                TrackRead::Unparsed,
                 0,
             ),
-            (None, Err(ProbeError::Transient), TrackRead::NoAnswer, 1),
+            (None, Err(ProbeError::Transient), TrackRead::NoAnswer, 0),
+            (None, Err(ProbeError::Refused), TrackRead::NoAnswer, 1),
+            (None, Err(ProbeError::Busy), TrackRead::Busy, 0),
             (Some(429), Ok(vec![]), TrackRead::Busy, 0),
             (Some(401), Ok(vec![]), TrackRead::NoAnswer, 0),
         ] {

@@ -33,8 +33,8 @@
 //!   to another debrid account noted. Cadence: `account_move::RUN_EVERY`, or at once on
 //!   `AppState::scan_nudge`, which a switch sends.
 //! - **Reading task** = `language_check::run_once`: reads the sound and subtitle tracks of the
-//!   files nobody has read, and deletes nothing. Cadence: `language_check::RUN_EVERY`, or at once
-//!   on `AppState::scan_nudge`.
+//!   files nobody has read, and deletes nothing. Cadence: `language_check::RUN_EVERY`, on
+//!   [`periodic`], so nothing wakes it earlier.
 //!
 //! The scan, reconcile, episode monitor, upgrade, account move and reading runs each hold
 //! `AppState::run_gate` for reading from start to end, so no switch to another debrid account
@@ -144,6 +144,28 @@ pub async fn periodic_or_nudged<F, Fut>(
     .await;
 }
 
+/// [`periodic_or_nudged`] for a job that nothing wakes: it runs at once, then once per `interval`.
+async fn periodic<F, Fut>(
+    interval: impl Fn() -> Duration + Send,
+    mut changed: watch::Receiver<u64>,
+    mut shutdown: watch::Receiver<bool>,
+    mut job: F,
+) where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    schedule(
+        FirstRun::Now,
+        &interval,
+        &|| true,
+        &mut changed,
+        None,
+        &mut shutdown,
+        &mut job,
+    )
+    .await;
+}
+
 /// When a [`schedule`]'s first run comes.
 #[derive(Clone, Copy)]
 enum FirstRun {
@@ -178,7 +200,7 @@ enum Waited {
     Shutdown,
 }
 
-/// The schedule of [`periodic_or_nudged`] and [`upgrade_schedule`]: the first
+/// The schedule of [`periodic_or_nudged`], [`periodic`] and [`upgrade_schedule`]: the first
 /// run as `first` says, then run `job` and wait `interval` ([`wait_out`]) in turn, until shutdown,
 /// or until `on()` reads false: at a configuration change, or as a run ends. A run in progress is
 /// not cut off by that change: it ends with the configuration it started with, and no run follows
@@ -1009,13 +1031,13 @@ pub async fn run(app: AppState, shutdown: watch::Receiver<bool>) {
     )));
 
     // The reading job: reads the tracks of the files nobody has read, a few each run, every
-    // `RUN_EVERY` and at once when the scan is nudged. A run with nothing to read asks no service.
+    // `RUN_EVERY`. Nothing wakes it earlier: it shares the account with players, so a run of
+    // corrections must not multiply its reads. A run with nothing to read asks no service.
     let read_app = app.clone();
     let tries = Arc::new(crate::language_check::Tries::default());
-    handles.push(tokio::spawn(periodic_or_nudged(
+    handles.push(tokio::spawn(periodic(
         || crate::language_check::RUN_EVERY,
         app.config.changed(),
-        app.scan_nudge.subscribe(),
         shutdown.clone(),
         move || {
             let (app, tries) = (read_app.clone(), tries.clone());

@@ -39,6 +39,12 @@ pub enum Verify {
 pub enum ProbeError {
     /// Fetch failed (network / non-success HTTP) — retry/defer, never a verdict.
     Transient,
+    /// The CDN is throttling (429). A fetch defers on it as on `Transient`; the reading job ends
+    /// its run.
+    Busy,
+    /// The CDN refuses the address (403, 404 or 410), so it may be stale. A fetch defers on it as
+    /// on `Transient`; the reading job then has the address forgotten.
+    Refused,
     /// Recognised container, definitively broken structure → treat as a bad release.
     Corrupt,
     /// Container we don't parse (AVI/TS/…) → accept-with-warning.
@@ -961,8 +967,10 @@ fn parse_mdhd_language(buf: &[u8], start: usize, end: usize) -> Option<String> {
 
 // --- HTTP orchestration ---
 
-/// Fetch the container header(s) over ranged GETs and extract tracks. `Transient` on any fetch
-/// failure (caller re-resolves/retries). Reuses the Range-header pattern from `dav_fs`.
+/// Fetch the container header(s) over ranged GETs and extract tracks. `Transient`, `Busy` or
+/// `Refused` on any fetch failure (caller re-resolves/retries), except that of the read of an MP4's
+/// trailing `moov`, after which the suffix is read and gives the answer. Reuses the Range-header
+/// pattern from `dav_fs`.
 pub async fn probe_tracks(http: &reqwest::Client, cdn_url: &str) -> Result<Vec<Track>, ProbeError> {
     const FRONT: u64 = 4 * 1024 * 1024;
     let front = fetch_range(http, cdn_url, 0, FRONT - 1).await?;
@@ -1097,10 +1105,21 @@ fn probe_status_ok(status: reqwest::StatusCode, accept_200_from_start: bool) -> 
         || (status == reqwest::StatusCode::OK && accept_200_from_start)
 }
 
+/// What a response status that is not usable ([`probe_status_ok`]) says.
+fn failed_status(status: reqwest::StatusCode) -> ProbeError {
+    use reqwest::StatusCode;
+    match status {
+        StatusCode::TOO_MANY_REQUESTS => ProbeError::Busy,
+        StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::GONE => ProbeError::Refused,
+        _ => ProbeError::Transient,
+    }
+}
+
 /// Read up to `want` bytes of a ranged response body for the probe. On a `200` (Range-ignoring CDN
 /// streaming the whole multi-GB object) we stop and drop the connection as soon as we have `want`
-/// bytes, so we never download more than a window. A status mismatch or a read error → `Transient`
-/// (defer + retry; we never blacklist a release merely because a probe window couldn't be fetched).
+/// bytes, so we never download more than a window. A status mismatch → [`failed_status`], and a read
+/// error → `Transient`: each is a failed fetch (defer + retry; we never blacklist a release merely
+/// because a probe window couldn't be fetched).
 /// The `MAX_PROBE_FETCH` cap is a defensive backstop on total allocation: every current caller
 /// requests `want <= MAX_PROBE_FETCH` (4 MB front/suffix reads, up-to-8 MB recovery and
 /// trailing-`moov` reads) so the `>= want` early-return fires first, but it bounds the buffer should
@@ -1116,7 +1135,7 @@ async fn read_body(
             resp.status(),
             accept_200_from_start
         );
-        return Err(ProbeError::Transient);
+        return Err(failed_status(resp.status()));
     }
     let mut resp = resp;
     let mut buf = Vec::new();
@@ -2172,6 +2191,79 @@ mod tests {
             vec![format!("bytes=0-{}", 4 * 1024 * 1024 - 1)],
             "one front read, no recovery fetch"
         );
+    }
+
+    /// Serve `file` as [`serve_ranges_logged`] does, except that the request numbered `at` (from 0)
+    /// is answered with `status` and no body.
+    async fn serve_ranges_failing(file: Vec<u8>, at: usize, status: u16) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (upstream, _) = serve_ranges_logged(file).await;
+        let upstream = upstream
+            .trim_start_matches("http://")
+            .trim_end_matches('/')
+            .to_string();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut n = 0;
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let range = read_range_header(&mut sock).await.unwrap_or_default();
+                if n == at {
+                    let head = format!(
+                        "HTTP/1.1 {status} Status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                } else {
+                    let mut up = tokio::net::TcpStream::connect(&upstream).await.unwrap();
+                    let request = format!("GET / HTTP/1.1\r\nHost: cdn\r\nRange: {range}\r\n\r\n");
+                    up.write_all(request.as_bytes()).await.unwrap();
+                    let mut answer = Vec::new();
+                    up.read_to_end(&mut answer).await.unwrap();
+                    let _ = sock.write_all(&answer).await;
+                }
+                let _ = sock.flush().await;
+                n += 1;
+            }
+        });
+        format!("http://{addr}/")
+    }
+
+    /// A 429 says the CDN is throttling, and a 403, 404 or 410 speaks against the address. Any
+    /// other failed fetch says nothing.
+    #[tokio::test]
+    async fn a_failed_fetch_tells_a_busy_cdn_and_a_refused_address_from_the_rest() {
+        for (status, want) in [
+            (429, ProbeError::Busy),
+            (403, ProbeError::Refused),
+            (404, ProbeError::Refused),
+            (410, ProbeError::Refused),
+            (401, ProbeError::Transient),
+            (416, ProbeError::Transient),
+            (500, ProbeError::Transient),
+            (503, ProbeError::Transient),
+        ] {
+            let url = serve_ranges_failing(mkv_with("eng", None), 0, status).await;
+            let http = reqwest::Client::new();
+            assert_eq!(probe_tracks(&http, &url).await, Err(want), "{status}");
+            let url = serve_ranges_failing(mkv_with("eng", None), 0, status).await;
+            assert_eq!(fetch_suffix(&http, &url, 64).await, Err(want), "{status}");
+        }
+    }
+
+    /// An MP4 whose read of the `moov` at the end is refused is still read by its last bytes, and
+    /// the answer is the one those give, so that a fetch's verdict on it stays what it was.
+    #[tokio::test]
+    async fn a_refused_read_of_a_trailing_moov_leaves_the_answer_to_the_suffix() {
+        let with_ftyp = mp4_with(&[(b"soun", packed("eng"))]);
+        let ftyp_len = u32::from_be_bytes(with_ftyp[0..4].try_into().unwrap()) as usize;
+        let moov = with_ftyp[ftyp_len..].to_vec();
+        let payload = 5 * 1024 * 1024;
+        let file = non_faststart_mp4((8 + payload) as u32, payload, &moov);
+        for status in [429, 403, 503] {
+            let url = serve_ranges_failing(file.clone(), 1, status).await;
+            let result = probe_tracks(&reqwest::Client::new(), &url).await;
+            assert_eq!(result, Err(ProbeError::TracksNotFound), "{status}");
+        }
     }
 
     #[tokio::test]

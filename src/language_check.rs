@@ -27,8 +27,7 @@ use tracing::{debug, info, warn};
 /// How often the scheduler runs [`run_once`].
 pub const RUN_EVERY: Duration = Duration::from_secs(900);
 
-/// How many files one run asks the debrid service for at most. A file that gives no answer counts,
-/// so a service that is down is asked no more often than one that works.
+/// How many files one run asks the debrid service for at most, whatever came of each.
 pub const FILES_PER_RUN: usize = 30;
 
 /// How many tries with no answer a file has before it waits [`WAIT_SECS`] between tries.
@@ -37,37 +36,74 @@ const TRIES_BEFORE_A_WAIT: u32 = 3;
 /// How long a file waits for its next try after [`TRIES_BEFORE_A_WAIT`] of them.
 const WAIT_SECS: u64 = 86_400;
 
-/// The files whose tries gave no answer (rule 6): by lowercased hash and path, how many tries and
-/// when the last was. Kept in memory, so a restart forgets them.
+/// How many files in a row with no answer end a run: the service, or the way to it, is out then.
+const SILENT_FILES_END_A_RUN: u32 = 3;
+
+/// How many reads in a row, each in a run of its own, must find nothing to parse in a file before
+/// it is stored as one with no tracks. One failed request inside the probe can look the same.
+const READS_OF_AN_UNPARSED_FILE: u32 = 3;
+
+/// The files that were tried and have no reading, by lowercased hash and path. Kept in memory, so
+/// a restart forgets them.
 #[derive(Default)]
-pub struct Tries(Mutex<HashMap<(String, String), (u32, u64)>>);
+pub struct Tries(Mutex<HashMap<(String, String), Tried>>);
+
+/// How a file's tries went.
+#[derive(Clone, Copy, Default)]
+struct Tried {
+    /// How many gave no answer (rule 6).
+    no_answer: u32,
+    /// When the last of those was.
+    at: u64,
+    /// How many of the last reads in a row found nothing to parse. A try with no answer sets it
+    /// back to 0.
+    unparsed: u32,
+}
 
 impl Tries {
-    fn all(&self) -> MutexGuard<'_, HashMap<(String, String), (u32, u64)>> {
+    fn all(&self) -> MutexGuard<'_, HashMap<(String, String), Tried>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// How many tries of the file gave no answer.
-    fn count(&self, hash: &str, path: &str) -> u32 {
+    /// How the file's tries went, for the order and the waits. A file whose last read found nothing
+    /// to parse did answer, so it counts as not tried: it keeps its place and is read again in the
+    /// next run. Its tries with no answer count again after another of them.
+    fn of(&self, hash: &str, path: &str) -> Tried {
         self.all()
             .get(&(hash.to_string(), path.to_string()))
-            .map_or(0, |(count, _)| *count)
+            .filter(|tried| tried.unparsed == 0)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// How many tries of the file gave no answer ([`Self::of`]).
+    fn count(&self, hash: &str, path: &str) -> u32 {
+        self.of(hash, path).no_answer
     }
 
     /// Whether the file is waiting out the day after its last try.
     fn waits(&self, hash: &str, path: &str, now: u64) -> bool {
-        self.all()
-            .get(&(hash.to_string(), path.to_string()))
-            .is_some_and(|(count, last)| {
-                *count >= TRIES_BEFORE_A_WAIT && now.saturating_sub(*last) < WAIT_SECS
-            })
+        let tried = self.of(hash, path);
+        tried.no_answer >= TRIES_BEFORE_A_WAIT && now.saturating_sub(tried.at) < WAIT_SECS
     }
 
     /// Count a try at `now` that gave no answer.
     fn note(&self, hash: &str, path: &str, now: u64) {
         let mut all = self.all();
-        let tries = all.entry((hash.to_string(), path.to_string())).or_default();
-        *tries = (tries.0.saturating_add(1), now);
+        let tried = all.entry((hash.to_string(), path.to_string())).or_default();
+        *tried = Tried {
+            no_answer: tried.no_answer.saturating_add(1),
+            at: now,
+            unparsed: 0,
+        };
+    }
+
+    /// Count a read that found nothing to parse, and return how many did in a row.
+    fn note_unparsed(&self, hash: &str, path: &str) -> u32 {
+        let mut all = self.all();
+        let tried = all.entry((hash.to_string(), path.to_string())).or_default();
+        tried.unparsed = tried.unparsed.saturating_add(1);
+        tried.unparsed
     }
 
     /// Forget the file, which was read.
@@ -174,9 +210,11 @@ fn unread<'a>(
 /// debrid account waits. It does nothing before setup is finished, while no provider or no TMDB key
 /// is set, when the records, the lists or the corrections cannot be read, or on a suspect empty
 /// listing. It lists the account only when the records say a file is to be read. A file that gives
-/// no answer is asked for once a run and noted in `tries`, and a service that throttles ends the
-/// run. The files are read by the probe and not through WebDAV, so they never count as playback
-/// (`AppState::read_activity`), and the run waits for no idle library: it deletes nothing.
+/// no answer is asked for once a run and noted in `tries`. Three of them in a row end the run, and
+/// so does a service or a CDN that throttles, of which nothing is noted. A file that cannot be
+/// parsed is stored with no tracks once three runs in a row found that. The files are read by the
+/// probe and not through WebDAV, so they never count as playback (`AppState::read_activity`), and
+/// the run waits for no idle library: it deletes nothing.
 pub async fn run_once(app: &AppState, tries: &Tries) -> usize {
     run_once_with(app, tries, |tmdb_id, media_type| {
         app.tmdb_client.details(tmdb_id, media_type)
@@ -279,13 +317,17 @@ where
         backfill: LanguageBackfill::new(fetch_details),
         fetched: HashMap::new(),
     };
-    let (mut asked, mut read, mut wrong_sound, mut no_subtitles) = (0, 0, 0, 0);
-    for file in &due {
-        if asked == FILES_PER_RUN {
-            break;
-        }
-        if app.run_gate.switch_waiting() {
+    let move_waits = || {
+        let waits = app.run_gate.switch_waiting();
+        if waits {
             debug!("languages: a switch to another debrid account waits; the run ends here");
+        }
+        waits
+    };
+    let (mut asked, mut read, mut wrong_sound, mut no_subtitles) = (0, 0, 0, 0);
+    let mut silent_in_a_row = 0;
+    for file in &due {
+        if asked == FILES_PER_RUN || move_waits() {
             break;
         }
         let Some(locator) = serving
@@ -308,10 +350,24 @@ where
                 continue;
             }
         };
+        // TMDB may have taken longer over the title than a switch waits.
+        if move_waits() {
+            break;
+        }
         asked += 1;
-        match app.engine.read_tracks(&locator, file.bytes).await {
+        let mut answer = app.engine.read_tracks(&locator, file.bytes).await;
+        if answer == TrackRead::Unparsed
+            && tries.note_unparsed(&file.hash, &file.path) >= READS_OF_AN_UNPARSED_FILE
+        {
+            answer = app
+                .engine
+                .store_tracks(&locator, file.bytes, Vec::new())
+                .await;
+        }
+        match answer {
             TrackRead::Read(tracks) => {
                 tries.forget(&file.hash, &file.path);
+                silent_in_a_row = 0;
                 read += 1;
                 let unknown = app.engine.audio_unchecked(prefs, &request);
                 match judge(&tracks, &lang_req(prefs, &request), unknown) {
@@ -320,7 +376,17 @@ where
                     _ => {}
                 }
             }
-            TrackRead::NoAnswer => tries.note(&file.hash, &file.path, now),
+            TrackRead::Unparsed => silent_in_a_row = 0,
+            TrackRead::NoAnswer => {
+                // Noted for the files that end the run too: else the same three would come first in
+                // every run, and three files that never answer would keep all others unread.
+                tries.note(&file.hash, &file.path, now);
+                silent_in_a_row += 1;
+                if silent_in_a_row == SILENT_FILES_END_A_RUN {
+                    debug!("languages: {silent_in_a_row} files in a row gave no answer; the run ends here");
+                    break;
+                }
+            }
             TrackRead::Busy => {
                 debug!("languages: the debrid service is busy; the run ends here");
                 break;
@@ -713,6 +779,29 @@ mod tests {
         assert_eq!(given.due(), ["S01E02.mkv", "S01E01.mkv"]);
     }
 
+    /// A file whose last read found nothing to parse did answer, so it is read again in the next
+    /// run: it keeps its place and waits for nothing, whatever its earlier tries were. Those count
+    /// again once a read gives no answer.
+    #[test]
+    fn a_file_whose_last_read_found_nothing_to_parse_keeps_its_place() {
+        let given = Given::of(vec![("aa", by_hand(1)), ("bb", by_hand(2))]);
+        let tries = &given.tries;
+        assert_eq!(tries.note_unparsed("aa", "Film.1.mkv"), 1);
+        assert_eq!(given.due(), ["Film.1.mkv", "Film.2.mkv"]);
+
+        for _ in 0..3 {
+            tries.note("aa", "Film.1.mkv", NOW);
+        }
+        assert_eq!(given.due(), ["Film.2.mkv"]);
+        assert_eq!(tries.note_unparsed("aa", "Film.1.mkv"), 1);
+        assert_eq!(tries.note_unparsed("aa", "Film.1.mkv"), 2);
+        assert_eq!(given.due(), ["Film.1.mkv", "Film.2.mkv"]);
+
+        tries.note("aa", "Film.1.mkv", NOW);
+        assert_eq!(given.due(), ["Film.2.mkv"]);
+        assert_eq!(tries.note_unparsed("aa", "Film.1.mkv"), 1);
+    }
+
     /// Rule 2.
     #[test]
     fn a_file_a_correction_places_becomes_due() {
@@ -771,6 +860,8 @@ mod tests {
     #[derive(Default)]
     struct Reader {
         tracks: HashMap<String, Vec<Track>>,
+        /// The paths whose probe fails, and how.
+        fails: Mutex<HashMap<String, ProbeError>>,
         /// The paths probed, in order.
         read: Mutex<Vec<String>>,
         running: AtomicUsize,
@@ -784,6 +875,24 @@ mod tests {
         fn read(&self) -> Vec<String> {
             self.read.lock().unwrap().clone()
         }
+
+        /// From now on each probe of `path` fails with `failed`, or none does.
+        fn fail(&self, path: &str, failed: Option<ProbeError>) {
+            let mut fails = self.fails.lock().unwrap();
+            match failed {
+                Some(failed) => fails.insert(path.into(), failed),
+                None => fails.remove(path),
+            };
+        }
+    }
+
+    /// Have a switch to another account wait for `gate`, which a run holds.
+    async fn have_a_switch_wait(gate: Arc<RunGate>) {
+        let switched = gate.clone();
+        tokio::spawn(async move { switched.switch(Duration::from_secs(60)).await.is_some() });
+        while !gate.switch_waiting() {
+            tokio::task::yield_now().await;
+        }
     }
 
     #[async_trait::async_trait]
@@ -795,16 +904,13 @@ mod tests {
             self.read.lock().unwrap().push(path.clone());
             let moving = self.moving.lock().unwrap().clone();
             if let Some(gate) = moving {
-                let switched = gate.clone();
-                tokio::spawn(
-                    async move { switched.switch(Duration::from_secs(60)).await.is_some() },
-                );
-                while !gate.switch_waiting() {
-                    tokio::task::yield_now().await;
-                }
+                have_a_switch_wait(gate).await;
             }
             tokio::task::yield_now().await;
             self.running.fetch_sub(1, Ordering::SeqCst);
+            if let Some(&failed) = self.fails.lock().unwrap().get(&path) {
+                return Err(failed);
+            }
             Ok(self
                 .tracks
                 .get(&path)
@@ -846,7 +952,14 @@ mod tests {
             .await
             .unwrap();
         let mut app = app_before_setup(store, provider.clone(), None, false).await;
-        app.engine = Arc::new(AcquisitionEngine::new(
+        app.engine = engine_over(&app, reader);
+        want(&app, AudioReq::Original);
+        (app, provider)
+    }
+
+    /// An engine over what `app` holds, whose files `reader` reads.
+    fn engine_over(app: &AppState, reader: Arc<Reader>) -> Arc<AcquisitionEngine> {
+        Arc::new(AcquisitionEngine::new(
             app.provider.clone(),
             app.scraper.clone(),
             Arc::new(TmdbTitleValidator {
@@ -855,9 +968,7 @@ mod tests {
             reader,
             app.store.clone(),
             app.config.clone(),
-        ));
-        want(&app, AudioReq::Original);
-        (app, provider)
+        ))
     }
 
     /// Have `app` want the sound `audio` and English subtitles.
@@ -915,30 +1026,174 @@ mod tests {
         assert_eq!(provider.resolve_calls.lock().unwrap().len(), 40);
     }
 
-    /// A file that gives no answer costs one request in a run and one of its thirty, so an outage
-    /// is not asked about every file of the library.
+    /// Ruling P. The three count as tries, so the next run starts with others: three files that
+    /// never answer do not keep the rest of the library from being read.
     #[tokio::test]
-    async fn a_service_that_answers_nothing_is_asked_once_for_thirty_files() {
+    async fn three_files_in_a_row_with_no_answer_end_the_run() {
         let reader = Arc::new(Reader::default());
         let (app, provider) = app_with(
-            films(1..=40),
-            |p| p.resolve_status = (1..=40).map(|id| (format!("t-h{id:03}"), 401)).collect(),
+            films(1..=8),
+            |p| p.resolve_status = (1..=3).map(|id| (format!("t-h{id:03}"), 401)).collect(),
             reader.clone(),
         )
         .await;
         let tries = Tries::default();
-
         assert_eq!(run_once(&app, &tries).await, 0);
-        let asked: Vec<String> = provider.resolve_calls.lock().unwrap().clone();
-        assert_eq!(asked.len(), 30);
-        assert_eq!(asked.iter().collect::<HashSet<_>>().len(), 30);
+        assert_eq!(
+            *provider.resolve_calls.lock().unwrap(),
+            ["t-h001", "t-h002", "t-h003"]
+        );
+        for id in 1..=3 {
+            assert_eq!(tries.count(&format!("h{id:03}"), &path_of(id)), 1);
+        }
 
-        // The ten not tried yet come first in the next run.
+        assert_eq!(run_once(&app, &tries).await, 5);
+        assert_eq!(provider.resolve_calls.lock().unwrap().len(), 11);
+
+        // The same for reads that are cut short.
+        let reader = Arc::new(Reader::default());
+        for id in 1..=8 {
+            reader.fail(&path_of(id), Some(ProbeError::Transient));
+        }
+        let (app, _) = app_with(films(1..=8), unchanged, reader.clone()).await;
+        assert_eq!(run_once(&app, &Tries::default()).await, 0);
+        assert_eq!(reader.read(), ["Film.1.mkv", "Film.2.mkv", "Film.3.mkv"]);
+    }
+
+    /// A file that is read, or whose answer is that it cannot be parsed, shows that the service
+    /// answers, so the count of files in a row starts again. Each file asked for is one of the
+    /// run's thirty, whatever came of it.
+    #[tokio::test]
+    async fn an_answer_between_failures_lets_the_run_go_on_to_its_thirtieth_file() {
+        let reader = Arc::new(Reader::default());
+        for id in 1..=45 {
+            match id % 6 {
+                0 => {}
+                3 => reader.fail(&path_of(id), Some(ProbeError::Unsupported)),
+                _ => reader.fail(&path_of(id), Some(ProbeError::Transient)),
+            }
+        }
+        let (app, provider) = app_with(films(1..=45), unchanged, reader.clone()).await;
+        assert_eq!(run_once(&app, &Tries::default()).await, 5);
+        assert_eq!(reader.read().len(), 30);
+        assert_eq!(provider.resolve_calls.lock().unwrap().len(), 30);
+    }
+
+    /// A read that fails notes a try and the run goes on. Players share the cached address, so it
+    /// is dropped only when the CDN refused it.
+    #[tokio::test]
+    async fn a_failed_read_is_a_try_and_only_a_refused_address_is_dropped() {
+        for (failed, dropped) in [(ProbeError::Transient, 0), (ProbeError::Refused, 1)] {
+            let reader = Arc::new(Reader::default());
+            reader.fail("Film.1.mkv", Some(failed));
+            let (app, provider) = app_with(films(1..=2), unchanged, reader.clone()).await;
+            let tries = Tries::default();
+            assert_eq!(run_once(&app, &tries).await, 1, "{failed:?}");
+            assert_eq!(reader.read(), ["Film.1.mkv", "Film.2.mkv"], "{failed:?}");
+            assert_eq!(tries.count("h001", "Film.1.mkv"), 1, "{failed:?}");
+            assert!(!app.store.all_readings().await.contains_key("h001"));
+            assert_eq!(
+                provider.invalidate_calls.load(Ordering::SeqCst),
+                dropped,
+                "{failed:?}"
+            );
+        }
+    }
+
+    /// Ruling P: the CDN is the one players read from.
+    #[tokio::test]
+    async fn a_busy_cdn_ends_the_run() {
+        let reader = Arc::new(Reader::default());
+        reader.fail("Film.1.mkv", Some(ProbeError::Busy));
+        let (app, provider) = app_with(films(1..=3), unchanged, reader.clone()).await;
+        let tries = Tries::default();
         assert_eq!(run_once(&app, &tries).await, 0);
-        let asked = provider.resolve_calls.lock().unwrap()[30..].to_vec();
-        assert_eq!(asked.len(), 30);
-        assert!(asked[..10].iter().all(|id| id.as_str() > "t-h030"));
-        assert!(reader.read().is_empty());
+        assert_eq!(reader.read(), ["Film.1.mkv"]);
+        assert_eq!(tries.count("h001", "Film.1.mkv"), 0);
+        assert_eq!(provider.invalidate_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// Ruling O: one failed request can make a good file look like one with no tracks, so that is
+    /// stored only when three runs in a row found it. The file keeps its place in the order
+    /// meanwhile, and is read once in each of the three.
+    #[tokio::test]
+    async fn a_file_that_cannot_be_parsed_is_stored_with_no_tracks_after_three_runs() {
+        let reader = Arc::new(Reader::default());
+        reader.fail("Film.1.mkv", Some(ProbeError::TracksNotFound));
+        let (app, _) = app_with(films(1..=61), unchanged, reader.clone()).await;
+        let tries = Tries::default();
+        for run in 1..=2 {
+            assert_eq!(run_once(&app, &tries).await, 29, "run {run}");
+            assert_eq!(reader.read()[30 * (run - 1)], "Film.1.mkv");
+            assert!(!app.store.all_readings().await.contains_key("h001"));
+        }
+        assert_eq!(run_once(&app, &tries).await, 3);
+        let film = &app.store.all_readings().await["h001"]["Film.1.mkv"];
+        assert_eq!((film.bytes, film.tracks.len()), (900 * MB, 0));
+        assert_eq!(run_once(&app, &tries).await, 0);
+        assert_eq!(reader.read().len(), 63);
+    }
+
+    #[tokio::test]
+    async fn a_file_that_failed_to_parse_once_is_read_when_it_parses() {
+        let reader = Arc::new(Reader::default());
+        reader.fail("Film.1.mkv", Some(ProbeError::Unsupported));
+        let (app, _) = app_with(films(1..=1), unchanged, reader.clone()).await;
+        let tries = Tries::default();
+        assert_eq!(run_once(&app, &tries).await, 0);
+        assert_eq!(stored(&app).await, 0);
+        reader.fail("Film.1.mkv", None);
+        assert_eq!(run_once(&app, &tries).await, 1);
+        let film = &app.store.all_readings().await["h001"]["Film.1.mkv"];
+        assert_eq!(film.tracks, mkv(&["eng"], &["eng"]));
+    }
+
+    /// A read with no answer is none of the three, and the count starts again after it.
+    #[tokio::test]
+    async fn a_read_with_no_answer_starts_the_count_of_unparsed_reads_again() {
+        let reader = Arc::new(Reader::default());
+        let (app, _) = app_with(films(1..=1), unchanged, reader.clone()).await;
+        let tries = Tries::default();
+        for failed in [
+            ProbeError::TracksNotFound,
+            ProbeError::Corrupt,
+            ProbeError::Transient,
+            ProbeError::Transient,
+            ProbeError::Unsupported,
+            ProbeError::TracksNotFound,
+        ] {
+            reader.fail("Film.1.mkv", Some(failed));
+            assert_eq!(run_once(&app, &tries).await, 0, "{failed:?}");
+            assert_eq!(stored(&app).await, 0, "{failed:?}");
+        }
+        assert_eq!(run_once(&app, &tries).await, 1);
+        assert_eq!(stored(&app).await, 1);
+    }
+
+    /// The write that fails is the third run's.
+    #[tokio::test]
+    async fn an_unparsed_file_that_cannot_be_stored_is_a_try_with_no_answer() {
+        let reader = Arc::new(Reader::default());
+        reader.fail("Film.1.mkv", Some(ProbeError::TracksNotFound));
+        let (mut app, _) = app_with(films(1..=1), unchanged, reader.clone()).await;
+        let (store, switch) = crate::store::fail_writes::fail_after_arm_store();
+        let per_commit = crate::store::fail_writes::syncs_per_commit(&store, &switch).await;
+        for (hash, rec) in app.store.try_all_torrents().await.unwrap() {
+            store.put_torrent(hash, rec).await.unwrap();
+        }
+        let infos = app.store.try_all_infos().await.unwrap();
+        store.put_infos(infos.into_iter().collect()).await.unwrap();
+        finish_setup(&store).await;
+        app.store = store;
+        app.engine = engine_over(&app, reader);
+        let tries = Tries::default();
+        for _ in 0..2 {
+            assert_eq!(run_once(&app, &tries).await, 0);
+            assert_eq!(tries.count("h001", "Film.1.mkv"), 0);
+        }
+        switch.arm_after(0, per_commit);
+        assert_eq!(run_once(&app, &tries).await, 0);
+        assert_eq!(tries.count("h001", "Film.1.mkv"), 1);
     }
 
     #[tokio::test]
@@ -998,6 +1253,32 @@ mod tests {
         assert_eq!(run_once(&app, &Tries::default()).await, 1);
         assert_eq!(reader.read(), ["Film.1.mkv"]);
         assert_eq!(stored(&app).await, 1, "the file in hand is still stored");
+    }
+
+    /// TMDB can take longer over a title than a switch waits, so the run looks again before it asks
+    /// the debrid service for the file.
+    #[tokio::test]
+    async fn a_move_that_comes_while_tmdb_is_asked_ends_the_run_before_the_file() {
+        let mut rec = by_hand(1);
+        rec.titles = vec![film(1, "Film", "2001")];
+        let reader = Arc::new(Reader::default());
+        let (app, provider) = app_with(vec![("h001".into(), rec)], unchanged, reader.clone()).await;
+        let details = |_, _| {
+            let gate = app.run_gate.clone();
+            async move {
+                have_a_switch_wait(gate).await;
+                Ok(TitleDetails {
+                    title: "Film".into(),
+                    year: None,
+                    original_language: Some("en".into()),
+                    spoken_languages: vec!["en".into()],
+                })
+            }
+        };
+        let tries = Tries::default();
+        assert_eq!(run_once_with(&app, &tries, details).await, 0);
+        assert!(provider.resolve_calls.lock().unwrap().is_empty());
+        assert_eq!(tries.count("h001", "Film.1.mkv"), 0);
     }
 
     /// Ruling I and rule 12: under the title's own sound, a title whose languages were never fetched
@@ -1185,5 +1466,38 @@ mod tests {
         stop.send(true).unwrap();
         jobs.await.unwrap();
         read.expect("the job read the file");
+    }
+
+    /// Ruling M: a correction, a switch and a renumbering wake the scan, and the job keeps to its
+    /// quarter of an hour through all of them.
+    #[tokio::test]
+    async fn a_nudge_of_the_scan_does_not_run_the_job() {
+        let reader = Arc::new(Reader::default());
+        let (app, provider) = app_with(films(1..=40), unchanged, reader.clone()).await;
+        let until = |what: &'static str, done: Box<dyn Fn() -> bool>| async move {
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while !done() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect(what);
+        };
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let jobs = tokio::spawn(crate::scheduler::run(app.clone(), shutdown));
+        let read = reader.clone();
+        until("the first run", Box::new(move || read.read().len() == 30)).await;
+        let listings = provider.get_torrents_calls.clone();
+        let before = listings.load(Ordering::SeqCst);
+        app.scan_nudge.send_modify(|n| *n = n.wrapping_add(1));
+        until(
+            "the scan the nudge woke",
+            Box::new(move || listings.load(Ordering::SeqCst) > before),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        stop.send(true).unwrap();
+        jobs.await.unwrap();
+        assert_eq!(reader.read().len(), 30);
     }
 }

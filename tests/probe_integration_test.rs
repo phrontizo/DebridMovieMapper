@@ -43,8 +43,11 @@ async fn run_probe(provider: Arc<dyn DebridProvider>, label: &str) {
     )
     .await;
     assert!(
-        !matches!(outcome, Err(ProbeError::Transient)),
-        "[{label}] probe deferred (Transient) — the CDN's range response was NOT read; \
+        !matches!(
+            outcome,
+            Err(ProbeError::Transient | ProbeError::Busy | ProbeError::Refused)
+        ),
+        "[{label}] probe deferred ({outcome:?}) — the CDN's range response was NOT read; \
          this is exactly the bug the 200-handling fix addresses"
     );
     match &outcome {
