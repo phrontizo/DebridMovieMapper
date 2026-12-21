@@ -1,6 +1,6 @@
 # Checking the files nobody has read: design
 
-Status: draft of 21 December 2026, checked by a builder, not yet approved by the owner.
+Status: approved by the owner on 21 December 2026.
 
 This is stage 2, part 4 of `2026-11-28-watchlists-web-ui-design.md` ("Every hand-added copy is fully adopted"), widened by the owner on 21 December 2026 to the packs DMM fetched.
 
