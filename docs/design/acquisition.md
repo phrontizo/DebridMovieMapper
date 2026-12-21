@@ -215,9 +215,12 @@ An unchecked file follows the rule for an unverified copy, and one that lacks th
 A pack whose every copy has the wrong sound is replaced by one pack when one is ready, and otherwise its wrong files go one episode at a time, as do those of any other pack (rule 26).
 A pack of several seasons, and one a swap could not delete, go one episode at a time from the start.
 While a pack is still being read, with a file due a read and its newest reading under a day old, none of its files is replaced for its sound.
-Before a swap takes a pack, by pack correction, rule 26 or consolidation, every file of it the scan will place on an episode is read, and each must pass (rule 28).
-A file with the wrong sound or without the wanted subtitles deletes and blacklists the pack; one whose tracks cannot be parsed deletes it only; a read with no answer puts it off.
-Consolidation takes no bar from a file with the wrong sound, and leaves an episode with a kept file, and that file's torrent, as they are.
+Before a swap takes a pack, by pack correction, rule 26 or consolidation, every file of it the scan will place on an episode is read, and each file the swap puts in a slot must pass (rule 28).
+A file in no slot that fails costs the pack nothing.
+A file in a slot with the wrong sound or without the wanted subtitles deletes and blacklists the pack.
+One whose tracks cannot be parsed deletes it, and the pack is not staged for that season again until a restart.
+A read with no answer puts that pack off, and the rest of the visit goes on.
+Consolidation takes no bar from a file with the wrong sound, leaves an episode with a kept file and every copy of it as they are, and searches for no pack of a season whose every aired episode is kept.
 An episode is not searched for when the selection repoint would move its slot to, or make it on, a file without the wrong sound, a file that carries it after another episode included; otherwise it is, though another copy holds it.
 One pass adopts at most 20 releases in place of such files, a pack counting as one.
 A search for a wrong-sound file that finds nothing is made again after a week.

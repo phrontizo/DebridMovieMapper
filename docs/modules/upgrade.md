@@ -131,7 +131,8 @@ Both swap paths, `apply_upgrade` (movie, per-episode, pack-served and over-ceili
 A staged copy the scan placed as a set that holds the title still stands.
 
 **Upgrades adopt only checked releases:** every staging site (movie `stage_and_verify`, per-episode `stage_episode_candidate`, pack correction, consolidation) adopts only a probe `VerifyResult::Pass` — an `Accept` (tracks couldn't be checked) deletes the staged torrent and moves on (`NoChange("unverifiable release")` / next candidate) **without** blacklisting it, and `rank_changes` / `rank_cached_pack_candidates` skip a candidate whose addon-reported file name is known and isn't MKV/MP4 (`known_unverifiable` — it could never pass), so an upgrade never swaps a checked copy for an unchecked one; an owned copy flagged `quality.unverified` is replaced by an equal-or-better checked cached release (see `is_target_improvement`), and every staged record's `QualitySummary::of` snapshot is `unverified: false`.
-All four share one staging head, `stage_and_await_cached` (add, select, cached poll; `FileSelection::Film` for a film, `AllVideos` otherwise), and one pair of gates, `check_staged` (the title check, then `staging_probe`).
+All four share one staging head, `stage_and_await_cached` (add, select, cached poll; `FileSelection::Film` for a film, `AllVideos` otherwise).
+The movie and per-episode paths then check the staged copy with `check_staged` (the title check, then `staging_probe`), and pack correction, rule 26 and consolidation with `check_staged_pack`, which runs the same two checks on the files of a pack (see "A pack is read before its swap" below).
 Staging chooses files as the fetch does (ruling 8 of the re-match design).
 Every staging site reads the release's corrections before it adds it (`staging_corrections`); when they cannot be read nothing is added and the site defers as for a failed lookup (`staging_defers_when_the_release_s_corrections_cannot_be_read`).
 The film path checks the file the corrections place on the film (`corrections::checked_file`), else the file a fetch checks by its name among those no correction places (`acquire::named_target`): in a release of several features, the one named for the film (`FileSelection::Film`, `a_corrected_film_release_is_checked_on_the_file_named_for_the_film`).
@@ -139,7 +140,7 @@ A release with no correction takes its largest video, and one of several feature
 The per-episode path, pack correction and consolidation map the staged release's episodes with `acquire::episode_files_as_corrected`: a file a correction places gives the episodes it names, and any other file the episodes its name gives.
 So the file checked for the sample episode is the one the person said is that episode, and each slot a swap moves names the file corrected to its episode (`consolidation_maps_a_staged_pack_s_episodes_as_its_corrections_do`).
 The title check reads those corrections first (rule 16): when they place the checked file on the title and episode being checked, it matches without asking TMDB, and the release is neither discarded nor blacklisted for its name (`a_staged_release_corrected_to_the_film_passes_the_title_check`).
-A deferred probe defers the movie title, moves the per-episode path on to the next episode, moves consolidation on to the next candidate pack, and defers a pack replaced whole (pack correction, and rule 26 below) for the rest of the show visit.
+A deferred probe defers the movie title, moves the per-episode path on to the next episode, moves consolidation on to the next candidate pack, and puts off a pack replaced whole (pack correction, and rule 26 below) until a later visit while the rest of the visit goes on (ruling AC of the unread-files plan).
 Every staging site records the adopted copy through `record_staged`: if the write of its record fails, the staged torrent is deleted and nothing is swapped or pruned.
 The movie path then defers the title, consolidation defers for the rest of the show (like any consolidation deferral) and pack correction the show visit, while on the per-episode path (phases (1) and (2)) `upgrade_episode_slot` maps the `Deferred` to `EpisodeUpgrade::Unsettled`: that episode is skipped for this pass and the visit carries on, its cursor stamped unless something else defers.
 A title check with no verdict (`TitleCheck::Unavailable`, TMDB unreachable) is a deferral too: the staged torrent is deleted and not blacklisted.
@@ -225,7 +226,7 @@ The tier is that of the copy that sets the bar: `best_quality` gives the best qu
 
 A copy with the wrong sound sets no bar and no resolution floor (`a_wrong_sound_copy_sets_no_floor_for_a_corrective_downgrade`).
 With a live pick, the film swap replaces every copy with the wrong sound, one better than the pick too (`a_swap_past_a_pick_replaces_a_better_copy_with_the_wrong_sound`).
-A pack above the cap whose files phase (2) replaced for their sound is no longer owned when phase (3) looks for packs to correct, and phase (3) does not search again for a pack rule 26 searched for in the same visit (`a_pack_replaced_for_its_sound_is_not_corrected_for_its_size`).
+A pack above the cap whose files phase (2) replaced for their sound is no longer owned when phase (3) looks for packs to correct, and phase (3) does not search again for a pack rule 26 searched for in the same visit (`a_pack_replaced_for_its_sound_is_not_corrected_for_its_size`, `a_pack_searched_for_its_sound_is_not_searched_for_again_for_its_size`).
 A swap waits when a file it would replace no longer has the wrong sound, or is kept, since the pass read it (`a_file_read_again_in_the_wanted_sound_while_the_pass_ran_is_not_replaced`, `a_file_kept_while_the_pass_ran_is_not_replaced`).
 Beside a copy that has the right sound, a film is judged by that one, and a swap replaces both (`a_film_held_in_russian_and_english_is_upgraded_from_the_english_copy`).
 When every copy that is not turned away has the wrong sound, the bar is unknown quality, so a 720p release in the right language takes the place of a 1080p file in the wrong one (`a_russian_1080p_film_is_replaced_by_an_english_720p_release`).
@@ -253,31 +254,41 @@ A file of two episodes is noted once each has had its search and one of them fou
 It takes a pack that is `Verified`, holds one season and could be deleted by the swap (`may_replace_whole`), whose every episode it serves, by its slot or with no slot as in rule 27, has a file with the wrong sound, one of them due a search.
 It searches as pack correction does and shares its body (`replace_pack`), against a bar of unknown quality and whatever `ALLOW_RESOLUTION_DOWNGRADE` says (`a_russian_season_is_replaced_by_one_english_pack`, `a_russian_season_is_replaced_by_one_english_pack_at_a_lower_resolution_and_with_downgrades_off`).
 A pack it does not replace goes on to phase (2) in the same visit, whose single searches note the files searched for (`with_no_pack_ready_its_episodes_are_replaced_one_at_a_time`).
+So does a pack whose replacement gives no answer to a read, or a copy of which is being played: that pack waits for a later visit, phase (2) searches for its files one at a time, the show's other episodes are upgraded, and a search that found nothing is noted as for any file (`a_pack_whose_file_never_answers_waits_while_the_rest_of_the_show_goes_on`).
+Pack correction puts off a pack above the cap the same way and goes on to the next.
 A pack with a file that passes, or one an episode of which another copy serves, goes one file at a time (`a_pack_with_one_good_file_goes_one_at_a_time`, `a_pack_half_replaced_is_not_searched_for_as_a_pack`).
 So does a pack of two seasons, and one the swap could not delete, from the start (`a_pack_of_two_seasons_and_one_that_cannot_be_deleted_never_stage_a_pack`).
 
 **A pack still being read waits** (planning decision 3 of the unread-files plan, `languages::Judged::still_being_read`).
 While one of a pack's files is due a read and its newest reading is under a day old, neither rule 26 nor phase (2) replaces any of its files for their sound, and pack correction leaves it alone too.
-Once the rest is read and has the wrong sound, one pack replaces it; when the rest is still unread a day later, phase (2) replaces the files read (`a_pack_half_read_waits_a_day_for_the_rest`).
+Once the rest is read and has the wrong sound, one pack replaces it; when the rest is still unread a day later, phase (2) replaces the files read (`a_pack_half_read_waits_a_day_for_the_rest`, and for pack correction `a_pack_above_the_cap_half_read_waits_a_day_for_the_rest`).
+A file an admin keeps is not waited for.
 
-**A pack is read before its swap** (rule 28).
-Pack correction, rule 26 and consolidation read every file the swap puts in a slot and every other file the scan will place on an episode of the show (`pack_files_to_read`), and take the pack only when each passes (`check_staged_pack`).
-The first file has the title check as well.
-A file with a stored reading is judged by it and not read again, so a visit after one that was put off reads only the files left (`a_read_with_no_answer_defers_the_pack_and_the_next_visit_reads_only_what_is_missing`).
-A file with the wrong sound or without the wanted subtitles deletes and blacklists the pack, and the old copies keep their slots (`a_pack_with_one_russian_file_is_not_taken`).
-A file whose tracks cannot be parsed, or that is unchecked, deletes the pack without blacklisting it (`a_pack_with_one_file_that_cannot_be_parsed_is_deleted_and_not_blacklisted`).
-A read that gives no answer deletes it too, and the pack is tried again on a later visit.
+**A pack is read before its swap** (rule 28 and ruling Z of the unread-files plan).
+Pack correction, rule 26 and consolidation read every file the swap puts in a slot and every other file the scan will place on an episode of the show (`pack_files_to_read`, `check_staged_pack`), so none of the pack's files is left due a read.
+Only the files in a slot must pass.
+A file in no slot that fails has its reading stored and costs the pack nothing (`a_good_pack_with_a_russian_file_outside_its_slots_is_taken`).
+The first file in a slot has the title check as well.
+The visit of a show reads the stored readings once (`UpgradePass::readings_of`), and a file with a stored reading is judged by it and not read again, so a visit after one that was put off reads only the files left (`a_read_with_no_answer_defers_the_pack_and_the_next_visit_reads_only_what_is_missing`).
+A reading is stored under the path the provider lists, which is the path the check looks up, on Real-Debrid and on TorBox alike (`a_pack_read_on_one_pass_is_not_read_again_on_the_next`).
+A file in a slot with the wrong sound or without the wanted subtitles deletes and blacklists the pack, and the old copies keep their slots (`a_pack_with_one_russian_file_is_not_taken`).
+A file in a slot whose tracks cannot be parsed, or that holds no track, deletes the pack without blacklisting it (`a_pack_with_one_file_that_cannot_be_parsed_is_deleted_and_not_blacklisted`, `a_pack_with_one_file_with_no_tracks_is_deleted_and_not_blacklisted`).
+Its files never change, so the pack is remembered for the show and season until a restart, as `NOT_SEASON_PACKS` remembers packs consolidation cannot use, and is not staged again (ruling AA).
+A pack that passes only as unchecked, because no language is known for the show, is not remembered.
+A read that gives no answer deletes the pack too, and it is tried again on a later visit.
 Files the scan places on no episode are not read, nor in consolidation those of an episode an admin keeps a file of.
 
 **Consolidation weighs languages and kept files** (rules 20, 29 and 34).
 A file with the wrong sound sets no bar for the pack (`season_owned_quality`, `consolidation_takes_no_bar_from_a_file_with_the_wrong_sound`).
-An episode an admin keeps a file of is left out: it sets no bar, keeps its slot, and no torrent holding a kept file is among those replaced (`consolidation_leaves_a_kept_episode_alone`).
+An episode an admin keeps a file of is left out: it sets no bar, keeps its slot, and no copy of it is replaced or pruned, though the copy holds no kept file itself (`consolidation_leaves_a_kept_episode_alone`, `consolidation_prunes_no_copy_of_a_kept_episode`).
+No pack is searched for a season whose every aired episode is kept, since it would take no slot (ruling AB, `consolidation_takes_no_pack_for_a_season_whose_every_episode_is_kept`).
 With the pack's files read, consolidation asks ruling V before the swap, as `apply_upgrade` does, and rolls back a pack dedup would delete again, remembers it and tries the next (`judge_the_swap`, `an_unread_pack_is_consolidated_and_dedup_then_leaves_it`).
+A pack remembered that way is not staged again (`a_consolidation_dedup_would_undo_is_not_staged_again`).
 A season split for its sound is not folded back into a pack that has the same wrong file (`a_pack_split_for_its_sound_is_not_folded_back`).
 A correction that places the file on another title or episode takes the note off in its own transaction, so the file is searched for as a copy of what it now is (`Store::apply_correction`, `a_correction_that_places_a_file_on_another_title_forgets_its_search`).
 
 One pass adopts at most 20 releases in place of files that have the wrong sound or are unchecked (`LANGUAGE_SWAPS_PER_PASS`, rule 29).
-A pack counts as one, whether rule 26, pack correction or consolidation took it in place of such files, and none of them searches once the 20 are used up (`a_pack_in_place_of_files_with_the_wrong_sound_is_one_of_the_20`).
+A pack counts as one, whether rule 26, pack correction or consolidation took it in place of such files, and none of them searches once the 20 are used up (`a_pack_in_place_of_files_with_the_wrong_sound_is_one_of_the_20`, `a_pack_above_the_cap_with_a_russian_file_is_one_of_the_20`).
 After the twentieth, such a film or episode is not searched for, its title keeps its cursor, and other upgrades go on (`the_twenty_first_replacement_waits_and_an_ordinary_upgrade_after_it_goes_on`).
 A release counts when it is adopted, so one that is staged and dropped does not (`a_staged_release_that_fails_does_not_count`).
 

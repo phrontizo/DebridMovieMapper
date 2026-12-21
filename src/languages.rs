@@ -728,7 +728,7 @@ pub(crate) mod fixtures {
 
 #[cfg(test)]
 mod tests {
-    use super::fixtures::{in_english, keep, mkv, prefs, reading, readings};
+    use super::fixtures::{in_english, keep, kept, mkv, prefs, reading, readings};
     use super::*;
     use crate::torrents::fixtures::{added_directly, episode_file, fetched, film, film_file, show};
     use crate::torrents::HeldTitle;
@@ -1137,6 +1137,14 @@ mod tests {
             ("a", "S01E02.mkv", an_hour_ago),
         ];
         assert!(!being_read(both), "read throughout");
+        // A file an admin keeps is not waited for, read or not.
+        let rows = readings(vec![("a", "S01E01.mkv", read_at(now - 3600))]);
+        let keeps = kept(&[("a", "S01E02.mkv")]);
+        let judged = Judged::of(&records, &rows, &keeps, &prefs());
+        assert!(
+            !judged.still_being_read("A", now),
+            "the unread file is kept"
+        );
     }
 
     #[test]
