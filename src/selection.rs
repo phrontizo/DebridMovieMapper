@@ -217,9 +217,10 @@ pub struct SlotRepoint {
 /// torrents with their files) give none. A copy supplies an episode with the largest file its
 /// record places on that episode as the FIRST one the file carries ([`FileIndex`]), so a
 /// multi-episode file is not a target for its later episodes (conservative: the VFS keeps such a
-/// file visible while any slot selects it), and a file the torrent places on another show never
-/// supplies it. It supplies a movie with the film's copy in its torrent
-/// ([`TorrentRecord::film_copy`]), inside a set of several films too (rule 41), and the slot then
+/// file visible while any slot selects it), unless the slot's file has the wrong sound: the
+/// largest file without it that carries the episode after another is then a candidate too (ruling
+/// Y of the unread-files plan). A file the torrent places on another show never supplies it. A copy
+/// supplies a movie with the film's copy in its torrent ([`TorrentRecord::film_copy`]), inside a set of several films too (rule 41), and the slot then
 /// names that file, never the torrent's largest, which in a set can be another film's. Either file
 /// must be one the listing shows (`vfs::emittable_video_files`). Both are ranked per served file
 /// (`served_rank`): that file's own quality (rule 4, as dedup ranks it, `tasks::plan_dedup`) as
@@ -350,6 +351,9 @@ pub(crate) fn plan_selection_repoints(
             }
         };
         let outranks = |rank| rank > cur_rank && unchecked_may_displace(rank, cur_rank);
+        // A file with the wrong sound gives its slot to a file that carries the episode after
+        // another too (ruling Y of the unread-files plan).
+        let later_too = cur_standing == Standing::WrongSound;
         let candidates = group
             .iter()
             .filter(|c| {
@@ -357,8 +361,11 @@ pub(crate) fn plan_selection_repoints(
                     && !decided.open(&c.hash)
                     && !decided.refuses(&c.hash, tmdb, episode)
             })
-            .filter_map(|c| {
-                let file = c.files().file_for(episode)?;
+            .flat_map(|c| {
+                let files = c.files().files_for(episode, later_too);
+                files.map(move |file| (c, file))
+            })
+            .filter_map(|(c, file)| {
                 let takes = taking(c, file);
                 // The quality-rank test is exact and cheap, so it runs before the parse:
                 // `served_rank` only ever lowers a quality's axes, so a file whose own quality does
@@ -557,6 +564,10 @@ type Supplier<'s, 'a> = (&'s ServableCopy<'a>, &'a FileRecord);
 /// VFS shows one copy of a film without a slot ([`plan_missing_film_slots`] gives some of them one).
 /// A kept file goes before every other copy, and one with the wrong sound gets the slot only when no
 /// other copy qualifies (rules 17 and 34 of the unread-files design).
+/// When a file of the episode has the wrong sound and no file that carries it first may serve
+/// without, the largest file of another copy that carries it after another episode and has not the
+/// wrong sound gets the slot, and no slot of its other episodes (ruling Y of the unread-files
+/// plan); one copy that supplies the episode first is then enough.
 /// Slots otherwise come only from `observe` and the upgrade engine, so an episode whose engine copy
 /// came back without its records (deleted, re-added by hand and adopted by the account mirror)
 /// stayed listed twice for good. No slot is made on a copy turned away for the episode, or on an
@@ -601,20 +612,35 @@ pub(crate) fn plan_missing_episode_slots(
             &copies[0].copy.request,
             title_langs.get(&(false, tmdb)).copied(),
         );
-        // Every episode the copies supply, with the file each copy would serve for it.
+        // Every episode the copies supply, with the file each copy would serve for it, and apart
+        // from those the files that carry an episode after another, which serve it only in place
+        // of the wrong sound (ruling Y of the unread-files plan).
         let mut suppliers: BTreeMap<(u32, u32), Vec<Supplier>> = BTreeMap::new();
+        let mut later_suppliers: BTreeMap<(u32, u32), Vec<Supplier>> = BTreeMap::new();
+        let mut served_wrong: HashSet<(u32, u32)> = HashSet::new();
         for c in copies {
-            for (&episode, &file) in &c.files().by_episode {
+            let files = c.files();
+            for (&episode, &file) in &files.by_episode {
                 suppliers.entry(episode).or_default().push((c, file));
             }
+            for (&episode, &file) in &files.later {
+                later_suppliers.entry(episode).or_default().push((c, file));
+            }
+            served_wrong.extend(&files.wrong);
         }
+        let episodes: std::collections::BTreeSet<(u32, u32)> = suppliers
+            .keys()
+            .chain(
+                later_suppliers
+                    .keys()
+                    .filter(|ep| served_wrong.contains(ep)),
+            )
+            .copied()
+            .collect();
         // Planned slots per episode; a chosen multi-episode file's later episodes join them below.
         let mut planned: BTreeMap<(u32, u32), SelectionEntry> = BTreeMap::new();
         let mut later: Vec<((u32, u32), SelectionEntry)> = Vec::new();
-        for ((season, episode), candidates) in suppliers {
-            if candidates.len() < 2 {
-                continue;
-            }
+        for (season, episode) in episodes {
             let slot = crate::store::episode_slot(tmdb, season, episode);
             if slotted.contains(slot.as_str()) {
                 continue;
@@ -624,13 +650,33 @@ pub(crate) fn plan_missing_episode_slots(
             let refused = |c: &ServableCopy, ep: (u32, u32)| {
                 decided.open(&c.hash) || decided.refuses(&c.hash, tmdb, Some(ep))
             };
-            let candidates = candidates
-                .into_iter()
-                .filter(|(c, _)| !refused(c, (season, episode)))
-                .map(|(c, file)| Candidate::of(c, file, &slot))
-                .filter(|c| c.may_serve(rules, &audio))
-                .collect();
-            if let Some(best) = best_of(candidates) {
+            let leaves = |c: &ServableCopy| !refused(c, (season, episode));
+            let firsts = suppliers.get(&(season, episode));
+            let several = firsts.is_some_and(|found| found.len() > 1);
+            // The episode is served with the wrong sound when no file of it serves without, and a
+            // file that carries it after another then takes it.
+            let (best, by_a_later_one) = match best_supplier(firsts, &slot, leaves, rules, &audio) {
+                Some(best) if best.standing != Standing::WrongSound => (Some(best), false),
+                best => {
+                    let laters = later_suppliers.get(&(season, episode));
+                    let in_its_place = served_wrong
+                        .contains(&(season, episode))
+                        .then(|| best_supplier(laters, &slot, leaves, rules, &audio))
+                        .flatten();
+                    match in_its_place {
+                        Some(later) => (Some(later), true),
+                        None => (best, false),
+                    }
+                }
+            };
+            if !(several || by_a_later_one) {
+                continue;
+            }
+            if let Some(best) = best {
+                if by_a_later_one {
+                    planned.insert((season, episode), best.entry());
+                    continue;
+                }
                 let entry = best.entry();
                 // The file serves every episode it is placed on, as `observe` slots it: without a
                 // slot on its later episodes the VFS keeps the other copy's file for them. One with
@@ -672,6 +718,26 @@ pub(crate) fn plan_missing_episode_slots(
     }
     out.sort_by(|a, b| a.slot.cmp(&b.slot));
     out
+}
+
+/// Of the suppliers `found` of the episode whose slot is `slot`, the one that takes the slot
+/// ([`best_of`]): one that `leaves` and that [`Candidate::may_serve`] lets serve under `rules` and
+/// `audio`.
+fn best_supplier<'s, 'a>(
+    found: Option<&Vec<Supplier<'s, 'a>>>,
+    slot: &str,
+    leaves: impl Fn(&ServableCopy<'a>) -> bool,
+    rules: RepointRules,
+    audio: &crate::config::QualityPrefs,
+) -> Option<Candidate<'s, 'a>> {
+    let candidates = found
+        .into_iter()
+        .flatten()
+        .filter(|(c, _)| leaves(c))
+        .map(|&(c, file)| Candidate::of(c, file, slot))
+        .filter(|c| c.may_serve(rules, audio))
+        .collect();
+    best_of(candidates)
 }
 
 /// PURE planner for the films no `selection` slot covers. The VFS then serves a film from the
@@ -872,9 +938,15 @@ pub(crate) fn copy_tags_wrong_audio(
 /// files the LAST in the record's order, which is the provider's, wins, as `Iterator::max_by_key`
 /// picks. A file kept for an episode goes before any other, and serves each episode it is placed on:
 /// it holds the slots of all of them (rule 34 of the unread-files design).
+/// Apart from those, per episode, the largest shown file without the wrong sound that carries it
+/// after another episode (`later`), which only takes a slot off a file with the wrong sound (ruling
+/// Y of the unread-files plan), and the episodes a shown file of the copy serves with the wrong
+/// sound (`wrong`).
 struct FileIndex<'a> {
     film: Option<&'a FileRecord>,
     by_episode: HashMap<(u32, u32), &'a FileRecord>,
+    later: HashMap<(u32, u32), &'a FileRecord>,
+    wrong: HashSet<(u32, u32)>,
 }
 
 impl<'a> FileIndex<'a> {
@@ -884,9 +956,12 @@ impl<'a> FileIndex<'a> {
         (is_movie, tmdb): (bool, u64),
         judged: &Judged,
     ) -> Self {
-        let kept = |path: &str, season: u32, episode: u32| {
+        let standing = |path: &str, season: u32, episode: u32| {
             let slot = crate::store::episode_slot(tmdb, season, episode);
-            judged.standing(&torrent.hash, path, &slot) == Standing::Kept
+            judged.standing(&torrent.hash, path, &slot)
+        };
+        let kept = |path: &str, season: u32, episode: u32| {
+            standing(path, season, episode) == Standing::Kept
         };
         let shown: HashSet<&str> = crate::vfs::emittable_video_files(torrent)
             .into_iter()
@@ -895,6 +970,8 @@ impl<'a> FileIndex<'a> {
         let mut index = FileIndex {
             film: None,
             by_episode: HashMap::new(),
+            later: HashMap::new(),
+            wrong: HashSet::new(),
         };
         if is_movie {
             index.film = record
@@ -903,14 +980,27 @@ impl<'a> FileIndex<'a> {
             return index;
         }
         for (season, episode, f) in record.episode_files(tmdb) {
+            if !shown.contains(f.path.as_str()) {
+                continue;
+            }
             let first = match &f.placement {
                 Placement::Episodes { episodes, .. } => {
                     episodes.first() == Some(&(season, episode))
                 }
                 Placement::Film { .. } | Placement::Nothing { .. } => false,
             };
-            let is_kept = kept(&f.path, season, episode);
-            if !(first || is_kept) || !shown.contains(f.path.as_str()) {
+            let this = standing(&f.path, season, episode);
+            let is_kept = this == Standing::Kept;
+            if this == Standing::WrongSound {
+                index.wrong.insert((season, episode));
+            }
+            if !(first || is_kept) {
+                if this != Standing::WrongSound {
+                    let later = index.later.entry((season, episode)).or_insert(f);
+                    if f.bytes >= later.bytes {
+                        *later = f;
+                    }
+                }
                 continue;
             }
             let best = index.by_episode.entry((season, episode)).or_insert(f);
@@ -927,6 +1017,19 @@ impl<'a> FileIndex<'a> {
             None => self.film,
             Some(ep) => self.by_episode.get(&ep).copied(),
         }
+    }
+
+    /// The files this copy may serve a slot with: [`Self::file_for`]'s, and with `later_too` the
+    /// file without the wrong sound that carries the episode after another.
+    fn files_for(
+        &self,
+        episode: Option<(u32, u32)>,
+        later_too: bool,
+    ) -> impl Iterator<Item = &'a FileRecord> {
+        let later = episode
+            .filter(|_| later_too)
+            .and_then(|ep| self.later.get(&ep).copied());
+        self.file_for(episode).into_iter().chain(later)
     }
 }
 
@@ -1129,9 +1232,63 @@ pub(crate) fn parse_slot(slot: &str) -> Option<SlotKey> {
     }
 }
 
+/// What [`repoint_to_better_copies`] plans over `records`, `selection` and `present`: the slots
+/// [`plan_missing_episode_slots`] and [`plan_missing_film_slots`] make, and the moves of
+/// [`plan_selection_repoints`]. In the day after a language setting changed no slot moves, and no
+/// film is given one for its languages, so a mistaken setting can be put back (rule 14 of the
+/// unread-files design).
+pub(crate) fn plan_slots(
+    records: &[(String, TorrentRecord)],
+    selection: &[(String, SelectionEntry)],
+    present: &[&TorrentInfo],
+    rules: RepointRules,
+    prefs: &crate::config::QualityPrefs,
+    tables: &DecidedTables,
+) -> (Vec<SlotCreation>, Vec<SlotRepoint>) {
+    let decided = tables.decided();
+    let mut creations =
+        plan_missing_episode_slots(records, selection, present, rules, prefs, decided);
+    if tables.settling {
+        return (creations, Vec::new());
+    }
+    creations.extend(plan_missing_film_slots(
+        records, selection, present, prefs, decided,
+    ));
+    let repoints = plan_selection_repoints(records, selection, present, rules, prefs, decided);
+    (creations, repoints)
+}
+
+/// The episodes of the show `tmdb` whose slot [`plan_slots`] moves onto, or makes on, a file that
+/// has not the wrong sound. The upgrade pass leaves the wrong sound of such an episode to the
+/// scan's repoint and searches for no replacement of it (ruling X of the unread-files plan).
+pub(crate) fn episodes_given_the_right_sound(
+    records: &[(String, TorrentRecord)],
+    selection: &[(String, SelectionEntry)],
+    present: &[&TorrentInfo],
+    rules: RepointRules,
+    prefs: &crate::config::QualityPrefs,
+    tables: &DecidedTables,
+    tmdb: u64,
+) -> HashSet<(u32, u32)> {
+    let (creations, repoints) = plan_slots(records, selection, present, rules, prefs, tables);
+    let made = creations.into_iter().map(|c| (c.slot, c.to));
+    let moved = repoints.into_iter().map(|r| (r.slot, r.to));
+    made.chain(moved)
+        .filter(|(slot, to)| {
+            tables.judged.standing(&to.hash, &to.file_path, slot) != Standing::WrongSound
+        })
+        .filter_map(|(slot, _)| {
+            let key = parse_slot(&slot)?;
+            (!key.is_movie && key.tmdb == tmdb)
+                .then_some(key.episode)
+                .flatten()
+        })
+        .collect()
+}
+
 /// Plan [`plan_missing_episode_slots`], [`plan_missing_film_slots`] and [`plan_selection_repoints`]
-/// over the current library and, when the library is idle (a new or moved slot changes which file an
-/// episode shows, so it would cut off a stream of that episode), apply them.
+/// over the current library ([`plan_slots`]) and, when the library is idle (a new or moved slot
+/// changes which file an episode shows, so it would cut off a stream of that episode), apply them.
 /// Each write is a compare-and-set: a created slot only while the slot is still absent
 /// ([`Store::create_selection_if_absent`]), a repoint only while the slot still holds what was
 /// planned from ([`Store::repoint_selection_unless_picked`]), so a slot the upgrade engine or
@@ -1192,36 +1349,10 @@ pub async fn repoint_to_better_copies(
         }
     };
     let selection = store.all_selection().await;
-    let mut creations = plan_missing_episode_slots(
-        &records,
-        &selection,
-        &present,
-        rules,
-        prefs,
-        decided.decided(),
-    );
-    // In the day after a language setting changed no slot moves, and no film is given one for its
-    // languages, so a mistaken setting can be put back (rule 14 of the unread-files design).
-    let plan = if decided.settling {
+    if decided.settling {
         debug!("selection: a language setting changed less than a day ago; no slot is moved");
-        Vec::new()
-    } else {
-        creations.extend(plan_missing_film_slots(
-            &records,
-            &selection,
-            &present,
-            prefs,
-            decided.decided(),
-        ));
-        plan_selection_repoints(
-            &records,
-            &selection,
-            &present,
-            rules,
-            prefs,
-            decided.decided(),
-        )
-    };
+    }
+    let (creations, plan) = plan_slots(&records, &selection, &present, rules, prefs, &decided);
     if plan.is_empty() && creations.is_empty() {
         return 0;
     }
@@ -4395,6 +4526,104 @@ mod tests {
             );
             assert_eq!(plan.len(), slots, "{plan:?}");
             assert!(plan.iter().all(|c| c.to.hash == "double"), "{plan:?}");
+        }
+    }
+
+    /// A pack serves its two episodes, and another torrent holds one file of both at a lower
+    /// resolution, with the read sound of each file as `pack_second` and `double` say.
+    fn pack_beside_a_double(
+        pack_second: Reading,
+        double: Reading,
+    ) -> (
+        Vec<(String, TorrentRecord)>,
+        Vec<TorrentInfo>,
+        DecidedTables,
+    ) {
+        let title = in_english(show(7, "A Show", "2020"));
+        let file = |path: &str, episodes: &[(u32, u32)], resolution: u16| {
+            rated(episode_file(path, 1, 7, episodes), q(resolution, 6_000, 1))
+        };
+        let (pack, pack_info) = read_torrent(
+            "pack",
+            vec![title.clone()],
+            vec![
+                file("P/S01E01.mkv", &[(1, 1)], 1080),
+                file("P/S01E02.mkv", &[(1, 2)], 1080),
+            ],
+        );
+        let (double_rec, double_info) = read_torrent(
+            "double",
+            vec![title],
+            vec![file("S01E01E02.mkv", &[(1, 1), (1, 2)], 720)],
+        );
+        let records = vec![pack, double_rec];
+        let read = readings(vec![
+            ("pack", "P/S01E01.mkv", english()),
+            ("pack", "P/S01E02.mkv", pack_second),
+            ("double", "S01E01E02.mkv", double),
+        ]);
+        let tables = judged_in(DecidedTables::default(), &records, &read, &Keeps::new());
+        (records, vec![pack_info, double_info], tables)
+    }
+
+    /// Ruling Y of the unread-files plan: a file of two episodes takes the slot of its second one
+    /// when the file that serves it has the wrong sound, and only then.
+    #[test]
+    fn a_file_of_two_episodes_takes_its_second_one_s_slot_off_the_wrong_sound() {
+        let slot = episode_slot(7, 1, 2);
+        for (second, double, moves) in [
+            (russian(), english(), true),
+            (english(), english(), false),
+            (russian(), russian(), false),
+        ] {
+            let case = format!("{:?}, {:?}", second.tracks, double.tracks);
+            let (records, listing, tables) = pack_beside_a_double(second, double);
+            let present: Vec<&TorrentInfo> = listing.iter().collect();
+            let selection = [
+                (episode_slot(7, 1, 1), sel("pack", "P/S01E01.mkv")),
+                (slot.clone(), sel("pack", "P/S01E02.mkv")),
+            ];
+            let prefs = crate::languages::fixtures::prefs();
+            let plan = plan_selection_repoints(
+                &records,
+                &selection,
+                &present,
+                OFF,
+                &prefs,
+                tables.decided(),
+            );
+            let expected = moves.then(|| SlotRepoint {
+                slot: slot.clone(),
+                from: sel("pack", "P/S01E02.mkv"),
+                to: sel("double", "S01E01E02.mkv"),
+            });
+            assert_eq!(plan, Vec::from_iter(expected), "{case}");
+        }
+    }
+
+    /// The same for the second episode without a slot: the slot is made on the file of two
+    /// episodes. The first episode's slot goes by rank, as ever.
+    #[test]
+    fn a_file_of_two_episodes_gets_its_second_one_s_missing_slot_off_the_wrong_sound() {
+        for (second, double, made) in [
+            (russian(), english(), Some("double")),
+            (english(), english(), None),
+            (russian(), russian(), None),
+        ] {
+            let case = format!("{:?}, {:?}", second.tracks, double.tracks);
+            let (records, listing, tables) = pack_beside_a_double(second, double);
+            let present: Vec<&TorrentInfo> = listing.iter().collect();
+            let prefs = crate::languages::fixtures::prefs();
+            let plan =
+                plan_missing_episode_slots(&records, &[], &present, OFF, &prefs, tables.decided());
+            let on = |e: u32| {
+                let slot = episode_slot(7, 1, e);
+                plan.iter()
+                    .find(|c| c.slot == slot)
+                    .map(|c| c.to.hash.as_str())
+            };
+            assert_eq!(on(1), Some("pack"), "{case}");
+            assert_eq!(on(2), made, "{case}");
         }
     }
 

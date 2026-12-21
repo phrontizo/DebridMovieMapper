@@ -213,6 +213,7 @@ The daily upgrade pass replaces a film or a single episode whose file has the wr
 Such a file sets no bar, so with no other copy of the title a lower resolution replaces it too, and one above the cap goes whatever `ALLOW_RESOLUTION_DOWNGRADE` says.
 An unchecked file follows the rule for an unverified copy, and one that lacks the wanted subtitles, or passes only by an assumed language, keeps its source tier as well.
 A pack's wrong files are replaced one episode at a time.
+An episode is not searched for when the selection repoint would move its slot to, or make it on, a file without the wrong sound, a file that carries it after another episode included; otherwise it is, though another copy holds it.
 One pass adopts at most 20 releases in place of such files.
 A search for a wrong-sound file that finds nothing is made again after a week.
 

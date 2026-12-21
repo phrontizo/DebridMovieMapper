@@ -230,6 +230,7 @@ A row of either outlives the torrent's record.
 `file_languages` holds a JSON `languages::Reading`.
 `put_reading(hash, path, bytes, tracks, at)` writes one in place of the file's earlier reading and keeps that one's `searched_at` (`reading_a_file_again_keeps_when_it_was_searched_for`).
 `note_searched(hash, path, at)` sets `searched_at` on a reading, and does nothing for a file that has none.
+`apply_correction` clears `searched_at` on each file the correction places on another title or episode, in the transaction that writes the record (`a_correction_that_places_a_file_on_another_title_forgets_its_search`).
 `try_all_readings` reads the table by hash, then path.
 A row that does not decode is logged and given as `None`, and the file's next reading is written over it (`a_reading_that_does_not_decode_is_no_reading_and_is_written_over`).
 A table that cannot be read fails `try_all_readings`, and nothing may then be replaced or deleted for its languages (rule 11 of the unread-files design).

@@ -4535,11 +4535,12 @@ impl Store {
     }
 
     /// Write a correction in one transaction (rule 8 of the re-match design): each copy's record
-    /// and corrections row as the correction leaves them, its slots cleared, the list changes
-    /// ([`Self::apply_list_changes`]) and the play moves ([`Self::move_plays`]). `Ok(false)`, with
-    /// nothing written, when a stored record or corrections row is no longer the one the plan was
-    /// drawn from (a record gone, or a row that does not decode, is not), or a removal is deleting
-    /// one of its releases ([`Self::claim_for_removal`]). The write's `numbering` row, if any, is
+    /// and corrections row as the correction leaves them, its slots cleared, the note of a search
+    /// that found nothing taken off each file it places on another title or episode, the list
+    /// changes ([`Self::apply_list_changes`]) and the play moves ([`Self::move_plays`]).
+    /// `Ok(false)`, with nothing written, when a stored record or corrections row is no longer the
+    /// one the plan was drawn from (a record gone, or a row that does not decode, is not), or a
+    /// removal is deleting one of its releases ([`Self::claim_for_removal`]). The write's `numbering` row, if any, is
     /// written in the same transaction and given by [`Self::numberings`] once it has committed.
     pub async fn apply_correction(&self, write: CorrectionWrite) -> Result<bool, AppError> {
         let db = self.db.clone();
@@ -4575,8 +4576,39 @@ impl Store {
                 let mut torrents = txn.open_table(TORRENTS_TABLE).map_err(db_err)?;
                 let mut corrections = txn.open_table(CORRECTIONS_TABLE).map_err(db_err)?;
                 let mut selection = txn.open_table(SELECTION_TABLE).map_err(db_err)?;
+                let mut readings = txn.open_table(FILE_LANGUAGES_TABLE).map_err(db_err)?;
                 for copy in &write.copies {
                     let key = copy.hash.to_ascii_lowercase();
+                    // A search for a replacement was for the title or episode the file was a copy
+                    // of, so a file placed on another forgets when one last found nothing (rule
+                    // 30 of the unread-files design).
+                    for file in copy.after.read_files() {
+                        let before = copy
+                            .before
+                            .read_files()
+                            .iter()
+                            .find(|f| f.path == file.path);
+                        if before.is_some_and(|before| before.placement == file.placement) {
+                            continue;
+                        }
+                        let row_key = file_key(&key, &file.path);
+                        let stored = readings
+                            .get(row_key.as_str())
+                            .map_err(db_err)?
+                            .and_then(|raw| serde_json::from_slice::<Reading>(raw.value()).ok());
+                        let Some(reading) = stored.filter(|r| r.searched_at.is_some()) else {
+                            continue;
+                        };
+                        let forgotten = Reading {
+                            searched_at: None,
+                            ..reading
+                        };
+                        let row = serde_json::to_vec(&forgotten)
+                            .map_err(|_| AppError::Task("a reading does not encode".into()))?;
+                        readings
+                            .insert(row_key.as_str(), row.as_slice())
+                            .map_err(db_err)?;
+                    }
                     let record = serde_json::to_vec(&copy.after).map_err(correction_err)?;
                     torrents
                         .insert(key.as_str(), record.as_slice())
@@ -15424,6 +15456,68 @@ mod tests {
         assert_eq!(st.all_list_entries().await.len(), 1);
         let moved = st.get_watch("u1".into(), MediaType::Movie, 206647).await;
         assert_eq!(moved.map(|w| w.items.len()), Some(1));
+    }
+
+    /// Rule 30 of the unread-files design: when a search for a replacement found nothing is noted
+    /// for a file and the title or episode it is a copy of, so a correction that places the file
+    /// on another forgets it, in the same write. A file it leaves where it was, and another
+    /// release's file, keep theirs.
+    #[tokio::test]
+    async fn a_correction_that_places_a_file_on_another_title_forgets_its_search() {
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        let st = Store::in_memory();
+        let files = |skyfall: u64| {
+            crate::torrents::Files::Read(vec![
+                film_file("/Skyfall.mkv", 9_000, skyfall),
+                film_file("/Other.mkv", 8_000, 1),
+            ])
+        };
+        let before = TorrentRecord {
+            files: files(37724),
+            ..added_directly(
+                vec![film(37724, "Skyfall", "2012"), film(1, "Other", "2000")],
+                vec![],
+            )
+        };
+        st.put_torrent("aaaa".into(), before.clone()).await.unwrap();
+        for (hash, path) in [
+            ("aaaa", "/Skyfall.mkv"),
+            ("aaaa", "/Other.mkv"),
+            ("bbbb", "/Skyfall.mkv"),
+        ] {
+            st.put_reading(hash.into(), path.into(), 9_000, vec![], 1)
+                .await
+                .unwrap();
+            st.note_searched(hash.into(), path.into(), 2).await.unwrap();
+        }
+        let (row, _) = two_corrections();
+        let after = TorrentRecord {
+            titles: vec![film(206647, "Spectre", "2015"), film(1, "Other", "2000")],
+            files: files(206647),
+            ..before.clone()
+        };
+        let write = CorrectionWrite {
+            copies: vec![crate::correcting::CopyChange {
+                hash: "aaaa".into(),
+                before,
+                after,
+                corrections: row,
+                corrections_before: vec![],
+                slots: vec![],
+            }],
+            lists: vec![],
+            plays: vec![],
+            now: 5000,
+            numbering: None,
+        };
+        assert!(st.apply_correction(write).await.unwrap());
+
+        let readings = st.all_readings().await;
+        let searched = |hash: &str, path: &str| readings[hash][path].searched_at;
+        assert_eq!(searched("aaaa", "/Skyfall.mkv"), None);
+        assert_eq!(searched("aaaa", "/Other.mkv"), Some(2));
+        assert_eq!(searched("bbbb", "/Skyfall.mkv"), Some(2));
+        assert_eq!(readings["aaaa"]["/Skyfall.mkv"].at, 1, "the reading stays");
     }
 
     /// What a removal judged release "aaaa" by: its record and corrections row as stored now.
