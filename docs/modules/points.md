@@ -53,6 +53,7 @@ A kind that nothing says rules nothing out, though it counts as the lowest or as
 A stated kind rules a copy out even when its resolution or source is not known.
 
 `revalued` says what a change from one set of points to another does to one copy, for the screen that asks before the change is saved (rule 29, `ui.md`): whether the new points alone rule its kind out, and whether its total falls, rises or stays (`a_change_rules_a_copy_out_once_and_moves_its_points_either_way`).
+`Points::lets_more_win` says whether a change can let a release beat a copy that kept its points: the step falls, a kind's number rises, or a "Never" is taken off.
 
 ## Comparing two copies
 

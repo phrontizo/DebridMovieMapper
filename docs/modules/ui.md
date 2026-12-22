@@ -555,33 +555,45 @@ A sentence about a kind, and what is wrong with its number or its tick, stands o
 Setup's settings screen draws no points, so first-start setup leaves them as the environment seeded them.
 
 A change that reaches copies in the library is not saved at once: the page answers with a screen that says what the change does and asks (rule 29).
-Its counts compare what the scan's own planners give under the old points and under the new ones, on the same records, readings, picks and kept files (`affected`, `the_counts_are_the_planners`):
+Its counts of titles and duplicates are what the scan's own planners give, on the same records, readings, picks and kept files (`affected`, `the_counts_are_the_planners`):
 
 | Count | What it is |
 |---|---|
-| copies ruled out | The files of films and episodes of a kind the new points rule out and the old ones did not. |
+| copies ruled out | The files of films and episodes of a kind the new points rule out and the old ones did not, and how many of them the upgrade engine may replace. |
 | copies that lose or gain points | The files whose total falls or rises (`points::revalued`). |
-| titles played from another copy | The films and episodes whose slot `selection::plan_slots` moves or makes under the new points and not under the old ones, a film with no slot among them, and those played from a duplicate counted next. |
-| duplicates | The torrents `tasks::plan_dedup` removes under the new points and not under the old ones, less those `tasks::needed_torrents` keeps. It is 0 while the removal of duplicates is off. |
-| files not read yet | The files that wait to be read for their picture (rule 19). |
+| titles played from another copy | The films and episodes whose slot `selection::plan_slots` moves or makes under the new points, a film with no slot among them, and those played from a duplicate counted next. |
+| duplicates | The torrents `tasks::plan_dedup` removes under the new points, less those `tasks::needed_torrents` keeps. It is 0 while the removal of duplicates is off. |
+| files not read yet | The files that wait to be read for their picture (rule 19), and how many more titles and duplicates there can be once each has turned out to be what its names say. |
+
+The titles and duplicates are all that the new points do, and not only what they do beyond the stored ones (ruling 63 of the points plan).
+While a day of hold runs the stored points have not been acted on, so a second change within it still tells what will move and go (`what_an_earlier_change_still_waits_to_do_is_said`).
 
 A file that is not read yet is in the first two rows by its names, and it moves no title and is no duplicate, since the planners leave it where it is until it is read (`a_file_nobody_has_read_is_counted_by_its_name_and_moves_nothing`).
-The screen says so after that count.
+The planners are therefore asked a second time with each such file taken as read, of the kinds its names give and with languages that pass (`languages::Judged::once_read`), and the sentence on these files says what that adds (ruling 64, `the_unread_files_say_what_they_can_add`).
+That is a number at most, since a file can turn out to be something else.
+
+What the upgrade engine may replace is its own answer (`upgrade::RuledOutCopies`, `upgrade.md`), without the copies that are duplicates, which go or stay but are not fetched anew (ruling 66, `a_ruled_out_copy_is_promised_only_what_the_engine_may_do`).
 Only settled copies whose files are read count, and the cached listings stand for the debrid account, so the page asks the provider nothing.
 The planners are asked as they will run once the day of hold after this change is over: what an admin decided and what the files count as is read as of a day later, and neither a hold that is running nor a library in use turns a count into 0.
 They run on a thread of their own, since they go through the whole library several times.
 
-A save asks when any count but the last is above 0; the step alone moves no count, so a new step is saved at once (`a_change_that_touches_no_copy_saves_at_once`).
+A save asks in any of these cases, and is saved at once in every other (`a_change_that_touches_no_copy_saves_at_once`, `a_change_that_adds_nothing_is_no_question`):
+
+- A copy is ruled out, or loses or gains points.
+- The new points move a title or remove a duplicate that the stored ones do not, now or once every file is read.
+- A day of hold runs, that after this build's first start among them, and the new points move or remove anything, now or then.
+- The upgrade engine is on, the library holds a settled copy, and releases can beat copies that kept their points: the step falls, a kind's number rises, or a "Never" is taken off (`Points::lets_more_win`, ruling 65, `a_change_that_lets_other_releases_win_asks`).
+
 With the upgrade engine off the screen promises no replacement (`with_the_engine_or_dedup_off_nothing_is_promised`), and when a table cannot be read it says that DMM could not count the copies and still offers "Save" (`a_table_that_cannot_be_read_still_lets_it_save`).
 The screen keeps nothing on the server.
 Its form sends the same fields to the same address, with the fingerprint of the points they change, `confirmed=1`, and `counted_under`, the quality and the upgrades groups as they were when it was drawn.
 So the second save knows what another admin changed meanwhile (`a_save_made_meanwhile_is_neither_undone_nor_hidden`):
 
 - Other points refuse it, with 409 and `STALE_FORM`, as any group's form drawn before another save is refused.
-- Another resolution limit, language or switch has the change counted again under both, on the library as it is then. The screen comes back only when a title or a duplicate is counted now that was not under the settings it was drawn with, or when the upgrade engine was turned on in between. A copy that merely joined the library asks nothing (`a_copy_that_came_meanwhile_does_not_ask_again`).
+- Another resolution limit, language or switch has the change counted again under both, on the library as it is then. The screen comes back only when a title, a duplicate or a copy the engine may replace is counted now that was not under the settings it was drawn with, or when the upgrade engine was turned on in between. A copy that merely joined the library asks nothing (`a_copy_that_came_meanwhile_does_not_ask_again`).
 - A form with `confirmed=1` and no `counted_under` is asked about like any other.
 
-The save is made under the saves lock, and only over the points and the two groups it was judged by; when one of them changed in between, it is judged again.
+The save is made under the saves lock, and only over the points and the two groups it was judged by; when one of them changed in between, it is judged again (`a_save_that_lands_between_the_count_and_the_lock_is_judged_again`).
 Points that are stored already are not saved a second time: a confirmed form sent twice leads to the same notice, and any other says that nothing was changed (`confirming_saves_what_was_shown`).
 
 ### The connections

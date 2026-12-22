@@ -643,6 +643,20 @@ impl Judged {
         self
     }
 
+    /// These standings as they are if every file that waits to be read turns out to be what its
+    /// names say, with languages that pass: what can still happen to the library once the reading
+    /// job is through it. Only for telling a person so; nothing is moved or removed by it.
+    pub(crate) fn once_read(mut self) -> Judged {
+        let torrents = self.torrents.values_mut();
+        for file in torrents.flat_map(|torrent| torrent.files.values_mut()) {
+            file.kinds_due = false;
+            if file.standing == Standing::Due {
+                file.standing = Standing::Passed { stated: true };
+            }
+        }
+        self
+    }
+
     /// Whether the file `path` of the torrent `hash` has the wrong sound but does not make its copy
     /// redundant yet ([`Self::settled_at`]).
     pub(crate) fn newly_wrong(&self, hash: &str, path: &str) -> bool {

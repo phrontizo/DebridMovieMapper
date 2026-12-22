@@ -12,6 +12,9 @@ A title is leaving while it has a leaving time (on no list, waiting out `REMOVAL
 A title that is in the library only because it came along inside torrents DMM fetched for other titles, and that nobody lists, is left out the same way, film or show (rule 27 of `docs/superpowers/specs/2026-12-08-torrent-holds-files-design.md`, `keeping::only_came_along`; `a_film_that_only_came_along_is_not_upgraded_while_nobody_lists_it`).
 Both tests are `left_alone_for_the_lists`, which a copy's page asks too, so that it promises no replacement for a file of such a title (ruling AD of the unread-files plan).
 Once a list holds it, it is visited like any other title.
+The Settings page asks `RuledOutCopies::may_replace` which copies of a kind an admin rules out the pass may replace (ruling 66 of the points plan, `ui.md`).
+It answers with the pass's own questions: these two tests, a film or an episode an admin keeps a file of, and a copy above `MAX_RESOLUTION` unless downgrades are on or it is a stopgap (`is_stopgap`).
+It leaves out a set DMM could not split too, which stays in the account whatever is swapped in beside it.
 The pass reads the torrent records (`Store::try_all_torrents`) and the lists (`Store::list_snapshot`) after the quality backfill and the provider listing, and when either cannot be read it ends there: it searches for nothing, stages nothing and leaves every cursor as it was, since any title might be leaving or might only have come along.
 A title whose release a move to another debrid account still asks the new account for (`account_move::waiting_titles`) is left out the same way, as the reconcile run and the episode monitor leave it out: upgrading the copies that have arrived would make the ones still to come redundant, at the cost of extra adds and deletes (`a_title_whose_release_waits_in_a_move_is_not_visited`).
 A move's state that cannot be read ends the pass there too.

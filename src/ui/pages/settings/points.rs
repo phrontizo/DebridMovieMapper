@@ -19,6 +19,7 @@ use crate::points::{
     kind_words, revalued, AKind, Codec, Picture, Points, Rank, Resolution, Source, KIND_FIELDS,
 };
 use crate::rd_client::{Torrent, TorrentInfo};
+use crate::release::QualitySummary;
 use crate::scraper::MediaKind;
 use crate::selection::{plan_slots, served_quality, DecidedTables, RepointRules};
 use crate::settings::{points_from_form, QualitySettings, Settings, UpgradeSettings};
@@ -28,6 +29,7 @@ use crate::torrents::{FileRecord, TorrentRecord};
 use crate::ui::html::{layout, Nav};
 use crate::ui::http::{page, redirect, Form};
 use crate::ui::Ctx;
+use crate::upgrade::RuledOutCopies;
 use dav_server::body::Body;
 use hyper::{Response, StatusCode};
 use maud::{html, Markup};
@@ -55,8 +57,8 @@ pub(super) const LEAD: &str =
      that is ready scores enough more. The highest resolution, the languages and what an admin \
      chose for a title come first.";
 /// Above the tables, for the ticks (rule 34).
-const NEVER_HINT: &str = "Never: Never fetch this kind. A title that has no other release keeps \
-     the copy it has, or stays without one until another release appears.";
+const NEVER_HINT: &str = "Never fetch this kind. A title that has no other release keeps the copy \
+     it has, or stays without one until another release appears.";
 /// Beside AV1 (rule 34).
 const AV1_HINT: &str = "Many players cannot play it.";
 /// Beside the two kinds of Dolby Vision.
@@ -71,6 +73,10 @@ const NOT_COUNTED: &str = "DMM could not count the copies this changes.";
 const COUNTED_AS: &str =
     "Each file of a film or an episode counts as a copy here, and each film or \
      episode as a title.";
+/// After it, where the screen counts duplicates.
+const A_DUPLICATE_IS: &str = " A duplicate is a whole release, which can be a season.";
+/// When releases can beat copies that kept their points (ruling 65).
+const MORE_WIN: &str = "DMM can replace copies in the library with releases that now score more.";
 /// While the upgrade engine is on.
 const REPLACES: &str = "How many copies DMM replaces depends on what it finds for each title: at \
      most 20 a run.";
@@ -210,39 +216,67 @@ fn hint_after(kind: AKind) -> Option<(&'static str, &'static str)> {
 struct Preview {
     /// The copies of a kind the new points rule out and the old ones did not.
     ruled_out: usize,
+    /// How many of those the upgrade engine may replace; 0 while it is off.
+    replaceable: usize,
+    /// One of those goes as a duplicate, now or once the files are read, so they are not all left as
+    /// they are.
+    one_goes: bool,
     /// The copies that lose points.
     lose: usize,
     /// The copies that gain points.
     gain: usize,
-    /// The titles that will be played from another copy than under the old points.
+    /// The upgrade engine is on, and releases can beat copies that kept their points
+    /// ([`Points::lets_more_win`]).
+    more_win: bool,
+    /// The titles that will be played from another copy than now. This and the next are all that
+    /// the new points do, with what an earlier change still waits to do (ruling 63).
     served_from_another: usize,
-    /// The torrents dedup removes under the new points and not under the old ones; 0 while it
-    /// removes none.
+    /// The torrents dedup removes; 0 while it removes none.
     duplicates: usize,
-    /// The copies whose file waits to be read for its picture (rule 19). The first three count each
-    /// by its names. It moves no title and makes no duplicate until it is read, so the next two
-    /// leave it out.
+    /// The copies whose file waits to be read for its picture (rule 19). What a copy is worth is
+    /// told by its names until then, and it moves no title and makes no duplicate, so the two
+    /// counts above leave it out.
     by_name_only: usize,
+    /// How many more titles can be played from another copy once those files are read, if each is
+    /// what its names say (ruling 64).
+    more_titles: usize,
+    /// How many more duplicates can go then.
+    more_duplicates: usize,
 }
 
 impl Preview {
-    /// Whether the change does something to the library that the admin is asked about.
-    fn asks(&self) -> bool {
-        self.changes_a_copy() || self.served_from_another + self.duplicates > 0
+    /// Whether the new points move or delete anything, now or once every file is read.
+    fn does_something(&self) -> bool {
+        let titles = self.served_from_another + self.more_titles;
+        titles + self.duplicates + self.more_duplicates > 0
     }
 
-    /// Whether it changes what a copy is worth, by which the upgrade engine replaces copies.
+    /// Whether the screen gives a number of copies, titles or duplicates.
+    fn counts_something(&self) -> bool {
+        self.changes_a_copy() || self.does_something() || self.by_name_only > 0
+    }
+
+    /// Whether the change alters what a copy is worth, by which the upgrade engine replaces copies.
     fn changes_a_copy(&self) -> bool {
         self.ruled_out + self.lose + self.gain > 0
     }
 }
 
 /// What the scan's passes would do to the library as it is.
+#[derive(Clone)]
 struct Planned {
     /// Each slot the repoint writes, with the hash and the file it would name.
     slots: BTreeSet<(String, String, String)>,
-    /// The hashes of the torrents dedup removes.
-    remove: BTreeSet<String>,
+    /// The hashes of the torrents that are duplicates, whether or not dedup removes them.
+    redundant: BTreeSet<String>,
+}
+
+impl Planned {
+    /// Whether it does something that `other` does not.
+    fn does_more_than(&self, other: &Planned, remove_duplicates: bool) -> bool {
+        !self.slots.is_subset(&other.slots)
+            || (remove_duplicates && !self.redundant.is_subset(&other.redundant))
+    }
 }
 
 /// What the counts are made from, beside the torrent records: what the scan's own passes read
@@ -254,10 +288,17 @@ struct Library {
     /// The cached listings the library is served from.
     infos: Vec<TorrentInfo>,
     corrections: AllCorrections,
+    on_a_list: HashSet<TitleKey>,
+    leaving: HashMap<TitleKey, u64>,
     kept: HashSet<TitleKey>,
+    /// A day of hold runs now, so the stored points have not done all they do.
+    holding: bool,
     tables: DecidedTables,
+    /// The same with every unread file taken at its names (`languages::Judged::once_read`).
+    once_read: DecidedTables,
     allow_resolution_downgrade: bool,
     remove_duplicates: bool,
+    engine_on: bool,
 }
 
 impl Library {
@@ -276,16 +317,22 @@ impl Library {
             .into_iter()
             .cloned()
             .collect();
-        let (listed, leaving) = crate::keeping::listed_and_leaving(&lists);
+        let (on_a_list, leaving) = crate::keeping::listed_and_leaving(&lists);
         let delay = config.watchlist.removal_delay_secs;
+        let then = after_the_hold();
         let library = Library {
             selection: store.try_all_selection().await?,
             infos,
-            kept: crate::keeping::kept_titles(&records, &listed, &leaving, after_the_hold(), delay),
+            kept: crate::keeping::kept_titles(&records, &on_a_list, &leaving, then, delay),
+            on_a_list,
+            leaving,
             corrections,
+            holding: store.settling(crate::now_unix_secs()).await?,
             tables: DecidedTables::default(),
+            once_read: DecidedTables::default(),
             allow_resolution_downgrade: false,
             remove_duplicates: false,
+            engine_on: false,
         };
         let library = library.judged_under(app, &records, config).await?;
         Ok((records, library))
@@ -302,39 +349,37 @@ impl Library {
         let mut tables = DecidedTables::read(&app.store, records, prefs, after_the_hold()).await?;
         // A change noted by a clock that ran ahead can hold longer than a day.
         tables.settling = false;
+        let once_read = DecidedTables {
+            judged: tables.judged.clone().once_read(),
+            ..tables.clone()
+        };
         Ok(Library {
             tables,
+            once_read,
             allow_resolution_downgrade: config.allow_resolution_downgrade,
             remove_duplicates: config.dedup_remove_duplicates,
+            engine_on: config.upgrade.enabled(),
             ..self
         })
     }
 
-    /// What the scan plans under `prefs`.
-    fn plan(&self, records: &[(String, TorrentRecord)], prefs: &QualityPrefs) -> Planned {
+    /// What the scan plans under `prefs` and `tables`.
+    fn plan(
+        &self,
+        records: &[(String, TorrentRecord)],
+        tables: &DecidedTables,
+        prefs: &QualityPrefs,
+    ) -> Planned {
         let present: Vec<&TorrentInfo> = self.infos.iter().collect();
         let rules = RepointRules {
             max_resolution: prefs.max_resolution.height(),
             allow_resolution_downgrade: self.allow_resolution_downgrade,
         };
-        let (made, moved) = plan_slots(
-            records,
-            &self.selection,
-            &present,
-            rules,
-            prefs,
-            &self.tables,
-        );
+        let (made, moved) = plan_slots(records, &self.selection, &present, rules, prefs, tables);
         let slots = (made.into_iter().map(|c| (c.slot, c.to)))
             .chain(moved.into_iter().map(|r| (r.slot, r.to)))
             .map(|(slot, to)| (slot, to.hash, to.file_path))
             .collect();
-        if !self.remove_duplicates {
-            return Planned {
-                slots,
-                remove: BTreeSet::new(),
-            };
-        }
 
         // The scan caches the listing of a downloaded torrent alone.
         let listing: Vec<Torrent> = (self.infos.iter())
@@ -346,7 +391,7 @@ impl Library {
             })
             .collect();
         let serving = serving_torrents(&listing, &HashSet::new(), &self.infos);
-        let decided = self.tables.decided();
+        let decided = tables.decided();
         let planned = plan_dedup(
             records,
             &self.kept,
@@ -356,13 +401,30 @@ impl Library {
             &self.corrections,
             decided,
         );
-        let mut remove: HashSet<String> = planned.remove.into_iter().collect();
-        let needed = needed_torrents(records, &self.kept, &remove, &serving, prefs, decided);
-        remove.retain(|hash| !needed.contains(hash));
+        let mut redundant: HashSet<String> = planned.remove.into_iter().collect();
+        let needed = needed_torrents(records, &self.kept, &redundant, &serving, prefs, decided);
+        redundant.retain(|hash| !needed.contains(hash));
         Planned {
             slots,
-            remove: remove.into_iter().collect(),
+            redundant: redundant.into_iter().collect(),
         }
+    }
+
+    /// What a person sees of `planned`: the slots of the titles that change copy, and the hashes of
+    /// the duplicates that go.
+    fn seen(
+        &self,
+        records: &[(String, TorrentRecord)],
+        planned: Planned,
+    ) -> (BTreeSet<String>, BTreeSet<String>) {
+        let going = if self.remove_duplicates {
+            planned.redundant
+        } else {
+            BTreeSet::new()
+        };
+        let mut titles = self.played_from(records, &going);
+        titles.extend(planned.slots.into_iter().map(|(slot, ..)| slot));
+        (titles, going)
     }
 
     /// The slots of the films and episodes that are played from one of the torrents `hashes` now.
@@ -380,17 +442,16 @@ impl Library {
             .collect();
         let present: Vec<&TorrentInfo> = self.infos.iter().collect();
         let going = records.iter().filter(|(hash, _)| hashes.contains(hash));
-        for title in going.flat_map(|(_, rec)| &rec.titles) {
-            let slot = movie_slot(title.tmdb_id);
-            if title.kind != MediaKind::Movie || slots.contains_key(slot.as_str()) {
-                continue;
-            }
-            let shown =
-                crate::selection::film_shown_without_a_slot(records, &present, title.tmdb_id);
-            if shown.is_some_and(|hash| hashes.contains(&hash)) {
-                played.insert(slot);
-            }
-        }
+        let without_a_slot: HashSet<u64> = going
+            .flat_map(|(_, rec)| &rec.titles)
+            .filter(|title| title.kind == MediaKind::Movie)
+            .map(|title| title.tmdb_id)
+            .filter(|id| !slots.contains_key(movie_slot(*id).as_str()))
+            .collect();
+        let shown =
+            crate::selection::films_shown_without_a_slot(records, &present, &without_a_slot);
+        let from_these = shown.iter().filter(|(_, hash)| hashes.contains(*hash));
+        played.extend(from_these.map(|(id, _)| movie_slot(*id)));
         played
     }
 }
@@ -405,14 +466,35 @@ fn after_the_hold() -> u64 {
 #[derive(Debug, Default)]
 struct Affected {
     counts: Preview,
-    /// The slots of the titles that will be played from another copy.
-    slots: BTreeSet<String>,
-    /// The hashes of the duplicates.
+    /// Whether the admin is asked about the change.
+    asks: bool,
+    /// The slots of the titles that will be played from another copy, now or once every file is
+    /// read.
+    titles: BTreeSet<String>,
+    /// The hashes of the duplicates that go, now or then.
     duplicates: BTreeSet<String>,
+    /// The ruled-out copies the upgrade engine may replace, by hash and path.
+    replaceable: BTreeSet<(String, String)>,
+}
+
+impl Affected {
+    /// Whether it does something `other` does not, both judged on one library and `other` under
+    /// settings with the upgrade engine as `engine_was_on` says.
+    fn reaches_more_than(&self, other: &Affected, engine_on: bool, engine_was_on: bool) -> bool {
+        let by_the_engine = self.counts.changes_a_copy() || self.counts.more_win;
+        !self.titles.is_subset(&other.titles)
+            || !self.duplicates.is_subset(&other.duplicates)
+            || !self.replaceable.is_subset(&other.replaceable)
+            || (engine_on && !engine_was_on && by_the_engine)
+    }
 }
 
 /// Rule 29: what a change from the points of `old` to those of `new` does to `records`. The two
 /// differ in their points alone.
+///
+/// The admin is asked when a copy changes, when the new points move or delete something the old
+/// ones do not, when releases can now beat the library (ruling 65), and in a day of hold whenever
+/// the new points move or delete anything (ruling 63).
 fn affected(
     records: &[(String, TorrentRecord)],
     library: &Library,
@@ -420,31 +502,86 @@ fn affected(
     new: &QualityPrefs,
 ) -> Affected {
     let mut counts = Preview::default();
+    let mut copies = 0;
+    let mut ruled_out: Vec<(&str, &TorrentRecord, FileRecord, QualitySummary)> = Vec::new();
     let settled =
         (records.iter()).filter(|(_, rec)| rec.counts() && rec.status == OwnedStatus::Verified);
     for (hash, rec) in settled {
         let judged = library.tables.judged.as_judged(hash, rec);
         for file in copies_in(&judged) {
+            copies += 1;
             let quality = served_quality(file.quality.as_ref(), &file.path);
             let change = revalued(quality.as_ref(), &old.points, &new.points);
-            counts.ruled_out += usize::from(change.ruled_out);
             counts.lose += usize::from(change.points == Ordering::Less);
             counts.gain += usize::from(change.points == Ordering::Greater);
             counts.by_name_only += usize::from(Rank::due(quality.as_ref()));
+            if let (true, Some(quality)) = (change.ruled_out, quality) {
+                // Taken at its names while it is not read, as the count takes it.
+                let quality = QualitySummary {
+                    kinds_due: false,
+                    ..quality
+                };
+                ruled_out.push((hash, rec, file.clone(), quality));
+            }
         }
     }
+    counts.ruled_out = ruled_out.len();
+    counts.more_win = library.engine_on && copies > 0 && old.points.lets_more_win(&new.points);
 
-    let (before, after) = (library.plan(records, old), library.plan(records, new));
-    let duplicates = after.remove.difference(&before.remove).cloned().collect();
-    let mut slots = library.played_from(records, &duplicates);
-    let moves = after.slots.difference(&before.slots);
-    slots.extend(moves.map(|(slot, ..)| slot.clone()));
-    counts.served_from_another = slots.len();
+    let plan = |tables: &DecidedTables| {
+        let [old, new] = [old, new].map(|prefs| library.plan(records, tables, prefs));
+        (new.does_more_than(&old, library.remove_duplicates), new)
+    };
+    let (more_now, now) = plan(&library.tables);
+    // With every file read there is no later to tell apart.
+    let (more_then, once_read) = if counts.by_name_only == 0 {
+        (more_now, now.clone())
+    } else {
+        plan(&library.once_read)
+    };
+
+    // A duplicate goes, or stays beside the copy that serves, and nothing is fetched in its place.
+    let redundant: HashSet<&String> = now.redundant.union(&once_read.redundant).collect();
+    let is_redundant = |hash: &str| redundant.contains(&hash.to_ascii_lowercase());
+    counts.one_goes =
+        library.remove_duplicates && ruled_out.iter().any(|(hash, ..)| is_redundant(hash));
+    let mut replaceable = BTreeSet::new();
+    if library.engine_on && !ruled_out.is_empty() {
+        let engine = RuledOutCopies::of(
+            records,
+            (&library.on_a_list, &library.leaving),
+            &library.corrections,
+            &library.once_read,
+            new,
+            library.allow_resolution_downgrade,
+        );
+        for (hash, rec, file, quality) in &ruled_out {
+            if !is_redundant(hash) && engine.may_replace(hash, rec, file, quality) {
+                replaceable.insert((hash.to_string(), file.path.clone()));
+            }
+        }
+    }
+    counts.replaceable = replaceable.len();
+
+    let (mut titles, mut duplicates) = library.seen(records, now);
+    counts.served_from_another = titles.len();
     counts.duplicates = duplicates.len();
+    let (later_titles, later_duplicates) = library.seen(records, once_read);
+    titles.extend(later_titles);
+    duplicates.extend(later_duplicates);
+    counts.more_titles = titles.len() - counts.served_from_another;
+    counts.more_duplicates = duplicates.len() - counts.duplicates;
+    let asks = counts.changes_a_copy()
+        || counts.more_win
+        || more_now
+        || more_then
+        || (library.holding && counts.does_something());
     Affected {
         counts,
-        slots,
+        asks,
+        titles,
         duplicates,
+        replaceable,
     }
 }
 
@@ -492,8 +629,8 @@ impl Under {
 }
 
 /// What the change from the record `stored` to `points` does, and whether the admin must be asked:
-/// when it changes a copy, or, when a screen counted under `shown` was confirmed, when the settings
-/// stored since reach a copy that they did not reach then.
+/// as [`affected`] says, or, when a screen counted under `shown` was confirmed, when the settings
+/// stored since do something that they did not do then.
 async fn count(
     app: &AppState,
     stored: &Settings,
@@ -524,13 +661,10 @@ async fn count(
         };
         let now = of(&library, &config);
         let asks = match &before {
-            None => now.counts.asks(),
-            Some((library, then_config)) => {
-                let then = of(library, then_config);
-                let engine_turned_on = config.upgrade.enabled() && !then_config.upgrade.enabled();
-                !now.slots.is_subset(&then.slots)
-                    || !now.duplicates.is_subset(&then.duplicates)
-                    || (engine_turned_on && now.counts.changes_a_copy())
+            None => now.asks,
+            Some((then_library, then_config)) => {
+                let then = of(then_library, then_config);
+                now.reaches_more_than(&then, library.engine_on, then_library.engine_on)
             }
         };
         (now.counts, asks)
@@ -552,9 +686,20 @@ fn counts_said(p: &Preview, engine_on: bool) -> Vec<String> {
             "{n} {} of a kind you rule out.",
             of(n, "copy is", "copies are")
         );
-        if engine_on {
-            let which = of(n, "it", "each");
+        if engine_on && p.replaceable > 0 {
+            let which = if p.replaceable == n {
+                of(n, "it", "each").to_string()
+            } else {
+                format!("{} of them", p.replaceable)
+            };
             line += &format!(" DMM replaces {which} when it finds a release you allow.");
+        } else if engine_on && !p.one_goes {
+            // Where one goes as a duplicate, the line on duplicates says so.
+            line += of(
+                n,
+                " DMM leaves it as it is.",
+                " DMM leaves them as they are.",
+            );
         }
         said.push(line);
     }
@@ -572,6 +717,9 @@ fn counts_said(p: &Preview, engine_on: bool) -> Vec<String> {
         )),
         (_, n) => said.push(format!("{lose} and {n} {}.", of(n, "gains", "gain"))),
     }
+    if p.more_win {
+        said.push(MORE_WIN.to_string());
+    }
     if p.served_from_another > 0 {
         let n = p.served_from_another;
         let titles = of(n, "title", "titles");
@@ -586,19 +734,43 @@ fn counts_said(p: &Preview, engine_on: bool) -> Vec<String> {
     }
     // Rule 19: such a file is neither replaced, moved nor deleted for its points before it is read,
     // so it is in the first counts and not in the last two.
-    match p.by_name_only {
-        0 => {}
-        1 => said.push(
-            "1 file has not been read yet, so it is counted by its name. Nothing in the library \
-             is replaced or deleted for its points until DMM has read it, so these counts can \
-             change then."
-                .to_string(),
-        ),
-        n => said.push(format!(
-            "{n} files have not been read yet, so they are counted by their names. Nothing in the \
-             library is replaced or deleted for their points until DMM has read them, so these \
-             counts can change then."
-        )),
+    if p.by_name_only > 0 {
+        let n = p.by_name_only;
+        let (files, whose, them) = if n == 1 {
+            (
+                "1 file has not been read yet, so it is counted by its name.".to_string(),
+                "its",
+                "it",
+            )
+        } else {
+            (
+                format!("{n} files have not been read yet, so they are counted by their names."),
+                "their",
+                "them",
+            )
+        };
+        let mut line = format!(
+            "{files} Nothing in the library is replaced or deleted for {whose} points until then."
+        );
+        let (titles, duplicates) = (p.more_titles, p.more_duplicates);
+        let played = format!(
+            "up to {titles} more {} can be played from another copy",
+            of(titles, "title", "titles")
+        );
+        let gone = format!(
+            "up to {duplicates} more {}",
+            of(duplicates, "duplicate", "duplicates")
+        );
+        let more = match (titles, duplicates) {
+            (0, 0) => None,
+            (_, 0) => Some(played),
+            (0, _) => Some(format!("{gone} can be deleted")),
+            _ => Some(format!("{played} and {gone} deleted")),
+        };
+        if let Some(more) = more {
+            line += &format!(" Once DMM has read {them}, {more}.");
+        }
+        said.push(line);
     }
     said
 }
@@ -717,7 +889,14 @@ fn asks(
                                     li { (sentence) }
                                 }
                             }
-                            p.hint { (COUNTED_AS) }
+                            @if counts.is_some_and(|c| c.counts_something()) {
+                                p.hint {
+                                    (COUNTED_AS)
+                                    @if counts.is_some_and(|c| c.duplicates + c.more_duplicates > 0) {
+                                        (A_DUPLICATE_IS)
+                                    }
+                                }
+                            }
                         }
                         None => p.problem role="alert" { (NOT_COUNTED) },
                     }
@@ -746,7 +925,6 @@ mod tests {
     use crate::points::Kind;
     use crate::probe::{Probed, Video};
     use crate::rd_client::TorrentFile;
-    use crate::release::QualitySummary;
     use crate::settings::SETTINGS_KEY;
     use crate::torrents::fixtures::{added_directly, episode_file, film, film_file, show};
     use crate::torrents::HeldTitle;
@@ -758,6 +936,7 @@ mod tests {
     const ACTION: &str = "/ui/settings/points";
 
     /// One copy the tests put in the library, of a file named `name`.
+    #[derive(Clone, Copy)]
     struct Held<'a> {
         hash: &'a str,
         name: &'a str,
@@ -929,8 +1108,7 @@ mod tests {
              the one with the most. A copy in the library is replaced when a release that is ready \
              scores enough more. The highest resolution, the languages and what an admin chose for \
              a title come first.",
-            "Never fetch this kind.",
-            "A title that has no other release keeps the copy it has, or stays without one until \
+            ">Never fetch this kind. A title that has no other release keeps the copy it has, or stays without one until \
              another release appears.",
             "Many players cannot play it.",
             "With an HDR10 picture, a player without Dolby Vision shows that picture instead. \
@@ -1101,13 +1279,14 @@ mod tests {
             said(&screen),
             [
                 "1 copy gains points.",
+                RELEASES,
                 "1 title will be played from another copy the library has.",
                 "1 duplicate will be deleted.",
             ]
         );
         for sentence in [
             "Each file of a film or an episode counts as a copy here, and each film or episode as a \
-             title.",
+             title. A duplicate is a whole release, which can be a season.",
             "How many copies DMM replaces depends on what it finds for each title: at most 20 a run.",
             "Nothing in the library changes for a day, so you can put the numbers back until then.",
         ] {
@@ -1237,6 +1416,288 @@ mod tests {
         }
     }
 
+    const RELEASES: &str =
+        "DMM can replace copies in the library with releases that now score more.";
+    const ONE_TITLE: &str = "1 title will be played from another copy the library has.";
+    const ONE_DUPLICATE: &str = "1 duplicate will be deleted.";
+
+    /// What the screen lists when a save of `changes` is asked about, or `None` when it is saved at
+    /// once.
+    async fn asked(f: &Fixture, changes: &[(&str, &str)]) -> Option<Vec<String>> {
+        let (status, answer) = send(f, &form(f, changes).await).await;
+        if status == StatusCode::OK {
+            return Some(said(&answer));
+        }
+        assert_eq!(answer, SAVED, "{changes:?}");
+        None
+    }
+
+    /// The film 1 of a BluRay copy, which serves it, and an HEVC one.
+    async fn two_copies(stored: &Settings, hevc: Held<'_>) -> Fixture {
+        let f = fixture_with(stored).await;
+        put_film(&f, 1, COPY).await;
+        put_film(&f, 1, hevc).await;
+        serve(&f, 1, COPY).await;
+        f
+    }
+
+    /// Ruling 63: while a day of hold runs, what the stored points have still to do is said, and a
+    /// change that adds nothing to it asks too.
+    #[tokio::test]
+    async fn what_an_earlier_change_still_waits_to_do_is_said() {
+        for (change, says) in [
+            (("points_hevc", "90"), Some("1 copy loses points.")),
+            (("points_hdtv", "11"), Some(RELEASES)),
+            (("points_hdtv", "9"), None),
+        ] {
+            let f = two_copies(&record(), HEVC).await;
+            let first = send(&f, &form(&f, &[("points_hevc", "100")]).await).await.1;
+            assert_eq!(send(&f, &sent_by(&first, ACTION)).await.1, SAVED);
+            let mut want = Vec::from_iter(says);
+            want.extend([ONE_TITLE, ONE_DUPLICATE]);
+            let lines = asked(&f, &[change]).await;
+            assert_eq!(lines.expect("a question"), want, "{change:?}");
+        }
+
+        // The day after the first start of this build is such a hold, and what it waits to delete
+        // was never shown. Once the day is over the same change is saved at once.
+        for (read, waits) in [
+            (HEVC.read, ONE_DUPLICATE),
+            (
+                None,
+                "1 file has not been read yet, so it is counted by its name. Nothing in the \
+                 library is replaced or deleted for its points until then. Once DMM has read it, \
+                 up to 1 more duplicate can be deleted.",
+            ),
+        ] {
+            let f = two_copies(&record(), Held { read, ..HEVC }).await;
+            let now = crate::now_unix_secs().to_string();
+            let started = |at: String| f.store.set_ui_setting("points_changed_at", at);
+            started(now).await.unwrap();
+            let lines = asked(&f, &[("points_hdtv", "9")]).await;
+            assert_eq!(lines.expect("a question"), [waits]);
+            started("1".into()).await.unwrap();
+            assert_eq!(asked(&f, &[("points_hdtv", "9")]).await, None);
+        }
+    }
+
+    /// Ruling 64: a file nobody has read moves nothing yet, and the screen says how much more can
+    /// happen once each has turned out to be what its names say.
+    #[tokio::test]
+    async fn the_unread_files_say_what_they_can_add() {
+        let unread = Held { read: None, ..HEVC };
+        let sentence = |ending: &str| {
+            format!(
+                "1 file has not been read yet, so it is counted by its name. Nothing in the \
+                 library is replaced or deleted for its points until then.{ending}"
+            )
+        };
+        let f = two_copies(&record(), unread).await;
+        assert_eq!(
+            asked(&f, &[("points_hevc", "100")]).await.unwrap(),
+            [
+                "1 copy gains points.".to_string(),
+                RELEASES.to_string(),
+                sentence(
+                    " Once DMM has read it, up to 1 more title can be played from another copy \
+                     and up to 1 more duplicate deleted."
+                ),
+            ]
+        );
+        assert_eq!(
+            asked(&f, &[("never_hevc", "on")]).await.unwrap(),
+            [
+                "1 copy is of a kind you rule out.".to_string(),
+                sentence(" Once DMM has read it, up to 1 more duplicate can be deleted."),
+            ]
+        );
+        let mut keeps_duplicates = record();
+        keeps_duplicates.upgrades.dedup_remove_duplicates = false;
+        let f = two_copies(&keeps_duplicates, unread).await;
+        assert_eq!(
+            asked(&f, &[("points_hevc", "100")]).await.unwrap()[2],
+            sentence(" Once DMM has read it, up to 1 more title can be played from another copy.")
+        );
+        // A film with one copy has none to change to.
+        let f = fixture().await;
+        put_film(&f, 1, unread).await;
+        let lines = asked(&f, &[("points_hevc", "9")]).await.unwrap();
+        assert_eq!(lines, ["1 copy loses points.".to_string(), sentence("")]);
+    }
+
+    /// Ruling 65: a change can leave every copy its points and still let releases beat them.
+    #[tokio::test]
+    async fn a_change_that_lets_other_releases_win_asks() {
+        let mut stored = Points::default();
+        stored.av1.never = true;
+        let changes = [
+            ("points_step", "1"),
+            ("points_av1", "10000"),
+            ("points_remux", "5000"),
+            ("never_av1", "off"),
+        ];
+        for change in changes {
+            let mut record = record().with_points(stored.clone());
+            let f = fixture_with(&record).await;
+            assert_eq!(asked(&f, &[change]).await, None, "an empty library");
+
+            let f = fixture_with(&record).await;
+            put_film(&f, 1, COPY).await;
+            let lines = asked(&f, &[change]).await;
+            assert_eq!(lines.expect("a question"), [RELEASES], "{change:?}");
+
+            record.upgrades.upgrade_interval_secs = 0;
+            let f = fixture_with(&record).await;
+            put_film(&f, 1, COPY).await;
+            assert_eq!(asked(&f, &[change]).await, None, "{change:?}, engine off");
+        }
+    }
+
+    /// Ruling 66: the ruled-out copies are all counted, and only those the upgrade engine may
+    /// replace are promised a replacement.
+    #[tokio::test]
+    async fn a_ruled_out_copy_is_promised_only_what_the_engine_may_do() {
+        use crate::vfs::MediaType::Movie;
+        const RULED_OUT: &str = "1 copy is of a kind you rule out.";
+        const REPLACED: &str = " DMM replaces it when it finds a release you allow.";
+        const LEFT: &str = " DMM leaves it as it is.";
+        let never_h264 = [("never_h264", "on")];
+        let first = |lines: Option<Vec<String>>| lines.expect("a question").remove(0);
+        let keep = |f: &Fixture, held: Held<'_>| {
+            let path = format!("/{}/{}", held.hash, held.name);
+            let keep = crate::languages::fixtures::keep(&[]);
+            let store = f.store.clone();
+            let hash = held.hash.to_string();
+            async move { store.keep_files(hash, vec![(path, keep)]).await.unwrap() }
+        };
+
+        let f = fixture().await;
+        put_film(&f, 1, COPY).await;
+        let line = first(asked(&f, &never_h264).await);
+        assert_eq!(line, format!("{RULED_OUT}{REPLACED}"));
+        keep(&f, COPY).await;
+        let line = first(asked(&f, &never_h264).await);
+        assert_eq!(line, format!("{RULED_OUT}{LEFT}"), "kept");
+        put_film(&f, 2, Held { hash: "a2", ..COPY }).await;
+        assert_eq!(
+            first(asked(&f, &never_h264).await),
+            "2 copies are of a kind you rule out. DMM replaces 1 of them when it finds a release \
+             you allow."
+        );
+        keep(&f, Held { hash: "a2", ..COPY }).await;
+        assert_eq!(
+            first(asked(&f, &never_h264).await),
+            "2 copies are of a kind you rule out. DMM leaves them as they are."
+        );
+
+        // A title that is leaving.
+        let f = fixture().await;
+        put_film(&f, 1, COPY).await;
+        let now = crate::now_unix_secs();
+        f.store
+            .set_leaving_if_unlisted(vec![(Movie, 1)], now)
+            .await
+            .unwrap();
+        let line = first(asked(&f, &never_h264).await);
+        assert_eq!(line, format!("{RULED_OUT}{LEFT}"), "leaving");
+
+        // A set DMM could not split: another film's file stands beside the film.
+        let f = fixture().await;
+        put_film(&f, 1, COPY).await;
+        let mut set = f.store.get_torrent("a1".into()).await.unwrap();
+        if let crate::torrents::Files::Read(files) = &mut set.files {
+            files.push(crate::torrents::fixtures::unplaced(
+                "/a1/Another.Film.mkv",
+                8_000_000_000,
+            ));
+        }
+        assert!(crate::keeping::is_unsplit_set(&set, &[]));
+        f.store.put_torrent("a1".into(), set).await.unwrap();
+        let line = first(asked(&f, &never_h264).await);
+        assert_eq!(line, format!("{RULED_OUT}{LEFT}"), "an unsplit set");
+
+        // A copy above the highest resolution goes only with its switch on, or when an admin
+        // picked it there.
+        let uhd = Held {
+            name: "Film.2160p.BluRay.x264.mkv",
+            resolution: 2160,
+            ..COPY
+        };
+        let never_uhd = [("never_p2160", "on")];
+        for (switch, picked, does) in [
+            (false, false, LEFT),
+            (true, false, REPLACED),
+            (false, true, REPLACED),
+        ] {
+            let mut stored = record();
+            stored.upgrades.allow_resolution_downgrade = switch;
+            let f = fixture_with(&stored).await;
+            put_film(&f, 1, uhd).await;
+            serve(&f, 1, uhd).await;
+            if picked {
+                let mark = crate::picking::SlotPick {
+                    over_the_cap: true,
+                    ..crate::selection::fixtures::mark("a1")
+                };
+                let marks = vec![(movie_slot(1), mark)];
+                f.store.put_slot_picks(marks).await.unwrap();
+            }
+            let line = first(asked(&f, &never_uhd).await);
+            assert_eq!(line, format!("{RULED_OUT}{does}"), "{switch} {picked}");
+        }
+
+        // A spare copy goes as a duplicate or stays, and nothing is fetched in its place.
+        for (dedup, want) in [
+            (true, vec![RULED_OUT.to_string(), ONE_DUPLICATE.to_string()]),
+            (false, vec![format!("{RULED_OUT}{LEFT}")]),
+        ] {
+            let mut stored = record();
+            stored.upgrades.dedup_remove_duplicates = dedup;
+            let f = two_copies(&stored, HEVC).await;
+            serve(&f, 1, HEVC).await;
+            assert_eq!(asked(&f, &never_h264).await.unwrap(), want, "{dedup}");
+        }
+    }
+
+    /// Another admin's save that lands after the counts were made and before this one takes the
+    /// lock is neither lost nor hidden.
+    #[tokio::test]
+    async fn a_save_that_lands_between_the_count_and_the_lock_is_judged_again() {
+        for other_points in [false, true] {
+            let mut stored = record();
+            stored.upgrades.dedup_remove_duplicates = false;
+            let f = two_copies(&stored, HEVC).await;
+            let screen = send(&f, &form(&f, &[("points_hevc", "100")]).await).await.1;
+            let confirmed = signed(post(ACTION, &sent_by(&screen, ACTION)), &f.token);
+
+            let saves = f.app.connections.lock_saves().await;
+            let ui = f.ui.clone();
+            let sending = tokio::spawn(async move {
+                let resp = ui.handle(confirmed).await;
+                (resp.status(), body_text(resp).await)
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            assert!(!sending.is_finished(), "it waits for the lock");
+            let mut other = f.stored().await;
+            other.upgrades.dedup_remove_duplicates = true;
+            if other_points {
+                other.points.as_mut().unwrap().hevc.points = 20;
+            }
+            crate::settings::save(&f.store, &other).await.unwrap();
+            drop(saves);
+
+            let (status, page) = sending.await.unwrap();
+            if other_points {
+                assert_eq!(status, StatusCode::CONFLICT);
+                assert!(page.contains(STALE_FORM), "{page}");
+            } else {
+                assert_eq!(status, StatusCode::OK);
+                assert!(said(&page).contains(&ONE_DUPLICATE.to_string()), "{page}");
+            }
+            assert_eq!(f.stored().await, other, "the other save stands");
+        }
+    }
+
     /// A copy that joined the library after the screen was drawn asks nothing again.
     #[tokio::test]
     async fn a_copy_that_came_meanwhile_does_not_ask_again() {
@@ -1285,10 +1746,15 @@ mod tests {
         })
         .await;
 
-        assert_eq!(preview_of(&f, |_| {}).await, Preview::default());
+        // Dedup removes both HEVC copies under the points as they are (ruling 63).
+        let as_it_is = Preview {
+            duplicates: 2,
+            ..Preview::default()
+        };
+        assert_eq!(preview_of(&f, |_| {}).await, as_it_is);
         assert_eq!(
-            preview_of(&f, |p| p.step = 1).await,
-            Preview::default(),
+            preview_of(&f, |p| p.step = 30).await,
+            as_it_is,
             "the step counts no copy"
         );
         let change = |p: &mut Points| {
@@ -1301,11 +1767,13 @@ mod tests {
             counted,
             Preview {
                 ruled_out: 1,
+                replaceable: 1,
                 lose: 1,
                 gain: 3,
+                more_win: true,
                 served_from_another: 2,
                 duplicates: 2,
-                by_name_only: 0,
+                ..Preview::default()
             }
         );
 
@@ -1344,25 +1812,30 @@ mod tests {
         assert_eq!(moved, counted.served_from_another);
     }
 
-    /// A copy the change does not reach is not counted, whatever it was before: one that was ruled
-    /// out already, and a duplicate dedup removes under the old points too.
+    /// A copy that was ruled out already is not counted again, and outside a day of hold a change
+    /// that adds nothing to what the stored points do is saved at once. The titles and duplicates
+    /// are all that the new points do (ruling 63).
     #[tokio::test]
-    async fn only_what_the_change_does_is_counted() {
+    async fn a_change_that_adds_nothing_is_no_question() {
         let mut never_h264 = Points::default();
         never_h264.h264.never = true;
-        let f = fixture_with(&record().with_points(never_h264)).await;
-        put_film(&f, 1, COPY).await;
-        put_film(&f, 1, HEVC).await;
-        serve(&f, 1, COPY).await;
+        let f = two_copies(&record().with_points(never_h264), HEVC).await;
         let counted = preview_of(&f, |p| p.bluray.never = true).await;
-        assert_eq!(counted, Preview::default());
+        let still_to_do = Preview {
+            served_from_another: 1,
+            duplicates: 1,
+            ..Preview::default()
+        };
+        assert_eq!(counted, still_to_do);
         // Allowed again, the BluRay copy keeps its slot and the other becomes the duplicate.
         let counted = preview_of(&f, |p| p.h264.never = false).await;
         let want = Preview {
+            more_win: true,
             duplicates: 1,
             ..Preview::default()
         };
         assert_eq!(counted, want);
+        assert_eq!(asked(&f, &[("never_bluray", "on")]).await, None);
     }
 
     /// Rule 19: a file DMM has not read for its picture is counted by its name, and neither moves a
@@ -1376,7 +1849,10 @@ mod tests {
         let raised = preview_of(&f, |p| p.hevc.points = 100).await;
         let by_name = Preview {
             gain: 1,
+            more_win: true,
             by_name_only: 1,
+            more_titles: 1,
+            more_duplicates: 1,
             ..Preview::default()
         };
         assert_eq!(raised, by_name);
@@ -1385,19 +1861,11 @@ mod tests {
             never,
             Preview {
                 ruled_out: 1,
+                one_goes: true,
                 by_name_only: 1,
+                more_duplicates: 1,
                 ..Preview::default()
             }
-        );
-        let screen = send(&f, &form(&f, &[("points_hevc", "100")]).await).await.1;
-        assert_eq!(
-            said(&screen),
-            [
-                "1 copy gains points.",
-                "1 file has not been read yet, so it is counted by its name. Nothing in the \
-                 library is replaced or deleted for its points until DMM has read it, so these \
-                 counts can change then.",
-            ]
         );
         // An unread file alone asks nothing.
         assert_eq!(
@@ -1410,11 +1878,16 @@ mod tests {
     fn one_copy_and_one_title_read_as_one() {
         let one = Preview {
             ruled_out: 1,
+            replaceable: 1,
+            one_goes: false,
             lose: 1,
             gain: 1,
+            more_win: true,
             served_from_another: 1,
             duplicates: 1,
             by_name_only: 1,
+            more_titles: 1,
+            more_duplicates: 1,
         };
         assert_eq!(
             counts_said(&one, true),
@@ -1422,34 +1895,95 @@ mod tests {
                 "1 copy is of a kind you rule out. DMM replaces it when it finds a release you \
                  allow.",
                 "1 copy loses points and 1 gains.",
+                RELEASES,
                 "1 title will be played from another copy the library has.",
                 "1 duplicate will be deleted.",
                 "1 file has not been read yet, so it is counted by its name. Nothing in the \
-                 library is replaced or deleted for its points until DMM has read it, so these \
-                 counts can change then.",
+                 library is replaced or deleted for its points until then. Once DMM has read it, \
+                 up to 1 more title can be played from another copy and up to 1 more duplicate \
+                 deleted.",
             ]
         );
         let several = Preview {
-            ruled_out: 3,
+            ruled_out: 30,
+            replaceable: 30,
+            one_goes: false,
             lose: 41,
             gain: 12,
+            more_win: false,
             served_from_another: 5,
             duplicates: 4,
             by_name_only: 210,
+            more_titles: 12,
+            more_duplicates: 40,
         };
         assert_eq!(
             counts_said(&several, true),
             [
-                "3 copies are of a kind you rule out. DMM replaces each when it finds a release \
+                "30 copies are of a kind you rule out. DMM replaces each when it finds a release \
                  you allow.",
                 "41 copies lose points and 12 gain.",
                 "5 titles will be played from another copy the library has.",
                 "4 duplicates will be deleted.",
                 "210 files have not been read yet, so they are counted by their names. Nothing in \
-                 the library is replaced or deleted for their points until DMM has read them, so \
-                 these counts can change then.",
+                 the library is replaced or deleted for their points until then. Once DMM has \
+                 read them, up to 12 more titles can be played from another copy and up to 40 \
+                 more duplicates deleted.",
             ]
         );
+        for (more_titles, more_duplicates, ending) in [
+            (0, 0, "until then."),
+            (
+                12,
+                0,
+                "Once DMM has read them, up to 12 more titles can be played from another copy.",
+            ),
+            (
+                0,
+                40,
+                "Once DMM has read them, up to 40 more duplicates can be deleted.",
+            ),
+        ] {
+            let p = Preview {
+                by_name_only: 2,
+                more_titles,
+                more_duplicates,
+                ..Preview::default()
+            };
+            let lines = counts_said(&p, true);
+            assert!(lines[0].ends_with(ending), "{lines:?}");
+        }
+        for (replaceable, one_goes, ending) in [
+            (
+                12,
+                false,
+                "DMM replaces 12 of them when it finds a release you allow.",
+            ),
+            (
+                12,
+                true,
+                "DMM replaces 12 of them when it finds a release you allow.",
+            ),
+            (0, false, "DMM leaves them as they are."),
+            (0, true, "of a kind you rule out."),
+        ] {
+            let p = Preview {
+                ruled_out: 30,
+                replaceable,
+                one_goes,
+                ..Preview::default()
+            };
+            let lines = counts_said(&p, true);
+            assert!(lines[0].ends_with(ending), "{lines:?}");
+            let engine_off = Preview {
+                replaceable: 0,
+                ..p
+            };
+            assert_eq!(
+                counts_said(&engine_off, false),
+                ["30 copies are of a kind you rule out."]
+            );
+        }
         for (lose, gain, says) in [
             (2, 0, "2 copies lose points."),
             (0, 2, "2 copies gain points."),

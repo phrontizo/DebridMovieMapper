@@ -99,7 +99,8 @@ test('a change of the points says what it does to the library, and is saved once
   await askToChangeThePoints(page);
   const counts = page.getByRole('main').getByRole('listitem');
   await expect(counts.first()).toHaveText(
-    /^\d+ copies are of a kind you rule out\. DMM replaces each when it finds a release you allow\.$/,
+    // One of the household's copies is of a title that is leaving, which DMM fetches nothing for.
+    /^\d+ copies are of a kind you rule out\. DMM replaces \d+ of them when it finds a release you allow\.$/,
   );
   await expect(counts.nth(1)).toHaveText(/^\d+ copies lose points\.$/);
   await expect(page.getByText('Nothing in the library changes for a day')).toBeVisible();
@@ -142,7 +143,9 @@ test('the four tables of the points can be used on a window of 320 pixels', asyn
       'Many players cannot play it. Type a whole number from -10,000 to 10,000.',
     );
     await expect(group.getByRole('table')).toHaveCount(4);
-    const rows = await group.locator('tbody tr:not(.under)').evaluateAll((rows) =>
+    // Not read through `group`: in Playwright 1.65.1 its Firefox crashes when one locator found by
+    // the role of a region is both counted and read with `evaluateAll`, on any page.
+    const rows = await page.locator('table.points tbody tr:not(.under)').evaluateAll((rows) =>
       rows.map((row) => {
         const [kind, number, never] = [...row.cells].map((cell) => cell.getBoundingClientRect());
         const box = row.querySelector('input[type="text"]').getBoundingClientRect();

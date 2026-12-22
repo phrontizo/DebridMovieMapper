@@ -165,6 +165,9 @@ The copy's page offers "Keep this file anyway" only once the file is read, so th
 Its slot still moves at once, and a copy DMM fetched is not held back.
 `selection::DecidedTables::read` calls `settled_at`, and a `Judged` built without it holds nothing back.
 
+`once_read` takes every file that waits to be read for one that was, of the kinds its names give and with languages that pass.
+Only the Settings page uses it, to say what can still happen to the library once the reading job is through it (ruling 64 of the points plan, `ui.md`); nothing is moved or removed by it.
+
 ## Waits
 
 `settling` is true for `SETTLE_SECS` (a day) after the time it is given, that of a change of a language setting (rule 14) or of the points (`Store::settling` asks both).

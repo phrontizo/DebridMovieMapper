@@ -367,6 +367,104 @@ pub(crate) fn left_alone_for_the_lists(
         .then_some(LeftAlone::OnlyCameAlong)
 }
 
+/// What [`Self::may_replace`] is asked over: the library as the upgrade pass reads it, for the
+/// Settings page, which says how many copies of a kind an admin rules out the pass may replace
+/// (ruling 66 of the points plan). It asks what the pass itself asks of a title and of a slot.
+pub(crate) struct RuledOutCopies<'a> {
+    pub on_a_list: &'a std::collections::HashSet<crate::keeping::TitleKey>,
+    pub leaving: &'a std::collections::HashMap<crate::keeping::TitleKey, u64>,
+    pub corrections: &'a crate::corrections::AllCorrections,
+    pub decided: &'a crate::selection::DecidedTables,
+    pub prefs: &'a crate::config::QualityPrefs,
+    pub allow_resolution_downgrade: bool,
+    /// The records that hold each title.
+    by_title: std::collections::HashMap<crate::keeping::TitleKey, Vec<(String, TorrentRecord)>>,
+    /// The records an admin keeps a file of, by lowercased hash.
+    kept: std::collections::HashMap<String, TorrentRecord>,
+}
+
+impl<'a> RuledOutCopies<'a> {
+    pub(crate) fn of(
+        records: &[(String, TorrentRecord)],
+        (on_a_list, leaving): (
+            &'a std::collections::HashSet<crate::keeping::TitleKey>,
+            &'a std::collections::HashMap<crate::keeping::TitleKey, u64>,
+        ),
+        corrections: &'a crate::corrections::AllCorrections,
+        decided: &'a crate::selection::DecidedTables,
+        prefs: &'a crate::config::QualityPrefs,
+        allow_resolution_downgrade: bool,
+    ) -> Self {
+        let mut by_title: std::collections::HashMap<_, Vec<_>> = Default::default();
+        for (hash, rec) in records {
+            for key in rec.title_keys() {
+                let held = by_title.entry(key).or_default();
+                held.push((hash.clone(), rec.clone()));
+            }
+        }
+        let kept = records
+            .iter()
+            .filter(|(hash, _)| decided.judged.holds_a_kept_file(hash))
+            .map(|(hash, rec)| (hash.to_ascii_lowercase(), rec.clone()))
+            .collect();
+        RuledOutCopies {
+            on_a_list,
+            leaving,
+            corrections,
+            decided,
+            prefs,
+            allow_resolution_downgrade,
+            by_title,
+            kept,
+        }
+    }
+
+    /// Whether the pass may put a release in place of `file`, a file of quality `quality` and of a
+    /// ruled-out kind in the torrent `hash` with the record `rec`, for one of its slots. It leaves
+    /// a set DMM could not split, a title it leaves alone for the lists
+    /// ([`left_alone_for_the_lists`]), a film or an episode an admin keeps a file of, and a copy
+    /// above the highest resolution unless downgrades are on or it is a stopgap ([`is_stopgap`]).
+    /// A copy that goes as a duplicate is the caller's to leave out.
+    pub(crate) fn may_replace(
+        &self,
+        hash: &str,
+        rec: &TorrentRecord,
+        file: &crate::torrents::FileRecord,
+        quality: &QualitySummary,
+    ) -> bool {
+        if crate::keeping::is_unsplit_set(rec, self.corrections.of(hash)) {
+            return false;
+        }
+        let kept = |tmdb_id: u64, episode: Option<(u32, u32)>| match episode {
+            Some(episode) => keeps_a_file_of(self.decided, &self.kept, tmdb_id, episode),
+            None => self.kept.iter().any(|(hash, rec)| {
+                let of_it = standing_in(self.decided, hash, rec, tmdb_id, None);
+                of_it.is_some_and(|(_, standing)| standing == Standing::Kept)
+            }),
+        };
+        let may_go = |slot: &str| {
+            self.allow_resolution_downgrade
+                || !points::is_above(quality, self.prefs.max_resolution.height())
+                || is_stopgap(self.decided, slot, hash, Some(quality), self.prefs)
+        };
+        crate::languages::slots_of(&file.placement)
+            .iter()
+            .filter_map(|slot| Some((slot, crate::selection::parse_slot(slot)?)))
+            .any(|(slot, key)| {
+                let media_type = if key.is_movie {
+                    MediaType::Movie
+                } else {
+                    MediaType::Show
+                };
+                let title = (media_type, key.tmdb);
+                let holding = self.by_title.get(&title).map_or(&[][..], Vec::as_slice);
+                left_alone_for_the_lists(self.on_a_list, self.leaving, holding, &title).is_none()
+                    && !kept(key.tmdb, key.episode)
+                    && may_go(slot)
+            })
+    }
+}
+
 /// [`run_upgrade_once`] with its two TMDB lookups injected, so tests drive them offline: the
 /// `details` fetch (used only by the per-title language backfill, [`LanguageBackfill`]) and a
 /// show's aired `(season, episode)` set and whether the lookup was complete (used only by

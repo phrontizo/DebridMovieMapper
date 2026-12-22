@@ -407,6 +407,17 @@ impl Points {
             .find(|kind| self.of(*kind).never)
     }
 
+    /// Whether a change to `new` can let a release beat a copy that kept its points: the step is
+    /// smaller, a kind has more points, or a "Never" is gone.
+    pub(crate) fn lets_more_win(&self, new: &Points) -> bool {
+        let (mut was, mut is) = (self.clone(), new.clone());
+        new.step < self.step
+            || KIND_FIELDS.iter().any(|field| {
+                let (was, is) = ((field.of)(&mut was), (field.of)(&mut is));
+                is.points > was.points || (was.never && !is.never)
+            })
+    }
+
     /// Each row's kind, `None` where nothing says it, with the points it counts as.
     ///
     /// A codec nothing says counts as the lowest of its row, and a picture nothing says as SDR

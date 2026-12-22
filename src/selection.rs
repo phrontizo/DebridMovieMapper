@@ -918,13 +918,22 @@ pub(crate) fn film_shown_without_a_slot(
     present: &[&TorrentInfo],
     tmdb: u64,
 ) -> Option<String> {
+    films_shown_without_a_slot(records, present, &HashSet::from([tmdb])).remove(&tmdb)
+}
+
+/// [`film_shown_without_a_slot`] for each of `films`, by TMDB id, in one pass over the records.
+pub(crate) fn films_shown_without_a_slot(
+    records: &[(String, TorrentRecord)],
+    present: &[&TorrentInfo],
+    films: &HashSet<u64>,
+) -> HashMap<u64, String> {
     let present_by_hash: HashMap<String, &TorrentInfo> = present
         .iter()
         .map(|t| (t.hash.to_ascii_lowercase(), *t))
         .collect();
     let holders = film_holders(records, &present_by_hash);
-    let (hash, _) = largest_holder(holders.get(&tmdb)?, tmdb)?;
-    Some(hash)
+    let shown = |tmdb: &u64| Some((*tmdb, largest_holder(holders.get(tmdb)?, *tmdb)?.0));
+    films.iter().filter_map(shown).collect()
 }
 
 /// Per title (`(is_movie, tmdb_id)`), the request of the first owned record (present or not) that

@@ -746,7 +746,7 @@ With these a higher resolution always wins, then a better source, and HEVC and H
 
 The languages and `MAX_RESOLUTION` are settings of their own.
 
-A kind can have from -10,000 to 10,000 points. When a change reaches copies in the library, the page first says what it does: how many copies are of a kind you rule out, how many lose or gain points, how many titles will be played from another copy and how many duplicates will be deleted. It can't say how many copies the daily pass replaces, since that depends on the releases each search finds. A saved change counts at once for what DMM fetches. The copies in the library stay as they are for a day, so you can put a mistyped number back.
+A kind can have from -10,000 to 10,000 points. When a change reaches copies in the library, or lets other releases beat them, the page first says what it does: how many copies are of a kind you rule out and how many of those DMM may replace, how many lose or gain points, how many titles will be played from another copy and how many duplicates will be deleted. The last two include what an earlier change is still waiting to do. For files DMM hasn't read yet it says how much more can happen once it has. It can't say how many copies the daily pass replaces, since that depends on the releases each search finds. A saved change counts at once for what DMM fetches. The copies in the library stay as they are for a day, so you can put a mistyped number back.
 
 ### Shows numbered differently
 
