@@ -53,6 +53,18 @@ pub(crate) fn is_provider_busy(e: &reqwest::Error) -> bool {
     e.status() == Some(PROVIDER_BUSY)
 }
 
+/// Whether an add that failed with `status` was refused for the release: a 4xx other than a 401 or a
+/// 403, which can be about the token or the account, and a 408 or a 429, which are about the moment.
+pub(crate) fn refused_for_the_release(status: Option<reqwest::StatusCode>) -> bool {
+    use crate::error::ConnectionFailure;
+    use reqwest::StatusCode;
+    let about_the_account = matches!(
+        status,
+        Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+    );
+    !about_the_account && ConnectionFailure::of_status(status) == ConnectionFailure::Refused
+}
+
 /// A 404 `reqwest::Error`, as TorBox's `mylist?id=` sometimes answers for a torrent that exists.
 /// Shared by the tests that script such a lookup.
 #[cfg(test)]
@@ -340,6 +352,8 @@ pub struct MockProvider {
     /// When `Some(n)`, the first `n` `get_torrent_info` calls are answered and every later one
     /// fails (as with `fail_info_ids`), so a test can take the provider down after an add's lookup.
     pub fail_info_after: Option<usize>,
+    /// Torrent ids whose `select_files` fails, as with `fail_info_ids`.
+    pub fail_select_ids: std::collections::HashSet<String>,
     /// Infohashes whose `add_magnet` returns a `reqwest::Error`, so a test can drive the acquisition
     /// engine's "add failed → try the next candidate" fall-through for one specific candidate.
     pub fail_add_magnet_hashes: std::collections::HashSet<String>,
@@ -388,7 +402,12 @@ impl DebridProvider for MockProvider {
         if self.lists_what_changed {
             let deleted = self.deleted.lock().unwrap();
             let added = self.added.lock().unwrap();
-            let added = added.iter().map(|hash| Torrent {
+            // An add that failed left nothing in the account.
+            let taken = added.iter().filter(|hash| {
+                !self.add_magnet_status.contains_key(*hash)
+                    && !self.fail_add_magnet_hashes.contains(*hash)
+            });
+            let added = taken.map(|hash| Torrent {
                 id: hash.clone(),
                 hash: hash.clone(),
                 status: "downloaded".into(),
@@ -451,7 +470,11 @@ impl DebridProvider for MockProvider {
         }
         Ok(self.add_magnet.clone().unwrap_or_default())
     }
-    async fn select_files(&self, _torrent_id: &str, _file_ids: &str) -> Result<(), reqwest::Error> {
+    async fn select_files(&self, torrent_id: &str, _file_ids: &str) -> Result<(), reqwest::Error> {
+        if self.fail_select_ids.contains(torrent_id) {
+            // Drive an immediate URL-parse failure to produce a reqwest::Error without any I/O.
+            return reqwest::Client::new().get("").send().await.map(|_| ());
+        }
         Ok(())
     }
     async fn delete_torrent(&self, torrent_id: &str) -> Result<(), reqwest::Error> {

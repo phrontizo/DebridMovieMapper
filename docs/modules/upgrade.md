@@ -164,6 +164,7 @@ Otherwise the release would have to beat a file that the checked copy in the slo
 The copy that serves the film always sets the bar, whatever it counts as (`serves_the_film`, ruling 50 of the points plan): the one the slot names, or the one the VFS shows when no slot names a copy in the account.
 So a film that plays an AVI Remux beside a checked 1080p WEB copy is not moved to a BluRay release (`the_copy_that_serves_a_film_sets_the_bar_though_nothing_checked_it`).
 When it cannot be told which copy is shown, each of them sets the bar.
+That is so too while the copy that serves has the wrong sound or was turned away, since the next repoint takes the film from it (`while_the_slot_names_a_copy_about_to_lose_it_every_other_copy_sets_the_bar`).
 Both swap paths, `apply_upgrade` (movie, per-episode, pack-served and over-ceiling pack correction) and full-season consolidation, prune through `prune_behind_staged`, which prunes the superseded copies only while the staged copy's record still stands (`staged_copy_stands`): if dedup removes the just-staged copy after its fresh-title skip (`UPGRADE_IDLE_SECS`) has run out, or the scan places its files without the title it was staged for, the old copy is kept and the swap defers (`the_swap_prunes_nothing_behind_a_staged_record_that_no_longer_stands`).
 A staged copy the scan placed as a set that holds the title still stands.
 
@@ -196,7 +197,7 @@ The rankers already skip every hash that has a record, so this check covers a pr
 Against such a listing every hash reads absent, and on TorBox the add of a present hash returns that torrent's id, which a rejection would then delete.
 Every staging add first claims a staging intent (`Store::claim_staging_intent`): a failed intent write defers.
 A hash another stager holds is not staged (`NoChange`), and neither is one that has a record since ranking, one that is only shown included (re-read from the store after the claim, because TorBox's listing can lag an acquire's add, and staging would return that torrent's id and could delete it; `staging_never_adds_a_candidate_whose_record_is_only_shown`).
-A failed add closes the intent again; an add the provider reports busy (`provider::is_provider_busy`) is `UpgradeSkip::Busy`, which every staging site passes up so `run_upgrade_once` ends the pass with that title's cursor unstamped (no other title, episode or pack is staged that pass).
+A failed add closes the intent again; one refused for the release moves on to the next release (below), and an add the provider reports busy (`provider::is_provider_busy`) is `UpgradeSkip::Busy`, which every staging site passes up so `run_upgrade_once` ends the pass with that title's cursor unstamped (no other title, episode or pack is staged that pass).
 The returned torrent id of a successful add is recorded on the intent.
 `record_staged` closes the intent.
 Every rejection or rollback before the candidate is recorded deletes it through `discard_staged`, which marks the hash removed and then closes the intent, only once the delete succeeded.
@@ -311,8 +312,8 @@ A check that gives no answer ends a film's visit, and an episode's search, so th
 `turn_down` counts it for the title, once a pass, in `UNANSWERED`; from the third pass on, the film path, the episode searches, rule 26, pack correction and consolidation skip it for the title until a restart, and try the releases below it (`a_release_whose_check_never_answers_is_passed_over_from_the_fourth_pass`).
 A pick neither counts nor asks.
 
-**A release that was of no use is not staged again for a week** (rulings 51 and 55 of the points plan).
-A search can call a release ready that the debrid service does not hold, and one that is ready can have tracks the check cannot read, or no file for what was wanted.
+**A release that was of no use is not staged again for a week** (rulings 51, 55 and 57 of the points plan).
+A search can call a release ready that the debrid service does not hold or refuses to add, and one that is ready can have tracks the check cannot read, or no file for what was wanted.
 Such a release is deleted and not blacklisted, so every pass would stage it again, and 60 of them would use up its adds before the titles behind them were reached.
 `OF_NO_USE` keeps the time of each for its title and for the use that failed (`NoUse`), in memory, and drops those older than a week.
 A release with no file for a film is passed over for that film (`a_release_with_no_file_for_what_was_wanted_is_not_staged_again_for_a_week`).
@@ -320,7 +321,12 @@ One that holds several episodes, or none, is passed over as a single of the show
 One that holds another episode than the one it was staged for is passed over for that one alone (`a_single_of_another_episode_is_still_taken_for_that_one`).
 What a release staged as a pack was found to hold stays in `PACKS_FOUND`, `NOT_SEASON_PACKS` and `LESSER_PACKS`.
 `rank_changes`, a pack's replacement and consolidation skip it (`passed_over_for_now`, `a_release_that_was_of_no_use_is_not_staged_again_for_a_week`, `a_pack_that_was_not_ready_is_not_staged_again_for_a_week`).
-A release for which no lookup after the add was answered is not remembered, since that says nothing of it (`a_release_nobody_answered_for_is_not_remembered_as_of_no_use`).
+An add counts as refused for a 4xx by the account move's test (`provider::refused_for_the_release`), and the next release is tried (`a_release_whose_add_is_refused_is_passed_over_for_a_week`).
+A 402 is left out here, though the move takes it for a refusal of the release, since it can be about the account.
+After a 401, a 402, a 403, a 408, a 5xx or no answer the film or episode waits for the next pass with no other release tried, and a 429 ends the pass, with nothing remembered (`an_add_that_fails_for_no_fault_of_the_release_is_not_remembered`).
+A fault that passes says nothing of a release: no lookup after the add was answered, its files could not be selected, it is still being looked up, or it lists no files (`UpgradePass::faulted`, `a_release_nobody_answered_for_is_not_remembered_as_of_no_use`).
+Such a release is not staged again in the visit, and the next pass tries it afresh.
+The visit then notes no search as one that found nothing, so no file waits its week for it (`a_fault_that_passes_costs_neither_a_release_nor_a_search_its_week`).
 A fetch and a pick neither note nor ask (`a_pick_and_a_fetch_do_not_ask_what_was_of_no_use`).
 
 **A pack whose every copy has the wrong sound is replaced by one pack** before phase (1) (`replace_wrong_sound_packs`, rule 26).

@@ -136,6 +136,12 @@ struct UpgradePass<'a> {
     unanswered: std::sync::Mutex<std::collections::HashSet<UnansweredKey>>,
     /// It is the upgrade pass and not a pick's, so a check that gives no answer counts.
     counts_unanswered: bool,
+    /// The releases, by lowercased hash, that a passing fault at the debrid service kept from being
+    /// judged in the visit of the title being visited: nobody can tell whether they are ready
+    /// ([`NOT_KNOWN_CACHED`]), or they list no files yet ([`NO_FILES_YET`]). The visit stages none of
+    /// them again and notes no search as one that found nothing ([`note_searched`]); the next pass
+    /// tries both again.
+    faulted: std::sync::Mutex<std::collections::HashSet<String>>,
     /// The cached file lists were read once in this pass, so [`may_stage`] does not read them again.
     infos_readable: std::sync::atomic::AtomicBool,
     /// The show being visited, with the translations in force its searches and readings go by
@@ -168,6 +174,7 @@ impl<'a> UpgradePass<'a> {
             nothing_replaces: std::sync::Mutex::new(std::collections::HashSet::new()),
             unanswered: std::sync::Mutex::new(std::collections::HashSet::new()),
             counts_unanswered: false,
+            faulted: std::sync::Mutex::new(std::collections::HashSet::new()),
             infos_readable: std::sync::atomic::AtomicBool::new(false),
             show_numberings: std::sync::Mutex::new(None),
             show_readings: std::sync::Mutex::new(None),
@@ -199,6 +206,26 @@ impl<'a> UpgradePass<'a> {
     fn count_swap(&self) {
         self.swaps
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// [`UpgradePass::faulted`], for a moment's read or write.
+    fn faults(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<String>> {
+        self.faulted.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Note that a passing fault kept the release `hash` from being judged.
+    fn note_fault(&self, hash: &str) {
+        self.faults().insert(hash.to_ascii_lowercase());
+    }
+
+    /// Whether one did in the visit of this title.
+    fn faulted_here(&self, hash: &str) -> bool {
+        self.faults().contains(&hash.to_ascii_lowercase())
+    }
+
+    /// Whether one kept any release from being judged in the visit of this title.
+    fn any_faulted(&self) -> bool {
+        !self.faults().is_empty()
     }
 
     /// Note that nothing was found that could take the place of the file `path` of the torrent
@@ -686,6 +713,7 @@ where
             rec,
             languages,
         } = title;
+        app.faults().clear();
         // Skip a title a player is reading, BEFORE stamping the cursor (and before scraping): its
         // swap would only defer, and stamping `upgrade_checked` for it would push it to the back of
         // the queue. The pass carries on with the next title. Only this title's copies count, so a
@@ -1104,9 +1132,10 @@ fn stays_unchecked(standing: Standing, quality: &QualitySummary) -> bool {
 /// next one waits ([`due_a_search`]). It is noted on the file's reading, and in memory for a file
 /// that has none ([`SEARCHED_UNREAD`]). Called only for a search that ran to its end: one that was
 /// deferred is made again on the next pass. While nothing says which file it is (`path` is empty)
-/// nothing is noted.
-async fn note_searched(app: &AppState, hash: &str, path: &str) {
-    if path.is_empty() {
+/// nothing is noted, nor in a visit in which a fault at the debrid service kept a release from being
+/// judged ([`UpgradePass::faulted`]), since that may be the one that would have done.
+async fn note_searched(app: &UpgradePass<'_>, hash: &str, path: &str) {
+    if path.is_empty() || app.any_faulted() {
         return;
     }
     let noted = match app.store.try_languages_of(hash).await {
@@ -4682,7 +4711,14 @@ async fn try_upgrade_movie(
                 right_copies.iter().map(&quality_of).collect();
             let set_none = points::set_no_bar(&app.config.acquisition.prefs, &qualities);
             if set_none.contains(&true) {
-                let serves = serves_the_film(app, tmdb_id, &film_copies).await;
+                // A copy with the wrong sound, or one turned away, loses the film to another at the
+                // next repoint, and which one that is cannot be told here.
+                let serves = serves_the_film(app, tmdb_id, &film_copies)
+                    .await
+                    .filter(|hash| {
+                        let copy = film_copies.iter().find(|h| h.eq_ignore_ascii_case(hash));
+                        copy.is_some_and(|h| !refused(h) && !wrong_sound(h))
+                    });
                 let mut set_none = set_none.into_iter();
                 right_copies.into_iter().partition(|hash| {
                     let sets_none = set_none.next() == Some(true);
@@ -5302,6 +5338,17 @@ async fn add_staging_candidate(
                     "add of {} failed: {e}",
                     short_hash(hash)
                 )));
+            }
+            // The account move takes a 402 for a refusal of the release too. Here it is taken for
+            // one about the account (ruling 57 of the points plan).
+            let about_the_account = e.status() == Some(reqwest::StatusCode::PAYMENT_REQUIRED);
+            if !about_the_account && crate::provider::refused_for_the_release(e.status()) {
+                debug!(
+                    "upgrade: the debrid service refused the add of {} ({:?})",
+                    short_hash(hash),
+                    e.status()
+                );
+                return Err(UpgradeSkip::NoChange(ADD_REFUSED.into()));
             }
             return Err(UpgradeSkip::Deferred(format!("add failed: {e}")));
         }
@@ -5965,10 +6012,13 @@ fn was_of_no_use(app: &AppState, kind: MediaKind, tmdb_id: u64, hash: &str, what
 }
 
 /// Whether the pass stages the release `hash` for nothing of the title `kind` `tmdb_id` for now: its
-/// check never answers ([`never_answers`]), or it was of no use lately ([`was_of_no_use`]). Asked
-/// by [`rank_changes`] for films and episodes, and by each site that stages a pack.
-fn passed_over_for_now(app: &AppState, kind: MediaKind, tmdb_id: u64, hash: &str) -> bool {
-    never_answers(app, kind, tmdb_id, hash) || was_of_no_use(app, kind, tmdb_id, hash, NoUse::Title)
+/// check never answers ([`never_answers`]), it was of no use lately ([`was_of_no_use`]), or a fault
+/// kept it from being judged earlier in this visit ([`UpgradePass::faulted`]). Asked by
+/// [`rank_changes`] for films and episodes, and by each site that stages a pack.
+fn passed_over_for_now(app: &UpgradePass<'_>, kind: MediaKind, tmdb_id: u64, hash: &str) -> bool {
+    never_answers(app, kind, tmdb_id, hash)
+        || was_of_no_use(app, kind, tmdb_id, hash, NoUse::Title)
+        || app.faulted_here(hash)
 }
 
 /// Whether the release `hash` turned out within the last week to be no single of the show `tmdb_id`,
@@ -5987,18 +6037,34 @@ fn note_of_no_use(app: &UpgradePass<'_>, kind: MediaKind, tmdb_id: u64, hash: &s
     }
 }
 
-/// [`stage_and_await_cached`] for a release the pass stages for the title `kind` `tmdb_id`: one that
-/// is not ready, or has no file for the film, is noted ([`note_of_no_use`]).
+/// [`stage_and_await_cached`] for a release the pass stages for the title `kind` `tmdb_id`: one whose
+/// add was refused, that is not ready or that has no file for the film is noted
+/// ([`note_of_no_use`]). One a passing fault kept from being judged, one that lists no files among
+/// them, is noted for the visit alone ([`UpgradePass::faulted`]).
 async fn stage_for_the_pass(
     app: &UpgradePass<'_>,
     (kind, tmdb_id): (MediaKind, u64),
     hash: &str,
     selection: FileSelection<'_>,
 ) -> Result<StagedTorrent, UpgradeSkip> {
-    let staged = stage_and_await_cached(app, hash, selection).await;
-    let of_no_use = |why: &String| why == NOT_CACHED || why == NO_VIDEO_FILE;
-    if matches!(&staged, Err(UpgradeSkip::NoChange(why)) if of_no_use(why)) {
-        note_of_no_use(app, kind, tmdb_id, hash, NoUse::Title);
+    let mut staged = stage_and_await_cached(app, hash, selection).await;
+    if let Ok(StagedTorrent {
+        torrent_id, fresh, ..
+    }) = &staged
+    {
+        if fresh.files.is_empty() {
+            discard_staged(app, hash, torrent_id).await;
+            staged = Err(UpgradeSkip::NoChange(NO_FILES_YET.into()));
+        }
+    }
+    if let Err(UpgradeSkip::NoChange(why)) = &staged {
+        match why.as_str() {
+            NOT_CACHED | NO_VIDEO_FILE | ADD_REFUSED => {
+                note_of_no_use(app, kind, tmdb_id, hash, NoUse::Title);
+            }
+            NOT_KNOWN_CACHED | NO_FILES_YET => app.note_fault(hash),
+            _ => {}
+        }
     }
     staged
 }
@@ -6056,9 +6122,18 @@ enum FileSelection<'a> {
 /// Why [`stage_and_await_cached`] turned down a candidate the debrid service does not hold ready.
 const NOT_CACHED: &str = "candidate not cached";
 
-/// The same when no lookup after the add was answered. It is treated as one that is not ready, but
-/// says nothing of the release, so it is not remembered ([`OF_NO_USE`]).
+/// The same when that cannot be told: no lookup after the add was answered, or its files could not
+/// be selected, or the last lookup says it is still being looked up. It is treated as one that is
+/// not ready, but it says nothing of the release ([`UpgradePass::faulted`]).
 const NOT_KNOWN_CACHED: &str = "candidate not known to be cached";
+
+/// Why a candidate that lists no files at all is turned down. The debrid service can answer so for
+/// a moment after an add, so it says nothing of the release either ([`UpgradePass::faulted`]).
+const NO_FILES_YET: &str = "candidate lists no files yet";
+
+/// Why [`add_staging_candidate`] turned down a candidate whose add the debrid service refused for
+/// the release itself (ruling 57 of the points plan).
+const ADD_REFUSED: &str = "the debrid service refused the release";
 
 /// Why [`stage_and_await_cached`] turned down a candidate with no file for the film.
 const NO_VIDEO_FILE: &str = "no video file";
@@ -6163,6 +6238,10 @@ async fn stage_and_await_cached(
             };
             match film {
                 Some(file) => (vec![file.id], Some(file.path.clone())),
+                None if info.files.is_empty() => {
+                    discard_staged(app, hash, &added.id).await;
+                    return Err(UpgradeSkip::NoChange(NO_FILES_YET.into()));
+                }
                 None => {
                     discard_staged(app, hash, &added.id).await;
                     // A corrected release of several films with no file for this one is
@@ -6190,6 +6269,7 @@ async fn stage_and_await_cached(
     };
     // A select_files error is caught by the `downloaded` gate below, but it is logged so a real
     // provider failure isn't invisible.
+    let mut selected = true;
     if !ids.is_empty() {
         if let Err(e) = app
             .provider
@@ -6202,6 +6282,7 @@ async fn stage_and_await_cached(
             )
             .await
         {
+            selected = false;
             warn!(
                 "upgrade: select_files for staged candidate {} failed: {}",
                 short_hash(hash),
@@ -6210,9 +6291,15 @@ async fn stage_and_await_cached(
         }
     }
     let polled = await_downloaded(app.provider.as_ref(), &added.id).await;
-    let turned_down = match polled {
-        Some(_) => NOT_CACHED,
-        None => NOT_KNOWN_CACHED,
+    let looked_up = |info: &crate::rd_client::TorrentInfo| {
+        !matches!(
+            info.status.as_str(),
+            "waiting_files_selection" | "magnet_conversion"
+        )
+    };
+    let turned_down = match &polled {
+        Some(info) if selected && looked_up(info) => NOT_CACHED,
+        _ => NOT_KNOWN_CACHED,
     };
     let fresh = polled.unwrap_or(info);
     if fresh.status != "downloaded" {
@@ -15684,6 +15771,29 @@ mod tests {
         pack: Vec<PackFile>,
         /// Whether the debrid service holds it ready, as the search says of every offer.
         ready: bool,
+        /// What goes wrong at the debrid service when it is staged.
+        fault: Option<Fault>,
+    }
+
+    /// What can go wrong at the debrid service when a release is staged.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Fault {
+        /// The add is answered with this HTTP status.
+        Refused(u16),
+        /// The files cannot be selected, so the release goes on waiting for that.
+        SelectionFails,
+        /// It is still being looked up and lists no files.
+        NoFilesYet,
+        /// It counts as ready and lists no files.
+        ReadyWithNoFiles,
+    }
+
+    /// `offer`, which `fault` befalls when it is staged.
+    fn faulty(offer: Offer, fault: Fault) -> Offer {
+        Offer {
+            fault: Some(fault),
+            ..offer
+        }
     }
 
     /// `offer`, which the debrid service does not hold ready after all.
@@ -15717,6 +15827,7 @@ mod tests {
             tracks: Some(read.tracks),
             pack: Vec::new(),
             ready: true,
+            fault: None,
         }
     }
 
@@ -15743,6 +15854,7 @@ mod tests {
                 })
                 .collect(),
             ready: true,
+            fault: None,
         }
     }
 
@@ -15871,11 +15983,14 @@ mod tests {
             let mut placed = std::collections::HashMap::new();
             let mut sounds = std::collections::HashMap::new();
             let mut found = Vec::new();
-            let mut unready = Vec::new();
+            let (mut unready, mut faults) = (Vec::new(), Vec::new());
             for offer in offers {
                 let hash = offer.candidate.info_hash.clone();
                 if !offer.ready {
                     unready.push(hash.clone());
+                }
+                if let Some(fault) = offer.fault {
+                    faults.push((hash.clone(), fault));
                 }
                 if !offer.pack.is_empty() {
                     let mut files = Vec::new();
@@ -15931,6 +16046,25 @@ mod tests {
             for hash in unready {
                 infos.get_mut(&hash).unwrap().status = "downloading".into();
             }
+            let mut refused = std::collections::HashMap::new();
+            let mut fail_select_ids = std::collections::HashSet::new();
+            for (hash, fault) in faults {
+                let info = infos.get_mut(&hash).unwrap();
+                match fault {
+                    Fault::Refused(status) => {
+                        refused.insert(hash, status);
+                    }
+                    Fault::SelectionFails => {
+                        info.status = "waiting_files_selection".into();
+                        fail_select_ids.insert(hash);
+                    }
+                    Fault::NoFilesYet => {
+                        info.status = "magnet_conversion".into();
+                        info.files.clear();
+                    }
+                    Fault::ReadyWithNoFiles => info.files.clear(),
+                }
+            }
             let added = Arc::new(std::sync::Mutex::new(Vec::new()));
             let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
             let listings = Arc::new(AtomicUsize::new(0));
@@ -15943,6 +16077,8 @@ mod tests {
                 added: added.clone(),
                 deleted: deleted.clone(),
                 get_torrents_calls: listings.clone(),
+                add_magnet_status: refused,
+                fail_select_ids,
                 ..Default::default()
             };
             let offers = Arc::new(Offers {
@@ -16307,6 +16443,7 @@ mod tests {
             tracks: None,
             pack: vec![("S.S01E01.720p.mkv".into(), E1, Some(english().tracks))],
             ready: true,
+            fault: None,
         };
         let held = QualitySummary {
             source_tier: 6_000,
@@ -16351,6 +16488,7 @@ mod tests {
                 tracks: None,
                 pack: vec![("S.S01E01.720p.mkv".into(), E1, Some(english().tracks))],
                 ready: true,
+                fault: None,
             };
             let copies = vec![Shelf::episodes(&[(E1, q1080_web(), english())])];
             let shelf = Shelf::with_slots(copies, vec![new]).await;
@@ -17549,6 +17687,160 @@ mod tests {
                         assert_eq!(shelf.holds().await, ["ha", "hb"], "{case}");
                         assert_eq!(shelf.serves(slot.clone()).await, served, "{case}");
                     }
+                }
+            }
+        }
+    }
+
+    /// Finding G2 of the re-review of Task 6: the film's slot names a copy with the wrong sound, or
+    /// one just turned away, and the scan has not moved it yet. It cannot be told which copy will
+    /// serve then, so the Remux beside it sets the bar and nothing is staged. After the scan the
+    /// Remux plays, and the next days change nothing.
+    #[tokio::test]
+    async fn while_the_slot_names_a_copy_about_to_lose_it_every_other_copy_sets_the_bar() {
+        let film = |path: &str, quality| {
+            let file = film_file_of(path, SET_FILM, quality);
+            crate::torrents::fixtures::added_directly(vec![the_film(SET_FILM)], vec![file])
+        };
+        for refused in [true, false] {
+            for (path, quality, reads) in [
+                ("M.2020.avi", unverified(q1080_remux()), vec![]),
+                (OLD_FILM, q1080_remux(), vec![reading(&["eng"], &[])]),
+            ] {
+                let case = format!("{path}, turned away: {refused}");
+                let sound = if refused { english() } else { russian() };
+                let copies = vec![
+                    ("hslot", film(OLD_FILM, q1080_web()), vec![sound]),
+                    ("ha", film(path, quality), reads),
+                    ("hb", film(OLD_FILM, q1080_hdtv()), vec![english()]),
+                ];
+                let new = vec![offer(FILM_WANTED, "hnew", "1080p.WEB-DL", english())];
+                let shelf = Shelf::with_slots(copies, new).await;
+                if refused {
+                    let everything = crate::turned_away::Scope::Everything;
+                    turn_away(&shelf.app.store, "hslot", everything).await;
+                }
+                shelf.pass().await;
+                assert!(shelf.added().is_empty(), "{case}: {:?}", shelf.added());
+                let held = shelf.holds().await;
+                assert_eq!(held, ["ha", "hb", "hslot"], "{case}");
+                // The scan gives the slot to the Remux, or deletes the dub with its slot, and the
+                // Remux is then the copy shown without one.
+                shelf.scan().await;
+                let serves = shelf.serves(movie_slot(SET_FILM)).await;
+                assert!(["ha", "nothing"].contains(&serves.as_str()), "{case}");
+                shelf.day().await;
+                assert!(shelf.added().is_empty(), "{case}: {:?}", shelf.added());
+                let after = shelf.serves(movie_slot(SET_FILM)).await;
+                assert_eq!(after, serves, "{case}");
+            }
+        }
+    }
+
+    /// Finding G1 of the re-review of Task 6: a fault that passes at the debrid service says nothing
+    /// of a release or of a search. The release is staged again on the next pass, and the file it
+    /// was for is searched for again: for a film, an episode alone and one of a pack, and for a pack
+    /// in place of a pack. Within one visit it is staged once.
+    #[tokio::test(start_paused = true)]
+    async fn a_fault_that_passes_costs_neither_a_release_nor_a_search_its_week() {
+        for fault in [
+            Fault::SelectionFails,
+            Fault::NoFilesYet,
+            Fault::ReadyWithNoFiles,
+        ] {
+            let offers = |wanted| {
+                let new = offer(wanted, "hnew", "1080p.WEB-DL", english());
+                vec![faulty(new, fault)]
+            };
+            let mut shelves = held_as_each(q1080_bluray(), english(), offers).await;
+            let bluray = |ep: (u32, u32)| (ep, q1080_bluray(), english());
+            let pack = pack_offer("hpack", "1080p.WEB-DL", &in_english_pack(&[E1, E2]));
+            let held = vec![Shelf::episodes(&[bluray(E1), bluray(E2)])];
+            let whole = Shelf::with_slots(held, vec![faulty(pack, fault)]).await;
+            shelves.push((whole, slot_of(E1)));
+            // The same release is found for each of two episodes.
+            let held = vec![Shelf::episodes(&[bluray(E1), bluray(E2)])];
+            let mut twice = offers(episode_wanted(E1));
+            twice.extend(offers(episode_wanted(E2)));
+            let twice = Shelf::with_slots(held, twice).await;
+            shelves.push((twice, slot_of(E1)));
+            for (n, (shelf, slot)) in shelves.into_iter().enumerate() {
+                rule_out(&shelf, |p| p.bluray.never = true).await;
+                let path = if slot == movie_slot(SET_FILM) {
+                    OLD_FILM.to_string()
+                } else {
+                    Shelf::old_path(E1)
+                };
+                for pass in 1..=3 {
+                    shelf.pass().await;
+                    let case = format!("{fault:?}, shelf {n} ({slot}), pass {pass}");
+                    assert_eq!(shelf.added().len(), pass, "{case}: {:?}", shelf.added());
+                    assert_eq!(shelf.searched(&path).await, None, "{case}");
+                }
+            }
+        }
+    }
+
+    /// Ruling 57 of the points plan: a release whose add the debrid service refuses for the release
+    /// is remembered for the title for a week, and the next one is tried. Each of 61 films has such
+    /// a release, and a film behind them a good one; the first has a lesser good one as well.
+    #[tokio::test]
+    async fn a_release_whose_add_is_refused_is_passed_over_for_a_week() {
+        const GOOD: u64 = 500;
+        let mut copies = Vec::new();
+        let mut offers = vec![
+            offer((GOOD, None), "hgood", "1080p.WEB-DL", english()),
+            offer((1, None), "hnext", "1080p.WEB-DL", english()),
+        ];
+        for id in 1..=61 {
+            let held = film_copy_at(&format!("h{id:02}"), id, q720_web(), english());
+            copies.push(held);
+            let bad = offer((id, None), &format!("hbad{id}"), "1080p.BluRay", english());
+            offers.push(faulty(bad, Fault::Refused(451)));
+        }
+        copies.push(film_copy_at("hfilm", GOOD, q720_web(), english()));
+        let shelf = Shelf::with_slots(by_name(&copies), offers).await;
+        checked_in_order(&shelf, 1..=61).await;
+        checked_in_order(&shelf, GOOD..=GOOD).await;
+        for _ in 1..=3 {
+            shelf.pass().await;
+        }
+        let mut added = shelf.added();
+        added.sort();
+        assert_eq!(added.len(), 63, "{added:?}");
+        added.dedup();
+        assert_eq!(added.len(), 63, "each once");
+        assert_eq!(shelf.serves(movie_slot(1)).await, "hnext");
+        assert_eq!(shelf.serves(movie_slot(GOOD)).await, "hgood");
+        days_pass_in_memory(&shelf.app, 7);
+        shelf.pass().await;
+        assert!(shelf.added().len() > 63, "a week later");
+    }
+
+    /// Ruling 57, the other side: an answer about the account or the rate, trouble of the service's
+    /// own and no answer say nothing of the release. The title waits, no lesser release is tried and
+    /// the next pass stages the release again.
+    #[tokio::test]
+    async fn an_add_that_fails_for_no_fault_of_the_release_is_not_remembered() {
+        for status in [401, 402, 403, 408, 429, 500, 503] {
+            for wanted in [FILM_WANTED, episode_wanted(E1)] {
+                let offers = vec![
+                    faulty(
+                        offer(wanted, "hbad", "1080p.BluRay", english()),
+                        Fault::Refused(status),
+                    ),
+                    offer(wanted, "hnext", "1080p.WEB-DL", english()),
+                ];
+                let shelf = match wanted.1 {
+                    None => Shelf::film(q720_web(), english(), offers).await,
+                    Some(ep) => {
+                        let held = vec![Shelf::episodes(&[(ep, q720_web(), english())])];
+                        Shelf::with_slots(held, offers).await
+                    }
+                };
+                for pass in 1..=2 {
+                    shelf.pass().await;
+                    assert_eq!(shelf.added(), vec!["hbad"; pass], "{status}, {wanted:?}");
                 }
             }
         }

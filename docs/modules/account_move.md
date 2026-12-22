@@ -149,7 +149,7 @@ For each waiting release, against what the library holds (rules 32 to 34, `a_run
   A torrent with no copy to check, such as a season pack whose files all sit beside the show, is brought over unchecked: once the new account holds all of it, `observe` marks it `Verified` with the quality of its copy unchecked (`a_torrent_with_no_copy_to_check_is_brought_over_unchecked`).
   A pack whose files are unread is checked by the first episode its record knows it holds, else by the first its listing names, and is unchecked only when the listing names none (`acquire::observe_checks_a_moved_unread_pack_by_its_first_episode`).
   As after any fetch, a title that was on a list when the run read the lists and whose last entry left while the add ran starts leaving; a title that waits for the designated user, or that only came along, starts none.
-  An add the account refuses for the release, a 4xx other than 401, 403, 408 and 429 (`ConnectionFailure::Refused`), gives the release up at once, and it is not asked for again (rule 33).
+  An add the account refuses for the release, a 4xx other than 401, 403, 408 and 429 (`provider::refused_for_the_release`), gives the release up at once, and it is not asked for again (rule 33).
   An add that fails with no refusal (a 5xx, a 408, no answer) leaves the release waiting, counts against the run's limit and counts one failed add, as a 401 or a 403 counted against the release does (below); the release's `MAX_FAILED_ADDS`th (3) failed add gives it up (`only_a_refusal_gives_a_release_up_at_once_and_three_failed_adds_give_it_up`).
   An add the provider reports busy or throttled ends the run with the release still waiting.
 

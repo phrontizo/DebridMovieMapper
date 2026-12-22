@@ -968,10 +968,7 @@ async fn handle(app: &AppState, item: &MoveItem, reads: &RunReads, may_ask: bool
             );
             Handled::AuthRefused(status)
         }
-        Added::Failed { status, .. }
-            if crate::error::ConnectionFailure::of_status(status)
-                == crate::error::ConnectionFailure::Refused =>
-        {
+        Added::Failed { status, .. } if crate::provider::refused_for_the_release(status) => {
             info!(
                 "move: the new account refused {} (tmdb {}); given up",
                 short_hash(&hash),
