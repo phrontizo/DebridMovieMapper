@@ -349,6 +349,8 @@ pub struct MockProvider {
     /// Torrent ids whose `get_torrent_info` returns a `reqwest::Error` (a transient failure), so a
     /// test can drive `stage_and_verify`'s `Deferred` classification for one specific staged candidate.
     pub fail_info_ids: std::collections::HashSet<String>,
+    /// Torrent ids whose `get_torrent_info` answers an error with this HTTP status.
+    pub info_status: std::collections::HashMap<String, u16>,
     /// When `Some(n)`, the first `n` `get_torrent_info` calls are answered and every later one
     /// fails (as with `fail_info_ids`), so a test can take the provider down after an add's lookup.
     pub fail_info_after: Option<usize>,
@@ -435,6 +437,10 @@ impl DebridProvider for MockProvider {
                 .send()
                 .await
                 .map(|_| TorrentInfo::default());
+        }
+        if let Some(&status) = self.info_status.get(id) {
+            let status = reqwest::StatusCode::from_u16(status).expect("a status code");
+            return Err(synthetic_status_error(status, b"lookup refused"));
         }
         if let Some(ti) = self.torrent_info_by_id.get(id) {
             return Ok(ti.clone());

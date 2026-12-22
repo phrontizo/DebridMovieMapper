@@ -2812,9 +2812,12 @@ mod tests {
             &kept,
             &app.store.all_selection().await,
             &files,
-            &crate::tasks::test_support::default_config()
-                .acquisition
-                .prefs,
+            (
+                &crate::tasks::test_support::default_config()
+                    .acquisition
+                    .prefs,
+                crate::selection::fixtures::OFF,
+            ),
             &crate::corrections::AllCorrections::default(),
             crate::selection::DecidedTables::default().decided(),
         );

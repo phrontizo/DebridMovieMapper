@@ -895,6 +895,12 @@ pub const SETTLE_SECS: u64 = 86_400;
 /// How long after a search that found no replacement the next one waits (rule 30).
 pub const SEARCH_AGAIN_SECS: u64 = 7 * 86_400;
 
+/// Whether what an upgrade noted at `at`, of a search or of a release that was of no use, still
+/// holds at `now`: for [`SEARCH_AGAIN_SECS`].
+pub(crate) fn within_the_week(at: u64, now: u64) -> bool {
+    now < at.saturating_add(SEARCH_AGAIN_SECS)
+}
+
 /// How long after a torrent's newest reading its files with the wrong sound wait for the reading
 /// job to read the rest of it ([`Judged::still_being_read`]).
 pub const HALF_READ_WAIT_SECS: u64 = 86_400;

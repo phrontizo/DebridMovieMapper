@@ -13,7 +13,10 @@ A title that is in the library only because it came along inside torrents DMM fe
 Both tests are `left_alone_for_the_lists`, which a copy's page asks too, so that it promises no replacement for a file of such a title (ruling AD of the unread-files plan).
 Once a list holds it, it is visited like any other title.
 The Settings page asks `RuledOutCopies::may_replace` which copies of a kind an admin rules out the pass may replace (ruling 66 of the points plan, `ui.md`).
-It answers with the pass's own questions: these two tests, a film or an episode an admin keeps a file of, and a copy above `MAX_RESOLUTION` unless downgrades are on or it is a stopgap (`is_stopgap`).
+It answers with the pass's own questions: these two tests, whether the slot may be served by the copy, a film or an episode an admin keeps a file of, and a copy above `MAX_RESOLUTION` unless downgrades are on or it is a stopgap (`is_stopgap`).
+A slot may be served by a copy when it names that copy, names none in the account, or does not exist (`may_serve_the_slot`, which the visiting order and `pack_episodes` ask too).
+So a file of a pack whose episode is played from another copy is promised nothing (`a_ruled_out_file_whose_slot_another_copy_holds_is_promised_no_replacement`).
+The page hands over the slots as the scan's repoint will leave them.
 It leaves out a set DMM could not split too, which stays in the account whatever is swapped in beside it.
 The pass reads the torrent records (`Store::try_all_torrents`) and the lists (`Store::list_snapshot`) after the quality backfill and the provider listing, and when either cannot be read it ends there: it searches for nothing, stages nothing and leaves every cursor as it was, since any title might be leaving or might only have come along.
 A title whose release a move to another debrid account still asks the new account for (`account_move::waiting_titles`) is left out the same way, as the reconcile run and the episode monitor leave it out: upgrading the copies that have arrived would make the ones still to come redundant, at the cost of extra adds and deletes (`a_title_whose_release_waits_in_a_move_is_not_visited`).
@@ -168,6 +171,10 @@ The copy that serves the film always sets the bar, whatever it counts as (`serve
 So a film that plays an AVI Remux beside a checked 1080p WEB copy is not moved to a BluRay release (`the_copy_that_serves_a_film_sets_the_bar_though_nothing_checked_it`).
 When it cannot be told which copy is shown, each of them sets the bar.
 That is so too while the copy that serves has the wrong sound or was turned away, since the next repoint takes the film from it (`while_the_slot_names_a_copy_about_to_lose_it_every_other_copy_sets_the_bar`).
+A dub sets no bar either, unless it is the copy that serves the film (`dubs_among`, ruling 78 of the points plan, `a_dub_that_can_never_serve_sets_no_bar_for_a_film`).
+A dub is a copy whose name gives only other languages and whose tracks do not state a wanted one, as the repoint and dedup ask it, and no slot ever moves onto one.
+It stays beside the new copy, sets no floor for a corrective downgrade, and keeps no release from being staged.
+A dub that still has to be read does set the bar, since its tracks may state a wanted language.
 Both swap paths, `apply_upgrade` (movie, per-episode, pack-served and over-ceiling pack correction) and full-season consolidation, prune through `prune_behind_staged`, which prunes the superseded copies only while the staged copy's record still stands (`staged_copy_stands`): if dedup removes the just-staged copy after its fresh-title skip (`UPGRADE_IDLE_SECS`) has run out, or the scan places its files without the title it was staged for, the old copy is kept and the swap defers (`the_swap_prunes_nothing_behind_a_staged_record_that_no_longer_stands`).
 A staged copy the scan placed as a set that holds the title still stands.
 
@@ -252,7 +259,11 @@ When the turned-away releases, the marks, the pick requests, the files an admin 
 **The languages of a replaced copy** can keep it too (rules 14 to 18 and 34 of `docs/superpowers/specs/2026-12-21-checking-unread-files-design.md`).
 A torrent with a file an admin keeps is never pruned (`a_swap_never_deletes_the_torrent_of_a_kept_file`).
 A replaced torrent also stays when it holds a copy of the swapped title whose place no copy left may take (`tasks::irreplaceable_torrents`).
-The new copy may when `languages::may_replace` lets it, since the visit has compared their quality (`a_swap_deletes_only_a_copy_the_new_one_may_replace`).
+For a film or an episode whose slot the new copy takes, the new copy may when `languages::may_replace` lets it, since the visit has compared their quality (`a_swap_deletes_only_a_copy_the_new_one_may_replace`).
+The same goes for a file above `MAX_RESOLUTION` while downgrades are on.
+A pack replaced whole can also hold a file of an episode whose slot names another copy, and no visit has compared that file with anything.
+There the new copy counts as any other copy left (below), so the old pack stays while that file still has to be read, or is better than the copies left (ruling 76 of the points plan, `a_replaced_pack_stays_for_its_better_file_of_an_episode_another_copy_serves`).
+The pack then serves nothing, and the next scan moves the episode's slot onto the better file once it was read, or dedup deletes the pack.
 Any other copy that can serve must also serve the film or the episode at least as well, as dedup compares the two (`a_swap_deletes_a_copy_another_copy_left_serves_as_well`), so a 480p copy that happens to be there costs no checked 720p one (`a_worse_copy_left_lets_a_swap_delete_no_copy`).
 Copies turned away for the film or the episode and the copies of open picks do not count.
 A file of the new copy that is still unread costs no checked copy (`a_swap_onto_an_unread_pack_deletes_no_checked_one`).
@@ -307,7 +318,9 @@ A copy above `MAX_RESOLUTION` that is of such a kind stays under `ALLOW_RESOLUTI
 Such a swap may also give up the source of a file that is unchecked only for its languages, which an ordinary upgrade keeps (`keeps_the_tier`).
 An episode of a ruled-out kind is not searched for while the scan's repoint would give its slot to another copy the library holds, as one with the wrong sound is not (`a_ruled_out_episode_another_copy_holds_is_not_searched_for`).
 In a pack each ruled-out file has a search of its own, whatever the sample finds (`each_ruled_out_file_of_a_pack_is_searched_for_when_the_first_finds_nothing`).
-A file of a pack whose episode has no slot counts as served by the pack when it is of a ruled-out kind and no other copy holds the episode, so a pack added by hand is opened for it and for nothing its points say (rule 25, `a_ruled_out_episode_of_a_hand_added_pack_is_replaced`, `more_points_do_not_open_such_a_pack`).
+A file of a pack added by hand whose episode has no slot counts as served by the pack when it is of a ruled-out kind and no other copy holds the episode, so such a pack is opened for it and for nothing its points say (rule 25, `a_ruled_out_episode_of_a_hand_added_pack_is_replaced`, `more_points_do_not_open_such_a_pack`).
+In a pack DMM fetched, every file whose episode has no slot and no other copy counts as served (ruling 77 of the points plan).
+The slot can have named a single that dedup deleted because the pack's file was better, and the slot went with it (`an_episode_of_a_fetched_pack_whose_slot_went_with_a_single_is_upgraded`).
 At its end a pass says once how many ruled-out copies it found nothing for, among the titles it visited (`log_never`, `a_pass_says_how_many_ruled_out_copies_have_nothing_to_replace_them`).
 
 **A release whose check never answers is passed over** (ruling AL of the unread-files plan).
@@ -315,6 +328,7 @@ A check that gives no answer ends a film's visit, and an episode's search, so th
 `turn_down` counts it for the title, once a pass, in `UNANSWERED`; from the third pass on, the film path, the episode searches, rule 26, pack correction and consolidation skip it for the title for a week, and try the releases below it (`a_release_whose_check_never_answers_is_passed_over_from_the_fourth_pass`).
 A week after the third pass it is tried again and its count starts from nothing, and passes a week or more apart do not add up (ruling 62 of the points plan, `a_release_that_gave_no_answer_is_tried_again_after_a_week`, `passes_with_no_answer_a_week_apart_do_not_add_up`).
 A passing fault (below) and an add the debrid service answers with a 408 or a 5xx, which is how TorBox's `success: false` arrives, count in the same way, since a release that never gets past one would use up an add of every pass (ruling 61 of the points plan, `a_release_that_never_gets_past_a_fault_starves_no_title`).
+So does the first lookup after the add when it is answered with a 404 through every retry, a 408 or a 5xx (`LOOKUP_FAILED_THERE`).
 A 401, a 402, a 403, a 429 and an add that never reached the service count nothing (`an_add_that_fails_for_the_account_or_unsent_is_never_counted`).
 The count is the title's alone, and a check that gives an answer ends it (`note_answered`, `the_count_of_faults_is_the_title_s_and_ends_with_an_answer`).
 A pick and a fetch neither count nor ask.
@@ -353,6 +367,7 @@ When one does not, the episodes go one at a time (`a_pack_with_one_better_file_g
 Phase (2) asks this with what its search for the sample found, so it costs no search of its own.
 It asks only when the swap could delete the pack (`may_replace_whole`) and every file the pack serves was read, is kept by nobody and is due a search.
 An episode whose slot names another copy in the account does not hold the pack back and keeps its slot (`serves_the_rest_elsewhere`, ruling 53 of the points plan, `a_pack_beside_a_better_single_is_replaced_whole`).
+The swap then deletes the old pack only when its own file of that episode is worth no more than a copy left ("The languages of a replaced copy", above).
 One the pack does not serve for any other reason does (`an_episode_left_out_for_another_reason_keeps_the_pack`).
 A pack on offer is judged against each episode's file (`ServedFile::goes_for_a_pack`) by its release before it is staged, then by its files' names, then by what its check read.
 It gives up no source for a file unchecked only for its languages (`a_pack_gives_up_no_source_for_a_pack_s_subtitles`).
@@ -385,6 +400,7 @@ Files the scan places on no episode are not read, nor in consolidation those of 
 A file with the wrong sound sets no bar for the pack (`season_owned_quality`, `consolidation_takes_no_bar_from_a_file_with_the_wrong_sound`).
 An episode an admin keeps a file of is left out: it sets no bar, keeps its slot, and no copy of it is replaced or pruned, though the copy holds no kept file itself (`consolidation_leaves_a_kept_episode_alone`, `consolidation_prunes_no_copy_of_a_kept_episode`).
 No pack is searched for a season whose every aired episode is kept, since it would take no slot (ruling AB, `consolidation_takes_no_pack_for_a_season_whose_every_episode_is_kept`).
+Nor is one while a file of an episode of the season that sets a bar still has to be read for its picture, since that episode would go into no pack (ruling 73 of the points plan, `no_pack_is_searched_for_while_a_file_of_the_season_is_to_be_read`).
 With the pack's files read, consolidation asks ruling V before the swap, as `apply_upgrade` does, and rolls back a pack dedup would delete again, remembers it and tries the next (`judge_the_swap`, `an_unread_pack_is_consolidated_and_dedup_then_leaves_it`).
 A pack remembered that way is not staged again (`a_consolidation_dedup_would_undo_is_not_staged_again`).
 A season split for its sound is not folded back into a pack that has the same wrong file (`a_pack_split_for_its_sound_is_not_folded_back`).
@@ -405,7 +421,8 @@ Each site asks `UpgradePass::may_add` right after `may_stage`, and once the 60 a
 **Nothing is staged that dedup would remove again** (ruling 29).
 Dedup ranks copies by what their files show, at `selection::served_quality`, and knows nothing of why the upgrade preferred the new one.
 So where rule 40 keeps the torrent a swap replaces and dedup ranks its copy at least as high as the new one's, dedup deletes the new copy once its fresh window is over, and the next pass stages the same release again.
-Two adoptions can do this: a corrective downgrade under `ALLOW_RESOLUTION_DOWNGRADE` whose copy above the ceiling sits in a torrent that stays, and a consolidation pack that ranks no higher than singles that all stay.
+Two adoptions can do this: the replacement of a stopgap whose torrent stays, and a consolidation pack that ranks no higher than singles that all stay.
+A corrective downgrade under `ALLOW_RESOLUTION_DOWNGRADE` whose copy above the ceiling sits in a torrent that stays is held back in the same way, though dedup would spare the new copy.
 Any other adoption is an `Upgrade`, which always ranks above the copy it replaces.
 Before the film pass, phase (1) and consolidation stage a candidate, they ask `kept_after_swap` which of the torrents the swap would replace rule 40 keeps (`prunable_after_swap` over the pass's listing, `UpgradePass::listing`), and what dedup weighs in them of each film or episode the swap replaces, read from their records then.
 A candidate is not staged when each of those films or episodes has a copy in a kept torrent that makes the candidate's redundant, as dedup asks it (`KeptAfterSwap::worth_staging`, `points::Weight::makes_redundant`), and that is logged at debug.
@@ -420,7 +437,10 @@ A visit knows the languages of a release only once it is staged, so `apply_upgra
 `undone_by_dedup` runs dedup's own planner on the library as the swap would leave it, with the new copy's files placed as the scan will place them (`LibraryNow`).
 When dedup would delete the new copy for one that stays, the release is rolled back and the next one is tried (`a_release_dedup_would_remove_again_is_dropped_before_the_swap_and_remembered`, `the_release_after_a_dropped_one_is_tried`).
 So a copy above the cap that states its language waits for a release that states one too, with downgrades on and as a stopgap.
-The engine remembers the dropped release for its title until DMM restarts or the points change (`AcquisitionEngine::upgrade_was_undone`) and does not blacklist it, since a title with no copy may take it.
+The planner is asked as if downgrades were off, and so is the question before staging.
+With them on, dedup spares the new copy beside one above the ceiling (`tasks.md`), but while that better copy has to stay, a lesser one is not worth its add, and the next release may be one that can replace it.
+The engine remembers the dropped release for its title for a week, or until DMM restarts or the points change (`AcquisitionEngine::upgrade_was_undone`), and does not blacklist it, since a title with no copy may take it.
+After the week it is tried again, since the copy it lost to may have gone (ruling 78 of the points plan, `a_release_dropped_for_dedup_is_tried_again_after_a_week`).
 A release that ranks higher than each copy that stays is adopted beside them, and the next visit adds nothing (`a_better_release_with_no_stated_language_is_adopted_beside_the_old_copy`).
 A release dropped because a language setting or the points changed while it was staged is not remembered (`no_copy_above_the_cap_is_replaced_in_the_day_after_a_language_setting_changed`, `no_copy_above_the_cap_is_replaced_in_the_day_after_the_points_changed`).
 While the cached file lists cannot be read the swap waits (`a_swap_waits_while_the_cached_file_lists_cannot_be_read`).
@@ -452,7 +472,7 @@ A split for less than the step comes from the rule for a ruled-out kind, whose p
 (4) drops such a pack and remembers it (`LESSER_PACKS`) on the first visit that judges it against singles still unread, so it comes back once after each restart, and once more after each split whose visit did not judge it so: consolidation was deferred, or the scan, which runs beside the pass, had placed every single (2) adopted before (4) read the copies.
 The pack is **pruned only on the repoint that leaves it serving no slot AND with every episode it provides held by another `Verified` owned record of the show whose torrent is still PRESENT** — the pack's slots and `other_owned_coverage` are read from the store as the prune is judged, inside `apply_upgrade` under the lock (`PackSwap::coverage`, so singles staged/pruned — or an overlapping pack pruned — earlier the same tick count, a copy dedup removed meanwhile does not, and a `Pending` copy, still reapable, does not either), and the decision itself (`PrunePlan::Pack` → `PackPrune::resolve`) is settled against the provider listing `apply_upgrade` fetches before its final read check: a `Verified`-but-absent (lapsed) record does not count (the VFS falls back to the pack for that record's stale-selection episode, so deleting the pack would lose the episode with nothing to bring it back — no file left to read for on-read repair), while a single adopted earlier the same tick counts as present even before the listing shows its add (`EpisodeTick::adopted`); otherwise the pack is kept.
 A pack that passes is then pruned only when `prunable_after_swap` lets it go, so one that also holds the only copies of another kept show's episodes stays (`a_pack_that_also_holds_another_kept_shows_episodes_stays_after_its_slots_move`).
-Only selection-served episodes are considered (a mirror pack with no managed selection is left alone, but for its files with the wrong sound, without the wanted subtitles or of a ruled-out kind, above; the selection pass gives a mirror pack's episodes slots when another present copy also holds them, `selection::plan_missing_episode_slots`, and from then on they count as served, so such a pack can be split and pruned like an engine one).
+Only selection-served episodes are considered, and those of a pack DMM fetched that have no slot and no other copy (a mirror pack with no managed selection is left alone, but for its files with the wrong sound, without the wanted subtitles or of a ruled-out kind, above; the selection pass gives a mirror pack's episodes slots when another present copy also holds them, `selection::plan_missing_episode_slots`, and from then on they count as served, so such a pack can be split and pruned like an engine one).
 Every phase reads the show's copies from the torrent records (`show_copies`, `TorrentRecord::copy_of`): a copy's `provides` is the episodes its torrent places a file on for this show, whatever else the torrent holds, so the other show of a torrent that holds two is left alone (`consolidation_counts_only_the_files_placed_on_this_show`).
 Each episode is judged as dedup judges it (`episode_quality`): at the file dedup serves it from (`tasks::episode_copy_files`, the largest file the copy places on it), at the quality that file is served at (`selection::served_quality`: the recorded quality lowered to what the file's name or folders tag).
 Phase (2) reads the pack this way too, at dedup's choice of file.

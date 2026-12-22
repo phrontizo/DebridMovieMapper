@@ -99,6 +99,9 @@ A `Weight` holds what the question needs of a copy: its rank, the points of its 
 `Weight::makes_redundant` answers whether one copy may cost another its place, for dedup, for the prune after a swap and for the test before a release is staged.
 It asks for a rank that is as high, and lets an unchecked copy cost a checked one only where a slot would leave the checked one for it.
 Dedup and the slot therefore never disagree about the better copy (ruling 37 of the points plan, `a_copy_makes_another_redundant_only_where_a_slot_would_leave_it`).
+Neither question looks at the highest resolution.
+While copies above it are to be replaced, the callers ask about it first (`selection::RepointRules::replaces`, `selection.md`, `tasks.md`).
+`Weight::may_correct` then says whether a slot may leave such a copy for one within the limit that ranks lower: when both files were read, and the lower one is of no ruled-out kind and checked, or neither is checked.
 
 ### Replacing a copy
 
@@ -129,6 +132,7 @@ A copy above it is never unknown.
 It is the one of the greatest rank within the highest resolution, the first of equal ones, and with none within it the one that is above it by most.
 It counts as not read while any of the copies does, since the swap would delete that one too (`one_unread_copy_of_a_film_holds_back_the_swap_that_would_delete_it`).
 `set_no_bar` says which copies of a film are left out before `bar` is asked, unless they are the one that serves: those that rank above the best checked copy but may not displace it (`a_copy_that_could_not_take_the_slot_from_a_checked_one_sets_no_bar`, `upgrade.md`).
+The film pass leaves out a dub too, which it tells by the names and the tracks.
 `best_within` is the best copy within the highest resolution that is of no ruled-out kind, and `drop_downgrades_below` drops the corrective downgrades that rank below it (`a_downgrade_goes_below_no_copy_the_points_put_above_it`).
 
 ### Packs

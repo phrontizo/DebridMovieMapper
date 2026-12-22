@@ -397,17 +397,39 @@ impl Library {
             &self.kept,
             &self.selection,
             &serving,
-            prefs,
+            (prefs, rules),
             &self.corrections,
             decided,
         );
         let mut redundant: HashSet<String> = planned.remove.into_iter().collect();
-        let needed = needed_torrents(records, &self.kept, &redundant, &serving, prefs, decided);
+        let needed = needed_torrents(
+            records,
+            &self.kept,
+            &redundant,
+            &serving,
+            (prefs, rules),
+            decided,
+        );
         redundant.retain(|hash| !needed.contains(hash));
         Planned {
             slots,
             redundant: redundant.into_iter().collect(),
         }
+    }
+
+    /// The hash each slot names once the scan has made the changes `planned`.
+    fn slots_after(&self, planned: &Planned) -> HashMap<String, String> {
+        (self.selection.iter())
+            .map(|(slot, entry)| (slot.clone(), entry.hash.clone()))
+            .chain((planned.slots.iter()).map(|(slot, hash, _)| (slot.clone(), hash.clone())))
+            .collect()
+    }
+
+    /// The torrents in the account, by lowercased hash.
+    fn present(&self) -> HashSet<String> {
+        (self.infos.iter())
+            .map(|info| info.hash.to_ascii_lowercase())
+            .collect()
     }
 
     /// What a person sees of `planned`: the slots of the titles that change copy, and the hashes of
@@ -554,6 +576,7 @@ fn affected(
             &library.once_read,
             new,
             library.allow_resolution_downgrade,
+            (library.slots_after(&once_read), library.present()),
         );
         for (hash, rec, file, quality) in &ruled_out {
             if !is_redundant(hash) && engine.may_replace(hash, rec, file, quality) {

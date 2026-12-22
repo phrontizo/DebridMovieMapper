@@ -426,8 +426,10 @@ pub struct AcquisitionEngine {
     /// each by its title and lowercased hash ([`Self::upgrade_was_undone`]). In memory, like
     /// `known_sets`, and not on the title's blacklist: nothing is wrong with the release, and a
     /// title with no copy left may take it. With each the points it was judged by, since a change
-    /// of them may change the answer.
-    undone_upgrades: std::sync::Mutex<HashMap<(TitleKey, String), Points>>,
+    /// of them may change the answer, and when that was: it holds for a week, as what the upgrade
+    /// pass remembers of other releases does (ruling 78 of the points plan). Older ones are dropped
+    /// at each note.
+    undone_upgrades: std::sync::Mutex<HashMap<(TitleKey, String), (Points, u64)>>,
     /// What the file of each release is that an upgrade dropped because it was not worth the swap,
     /// by the title and the release's lowercased hash ([`Self::found_to_be`]). In memory, like
     /// `known_sets`.
@@ -1142,21 +1144,31 @@ impl AcquisitionEngine {
             .insert((hash.to_ascii_lowercase(), tmdb_id));
     }
 
-    /// Whether an upgrade of `title` dropped the release `hash` before its swap, under the points
-    /// still in force, because dedup would have deleted it for a copy the swap leaves (ruling V of
-    /// the unread-files plan).
+    /// Whether an upgrade of `title` dropped the release `hash` before its swap, within the last week
+    /// and under the points still in force, because dedup would have deleted it for a copy the swap
+    /// leaves (ruling V of the unread-files plan).
     pub(crate) fn upgrade_was_undone(&self, title: &TitleKey, hash: &str) -> bool {
         let dropped = (title.clone(), hash.to_ascii_lowercase());
-        (self.undone().get(&dropped))
-            .is_some_and(|points| *points == self.config.get().acquisition.prefs.points)
+        (self.undone().get(&dropped)).is_some_and(|(points, at)| {
+            crate::languages::within_the_week(*at, now_secs())
+                && *points == self.config.get().acquisition.prefs.points
+        })
     }
 
     /// Note that an upgrade of `title` dropped the release `hash` so
     /// ([`Self::upgrade_was_undone`]).
     pub(crate) fn note_undone_upgrade(&self, title: &TitleKey, hash: &str) {
         let points = self.config.get().acquisition.prefs.points.clone();
-        self.undone()
-            .insert((title.clone(), hash.to_ascii_lowercase()), points);
+        let now = now_secs();
+        let mut undone = self.undone();
+        undone.retain(|_, (_, at)| crate::languages::within_the_week(*at, now));
+        undone.insert((title.clone(), hash.to_ascii_lowercase()), (points, now));
+    }
+
+    /// Test only: make every note of [`Self::note_undone_upgrade`] `secs` older.
+    #[cfg(test)]
+    pub(crate) fn age_undone_upgrades(&self, secs: u64) {
+        self.undone().values_mut().for_each(|(_, at)| *at -= secs);
     }
 
     /// What the file of the release `hash` is that would serve `title`, when an upgrade of the title
@@ -1234,7 +1246,7 @@ impl AcquisitionEngine {
     }
 
     /// The upgrades dropped so, for a moment's read or write.
-    fn undone(&self) -> std::sync::MutexGuard<'_, HashMap<(TitleKey, String), Points>> {
+    fn undone(&self) -> std::sync::MutexGuard<'_, HashMap<(TitleKey, String), (Points, u64)>> {
         self.undone_upgrades
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

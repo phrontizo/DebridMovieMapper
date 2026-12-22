@@ -39,6 +39,41 @@ pub struct RepointRules {
     pub allow_resolution_downgrade: bool,
 }
 
+impl RepointRules {
+    /// The rules of `config`.
+    pub(crate) fn of(config: &crate::config::Config) -> RepointRules {
+        RepointRules {
+            max_resolution: config.acquisition.prefs.max_resolution.height(),
+            allow_resolution_downgrade: config.allow_resolution_downgrade,
+        }
+    }
+
+    /// Whether a copy of quality `quality` is one the upgrade pass replaces for its resolution: it is
+    /// above `max_resolution` while downgrades are on. No slot moves onto such a copy, unless it
+    /// leaves the wrong sound and no other copy can serve, and dedup deletes no copy within the
+    /// limit for it (ruling 78 of the points plan).
+    pub(crate) fn replaces(&self, quality: Option<&QualitySummary>) -> bool {
+        self.allow_resolution_downgrade
+            && quality.is_some_and(|quality| points::is_above(quality, self.max_resolution))
+    }
+
+    /// Whether a slot may leave the copy of quality `cur` for the one of quality `new` where the
+    /// languages of the two files do not decide it: for its points ([`points::takes_slot`]), or
+    /// because `cur` is a copy the upgrade pass [`Self::replaces`] and `new` is within the limit.
+    /// Dedup spares such a copy within the limit, and the pass then looks only for a release better
+    /// than it, so the title would otherwise go on playing from the copy above the limit for good.
+    fn takes_slot(
+        &self,
+        new: Option<&QualitySummary>,
+        cur: Option<&QualitySummary>,
+        prefs: &crate::config::QualityPrefs,
+    ) -> bool {
+        let weigh = |quality| points::Weight::of(quality, prefs);
+        points::takes_slot(new, cur, prefs)
+            || (self.replaces(cur) && !self.replaces(new) && weigh(new).may_correct(&weigh(cur)))
+    }
+}
+
 /// What comes before quality wherever copies are compared. What an admin decided (rules 18, 25 and
 /// 29 of the releases design): the releases turned away, the live pick marks by slot (a mark is
 /// live while its slot names its hash, `Store::try_live_slot_picks`), and the lowercased hashes of
@@ -250,7 +285,9 @@ pub struct SlotRepoint {
 /// Two exceptions keep the planner from undoing the upgrade engine (`rules`): a slot serving a
 /// checked copy moves onto an unchecked one only when its resolution has more points
 /// ([`points::takes_slot`]), and with `ALLOW_RESOLUTION_DOWNGRADE` no slot moves onto a copy above
-/// `MAX_RESOLUTION`. And a copy
+/// `MAX_RESOLUTION`, unless it leaves the wrong sound and no other copy can serve. With the same
+/// switch a slot leaves a copy above `MAX_RESOLUTION` for one within it that ranks lower
+/// ([`RepointRules::takes_slot`]). And a copy
 /// tagged only with other audio languages never takes a slot:
 /// `release::wrong_audio_language` on the copy's torrent name, file name and the directories above
 /// the file (a pack may tag a season's language on its folder only), under `prefs` with
@@ -271,10 +308,11 @@ pub struct SlotRepoint {
 /// The languages of the two files come next ([`crate::languages::takes_slot`], rules 16, 17 and 34
 /// of the unread-files design). A kept file takes its slot from any other, a picked one too, and
 /// gives it to none. A slot whose file has the wrong sound moves to any copy that has not, a worse
-/// one too, and no slot moves onto the wrong sound except off a turned-away copy. A file nobody has
-/// read takes no slot from a checked one. Quality is judged with each file's `unverified` mark as
-/// its tracks set it ([`Judged::as_judged`]), and the audio-language test is not asked of a file
-/// whose tracks state a wanted language.
+/// one too, and with none it moves to the best copy above `MAX_RESOLUTION` that has not
+/// ([`best_that_may_serve`]). No slot moves onto the wrong sound except off a turned-away copy, when
+/// no such copy can serve. A file nobody has read takes no slot from a checked one. Quality is
+/// judged with each file's `unverified` mark as its tracks set it ([`Judged::as_judged`]), and the
+/// audio-language test is not asked of a file whose tracks state a wanted language.
 /// Every repoint moves a slot strictly up, from a turned-away copy to one with the wrong sound, to
 /// any other, to a kept one, and to a higher rank among those others, so repeated passes converge.
 pub(crate) fn plan_selection_repoints(
@@ -362,7 +400,7 @@ pub(crate) fn plan_selection_repoints(
         };
         // A file with the wrong sound gives its slot to a file that carries the episode after
         // another too (ruling Y of the unread-files plan).
-        let later_too = cur_standing == Standing::WrongSound;
+        let off_the_wrong_sound = cur_standing == Standing::WrongSound;
         let candidates = group
             .iter()
             .filter(|c| {
@@ -371,7 +409,7 @@ pub(crate) fn plan_selection_repoints(
                     && !decided.refuses(&c.hash, tmdb, episode)
             })
             .flat_map(|c| {
-                let files = c.files().files_for(episode, later_too);
+                let files = c.files().files_for(episode, off_the_wrong_sound);
                 files.map(move |file| (c, file))
             })
             .filter_map(|(c, file)| {
@@ -383,13 +421,12 @@ pub(crate) fn plan_selection_repoints(
                 takes
                     .unwrap_or_else(|| {
                         let new = candidate.quality.as_ref();
-                        points::takes_slot(new, cur_quality.as_ref(), prefs)
+                        rules.takes_slot(new, cur_quality.as_ref(), prefs)
                     })
                     .then_some(candidate)
             })
-            .filter(|c| c.may_serve(rules, &audio))
             .collect();
-        if let Some(best) = best_of(candidates) {
+        if let Some(best) = best_that_may_serve(candidates, rules, &audio, off_the_wrong_sound) {
             out.push(SlotRepoint {
                 slot: slot.clone(),
                 from: entry.clone(),
@@ -436,14 +473,24 @@ impl<'c, 'a> Candidate<'c, 'a> {
     /// whose tracks state a wanted language, nor of one known to have the wrong sound, which only
     /// serves a slot nothing better can. A kept file may take any slot.
     fn may_serve(&self, rules: RepointRules, audio: &crate::config::QualityPrefs) -> bool {
-        let above_the_cap = rules.allow_resolution_downgrade
-            && (self.quality.as_ref())
-                .is_some_and(|quality| points::is_above(quality, rules.max_resolution));
+        let above_the_cap = rules.replaces(self.quality.as_ref());
         match self.standing {
             Standing::Kept => true,
             Standing::WrongSound => !above_the_cap,
             _ => !above_the_cap && !self.is_a_dub(audio),
         }
+    }
+
+    /// Whether only the highest resolution keeps the copy from a slot, so that it may still take one
+    /// from the wrong sound ([`best_that_may_serve`]).
+    fn may_serve_for_the_wrong_sound(
+        &self,
+        rules: RepointRules,
+        audio: &crate::config::QualityPrefs,
+    ) -> bool {
+        self.standing != Standing::WrongSound
+            && rules.replaces(self.quality.as_ref())
+            && !self.is_a_dub(audio)
     }
 
     /// Whether the file is a dub by its name ([`copy_tags_wrong_audio`]), which its tracks do not
@@ -644,6 +691,34 @@ fn best_of<'c, 'a>(mut candidates: Vec<Candidate<'c, 'a>>) -> Option<Candidate<'
     })
 }
 
+/// The candidate that takes the slot ([`best_of`]) of those that [`Candidate::may_serve`] under
+/// `rules` and `audio`. Where none of them may, or only one with the wrong sound, and the slot is
+/// served with the wrong sound (`off_the_wrong_sound`), or would be by that one, it is the best copy
+/// above the highest resolution that has the right one: the upgrade engine still replaces that copy,
+/// and until then it plays in a language the title has (ruling 78 of the points plan).
+fn best_that_may_serve<'c, 'a>(
+    candidates: Vec<Candidate<'c, 'a>>,
+    rules: RepointRules,
+    audio: &crate::config::QualityPrefs,
+    off_the_wrong_sound: bool,
+) -> Option<Candidate<'c, 'a>> {
+    let (may, may_not): (Vec<_>, Vec<_>) =
+        (candidates.into_iter()).partition(|c| c.may_serve(rules, audio));
+    let best = best_of(may);
+    let wrong_sound = match &best {
+        Some(best) => best.standing == Standing::WrongSound,
+        None => off_the_wrong_sound,
+    };
+    if !wrong_sound {
+        return best;
+    }
+    let above = may_not
+        .into_iter()
+        .filter(|c| c.may_serve_for_the_wrong_sound(rules, audio))
+        .collect();
+    best_of(above).or(best)
+}
+
 /// A title's copy that can serve a slot ([`servable_copies`]).
 struct ServableCopy<'a> {
     /// Its torrent's hash, lowercased.
@@ -760,7 +835,8 @@ type Supplier<'s, 'a> = (&'s ServableCopy<'a>, &'a FileRecord);
 /// When a file of the episode has the wrong sound and no file that carries it first may serve
 /// without, the largest file of another copy that carries it after another episode and has not the
 /// wrong sound gets the slot, and no slot of its other episodes (ruling Y of the unread-files
-/// plan); one copy that supplies the episode first is then enough.
+/// plan); one copy that supplies the episode first is then enough. With none of those either, a copy
+/// above `MAX_RESOLUTION` that has not the wrong sound gets it (ruling 78 of the points plan).
 /// Slots otherwise come only from `observe` and the upgrade engine, so an episode whose engine copy
 /// came back without its records (deleted, re-added by hand and adopted by the account mirror)
 /// stayed listed twice for good. No slot is made on a copy turned away for the episode, or on an
@@ -846,21 +922,29 @@ pub(crate) fn plan_missing_episode_slots(
             let leaves = |c: &ServableCopy| !refused(c, (season, episode));
             let firsts = suppliers.get(&(season, episode));
             let several = firsts.is_some_and(|found| found.len() > 1);
-            // The episode is served with the wrong sound when no file of it serves without, and a
-            // file that carries it after another then takes it.
-            let (best, by_a_later_one) = match best_supplier(firsts, &slot, leaves, rules, &audio) {
+            // The episode is served with the wrong sound when no file of it serves without. A file
+            // that carries it after another then takes it, and with none one above the highest
+            // resolution (ruling 78 of the points plan).
+            let within = |found| {
+                let may_serve = |c: &Candidate| c.may_serve(rules, &audio);
+                best_supplier(found, &slot, leaves, may_serve, &audio)
+            };
+            let (best, by_a_later_one) = match within(firsts) {
                 Some(best) if best.standing != Standing::WrongSound => (Some(best), false),
-                best => {
+                best if served_wrong.contains(&(season, episode)) => {
                     let laters = later_suppliers.get(&(season, episode));
-                    let in_its_place = served_wrong
-                        .contains(&(season, episode))
-                        .then(|| best_supplier(laters, &slot, leaves, rules, &audio))
-                        .flatten();
-                    match in_its_place {
-                        Some(later) => (Some(later), true),
-                        None => (best, false),
-                    }
+                    let above = |found| {
+                        let may_serve =
+                            |c: &Candidate| c.may_serve_for_the_wrong_sound(rules, &audio);
+                        best_supplier(found, &slot, leaves, may_serve, &audio)
+                    };
+                    let later = |found: Option<_>| found.map(|found| (Some(found), true));
+                    later(within(laters))
+                        .or_else(|| above(firsts).map(|found| (Some(found), false)))
+                        .or_else(|| later(above(laters)))
+                        .unwrap_or((best, false))
                 }
+                best => (best, false),
             };
             if !(several || by_a_later_one) {
                 continue;
@@ -914,13 +998,12 @@ pub(crate) fn plan_missing_episode_slots(
 }
 
 /// Of the suppliers `found` of the episode whose slot is `slot`, the one that takes the slot
-/// ([`best_of`]): one that `leaves` and that [`Candidate::may_serve`] lets serve under `rules` and
-/// `audio`.
+/// ([`best_of`]): one that `leaves` and that `may_serve`.
 fn best_supplier<'s, 'a>(
     found: Option<&Vec<Supplier<'s, 'a>>>,
     slot: &str,
     leaves: impl Fn(&ServableCopy<'a>) -> bool,
-    rules: RepointRules,
+    may_serve: impl Fn(&Candidate<'s, 'a>) -> bool,
     audio: &crate::config::QualityPrefs,
 ) -> Option<Candidate<'s, 'a>> {
     let candidates = found
@@ -928,7 +1011,7 @@ fn best_supplier<'s, 'a>(
         .flatten()
         .filter(|(c, _)| leaves(c))
         .map(|&(c, file)| Candidate::of(c, file, slot, audio))
-        .filter(|c| c.may_serve(rules, audio))
+        .filter(|c| may_serve(c))
         .collect();
     best_of(candidates)
 }
@@ -1000,16 +1083,16 @@ pub(crate) fn plan_missing_film_slots(
                 c.hash != shown && !decided.open(&c.hash) && !decided.refuses(&c.hash, tmdb, None)
             })
             .filter_map(|c| Some(Candidate::of(c, c.files().file_for(None)?, &slot, prefs)))
-            .filter(|c| c.may_serve(rules, &audio))
             .filter(|c| match c.standing {
                 _ if shown_refused => true,
                 Standing::Kept => shown_standing != Standing::Kept,
                 new => crate::languages::takes_slot(new, shown_standing).unwrap_or_else(|| {
-                    points::takes_slot(c.quality.as_ref(), shown_quality.as_ref(), prefs)
+                    rules.takes_slot(c.quality.as_ref(), shown_quality.as_ref(), prefs)
                 }),
             })
             .collect();
-        if let Some(best) = best_of(candidates) {
+        let off_the_wrong_sound = shown_standing == Standing::WrongSound;
+        if let Some(best) = best_that_may_serve(candidates, rules, &audio, off_the_wrong_sound) {
             let to = best.entry();
             out.push(SlotCreation { slot, to });
         }
@@ -1653,6 +1736,12 @@ async fn write_repoints(store: &Store, plan: &[SlotRepoint], decided: Decided<'_
 pub(crate) mod fixtures {
     use super::*;
 
+    /// The default rules: `ALLOW_RESOLUTION_DOWNGRADE` off, so the ceiling plays no part.
+    pub(crate) const OFF: RepointRules = RepointRules {
+        max_resolution: 1080,
+        allow_resolution_downgrade: false,
+    };
+
     /// Nothing an admin decided: no release turned away, no pick.
     pub(crate) fn undecided() -> Decided<'static> {
         static NONE: std::sync::LazyLock<DecidedTables> =
@@ -1697,7 +1786,7 @@ pub(crate) mod fixtures {
 
 #[cfg(test)]
 mod tests {
-    use super::fixtures::{decided, mark, undecided, whole};
+    use super::fixtures::{decided, mark, undecided, whole, OFF};
     use super::*;
     use crate::rd_client::TorrentFile;
     use crate::release::QualitySummary;
@@ -1706,12 +1795,6 @@ mod tests {
     use crate::torrents::fixtures::{added_directly, episode_file, film, film_file, show};
     use crate::torrents::{FileRecord, Files, HeldTitle, Origin, Placement, TitleRef};
     use crate::vfs::{MediaMetadata, MediaType};
-
-    /// The default rules: `ALLOW_RESOLUTION_DOWNGRADE` off, so the ceiling plays no part.
-    const OFF: RepointRules = RepointRules {
-        max_resolution: 1080,
-        allow_resolution_downgrade: false,
-    };
 
     /// The default acquisition prefs: `AUDIO_LANGUAGE=original`, resolved per title.
     fn prefs() -> crate::config::QualityPrefs {
@@ -3630,7 +3713,7 @@ mod tests {
             &kept,
             &selection,
             &files,
-            &prefs(),
+            (&prefs(), OFF),
             &Default::default(),
             undecided(),
         );
@@ -3697,7 +3780,7 @@ mod tests {
                 &kept,
                 &selection,
                 &files,
-                &prefs(),
+                (&prefs(), OFF),
                 &Default::default(),
                 undecided(),
             )
@@ -4867,7 +4950,7 @@ mod tests {
                 &HashSet::from([(crate::vfs::MediaType::Movie, FILM)]),
                 &slots,
                 &files,
-                &prefs,
+                (&prefs, OFF),
                 &Default::default(),
                 tables.decided(),
             );
@@ -4923,6 +5006,90 @@ mod tests {
             let on: Vec<String> = plan.into_iter().map(|c| c.to.hash).collect();
             assert_eq!(on, [to], "{rules:?}");
         }
+    }
+
+    /// Finding JB3 of the final review (ruling 78 of the points plan): with downgrades on, a slot
+    /// leaves the wrong sound for a copy above the limit when no copy within it can serve, and a slot
+    /// that does not exist yet is made there. A copy within the limit goes first, whatever its
+    /// points, and a slot with the right sound never moves above the limit.
+    #[test]
+    fn a_slot_leaves_the_wrong_sound_for_a_copy_above_the_cap_when_no_other_can_serve() {
+        let prefs = crate::languages::fixtures::prefs();
+        let capped = |max_resolution| RepointRules {
+            max_resolution,
+            allow_resolution_downgrade: true,
+        };
+        let copies = [("wrong", 720), ("above", 1080), ("low", 480)];
+        for (rows, on, to) in [
+            (
+                vec![("wrong", russian()), ("above", english())],
+                "wrong",
+                Some("above"),
+            ),
+            (
+                vec![("wrong", russian()), ("above", russian())],
+                "wrong",
+                None,
+            ),
+            (
+                vec![("wrong", english()), ("above", english())],
+                "wrong",
+                None,
+            ),
+            (
+                vec![("wrong", russian()), ("above", english())],
+                "above",
+                None,
+            ),
+            (
+                vec![
+                    ("wrong", russian()),
+                    ("above", english()),
+                    ("low", english()),
+                ],
+                "wrong",
+                Some("low"),
+            ),
+        ] {
+            let held: Vec<(&str, u16)> = (copies.iter().copied())
+                .filter(|(hash, _)| rows.iter().any(|(read, _)| read == hash))
+                .collect();
+            let case = format!("{held:?} on {on}");
+            let (records, listing) = film_held(&held);
+            let present: Vec<&TorrentInfo> = listing.iter().collect();
+            let read = film_readings(rows);
+            let tables = judged_in(DecidedTables::default(), &records, &read, &Keeps::new());
+            let selection = [(movie_slot(FILM), sel(on, &path_of(on)))];
+            let decided = tables.decided();
+            let rules = capped(720);
+            let plan =
+                plan_selection_repoints(&records, &selection, &present, rules, &prefs, decided);
+            let moved: Vec<&str> = plan.iter().map(|r| r.to.hash.as_str()).collect();
+            assert_eq!(moved, Vec::from_iter(to), "{case}");
+        }
+        // The slot of a film whose largest copy, the one shown, has the wrong sound.
+        let (records, listing) = film_held(&[("wrong", 2160), ("above", 1080)]);
+        let present: Vec<&TorrentInfo> = listing.iter().collect();
+        let read = film_readings(vec![("wrong", russian()), ("above", english())]);
+        let tables = judged_in(DecidedTables::default(), &records, &read, &Keeps::new());
+        let decided = tables.decided();
+        let made = plan_missing_film_slots(&records, &[], &present, capped(720), &prefs, decided);
+        assert_eq!(made.len(), 1, "{made:?}");
+        assert_eq!(made[0].to.hash, "above");
+        // The slot of an episode, whose first copy in the points' order has the wrong sound.
+        let (records, listing) = single_and_pack();
+        let present: Vec<&TorrentInfo> = listing.iter().collect();
+        let read = readings(vec![
+            ("single", "S01E01.mkv", russian()),
+            ("pack", "P/S01E01.mkv", english()),
+            ("pack", "P/S01E02.mkv", english()),
+        ]);
+        let tables = judged_in(DecidedTables::default(), &records, &read, &Keeps::new());
+        let decided = tables.decided();
+        let made =
+            plan_missing_episode_slots(&records, &[], &present, capped(720), &prefs, decided);
+        assert_eq!(made.len(), 1, "{made:?}");
+        assert_eq!(made[0].to, sel("pack", "P/S01E01.mkv"));
     }
 
     /// Rule 34: a kept file is the one the library plays, so a film without a slot that would show

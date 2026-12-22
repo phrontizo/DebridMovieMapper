@@ -51,6 +51,8 @@ A run that read something logs one line at info, such as `languages: read 30 fil
 The first two counts after the total come from `languages::judge` under the configuration the run started with.
 A file that states no picture is judged by its name for it, and is not read again (`a_file_that_states_no_picture_is_read_once`).
 Files left unchecked for another reason are in the total only.
+When files have given no answer for a week, the line ends with their number, as in `322 still due; 3 gave no answer for a week` (ruling 72 of the points plan, `the_run_says_how_many_files_gave_no_answer_for_a_week`).
+A run that read nothing says it in a line of its own when it tried such a file again, which is once a day for each.
 
 ## A file that gives no answer
 
@@ -59,6 +61,12 @@ It is asked for once in a run and counts as one of the thirty.
 `Tries` counts such tries for each file (rule 6).
 A file with fewer of them is read first, so one bad file does not hold up the rest, and after three a file waits a day between tries.
 The counts are kept in memory, and a restart forgets them.
+
+A file that never answers stays due for good.
+Until it is read no copy of its film or episode is replaced or deleted for its points, so one such copy beside a good one stops the film's upgrades.
+The log line counts the files whose every try has given no answer for a week, those that wait for their next try among them.
+The week starts with the first such try, and starts again after a read that found nothing to parse, or after a restart.
+A file whose title TMDB has refused for that long is counted too, since nothing reads it either.
 
 Three such files in a row end the run, because the service, or the way to it, is out then (`three_files_in_a_row_with_no_answer_end_the_run`).
 A file that was read, or that could not be parsed, starts that count again (`an_answer_between_failures_lets_the_run_go_on_to_its_thirtieth_file`).

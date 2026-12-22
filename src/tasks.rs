@@ -1902,10 +1902,7 @@ async fn scan_tick(
         Duration::from_secs(config.upgrade.idle_secs),
         &hidden_ids,
         &current_data,
-        crate::selection::RepointRules {
-            max_resolution: config.acquisition.prefs.max_resolution.height(),
-            allow_resolution_downgrade: config.allow_resolution_downgrade,
-        },
+        crate::selection::RepointRules::of(&config),
         &config.acquisition.prefs,
     )
     .await;
@@ -3508,9 +3505,11 @@ pub(crate) struct DedupPlan {
 /// ([`crate::selection::copy_tags_wrong_audio`] under `prefs` with `AUDIO_LANGUAGE` resolved from any
 /// record of the title that records its languages, [`crate::selection::title_audio_prefs`]), so a dub
 /// never makes a right-language copy redundant; under the default `AUDIO_LANGUAGE=original` a title
-/// with no recorded language has no dub, as for acquisition. `MAX_RESOLUTION` plays no part: a copy
-/// above it is never ranked down for it (a corrective downgrade is the upgrade engine's job, under
-/// `ALLOW_RESOLUTION_DOWNGRADE`).
+/// with no recorded language has no dub, as for acquisition. A copy above `MAX_RESOLUTION` is never
+/// ranked down for it, since replacing it is the upgrade engine's job. While
+/// `ALLOW_RESOLUTION_DOWNGRADE` is on in `rules`, such a copy makes no copy within the limit
+/// redundant that a slot would not leave for it: the engine will look for one within the limit in its
+/// place (ruling 78 of the points plan).
 ///
 /// A torrent serves its copies when its record counts, is settled (`Verified`), has its files read
 /// (rule 25), and its torrent is in `files`, the torrents the caller can serve with their file
@@ -3556,12 +3555,12 @@ pub(crate) fn plan_dedup(
     kept: &std::collections::HashSet<crate::keeping::TitleKey>,
     selection: &[(String, crate::store::SelectionEntry)],
     files: &HashMap<String, &crate::rd_client::TorrentInfo>,
-    prefs: &crate::config::QualityPrefs,
+    (prefs, rules): (&crate::config::QualityPrefs, crate::selection::RepointRules),
     corrections: &crate::corrections::AllCorrections,
     decided: crate::selection::Decided<'_>,
 ) -> DedupPlan {
     let records = &decided.judged.all_as_judged(records);
-    let table = CopyTable::of(records, files, prefs, decided);
+    let table = CopyTable::of(records, files, (prefs, rules), decided);
     let served: std::collections::HashSet<String> = selection
         .iter()
         .map(|(_, entry)| entry.hash.to_ascii_lowercase())
@@ -3616,13 +3615,13 @@ pub(crate) fn needed_torrents(
     kept: &std::collections::HashSet<crate::keeping::TitleKey>,
     without: &std::collections::HashSet<String>,
     files: &HashMap<String, &crate::rd_client::TorrentInfo>,
-    prefs: &crate::config::QualityPrefs,
+    (prefs, rules): (&crate::config::QualityPrefs, crate::selection::RepointRules),
     decided: crate::selection::Decided<'_>,
 ) -> std::collections::HashSet<String> {
     let without: std::collections::HashSet<String> =
         without.iter().map(|h| h.to_ascii_lowercase()).collect();
     let records = &decided.judged.all_as_judged(records);
-    let table = CopyTable::of(records, files, prefs, decided);
+    let table = CopyTable::of(records, files, (prefs, rules), decided);
     let mut needed: std::collections::HashSet<String> = (0..table.torrents.len())
         .filter(|&i| table.needed(i, kept, &without))
         .map(|i| table.torrents[i].hash.clone())
@@ -3650,16 +3649,20 @@ pub(crate) struct AfterTheSwap<'a> {
     /// The file lists at hand, by lowercased hash.
     pub files: &'a HashMap<String, &'a crate::rd_client::TorrentInfo>,
     pub prefs: &'a crate::config::QualityPrefs,
+    pub rules: crate::selection::RepointRules,
     pub decided: crate::selection::Decided<'a>,
 }
 
 /// Of the torrents `replaced`, whose copies of the title `title` a swap has just replaced, those
 /// that hold a copy of it no copy left may take the place of. The staged copy may when the sound and
 /// subtitles of the two files let it ([`crate::languages::may_replace`], rules 15, 16 and 18 of the
-/// unread-files design), since the visit has compared their quality, but not of a file of a torrent
-/// added by hand read with the wrong sound less than a day ago (ruling AJ,
-/// [`crate::languages::Judged::settled_at`]). Any other copy left must also
-/// serve the film or the episode at least as well, as dedup compares the two
+/// unread-files design), but not of a file of a torrent added by hand read with the wrong sound less
+/// than a day ago (ruling AJ, [`crate::languages::Judged::settled_at`]). That is enough for a film or
+/// an episode whose slot the staged copy takes, since the visit has compared the quality of those
+/// files, and for a file above the highest resolution while downgrades are on. A pack replaced whole
+/// can hold a file of an episode whose slot names another copy, which nothing has compared (ruling 76
+/// of the points plan). There the staged copy counts as any other copy left, and each of those must
+/// also serve the film or the episode at least as well, as dedup compares the two
 /// ([`WeighedCopy::serves_at_least_as_well_as`], ruling W): a far worse copy that happens to be
 /// there costs no checked one. A copy left is one of a counting `Verified` record outside
 /// `replaced`, not turned away for the film or the episode, whose torrent is the staged one, or is
@@ -3700,8 +3703,14 @@ pub(crate) fn irreplaceable_torrents(
         let audio = audio_of(rec);
         let weigh = |copy: CopyOf, path: &str, quality: Option<&crate::release::QualitySummary>| {
             let info = after.files.get(hash).copied();
-            WeighedCopy::judged(0, hash, copy, path, after.prefs, decided)
-                .weighed(hash, path, quality, info, &audio, decided)
+            let audio = (&audio, after.rules);
+            WeighedCopy::judged(0, hash, copy, path, after.prefs, decided).weighed(
+                (hash, path),
+                quality,
+                info,
+                audio,
+                decided,
+            )
         };
         let of_unread = |copy: CopyOf| {
             let slot = copy.slot();
@@ -3772,9 +3781,11 @@ pub(crate) fn irreplaceable_torrents(
         }
     }
     let replaceable = |copy: &CopyOf, old: &[WeighedCopy]| {
+        let slot = slots.get(copy.slot().as_str());
+        let is_moved = slot.is_some_and(|entry| entry.hash.eq_ignore_ascii_case(after.staged));
         left.iter().any(|(staged, copies)| {
             let takes_the_place = |new: &WeighedCopy, old: &WeighedCopy| {
-                if *staged {
+                if *staged && (is_moved || old.to_be_replaced) {
                     !new.turned_away
                         && !old.newly_wrong
                         && crate::languages::may_replace(new.standing, old.standing)
@@ -3883,6 +3894,9 @@ struct WeighedCopy {
     /// That file is tagged only with audio languages other than the title's, and its tracks do not
     /// state one of the title's.
     dub: bool,
+    /// That file is above the highest resolution while downgrades are on, so the upgrade pass
+    /// replaces it ([`crate::selection::RepointRules::replaces`]).
+    to_be_replaced: bool,
     /// What that file counts as by its sound and subtitles.
     standing: crate::languages::Standing,
     /// That file has the wrong sound, but was read too lately to make the copy redundant
@@ -3916,6 +3930,7 @@ impl WeighedCopy {
             torrent,
             weight: crate::points::Weight::of(None, prefs),
             dub: false,
+            to_be_replaced: false,
             standing,
             newly_wrong: standing == crate::languages::Standing::WrongSound
                 && decided.judged.newly_wrong(hash, path),
@@ -3924,17 +3939,16 @@ impl WeighedCopy {
         }
     }
 
-    /// The copy with its file's rank and whether that is a dub: `quality` is the file's own (rule
-    /// 4), capped by what its name or folders tag, as the selection repoint ranks the file it would
-    /// serve, `info` the torrent's file list, when it is at hand, and `audio` the preferences
-    /// resolved for the title.
+    /// The copy with its file's rank, whether that is a dub and whether the pass replaces it for its
+    /// resolution: `quality` is the file's own (rule 4), capped by what its name or folders tag, as
+    /// the selection repoint ranks the file it would serve, `info` the torrent's file list, when it
+    /// is at hand, and `audio` the preferences resolved for the title.
     fn weighed(
         self,
-        hash: &str,
-        path: &str,
+        (hash, path): (&str, &str),
         quality: Option<&crate::release::QualitySummary>,
         info: Option<&crate::rd_client::TorrentInfo>,
-        audio: &crate::config::QualityPrefs,
+        (audio, rules): (&crate::config::QualityPrefs, crate::selection::RepointRules),
         decided: crate::selection::Decided<'_>,
     ) -> WeighedCopy {
         let dub = !decided.judged.states_the_language(hash, path)
@@ -3943,6 +3957,7 @@ impl WeighedCopy {
         WeighedCopy {
             weight: crate::points::Weight::of(served.as_ref(), audio),
             dub,
+            to_be_replaced: rules.replaces(served.as_ref()),
             ..self
         }
     }
@@ -3958,11 +3973,15 @@ impl WeighedCopy {
     /// [`crate::points::Weight::makes_redundant`]), and it is no dub unless `mine` is one too. A `mine` turned
     /// away or with the wrong sound ranks below every other copy, and with the wrong sound it is
     /// worse than any dub, except in the day after a file of a torrent added by hand was read with
-    /// it ([`WeighedCopy::newly_wrong`]): then no copy serves as well.
+    /// it ([`WeighedCopy::newly_wrong`]): then no copy serves as well. A copy the upgrade pass
+    /// replaces for its resolution serves as well as one within the limit only where a slot would
+    /// leave that one for it, which is when it has the wrong sound (ruling 78 of the points plan).
+    /// The pass will take a release within the limit in its place, and that copy is one already.
     fn serves_at_least_as_well_as(&self, mine: &WeighedCopy) -> bool {
         let wrong_sound = mine.standing == crate::languages::Standing::WrongSound;
         let ranks_as_high = self.weight.makes_redundant(&mine.weight);
         !self.turned_away
+            && (!self.to_be_replaced || mine.to_be_replaced || wrong_sound)
             && !mine.picked
             && !mine.newly_wrong
             && crate::languages::may_replace(self.standing, mine.standing)
@@ -3990,7 +4009,7 @@ impl<'a> CopyTable<'a> {
     fn of(
         records: &'a [(String, crate::torrents::TorrentRecord)],
         files: &HashMap<String, &crate::rd_client::TorrentInfo>,
-        prefs: &crate::config::QualityPrefs,
+        (prefs, rules): (&crate::config::QualityPrefs, crate::selection::RepointRules),
         decided: crate::selection::Decided<'_>,
     ) -> CopyTable<'a> {
         use crate::selection::title_audio_prefs;
@@ -4071,7 +4090,8 @@ impl<'a> CopyTable<'a> {
                 let hash = &torrents[torrent].hash;
                 let info = files.get(hash).copied();
                 let quality = file.quality.as_ref();
-                weighed.push(judged.weighed(hash, &file.path, quality, info, audio, decided));
+                let at = (hash.as_str(), file.path.as_str());
+                weighed.push(judged.weighed(at, quality, info, (audio, rules), decided));
             }
             by_copy.insert(copy, weighed);
         }
@@ -4391,13 +4411,14 @@ pub(crate) async fn dedup_owned(
         config.watchlist.removal_delay_secs,
     );
     let selection = app.store.all_selection().await;
+    let rules = crate::selection::RepointRules::of(config);
 
     let mut plan = plan_dedup(
         &records,
         &kept,
         &selection,
         &serving,
-        &config.acquisition.prefs,
+        (&config.acquisition.prefs, rules),
         &corrections,
         decided.decided(),
     );
@@ -4437,7 +4458,7 @@ pub(crate) async fn dedup_owned(
         &kept,
         &planned,
         &serving,
-        &config.acquisition.prefs,
+        (&config.acquisition.prefs, rules),
         decided.decided(),
     );
     plan.remove.retain(|h| {
@@ -6658,7 +6679,7 @@ pub(crate) mod test_support {
 mod tests {
     use super::*;
     use crate::rd_client::Torrent;
-    use crate::selection::fixtures::{decided, undecided, whole};
+    use crate::selection::fixtures::{decided, undecided, whole, OFF};
 
     /// A pass of the account mirror that nothing stops ([`record_mirror_owned`]) over
     /// `current_data`, each listing shown as identified as its title
@@ -9953,7 +9974,7 @@ mod tests {
     }
 
     /// `plan_dedup` with every title the records hold kept, a slot on each hash in `selected`, and
-    /// the listing's torrent of every record ([`listing_of`]). It never consults `MAX_RESOLUTION`.
+    /// the listing's torrent of every record ([`listing_of`]). Downgrades are off.
     fn plan(
         records: &[(String, crate::torrents::TorrentRecord)],
         present: &std::collections::HashSet<String>,
@@ -9965,7 +9986,7 @@ mod tests {
             &every_title(records),
             &slots_on(selected),
             &files_in(&listing, present),
-            &default_prefs(),
+            (&default_prefs(), OFF),
             &Default::default(),
             undecided(),
         )
@@ -10186,7 +10207,7 @@ mod tests {
             &kept.iter().cloned().collect(),
             &slots_on(&hset(served)),
             &files_in(&listing, &hset(present)),
-            &default_prefs(),
+            (&default_prefs(), OFF),
             &Default::default(),
             undecided(),
         ))
@@ -10215,7 +10236,7 @@ mod tests {
             &kept.iter().cloned().collect(),
             &hset(without),
             &files_of(&listing),
-            &default_prefs(),
+            (&default_prefs(), OFF),
             undecided(),
         )
         .into_iter()
@@ -11179,7 +11200,7 @@ mod tests {
                 &[movie(SKYFALL)].into_iter().collect(),
                 &[],
                 &files_of(&listing),
-                &default_prefs(),
+                (&default_prefs(), OFF),
                 corrections,
                 undecided(),
             ))
@@ -11396,7 +11417,7 @@ mod tests {
                 &every_title(&records),
                 &[],
                 &files,
-                &default_prefs(),
+                (&default_prefs(), OFF),
                 &Default::default(),
                 undecided(),
             ))
@@ -11476,7 +11497,7 @@ mod tests {
                 &every_title(&records),
                 &slots_on(&hset(&["single"])),
                 &files,
-                &default_prefs(),
+                (&default_prefs(), OFF),
                 &Default::default(),
                 undecided(),
             ))
@@ -11536,7 +11557,7 @@ mod tests {
             &every_title(&records),
             &[],
             &files,
-            &default_prefs(),
+            (&default_prefs(), OFF),
             &Default::default(),
             undecided(),
         );
@@ -11570,7 +11591,7 @@ mod tests {
             &kept.iter().cloned().collect(),
             selection,
             &files_of(&listing),
-            &default_prefs(),
+            (&default_prefs(), OFF),
             &Default::default(),
             tables.decided(),
         ))
@@ -12575,6 +12596,53 @@ mod tests {
         }
     }
 
+    /// Finding JB3 of the final review (ruling 78 of the points plan): with downgrades on, a 2160p
+    /// copy costs no 1080p one its place, not even as a pick, but for one with the wrong sound. It
+    /// still costs a lesser copy above the limit, and nothing changes for what a 1080p copy costs.
+    #[test]
+    fn a_copy_to_be_replaced_costs_only_the_wrong_sound_within_the_limit() {
+        use crate::languages::fixtures::{reading, readings};
+        let on = crate::selection::RepointRules {
+            allow_resolution_downgrade: true,
+            ..OFF
+        };
+        let prefs = crate::languages::fixtures::prefs();
+        for (lesser, sound, picked, off_goes, on_goes) in [
+            (1080, "eng", false, "lesser", None),
+            (1080, "eng", true, "lesser", None),
+            (1080, "rus", false, "lesser", Some("lesser")),
+            (1440, "eng", false, "lesser", Some("lesser")),
+        ] {
+            let case = format!("{lesser}p in {sound}, picked: {picked}");
+            let records = recs(vec![
+                ("above", skyfall_at("Film.2160p.mkv", 2160)),
+                ("lesser", skyfall_at("Film.mkv", lesser)),
+            ]);
+            let read = readings(vec![
+                ("above", "Film.2160p.mkv", reading(&["eng"], &["eng"])),
+                ("lesser", "Film.mkv", reading(&[sound], &["eng"])),
+            ]);
+            let mark = (crate::store::movie_slot(SKYFALL), "above");
+            let tables = crate::selection::DecidedTables {
+                judged: crate::languages::Judged::of(&records, &read, &Keeps::new(), &prefs),
+                ..decided(vec![], Vec::from_iter(picked.then_some(mark)), &[])
+            };
+            let listing = listing_of(&records);
+            for (rules, goes) in [(OFF, Some(off_goes)), (on, on_goes)] {
+                let plan = plan_dedup(
+                    &records,
+                    &every_title(&records),
+                    &[],
+                    &files_of(&listing),
+                    (&prefs, rules),
+                    &Default::default(),
+                    tables.decided(),
+                );
+                assert_eq!(removed(&plan), Vec::from_iter(goes), "{case}, {rules:?}");
+            }
+        }
+    }
+
     /// Unknown quality (an untagged axis, or none recorded) is the lowest at a given resolution, but a
     /// KNOWN resolution stays a floor: dedup never removes a 1080p copy with an untagged source in
     /// favour of a 720p one. An untagged resolution is the lowest of all; a copy of which neither
@@ -13026,7 +13094,7 @@ mod tests {
                 &every_title(&records),
                 &[],
                 &files_in(&listing, &hset(&["big", "small"])),
-                &prefs,
+                (&prefs, OFF),
                 &Default::default(),
                 tables.decided(),
             );
@@ -13114,7 +13182,7 @@ mod tests {
                 &every_title(&records),
                 &[],
                 &files_of(&listing),
-                &prefs,
+                (&prefs, OFF),
                 &Default::default(),
                 tables.decided(),
             );
@@ -13144,11 +13212,18 @@ mod tests {
                 &hset(&["mkv"]),
                 AfterTheSwap {
                     records: &records,
-                    selection: &[],
+                    selection: &[(
+                        crate::store::movie_slot(SKYFALL),
+                        crate::store::SelectionEntry {
+                            hash: "new".into(),
+                            file_path: "New.mkv".into(),
+                        },
+                    )],
                     staged: "new",
                     present: &hset(&["mkv", "avi", "new"]),
                     files: &files_of(&listing),
                     prefs: &prefs,
+                    rules: OFF,
                     decided: tables.decided(),
                 },
             );
@@ -13184,7 +13259,7 @@ mod tests {
                 &every_title(&records),
                 &[],
                 &files_of(&listing),
-                &prefs,
+                (&prefs, OFF),
                 &Default::default(),
                 tables.decided(),
             ))

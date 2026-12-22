@@ -36,6 +36,10 @@ const TRIES_BEFORE_A_WAIT: u32 = 3;
 /// How long a file waits for its next try after [`TRIES_BEFORE_A_WAIT`] of them.
 const WAIT_SECS: u64 = 86_400;
 
+/// For how long a file has to give no answer before the job's log line counts it (ruling 72 of the
+/// points plan).
+const SILENT_SECS: u64 = 7 * 86_400;
+
 /// How many files in a row with no answer end a run: the service, or the way to it, is out then.
 const SILENT_FILES_END_A_RUN: u32 = 3;
 
@@ -55,6 +59,8 @@ struct Tried {
     no_answer: u32,
     /// When the last of those was.
     at: u64,
+    /// When the first of those was that no answer came after.
+    since: Option<u64>,
     /// How many of the last reads in a row found nothing to parse. A try with no answer sets it
     /// back to 0.
     unparsed: u32,
@@ -101,6 +107,12 @@ impl Tries {
             && now.saturating_sub(self.of(hash, path).at) < WAIT_SECS
     }
 
+    /// Whether every try of the file has given no answer for a week.
+    fn silent_for_a_week(&self, hash: &str, path: &str, now: u64) -> bool {
+        let since = self.of(hash, path).since;
+        since.is_some_and(|since| now >= since.saturating_add(SILENT_SECS))
+    }
+
     /// Count a try at `now` that gave no answer.
     fn note(&self, hash: &str, path: &str, now: u64) {
         let mut all = self.all();
@@ -108,6 +120,7 @@ impl Tries {
         *tried = Tried {
             no_answer: tried.no_answer.saturating_add(1),
             at: now,
+            since: tried.since.or(Some(now)),
             unparsed: 0,
             busy: tried.busy,
         };
@@ -117,6 +130,7 @@ impl Tries {
     fn note_unparsed(&self, hash: &str, path: &str) -> u32 {
         let mut all = self.all();
         let tried = all.entry((hash.to_string(), path.to_string())).or_default();
+        tried.since = None;
         tried.unparsed = tried.unparsed.saturating_add(1);
         tried.unparsed
     }
@@ -207,6 +221,51 @@ fn unread<'a>(
     now: u64,
 ) -> Vec<(String, &'a str, TitleRef, bool)> {
     let mut unread = Vec::new();
+    for file in still_to_read(records, readings, leaving, unreadable_corrections) {
+        let StillToRead {
+            hash,
+            record,
+            path,
+            title,
+            picture_alone,
+        } = file;
+        if tries.waits(&hash, path, now) {
+            continue;
+        }
+        let place = tries.place(&hash, path);
+        let order = (
+            picture_alone || place >= TRIES_BEFORE_A_WAIT,
+            place,
+            picture_alone,
+            !picture_alone && record.origin == Origin::Fetched,
+            Reverse(record.in_library_since()),
+        );
+        unread.push((order, (hash, path, title, !picture_alone)));
+    }
+    unread.sort_by_key(|(order, _)| *order);
+    unread.into_iter().map(|(_, file)| file).collect()
+}
+
+/// A file the job still has to read, by what the records alone say.
+struct StillToRead<'a> {
+    /// The torrent's hash, in lower case.
+    hash: String,
+    record: &'a TorrentRecord,
+    path: &'a str,
+    /// The title the file is placed on.
+    title: TitleRef,
+    /// It is due for its picture and not for its languages.
+    picture_alone: bool,
+}
+
+/// The files of [`unread`] in no order, with those that wait for their next try.
+fn still_to_read<'a>(
+    records: &'a [(String, TorrentRecord)],
+    readings: &Readings,
+    leaving: &HashSet<TitleKey>,
+    unreadable_corrections: &HashSet<String>,
+) -> Vec<StillToRead<'a>> {
+    let mut files = Vec::new();
     for (hash, record) in records {
         let hash = hash.to_ascii_lowercase();
         if unreadable_corrections.contains(&hash) {
@@ -219,27 +278,20 @@ fn unread<'a>(
             let Some(title) = file.placement.title() else {
                 continue;
             };
-            if leaving.contains(&(media_type_of(title.kind), title.tmdb_id))
-                || tries.waits(&hash, &file.path, now)
-            {
+            if leaving.contains(&(media_type_of(title.kind), title.tmdb_id)) {
                 continue;
             }
-            let picture_alone = reading_of(readings, &hash, &file.path).is_some()
-                || !for_languages.iter().any(|f| f.path == file.path);
-            let place = tries.place(&hash, &file.path);
-            let order = (
-                picture_alone || place >= TRIES_BEFORE_A_WAIT,
-                place,
-                picture_alone,
-                !picture_alone && record.origin == Origin::Fetched,
-                Reverse(record.in_library_since()),
-            );
-            let file = (hash.clone(), file.path.as_str(), title, !picture_alone);
-            unread.push((order, file));
+            files.push(StillToRead {
+                hash: hash.clone(),
+                record,
+                path: &file.path,
+                title,
+                picture_alone: reading_of(readings, &hash, &file.path).is_some()
+                    || !for_languages.iter().any(|f| f.path == file.path),
+            });
         }
     }
-    unread.sort_by_key(|(order, _)| *order);
-    unread.into_iter().map(|(_, file)| file).collect()
+    files
 }
 
 /// What was read from the file `path` of the release `hash`, in lower case, when that decodes.
@@ -377,6 +429,12 @@ where
     let (mut asked, mut read) = (0, 0);
     let (mut wrong_sound, mut no_subtitles, mut no_picture) = (0, 0, 0);
     let mut silent_in_a_row = 0;
+    // Set once a file tried in this run has given no answer for a week.
+    let mut long_silent = false;
+    let note_try = |file: &DueFile| {
+        tries.note(&file.hash, &file.path, now);
+        tries.silent_for_a_week(&file.hash, &file.path, now)
+    };
     for file in &due {
         if asked == FILES_PER_RUN || move_waits() {
             break;
@@ -405,7 +463,7 @@ where
             Ok(request) => request,
             Err(NoLanguages::NotNow) => continue,
             Err(NoLanguages::Refused) => {
-                tries.note(&file.hash, &file.path, now);
+                long_silent |= note_try(file);
                 continue;
             }
         };
@@ -441,7 +499,7 @@ where
             TrackRead::NoAnswer => {
                 // Noted for the files that end the run too: else the same three would come first in
                 // every run, and three files that never answer would keep all others unread.
-                tries.note(&file.hash, &file.path, now);
+                long_silent |= note_try(file);
                 silent_in_a_row += 1;
                 if silent_in_a_row == SILENT_FILES_END_A_RUN {
                     debug!("languages: {silent_in_a_row} files in a row gave no answer; the run ends here");
@@ -455,15 +513,30 @@ where
             }
         }
     }
+    // A file that never answers keeps the comparisons of its film or episode waiting (ruling 72 of
+    // the points plan), so the log counts them all, those that wait for their next try too.
+    let silent = || {
+        still_to_read(&records, &readings, &leaving, &unreadable)
+            .iter()
+            .filter(|file| serving.contains_key(&file.hash))
+            .filter(|file| tries.silent_for_a_week(&file.hash, file.path, now))
+            .count()
+    };
     if read > 0 {
+        let silent = match silent() {
+            0 => String::new(),
+            silent => format!("; {silent} gave no answer for a week"),
+        };
         info!(
-            "languages: read {} file(s): {} with the wrong sound, {} without the wanted subtitles, {} that state no picture; {} still due",
+            "languages: read {} file(s): {} with the wrong sound, {} without the wanted subtitles, {} that state no picture; {} still due{silent}",
             read,
             wrong_sound,
             no_subtitles,
             no_picture,
             due.len() - read
         );
+    } else if long_silent {
+        info!("languages: {} file(s) gave no answer for a week", silent());
     }
     read
 }
@@ -1886,6 +1959,47 @@ mod tests {
         let (read, logs) =
             capture_async(tracing::Level::INFO, run_once(&app, &Tries::default())).await;
         assert_eq!((read, logs.as_str()), (0, ""));
+    }
+
+    /// Ruling 72 of the points plan: a file that gives no answer for a week is named in the line of
+    /// each run that reads something, and gets a line of its own once a day, when it is tried again
+    /// and nothing else is read. A read that found nothing to parse is an answer, so it starts the
+    /// week again.
+    #[tokio::test]
+    async fn the_run_says_how_many_files_gave_no_answer_for_a_week() {
+        let reader = Arc::new(Reader::default());
+        reader.fail("Film.1.mkv", Some(ProbeError::Transient));
+        reader.fail("Film.2.mkv", Some(ProbeError::Unsupported));
+        let (app, _) = app_with(films(1..=2), unchanged, reader.clone()).await;
+        let tries = Tries::default();
+        let days_pass = |days: u64| {
+            for tried in tries.all().values_mut() {
+                tried.at = tried.at.saturating_sub(days * DAY);
+                tried.since = tried.since.map(|since| since - days * DAY);
+            }
+        };
+        let run = || capture_async(tracing::Level::INFO, run_once(&app, &tries));
+        assert_eq!(run().await, (0, String::new()));
+        days_pass(6);
+        assert_eq!(run().await, (0, String::new()), "six days");
+        days_pass(1);
+        reader.fail("Film.2.mkv", None);
+        let (read, logs) = run().await;
+        assert_eq!(read, 1);
+        let told = "1 still due; 1 gave no answer for a week";
+        assert!(logs.contains(told), "{logs}");
+        assert_eq!(run().await, (0, String::new()), "it waits its day");
+        days_pass(1);
+        let (read, logs) = run().await;
+        assert_eq!(read, 0);
+        let told = "1 file(s) gave no answer for a week";
+        assert!(logs.contains(told), "{logs}");
+        assert_eq!(logs.lines().count(), 1, "{logs}");
+        days_pass(1);
+        reader.fail("Film.1.mkv", Some(ProbeError::Unsupported));
+        assert_eq!(run().await, (0, String::new()), "it answered");
+        reader.fail("Film.1.mkv", Some(ProbeError::Transient));
+        assert_eq!(run().await, (0, String::new()), "the week starts again");
     }
 
     #[tokio::test]

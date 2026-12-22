@@ -145,8 +145,9 @@ A film whose copy sits in a set is upgraded like any other film, judged on its o
 After a swap, a torrent that held a replaced copy goes only when no other kept title needs any of its copies and neither rule 31 nor ruling 23 (a set DMM could not split) protects it; otherwise only the slot moves (rule 40).
 A copy serves a title there only as dedup counts it, and every torrent the upgrade pass deletes gets a removal mark, as one `acquire` deletes does.
 Nor does the film pass, the single-episode phase or consolidation stage a release that dedup would remove again: when a torrent the swap would replace stays under rule 40 with a copy dedup ranks at least as high as the release, the release is not staged (ruling 29).
-That covers a corrective downgrade whose copy above the ceiling sits in a set another kept title needs, and a pack that ranks no higher than singles that all stay.
-Once a release for a film, a single episode or an over-ceiling pack is staged and its languages are known, the swap asks the same of dedup's own planner, drops a release dedup would delete, remembers it until DMM restarts or the points change, and tries the next one.
+That covers a pack that ranks no higher than singles that all stay.
+A corrective downgrade whose copy above the ceiling sits in a set another kept title needs is held back in the same way.
+Once a release for a film, a single episode or an over-ceiling pack is staged and its languages are known, the swap asks the same of dedup's own planner, drops a release dedup would delete, remembers it for a week, or until DMM restarts or the points change, and tries the next one.
 A title that only came along in torrents DMM fetched for other titles is not upgraded while nobody lists it (rule 27).
 A pass holds the run gate from before its listing to its end, and ends at its next title while a switch to another debrid account waits for it (`docs/modules/account_move.md`).
 
@@ -160,6 +161,9 @@ It never sets a torrent the move brought over aside as a set, whether DMM fetche
 A pack the sample's results improve nowhere costs exactly one scrape a visit, including when that scrape fails, as does one whose sample's only improving candidates turn out to be season packs; one whose sample's results promise an improvement costs one scrape more for each episode they promise it to.
 Each file of a ruled-out kind is searched for whatever the sample's results promise.
 When those results hold a pack in which every episode gains the step or replaces a file of a ruled-out kind, that pack replaces the old one whole (rule 24 of the points design).
+The old pack stays in the account while it holds a better file, or one still to be read, of an episode played from another copy (ruling 76 of the points plan).
+An episode with no slot that only a pack DMM fetched holds is re-scored like the others (ruling 77).
+In a pack added by hand such an episode is replaced only for its languages or a ruled-out kind.
 
 **Corrective downgrade (opt-in):** when `MAX_RESOLUTION` is lowered below an already-owned copy's resolution, any within-ceiling CACHED candidate of a known resolution reads as an improvement on it (`Improvement::Downgrade`), and the one with the most points is tried first; this only executes swap+prune when `ALLOW_RESOLUTION_DOWNGRADE=true`, applies to both a movie/episode singleton AND an over-ceiling season pack (`correct_over_ceiling_packs`, same same-episode-coverage + idle-gated-swap discipline as consolidation), and is a no-op — logged as a preview (`upgrade: … would downgrade …`) — when unset (the default) or when no conforming cached replacement exists (a sole over-ceiling copy is kept, never deleted with nothing to replace it).
 
@@ -197,6 +201,8 @@ The rule numbers below are those of the torrent-holds-files design.
 A torrent is removed only whole (rule 22), and only when it holds a duplicate and none of its copies is needed (rule 30).
 Copies are compared per film and per episode by their points, which is served and whether a copy is a dub (rule 28), once both files were read for their picture, each at the rank of the file placed on that film or episode, so a film's copy inside a set competes with a single-film copy like any other.
 A copy is needed when its title is kept and no copy in another torrent that stays serves that film or episode at least as well (rule 29, `tasks::needed_torrents`).
+While `ALLOW_RESOLUTION_DOWNGRADE` is on, a copy above the highest resolution costs no copy within it but one with the wrong sound, since the upgrade engine is to replace it with one within the limit (ruling 78 of the points plan).
+The title then plays from the copy within the limit.
 A torrent that holds a kept show only through files beside it, with no episode read, supplies the show at unknown coverage (rule 42), so it is needed while the show is kept.
 So a single-film copy goes when a set serves its film at least as well, and the set goes once no kept title needs any of its copies.
 Whether a copy is needed is judged against the torrents that remain: of two torrents that duplicate each other exactly one goes, and two sets that each hold the only copy of a kept film both stay.
@@ -216,6 +222,7 @@ The rules are those of `docs/superpowers/specs/2026-12-21-checking-unread-files-
 
 A copy with the wrong sound ranks below every other copy of its film or episode that is not turned away, whatever its resolution.
 It serves only while nothing else can, and the selection repoint moves its slot to any other copy, or gives a film with no slot one on another copy.
+A copy above the highest resolution takes the slot only when no other copy can, while `ALLOW_RESOLUTION_DOWNGRADE` is on.
 A pick does not hold a slot for such a file (rule 22).
 It still counts as owned, so neither the reconcile job nor the episode monitor fetches the title as missing (`a_film_owned_only_with_the_wrong_sound_is_not_fetched_as_missing`, `a_show_owned_only_with_the_wrong_sound_is_not_fetched_as_missing`).
 
@@ -244,12 +251,12 @@ A file in no slot that fails costs the pack nothing.
 A file in a slot with the wrong sound or without the wanted subtitles deletes and blacklists the pack.
 One whose tracks cannot be parsed deletes it, and the pack is not staged for that season again until a restart.
 A read with no answer puts that pack off, and the rest of the visit goes on.
-Consolidation takes no bar from a file with the wrong sound, leaves an episode with a kept file and every copy of it as they are, and searches for no pack of a season whose every aired episode is kept.
+Consolidation takes no bar from a file with the wrong sound, leaves an episode with a kept file and every copy of it as they are, and searches for no pack of a season whose every aired episode is kept, or one of whose files still has to be read for its picture.
 An episode is not searched for when the selection repoint would move its slot to, or make it on, a file without the wrong sound, a file that carries it after another episode included; otherwise it is, though another copy holds it.
 One pass adopts at most 20 releases, whatever for, a pack or a gathered season counting as one, and stages at most 60, whether it adopts them or not.
 A search for a wrong-sound file, for one of a ruled-out kind, or for one read and found unchecked, that finds nothing is made again after a week.
 A release whose check gives no answer on three passes is passed over for the title for a week, and the releases below it are tried.
-So is one whose add the debrid service fails with a 408 or a 5xx on three passes, or that it goes on looking up without listing its files.
+So is one whose add, or the first lookup after it, the debrid service fails with a 408 or a 5xx on three passes, one it cannot find after the add, and one it goes on looking up without listing its files.
 One the debrid service refuses to add, that turned out not to be ready, whose tracks cannot be read, or that has no file for the film or the episode wanted, is passed over for a week for what it was staged for, or the same ones would use up the 60 adds of every pass.
 
 For a day after a language setting changed, no slot moves for it, dedup plans nothing, the upgrade pass stages nothing and a swap prunes nothing, so a mistaken setting can be put back (rule 14).
