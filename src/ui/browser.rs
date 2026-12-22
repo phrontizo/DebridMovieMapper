@@ -1783,9 +1783,10 @@ const MARKED_SHOW: (MediaType, u64) = (MediaType::Show, 212);
 /// - [`MARKED_FILM`], Zyl Moor, whose copy Alex marked as bad four days ago for its sound, and
 ///   whose search for a replacement found nothing yesterday.
 /// - [`MARKED_SHOW`], Zynd Valley, made in English, whose first season is one pack of a file for
-///   each of its four episodes, whose S01E02 Alex marked as bad two days ago for its language. DMM
+///   each of its five episodes, whose S01E02 Alex marked as bad two days ago for its language. DMM
 ///   read a file of each kind of the pack: S01E01 has English sound and subtitles, S01E02 Russian
-///   sound, S01E03 no subtitles, and S01E04 is not read yet.
+///   sound, S01E03 no subtitles, and S01E04 is not read yet. S01E05 has French sound, and Alex
+///   keeps it whatever its languages since three days ago.
 ///
 /// The titles, each with its page's address and its name, and the pages of the two copies.
 async fn hold_marked_bad(app: &AppState, alex: &UserRecord, james: &UserRecord, now: u64) -> Value {
@@ -1815,8 +1816,8 @@ async fn hold_marked_bad(app: &AppState, alex: &UserRecord, james: &UserRecord, 
             MARKED_SHOW.1,
             TitleRecord {
                 status: Some(ShowStatus::Ended),
-                episode_count: Some(4),
-                aired_episode_count: Some(4),
+                episode_count: Some(5),
+                aired_episode_count: Some(5),
                 ..record(
                     "Zynd Valley",
                     "2019",
@@ -1849,7 +1850,7 @@ async fn hold_marked_bad(app: &AppState, alex: &UserRecord, james: &UserRecord, 
             "Zynd Valley",
             "2019",
         ))],
-        (1..=4)
+        (1..=5)
             .map(|e| {
                 hd_file(episode_file(
                     &pack_file(e),
@@ -1955,10 +1956,11 @@ async fn hold_marked_bad(app: &AppState, alex: &UserRecord, james: &UserRecord, 
         .record_fetch_miss(movie_slot(MARKED_FILM.1), ago(1))
         .await
         .unwrap();
-    let read: [(u32, &[&str], &[&str]); 3] = [
+    let read: [(u32, &[&str], &[&str]); 4] = [
         (1, &["eng"], &["eng"]),
         (2, &["rus"], &["eng"]),
         (3, &["eng"], &[]),
+        (5, &["fre"], &["eng"]),
     ];
     for (e, sound, subtitles) in read {
         let tracks = crate::languages::fixtures::mkv(sound, subtitles);
@@ -1973,6 +1975,17 @@ async fn hold_marked_bad(app: &AppState, alex: &UserRecord, james: &UserRecord, 
             .await
             .unwrap();
     }
+    let kept = crate::languages::Keep {
+        by: alex.id.clone(),
+        by_name: alex.name.clone(),
+        at: ago(3),
+        bytes: 1_500_000_000,
+        ended_for: Vec::new(),
+    };
+    store
+        .keep_files(pack_hash.clone(), vec![(pack_file(5), kept)])
+        .await
+        .unwrap();
     list(store, james, &MARKED_FILM, EntryOrigin::Ui, false, ago(15)).await;
     list(store, james, &MARKED_SHOW, EntryOrigin::Ui, false, ago(14)).await;
     json!({
@@ -3853,10 +3866,32 @@ mod tests {
             format!(r#"<a href="{pack}/bad?file=0">Mark this episode as bad</a>"#),
             format!(r#"<a href="{pack}/bad?file=2">Mark this episode as bad</a>"#),
             format!(r#"<a href="{pack}/bad?file=3">Mark this episode as bad</a>"#),
+            format!(r#"<a href="{pack}/bad?file=4">Mark this episode as bad</a>"#),
         ] {
             assert!(page.contains(&href), "{href}: {page}");
         }
         assert!(!page.contains(&format!("{pack}/bad?file=1")), "{page}");
+
+        // The stops of a keep: S01E03 lacks the wanted subtitles and is offered one, and S01E05,
+        // which Alex keeps, is offered its end. S01E02, marked as bad, is offered none.
+        for href in [
+            format!(r#"<a href="{pack}/keep?file=2">Keep this file anyway</a>"#),
+            format!(r#"<a href="{pack}/unkeep?file=4">Stop keeping it</a>"#),
+        ] {
+            assert_eq!(page.matches(&href).count(), 1, "{href}: {page}");
+        }
+        assert!(!page.contains(&format!("{pack}/keep?file=1")), "{page}");
+        for (path, button) in [
+            (format!("{pack}/keep?file=2"), "Keep it"),
+            (format!("{pack}/unkeep?file=4"), "Stop keeping it"),
+        ] {
+            let screen = page_of(&s, "admin", &path).await;
+            assert_eq!(
+                crate::ui::test_support::filled_buttons(&screen),
+                [button],
+                "{path}: {screen}"
+            );
+        }
 
         let form = page_of(&s, "admin", &format!("{pack}/bad?file=2")).await;
         assert_eq!(form.matches(r#"type="radio""#).count(), 5, "{form}");
@@ -3884,8 +3919,8 @@ mod tests {
 
     /// The pack's page, which the survey of every page draws, says under each episode file what
     /// DMM read of its languages: one file passed, one has the wrong sound, one lacks the wanted
-    /// subtitles, and one is not checked yet. The film's copy added at the debrid service is not
-    /// read yet either.
+    /// subtitles, one is not checked yet, and one Alex keeps whatever its languages. The film's
+    /// copy added at the debrid service is not read yet either.
     #[tokio::test]
     async fn the_households_pack_says_what_languages_each_file_has() {
         let s = household().await;
@@ -3899,10 +3934,16 @@ mod tests {
             "It has no subtitles in the language set. DMM replaces it when it finds one with the \
              same picture or better.",
             "DMM has not checked its languages yet.",
+            "Sound: French. Subtitles: English.",
         ] {
             let drawn = format!(r#"<p class="languages">{line}</p>"#);
             assert_eq!(page.matches(&drawn).count(), 1, "{line}: {page}");
         }
+        let kept = regex::Regex::new(
+            r#"<p class="languages">Kept by Alex on \d{1,2} [A-Z][a-z]{2}, though its sound is not in the language set\.</p>"#,
+        )
+        .unwrap();
+        assert_eq!(kept.find_iter(&page).count(), 1, "{page}");
         let film = s.json["copies"]["marked_bad"].as_str().unwrap();
         let page = page_of(&s, "admin", film).await;
         assert!(

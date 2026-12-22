@@ -109,6 +109,8 @@ An add that could not be claimed or recorded waits for the next run.
 
 A `Passed` request is swapped in under the run gate (`upgrade::swap_in_pick`).
 Each slot gets a `SlotPick` with the request's `passed_over`, admin, time and `over_the_cap`.
+Right before the slots are written, an admin's decision to keep a file of another copy placed on one of them ends for that slot alone (`Store::end_keep_for`, rule 37 of the unread-files design), so the repoint does not give the slot back to the kept file; the decision stands for the file's other episodes (`picking_another_release_ends_it_for_that_episode_only`).
+A decision that cannot be read or ended puts the swap off, and a keep of a copy with no record is left as it is, since it holds no slot.
 Once the swap is in, the request is removed.
 A swap that is put off (a read in progress, a slot that changed) leaves it `Passed` for the next run with nothing rolled back (decision 21, `a_read_in_progress_defers_the_swap_with_nothing_rolled_back`).
 The swap first checks that the account's listing holds the pick's torrent, so no slot is written onto a torrent that left the account and nothing is pruned behind one (ruling 27).

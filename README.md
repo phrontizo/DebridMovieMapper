@@ -589,6 +589,18 @@ The mark is listed with the title's releases turned away, and "Allow again" ther
 On an admin's title page the copy's line under "What the library holds" ends "marked as bad".
 Members do not see any of this.
 
+### Keeping a file whatever its languages
+
+A file whose sound is not in your language set, or that lacks the subtitles you ask for, is one the daily pass replaces.
+When you want it anyway, "Keep this file anyway" under the file on the copy's page keeps it, and "Keep this copy anyway" keeps every such file of the copy at once.
+A confirming screen says what the keep does before anything is written.
+DMM then no longer judges the file by its languages, no upgrade replaces it, and the library plays it for its film or episodes in place of another copy, once nothing is being played.
+The copy still leaves the library when nobody lists its title, as any copy does.
+The decision outlives the copy: a copy removed and added back is still kept.
+"Stop keeping it" ends the decision, and DMM judges the file again by what it already read of it.
+Marking the copy as bad ends every decision to keep a file of it, marking an episode ends the one for that file, and picking another release for an episode ends it for that episode alone.
+Members do not see any of this.
+
 ### Linking Jellyfin
 
 With `JELLYFIN_URL`, `JELLYFIN_API_KEY` and `JELLYFIN_RCLONE_MOUNT_PATH` set, an admin can link a user to a Jellyfin account on the users page.

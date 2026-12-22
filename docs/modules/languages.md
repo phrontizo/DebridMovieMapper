@@ -28,7 +28,18 @@ The copies are counted before the container is looked at, so in a fetched pack o
 A `Keep` is an admin's decision to keep one file whatever its languages are (rules 33 to 37): the admin's id and name, when they decided, the file's size, and the slots the decision has ended for (`ended_for`).
 The store keeps them in its `kept_files` table, and `Keeps` is all of them, by lowercased hash, then path.
 A row that does not decode is `None` there, and its file counts as kept.
-No page makes such a decision yet.
+
+`keep` is the one place that makes such a decision, from a copy's page.
+It writes a row for each file, with the admin's name, the time and the file's size, and then gives each file the slots of its film or episodes (rule 34).
+The rows come first, so a failure between the two is put right by the next selection repoint, which gives a kept file its slots too.
+`slots_to_take` says which slots a keep takes, and the confirming screen draws from it too.
+It takes none of a copy the library cannot serve from: the record must be `Verified` and counting, and the debrid service must list the torrent.
+Nor does it take a slot the copy is turned away for, or one that names the copy already; for a film, a slot naming any file of the copy counts as the copy's.
+`keep` writes an empty slot with `create_selection_if_absent` and moves a taken one with `repoint_selection_if`, so a slot that changed since it was read is left alone.
+A slot whose copy was read within the idle window is left to the repoint, which waits for an idle library.
+Only a row that cannot be written fails the call; a slot that cannot be read or written is logged at warn.
+
+`Judged::standing_unkept` is what a file counts as with no decision to keep it, which a page says beside a kept file and which it is judged by again once the decision ends (rule 37).
 
 ## How a file counts
 

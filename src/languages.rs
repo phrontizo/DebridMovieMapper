@@ -1,18 +1,22 @@
 //! What the sound and subtitle languages of a file in the library mean (rules 12 to 20, 30, 34 and
 //! 35 of the design `docs/superpowers/specs/2026-12-21-checking-unread-files-design.md`): the tracks
 //! read from a file are judged against the current settings and its title's languages each time the
-//! answer is used. No I/O.
+//! answer is used. No I/O but [`keep`]'s, which writes an admin's decision to keep a file and gives
+//! the file its slots.
 
 use crate::acquire::{audio_unchecked, lang_req};
+use crate::app_state::AppState;
 use crate::config::{AudioReq, QualityPrefs, SubReq};
+use crate::error::AppError;
 use crate::probe::{
     is_known_language_code, lang_eq, to_iso639_2, verify, wanted_sound, LangReq, Track, TrackKind,
     Verify,
 };
 use crate::release::{Container, QualitySummary};
 use crate::scraper::MediaKind;
-use crate::store::{episode_slot, movie_slot, AcquireRequest, OwnedStatus};
+use crate::store::{episode_slot, movie_slot, AcquireRequest, OwnedStatus, SelectionEntry, Store};
 use crate::torrents::{FileRecord, Files, Origin, Placement, TitleRef, TorrentRecord};
+use crate::users::UserRecord;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -383,11 +387,25 @@ impl Judged {
     /// What the file `path` of the torrent `hash` counts as for `slot`. A kept file whose keep has
     /// ended for `slot` is judged as any other. A file it does not know is `Unjudged`.
     pub(crate) fn standing(&self, hash: &str, path: &str, slot: &str) -> Standing {
+        let kept = self
+            .torrents
+            .get(&hash.to_ascii_lowercase())
+            .and_then(|torrent| torrent.files.get(path))
+            .is_some_and(|file| file.kept_for(slot));
+        if kept {
+            Standing::Kept
+        } else {
+            self.standing_unkept(hash, path)
+        }
+    }
+
+    /// What the file `path` of the torrent `hash` counts as when nobody keeps it: what a decision to
+    /// keep it sets aside, and what it is judged by again once the decision ends (rule 37).
+    pub(crate) fn standing_unkept(&self, hash: &str, path: &str) -> Standing {
         let Some(torrent) = self.torrents.get(&hash.to_ascii_lowercase()) else {
             return Standing::Unjudged;
         };
         match torrent.files.get(path) {
-            Some(file) if file.kept_for(slot) => Standing::Kept,
             Some(file) => file.standing,
             None if Container::from_name(path).is_verifiable() => {
                 torrent.unplaced.unwrap_or(Standing::Unjudged)
@@ -622,6 +640,166 @@ pub fn search_due(searched_at: Option<u64>, changed_at: Option<u64>, now: u64) -
     };
     now >= searched.saturating_add(SEARCH_AGAIN_SECS)
         || (settling(changed_at, searched) && !settling(changed_at, now))
+}
+
+/// A slot a decision to keep a file takes ([`slots_to_take`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Taken {
+    pub(crate) slot: String,
+    /// The kept file the slot is to name.
+    pub(crate) path: String,
+    /// What the slot names now; `None` when there is no such slot.
+    pub(crate) now: Option<SelectionEntry>,
+}
+
+/// The slots a decision to keep the files `paths` of the copy `hash`, whose record is `rec`, takes
+/// (rule 34): the film's or the episodes' each file is placed on, but only of a copy the library
+/// can serve from, a `Verified` record whose torrent the debrid service lists. None is taken that
+/// the copy is turned away for, nor one that already names the copy's file: for a film, any file
+/// of the copy, which the library plays whatever file the slot names. A read that fails takes
+/// none.
+pub(crate) async fn slots_to_take(
+    store: &Store,
+    hash: &str,
+    rec: &TorrentRecord,
+    paths: &[String],
+) -> Result<Vec<Taken>, AppError> {
+    let hash = hash.to_ascii_lowercase();
+    if rec.status != OwnedStatus::Verified || !rec.counts() {
+        return Ok(Vec::new());
+    }
+    let listed = store
+        .load_all_infos()
+        .await
+        .values()
+        .any(|info| info.hash.eq_ignore_ascii_case(&hash));
+    if !listed {
+        return Ok(Vec::new());
+    }
+    let turned_away = store.try_turned_away().await?;
+    let mut taken: Vec<Taken> = Vec::new();
+    for file in rec.read_files() {
+        if !paths.contains(&file.path) {
+            continue;
+        }
+        // The title, and each episode, `None` for a film's one slot.
+        let (kind, tmdb_id, episodes) = match &file.placement {
+            Placement::Film { tmdb_id } => (MediaKind::Movie, *tmdb_id, vec![None]),
+            Placement::Episodes { tmdb_id, episodes } => {
+                let each = episodes.iter().copied().map(Some).collect();
+                (MediaKind::Series, *tmdb_id, each)
+            }
+            Placement::Nothing { .. } => continue,
+        };
+        let film = kind == MediaKind::Movie;
+        for episode in episodes {
+            let slot = match episode {
+                None => movie_slot(tmdb_id),
+                Some((s, e)) => episode_slot(tmdb_id, s, e),
+            };
+            let refused = turned_away.refuses(&hash, kind, tmdb_id, episode.as_slice());
+            if refused || taken.iter().any(|t| t.slot == slot) {
+                continue;
+            }
+            let now = store.get_selection(slot.clone()).await;
+            let ours = now.as_ref().is_some_and(|entry| {
+                entry.hash.eq_ignore_ascii_case(&hash) && (film || entry.file_path == file.path)
+            });
+            if !ours {
+                taken.push(Taken {
+                    slot,
+                    path: file.path.clone(),
+                    now,
+                });
+            }
+        }
+    }
+    Ok(taken)
+}
+
+/// Keep `paths` of the copy `hash`, and give each the slots of its film or episodes (rule 34).
+///
+/// The decisions are written first, each with `by`'s name and `now`, and the slots after them
+/// ([`slots_to_take`]), so a failure between the two is put right by the next selection repoint,
+/// which gives a kept file its slots too. A slot whose copy is being played is left to that
+/// repoint, which waits for an idle library. Only a decision that cannot be written fails the
+/// call; a slot that cannot be written is logged.
+pub(crate) async fn keep(
+    app: &AppState,
+    hash: &str,
+    paths: &[String],
+    by: &UserRecord,
+    now: u64,
+) -> Result<(), AppError> {
+    let hash = hash.to_ascii_lowercase();
+    let store = &app.store;
+    let rec = store.try_get_torrent(hash.clone()).await?;
+    let bytes = |path: &str| {
+        rec.as_ref()
+            .and_then(|rec| rec.read_files().iter().find(|f| f.path == path))
+            .map_or(0, |f| f.bytes)
+    };
+    let rows = paths
+        .iter()
+        .map(|path| {
+            let keep = Keep {
+                by: by.id.clone(),
+                by_name: by.name.clone(),
+                at: now,
+                bytes: bytes(path),
+                ended_for: Vec::new(),
+            };
+            (path.clone(), keep)
+        })
+        .collect();
+    store.keep_files(hash.clone(), rows).await?;
+    tracing::info!(
+        "languages: {} keeps {} file(s) of {} whatever their languages",
+        by.name,
+        paths.len(),
+        crate::short_hash(&hash)
+    );
+    let Some(rec) = rec else {
+        return Ok(());
+    };
+    let taken = match slots_to_take(store, &hash, &rec, paths).await {
+        Ok(taken) => taken,
+        Err(e) => {
+            tracing::warn!(
+                "languages: the slots of the kept files of {} were not read, so the repoint gives them: {e}",
+                crate::short_hash(&hash)
+            );
+            return Ok(());
+        }
+    };
+    let idle_window = std::time::Duration::from_secs(app.config.get().upgrade.idle_secs);
+    for t in taken {
+        let entry = SelectionEntry {
+            hash: hash.clone(),
+            file_path: t.path,
+        };
+        let written = match t.now {
+            None => {
+                store
+                    .create_selection_if_absent(t.slot.clone(), entry)
+                    .await
+            }
+            Some(now) => {
+                let played = [now.hash.as_str()];
+                if !app.read_activity.torrents_idle(played, idle_window).await {
+                    continue;
+                }
+                store.repoint_selection_if(t.slot.clone(), now, entry).await
+            }
+        };
+        if let Err(e) = written {
+            tracing::warn!(
+                "languages: a slot of a kept file of {} was not written, so the repoint gives it: {e}",
+                crate::short_hash(&hash)
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Tracks and readings the tests of every module share.
@@ -1305,5 +1483,158 @@ mod tests {
                 searched_at: None,
             }
         );
+    }
+
+    // ── keeping a file anyway ────────────────────────────────────────────────
+
+    /// A library of the film 7 in two copies, each in a torrent added by hand and listed by the
+    /// debrid service: `kept`, in Russian, which an admin is about to keep, and `other`, in
+    /// English, which the film's slot names.
+    async fn two_copies_of_a_film() -> (AppState, UserRecord) {
+        let store = Store::in_memory();
+        let title = in_english(film(7, "A Film", "2020"));
+        for (hash, sound) in [("kept", "rus"), ("other", "eng")] {
+            let path = format!("{hash}.mkv");
+            let record = added_directly(vec![title.clone()], vec![film_file(&path, 5, 7)]);
+            store.put_torrent(hash.into(), record).await.unwrap();
+            let tracks = mkv(&[sound], &["eng"]);
+            store
+                .put_reading(hash.into(), path.clone(), 5, tracks, 1)
+                .await
+                .unwrap();
+            let info = crate::rd_client::TorrentInfo {
+                id: format!("id-{hash}"),
+                hash: hash.into(),
+                status: "downloaded".into(),
+                ..Default::default()
+            };
+            store
+                .put_infos(vec![(info.id.clone(), info)])
+                .await
+                .unwrap();
+        }
+        store
+            .put_selection(movie_slot(7), slot_entry("other", "other.mkv"))
+            .await
+            .unwrap();
+        let provider = std::sync::Arc::new(crate::provider::MockProvider::default());
+        let app =
+            crate::tasks::test_support::app_before_setup(store.clone(), provider, None, false)
+                .await;
+        let admin = crate::ui::test_support::person(&store, "Ada", crate::users::Role::Admin).await;
+        (app, admin)
+    }
+
+    fn slot_entry(hash: &str, path: &str) -> SelectionEntry {
+        SelectionEntry {
+            hash: hash.into(),
+            file_path: path.into(),
+        }
+    }
+
+    /// Rules 34 and 36: a keep stores who kept the file and when, with its size, and takes the
+    /// film's slot from the other copy; with no slot, it makes one.
+    #[tokio::test]
+    async fn a_keep_stores_the_decision_and_takes_the_films_slot() {
+        let (app, admin) = two_copies_of_a_film().await;
+        super::keep(&app, "KEPT", &["kept.mkv".to_string()], &admin, 42)
+            .await
+            .unwrap();
+        let keeps = app.store.try_all_keeps().await.unwrap();
+        let row = keeps["kept"]["kept.mkv"].clone().unwrap();
+        assert_eq!(
+            row,
+            Keep {
+                by: admin.id.clone(),
+                by_name: "Ada".into(),
+                at: 42,
+                bytes: 5,
+                ended_for: Vec::new(),
+            }
+        );
+        let slot = app.store.get_selection(movie_slot(7)).await;
+        assert_eq!(slot, Some(slot_entry("kept", "kept.mkv")));
+
+        let (app, admin) = two_copies_of_a_film().await;
+        app.store.remove_selection(movie_slot(7)).await.unwrap();
+        super::keep(&app, "kept", &["kept.mkv".to_string()], &admin, 42)
+            .await
+            .unwrap();
+        let slot = app.store.get_selection(movie_slot(7)).await;
+        assert_eq!(slot, Some(slot_entry("kept", "kept.mkv")));
+    }
+
+    /// Rule 34: a keep takes no slot of a copy the library cannot serve from (one still being
+    /// checked, one the debrid service does not list), nor one it is turned away for, and leaves a
+    /// slot whose copy is being played to the repoint. The decision is stored all the same.
+    #[tokio::test]
+    async fn a_keep_takes_no_slot_it_cannot_serve_from() {
+        for case in ["pending", "not listed", "turned away", "being played"] {
+            let (app, admin) = two_copies_of_a_film().await;
+            match case {
+                "pending" => {
+                    let mut rec = app.store.get_torrent("kept".into()).await.unwrap();
+                    rec.status = OwnedStatus::Pending;
+                    app.store.put_torrent("kept".into(), rec).await.unwrap();
+                }
+                "not listed" => app
+                    .store
+                    .remove_infos(vec!["id-kept".into()])
+                    .await
+                    .unwrap(),
+                "turned away" => {
+                    let row = crate::turned_away::TurnedAwayRow {
+                        hash: "kept".into(),
+                        name: None,
+                        scope: crate::turned_away::Scope::Everything,
+                        titles: vec![TitleRef {
+                            kind: MediaKind::Movie,
+                            tmdb_id: 7,
+                        }],
+                        reason: crate::turned_away::Reason::WrongLanguage,
+                        by: admin.id.clone(),
+                        by_name: "Ada".into(),
+                        at: 1,
+                    };
+                    app.store.turn_away(vec![row]).await.unwrap();
+                }
+                _ => app.read_activity.touch("other").await,
+            }
+            super::keep(&app, "kept", &["kept.mkv".to_string()], &admin, 42)
+                .await
+                .unwrap();
+            let keeps = app.store.try_all_keeps().await.unwrap();
+            assert!(keeps["kept"].contains_key("kept.mkv"), "{case}");
+            let slot = app.store.get_selection(movie_slot(7)).await;
+            assert_eq!(slot, Some(slot_entry("other", "other.mkv")), "{case}");
+        }
+    }
+
+    /// The screen of a keep is drawn from what a keep would take: the slots another copy holds.
+    #[tokio::test]
+    async fn the_slots_a_keep_takes_are_those_it_would_write() {
+        let (app, _) = two_copies_of_a_film().await;
+        let rec = app.store.get_torrent("kept".into()).await.unwrap();
+        let paths = ["kept.mkv".to_string()];
+        let taken = slots_to_take(&app.store, "kept", &rec, &paths)
+            .await
+            .unwrap();
+        assert_eq!(
+            taken,
+            [Taken {
+                slot: movie_slot(7),
+                path: "kept.mkv".into(),
+                now: Some(slot_entry("other", "other.mkv")),
+            }]
+        );
+        // A film's slot naming any file of the copy is the copy's already.
+        app.store
+            .put_selection(movie_slot(7), slot_entry("kept", "elsewhere.mkv"))
+            .await
+            .unwrap();
+        let taken = slots_to_take(&app.store, "kept", &rec, &paths)
+            .await
+            .unwrap();
+        assert!(taken.is_empty(), "{taken:?}");
     }
 }

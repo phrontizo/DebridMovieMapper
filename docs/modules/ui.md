@@ -37,7 +37,7 @@ The check behind that answer ranks the releases (`AcquisitionEngine::rank_candid
 8. `GET /ui` and `GET /ui/` redirect to the signed-in user's own watchlist, `/ui/watchlist` (`pages::HOME`), `GET /ui/library` and `GET /ui/posters/...` go to the library page and the poster route (below), `/ui/users` and every path under it go to the users page, `/ui/finished` goes to the finished titles page, `/ui/settings` and every path under it go to the Settings page, and `GET /ui/about` goes to the About page.
    `GET /ui/watchlist` goes to the watchlist page, and `POST /ui/list/add`, `/ui/list/remove` and `/ui/list/keep` go to the list routes (below).
    `GET /ui/title/{m|s}/{id}` and `GET /ui/title/{m|s}/{id}/availability` go to a title's page (below), and `GET` and `POST /ui/title/{m|s}/{id}/change` and `GET /ui/title/s/{id}/started` to the change of a title on one's own list (below).
-   `/ui/copy/{id}`, `/ui/copy/{id}/change`, `/ui/copy/{id}/undo` and `/ui/copy/{id}/bad` go to a copy's page (below).
+   `/ui/copy/{id}`, `/ui/copy/{id}/change`, `/ui/copy/{id}/undo`, `/ui/copy/{id}/bad`, `/ui/copy/{id}/keep` and `/ui/copy/{id}/unkeep` go to a copy's page (below).
    Any other path answers 404, with the navigation for the signed-in user and the words "There is no page at this address. Go to your watchlist.", whose second sentence links to the watchlist (`pages::home_link`).
    The same page drawn with no signed-in user, as the webhook's address read with a GET and an unknown setup form are, ends "Go to the start page." instead, linking to `/ui`, which sends a person to sign-in or to setup, or, if they are signed in, to their watchlist (`pages::not_found`).
    The refusals of the users page, the Settings page and the finished titles page to someone who is not an admin, and the Settings page's answer when its record cannot be read, end with the same link.
@@ -1175,10 +1175,10 @@ Below the box, "Releases DMM never fetches for this title" lists each row of the
 
 ## A copy's page
 
-`pages/copy.rs` serves `/ui/copy/{id}` and its three steps, `/ui/copy/{id}/change` and `/ui/copy/{id}/undo` (rules 31 to 39 of the re-match design), and `/ui/copy/{id}/bad` (rules 22 to 26 and 32 to 34 of the releases design, below).
+`pages/copy.rs` serves `/ui/copy/{id}` and its three steps, `/ui/copy/{id}/change` and `/ui/copy/{id}/undo` (rules 31 to 39 of the re-match design), `/ui/copy/{id}/bad` (rules 22 to 26 and 32 to 34 of the releases design, below), and `/ui/copy/{id}/keep` and `/ui/copy/{id}/unkeep` (rules 33 to 37 and 40 of the unread-files design, below).
 The id is the first 16 characters of the copy's hash, in lower case (`copy::copy_path`), so the address names no title; an id that no record has, or that two records share, answers 404 with the page every unknown address gets.
 The page and every step, GET and POST, are for admins: anyone else gets 403, "Admins only", with "Only an admin can change what a copy is." and the link to the watchlist, whether or not a copy has the id.
-The mark as bad answers a member with the same page and "Only an admin can change a copy or mark it as bad." (`a_member_or_a_visitor_signed_out_cannot_mark_a_copy_as_bad`).
+The mark as bad answers a member with the same page and "Only an admin can change a copy or mark it as bad." (`a_member_or_a_visitor_signed_out_cannot_mark_a_copy_as_bad`), and so do the keep and its end (`a_member_is_given_neither_screen`).
 A store read that fails answers 503, "Copy unavailable".
 
 The page's heading is the copy's name at the debrid service, from the cached listing, or the name of its largest file when the listing is gone, and "A copy" when its files are not read either.
@@ -1196,7 +1196,8 @@ A second `p.languages` says what the file counts as (`copy::standing_line`, rule
 A file with the wrong sound says "Its sound is not in the language set. DMM replaces it when it finds a better release.", one without the wanted subtitles "It has no subtitles in the language set. DMM replaces it when it finds one with the same picture or better.", and each stops after its first sentence when the upgrade pass would not replace the file (ruling AD): while the engine is off (`with_the_engine_off_nothing_is_promised`), for a title the pass leaves alone for the lists, leaving or only come along, as `upgrade::left_alone_for_the_lists` says, and while `Store::list_snapshot` fails.
 A set DMM could not split, a file before setup is finished and one in the day after a language change keep both sentences, since the replacement only waits.
 A file due a read says "DMM has not checked its languages yet." alone.
-A file that passed, one that is unchecked for another reason and one an admin keeps have no second line, and a file with no reading, such as an AVI, has no first line; a file shown beside a title, or as nothing, has neither (`a_file_placed_on_nothing_has_no_line`).
+A file that passed and one that is unchecked for another reason have no second line, and a file with no reading, such as an AVI, has no first line; a file shown beside a title, or as nothing, has neither (`a_file_placed_on_nothing_has_no_line`).
+A file an admin keeps for every slot says who keeps it in the second line, with what it would count as without the decision (`Judged::standing_unkept`, rule 40): "Kept by Ada on 3 Dec, though its sound is not in the language set.", "Kept by Ada on 3 Dec, though it has no subtitles in the language set.", or "Kept by Ada on 3 Dec." for a file that would pass; a decision that does not decode says "DMM keeps this file: who chose that could not be read." (ruling E; `a_kept_file_that_cannot_be_read_or_now_passes_says_who_keeps_it`).
 The page reads only the copy's own readings and keeps (`Store::try_languages_of`), and judges them with the records that hold any of its titles, which `find` keeps as `Held::relatives`, since a title's languages may come from any of its copies.
 While the readings or the decisions to keep a file cannot be read, a `p.problem` under the heading "Files" of a copy with a film or episode file DMM reads (an MKV or MP4) says "The languages of this copy's files could not be read." and no file says anything of its languages; the rest of the page is drawn as before (`readings_that_cannot_be_read_leave_the_page_whole`).
 Either way the corrections are paired with every file at once (`corrections::by_listed_path`, ruling 4), so of two files of one name and size in two folders each keeps its own correction, and one correction is drawn on one file.
@@ -1252,6 +1253,26 @@ It changes no slot, fetches nothing and deletes nothing: the copy keeps serving,
 It answers 303 to `?did=bad`, or `?did=bad&file={index}`, whose page says in the good colour "Marked as bad." or "S02E03 marked as bad.", followed by what DMM does next, drawn only while the rows exist; for a file a link under the notice, "Pick another release for S02E03", leads to the show's page with `season` and `episode` set and the fragment `#releases`, which lands on the box of releases, unless nobody lists the show; it is there for a special or a watched episode too, since another release can still be picked for it.
 A post with no reason, or one the form does not offer, draws the form again with 422 and "Choose why it is bad." and writes nothing (`a_mark_with_no_reason_is_asked_again_and_writes_nothing`); a write that fails answers 503, "Not marked", logged at warn with the first 8 characters of the hash (`a_mark_that_cannot_be_saved_says_so_and_marks_nothing`).
 A member gets 403 for the form and the post, and a visitor signed out 401 for the post, and neither writes a row (`a_member_or_a_visitor_signed_out_cannot_mark_a_copy_as_bad`).
+A mark ends the decisions to keep what it marks before it writes its rows: every file of the copy for the whole copy, the one file for an episode file (`Store::stop_keeping`, rule 37; `marking_the_copy_or_the_file_as_bad_ends_it`); a failure to end them writes no row and answers the same 503.
+
+### Keeping a file anyway
+
+A file whose languages fail the check, with the wrong sound or without the wanted subtitles as its page shows it, offers "Keep this file anyway", a link to `…/keep?file={index}`, in a row of its own under its lines, unless the copy is turned away for everything or for every episode the file is placed on, or its marks cannot be read (`Marks::keepable`).
+While two such files or more are offered, a row under the heading "Files" offers "Keep this copy anyway", a link to `…/keep` (`keeping_the_copy_keeps_only_its_failing_files`).
+A file kept for every slot offers "Stop keeping it", a link to `…/unkeep?file={index}`; no link ends every decision of the copy at once, though the address does.
+A file that passed, one due a read and one beside a title offer neither (`a_file_that_passes_or_is_due_offers_nothing`).
+
+`GET …/keep` draws the confirming screen (`Steps::confirms`), headed by the link's words, under the file's name, size and what it is shown as, or the release's name, with one filled button, "Keep it", which waits as "Keeping…", and "Back to the copy".
+Its sentences say "DMM no longer judges it by its languages, and no upgrade replaces it.", or the first clause alone where the upgrade pass would not replace the file (ruling AD); "The library plays it for S02E03, in place of the copy it plays now." only while another copy's file holds a slot the keep would take (`languages::slots_to_take`; `the_screen_names_the_slot_only_when_another_copy_holds_it`); and "It still goes when nobody lists Breaking Bad (2008).", left out for a set DMM could not split.
+A file that no longer fails gets "The file is no longer one DMM would replace.", and one kept already "Kept.", each with 409 and no button.
+`POST …/keep` keeps the file, or every failing file of the copy, through `languages::keep`, under the admin's name and the request's time, and answers 303 to `?did=kept&file={index}` or `?did=kept`, whose page says "Kept." in the good colour while the store agrees (`keeping_a_file_stores_who_and_when_and_takes_its_slot`).
+Sent again for a file kept already, it leads to the same address and changes nothing.
+Sent for a file that no longer fails, or one that is gone, it changes nothing and answers 409 with the copy's page and "Nothing was changed: the file is no longer one DMM would replace."; an index that names no file of the record answers 404.
+
+`GET …/unkeep` is the same screen, headed "Stop keeping it", saying "DMM judges it by its languages again, and replaces it when it finds a better release.", or the first clause alone where the file would pass or the upgrade pass would not replace it, with one filled button, "Stop keeping it", which waits as "Stopping…"; a file nobody keeps gets "No longer kept." with 409 and no button.
+`POST …/unkeep` deletes the decision (`Store::stop_keeping`) and answers 303 to `?did=unkept&file={index}` or `?did=unkept`, whose page says "No longer kept." while no decision is left; nothing is read again, so the file is judged by its stored reading (`stopping_judges_it_by_its_stored_languages_with_no_new_read`).
+Either post that cannot read the languages, or write the decision, answers 503 and changes nothing.
+The decision outlives the copy's record, so a copy removed and added back is still kept (`a_kept_copy_removed_and_added_back_is_still_kept`).
 
 ## A change of a title on one's own list
 
@@ -1454,6 +1475,8 @@ These forms carry them:
 | A copy's "Change it" (`POST /ui/copy/{id}/change`) | TMDB, and the library's records | "Changing…" |
 | A copy's "Remove the correction" (`POST /ui/copy/{id}/undo`) | The library's records | "Removing…" |
 | A copy's "Mark as bad" (`POST /ui/copy/{id}/bad`) | The lists and the library's records, to say what DMM does next | "Marking…" |
+| A copy's "Keep it" (`POST /ui/copy/{id}/keep`) | The languages, the marks and the slots, before it writes the decision and the slots | "Keeping…" |
+| A copy's "Stop keeping it" (`POST /ui/copy/{id}/unkeep`) | The store, which deletes the decision | "Stopping…" |
 | The search for what a title on one's own list really is (`GET /ui/title/{m|s}/{id}/change`) | TMDB | "Searching…" |
 | Its season and episode form (`GET /ui/title/{m|s}/{id}/change`) | TMDB, for the show's details and the season's episodes | "Checking…" |
 | Its "Change it" (`POST /ui/title/{m|s}/{id}/change`) | TMDB, and the library's records | "Changing…" |

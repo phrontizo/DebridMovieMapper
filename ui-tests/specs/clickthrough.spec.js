@@ -232,6 +232,17 @@ const LEADS_TO = [
       (a.noticeGood && fresh(a, w) && /^(S\d{2}E\d{2}(?: to S\d{2}E\d{2})? marked|Marked) as bad\. (DMM fetches a replacement|Nothing is fetched)/.test(a.notice)) ||
       `no notice says it: ${a.notice ?? 'none'}`,
   },
+  {
+    // A keep, or its end, leads back to the copy's page, which says in the good colour what it did.
+    says: 'says the file is kept',
+    when: post(/^\/ui\/copy\/[0-9a-f]{16}\/keep$/),
+    holds: (a, c, w) => (a.noticeGood && fresh(a, w) && a.notice === 'Kept.') || `no notice says it: ${a.notice ?? 'none'}`,
+  },
+  {
+    says: 'says the file is no longer kept',
+    when: post(/^\/ui\/copy\/[0-9a-f]{16}\/unkeep$/),
+    holds: (a, c, w) => (a.noticeGood && fresh(a, w) && a.notice === 'No longer kept.') || `no notice says it: ${a.notice ?? 'none'}`,
+  },
   { says: 'signs in', when: post('/ui/signin'), holds: (a) => a.signedIn || 'nobody is signed in' },
   { says: 'signs out', when: post('/ui/signout'), holds: (a) => (!a.signedIn && a.path.startsWith('/ui/signin')) || 'someone is still signed in' },
   { says: 'says the title is on the list', when: post('/ui/list/add'), holds: listNotice(/ is (back )?on (your|.+'s) list\.$/) },

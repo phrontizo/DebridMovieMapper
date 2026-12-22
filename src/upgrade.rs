@@ -3881,6 +3881,7 @@ pub(crate) async fn swap_in_pick(
     if !stands {
         return Err("the pick's record no longer stands".into());
     }
+    end_keeps_for_pick(app, &hash, &records, &writes).await?;
     match app.store.swap_in_pick_slots(writes).await {
         Ok(true) => {}
         Ok(false) => return Err("a slot changed since the swap read it".into()),
@@ -3903,6 +3904,66 @@ pub(crate) async fn swap_in_pick(
     )
     .await;
     prune_claimed(app, &hash, &pruned, &listing, &[]).await;
+    Ok(())
+}
+
+/// End, for each slot of `writes`, an admin's decision to keep a file of another copy than the pick
+/// `hash` that is placed on that slot (rule 37 of the unread-files design), so the repoint does not
+/// give the slot back to the kept file. The decision stands for the file's other slots. A keep of a
+/// copy with no record holds no slot and is left as it is. A decision that cannot be read or ended
+/// holds the pick back, since the kept file would take the slot back from it.
+async fn end_keeps_for_pick(
+    app: &AppState,
+    hash: &str,
+    records: &[(String, crate::torrents::TorrentRecord)],
+    writes: &[crate::store::PickSlotWrite],
+) -> Result<(), PickNotSwapped> {
+    let keeps = app
+        .store
+        .try_all_keeps()
+        .await
+        .map_err(|e| format!("the kept files could not be read ({e})"))?;
+    for (kept_hash, rows) in &keeps {
+        if kept_hash.eq_ignore_ascii_case(hash) {
+            continue;
+        }
+        let Some((_, rec)) = records
+            .iter()
+            .find(|(h, _)| h.eq_ignore_ascii_case(kept_hash))
+        else {
+            continue;
+        };
+        for (path, row) in rows {
+            let Some(file) = rec.read_files().iter().find(|f| &f.path == path) else {
+                continue;
+            };
+            let slots = crate::languages::slots_of(&file.placement);
+            for write in writes.iter().filter(|w| slots.contains(&w.slot)) {
+                let ended = row
+                    .as_ref()
+                    .is_some_and(|k| k.ended_for.contains(&write.slot));
+                if ended {
+                    continue;
+                }
+                let end = app
+                    .store
+                    .end_keep_for(kept_hash.clone(), path.clone(), write.slot.clone())
+                    .await;
+                if let Err(e) = end {
+                    let why = format!(
+                        "a kept file of {} could not be let go ({e})",
+                        short_hash(kept_hash)
+                    );
+                    return Err(why.into());
+                }
+                info!(
+                    "picking: a kept file of {} is no longer kept for {}",
+                    short_hash(kept_hash),
+                    write.slot
+                );
+            }
+        }
+    }
     Ok(())
 }
 
@@ -10582,6 +10643,75 @@ mod tests {
         }
     }
 
+    /// Rule 37: a pick swapped into a slot ends an admin's decision to keep another copy's file
+    /// for that slot alone. The kept file of two episodes keeps the other one, and a decision that
+    /// cannot be ended holds the pick back.
+    #[tokio::test]
+    async fn picking_another_release_ends_it_for_that_episode_only() {
+        use crate::torrents::fixtures::{added_directly, episode_file, fetched, show};
+        const DOUBLE: &str = "old/S01E05E06.mkv";
+        let (e5, e6) = (
+            crate::store::episode_slot(7, 1, 5),
+            crate::store::episode_slot(7, 1, 6),
+        );
+        for decodes in [true, false] {
+            let store = mem_store().await;
+            let title = in_english(show(7, "A Show", "2020"));
+            let file = episode_file(DOUBLE, 1, 7, &[(1, 5), (1, 6)]);
+            let hold = added_directly(vec![title.clone()], vec![file]);
+            store.put_torrent("hold".into(), hold).await.unwrap();
+            let tracks = russian().tracks;
+            store
+                .put_reading("hold".into(), DOUBLE.into(), 1, tracks, 1)
+                .await
+                .unwrap();
+            let files = vec![episode_file("new/S01E05.mkv", 1, 7, &[(1, 5)])];
+            let pick = fetched(&title, vec![title.clone()], files);
+            store.put_torrent("hpick".into(), pick).await.unwrap();
+            for slot in [&e5, &e6] {
+                let entry = SelectionEntry {
+                    hash: "hold".into(),
+                    file_path: DOUBLE.into(),
+                };
+                store.put_selection(slot.clone(), entry).await.unwrap();
+            }
+            if decodes {
+                let row = (DOUBLE.to_string(), keep(&[]));
+                store.keep_files("hold".into(), vec![row]).await.unwrap();
+            } else {
+                store.put_raw_row("kept_files", &format!("hold|{DOUBLE}"), b"not a decision");
+            }
+            let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+                torrents: listing_of(&["hold", "hpick"]),
+                ..Default::default()
+            });
+            let app = app_with(Arc::new(MockScraper::default()), provider, store.clone());
+
+            let swapped = swap_in_pick(
+                &app,
+                &app.config.get(),
+                (MediaType::Show, 7),
+                "hpick",
+                &[(e5.clone(), "new/S01E05.mkv".to_string())],
+                vec![(e5.clone(), crate::selection::fixtures::mark("hpick"))],
+                true,
+            )
+            .await;
+            let serves = |slot: String| async { store.get_selection(slot).await.unwrap().hash };
+            if !decodes {
+                assert!(swapped.is_err(), "a decision that cannot be ended");
+                assert_eq!(serves(e5.clone()).await, "hold");
+                continue;
+            }
+            assert!(swapped.is_ok(), "{:?}", swapped.err());
+            assert_eq!(serves(e5.clone()).await, "hpick");
+            assert_eq!(serves(e6.clone()).await, "hold");
+            let keeps = store.try_all_keeps().await.unwrap();
+            let row = keeps["hold"][DOUBLE].clone().unwrap();
+            assert_eq!(row.ended_for, std::slice::from_ref(&e5));
+        }
+    }
+
     /// A pack the swap replaces stays while the files of the new one that would serve its checked
     /// episodes are unread, before and after the scan has placed them.
     #[tokio::test]
@@ -14127,6 +14257,8 @@ mod tests {
         offers: Arc<Offers>,
         prober: Arc<SoundAt>,
         added: Arc<std::sync::Mutex<Vec<String>>>,
+        /// The torrents deleted from the account, which it no longer lists.
+        deleted: Arc<std::sync::Mutex<Vec<String>>>,
         listings: Arc<AtomicUsize>,
         /// The file list of every torrent, by hash, which is its id too.
         infos: std::collections::HashMap<String, TorrentInfo>,
@@ -14230,6 +14362,7 @@ mod tests {
                 found.push((offer.wanted, offer.candidate));
             }
             let added = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
             let listings = Arc::new(AtomicUsize::new(0));
             // Each file resolves to its own link: a pack's files are read one by one.
             let provider = MockProvider {
@@ -14238,6 +14371,7 @@ mod tests {
                 resolve_by_link: true,
                 lists_what_changed: true,
                 added: added.clone(),
+                deleted: deleted.clone(),
                 get_torrents_calls: listings.clone(),
                 ..Default::default()
             };
@@ -14259,6 +14393,7 @@ mod tests {
                 offers,
                 prober,
                 added,
+                deleted,
                 listings,
                 infos,
                 placed,
@@ -15237,6 +15372,52 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Rule 34: a kept copy of a film that has left the account holds nothing while it is gone, so
+    /// the other copy of the film is upgraded; when it comes back, it takes the film back, and the
+    /// copy the upgrade fetched stays in the account.
+    #[tokio::test]
+    async fn a_kept_copy_that_left_the_account_holds_nothing_until_it_returns() {
+        let kept = {
+            let file = film_file_of(OLD_FILM, SET_FILM, q1080_web());
+            crate::torrents::fixtures::added_directly(vec![the_film(SET_FILM)], vec![file])
+        };
+        let other = {
+            let file = film_file_of("M.2020.720p.mkv", SET_FILM, q720_web());
+            crate::torrents::fixtures::added_directly(vec![the_film(SET_FILM)], vec![file])
+        };
+        let new = offer(FILM_WANTED, "hnew", "1080p.BluRay", english());
+        let shelf = Shelf::with_slots(
+            vec![
+                ("hold", kept, vec![russian()]),
+                ("hother", other, vec![english()]),
+            ],
+            vec![new],
+        )
+        .await;
+        let store = &shelf.app.store;
+        let row = (OLD_FILM.to_string(), keep(&[]));
+        store.keep_files("hold".into(), vec![row]).await.unwrap();
+        let slot = movie_slot(SET_FILM);
+        assert_eq!(shelf.serves(slot.clone()).await, "hold");
+
+        // The kept copy leaves the account.
+        shelf.deleted.lock().unwrap().push("hold".into());
+        shelf.day().await;
+        assert!(shelf.asked().contains(&FILM_WANTED));
+        assert_eq!(shelf.added(), ["hnew"]);
+        assert!(shelf.holds().await.contains(&"hnew".to_string()));
+
+        // It comes back, and takes the film back.
+        shelf.deleted.lock().unwrap().retain(|id| id != "hold");
+        shelf.scan().await;
+        assert_eq!(shelf.serves(slot.clone()).await, "hold");
+        let deleted = shelf.deleted.lock().unwrap().clone();
+        assert!(!deleted.contains(&"hnew".to_string()), "{deleted:?}");
+        assert!(!deleted.contains(&"hold".to_string()), "{deleted:?}");
+        let keeps = store.try_all_keeps().await.unwrap();
+        assert!(keeps["hold"].contains_key(OLD_FILM), "{keeps:?}");
     }
 
     /// Rule 14: the pass ends before it lists the account.

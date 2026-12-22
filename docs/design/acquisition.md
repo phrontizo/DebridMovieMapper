@@ -208,6 +208,10 @@ A fetched MKV or MP4 in which the check found no tracks is unchecked.
 After a swap, a copy other than the new one lets the old copy go only when it also serves at least as well, as dedup compares them.
 While the stored readings cannot be read no slot moves, no upgrade is staged and nothing is deleted as a duplicate; a single reading that does not decode makes its file unread until the reading job has read it again.
 An admin's decision to keep a file puts it in its slot before any other copy, and its torrent is not removed as a duplicate or after a swap (rule 34).
+An admin makes the decision on the copy's page, and `languages::keep` writes it, then gives the file its slots, only for a `Verified` copy the debrid service lists.
+A kept copy that has left the account holds nothing: the upgrade pass looks only at the copies in the listing, so another copy of the film is served and upgraded, and the kept copy takes the film back through the repoint when it returns (`a_kept_copy_that_left_the_account_holds_nothing_until_it_returns`).
+A kept copy still goes with its title once nobody lists it (`a_kept_copy_leaves_with_its_title`).
+The decision ends when an admin stops keeping the file, when the copy or the file's episode is marked as bad, and, for one slot alone, when a pick is swapped into that slot (rule 37).
 
 The daily upgrade pass replaces a film or a single episode whose file has the wrong sound with the best ready release within the cap that passes its check (rules 20 to 30, `docs/modules/upgrade.md`).
 Such a file sets no bar, so with no other copy of the title a lower resolution replaces it too, and one above the cap goes whatever `ALLOW_RESOLUTION_DOWNGRADE` says.

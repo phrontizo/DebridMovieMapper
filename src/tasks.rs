@@ -14785,6 +14785,65 @@ mod reconcile_wanted_tests {
         assert!(store.get_owned("aaa".into()).await.is_none());
     }
 
+    /// Rule 38 of the unread-files design: a copy an admin keeps whatever its languages are goes
+    /// with its title once nobody lists it, as any copy does, and the decision outlives it.
+    #[tokio::test]
+    async fn a_kept_copy_leaves_with_its_title() {
+        let store = mem_store();
+        store
+            .put_owned(
+                "aaa".into(),
+                owned_record(1396, MediaKind::Series, mirror()),
+            )
+            .await
+            .unwrap();
+        let row = (
+            "Show.S01E01.mkv".to_string(),
+            crate::languages::fixtures::keep(&[]),
+        );
+        store.keep_files("aaa".into(), vec![row]).await.unwrap();
+        leaving(&store, (MediaType::Show, 1396), 1_000).await;
+        identify(&store, &[("t1", "AAA")]).await;
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            torrents: vec![torrent("t1", "AAA")],
+            deleted: deleted.clone(),
+            ..Default::default()
+        });
+        let tmdb = Arc::new(crate::tmdb_client::TmdbClient::offline().await);
+        let engine = super::test_support::test_engine(
+            provider.clone(),
+            store.clone(),
+            Arc::new(crate::scraper::MockScraper::default()),
+            None,
+            tmdb.clone(),
+        )
+        .await;
+        let idle = Arc::new(crate::read_activity::ReadActivity::without_startup_grace());
+        let config = super::test_support::default_config();
+        let gate = crate::account_move::RunGate::default();
+        let cinemeta = crate::cinemeta::CinemetaClient::offline().await;
+        reconcile_wanted(
+            &engine,
+            &provider,
+            &tmdb,
+            &store,
+            &idle,
+            Duration::from_secs(300),
+            WatchlistRun {
+                now: 1_000 + 604_800,
+                config: &config,
+                gate: &gate,
+                cinemeta: &cinemeta,
+            },
+        )
+        .await;
+        assert_eq!(deleted.lock().unwrap().as_slice(), &["t1".to_string()]);
+        assert!(store.get_owned("aaa".into()).await.is_none());
+        let keeps = store.try_all_keeps().await.unwrap();
+        assert!(keeps["aaa"].contains_key("Show.S01E01.mkv"), "{keeps:?}");
+    }
+
     /// A correction of a torrent the list rule is deleting is refused as changed, so it is never
     /// written over a copy that is going: the removal checks the torrent again and holds it from
     /// that check to the end of its deletes.
