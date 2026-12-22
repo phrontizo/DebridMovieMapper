@@ -140,7 +140,8 @@ impl DecidedTables {
         let keeps = store.try_all_keeps().await?;
         let languages_changed_at = store.languages_changed_at().await?;
         let settling = crate::languages::settling(languages_changed_at, now);
-        let judged = Judged::of(records, &store.try_all_readings().await?, &keeps, prefs);
+        let judged =
+            Judged::of(records, &store.try_all_readings().await?, &keeps, prefs).settled_at(now);
         // A pick does not hold a slot whose file has the wrong sound (rule 22 of the unread-files
         // design), so no reader of the marks sees its mark. In the day after a language setting
         // changed it still does, since the change may be put back.
@@ -769,12 +770,15 @@ fn best_supplier<'s, 'a>(
 /// other copy when that file has the wrong sound and another has not (rule 23 of the unread-files
 /// design), and on a kept file when that torrent's is another (rule 34). The copies are those
 /// [`plan_selection_repoints`] moves a slot between, ranked as it ranks them, and none turned away
-/// for the film, of an open pick or tagged only with other audio languages gets the slot. A film
-/// whose largest file is fine gets none, and nor does one with a slot, even one on an absent copy.
+/// for the film, of an open pick, or that may not serve a slot under `rules` and the title's sound
+/// (`Candidate::may_serve`: above the cap with `ALLOW_RESOLUTION_DOWNGRADE` on, or tagged only with
+/// other audio languages) gets the slot. A film whose largest file is fine gets none, and nor does
+/// one with a slot, even one on an absent copy.
 pub(crate) fn plan_missing_film_slots(
     records: &[(String, TorrentRecord)],
     selection: &[(String, SelectionEntry)],
     present: &[&TorrentInfo],
+    rules: RepointRules,
     prefs: &crate::config::QualityPrefs,
     decided: Decided<'_>,
 ) -> Vec<SlotCreation> {
@@ -816,10 +820,11 @@ pub(crate) fn plan_missing_film_slots(
                 c.hash != shown && !decided.open(&c.hash) && !decided.refuses(&c.hash, tmdb, None)
             })
             .filter_map(|c| Some(Candidate::of(c, c.files().file_for(None)?, &slot)))
+            .filter(|c| c.may_serve(rules, &audio))
             .filter(|c| match c.standing {
                 Standing::Kept => shown_standing != Standing::Kept,
                 Standing::WrongSound => false,
-                _ => shown_standing == Standing::WrongSound && !c.is_a_dub(&audio),
+                _ => shown_standing == Standing::WrongSound,
             })
             .collect();
         if let Some(best) = best_of(candidates) {
@@ -1276,7 +1281,7 @@ pub(crate) fn plan_slots(
         return (creations, Vec::new());
     }
     creations.extend(plan_missing_film_slots(
-        records, selection, present, prefs, decided,
+        records, selection, present, rules, prefs, decided,
     ));
     let repoints = plan_selection_repoints(records, selection, present, rules, prefs, decided);
     (creations, repoints)
@@ -4404,6 +4409,7 @@ mod tests {
             &records,
             &[],
             &present,
+            OFF,
             &crate::languages::fixtures::prefs(),
             tables.decided(),
         );
@@ -4462,12 +4468,34 @@ mod tests {
         let created_beside = |selection: &[(String, SelectionEntry)]| {
             let prefs = crate::languages::fixtures::prefs();
             let decided = tables.decided();
-            let plan = plan_missing_film_slots(&records, selection, &present, &prefs, decided);
+            let plan = plan_missing_film_slots(&records, selection, &present, OFF, &prefs, decided);
             plan.into_iter().map(|c| c.to.hash).collect::<Vec<_>>()
         };
         assert_eq!(created_beside(&[]), ["low"], "without a slot it gets one");
         let gone = [(movie_slot(FILM), sel("gone", "Film.mkv"))];
         assert!(created_beside(&gone).is_empty());
+    }
+
+    /// With `ALLOW_RESOLUTION_DOWNGRADE` on, a copy above the cap gets no slot, which the repoint
+    /// would never move one onto.
+    #[test]
+    fn a_film_with_no_slot_gets_none_on_a_copy_above_the_cap() {
+        let (records, listing) = film_held(&[("big", 1080), ("mid", 720), ("low", 480)]);
+        let present: Vec<&TorrentInfo> = listing.iter().collect();
+        let rows = vec![("big", russian()), ("mid", english()), ("low", english())];
+        let read = film_readings(rows);
+        let tables = judged_in(DecidedTables::default(), &records, &read, &Keeps::new());
+        let prefs = crate::languages::fixtures::prefs();
+        let capped = RepointRules {
+            max_resolution: 480,
+            allow_resolution_downgrade: true,
+        };
+        for (rules, to) in [(OFF, "mid"), (capped, "low")] {
+            let decided = tables.decided();
+            let plan = plan_missing_film_slots(&records, &[], &present, rules, &prefs, decided);
+            let on: Vec<String> = plan.into_iter().map(|c| c.to.hash).collect();
+            assert_eq!(on, [to], "{rules:?}");
+        }
     }
 
     /// Rule 34: a kept file is the one the library plays, so a film without a slot that would show

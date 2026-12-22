@@ -7104,6 +7104,20 @@ mod tests {
             assert_eq!(scraper.call_count(), 0);
         }
 
+        /// A release's line names a language its flags give, from the names a copy's page uses:
+        /// a release flagged 🇷🇴 says "Audio: Romanian".
+        #[tokio::test]
+        async fn a_line_names_the_language_of_a_release_flagged_ro() {
+            let flagged = result(61, "Alpha.2010.1080p.WEB.x264", "👤 5 💾 4 GB 🇷🇴\nRD+");
+            let (r, _, _, token) = setup(vec![flagged]).await;
+            listed(&r.store, &r.sam, FILM, EntryOrigin::Ui, 10).await;
+            let body = page_as(&r, &token, "/ui/title/m/1?releases=1").await;
+            let lines = release_lines(&body);
+            assert_eq!(lines.len(), 1, "{body}");
+            let line = text(lines[0]);
+            assert!(line.contains("4 GB · Audio: Romanian"), "{line}");
+        }
+
         /// A page that shows the list asks for it again with the other of `releases=1` and
         /// `releases=2`, so its address differs by more than `#releases`: a browser only scrolls
         /// to a fragment of the address it is on, and the press would then search nothing. Both

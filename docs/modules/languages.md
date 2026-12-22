@@ -126,6 +126,7 @@ Under the sound setting `original`, a title with no `spoken_languages` has never
 `Judged` therefore counts a sound failure of such a title as `Unchecked(LanguageUnknown)`, and leaves a pass a pass (`a_sound_failure_waits_for_the_title_s_spoken_languages`).
 
 A kept file is `Kept` for each slot its decision has not ended for, and is judged as any other for the rest (`a_kept_file_is_kept_for_the_slots_its_keep_has_not_ended_for`).
+A decision to keep that does not decode keeps nothing, and its file is judged by its languages (ruling AG of the unread-files plan).
 `holds_a_kept_file` answers for the whole torrent.
 It also holds for a kept file placed on no title, so that its torrent is not removed.
 
@@ -133,12 +134,18 @@ It also holds for a kept file placed on no title, so that its torrent is not rem
 The planners rank that copy of the record, and it is never written back (`as_judged_sets_only_what_the_tracks_answer`).
 `states_the_language` is true for a file whose tracks state a wanted language, and the test of a file's name for a dub is then not made (rule 21).
 
+`settled_at(now)` marks the files of torrents added by hand that were read with the wrong sound less than `SETTLE_SECS` (a day) before `now` (ruling AJ of the unread-files plan).
+`newly_wrong` answers for one such file, and dedup and a swap's prune let no copy make it redundant until the day is over.
+The copy's page offers "Keep this file anyway" only once the file is read, so the day gives an admin time to keep a dub somebody added on purpose.
+Its slot still moves at once, and a copy DMM fetched is not held back.
+`selection::DecidedTables::read` calls `settled_at`, and a `Judged` built without it holds nothing back.
+
 ## Waits
 
 `settling` is true for `SETTLE_SECS` (a day) after a language setting changed (rule 14).
 `same_languages` says whether two sets of preferences want the same languages, and a save for which it says no stores the time of the change (`app_state.md`).
 It compares the codes `probe::to_iso639_2` gives, so `en` and `eng` are one language while `zh` and `yue` are two, since a file that passes for `zh` can fail for `yue` (`a_change_of_the_code_is_a_change_of_language`).
-`search_due` says whether a file with the wrong sound is searched for again (rule 30): at once when it never was, `SEARCH_AGAIN_SECS` (a week) after a search that found nothing, or as soon as the day after a change is over.
+`search_due` says whether a file with the wrong sound, or one read and found unchecked, is searched for again (rule 30, ruling AK of the unread-files plan): at once when it never was, `SEARCH_AGAIN_SECS` (a week) after a search that found nothing, or as soon as the day after a change is over.
 A change counts only when its day was still running at the last search, or began after it: a later search already used the new setting.
 `Judged::still_being_read` says whether the reading job is still going through a torrent: one of its files that nobody keeps is due a read, and its newest reading is less than `HALF_READ_WAIT_SECS` (a day) old.
 The upgrade pass then replaces none of its files for its sound, so a pack in the wrong language throughout is replaced by one pack (planning decision 3 of the unread-files plan, `a_torrent_is_still_being_read_for_a_day_after_its_newest_reading`).

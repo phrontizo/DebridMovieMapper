@@ -48,6 +48,8 @@ So a right-language copy is never deleted in favour of a better-ranked dub.
 A file whose stored tracks state a wanted language is no dub, whatever its name says (`tracks_that_state_the_language_outweigh_a_name_that_says_rus`).
 Before the ranks, dedup asks whether the languages of one file let it cost the other (`languages::may_replace`, rules 15, 16, 18 and 20 of `docs/superpowers/specs/2026-12-21-checking-unread-files-design.md`).
 A copy with the wrong sound makes no other redundant, and is redundant itself beside any copy that passed, a worse one too (`a_wrong_sound_copy_goes_once_a_checked_copy_is_there`, `a_wrong_sound_copy_alone_stays`).
+In a torrent added by hand it becomes redundant only once its reading is a day old (`languages::Judged::settled_at`, ruling AJ of the unread-files plan), so an admin has a day to keep a dub somebody added on purpose (`a_dub_added_by_hand_is_deleted_only_a_day_after_its_read`, `a_dub_kept_within_the_day_of_its_read_is_never_deleted`).
+Its slot moves at once, and a copy DMM fetched is not held back (`a_dub_dmm_fetched_is_not_held_back_after_its_read`).
 A copy whose file nobody has read makes no other redundant either, so a torrent added by hand costs no copy until the reading job has read it (`two_unread_copies_delete_neither`, `an_unread_1080p_pack_deletes_no_checked_720p_copy`).
 An unchecked copy costs neither one that passed nor one with the wrong sound (`an_unchecked_copy_deletes_no_wrong_sound_one_and_no_checked_one`).
 One that passed with no language stated costs none that states a wanted one (`a_copy_that_passes_with_no_stated_language_deletes_no_copy_that_states_it`).

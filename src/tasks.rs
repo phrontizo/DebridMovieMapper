@@ -3622,7 +3622,9 @@ pub(crate) struct AfterTheSwap<'a> {
 /// Of the torrents `replaced`, whose copies of the title `title` a swap has just replaced, those
 /// that hold a copy of it no copy left may take the place of. The staged copy may when the sound and
 /// subtitles of the two files let it ([`crate::languages::may_replace`], rules 15, 16 and 18 of the
-/// unread-files design), since the visit has compared their quality. Any other copy left must also
+/// unread-files design), since the visit has compared their quality, but not of a file of a torrent
+/// added by hand read with the wrong sound less than a day ago (ruling AJ,
+/// [`crate::languages::Judged::settled_at`]). Any other copy left must also
 /// serve the film or the episode at least as well, as dedup compares the two
 /// ([`WeighedCopy::serves_at_least_as_well_as`], ruling W): a far worse copy that happens to be
 /// there costs no checked one. A copy left is one of a counting `Verified` record outside
@@ -3680,6 +3682,8 @@ pub(crate) fn irreplaceable_torrents(
                     .map(|standing| WeighedCopy {
                         rank: crate::release::quality_rank(quality),
                         standing,
+                        newly_wrong: standing == crate::languages::Standing::WrongSound
+                            && decided.judged.holds_newly_wrong(hash),
                         ..WeighedCopy::judged(0, hash, copy, "", decided)
                     })
                     .collect(),
@@ -3733,7 +3737,9 @@ pub(crate) fn irreplaceable_torrents(
         left.iter().any(|(staged, copies)| {
             let takes_the_place = |new: &WeighedCopy, old: &WeighedCopy| {
                 if *staged {
-                    !new.turned_away && crate::languages::may_replace(new.standing, old.standing)
+                    !new.turned_away
+                        && !old.newly_wrong
+                        && crate::languages::may_replace(new.standing, old.standing)
                 } else {
                     new.serves_at_least_as_well_as(old)
                 }
@@ -3841,6 +3847,9 @@ struct WeighedCopy {
     dub: bool,
     /// What that file counts as by its sound and subtitles.
     standing: crate::languages::Standing,
+    /// That file has the wrong sound, but was read too lately to make the copy redundant
+    /// ([`crate::languages::Judged::newly_wrong`], ruling AJ of the unread-files plan).
+    newly_wrong: bool,
     /// The torrent is turned away for the film or the episode: it serves it worse than any copy
     /// that is not (rule 25 of the releases design).
     turned_away: bool,
@@ -3863,11 +3872,14 @@ impl WeighedCopy {
         let (tmdb_id, episode) = copy.tmdb_and_episode();
         let slot = copy.slot();
         let turned_away = decided.refuses(hash, tmdb_id, episode);
+        let standing = decided.judged.standing(hash, path, &slot);
         WeighedCopy {
             torrent,
             rank: crate::release::quality_rank(None),
             dub: false,
-            standing: decided.judged.standing(hash, path, &slot),
+            standing,
+            newly_wrong: standing == crate::languages::Standing::WrongSound
+                && decided.judged.newly_wrong(hash, path),
             turned_away,
             picked: !turned_away && decided.picked(&slot, hash),
         }
@@ -3902,11 +3914,13 @@ impl WeighedCopy {
     /// does not serve as well as one that did. A picked copy does as well as any other left.
     /// Otherwise it does when its rank is the same or better and it is no dub unless `mine` is one
     /// too. A `mine` turned away or with the wrong sound ranks below every other copy, and with the
-    /// wrong sound it is worse than any dub.
+    /// wrong sound it is worse than any dub, except in the day after a file of a torrent added by
+    /// hand was read with it ([`WeighedCopy::newly_wrong`]): then no copy serves as well.
     fn serves_at_least_as_well_as(&self, mine: &WeighedCopy) -> bool {
         let wrong_sound = mine.standing == crate::languages::Standing::WrongSound;
         !self.turned_away
             && !mine.picked
+            && !mine.newly_wrong
             && crate::languages::may_replace(self.standing, mine.standing)
             && (self.picked
                 || wrong_sound
@@ -12745,6 +12759,61 @@ mod tests {
         let rus = readings(vec![("only", "Film.mkv", russian())]);
         let none = crate::selection::DecidedTables::default();
         assert!(dedup_judged(&records, &rus, &Keeps::new(), none).is_empty());
+    }
+
+    /// What dedup removes, at day ten, of `big`, Skyfall at 1080p whose file was read as Russian
+    /// `read_ago` seconds before, which came as `origin` says, and of `small`, a copy at 720p in
+    /// English added by hand, with the files `keeps` names kept. Every title is kept.
+    fn dedup_of_a_dub(origin: Origin, read_ago: u64, keeps: &Keeps) -> Vec<String> {
+        let now = 10 * 86_400;
+        let mut big = skyfall_at("Big.mkv", 1080);
+        big.origin = origin;
+        let records = recs(vec![("big", big), ("small", skyfall_at("Small.mkv", 720))]);
+        let dub = Reading {
+            at: now - read_ago,
+            ..russian()
+        };
+        let rows = vec![("big", "Big.mkv", dub), ("small", "Small.mkv", english())];
+        let prefs = crate::languages::fixtures::prefs();
+        let tables = crate::selection::DecidedTables {
+            judged: Judged::of(&records, &readings(rows), keeps, &prefs).settled_at(now),
+            ..Default::default()
+        };
+        let kept: Vec<_> = every_title(&records).into_iter().collect();
+        dedup_decided(&records, &kept, &[], &tables)
+    }
+
+    /// Ruling AJ: a dub added by hand beside a checked copy goes a day after its read, not
+    /// before, so an admin has the day to keep it.
+    #[test]
+    fn a_dub_added_by_hand_is_deleted_only_a_day_after_its_read() {
+        let none = Keeps::new();
+        let day = crate::languages::SETTLE_SECS;
+        for (ago, goes) in [(60, false), (day - 1, false), (day, true), (3 * day, true)] {
+            let removed = dedup_of_a_dub(Origin::AddedDirectly, ago, &none);
+            assert_eq!(removed == ["big"], goes, "read {ago} s ago: {removed:?}");
+        }
+    }
+
+    /// Ruling AJ: kept within the day of its read, the dub is not deleted then, nor ever after.
+    #[test]
+    fn a_dub_kept_within_the_day_of_its_read_is_never_deleted() {
+        let day = crate::languages::SETTLE_SECS;
+        let unkept = dedup_of_a_dub(Origin::AddedDirectly, 3_600, &Keeps::new());
+        assert!(unkept.is_empty(), "before the admin keeps it: {unkept:?}");
+        let big = keeping(&[("big", "Big.mkv")]);
+        for ago in [3_600, day, 9 * day] {
+            let removed = dedup_of_a_dub(Origin::AddedDirectly, ago, &big);
+            assert!(removed.is_empty(), "read {ago} s ago: {removed:?}");
+        }
+    }
+
+    /// Ruling AJ holds back only a copy added by hand: DMM checked what it fetched, and nobody
+    /// added it on purpose.
+    #[test]
+    fn a_dub_dmm_fetched_is_not_held_back_after_its_read() {
+        let removed = dedup_of_a_dub(Origin::Fetched, 60, &Keeps::new());
+        assert_eq!(removed, ["big"]);
     }
 
     #[test]

@@ -64,6 +64,7 @@ When a file of an episode has the wrong sound and no file that carries it first 
 `plan_slots` gives what the executor plans, and `episodes_given_the_right_sound` the episodes of a show whose slot it moves onto, or makes on, a file without the wrong sound, which the upgrade pass then searches for no replacement (`upgrade.md`).
 `plan_missing_film_slots` looks at a film with no slot, and at the copy the VFS shows for it.
 When that copy has the wrong sound it gives the slot to the best copy that has not, and when another copy is kept it gives the slot to that one (rule 23, `a_film_with_no_slot_gets_one_when_its_largest_copy_has_the_wrong_sound`, `a_film_with_no_slot_gets_none_when_the_largest_is_fine`, `a_film_with_no_slot_gets_one_on_its_kept_copy`).
+It takes only a copy the repoint may move a slot onto (`Candidate::may_serve`), so with `ALLOW_RESOLUTION_DOWNGRADE` on it makes no slot on a copy above `MAX_RESOLUTION` (`a_film_with_no_slot_gets_none_on_a_copy_above_the_cap`).
 For a day after a language setting changed the executor moves no slot and makes none for a film, so a mistaken setting can be put back, and a pick's mark holds whatever its file's sound (rule 14, `no_slot_moves_for_a_day_after_a_language_setting_changed`).
 It still gives an episode that several copies hold its missing slot meanwhile.
 Two exceptions keep it from undoing the upgrade engine: a slot serving a checked copy moves onto an unchecked one only for a strictly higher resolution, and with `ALLOW_RESOLUTION_DOWNGRADE` on no slot moves onto a copy above `MAX_RESOLUTION`.

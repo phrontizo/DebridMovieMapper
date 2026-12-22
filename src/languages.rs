@@ -62,7 +62,8 @@ pub struct Keep {
 }
 
 /// Every stored decision to keep a file: by lowercased hash, then path. `None` is a row that does
-/// not decode: its file counts as kept.
+/// not decode: it keeps nothing (ruling AG of the unread-files plan), and the file is judged by its
+/// languages.
 pub type Keeps = HashMap<String, HashMap<String, Option<Keep>>>;
 
 /// What a file counts as wherever copies are compared (rule 12).
@@ -220,6 +221,8 @@ struct JudgedTorrent {
     unplaced: Option<Standing>,
     /// An admin keeps one of its files.
     keeps: bool,
+    /// Somebody added the torrent to the debrid account by hand ([`Origin::AddedDirectly`]).
+    added_directly: bool,
 }
 
 /// One file, as [`Judged`] holds it.
@@ -235,6 +238,8 @@ struct JudgedFile {
     searched_at: Option<u64>,
     /// An admin keeps the file, for every slot but these.
     kept_but_for: Option<Vec<String>>,
+    /// Its wrong sound does not make its copy redundant yet ([`Judged::settled_at`]).
+    newly_wrong: bool,
 }
 
 impl JudgedFile {
@@ -280,6 +285,7 @@ impl Stored<'_> {
             read_at: reading.map(|r| r.at),
             searched_at: reading.and_then(|r| r.searched_at),
             kept_but_for: self.kept_but_for(path),
+            newly_wrong: false,
         }
     }
 
@@ -385,6 +391,7 @@ impl Judged {
                     files,
                     unplaced,
                     keeps,
+                    added_directly: rec.origin == Origin::AddedDirectly,
                 };
                 (hash, judged)
             })
@@ -472,6 +479,39 @@ impl Judged {
         self.torrents
             .get(&hash.to_ascii_lowercase())
             .is_some_and(|torrent| torrent.keeps)
+    }
+
+    /// These standings as dedup and a swap's prune ask them at `now`. A file of a torrent added by
+    /// hand that was read with the wrong sound less than [`SETTLE_SECS`] before `now` does not make
+    /// its copy redundant yet ([`Self::newly_wrong`], ruling AJ of the unread-files plan): an admin
+    /// has that day to keep a dub somebody added on purpose, which a copy's page offers only once
+    /// the file is read. Its slot may move at once. Without this call no file is held back.
+    pub(crate) fn settled_at(mut self, now: u64) -> Judged {
+        let by_hand = self.torrents.values_mut().filter(|t| t.added_directly);
+        for file in by_hand.flat_map(|torrent| torrent.files.values_mut()) {
+            file.newly_wrong = file.standing == Standing::WrongSound
+                && file
+                    .read_at
+                    .is_some_and(|at| now < at.saturating_add(SETTLE_SECS));
+        }
+        self
+    }
+
+    /// Whether the file `path` of the torrent `hash` has the wrong sound but does not make its copy
+    /// redundant yet ([`Self::settled_at`]).
+    pub(crate) fn newly_wrong(&self, hash: &str, path: &str) -> bool {
+        self.torrents
+            .get(&hash.to_ascii_lowercase())
+            .and_then(|torrent| torrent.files.get(path))
+            .is_some_and(|file| file.newly_wrong)
+    }
+
+    /// Whether a file of the torrent `hash` [has the wrong sound but makes its copy redundant only
+    /// later](Self::newly_wrong), for a torrent whose files the scan has not placed.
+    pub(crate) fn holds_newly_wrong(&self, hash: &str) -> bool {
+        self.torrents
+            .get(&hash.to_ascii_lowercase())
+            .is_some_and(|torrent| torrent.files.values().any(|file| file.newly_wrong))
     }
 
     /// `rec` with each file's `quality.unverified` as judged: false when it passed, true when it is

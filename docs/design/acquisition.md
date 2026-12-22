@@ -203,6 +203,7 @@ It still counts as owned, so neither the reconcile job nor the episode monitor f
 Which copy serves and which copy may be deleted are two questions.
 A slot goes by resolution between a checked copy and an unchecked one, but an unchecked copy lets neither dedup nor a swap delete a checked one.
 Only a copy that passed lets them delete one with the wrong sound, and a file nobody has read yet lets them delete nothing.
+A copy added by hand that was read with the wrong sound is deleted only a day after its read, so an admin can keep a dub somebody added on purpose; its slot moves at once.
 An AVI, whose tracks cannot be read, competes by quality as it always did.
 A fetched MKV or MP4 in which the check found no tracks is unchecked.
 After a swap, a copy other than the new one lets the old copy go only when it also serves at least as well, as dedup compares them.
@@ -226,8 +227,9 @@ One whose tracks cannot be parsed deletes it, and the pack is not staged for tha
 A read with no answer puts that pack off, and the rest of the visit goes on.
 Consolidation takes no bar from a file with the wrong sound, leaves an episode with a kept file and every copy of it as they are, and searches for no pack of a season whose every aired episode is kept.
 An episode is not searched for when the selection repoint would move its slot to, or make it on, a file without the wrong sound, a file that carries it after another episode included; otherwise it is, though another copy holds it.
-One pass adopts at most 20 releases in place of such files, a pack counting as one.
-A search for a wrong-sound file that finds nothing is made again after a week.
+One pass adopts at most 20 releases in place of such files, a pack counting as one, and stages at most 60 for them, whether it adopts them or not.
+A search for a wrong-sound file, or for one read and found unchecked, that finds nothing is made again after a week.
+A release whose check gives no answer on three passes is passed over for the title until a restart, and the releases below it are tried.
 
 For a day after a language setting changed, no slot moves for it, dedup plans nothing, the upgrade pass stages nothing and a swap prunes nothing, so a mistaken setting can be put back (rule 14).
 

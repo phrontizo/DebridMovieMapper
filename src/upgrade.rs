@@ -70,9 +70,15 @@ impl From<SwapSkip> for UpgradeSkip {
 /// library read for the first time is worked off over days.
 const LANGUAGE_SWAPS_PER_PASS: usize = 20;
 
+/// How many releases one pass stages for files with the wrong sound or unchecked ones, adopted or
+/// not (ruling AK of the unread-files plan). A release that fails its check is deleted again, so
+/// [`LANGUAGE_SWAPS_PER_PASS`] alone would leave the adds unbounded: a title tries its ranked
+/// releases until one passes.
+const LANGUAGE_ADDS_PER_PASS: usize = 3 * LANGUAGE_SWAPS_PER_PASS;
+
 /// Why a title with such a file waits for the next pass.
 const ENOUGH_REPLACED: &str =
-    "the pass has replaced as many files with the wrong sound or unchecked tracks as it may";
+    "the pass has replaced, or staged releases for, as many files with the wrong sound or unchecked tracks as it may";
 
 /// One title queued for an upgrade pass ([`run_upgrade_once_with`]): its owned hashes (`hashes`,
 /// sorted), split into those `present` (in the pass's provider listing, or `Pending`) and those
@@ -113,6 +119,16 @@ struct UpgradePass<'a> {
     /// How many releases the pass has adopted in place of files with the wrong sound or unchecked
     /// ones ([`LANGUAGE_SWAPS_PER_PASS`]).
     language_swaps: std::sync::atomic::AtomicUsize,
+    /// How many releases the pass has staged for such files, adopted or not
+    /// ([`LANGUAGE_ADDS_PER_PASS`]).
+    language_adds: std::sync::atomic::AtomicUsize,
+    /// The releases whose check gave no answer in this pass, as [`UNANSWERED`] counts them: once a
+    /// pass ([`note_unanswered`]).
+    unanswered: std::sync::Mutex<std::collections::HashSet<UnansweredKey>>,
+    /// It is the upgrade pass and not a pick's, so a check that gives no answer counts.
+    counts_unanswered: bool,
+    /// The cached file lists were read once in this pass, so [`may_stage`] does not read them again.
+    infos_readable: std::sync::atomic::AtomicBool,
     /// The show being visited, with the translations in force its searches and readings go by
     /// ([`UpgradePass::numberings_of`]).
     show_numberings: std::sync::Mutex<Option<(u64, std::sync::Arc<crate::numbering::Numberings>)>>,
@@ -124,7 +140,10 @@ struct UpgradePass<'a> {
 impl<'a> UpgradePass<'a> {
     /// A pass over `app` under the configuration it holds now.
     fn new(app: &'a AppState) -> Self {
-        Self::with_config(app, app.config.get())
+        Self {
+            counts_unanswered: true,
+            ..Self::with_config(app, app.config.get())
+        }
     }
 
     /// A pass over `app` under `config`, the configuration a run of the pick job started with.
@@ -136,16 +155,42 @@ impl<'a> UpgradePass<'a> {
             decided: tokio::sync::OnceCell::new(),
             decided_failed: std::sync::atomic::AtomicBool::new(false),
             language_swaps: std::sync::atomic::AtomicUsize::new(0),
+            language_adds: std::sync::atomic::AtomicUsize::new(0),
+            unanswered: std::sync::Mutex::new(std::collections::HashSet::new()),
+            counts_unanswered: false,
+            infos_readable: std::sync::atomic::AtomicBool::new(false),
             show_numberings: std::sync::Mutex::new(None),
             show_readings: std::sync::Mutex::new(None),
         }
     }
 
-    /// Whether the pass may still replace files with the wrong sound and unchecked ones.
+    /// Whether the pass may still replace files with the wrong sound and unchecked ones: it has
+    /// adopted fewer than [`LANGUAGE_SWAPS_PER_PASS`] releases for them, and staged fewer than
+    /// [`LANGUAGE_ADDS_PER_PASS`].
     fn language_swaps_left(&self) -> bool {
-        self.language_swaps
-            .load(std::sync::atomic::Ordering::Relaxed)
-            < LANGUAGE_SWAPS_PER_PASS
+        use std::sync::atomic::Ordering::Relaxed;
+        self.language_swaps.load(Relaxed) < LANGUAGE_SWAPS_PER_PASS
+            && self.language_adds.load(Relaxed) < LANGUAGE_ADDS_PER_PASS
+    }
+
+    /// Count a release about to be staged for a file with the wrong sound or an unchecked one, when
+    /// `for_languages` says it is staged for one ([`LANGUAGE_ADDS_PER_PASS`], ruling AK of the
+    /// unread-files plan). False, and nothing counted, once the pass has staged as many as it may:
+    /// the title then waits for the next pass, as at [`LANGUAGE_SWAPS_PER_PASS`]. Asked right
+    /// after [`may_stage`].
+    fn may_add_for_languages(&self, for_languages: bool) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !for_languages {
+            return true;
+        }
+        // A pass visits one title at a time, so nothing counts between the load and the add.
+        if self.language_adds.load(Relaxed) >= LANGUAGE_ADDS_PER_PASS {
+            return false;
+        }
+        if self.language_adds.fetch_add(1, Relaxed) + 1 == LANGUAGE_ADDS_PER_PASS {
+            info!("upgrade: staged {LANGUAGE_ADDS_PER_PASS} releases for files with the wrong sound or unchecked tracks; the others wait for the next pass");
+        }
+        true
     }
 
     /// Count a release adopted in place of such a file. One staged and dropped is not counted.
@@ -560,6 +605,10 @@ where
     }
     // Titles needing attention go first, then the least-recently-checked.
     let weighed_by = stopgap_tables(app).await;
+    let slots: Option<std::collections::HashMap<String, crate::store::SelectionEntry>> =
+        (app.store.try_all_selection().await)
+            .ok()
+            .map(|slots| slots.into_iter().collect());
     let mut queue = Vec::with_capacity(titles.len());
     for title in titles {
         let last = app
@@ -575,7 +624,16 @@ where
             let Some(rec) = app.store.get_torrent(h.clone()).await else {
                 continue;
             };
-            let asks = attention_of(app, weighed_by, h, &rec, kind, title.tmdb_id, ceiling);
+            let serving = (slots.as_ref(), title.present.as_slice());
+            let asks = attention_of(
+                app,
+                weighed_by,
+                serving,
+                (h, &rec),
+                kind,
+                title.tmdb_id,
+                ceiling,
+            );
             attention = attention.min(asks.unwrap_or(Attention::None));
         }
         queue.push((last, attention, (attention, title)));
@@ -907,8 +965,9 @@ async fn film_standing(
     standing_in(decided, hash, &rec, tmdb_id, None)
 }
 
-/// Whether the file `path` of the torrent `hash`, which has the wrong sound, is due a search for a
-/// replacement (rule 30 of the unread-files design, [`crate::languages::search_due`]).
+/// Whether the file `path` of the torrent `hash`, which has the wrong sound or was read and found
+/// unchecked, is due a search for a replacement (rule 30 of the unread-files design, ruling AK of
+/// its plan, [`crate::languages::search_due`]).
 fn due_a_search(decided: &crate::selection::DecidedTables, hash: &str, path: &str) -> bool {
     crate::languages::search_due(
         decided.judged.searched_at(hash, path),
@@ -918,8 +977,9 @@ fn due_a_search(decided: &crate::selection::DecidedTables, hash: &str, path: &st
 }
 
 /// Note that a search for a replacement of the file `path` of the torrent `hash`, which has the
-/// wrong sound, found nothing that could be taken, so the next one waits ([`due_a_search`]). Called
-/// only for a search that ran to its end: one that was deferred is made again on the next pass.
+/// wrong sound or is unchecked, found nothing that could be taken, so the next one waits
+/// ([`due_a_search`]). Only a file with a stored reading is noted. Called only for a search that
+/// ran to its end: one that was deferred is made again on the next pass.
 async fn note_searched(app: &AppState, hash: &str, path: &str) {
     let noted = app
         .store
@@ -1369,12 +1429,18 @@ enum Attention {
 
 /// How soon the copy of the title `kind` `tmdb_id` in `rec`, the record of the torrent `hash`, asks
 /// for a visit. Every file placed on the title counts, not only the one the copy takes its quality
-/// from. `None` when the torrent has no settled copy of it.
+/// from, but a file with the wrong sound only for a slot it may still serve, as [`pack_episodes`]
+/// asks it: one that names the torrent, names no copy in the account (`present`, the title's
+/// torrents there), or does not exist. `slots` is the `selection` table, `None` when it could not
+/// be read, and then every such file counts. `None` when the torrent has no settled copy of it.
 fn attention_of(
     app: &UpgradePass<'_>,
     decided: Option<&crate::selection::DecidedTables>,
-    hash: &str,
-    rec: &TorrentRecord,
+    (slots, present): (
+        Option<&std::collections::HashMap<String, crate::store::SelectionEntry>>,
+        &[String],
+    ),
+    (hash, rec): (&str, &TorrentRecord),
     kind: MediaKind,
     tmdb_id: u64,
     ceiling: u16,
@@ -1386,11 +1452,20 @@ fn attention_of(
         let files = rec.read_files().iter();
         files.filter(|f| f.placement.title() == Some(title))
     };
+    let may_serve = |slot: &String| {
+        slots.is_none_or(|slots| {
+            slots.get(slot).is_none_or(|entry| {
+                entry.hash.eq_ignore_ascii_case(hash)
+                    || !present.iter().any(|h| h.eq_ignore_ascii_case(&entry.hash))
+            })
+        })
+    };
     let wrong_sound = |f: &FileRecord| {
         decided.is_some_and(|decided| {
-            crate::languages::slots_of(&f.placement)
-                .iter()
-                .any(|slot| decided.judged.standing(hash, &f.path, slot) == Standing::WrongSound)
+            crate::languages::slots_of(&f.placement).iter().any(|slot| {
+                may_serve(slot)
+                    && decided.judged.standing(hash, &f.path, slot) == Standing::WrongSound
+            })
         })
     };
     let unchecked = |f: &FileRecord| f.quality.as_ref().is_some_and(|q| q.unverified);
@@ -1665,6 +1740,7 @@ async fn check_staged(
 
 /// Delete the staged candidate `staged` that a check turned down for `fail`, blacklisting it under
 /// `(kind, tmdb_id)` for a wrong title or a probe reject, and say what the staging site does next.
+/// A check that gave no answer is counted for the title ([`note_unanswered`]).
 async fn turn_down(
     app: &UpgradePass<'_>,
     staged: &StagedCandidate<'_>,
@@ -1702,7 +1778,10 @@ async fn turn_down(
                 reason,
             }
         }
-        FileFail::ProbeDeferred => StagedReject::ProbeDeferred,
+        FileFail::ProbeDeferred => {
+            note_unanswered(app, kind, tmdb_id, hash);
+            StagedReject::ProbeDeferred
+        }
     }
 }
 
@@ -4407,11 +4486,11 @@ async fn try_upgrade_movie(
         ));
     }
     // The bar, with what the file of the copy that sets it counts as.
-    let (current, bar_standing) = if only_wrong_sound {
-        (QualitySummary::unknown(), Standing::Unjudged)
+    let (current, bar_standing, bar_hash) = if only_wrong_sound {
+        (QualitySummary::unknown(), Standing::Unjudged, None)
     } else {
         match best_owned_quality(app, MediaKind::Movie, tmdb_id, &bar_copies).await {
-            Some((current, hash)) => (current, standing(hash)),
+            Some((current, hash)) => (current, standing(hash), Some(hash)),
             None => return Err(UpgradeSkip::NoChange("no owned copy left".into())),
         }
     };
@@ -4454,23 +4533,30 @@ async fn try_upgrade_movie(
             "served copy is over-ceiling and retained (corrective downgrade gated off)".into(),
         ));
     }
-    // The files a search is made for, when they have the wrong sound and nothing else is held: each
-    // is searched for again only after a week, or once a changed setting has settled.
+    // The files a search is made for, when they have the wrong sound and nothing else is held, or
+    // when the file that sets the bar was read and is unchecked (ruling AK of the unread-files
+    // plan): each is searched for again only after a week, or once a changed setting has settled.
     let searched_for: Vec<(&String, &String)> = if only_wrong_sound {
         let files = wrong_copies.iter();
         files
             .filter_map(|h| Some((h, &standings.get(h)?.0)))
             .collect()
+    } else if let (Standing::Unchecked(_), Some(hash)) = (bar_standing, bar_hash) {
+        standings
+            .get(hash)
+            .map(|(path, _)| (hash, path))
+            .into_iter()
+            .collect()
     } else {
         Vec::new()
     };
-    if only_wrong_sound
+    if !searched_for.is_empty()
         && !searched_for
             .iter()
             .any(|(h, path)| due_a_search(decided, h, path))
     {
         return Err(UpgradeSkip::NoChange(
-            "a replacement for its wrong sound was searched for less than a week ago".into(),
+            "a replacement for its wrong sound or unchecked tracks was searched for less than a week ago".into(),
         ));
     }
     let for_languages = only_wrong_sound || current.unverified;
@@ -4592,7 +4678,9 @@ async fn try_upgrade_movie(
         if !downgrade_allowed_or_log(app, tmdb_id, imp, old_hash, stopgap, &current, &cand) {
             break;
         }
-        if !kept.worth_staging(tmdb_id, &cand, &app.config.acquisition.prefs) {
+        if !kept.worth_staging(tmdb_id, &cand, &app.config.acquisition.prefs)
+            || never_answers(app, MediaKind::Movie, tmdb_id, &cand.info_hash)
+        {
             continue;
         }
         // Read re-check before staging each candidate (mirrors correct_over_ceiling_packs).
@@ -4602,6 +4690,9 @@ async fn try_upgrade_movie(
             ));
         }
         may_stage(app).await?;
+        if !app.may_add_for_languages(for_languages) {
+            return Err(UpgradeSkip::Deferred(ENOUGH_REPLACED.into()));
+        }
         match stage_and_verify(app, tmdb_id, &req, &cand).await {
             Ok(staged) => {
                 let swapped = apply_upgrade(
@@ -5386,16 +5477,32 @@ static NOT_SEASON_PACKS: std::sync::Mutex<PackMemo> = std::sync::Mutex::new(Vec:
 static UNREADABLE_PACKS: std::sync::Mutex<PackMemo> = std::sync::Mutex::new(Vec::new());
 
 /// A memory of packs per `AppState` ([`NOT_SEASON_PACKS`], [`UNREADABLE_PACKS`]).
-type PackMemo = Vec<(
-    std::sync::Weak<crate::acquire::AcquisitionEngine>,
-    std::collections::HashSet<(u64, u32, String)>,
-)>;
+type PackMemo = Memo<std::collections::HashSet<(u64, u32, String)>>;
+
+/// A memory per `AppState`, kept for the process's life.
+type Memo<T> = Vec<(std::sync::Weak<crate::acquire::AcquisitionEngine>, T)>;
+
+/// A title, as `(is a film, TMDB id)`, and a release's lowercased hash: what [`UNANSWERED`] counts
+/// by.
+type UnansweredKey = (bool, u64, String);
+
+/// On how many passes a release's check gave no answer for a title (a read of its file failed
+/// transiently), as [`UnansweredKey`]s. A check that never answers would end the title's visit on
+/// every pass, so the releases below it would never be tried, and the release would be added and
+/// deleted every day. From [`UNANSWERED_PASSES`] on, the upgrade pass passes it over for the title
+/// until a restart (ruling AL of the unread-files plan). Scoped as [`NOT_SEASON_PACKS`] is. A pick
+/// neither counts nor asks: an admin chose that release.
+static UNANSWERED: std::sync::Mutex<Memo<std::collections::HashMap<UnansweredKey, u32>>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// After how many passes whose check of a release gave no answer [`UNANSWERED`] passes it over.
+const UNANSWERED_PASSES: u32 = 3;
 
 /// Run `f` on this `AppState`'s entry of `memo`, dropping the entries of states that are gone.
-fn with_pack_memo<R>(
-    memo: &std::sync::Mutex<PackMemo>,
+fn with_memo<T: Default, R>(
+    memo: &std::sync::Mutex<Memo<T>>,
     app: &AppState,
-    f: impl FnOnce(&mut std::collections::HashSet<(u64, u32, String)>) -> R,
+    f: impl FnOnce(&mut T) -> R,
 ) -> R {
     let mut memo = memo
         .lock()
@@ -5405,10 +5512,7 @@ fn with_pack_memo<R>(
     let i = match memo.iter().position(|(w, _)| std::ptr::eq(w.as_ptr(), me)) {
         Some(i) => i,
         None => {
-            memo.push((
-                std::sync::Arc::downgrade(&app.engine),
-                std::collections::HashSet::new(),
-            ));
+            memo.push((std::sync::Arc::downgrade(&app.engine), T::default()));
             memo.len() - 1
         }
     };
@@ -5417,14 +5521,14 @@ fn with_pack_memo<R>(
 
 /// Whether `hash` already staged as unusable for `season` ([`NOT_SEASON_PACKS`]).
 fn known_not_a_season_pack(app: &AppState, tmdb_id: u64, season: u32, hash: &str) -> bool {
-    with_pack_memo(&NOT_SEASON_PACKS, app, |m| {
+    with_memo(&NOT_SEASON_PACKS, app, |m| {
         m.contains(&(tmdb_id, season, hash.to_ascii_lowercase()))
     })
 }
 
 /// Remember that `hash` is unusable as a pack for `season` ([`NOT_SEASON_PACKS`]).
 fn remember_not_a_season_pack(app: &AppState, tmdb_id: u64, season: u32, hash: &str) {
-    with_pack_memo(&NOT_SEASON_PACKS, app, |m| {
+    with_memo(&NOT_SEASON_PACKS, app, |m| {
         m.insert((tmdb_id, season, hash.to_ascii_lowercase()));
     });
 }
@@ -5432,7 +5536,7 @@ fn remember_not_a_season_pack(app: &AppState, tmdb_id: u64, season: u32, hash: &
 /// Whether `hash` was deleted for `season` for a file whose tracks cannot be parsed
 /// ([`UNREADABLE_PACKS`]).
 fn known_unreadable_pack(app: &AppState, tmdb_id: u64, season: u32, hash: &str) -> bool {
-    with_pack_memo(&UNREADABLE_PACKS, app, |m| {
+    with_memo(&UNREADABLE_PACKS, app, |m| {
         m.contains(&(tmdb_id, season, hash.to_ascii_lowercase()))
     })
 }
@@ -5440,9 +5544,47 @@ fn known_unreadable_pack(app: &AppState, tmdb_id: u64, season: u32, hash: &str) 
 /// Remember that `hash` was deleted for `season` for a file whose tracks cannot be parsed
 /// ([`UNREADABLE_PACKS`]).
 fn remember_unreadable_pack(app: &AppState, tmdb_id: u64, season: u32, hash: &str) {
-    with_pack_memo(&UNREADABLE_PACKS, app, |m| {
+    with_memo(&UNREADABLE_PACKS, app, |m| {
         m.insert((tmdb_id, season, hash.to_ascii_lowercase()));
     });
+}
+
+/// The key of the release `hash` for the title `kind` `tmdb_id` in [`UNANSWERED`].
+fn unanswered_key(kind: MediaKind, tmdb_id: u64, hash: &str) -> UnansweredKey {
+    (kind == MediaKind::Movie, tmdb_id, hash.to_ascii_lowercase())
+}
+
+/// Whether the check of `hash` for the title `kind` `tmdb_id` gave no answer on
+/// [`UNANSWERED_PASSES`] passes, so the pass passes it over ([`UNANSWERED`]).
+fn never_answers(app: &AppState, kind: MediaKind, tmdb_id: u64, hash: &str) -> bool {
+    let key = unanswered_key(kind, tmdb_id, hash);
+    with_memo(&UNANSWERED, app, |m| {
+        m.get(&key).is_some_and(|n| *n >= UNANSWERED_PASSES)
+    })
+}
+
+/// Count that the check of `hash` for the title `kind` `tmdb_id` gave no answer in this pass, once
+/// a pass ([`UNANSWERED`]). A pick's pass counts nothing.
+fn note_unanswered(app: &UpgradePass<'_>, kind: MediaKind, tmdb_id: u64, hash: &str) {
+    let key = unanswered_key(kind, tmdb_id, hash);
+    if !app.counts_unanswered {
+        return;
+    }
+    let mut seen = app.unanswered.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.insert(key.clone()) {
+        return;
+    }
+    let passes = with_memo(&UNANSWERED, app, |m| {
+        let passes = m.entry(key).or_default();
+        *passes += 1;
+        *passes
+    });
+    if passes == UNANSWERED_PASSES {
+        info!(
+            "upgrade: {kind:?} tmdb {tmdb_id} the check of {} gave no answer on {passes} passes; the releases below it are tried until a restart",
+            short_hash(hash)
+        );
+    }
 }
 
 // ── per-episode upgrade/downgrade + over-ceiling pack correction ──────────────────────────────
@@ -5505,8 +5647,10 @@ const LANGUAGES_SETTLING: &str = "a language setting changed less than a day ago
 /// and deleted only because its swap could not be made. In the day after a language setting changed
 /// (rule 14 of the unread-files design) the pass stops as at a busy provider. While the cached file
 /// lists cannot be read the title is deferred, since a swap is judged by them
-/// ([`undone_by_dedup`]). An admin's pick does not ask ([`stage_pick`]).
+/// ([`undone_by_dedup`]). Once they have been read in a pass they are not read again for this
+/// question: the swap reads them anyway. An admin's pick does not ask ([`stage_pick`]).
 async fn may_stage(app: &UpgradePass<'_>) -> Result<(), UpgradeSkip> {
+    use std::sync::atomic::Ordering::Relaxed;
     let changed_at = app.store.languages_changed_at().await.map_err(|e| {
         UpgradeSkip::Deferred(format!(
             "when a language setting last changed could not be read ({e})"
@@ -5515,8 +5659,14 @@ async fn may_stage(app: &UpgradePass<'_>) -> Result<(), UpgradeSkip> {
     if crate::languages::settling(changed_at, now_secs()) {
         return Err(UpgradeSkip::Busy(LANGUAGES_SETTLING.into()));
     }
+    if app.infos_readable.load(Relaxed) {
+        return Ok(());
+    }
     match app.store.try_all_infos().await {
-        Ok(_) => Ok(()),
+        Ok(_) => {
+            app.infos_readable.store(true, Relaxed);
+            Ok(())
+        }
         Err(e) => {
             warn!("upgrade: the cached file lists could not be read ({e}); nothing is staged until they can be");
             Err(UpgradeSkip::Deferred(
@@ -6049,10 +6199,17 @@ struct EpisodeTarget<'a> {
     episode: u32,
     baseline: &'a QualitySummary,
     supersede: EpisodeSupersede<'a>,
+    /// The search is for a file with the wrong sound or an unchecked one, so each release staged
+    /// counts towards [`LANGUAGE_ADDS_PER_PASS`].
+    for_languages: bool,
 }
 
 /// Outcome of [`upgrade_episode_slot`].
 enum EpisodeUpgrade {
+    /// The pass has staged as many releases for languages as it may ([`LANGUAGE_ADDS_PER_PASS`]):
+    /// nothing was staged, and the episode waits for the next pass, unsearched as far as
+    /// [`note_searched`] is concerned. The show's other work goes on.
+    Waits,
     /// The slot was repointed to a newly-staged copy (recorded in [`EpisodeTick::adopted`]).
     Swapped,
     /// Nothing that could be taken for this episode was found (candidates exhausted, or a gated-off
@@ -6095,6 +6252,7 @@ async fn upgrade_episode_slot(
         episode,
         baseline,
         supersede,
+        for_languages,
     } = target;
     let copies = copies_serving(app, MediaKind::Series, tmdb_id, Some(&[(season, episode)])).await;
     // The copy the slot holds as a stopgap is replaced whatever `ALLOW_RESOLUTION_DOWNGRADE` says.
@@ -6117,6 +6275,9 @@ async fn upgrade_episode_slot(
                 "upgrade: tmdb {} s{}e{} skipping {} (found to be no single, or adopted, earlier this tick)",
                 tmdb_id, season, episode, short_hash(&cand.info_hash)
             );
+            continue;
+        }
+        if never_answers(app, MediaKind::Series, tmdb_id, &cand_hash) {
             continue;
         }
         if !downgrade_allowed_or_log(
@@ -6143,6 +6304,10 @@ async fn upgrade_episode_slot(
             Ok(()) => {}
             Err(UpgradeSkip::Busy(_)) => return EpisodeUpgrade::Busy,
             Err(_) => return EpisodeUpgrade::Deferred,
+        }
+        if !app.may_add_for_languages(for_languages) {
+            debug!("upgrade: tmdb {tmdb_id} s{season}e{episode}: {ENOUGH_REPLACED}");
+            return EpisodeUpgrade::Waits;
         }
         match stage_episode_candidate(
             app,
@@ -6710,6 +6875,7 @@ async fn replace_pack(
             .engine
             .upgrade_was_undone(&(MediaType::Show, tmdb_id), &hash)
             || known_unreadable_pack(app, tmdb_id, season, &hash)
+            || never_answers(app, MediaKind::Series, tmdb_id, &hash)
         {
             continue;
         }
@@ -6741,6 +6907,13 @@ async fn replace_pack(
             Ok(()) => {}
             Err(UpgradeSkip::Busy(_)) => return PackReplaced::Busy,
             Err(_) => return PackReplaced::Deferred,
+        }
+        if !app.may_add_for_languages(for_languages) {
+            debug!(
+                "upgrade: tmdb {tmdb_id} pack {}: {ENOUGH_REPLACED}",
+                short_hash(pack_hash)
+            );
+            return PackReplaced::Waits;
         }
         let Ok(corrections) = staging_corrections(app, tmdb_id, &cand.info_hash).await else {
             return PackReplaced::Deferred;
@@ -7137,6 +7310,7 @@ async fn upgrade_show_episodes_and_packs(
             );
             continue;
         }
+        let singleton_path = singleton.as_ref().map(|(path, _)| path.clone());
         // The singleton's file, when the search is for a replacement of its wrong sound.
         let searched_for = singleton
             .filter(|_| wrong_sound && served_other.is_none())
@@ -7190,6 +7364,20 @@ async fn upgrade_show_episodes_and_packs(
         } else {
             (q, standing)
         };
+        // The singleton's file, when it sets the bar and was read and is unchecked: a search that
+        // found nothing for it waits a week too (ruling AK of the unread-files plan).
+        let unchecked_for = singleton_path.filter(|_| {
+            matches!(bar_standing, Standing::Unchecked(_))
+                && bar_standing == standing
+                && !singleton_refused
+                && searched_for.is_none()
+        });
+        if let Some(path) = &unchecked_for {
+            if !due_a_search(decided, hash, path) {
+                debug!("upgrade: tmdb {tmdb_id} s{season}e{episode}: a replacement for its unchecked tracks was searched for less than a week ago");
+                continue;
+            }
+        }
         let for_languages = searched_for.is_some() || q.unverified;
         if for_languages && !app.language_swaps_left() {
             debug!("upgrade: tmdb {tmdb_id} s{season}e{episode}: {ENOUGH_REPLACED}");
@@ -7268,6 +7456,7 @@ async fn upgrade_show_episodes_and_packs(
             episode,
             baseline: &q,
             supersede: EpisodeSupersede::Singleton(hash),
+            for_languages,
         };
         match upgrade_episode_slot(app, tmdb_id, target, ranked, idle_window, &mut tick).await {
             EpisodeUpgrade::Deferred => {
@@ -7286,10 +7475,11 @@ async fn upgrade_show_episodes_and_packs(
             }
             EpisodeUpgrade::Swapped if for_languages => app.count_language_swap(),
             EpisodeUpgrade::Unchanged => {
-                if let Some(path) = &searched_for {
+                if let Some(path) = searched_for.as_ref().or(unchecked_for.as_ref()) {
                     note_searched(app, hash, path).await;
                 }
             }
+            EpisodeUpgrade::Waits => waiting = true,
             EpisodeUpgrade::Swapped | EpisodeUpgrade::Unsettled => {}
         }
     }
@@ -7404,6 +7594,7 @@ async fn upgrade_show_episodes_and_packs(
                         hash: pack_hash,
                         provides: &rec.provides,
                     },
+                    for_languages: true,
                 };
                 match upgrade_episode_slot(
                     app,
@@ -7432,6 +7623,11 @@ async fn upgrade_show_episodes_and_packs(
                     EpisodeUpgrade::Swapped => app.count_language_swap(),
                     EpisodeUpgrade::Unchanged => found_nothing = true,
                     EpisodeUpgrade::Unsettled => searched = false,
+                    EpisodeUpgrade::Waits => {
+                        waiting = true;
+                        searched = false;
+                        break;
+                    }
                 }
             }
             if searched && found_nothing {
@@ -7456,6 +7652,9 @@ async fn upgrade_show_episodes_and_packs(
         // with none the episode monitor fetches the episode as a missing one, as for an episode
         // only a turned-away singleton serves.
         let mut served: Vec<((u32, u32), QualitySummary)> = Vec::new();
+        // The pack's file of each such episode that was read and is unchecked, by episode.
+        let mut unchecked_files: std::collections::HashMap<(u32, u32), String> =
+            std::collections::HashMap::new();
         for (season, episode) in served_by {
             if refused(pack_hash, (season, episode)) {
                 debug!(
@@ -7477,6 +7676,23 @@ async fn upgrade_show_episodes_and_packs(
                 debug!("upgrade: tmdb {tmdb_id} s{season}e{episode}: {ENOUGH_REPLACED}");
                 waiting = true;
                 continue;
+            }
+            // A file read and found unchecked whose search found nothing waits a week (ruling AK
+            // of the unread-files plan).
+            let unchecked = pack_record
+                .and_then(|record| {
+                    standing_in(decided, pack_hash, record, tmdb_id, Some((season, episode)))
+                })
+                .filter(|(_, standing)| q.unverified && matches!(standing, Standing::Unchecked(_)));
+            if let Some((path, _)) = unchecked {
+                if !due_a_search(decided, pack_hash, &path) {
+                    debug!(
+                        "upgrade: tmdb {tmdb_id} pack {} s{season}e{episode}: a replacement for its unchecked tracks was searched for less than a week ago",
+                        short_hash(pack_hash)
+                    );
+                    continue;
+                }
+                unchecked_files.insert((season, episode), path);
             }
             served.push(((season, episode), q));
         }
@@ -7515,6 +7731,9 @@ async fn upgrade_show_episodes_and_packs(
                 }
             };
             if ranked.is_empty() {
+                if let Some(path) = unchecked_files.get(&(season, episode)) {
+                    note_searched(app, pack_hash, path).await;
+                }
                 if i == 0 {
                     // No one order makes the sample stand for files that are each better on a
                     // different axis, so the sample's own results are judged against every other
@@ -7585,8 +7804,17 @@ async fn upgrade_show_episodes_and_packs(
                     hash: pack_hash,
                     provides: &rec.provides,
                 },
+                for_languages: q.unverified,
             };
-            match upgrade_episode_slot(app, tmdb_id, target, ranked, idle_window, &mut tick).await {
+            let upgraded =
+                upgrade_episode_slot(app, tmdb_id, target, ranked, idle_window, &mut tick).await;
+            if let (EpisodeUpgrade::Unchanged, Some(path)) =
+                (&upgraded, unchecked_files.get(&(season, episode)))
+            {
+                note_searched(app, pack_hash, path).await;
+            }
+            match upgraded {
+                EpisodeUpgrade::Waits => waiting = true,
                 EpisodeUpgrade::Deferred => {
                     return ShowEpisodePass {
                         deferred: true,
@@ -8137,6 +8365,7 @@ async fn consolidate_show_seasons(
                 || app
                     .engine
                     .upgrade_was_undone(&(MediaType::Show, tmdb_id), &hash)
+                || never_answers(app, MediaKind::Series, tmdb_id, &hash)
             {
                 continue;
             }
@@ -8209,6 +8438,11 @@ async fn consolidate_show_seasons(
             // uncached pack all move on to the next pack (the helper deletes what it added). A busy
             // provider would queue the next pack's add too, so it ends the pass.
             may_stage(app).await?;
+            if !app.may_add_for_languages(for_languages) {
+                debug!("consolidate: tmdb {tmdb_id} s{season}: {ENOUGH_REPLACED}");
+                waiting = true;
+                break;
+            }
             let corrections = staging_corrections(app, tmdb_id, &r.info_hash).await?;
             let StagedTorrent {
                 torrent_id, fresh, ..
@@ -10489,6 +10723,39 @@ mod tests {
             assert_eq!(pruned == ["hold"], goes, "{case}");
             let before = pruned_of(&app, &FILM, &["hold"], &both, Asked::BeforeStaging).await;
             assert_eq!(before, ["hold"], "{case}");
+        }
+    }
+
+    /// Ruling AJ at the swap: `hold`, added by hand, was read with the wrong sound. Its slot has
+    /// moved, but the swap deletes it only once its reading is a day old. A copy DMM fetched is not
+    /// held back.
+    #[tokio::test]
+    async fn a_swap_deletes_a_dub_added_by_hand_only_a_day_after_its_read() {
+        let day = crate::languages::SETTLE_SECS;
+        for (origin, ago, goes) in [
+            (Origin::AddedDirectly, 60, false),
+            (Origin::AddedDirectly, day - 60, false),
+            (Origin::AddedDirectly, day + 60, true),
+            (Origin::Fetched, 60, true),
+        ] {
+            let case = format!("{origin:?} read {ago} s ago");
+            let (store, app) = film_just_swapped(None, english()).await;
+            let tracks = russian().tracks;
+            let at = now_secs() - ago;
+            store
+                .put_reading("hold".into(), "old.mkv".into(), 1, tracks, at)
+                .await
+                .unwrap();
+            store
+                .update_torrent("hold".into(), move |rec| {
+                    rec.origin = origin;
+                    true
+                })
+                .await
+                .unwrap();
+            let both = ["hold", "hnew"];
+            let pruned = pruned_of(&app, &FILM, &["hold"], &both, ONTO_HNEW).await;
+            assert_eq!(pruned == ["hold"], goes, "{case}: {pruned:?}");
         }
     }
 
@@ -15409,6 +15676,102 @@ mod tests {
         assert_eq!(swapped, 20);
     }
 
+    /// Ruling AK: every release staged for a file with the wrong sound or an unchecked one counts
+    /// towards [`LANGUAGE_ADDS_PER_PASS`], adopted or not, and the titles past it wait unsearched
+    /// for the next pass. A file unchecked for its languages whose search found nothing waits a
+    /// week, as one with the wrong sound does.
+    #[tokio::test]
+    async fn a_pass_adds_at_most_60_releases_for_languages() {
+        const TITLES: u64 = 25;
+        let mut films = Vec::new();
+        let mut offers = Vec::new();
+        for id in 1..=TITLES {
+            let file = film_file_of(OLD_FILM, id, q1080_web());
+            let record = crate::torrents::fixtures::added_directly(vec![the_film(id)], vec![file]);
+            films.push((format!("hold{id:02}"), record, vec![reading(&["eng"], &[])]));
+            for n in 1..=3 {
+                let hash = format!("hbad{id:02}{n}");
+                offers.push(offer((id, None), &hash, "1080p.WEB-DL", russian()));
+            }
+        }
+        let shelf = Shelf::with_slots(by_name(&films), offers).await;
+        shelf.pass().await;
+        let added = shelf.added();
+        assert_eq!(added.len(), LANGUAGE_ADDS_PER_PASS, "{added:?}");
+        let tried = |id: &u64| (1..=3).all(|n| added.contains(&format!("hbad{id:02}{n}")));
+        let (tried, waiting): (Vec<u64>, Vec<u64>) = (1..=TITLES).partition(tried);
+        assert_eq!(tried.len(), LANGUAGE_ADDS_PER_PASS / 3, "{added:?}");
+        let mut asked: Vec<u64> = shelf.asked().iter().map(|(id, _)| *id).collect();
+        asked.sort_unstable();
+        assert_eq!(asked, tried, "the titles past the cap are not searched");
+        shelf.pass().await;
+        let mut asked: Vec<u64> = shelf.asked().iter().map(|(id, _)| *id).collect();
+        asked.sort_unstable();
+        assert_eq!(
+            asked, waiting,
+            "only the titles that waited are searched the next day"
+        );
+        assert_eq!(shelf.added().len(), 3 * TITLES as usize);
+    }
+
+    /// Ruling AK: the file of an episode, held alone or in a pack, read and found without the
+    /// wanted subtitles, whose search found nothing, is searched for again only after a week.
+    #[tokio::test]
+    async fn an_unchecked_episode_whose_search_found_nothing_waits_a_week() {
+        let unchecked = || reading(&["eng"], &[]);
+        let single = Shelf::episodes(&[(E1, q1080_web(), unchecked())]);
+        let pack = Shelf::episodes(&[(E1, q720_web(), unchecked()), (E2, q1080_web(), english())]);
+        for (copy, held) in [(single, "alone"), (pack, "in a pack")] {
+            let failing = offer(episode_wanted(E1), "hbad", "1080p.WEB-DL", russian());
+            let shelf = Shelf::with_slots(vec![copy], vec![failing]).await;
+            let searches = async || {
+                shelf.pass().await;
+                let asked = shelf.asked();
+                asked.iter().filter(|w| **w == episode_wanted(E1)).count()
+            };
+            assert_eq!(searches().await, 1, "{held}");
+            assert_eq!(shelf.added(), ["hbad"], "{held}");
+            assert!(
+                shelf.searched(&Shelf::old_path(E1)).await.is_some(),
+                "{held}"
+            );
+            assert_eq!(searches().await, 0, "{held}: the next day");
+            shelf.searched_ago(&Shelf::old_path(E1), 7 * DAY).await;
+            assert_eq!(searches().await, 1, "{held}: a week later");
+        }
+    }
+
+    /// Ruling AL: a release whose check gives no answer ends the visit on three passes, as before.
+    /// On the fourth it is passed over, until a restart, and the release below it is staged. The
+    /// file is a film's, an episode's held alone and one of a pack.
+    #[tokio::test]
+    async fn a_release_whose_check_never_answers_is_passed_over_from_the_fourth_pass() {
+        let offers = |wanted| {
+            let mute = Offer {
+                tracks: None,
+                ..offer(wanted, "hmute", "1080p.BluRay", english())
+            };
+            vec![mute, offer(wanted, "hnext", "1080p.WEB-DL", english())]
+        };
+        for (shelf, _, wanted) in held_in_russian(offers).await {
+            for pass in 1..=3 {
+                shelf.pass().await;
+                assert_eq!(
+                    shelf.added(),
+                    vec!["hmute"; pass],
+                    "{wanted:?}, pass {pass}"
+                );
+            }
+            shelf.pass().await;
+            let added = shelf.added();
+            assert_eq!(added, ["hmute", "hmute", "hmute", "hnext"], "{wanted:?}");
+            assert!(
+                shelf.holds().await.contains(&"hnext".to_string()),
+                "{wanted:?}"
+            );
+        }
+    }
+
     /// Rule 25, with a budget of four titles and without one. A title whose wrong file an admin
     /// keeps is one of the rest.
     #[tokio::test]
@@ -15454,6 +15817,41 @@ mod tests {
             visited.dedup();
             assert_eq!(visited, searched, "{budget:?}");
         }
+    }
+
+    /// Rule 25 counts a file with the wrong sound only while it serves its episode, or nothing
+    /// does: a pack kept for its other episodes, whose wrong file another copy has taken the slot
+    /// from, is visited in its turn and not first.
+    #[tokio::test]
+    async fn a_wrong_file_whose_slot_another_copy_holds_is_visited_in_its_turn() {
+        use crate::torrents::fixtures::added_directly;
+        let film = film_file_of(OLD_FILM, 1, q1080_web());
+        let film = (
+            "h1".to_string(),
+            added_directly(vec![the_film(1)], vec![film]),
+            vec![english()],
+        );
+        let single = episode_file_of("S.S01E02.single.mkv", &[E2], q1080_web());
+        let single = added_directly(vec![the_show()], vec![single]);
+        let pack = Shelf::episodes(&[(E1, q1080_web(), english()), (E2, q1080_web(), russian())]);
+        let copies = vec![
+            film,
+            ("hsingle".to_string(), single, vec![english()]),
+            (pack.0.to_string(), pack.1, pack.2),
+        ];
+        let shelf = Shelf::with_slots(by_name(&copies), vec![]).await;
+        assert_eq!(shelf.serves(slot_of(E2)).await, "hsingle");
+        let store = &shelf.app.store;
+        store
+            .set_upgrade_checked(&MediaType::Movie, 1, 1)
+            .await
+            .unwrap();
+        let show = store.set_upgrade_checked(&MediaType::Show, SHOW_TMDB, 100);
+        show.await.unwrap();
+        shelf.pass().await;
+        let mut visited: Vec<u64> = shelf.asked().iter().map(|(id, _)| *id).collect();
+        visited.dedup();
+        assert_eq!(visited, [1, SHOW_TMDB]);
     }
 
     /// Rule 34.
@@ -16138,6 +16536,14 @@ mod tests {
                 }
                 shelf.day().await;
                 assert_eq!(shelf.added(), ["hpack"], "{case}");
+                // The pack was added by hand and its files were read within the day, so it stays
+                // that day (ruling AJ of the unread-files plan), and goes once its readings are
+                // a day old.
+                assert_eq!(shelf.holds().await, ["hold", "hpack"], "{case}");
+                for episode in [E1, E2, E3] {
+                    read(episode, now_secs() - DAY - 1).await.unwrap();
+                }
+                shelf.scan().await;
                 assert_eq!(shelf.holds().await, ["hpack"], "{case}");
             } else {
                 read(E1, now_secs() - 2 * DAY).await.unwrap();
