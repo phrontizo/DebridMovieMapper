@@ -671,18 +671,30 @@ impl FileLanguages {
                 offer: Offer::Nothing,
             };
         };
-        // A decision to keep the file that does not decode holds nothing (ruling AG of the
-        // unread-files plan): what DMM makes of the file is not known, as for a reading that cannot
-        // be read, and only its end is offered, which deletes the row.
-        if matches!(self.keeps.get(&file.path), Some(None)) {
-            return LanguageLines {
-                read: None,
-                said: Some(KEEP_UNREADABLE.to_string()),
-                offer: Offer::Stop,
-            };
-        }
         let reading = self.readings.get(&file.path).and_then(Option::as_ref);
         let read = reading.map(languages_line);
+        // A decision to keep the file that does not decode holds nothing (ruling AG of the
+        // unread-files plan, as refined): the file is judged as one nobody keeps, so its lines are
+        // those of such a file, and the page adds that whether it is kept could not be read. A
+        // failing file offers a keep, which writes a decision in place of the damaged one; any other
+        // offers the end, which deletes it.
+        if matches!(self.keeps.get(&file.path), Some(None)) {
+            let line = standing_line(standing, self.replaces(title));
+            let said = match line {
+                Some(line) => format!("{line} {KEEP_UNREADABLE}"),
+                None => KEEP_UNREADABLE.to_string(),
+            };
+            let offer = if keepable && self.fails(hash, file) {
+                Offer::Keep
+            } else {
+                Offer::Stop
+            };
+            return LanguageLines {
+                read,
+                said: Some(said),
+                offer,
+            };
+        }
         if standing == Standing::Kept {
             let Some(Some(keep)) = self.keeps.get(&file.path) else {
                 return LanguageLines {
@@ -722,9 +734,10 @@ impl FileLanguages {
     }
 }
 
-/// What a copy's page says of a file whose decision to keep it does not decode (ruling AG of the
-/// unread-files plan, as rule 11 says of a reading): the decision holds nothing.
-const KEEP_UNREADABLE: &str = "The languages of this file could not be read.";
+/// What a copy's page adds of a file whose decision to keep it does not decode (ruling AG of the
+/// unread-files plan, as refined): the decision holds nothing, and the file is judged as one nobody
+/// keeps.
+const KEEP_UNREADABLE: &str = "Whether this file is kept could not be read.";
 
 /// What a link under a file names it by, after its words, for a screen reader: the episodes it is
 /// placed on, as "S01E03", or its name.
@@ -2217,24 +2230,30 @@ async fn mark_bad(ctx: &Ctx, copy: &Held, form: &Form) -> Response<Body> {
     };
     // A mark ends the decision to keep what it marks (rule 37): every file of the copy, or the one
     // file, in the transaction that writes the mark, so a mark that cannot be written ends no keep.
-    // A mark sent again, from a stale form or a second tab, keeps the first one.
+    // A mark sent again, from a stale form or a second tab, keeps the first one. It is written
+    // under the run gate and `redundant_removal`, taken in the order a keep takes them, so a keep
+    // under way either is ended by it or, once it has the lock, sees it.
     let store = &ctx.app.store;
-    let saved = match &marked {
-        Marked::Whole => {
-            let every = crate::store::StopKeeping::Every;
-            store
-                .mark_and_stop_keeping(rows, copy.hash.clone(), every)
-                .await
-        }
-        Marked::Episodes { index, .. } => match copy.record.read_files().get(*index) {
-            Some(file) => {
-                let one = crate::store::StopKeeping::File(file.path.clone());
+    let saved = {
+        let _run = ctx.app.run_gate.run().await;
+        let _keeps = ctx.app.redundant_removal.lock().await;
+        match &marked {
+            Marked::Whole => {
+                let every = crate::store::StopKeeping::Every;
                 store
-                    .mark_and_stop_keeping(rows, copy.hash.clone(), one)
+                    .mark_and_stop_keeping(rows, copy.hash.clone(), every)
                     .await
             }
-            None => store.turn_away_unless_there(rows).await,
-        },
+            Marked::Episodes { index, .. } => match copy.record.read_files().get(*index) {
+                Some(file) => {
+                    let one = crate::store::StopKeeping::File(file.path.clone());
+                    store
+                        .mark_and_stop_keeping(rows, copy.hash.clone(), one)
+                        .await
+                }
+                None => store.turn_away_unless_there(rows).await,
+            },
+        }
     };
     if let Err(e) = saved {
         warn!(
@@ -5203,6 +5222,26 @@ mod tests {
             }
         }
 
+        /// Finding N5 of the second review: a mark as bad waits while a keep, a dedup pass or a prune
+        /// holds `redundant_removal`, and is written once it lets go.
+        #[tokio::test]
+        async fn a_mark_waits_for_a_keep_under_way() {
+            let r = rig().await;
+            set_languages(&r, true);
+            pack_held(&r.store).await;
+            let bad = format!("/ui/copy/{PACK_ID}/bad");
+            let form = "file=1&reason=wrong-language";
+            let held = r.app.redundant_removal.clone().lock_owned().await;
+            let wait = Duration::from_millis(300);
+            let waiting = tokio::time::timeout(wait, r.post_as(&r.admin_token, &bad, form));
+            assert!(waiting.await.is_err(), "the mark waits for the lock");
+            assert!(r.store.try_turned_away().await.unwrap().rows.is_empty());
+            drop(held);
+            let resp = r.post_as(&r.admin_token, &bad, form).await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+            assert!(!r.store.try_turned_away().await.unwrap().rows.is_empty());
+        }
+
         /// Ruling AD: where DMM would not replace the file anyway, here with the upgrade engine
         /// off, the screens say only what the keep, or its end, does to the language check.
         #[tokio::test]
@@ -5367,33 +5406,45 @@ mod tests {
             }
         }
 
-        /// Ruling AG: a decision to keep a file that cannot be read holds nothing, and the page says
-        /// the file's languages could not be read and offers only the end of the decision, which
-        /// deletes it. A file kept that would pass now says only who keeps it.
+        /// Ruling AG, as refined: a decision to keep a file that cannot be read holds nothing, so the
+        /// page draws the file's languages and its line as for a file nobody keeps, and adds that
+        /// whether it is kept could not be read. A failing file offers a keep, which writes a
+        /// decision in place of the damaged one, and any other the end, which deletes it. A file
+        /// kept that would pass now says only who keeps it.
         #[tokio::test]
         async fn a_kept_file_that_cannot_be_read_or_now_passes_says_so() {
+            const UNREAD: &str = "Whether this file is kept could not be read.";
             let r = rig().await;
             set_languages(&r, true);
             pack_held(&r.store).await;
-            let key = format!("{PACK}|{}", pack_file(2));
-            r.store.put_raw_row("kept_files", &key, b"not a decision");
+            for e in [2, 4] {
+                let key = format!("{PACK}|{}", pack_file(e));
+                r.store.put_raw_row("kept_files", &key, b"not a decision");
+            }
             let row = (pack_file(1), crate::languages::fixtures::keep(&[]));
             r.store.keep_files(PACK.into(), vec![row]).await.unwrap();
             let body = copy_page_of(&r, PACK_ID).await;
             let block = file_block(&body, &pack_file(2));
-            assert!(
-                block.contains("The languages of this file could not be read."),
-                "{block}"
-            );
-            assert!(!block.contains("Sound:"), "{block}");
+            let text = readable(&block);
+            assert!(text.contains("Sound: Russian."), "{block}");
+            assert!(text.contains(&format!("{WRONG_SOUND} {UNREAD}")), "{block}");
             assert!(!block.contains("Kept by"), "{block}");
-            assert!(!block.contains(WRONG_SOUND), "{block}");
+            let block = file_block(&body, &pack_file(4));
+            let text = readable(&block);
+            assert!(text.contains(&format!("{NOT_CHECKED} {UNREAD}")), "{block}");
             let links = keep_links(&body);
             assert!(links.contains(&(
-                format!("/ui/copy/{PACK_ID}/unkeep?file=1"),
+                format!("/ui/copy/{PACK_ID}/keep?file=1"),
+                "Keep this file anyway".into()
+            )));
+            assert!(!links
+                .iter()
+                .any(|(href, _)| href.ends_with("/unkeep?file=1")));
+            assert!(links.contains(&(
+                format!("/ui/copy/{PACK_ID}/unkeep?file=3"),
                 "Stop keeping it".into()
             )));
-            assert!(!links.iter().any(|(href, _)| href.ends_with("/keep?file=1")));
+            assert_wording(&body);
             let block = file_block(&body, &pack_file(1));
             let said = format!("Kept by Ada on {}.", short_date(1));
             assert!(block.contains(&said), "{block}");

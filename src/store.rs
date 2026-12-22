@@ -7712,16 +7712,17 @@ impl Store {
     /// Swap a pick into its slots (rules 13 and 16 of the releases design), in one write
     /// transaction: each slot of `writes` takes its `new` entry and its mark, only while every slot
     /// still holds the entry it is `expected` to (`None`: no entry). When any slot changed since the
-    /// caller read it, nothing is written and the answer is `false`, so a repoint that does not land
+    /// caller read it, nothing is written and the answer is `None`, so a repoint that does not land
     /// leaves no mark behind. The marks' hashes are stored in lower case. With the slots, each of
     /// `ends` whose slot is written ends an admin's decision to keep a file for that slot (rule 37
     /// of the unread-files design), so a pick that is not swapped in costs no keep. A file with no
-    /// decision, or one that does not decode and so holds nothing, is passed over.
+    /// decision, one that does not decode and so holds nothing, and one already ended for the slot
+    /// are passed over. A swap that lands answers the ends it wrote.
     pub async fn swap_in_pick_slots(
         &self,
         writes: Vec<PickSlotWrite>,
         ends: Vec<KeepEnd>,
-    ) -> Result<bool, AppError> {
+    ) -> Result<Option<Vec<KeepEnd>>, AppError> {
         let rows = writes
             .into_iter()
             .map(|w| {
@@ -7737,7 +7738,7 @@ impl Store {
             })
             .collect::<Result<Vec<_>, AppError>>()?;
         let db = self.db.clone();
-        let result = tokio::task::spawn_blocking(move || -> Result<bool, redb::Error> {
+        let result = tokio::task::spawn_blocking(move || -> Result<_, redb::Error> {
             let txn = db.begin_write()?;
             let wrote = {
                 let mut selection = txn.open_table(SELECTION_TABLE)?;
@@ -7751,6 +7752,7 @@ impl Store {
                         break;
                     }
                 }
+                let mut ended = Vec::new();
                 if unchanged {
                     let mut marks = txn.open_table(SLOT_PICKS_TABLE)?;
                     for (slot, _, entry, mark) in &rows {
@@ -7759,7 +7761,7 @@ impl Store {
                     }
                     let mut kept = txn.open_table(KEPT_FILES_TABLE)?;
                     let written = |slot: &str| rows.iter().any(|(s, ..)| s == slot);
-                    for end in ends.iter().filter(|end| written(&end.slot)) {
+                    for end in ends.into_iter().filter(|end| written(&end.slot)) {
                         let key = file_key(&end.hash, &end.path);
                         let row = kept.get(key.as_str())?.map(|v| v.value().to_vec());
                         let Some(mut keep) =
@@ -7775,9 +7777,10 @@ impl Store {
                             continue;
                         };
                         kept.insert(key.as_str(), bytes.as_slice())?;
+                        ended.push(end);
                     }
                 }
-                unchanged
+                unchanged.then_some(ended)
             };
             txn.commit()?;
             Ok(wrote)
@@ -7997,33 +8000,6 @@ impl Store {
             let removed = stop_keeping_in(&txn, &hash, &which)?;
             txn.commit().map_err(db_err)?;
             Ok(removed)
-        })
-        .await;
-        Self::flatten_join_app(result)
-    }
-
-    /// End the decision to keep the file `path` of the release `hash` for the slot `slot` alone
-    /// (rule 37 of the unread-files design): the row stays, naming the slot in its `ended_for`. A
-    /// file with no row changes nothing. A row that does not decode is an error, since the slots it
-    /// ended for already cannot be read.
-    pub async fn end_keep_for(
-        &self,
-        hash: String,
-        path: String,
-        slot: String,
-    ) -> Result<(), AppError> {
-        let key = file_key(&hash, &path);
-        let db = self.db.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            let ctx = "end_keep_for";
-            Self::update_json::<Keep>(&db, KEPT_FILES_TABLE, &key, ctx, move |keep| {
-                let ends = !keep.ended_for.contains(&slot);
-                if ends {
-                    keep.ended_for.push(slot);
-                }
-                ends
-            })
-            .map(|_| ())
         })
         .await;
         Self::flatten_join_app(result)
@@ -18439,11 +18415,7 @@ mod tests {
                 ),
             ])
         );
-        // What the row says cannot be read, so it cannot be changed, only ended.
-        assert!(st
-            .end_keep_for("bbbb".into(), "Film.mkv".into(), "m|1".into())
-            .await
-            .is_err());
+        // Such a row can only be ended.
         assert!(st
             .stop_keeping("bbbb".into(), Some("Film.mkv".into()))
             .await
@@ -18479,34 +18451,6 @@ mod tests {
         assert!(!st.stop_keeping("aaaa".into(), None).await.unwrap());
         // Another release whose hash starts the same keeps its file.
         assert_eq!(paths(&st.try_all_keeps().await.unwrap()), ["aaaab"]);
-    }
-
-    #[tokio::test]
-    async fn ending_a_keep_for_its_only_slot_keeps_the_row_and_names_the_slot() {
-        let st = Store::in_memory();
-        st.keep_files("aaaa".into(), vec![("Film.mkv".into(), keep(1))])
-            .await
-            .unwrap();
-        for _ in 0..2 {
-            st.end_keep_for("AAAA".into(), "Film.mkv".into(), "m|1".into())
-                .await
-                .unwrap();
-        }
-        // A file that is not kept has nothing to end.
-        st.end_keep_for("aaaa".into(), "Other.mkv".into(), "m|1".into())
-            .await
-            .unwrap();
-        let ended = Keep {
-            ended_for: vec!["m|1".into()],
-            ..keep(1)
-        };
-        assert_eq!(
-            st.try_all_keeps().await.unwrap(),
-            HashMap::from([(
-                "aaaa".to_string(),
-                HashMap::from([("Film.mkv".to_string(), Some(ended))])
-            )])
-        );
     }
 
     /// Rules 9 and 36: another debrid service lists the same files under other folders. The store
@@ -18802,7 +18746,8 @@ mod tests {
             pick_write("s|1|1|2", Some("old"), "pick"),
             pick_write("s|1|1|3", None, "pick"),
         ];
-        assert!(!st.swap_in_pick_slots(writes.clone(), vec![]).await.unwrap());
+        let swapped = st.swap_in_pick_slots(writes.clone(), vec![]).await.unwrap();
+        assert!(swapped.is_none());
         assert_eq!(
             st.get_selection("s|1|1|1".into()).await.unwrap().hash,
             "old"
@@ -18814,7 +18759,8 @@ mod tests {
         st.put_selection("s|1|1|2".into(), serving("old"))
             .await
             .unwrap();
-        assert!(st.swap_in_pick_slots(writes, vec![]).await.unwrap());
+        let swapped = st.swap_in_pick_slots(writes, vec![]).await.unwrap();
+        assert_eq!(swapped, Some(vec![]));
         for slot in ["s|1|1|1", "s|1|1|2", "s|1|1|3"] {
             assert_eq!(st.get_selection(slot.into()).await.unwrap().hash, "pick");
         }
@@ -18853,17 +18799,28 @@ mod tests {
         let ended_for = |keeps: &Keeps| keeps["kept"]["E01E02.mkv"].clone().unwrap().ended_for;
 
         // The slot no longer holds what the swap read: no keep ends.
-        assert!(!st
-            .swap_in_pick_slots(writes.clone(), ends.clone())
-            .await
-            .unwrap());
+        let swapped = st.swap_in_pick_slots(writes.clone(), ends.clone()).await;
+        assert!(swapped.unwrap().is_none());
         assert!(ended_for(&st.try_all_keeps().await.unwrap()).is_empty());
 
         // The swap lands: the keep ends for its slot alone.
         st.put_selection("s|1|1|1".into(), serving("old"))
             .await
             .unwrap();
-        assert!(st.swap_in_pick_slots(writes, ends).await.unwrap());
+        let ended = st.swap_in_pick_slots(writes.clone(), ends.clone()).await;
+        assert_eq!(
+            ended.unwrap(),
+            Some(vec![ends[0].clone()]),
+            "the ends it wrote"
+        );
+        let keeps = st.try_all_keeps().await.unwrap();
+        assert_eq!(ended_for(&keeps), ["s|1|1|1"]);
+        // A keep already ended for the slot is not ended again.
+        st.put_selection("s|1|1|1".into(), serving("old"))
+            .await
+            .unwrap();
+        let again = st.swap_in_pick_slots(writes, ends).await.unwrap();
+        assert_eq!(again, Some(vec![]));
         let keeps = st.try_all_keeps().await.unwrap();
         assert_eq!(ended_for(&keeps), ["s|1|1|1"]);
         assert_eq!(keeps["dead"]["E01.mkv"], None);

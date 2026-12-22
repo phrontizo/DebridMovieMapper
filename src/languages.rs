@@ -729,10 +729,28 @@ pub(crate) async fn slots_to_take(
     Ok(taken)
 }
 
+/// Whether the file `path` of the copy `hash`, whose record is `rec`, is marked as bad: the copy is
+/// turned away for everything, or, for a file placed on episodes, for every one of them.
+fn marked(
+    turned: &crate::turned_away::TurnedAway,
+    hash: &str,
+    rec: &TorrentRecord,
+    path: &str,
+) -> bool {
+    let file = rec.read_files().iter().find(|f| f.path == path);
+    match file.map(|f| &f.placement) {
+        Some(Placement::Episodes { tmdb_id, episodes }) if !episodes.is_empty() => episodes
+            .iter()
+            .all(|e| turned.refuses(hash, MediaKind::Series, *tmdb_id, &[*e])),
+        _ => turned.refuses(hash, MediaKind::Movie, 0, &[]),
+    }
+}
+
 /// Keep `paths` of the copy `hash`, and give each the slots of its film or episodes (rule 34).
 /// Answers whether it kept them: a copy the debrid service no longer lists, as the last scan cached
 /// its listing, is kept by nothing (ruling AI of the unread-files plan), nor is one with no record,
-/// such as one a dedup pass deleted while the keep waited for it.
+/// such as one a dedup pass deleted while the keep waited for it, nor a file a mark as bad written
+/// meanwhile marks.
 ///
 /// The decisions are written first, each with `by`'s name and `now`, and the slots after them
 /// ([`slots_to_take`]), so a failure between the two is put right by the next selection repoint,
@@ -767,6 +785,19 @@ pub(crate) async fn keep(
     if !listed {
         return Ok(false);
     }
+    // A mark as bad ends a decision to keep what it marks (rule 37), and is written under this
+    // lock too, so one written since the page read the marks is seen here: no file it marks is
+    // kept.
+    let turned = store.try_turned_away().await?;
+    let paths: Vec<String> = paths
+        .iter()
+        .filter(|path| !marked(&turned, &hash, &rec, path))
+        .cloned()
+        .collect();
+    if paths.is_empty() {
+        return Ok(false);
+    }
+    let paths = paths.as_slice();
     let bytes = |path: &str| {
         rec.read_files()
             .iter()
@@ -1598,9 +1629,9 @@ mod tests {
 
     /// Rule 34: a keep takes no slot of a copy the library cannot serve from, as the repoint asks it
     /// (one still being checked, one the instant repair hides, one whose corrections row does not
-    /// decode), nor one it is turned away for, and leaves a slot whose copy is being played to the
-    /// repoint. The decision is stored all the same. A copy the debrid service no longer lists is
-    /// kept by nothing (ruling AI).
+    /// decode), and leaves a slot whose copy is being played to the repoint. The decision is stored
+    /// all the same. A copy the debrid service no longer lists is kept by nothing (ruling AI), nor is
+    /// a file the copy is turned away for, since the mark would end the keep (rule 37).
     #[tokio::test]
     async fn a_keep_takes_no_slot_it_cannot_serve_from() {
         for case in [
@@ -1649,12 +1680,13 @@ mod tests {
             let kept = super::keep(&app, "kept", &["kept.mkv".to_string()], &admin, 42)
                 .await
                 .unwrap();
-            assert_eq!(kept, case != "not listed", "{case}");
+            let keeps_it = !matches!(case, "not listed" | "turned away");
+            assert_eq!(kept, keeps_it, "{case}");
             let keeps = app.store.try_all_keeps().await.unwrap();
             let stored = keeps
                 .get("kept")
                 .is_some_and(|k| k.contains_key("kept.mkv"));
-            assert_eq!(stored, case != "not listed", "{case}");
+            assert_eq!(stored, keeps_it, "{case}");
             let slot = app.store.get_selection(movie_slot(7)).await;
             assert_eq!(slot, Some(slot_entry("other", "other.mkv")), "{case}");
         }
@@ -1694,6 +1726,31 @@ mod tests {
         drop(dedup);
         assert!(!keeping.await.unwrap().unwrap());
         assert!(app.store.try_all_keeps().await.unwrap().is_empty());
+    }
+
+    /// Finding N5 of the second review: a mark as bad written while a keep waits for
+    /// `redundant_removal` is seen by the keep once it has the lock, so the file it marks is not
+    /// kept.
+    #[tokio::test]
+    async fn a_keep_that_waited_keeps_no_file_marked_meanwhile() {
+        use crate::turned_away::fixtures::row;
+        let (app, admin) = two_copies_of_a_film().await;
+        let held = app.redundant_removal.clone().lock_owned().await;
+        let keeping = {
+            let app = app.clone();
+            tokio::spawn(async move {
+                super::keep(&app, "kept", &["kept.mkv".to_string()], &admin, 42).await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!keeping.is_finished());
+        let mark = row("kept", crate::turned_away::Scope::Everything, vec![], 41);
+        app.store.turn_away_unless_there(vec![mark]).await.unwrap();
+        drop(held);
+        assert!(!keeping.await.unwrap().unwrap());
+        assert!(app.store.try_all_keeps().await.unwrap().is_empty());
+        let slot = app.store.get_selection(movie_slot(7)).await;
+        assert_eq!(slot, Some(slot_entry("other", "other.mkv")));
     }
 
     /// The screen of a keep is drawn from what a keep would take: the slots another copy holds.

@@ -3884,10 +3884,17 @@ pub(crate) async fn swap_in_pick(
         return Err("the pick's record no longer stands".into());
     }
     let ends = keeps_a_pick_ends(app, &hash, &records, &writes).await?;
-    match app.store.swap_in_pick_slots(writes, ends).await {
-        Ok(true) => {}
-        Ok(false) => return Err("a slot changed since the swap read it".into()),
+    let ended = match app.store.swap_in_pick_slots(writes, ends).await {
+        Ok(Some(ended)) => ended,
+        Ok(None) => return Err("a slot changed since the swap read it".into()),
         Err(e) => return Err(format!("the slots could not be written ({e})").into()),
+    };
+    for end in ended {
+        info!(
+            "picking: a kept file of {} is no longer kept for {} now the pick is in",
+            short_hash(&end.hash),
+            end.slot
+        );
     }
     info!(
         "picking: {media_type:?} {tmdb_id} now served from the pick {}",
@@ -3912,11 +3919,11 @@ pub(crate) async fn swap_in_pick(
 /// The ends of an admin's decisions to keep a file of another copy than the pick `hash` that the
 /// swap writes with the slots of `writes` (rule 37 of the unread-files design), so the repoint does
 /// not give a slot back to the kept file. A decision of a copy with a record ends for each slot of
-/// `writes` its file is placed on, and stands for the file's other slots. One of a copy with no
-/// record, whose files are placed nowhere, ends for every slot of `writes` (ruling AH of the
-/// unread-files plan), so it does not take a slot back from the pick if the copy returns. A row
-/// that does not decode holds nothing and is passed over (ruling AG). Keeps that cannot be read
-/// hold the pick back, since a kept file would take the slot back from it.
+/// `writes` its file is placed on, whether or not the copy is in the account (ruling AH of the
+/// unread-files plan), and stands for the file's other slots. One of a copy with no record places
+/// its file on no slot, so the pick touches it not at all, and one already ended for a slot is not
+/// ended again. A row that does not decode holds nothing and is passed over (ruling AG). Keeps that
+/// cannot be read hold the pick back, since a kept file would take the slot back from it.
 async fn keeps_a_pick_ends(
     app: &AppState,
     hash: &str,
@@ -3933,30 +3940,24 @@ async fn keeps_a_pick_ends(
         if kept_hash.eq_ignore_ascii_case(hash) {
             continue;
         }
-        let rec = records
+        let Some((_, rec)) = records
             .iter()
             .find(|(h, _)| h.eq_ignore_ascii_case(kept_hash))
-            .map(|(_, rec)| rec);
+        else {
+            continue;
+        };
         for (path, row) in rows {
             let Some(keep) = row else {
                 continue;
             };
-            let slots = match rec {
-                Some(rec) => match rec.read_files().iter().find(|f| &f.path == path) {
-                    Some(file) => crate::languages::slots_of(&file.placement),
-                    None => continue,
-                },
-                None => writes.iter().map(|w| w.slot.clone()).collect(),
+            let Some(file) = rec.read_files().iter().find(|f| &f.path == path) else {
+                continue;
             };
+            let slots = crate::languages::slots_of(&file.placement);
             for write in writes.iter().filter(|w| slots.contains(&w.slot)) {
                 if keep.ended_for.contains(&write.slot) {
                     continue;
                 }
-                info!(
-                    "picking: a kept file of {} is no longer kept for {} once the pick is in",
-                    short_hash(kept_hash),
-                    write.slot
-                );
                 ends.push(crate::store::KeepEnd {
                     hash: kept_hash.clone(),
                     path: path.clone(),
@@ -10647,7 +10648,7 @@ mod tests {
     /// Rule 37: a pick swapped into a slot ends an admin's decision to keep another copy's file
     /// for that slot alone. The kept file of two episodes keeps the other one. A decision that does
     /// not decode holds nothing and does not hold the pick back (ruling AG), and one of a copy with
-    /// no record ends for the pick's slots too (ruling AH).
+    /// no record places its file on no slot, so the pick leaves it as it is.
     #[tokio::test]
     async fn picking_another_release_ends_it_for_that_episode_only() {
         use crate::torrents::fixtures::{added_directly, episode_file, fetched, show};
@@ -10715,72 +10716,108 @@ mod tests {
             let row = keeps["hold"][DOUBLE].clone();
             match case {
                 Case::DoesNotDecode => assert_eq!(row, None),
-                _ => assert_eq!(
-                    row.unwrap().ended_for,
-                    std::slice::from_ref(&e5),
-                    "{case:?}"
-                ),
+                Case::NoRecord => assert_eq!(row, Some(keep(&[]))),
+                Case::Decodes => assert_eq!(row.unwrap().ended_for, std::slice::from_ref(&e5)),
             }
         }
     }
 
-    /// Ruling AE: a pick that is not swapped in ends no keep, whether its record no longer stands
-    /// or the write of its slots fails. (A slot that changed since the swap read it is the store's
-    /// test, `a_pick_ends_keeps_only_with_the_slots_it_writes`.)
+    /// Ruling AE: a pick whose slots cannot be written ends no keep, since the ends are written in
+    /// the transaction that writes the slots. (A slot that changed since the swap read it is the
+    /// store's test, `a_pick_ends_keeps_only_with_the_slots_it_writes`.)
     #[tokio::test]
     async fn a_pick_that_is_not_swapped_in_ends_no_keep() {
         use crate::torrents::fixtures::{added_directly, episode_file, fetched, show};
         let e5 = crate::store::episode_slot(7, 1, 5);
-        for stands in [true, false] {
-            let store = mem_store().await;
-            let title = in_english(show(7, "A Show", "2020"));
-            let file = episode_file("old/S01E05.mkv", 1, 7, &[(1, 5)]);
-            let hold = added_directly(vec![title.clone()], vec![file]);
-            store.put_torrent("hold".into(), hold).await.unwrap();
-            let files = vec![episode_file("new/S01E05.mkv", 1, 7, &[(1, 5)])];
-            let status = if stands {
-                OwnedStatus::Verified
-            } else {
-                OwnedStatus::Pending
-            };
-            let pick = TorrentRecord {
-                status,
-                ..fetched(&title, vec![title.clone()], files)
-            };
-            store.put_torrent("hpick".into(), pick).await.unwrap();
-            let entry = SelectionEntry {
-                hash: "hold".into(),
-                file_path: "old/S01E05.mkv".into(),
-            };
-            store.put_selection(e5.clone(), entry).await.unwrap();
-            let row = ("old/S01E05.mkv".to_string(), keep(&[]));
-            store.keep_files("hold".into(), vec![row]).await.unwrap();
-            if stands {
-                // The write of the slots and their marks fails.
-                store.make_json_table_unreadable("slot_picks");
-            }
-            let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
-                torrents: listing_of(&["hold", "hpick"]),
-                ..Default::default()
-            });
-            let app = app_with(Arc::new(MockScraper::default()), provider, store.clone());
+        let store = mem_store().await;
+        let title = in_english(show(7, "A Show", "2020"));
+        let file = episode_file("old/S01E05.mkv", 1, 7, &[(1, 5)]);
+        let hold = added_directly(vec![title.clone()], vec![file]);
+        store.put_torrent("hold".into(), hold).await.unwrap();
+        let files = vec![episode_file("new/S01E05.mkv", 1, 7, &[(1, 5)])];
+        let pick = fetched(&title, vec![title.clone()], files);
+        store.put_torrent("hpick".into(), pick).await.unwrap();
+        let entry = SelectionEntry {
+            hash: "hold".into(),
+            file_path: "old/S01E05.mkv".into(),
+        };
+        store.put_selection(e5.clone(), entry).await.unwrap();
+        let row = ("old/S01E05.mkv".to_string(), keep(&[]));
+        store.keep_files("hold".into(), vec![row]).await.unwrap();
+        // The write of the slots and their marks fails.
+        store.make_json_table_unreadable("slot_picks");
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            torrents: listing_of(&["hold", "hpick"]),
+            ..Default::default()
+        });
+        let app = app_with(Arc::new(MockScraper::default()), provider, store.clone());
 
+        let swapped = swap_in_pick(
+            &app,
+            &app.config.get(),
+            (MediaType::Show, 7),
+            "hpick",
+            &[(e5.clone(), "new/S01E05.mkv".to_string())],
+            vec![(e5.clone(), crate::selection::fixtures::mark("hpick"))],
+            true,
+        )
+        .await;
+        assert!(swapped.is_err());
+        assert_eq!(store.get_selection(e5.clone()).await.unwrap().hash, "hold");
+        let keeps = store.try_all_keeps().await.unwrap();
+        let row = keeps["hold"]["old/S01E05.mkv"].clone().unwrap();
+        assert!(row.ended_for.is_empty(), "{row:?}");
+    }
+
+    /// Finding N1 of the second review: a pick touches only the keeps of files placed on the slots
+    /// it takes. Three picks of another show leave a keep of a copy with no record, and one of a
+    /// copy of the first show, as they were.
+    #[tokio::test]
+    async fn picks_of_other_titles_leave_a_keep_as_it_is() {
+        use crate::torrents::fixtures::{added_directly, episode_file, fetched, show};
+        let store = mem_store().await;
+        let first = in_english(show(7, "A Show", "2020"));
+        let file = episode_file("old/S01E05.mkv", 1, 7, &[(1, 5)]);
+        let hold = added_directly(vec![first], vec![file]);
+        store.put_torrent("hold".into(), hold).await.unwrap();
+        store
+            .keep_files("hold".into(), vec![("old/S01E05.mkv".into(), keep(&[]))])
+            .await
+            .unwrap();
+        store
+            .keep_files("gone".into(), vec![("Gone.S01E01.mkv".into(), keep(&[]))])
+            .await
+            .unwrap();
+        let before = store.try_all_keeps().await.unwrap();
+        let other = in_english(show(8, "Another Show", "2021"));
+        let picks = ["hpick1", "hpick2", "hpick3"];
+        for (e, pick) in (1..).zip(picks) {
+            let path = format!("{pick}/S01E0{e}.mkv");
+            let files = vec![episode_file(&path, 1, 8, &[(1, e)])];
+            let rec = fetched(&other, vec![other.clone()], files);
+            store.put_torrent(pick.into(), rec).await.unwrap();
+        }
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            torrents: listing_of(&["hold", "hpick1", "hpick2", "hpick3"]),
+            ..Default::default()
+        });
+        let app = app_with(Arc::new(MockScraper::default()), provider, store.clone());
+        for (e, pick) in (1..).zip(picks) {
+            let slot = crate::store::episode_slot(8, 1, e);
             let swapped = swap_in_pick(
                 &app,
                 &app.config.get(),
-                (MediaType::Show, 7),
-                "hpick",
-                &[(e5.clone(), "new/S01E05.mkv".to_string())],
-                vec![(e5.clone(), crate::selection::fixtures::mark("hpick"))],
+                (MediaType::Show, 8),
+                pick,
+                &[(slot.clone(), format!("{pick}/S01E0{e}.mkv"))],
+                vec![(slot.clone(), crate::selection::fixtures::mark(pick))],
                 true,
             )
             .await;
-            assert!(swapped.is_err(), "stands: {stands}");
-            assert_eq!(store.get_selection(e5.clone()).await.unwrap().hash, "hold");
-            let keeps = store.try_all_keeps().await.unwrap();
-            let row = keeps["hold"]["old/S01E05.mkv"].clone().unwrap();
-            assert!(row.ended_for.is_empty(), "stands: {stands}");
+            assert!(swapped.is_ok(), "{pick}: {:?}", swapped.err());
+            assert_eq!(store.get_selection(slot).await.unwrap().hash, pick);
         }
+        assert_eq!(store.try_all_keeps().await.unwrap(), before);
     }
 
     /// A pack the swap replaces stays while the files of the new one that would serve its checked

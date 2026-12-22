@@ -1198,7 +1198,8 @@ A set DMM could not split, a file before setup is finished and one in the day af
 A file due a read says "DMM has not checked its languages yet." alone.
 A file that passed and one that is unchecked for another reason have no second line, and a file with no reading, such as an AVI, has no first line; a file shown beside a title, or as nothing, has neither (`a_file_placed_on_nothing_has_no_line`).
 A file an admin keeps for every slot says who keeps it in the second line, with what it would count as without the decision (`Judged::standing_unkept`, rule 40): "Kept by Ada on 3 Dec, though its sound is not in the language set.", "Kept by Ada on 3 Dec, though it has no subtitles in the language set.", or "Kept by Ada on 3 Dec." for a file that would pass.
-A decision that does not decode holds nothing (ruling AG of the unread-files plan): the file says "The languages of this file could not be read." in place of its lines, as for a reading that cannot be read, and offers only "Stop keeping it", which deletes the row (`a_kept_file_that_cannot_be_read_or_now_passes_says_so`).
+A decision that does not decode holds nothing (ruling AG of the unread-files plan, as refined): the file shows its languages and its line as a file nobody keeps does, since the jobs judge it so, and the line ends "Whether this file is kept could not be read." (`a_kept_file_that_cannot_be_read_or_now_passes_says_so`).
+A failing file then offers "Keep this file anyway", whose decision takes the damaged row's place, and any other file "Stop keeping it", which deletes the row.
 The page reads only the copy's own readings and keeps (`Store::try_languages_of`), and judges them with the records that hold any of its titles, which `find` keeps as `Held::relatives`, since a title's languages may come from any of its copies.
 While the readings or the decisions to keep a file cannot be read, a `p.problem` under the heading "Files" of a copy with a film or episode file DMM reads (an MKV or MP4) says "The languages of this copy's files could not be read." and no file says anything of its languages; the rest of the page is drawn as before (`readings_that_cannot_be_read_leave_the_page_whole`).
 Either way the corrections are paired with every file at once (`corrections::by_listed_path`, ruling 4), so of two files of one name and size in two folders each keeps its own correction, and one correction is drawn on one file.
@@ -1256,6 +1257,7 @@ A post with no reason, or one the form does not offer, draws the form again with
 A member gets 403 for the form and the post, and a visitor signed out 401 for the post, and neither writes a row (`a_member_or_a_visitor_signed_out_cannot_mark_a_copy_as_bad`).
 A mark ends the decisions to keep what it marks in the transaction that writes its rows: every file of the copy for the whole copy, the one file for an episode file (`Store::mark_and_stop_keeping`, rule 37; `marking_the_copy_or_the_file_as_bad_ends_it`).
 A mark that cannot be written ends no keep and answers the same 503 (`a_mark_that_cannot_be_written_ends_no_keep`), and an index whose file cannot be found ends none.
+The mark is written under `AppState::run_gate` and `redundant_removal`, taken in the order a keep takes them, so it waits for a keep, a dedup pass or a prune under way (`a_mark_waits_for_a_keep_under_way`), and a keep that waited for it sees it (`languages.md`).
 
 ### Keeping a file anyway
 
