@@ -2113,6 +2113,10 @@ pub struct Store {
     /// ([`Store::fail_watch_reads`]). Shared by every clone.
     #[cfg(test)]
     watch_reads_to_fail: Arc<std::sync::atomic::AtomicUsize>,
+    /// The release whose readings no write stores, if any ([`Store::fail_readings_of`]). Shared by
+    /// every clone.
+    #[cfg(test)]
+    release_with_no_readings: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 /// Per lowercased hash: when this process opened its staging intent (monotonic) and the claim's
@@ -2230,6 +2234,8 @@ impl Store {
             torrent_reads_left: Arc::new(usize::MAX.into()),
             #[cfg(test)]
             watch_reads_to_fail: Arc::default(),
+            #[cfg(test)]
+            release_with_no_readings: Arc::default(),
         })
     }
 
@@ -2262,6 +2268,8 @@ impl Store {
             failing_ui_setting_row: Arc::default(),
             torrent_reads_left: Arc::new(usize::MAX.into()),
             watch_reads_to_fail: Arc::default(),
+            #[cfg(test)]
+            release_with_no_readings: Arc::default(),
         })
     }
 
@@ -7994,6 +8002,10 @@ impl Store {
         path: String,
         next: impl FnOnce(Option<Reading>) -> Option<Reading> + Send + 'static,
     ) -> Result<(), AppError> {
+        #[cfg(test)]
+        if self.release_with_no_readings.lock().unwrap().as_deref() == Some(hash.as_str()) {
+            return Err(AppError::Task("the reading could not be written".into()));
+        }
         let key = file_key(&hash, &path);
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<(), AppError> {
@@ -8017,6 +8029,13 @@ impl Store {
         Self::flatten_join_app(result)
     }
 
+    /// Test helper: from now on no write stores a reading of the release `hash`, or with `None` every
+    /// write works again.
+    #[cfg(test)]
+    pub(crate) fn fail_readings_of(&self, hash: Option<&str>) {
+        *self.release_with_no_readings.lock().unwrap() = hash.map(str::to_string);
+    }
+
     /// Every stored reading. A row that does not decode is logged and given as `None`: its file is
     /// read again. A read that fails as a whole fails the call, and nothing may then be replaced or
     /// deleted for its languages, since a file whose reading is missing can count as one that passed
@@ -8025,6 +8044,33 @@ impl Store {
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || {
             file_rows::<Reading>(&db, FILE_LANGUAGES_TABLE, "its file is read again")
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
+    /// The readings of the releases `hashes`, in lower case, alone, read in one transaction. A
+    /// release with none has no entry, and a row that does not decode is `None` and is not logged
+    /// here: the jobs that read every row log it. A read that fails as a whole fails the call.
+    pub async fn try_readings_of(
+        &self,
+        hashes: std::collections::HashSet<String>,
+    ) -> Result<Readings, AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<Readings, AppError> {
+            let txn = db.begin_read().map_err(db_err)?;
+            let table = txn.open_table(FILE_LANGUAGES_TABLE).map_err(db_err)?;
+            let mut out = Readings::new();
+            for hash in hashes {
+                let rows = rows_of_release(&table, &hash)?.into_iter();
+                let files: HashMap<_, _> = rows
+                    .map(|(path, raw)| (path, serde_json::from_slice(&raw).ok()))
+                    .collect();
+                if !files.is_empty() {
+                    out.insert(hash, files);
+                }
+            }
+            Ok(out)
         })
         .await;
         Self::flatten_join_app(result)
@@ -12689,7 +12735,8 @@ mod tests {
 
     /// Review focus 5 of the points plan: a record this build writes is read by the build before
     /// it, whose qualities hold a score and give no other field but `unverified`, `codec` and
-    /// `picture` a default. This build reads what that one wrote, and drops its score.
+    /// `picture` a default. The score is the one that build works out (ruling 32). This build reads
+    /// what that one wrote, and drops its score.
     #[tokio::test]
     async fn a_quality_the_build_before_can_read_is_written() {
         #[derive(serde::Deserialize, Debug, PartialEq)]
@@ -12730,7 +12777,7 @@ mod tests {
             cached: true,
             source_tier: 3_000,
             resolution: 1080,
-            score: 0,
+            score: 1_000_000 + 3_000 + 108_000 + 5_000,
             unverified: true,
         };
         assert_eq!(before, want);
@@ -18618,6 +18665,33 @@ mod tests {
             assert!(st.try_languages_of("aaaa").await.is_err(), "{table}");
             st.make_json_table_readable(table);
         }
+    }
+
+    /// A search reads the readings of the releases it found alone: the same as they are in the
+    /// whole table, with nothing for a release that has none.
+    #[tokio::test]
+    async fn the_readings_of_the_releases_a_search_found_are_read_alone() {
+        let st = Store::in_memory();
+        for (hash, path) in [("aaaa", "E01.mkv"), ("aaaab", "E02.mkv"), ("cccc", "F.mkv")] {
+            st.put_reading(hash.into(), path.into(), 1, Probed::default(), 5)
+                .await
+                .unwrap();
+        }
+        st.put_raw_row("file_languages", "aaaa|E03.mkv", b"not a reading");
+        let all = st.try_all_readings().await.unwrap();
+        let of =
+            |hashes: &[&str]| st.try_readings_of(hashes.iter().map(|h| h.to_string()).collect());
+
+        let found = of(&["aaaa", "cccc", "none"]).await.unwrap();
+        assert_eq!(found.len(), 2);
+        for hash in ["aaaa", "cccc"] {
+            assert_eq!(found[hash], all[hash], "{hash}");
+        }
+        assert_eq!(found["aaaa"]["E03.mkv"], None);
+        assert!(of(&[]).await.unwrap().is_empty());
+
+        st.make_json_table_unreadable("file_languages");
+        assert!(of(&["aaaa"]).await.is_err());
     }
 
     #[tokio::test]

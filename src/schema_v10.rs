@@ -695,12 +695,16 @@ mod tests {
         }
     }
 
-    /// The fields of a version 9 row the per-title view gives back, with the score 0, which is
-    /// what every quality is written with now (rule 30 of the points design).
+    /// The fields of a version 9 row the per-title view gives back, with the score every quality is
+    /// written with now, whatever the row held (ruling 32 of the points plan). None of these rows
+    /// states a codec.
     fn view_fields_of_row(row: &Value) -> Value {
         let mut quality = row["quality"].clone();
         if quality.is_object() {
-            quality["score"] = json!(0);
+            let of = |field: &str| quality[field].as_i64().unwrap();
+            let ready = i64::from(quality["cached"].as_bool().unwrap());
+            let score = ready * 1_000_000 + of("source_tier") + of("resolution") * 100;
+            quality["score"] = json!(score);
         }
         json!({
             "request": row["request"],

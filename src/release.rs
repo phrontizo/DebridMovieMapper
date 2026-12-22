@@ -521,10 +521,15 @@ pub fn parse(c: &RawCandidate) -> ReleaseInfo {
         };
         Some((n * mult) as u64)
     };
+    // A bare size under `LEAST_BYTES` is an episode's in a pack's name (`x265.40MB`) and not the
+    // file's, which would put the pack last (`is_too_small`), so it is passed over.
     let size_bytes = SIZE_MARKED_RE
         .captures_iter(&text)
         .find_map(size_of)
-        .or_else(|| SIZE_RE.captures_iter(&text).find_map(size_of));
+        .or_else(|| {
+            let mut bare = SIZE_RE.captures_iter(&text).filter_map(size_of);
+            bare.find(|bytes| *bytes >= LEAST_BYTES)
+        });
 
     let seeders = SEED_RE
         .captures(&text)
@@ -884,9 +889,8 @@ fn among_equals(r: &ReleaseInfo) -> i64 {
     let shared = i64::from(r.seeders.unwrap_or(0).min(1000)) * 2;
     let size = match r.size_bytes {
         None => 0,
-        // A sample is tens of MB, and an episode of 22 minutes in 720p can be under 300 MB, so the
-        // lower bound is 50 MB. The upper one leaves room for a Remux of 40 GB.
-        Some(bytes) if (50_000_000..=80_000_000_000).contains(&bytes) => {
+        // The upper bound leaves room for a Remux of 40 GB.
+        Some(bytes) if (LEAST_BYTES..=80_000_000_000).contains(&bytes) => {
             (bytes / 1_000_000_000).min(15) as i64 * 200
         }
         Some(_) => -4_000,
@@ -985,6 +989,23 @@ pub fn wrong_audio_language(r: &ReleaseInfo, prefs: &QualityPrefs) -> bool {
         .any(|l| l == "mul" || wants.iter().any(|w| crate::probe::lang_eq(l, w)))
 }
 
+/// The least a file of a film or an episode can hold: a sample is tens of MB, and an episode of 22
+/// minutes in 720p can be under 300 MB.
+const LEAST_BYTES: u64 = 50_000_000;
+
+/// Whether the file of `r` is known to be under [`LEAST_BYTES`], so a sample or a fake whatever its
+/// name promises. A short film can be that small, so it is not dropped.
+pub(crate) fn is_too_small(r: &ReleaseInfo) -> bool {
+    r.size_bytes.is_some_and(|bytes| bytes < LEAST_BYTES)
+}
+
+/// Whether `r` comes after every other release as ready as it is, and never takes the place of a
+/// copy: its name gives only other languages ([`wrong_audio_language`], rule 10 of the points
+/// design), or its file is too small to be one ([`is_too_small`], ruling 33 of the points plan).
+pub(crate) fn comes_last(r: &ReleaseInfo, prefs: &QualityPrefs) -> bool {
+    wrong_audio_language(r, prefs) || is_too_small(r)
+}
+
 /// The candidates no hard filter drops ([`hard_filter`]), best first by [`rank_key`].
 pub fn rank(candidates: Vec<ReleaseInfo>, prefs: &QualityPrefs) -> Vec<ReleaseInfo> {
     let mut scored: Vec<(RankKey, ReleaseInfo)> = candidates
@@ -996,8 +1017,8 @@ pub fn rank(candidates: Vec<ReleaseInfo>, prefs: &QualityPrefs) -> Vec<ReleaseIn
 }
 
 /// The one order of search results, the greater first (rules 9 to 11 of the points design): ready
-/// at the debrid service, no name that gives only other languages, the points, a known source, and
-/// then [`among_equals`].
+/// at the debrid service, not one that [`comes_last`], the points, a known source, and then
+/// [`among_equals`].
 pub(crate) type RankKey = (bool, bool, i64, bool, i64);
 
 /// The key [`rank`] orders `r` by under `prefs`, or `None` when a hard filter drops it. The upgrade
@@ -1009,7 +1030,7 @@ pub(crate) fn rank_key(r: &ReleaseInfo, prefs: &QualityPrefs) -> Option<RankKey>
     let kinds = r.kinds();
     Some((
         r.cached,
-        !wrong_audio_language(r, prefs),
+        !comes_last(r, prefs),
         prefs.points.total(&kinds),
         kinds.source.is_some(),
         among_equals(r),
@@ -1110,8 +1131,8 @@ impl NamedKinds {
 /// `Source::tier_score()`, so a larger value is a higher tier.
 ///
 /// Its points are never stored (rule 30 of the points design): `points.rs` works them out from
-/// [`Self::kinds`] whenever they are used. The stored form still holds a `score`, always 0, which
-/// the build before the points cannot read a record without ([`Stored`]).
+/// [`Self::kinds`] whenever they are used. The stored form still holds a `score`, without which the
+/// build before the points cannot read a record ([`score_of_the_build_before`]).
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(into = "Stored")]
 pub struct QualitySummary {
@@ -1160,13 +1181,30 @@ struct Stored {
     picture: Option<Picture>,
 }
 
+/// The score the build before the points works out from what a record holds of `q`: 1,000,000 when
+/// it is ready, the tier of its source, 100 for each line of its resolution and 5,000 for HEVC. That
+/// build adds up to 7,000 for the container, the size and the sharers, and 3,000 for HDR where it is
+/// told to, which no record says. It compares copies by the number, so 0 would let it replace a copy
+/// this build wrote with a worse one after a roll back (ruling 32 of the points plan). This build
+/// never reads it.
+fn score_of_the_build_before(q: &QualitySummary) -> i64 {
+    let ready = if q.cached { 1_000_000 } else { 0 };
+    let hevc = if q.codec == Some(Codec::Hevc) {
+        5_000
+    } else {
+        0
+    };
+    ready + q.source_tier + i64::from(q.resolution) * 100 + hevc
+}
+
 impl From<QualitySummary> for Stored {
     fn from(q: QualitySummary) -> Self {
+        let score = score_of_the_build_before(&q);
         Stored {
             cached: q.cached,
             source_tier: q.source_tier,
             resolution: q.resolution,
-            score: 0,
+            score,
             unverified: q.unverified,
             codec: q.codec,
             picture: q.picture,
@@ -3893,6 +3931,90 @@ mod tests {
         }
     }
 
+    /// Ruling 33 of the points plan: a ready release of under 50 MB comes after every other ready
+    /// one, level with one in another language, and before one that is not ready. The size is the
+    /// one the search marks as its file's: a size in the release's name can be an episode's.
+    #[test]
+    fn a_release_too_small_to_be_one_comes_last_among_the_ready() {
+        let mut p = prefs();
+        p.audio = AudioReq::Lang("eng".to_string());
+        let found = |hash: &str, name: &str, rest: &str| {
+            parse(&raw("t", &format!("{name}\n{rest}"), hash, Some("A.mkv")))
+        };
+        let ranked = rank(
+            vec![
+                found("hnot", "A.1080p.REMUX.x265", "\u{1f4be} 30 GB"),
+                found("htiny", "A.1080p.REMUX.x265", "\u{1f4be} 20 MB\nRD+"),
+                found("hrus", "A.1080p.BluRay.x265.Rus", "\u{1f4be} 9 GB\nRD+"),
+                found("hlow", "A.480p.HDTV.x264", "\u{1f4be} 50 MB\nRD+"),
+                found("hnosize", "A.480p.x264", "RD+"),
+            ],
+            &p,
+        );
+        let order: Vec<&str> = ranked.iter().map(|r| r.info_hash.as_str()).collect();
+        assert_eq!(order, ["hlow", "hnosize", "htiny", "hrus", "hnot"]);
+
+        for (description, size, too_small) in [
+            (
+                "S.S01.720p.x265.40MB\n\u{1f4be} 5.2 GB",
+                Some(5_200_000_000),
+                false,
+            ),
+            ("S.S01.720p [40MB/ep] x265", None, false),
+            ("S.S01.720p.x265.40MB 2.5 GB", Some(2_500_000_000), false),
+            (
+                "S.S01.720p.x265.900MB\n\u{1f4be} 49.9 MB",
+                Some(49_900_000),
+                true,
+            ),
+        ] {
+            let r = parse(&raw("t", description, "h", Some("A.mkv")));
+            assert_eq!(r.size_bytes, size, "{description}");
+            assert_eq!(is_too_small(&r), too_small, "{description}");
+        }
+    }
+
+    /// Ruling 32 of the points plan: the score a record is written with is the one the build before
+    /// gives a release of the same kinds. `score_before` is its `release::score` at 5abb75b, less
+    /// what no record says: the container, the size, the sharers, HDR and the languages.
+    #[test]
+    fn a_quality_is_written_with_the_score_the_build_before_gives_it() {
+        fn score_before(r: &ReleaseInfo) -> i64 {
+            let mut s: i64 = 0;
+            if r.cached {
+                s += 1_000_000;
+            }
+            s += r.resolution.unwrap_or(0) as i64 * 100;
+            s += match r.source {
+                Source::Remux => 8_000,
+                Source::BluRay => 6_000,
+                Source::Web => 3_000,
+                Source::Hdtv => 1_000,
+                Source::Cam | Source::Other => 0,
+            };
+            if r.codec == Some(Codec::Hevc) {
+                s += 5_000;
+            }
+            s
+        }
+        let mut seen = std::collections::HashSet::new();
+        for resolution in ["2160p.", "1080p.", "720p.", "480p.", ""] {
+            for source in ["REMUX.", "BluRay.", "WEB-DL.", "HDTV.", ""] {
+                for codec in ["x265", "x264", "GRP"] {
+                    for ready in ["\nRD+", ""] {
+                        let name = format!("A.2020.{resolution}{source}{codec}{ready}");
+                        let r = parse(&raw("t", &name, "h", None));
+                        let row = serde_json::to_value(QualitySummary::of(&r)).unwrap();
+                        assert_eq!(row["score"], score_before(&r), "{name}");
+                        seen.insert(score_before(&r));
+                    }
+                }
+            }
+        }
+        // HDTV in HEVC scores as BluRay does, and WEB in HEVC as a Remux.
+        assert_eq!(seen.len(), 5 * 8 * 2, "each kind tells in the score");
+    }
+
     /// Rules 9 to 11 of the points design, in the order they are asked.
     #[test]
     fn the_order_asks_each_question_in_its_turn() {
@@ -3969,7 +4091,7 @@ mod tests {
         // None of it makes up for one point.
         let mut p = prefs();
         p.points.hevc.points = 1;
-        let hevc = found("hhevc", "A.1080p.HDTV.x265", "\u{1f4be} 20 MB", "A.avi");
+        let hevc = found("hhevc", "A.1080p.HDTV.x265", "\u{1f4be} 90 GB", "A.avi");
         let mut all = releases();
         all.push(hevc);
         assert_eq!(rank(all, &p)[0].info_hash, "hhevc");

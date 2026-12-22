@@ -62,10 +62,15 @@ An unchecked copy costs neither one that passed nor one with the wrong sound (`a
 One that passed with no language stated costs none that states a wanted one (`a_copy_that_passes_with_no_stated_language_deletes_no_copy_that_states_it`).
 A fetched MKV or MP4 marked `unverified`, whose tracks could not be found, is unchecked too (`a_fetched_copy_whose_tracks_were_not_found_deletes_no_checked_one`).
 An AVI, which DMM cannot read, waits for nothing and is compared by its name (`an_avi_is_compared_by_its_name`).
+It counts as unchecked, and it costs a checked copy only where a slot would leave that copy for it: its resolution has more points, or the checked copy alone is of a ruled-out kind (`points::Weight::makes_redundant`, ruling 37 of the points plan).
+So a 1080p Remux AVI does not delete a checked 1080p WEB copy, and the slot stays on that copy too (`an_avi_costs_a_checked_copy_only_where_a_slot_would_leave_it`).
+The prune after a swap and the test before a release is staged ask the same.
 An AVI may cost a checked copy and an unchecked MKV the AVI, so the plan can hold both; the last check before the deletes, against the copies left, then keeps the checked copy of a kept title and logs a warning (`a_checked_copy_stays_when_the_copy_that_would_cost_it_goes_too`).
 The files are compared one by one, so a pack with one file in the wrong language stays while it alone holds another kept episode (`a_pack_with_one_wrong_file_stays_while_it_alone_holds_another_episode`).
 The test is inert under `AUDIO_LANGUAGE=original` for a title with no recorded language.
-Dedup never consults `MAX_RESOLUTION` (a copy above it is never ranked down for it), so it never trades resolution down (a corrective downgrade stays the upgrade engine's job under `ALLOW_RESOLUTION_DOWNGRADE`).
+Dedup never consults `MAX_RESOLUTION`: a copy above it is never ranked down for it, since a corrective downgrade is the upgrade engine's job under `ALLOW_RESOLUTION_DOWNGRADE`.
+With the starting points it never deletes the copy of a higher resolution, and it does where an admin gives the lower one more points.
+A copy of a ruled-out kind costs no allowed copy, whatever its points, and goes once an allowed copy that was read is there (`dedup_keeps_a_ruled_out_copy_only_until_an_allowed_one_was_read`).
 A torrent is a candidate when it holds a duplicate, a copy that another torrent taking part serves at least as well, and is not protected (`keeping::protected`, rule 31 and ruling 23 of the plan, and a torrent holding a file TMDB has no episode for while it places no episode of that file's show).
 A torrent added directly that holds a file DMM could not place, one placed on nothing or a show's file that maps to no episode, is never removed by dedup; a smaller file of a film beside the film's copy does not protect it, and a torrent DMM fetched has no such protection.
 Nor is a set DMM could not split (`keeping::is_unsplit_set`), a torrent added directly read as one film with another video of at least `acquire::FEATURE_MIN_BYTES`, beside the film or beside nothing, whose name is not the film's own title and year, however much better another torrent serves its film (`dedup_keeps_an_unsplit_set_though_a_better_copy_of_its_film_exists`).

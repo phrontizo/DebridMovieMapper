@@ -56,7 +56,8 @@ A stated kind rules a copy out even when its resolution or source is not known.
 
 Dedup, the selection repoint, `observe`'s pack gate, the upgrade engine and the pages ask the functions of this module which of two copies is better.
 All of them read the four kinds through `QualitySummary::kinds`, so the size of the image counts wherever no name gives a resolution, the check against `MAX_RESOLUTION` included (`the_size_of_the_image_counts_in_every_comparison`).
-A test in `mapper.rs` (`only_points_compares_two_copies`) fails when a `source_tier` or a `resolution` is compared, or a total of points taken, anywhere else; only `release.rs`, which ranks search results, takes a total too.
+A test in `mapper.rs` (`only_points_compares_two_copies`) fails when a `source_tier` or a `resolution` is compared or used as the key of an order anywhere else, or the points of a copy are taken there.
+Only `release.rs`, which ranks search results, takes a total too, and `releases.rs` the points of each kind, which the release list shows.
 A resolution may be held against 0, which says that no name gives it.
 The test also fails when it finds no comparison in `points.rs` itself, since it then reads nothing.
 It cannot see a comparison of values copied out of a quality first.
@@ -77,7 +78,7 @@ With the starting points no lower resolution ever wins, whatever the other kinds
 
 A copy whose file still has to be read for its picture neither takes a slot nor loses one, makes no copy redundant, and is neither replaced nor deleted for its points (rule 19).
 `Rank::due` says so of a quality: one with `kinds_due` set, or none at all.
-`takes_slot`, `gives_way`, `improvement`, `bar` and `may_gather` ask it themselves, and dedup asks it beside the rank (`tasks.md`).
+`takes_slot`, `Weight::makes_redundant`, `improvement`, `bar` and `may_gather` ask it themselves.
 `languages.md` says which files count as not read.
 
 ### Moving a slot
@@ -86,7 +87,12 @@ A copy whose file still has to be read for its picture neither takes a slot nor 
 It may for a greater rank once both files were read, and it stays at an equal one, so two equal copies never trade a slot.
 A slot leaves a checked copy for an unchecked one only when the unchecked one's resolution has more points, or when the checked one alone is ruled out (`a_slot_moves_to_a_higher_rank_and_off_a_checked_copy_only_for_the_resolution`, `a_ruled_out_copy_ranks_below_every_other_and_gives_its_slot_to_any`).
 `languages::takes_slot` is another function, which the callers ask before it.
-`gives_way` is the question for a film with no slot: whether the copy the tree shows is of a ruled-out kind and another is not.
+A film with no slot asks `takes_slot` too, against the copy the tree shows (`selection.md`).
+
+A `Weight` holds what the question needs of a copy: its rank, the points of its resolution, and whether it still has to be read.
+`Weight::makes_redundant` answers whether one copy may cost another its place, for dedup, for the prune after a swap and for the test before a release is staged.
+It asks for a rank that is as high, and lets an unchecked copy cost a checked one only where a slot would leave the checked one for it.
+Dedup and the slot therefore never disagree about the better copy (ruling 37 of the points plan, `a_copy_makes_another_redundant_only_where_a_slot_would_leave_it`).
 
 ### Replacing a copy
 
@@ -104,7 +110,8 @@ The first line that applies decides:
 | Any other | `Upgrade` for at least the step more points |
 
 An `Upgrade` always has a greater rank than the copy it replaces, since the upgrade engine adopts only a release that passes its check (`every_improvement_ranks_higher`).
-No swap is therefore undone by another swap, by dedup or by a repoint.
+No such swap is therefore undone by another one, by dedup or by a repoint.
+A pack that gathers a season is no `Upgrade`, and a repoint can move an episode of it back (see Packs below).
 Each better source replaces a copy of the same codec with the starting points, and HEVC alone replaces nothing (`each_better_source_replaces_a_copy_of_the_same_codec`, `hevc_alone_replaces_nothing`).
 
 `is_unknown_quality` says that the resolution or the source of a copy within the highest resolution is not known.
@@ -121,5 +128,9 @@ It counts as not read while any of the copies does, since the swap would delete 
 `may_gather` asks whether an episode may go into a pack: when it loses less than the step, and always when only its present copy is of a ruled-out kind (rule 23).
 The pack's resolution and source must be known, both files must have been read, and a copy above the highest resolution is never gathered.
 `may_split` asks whether a pack may give an episode up for a single, which it may only for an `Upgrade`.
-Gathering allows less than the step and splitting asks for all of it, so no episode goes round between a pack and a single (`no_episode_goes_round_between_a_pack_and_a_single`).
+Gathering allows less than the step and splitting asks for all of it, so no episode goes round between one pack and one single (`no_episode_goes_round_between_a_pack_and_a_single`).
+That holds for the pair alone.
+When the single's torrent stays after the gathering, because it holds another title or a file DMM could not place, the next repoint moves the slot back to it if it has more points than the pack, so the episode changes its file twice.
+With three copies, each step can be allowed though the last one ends where the first began.
+What stops both is that consolidation leaves a season alone once a pack holds it, until a new episode airs, so nothing repeats from day to day and no copy is lost.
 `keeps_the_source` compares the points of the two sources alone, for a file that is unchecked only for its languages (`upgrade.md`).

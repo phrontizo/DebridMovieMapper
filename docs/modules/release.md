@@ -1,6 +1,6 @@
 # `release.rs`
 
-`RawCandidate` → `ReleaseInfo` parser (resolution, codec, picture, size (Torrentio's `💾` size first, else the first bare `<n> MB/GB/TB` token not glued to a preceding word or number nor to a following letter or digit (`DD5.1.TBS` is no 1 TB release; `_`, `.`, `-` and spaces end it on both sides, so `Movie_2020_4.7GB_x264` reads 4.7 GB), never a `TB+` cached marker), seeders, cached flag, source tier).
+`RawCandidate` → `ReleaseInfo` parser (resolution, codec, picture, size (Torrentio's `💾` size first, else the first bare `<n> MB/GB/TB` token of 50 MB or more not glued to a preceding word or number nor to a following letter or digit (`DD5.1.TBS` is no 1 TB release; `_`, `.`, `-` and spaces end it on both sides, so `Movie_2020_4.7GB_x264` reads 4.7 GB), never a `TB+` cached marker), seeders, cached flag, source tier).
 `search_result_shows_a_set` tells from a search result that its torrent holds several films (rule 35): the result names a file inside the torrent, and that file's name and the torrent's name clean to different titles (`identification::clean_name`).
 Torrentio's description starts with the torrent's name, and only when the file the result plays is a part of the torrent is the next line that file's path, which ends in `behaviorHints.filename`.
 A result without that line names no file inside the torrent and shows no set: a single film's file is often named in another language than its torrent, or shorter, and in Torrentio's answers for two films 88 of the 674 results without the line would otherwise have read as sets.
@@ -48,7 +48,11 @@ A record never holds it, so what a record says stays what the names say.
 A quality written before they were read has neither, and the quality backfill fills it (`tasks.md`).
 `image_resolution` and `kinds_due` are set only on the qualities `languages::Judged::as_judged` hands out, and are never stored (`a_stored_quality_may_lack_its_kinds_and_never_holds_what_is_read_for_a_pass`).
 `QualitySummary::kinds` gives the four kinds, with `image_resolution` where no name gives a resolution.
-Points are never stored: a quality is written with `"score": 0`, because the build before the points cannot read a record without a score (`a_quality_the_build_before_can_read_is_written` in `store.rs`), and a score it wrote is not read.
+Points are never stored.
+A quality is still written with a `score`, because the build before the points cannot read a record without one, and replaces copies by it (`a_quality_the_build_before_can_read_is_written` in `store.rs`).
+The number is the one that build works out from what the record holds: 1,000,000 for a ready release, the tier of its source, 100 for each line of its resolution and 5,000 for HEVC (ruling 32 of the points plan, `a_quality_is_written_with_the_score_the_build_before_gives_it`).
+With 0 there, going back to that build would let it replace a good copy with a worse one.
+This build does not read a stored score.
 
 `hard_filter` drops the releases that are never fetched, in this order: a camera recording (`Cam`: cam, telesync and screener sources), one above the highest resolution (`AboveMaxResolution`), one that states a ruled-out kind (`RuledOut`), and one that is neither ready nor shared (`NotReadyNoSeeders`).
 A release that states no resolution, source, codec or picture is not dropped for it (`a_release_of_unknown_kind_is_not`).
@@ -58,10 +62,15 @@ For the first of them, the bare cam markers (`cam`/`tc`/`scr`/`screener`/`r5`/`t
 The key compares five things in this order (rules 9 to 11 of the points design):
 
 1. the release is ready at the debrid service (`a_ready_release_comes_before_one_with_more_points`);
-2. its name does not give only sound in other languages (`another_language_comes_last_among_the_ready`);
+2. its name does not give only sound in other languages (`another_language_comes_last_among_the_ready`), and its file is not known to be under 50 MB (`a_release_too_small_to_be_one_comes_last_among_the_ready`);
 3. its points, by its name, or by its file when DMM read the release before (`languages::as_read`);
 4. its source is known;
 5. a sum for equal points: 2,000 for a file DMM can check, 200 for each GB up to 3,000, and 2 for each of those who share it up to 2,000, with 4,000 taken off a file under 50 MB or over 80 GB (`equal_points_fall_back_to_size_and_seeders`).
+
+A file under 50 MB is a sample or a fake, whatever its name says, and nothing checks a file's size once it is added (ruling 33 of the points plan).
+It is not dropped, since a short film can be that small, but like a release in another language it never takes the place of a copy (`comes_last`).
+The size is the one the search marks as that of the file it names.
+A bare size under 50 MB in a release's name is one episode's (`x265.40MB`), so it is not taken for the size of the release.
 
 Two releases of an equal key keep the order the search gave them.
 The fourth and the fifth never decide a replacement, which `points::improvement` does.

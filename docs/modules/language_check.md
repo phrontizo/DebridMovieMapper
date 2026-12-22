@@ -99,5 +99,6 @@ While TMDB cannot be reached, the title's files wait for a later run, with no tr
 A title TMDB refuses, such as an id it does not know, counts as a try of each of its files, so after three runs it is asked about once a day (`a_title_whose_languages_tmdb_cannot_give_waits`).
 Neither counts as one of the thirty.
 
-A file that has a reading is read for its picture alone, so it waits for none of this, also when TMDB refuses its title (`a_file_due_for_its_picture_alone_does_not_wait_for_its_title_s_languages`).
+A file due for its picture alone, one that has a reading or the single copy of a torrent DMM fetched, waits for none of this, also when TMDB refuses its title (`a_file_due_for_its_picture_alone_does_not_wait_for_its_title_s_languages`).
+Otherwise a single of a title TMDB does not know would stay unread for ever, and hold back every comparison with it.
 Under any other sound setting the title's languages play no part, and the run neither fetches nor waits for them.

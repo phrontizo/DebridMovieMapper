@@ -219,7 +219,7 @@ Which copy serves and which copy may be deleted are two questions.
 A slot goes by the points of the resolution from a checked copy to an unchecked one, but an unchecked copy lets neither dedup nor a swap delete a checked one.
 Only a copy that passed lets them delete one with the wrong sound, and a file nobody has read yet lets them delete nothing.
 A copy added by hand that was read with the wrong sound is deleted only a day after its read, so an admin can keep a dub somebody added on purpose; its slot moves at once.
-An AVI, whose tracks cannot be read, competes by its name.
+An AVI, whose tracks cannot be read, competes by its name, but lets a checked copy be deleted only where a slot would leave that copy for it.
 A fetched MKV or MP4 in which the check found no tracks is unchecked.
 After a swap, a copy other than the new one lets the old copy go only when it also serves at least as well, as dedup compares them.
 While the stored readings cannot be read no slot moves, no upgrade is staged and nothing is deleted as a duplicate; a single reading that does not decode makes its file unread until the reading job has read it again.

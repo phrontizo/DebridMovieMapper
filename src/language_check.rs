@@ -145,6 +145,8 @@ pub(crate) struct DueFile {
     /// The title the file is placed on.
     pub kind: MediaKind,
     pub tmdb_id: u64,
+    /// It is due for its languages, and not for its picture alone.
+    pub for_languages: bool,
 }
 
 /// The files to read, in the order to read them (rules 1 to 3, 5 and 6): those of [`unread`] that
@@ -169,7 +171,7 @@ pub(crate) fn due_files(
         now,
     )
     .into_iter()
-    .filter_map(|(hash, path, title)| {
+    .filter_map(|(hash, path, title, for_languages)| {
         let listed = emittable_video_files(serving.get(&hash)?)
             .into_iter()
             .find(|f| f.path == path)?;
@@ -179,15 +181,17 @@ pub(crate) fn due_files(
             bytes: listed.bytes,
             kind: title.kind,
             tmdb_id: title.tmdb_id,
+            for_languages,
         })
     })
     .collect()
 }
 
 /// What the records alone say is to be read: the lowercased hash, the path and the title of each
-/// file the job still has to read, unless its title is leaving, its release's corrections cannot be
-/// read, or it waits for its next try. It is due for its languages when the job reads it for them
-/// ([`files_to_read`]) and it has no reading, and else for its picture alone ([`files_to_see`]).
+/// file the job still has to read, and whether it is due for its languages, unless its title is
+/// leaving, its release's corrections cannot be read, or it waits for its next try. It is due for
+/// its languages when the job reads it for them ([`files_to_read`]) and it has no reading, and else
+/// for its picture alone ([`files_to_see`]).
 ///
 /// The ones due for their languages come first (rule 16 of the points design), but for one that
 /// gave [`TRIES_BEFORE_A_WAIT`] times no answer or a busy one: that one goes behind the ones due
@@ -201,7 +205,7 @@ fn unread<'a>(
     unreadable_corrections: &HashSet<String>,
     tries: &Tries,
     now: u64,
-) -> Vec<(String, &'a str, TitleRef)> {
+) -> Vec<(String, &'a str, TitleRef, bool)> {
     let mut unread = Vec::new();
     for (hash, record) in records {
         let hash = hash.to_ascii_lowercase();
@@ -230,7 +234,8 @@ fn unread<'a>(
                 !picture_alone && record.origin == Origin::Fetched,
                 Reverse(record.in_library_since()),
             );
-            unread.push((order, (hash.clone(), file.path.as_str(), title)));
+            let file = (hash.clone(), file.path.as_str(), title, !picture_alone);
+            unread.push((order, file));
         }
     }
     unread.sort_by_key(|(order, _)| *order);
@@ -382,10 +387,10 @@ where
         else {
             continue;
         };
-        // Only the title's own sound needs the title's languages, and only a file whose own are not
-        // known: any other is read for its picture alone.
+        // Only the title's own sound needs the title's languages, and only a file that is read for
+        // its own: any other is read for its picture alone, also when TMDB refuses its title.
         let known = reading_of(&readings, &file.hash, &file.path);
-        let request = if prefs.audio == AudioReq::Original && known.is_none() {
+        let request = if prefs.audio == AudioReq::Original && file.for_languages {
             titles.request(file).await
         } else {
             titles.recorded(file).ok_or(NoLanguages::NotNow)
@@ -457,8 +462,8 @@ where
     read
 }
 
-/// Why a title's files are not read in a run: under the title's own sound, a file is read only once
-/// the languages to judge it by are known (rule 12).
+/// Why a title's files are not read in a run: under the title's own sound, a file due for its
+/// languages is read only once the languages to judge it by are known (rule 12).
 #[derive(Clone, Copy)]
 enum NoLanguages {
     /// TMDB could not be reached.
@@ -683,14 +688,16 @@ mod tests {
             ..fetched_single(2)
         };
         let given = Given::of(vec![("aa", by_hand(1)), ("bb", single)]);
-        let file = |hash: &str, tmdb_id| DueFile {
+        let file = |hash: &str, tmdb_id, for_languages| DueFile {
             hash: hash.into(),
             path: path_of(tmdb_id),
             bytes: 900 * MB,
             kind: MediaKind::Movie,
             tmdb_id,
+            for_languages,
         };
-        assert_eq!(given.due_files(), [file("aa", 1), file("bb", 2)]);
+        let due = [file("aa", 1, true), file("bb", 2, false)];
+        assert_eq!(given.due_files(), due);
     }
 
     /// Rule 16 of the points design. The files due for their picture alone come newest first,
@@ -1352,9 +1359,10 @@ mod tests {
         assert_eq!(reader.read()[3..5], ["Film.2.mkv", "Film.3.mkv"]);
     }
 
-    /// A file that has a reading is due for its picture alone, and the languages of its title play
-    /// no part in that, so it is read while TMDB is down and when TMDB refuses the title. A file
-    /// with no reading waits for them, a fetched single too.
+    /// A file that has a reading is due for its picture alone, and so is a fetched single with none.
+    /// The languages of their titles play no part in that, so both are read while TMDB is down and
+    /// when TMDB refuses the title: else a single of a title TMDB does not know would wait for ever
+    /// and hold back every comparison with it. A file due for its languages waits for them.
     #[tokio::test]
     async fn a_file_due_for_its_picture_alone_does_not_wait_for_its_title_s_languages() {
         let unfetched = |mut rec: TorrentRecord| {
@@ -1379,9 +1387,9 @@ mod tests {
                 std::future::ready(Err(synthetic_status_error(status, b"no languages")))
             };
             let read = run_once_with(&app, &Tries::default(), failing).await;
-            assert_eq!(read, 1, "{status}");
-            assert_eq!(reader.read(), ["Film.1.mkv"], "{status}");
-            assert!(!asked.lock().unwrap().contains(&1), "{status}");
+            assert_eq!(read, 2, "{status}");
+            assert_eq!(reader.read(), ["Film.1.mkv", "Film.3.mkv"], "{status}");
+            assert_eq!(*asked.lock().unwrap(), HashSet::from([2]), "{status}");
         }
     }
 

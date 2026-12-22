@@ -22,7 +22,7 @@ Tracks that cannot be stored are `NoAnswer` too, so the job waits longer between
 `rank_candidates` is the scrape, blacklist filter and rank that `acquire` starts with, on its own: it returns the candidates `acquire` would try, best first, and adds and records nothing.
 `acquire` runs the same steps through the private `scrape_and_rank`, which also returns how many candidates the scrape found, so its log lines read as they did before.
 `rank_candidates` does not look at the fetching flag, since a scrape adds nothing, and a failed scrape is its error; `acquire` logs that error at warn and answers `TemporarilyUnavailable`.
-A release DMM has read before is ranked by its file and not by its name (`languages::as_read`, rule 17 of the points design), and the stored readings are read before the search.
+A release DMM has read before is ranked by its file and not by its name (`languages::as_read`, rule 17 of the points design), and the stored readings of the releases found are read once the search has answered (`Store::try_readings_of`).
 When they cannot be read, the call fails with `RankError::Readings`, and `acquire` answers `TemporarilyUnavailable`.
 `scrape_and_rank` also leaves out a release whose corrections moved a file away from the requested title (rule 20 of the re-match design, `Store::corrected_away_from`, `corrections::Away::refuses`).
 That is any request for a film a file was shown as, any request for a show corrected as a whole, and a request for an episode a file was shown as; a correction that only moved the title to another file of the same release refuses nothing.
@@ -269,7 +269,7 @@ The languages the title's own words tag don't count, so an `.avi` of `Russian Do
 A copy that passes its check, but whose file turns out to be of a kind an admin ruled out, is deleted and not blacklisted, and the next release is fetched (`ruled_out_as_read`, rule 17 of the points design, `a_release_whose_file_is_ruled_out_is_deleted_and_the_next_is_fetched`).
 Its reading stays, so no search takes it again until "Never" is taken off (`it_is_not_fetched_again_until_never_is_taken_off`).
 When every release is of a ruled-out kind, the title stays without a copy.
-Only a copy a fetch has just brought in goes so: not a pick, which passes whatever its file is (`a_pick_whose_file_is_ruled_out_passes`), and not one an account move brought over or one added back after it had lapsed.
+Only a copy a fetch has just brought in goes so: not a pick, which passes whatever its file is (`a_pick_whose_file_is_ruled_out_passes`), and not one an account move brought over or one added back after it had lapsed (`a_ruled_out_copy_the_library_held_before_is_kept`).
 Nor does a copy fetched before the points changed go in the day after the change, or a release this process has deleted for its kind before (`a_ruled_out_copy_is_kept_in_the_day_after_a_change_and_when_it_comes_back`).
 On 2026-11-20 the only release of an English show's new episode was a `Rus` dub in an `.avi`: it was accepted unverified, the episode counted as owned, and `monitor_episodes` stopped looking for another release until the daily upgrade pass.
 It settles the record through the atomic `Store::settle_fetched` and writes no `selection` for a record removed while its probe ran.

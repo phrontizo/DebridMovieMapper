@@ -316,35 +316,40 @@ pub(crate) fn file_quality(
 }
 
 /// Give `info`, a release a search found, the kinds of its file as the library would count them,
-/// when DMM has read the release before (rule 17 of the points design): of the file the search
-/// result names, or of any when all of its files that were read are of the same kinds. Otherwise
-/// it keeps the kinds of its name. Whether something of them now comes from the file itself.
+/// when DMM has read the release before (rule 17 of the points design). Of the file the search
+/// result names that is all four, and a result whose file was not read keeps the kinds of its names:
+/// what another file of the release is says nothing of this one. A result that names no file takes
+/// the codec and the picture of the files that were read when those are all alike, while its
+/// resolution and its source stay its own (rule 15, ruling 31 of the points plan). Whether something
+/// of the kinds now comes from a file itself.
 pub(crate) fn as_read(info: &mut ReleaseInfo, readings: &Readings) -> bool {
     let Some(files) = readings.get(&info.info_hash.to_ascii_lowercase()) else {
         return false;
     };
     let release = QualitySummary::of(info);
-    let mut read: Vec<(&str, Video, QualitySummary)> = files
-        .iter()
-        .filter_map(|(path, reading)| {
-            let reading = reading.as_ref()?;
-            let quality = file_quality(&release, path, Some(reading));
-            Some((path.as_str(), reading.video?, quality))
-        })
-        .collect();
     let base = |path: &str| path.rsplit('/').next().unwrap_or_default().to_string();
-    if let Some(named) = info.file_name.as_deref().map(base) {
-        if read.iter().any(|(path, ..)| base(path) == named) {
-            read.retain(|(path, ..)| base(path) == named);
+    let named = info.file_name.as_deref().map(base);
+    let mut read = files.iter().filter_map(|(path, reading)| {
+        let reading = reading.as_ref()?;
+        let video = reading.video?;
+        if named.as_ref().is_some_and(|named| base(path) != *named) {
+            return None;
         }
-    }
-    let Some((_, video, quality)) = read.first() else {
+        let mut quality = file_quality(&release, path, Some(reading));
+        if named.is_none() {
+            quality.resolution = release.resolution;
+            quality.source_tier = release.source_tier;
+            quality.image_resolution = None;
+        }
+        Some((video, quality))
+    });
+    let Some((video, quality)) = read.next() else {
         return false;
     };
-    if read.iter().any(|(.., q)| q.kinds() != quality.kinds()) {
+    let kinds = quality.kinds();
+    if read.any(|(_, other)| other.kinds() != kinds) {
         return false;
     }
-    let kinds = quality.kinds();
     info.read = Some(kinds);
     let from_the_image = quality.resolution == 0 && kinds.resolution.is_some();
     from_the_image || video.codec.is_some() || video.picture.is_some()
@@ -1915,9 +1920,10 @@ mod tests {
         }
     }
 
-    /// Planning decision 9 of the points plan: a release found again counts by what was read of the
-    /// file its search result names, or of all its files when they are of the same kinds. What a
-    /// record of it would hold stays what its name says.
+    /// Planning decision 9 of the points plan, as ruling 31 narrows it: a release found again counts
+    /// by what was read of the file its search result names, or keeps the kinds of its names. A
+    /// result that names no file takes the codec and the picture of the files that were read when
+    /// they are all alike. What a record of it would hold stays what its name says.
     #[test]
     fn a_release_found_again_counts_by_the_file_that_was_read() {
         use crate::points::Source;
@@ -1938,7 +1944,7 @@ mod tests {
             ..reading(&["eng"], &["eng"])
         };
         let (h264, hevc) = (Some(Codec::H264), Some(Codec::Hevc));
-        let before = Reading {
+        let before = || Reading {
             video: None,
             ..reading(&["eng"], &["eng"])
         };
@@ -1957,7 +1963,7 @@ mod tests {
             (
                 "read before its picture",
                 None,
-                vec![("abc", "a.mkv", before)],
+                vec![("abc", "a.mkv", before())],
                 false,
                 hevc,
             ),
@@ -1993,8 +1999,36 @@ mod tests {
                 "files alike, none of them named",
                 Some("c.mkv"),
                 vec![("abc", "a.mkv", of(h264)), ("abc", "b.mkv", of(h264))],
+                false,
+                hevc,
+            ),
+            (
+                "files alike, and no file named",
+                None,
+                vec![("abc", "a.mkv", of(h264)), ("abc", "b.mkv", of(h264))],
                 true,
                 h264,
+            ),
+            (
+                "the named file read before its picture",
+                Some("a.mkv"),
+                vec![("abc", "a.mkv", before()), ("abc", "b.mkv", of(h264))],
+                false,
+                hevc,
+            ),
+            (
+                "two files of the name, unlike each other",
+                Some("a.mkv"),
+                vec![("abc", "1/a.mkv", of(h264)), ("abc", "2/a.mkv", of(hevc))],
+                false,
+                hevc,
+            ),
+            (
+                "another release",
+                Some("a.mkv"),
+                vec![("abd", "a.mkv", of(h264))],
+                false,
+                hevc,
             ),
         ];
         for (case, file_name, rows, from_the_file, codec) in cases {
@@ -2010,13 +2044,56 @@ mod tests {
             let after = QualitySummary::of(&info);
             assert_eq!(after, recorded, "{case}: a record holds what its name says");
         }
-        // A file whose name says less than its release's counts by its own.
-        let mut info = found(None);
-        let rows = readings(vec![("abc", "Film.720p.WEB.mkv", of(None))]);
-        super::as_read(&mut info, &rows);
-        let kinds = info.kinds();
-        assert_eq!(kinds.resolution, Some(Resolution::P720));
-        assert_eq!(kinds.source, Some(Source::Web));
+        // A file whose name says less than its release's counts by its own when the search names it.
+        // One it does not name gives the codec and the picture alone, and only when it names none:
+        // rule 15 finds the resolution and the source from the search result.
+        let path = "Season 1 [720p WEB]/Film.720p.WEB.mkv";
+        let hd_bluray = (Some(Resolution::P1080), Some(Source::BluRay), hevc);
+        for (named, counts_as) in [
+            (
+                Some("Film.720p.WEB.mkv"),
+                (Some(Resolution::P720), Some(Source::Web), h264),
+            ),
+            (None, (Some(Resolution::P1080), Some(Source::BluRay), h264)),
+            (Some("Film.1080p.mkv"), hd_bluray),
+        ] {
+            let mut info = found(named);
+            super::as_read(&mut info, &readings(vec![("abc", path, of(h264))]));
+            let kinds = info.kinds();
+            let kinds = (kinds.resolution, kinds.source, kinds.codec);
+            assert_eq!(kinds, counts_as, "{named:?}");
+        }
+    }
+
+    /// Rule 8 of the points design: what is known of one film of a set rules out no search result
+    /// for another. DMM read film A, in Dolby Vision alone, and the search for B names B's file.
+    #[test]
+    fn a_file_the_search_does_not_name_rules_nothing_out() {
+        let found = |file_name: &str| {
+            let mut info = crate::release::parse(&crate::release::RawCandidate {
+                name: "Torrentio\n1080p".into(),
+                description: "A.and.B.1080p.WEB-DL.x265\nRD+".into(),
+                info_hash: "abc".into(),
+                file_idx: None,
+                file_name: Some(file_name.into()),
+            });
+            let video = Video {
+                codec: Some(Codec::Hevc),
+                picture: Some(Picture::DolbyVisionOnly),
+                ..Video::default()
+            };
+            let read = Reading {
+                video: Some(video),
+                ..reading(&["eng"], &["eng"])
+            };
+            super::as_read(&mut info, &readings(vec![("abc", "Set/A.mkv", read)]));
+            info
+        };
+        let mut prefs = prefs();
+        prefs.points.dolby_vision_only.never = true;
+        let ruled_out = |info| crate::release::hard_filter(&info, &prefs).is_some();
+        assert!(ruled_out(found("A.mkv")));
+        assert!(!ruled_out(found("B.mkv")));
     }
 
     /// Rule 16, and what `kinds_due` says of each file (rule 19).

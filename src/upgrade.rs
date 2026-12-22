@@ -1893,31 +1893,74 @@ async fn check_file(
 /// Whether a file of a staged release, at its quality as read, is still worth the swap.
 type StillImproves<'a> = dyn Fn(&QualitySummary) -> bool + Sync + 'a;
 
-/// Rule 17 of the points design, asked of a staged release once its file at `path` has passed its
-/// check, which stored what it read: whether the file is of kinds that are no longer worth the swap
-/// (`still_improves`), though `release`, the quality of the release's names, was. The caller deletes
-/// it and blacklists nothing. From then on a search ranks the release by what its file says
-/// ([`crate::languages::as_read`]), so it is not staged again for its name. A reading that cannot
-/// be read back leaves the file due ([`points::Rank::due`]), and it is dropped too.
-async fn is_worth_less(
+/// Rule 17 of the points design, asked of the release `cand`, staged as `torrent_id` for the film or
+/// an episode of `title`, once its file at `path` has passed its check, which stored what it read:
+/// whether the file is still worth the swap (`still_improves`), as the names of `cand` were. One
+/// that is not is deleted and not blacklisted, and the next candidate is tried. From then on a
+/// search ranks the release by what its file says ([`crate::languages::as_read`]). Where the search
+/// result does not say so, since it names no file or another one, the release is noted, so that no
+/// pass stages it again under these points.
+///
+/// A reading that is not there or cannot be read back says nothing of the file, so the release is
+/// deleted and the title waits (ruling 35 of the points plan): the next candidate can be a lesser
+/// one, and once it is swapped in, this one may never replace it.
+async fn worth_the_swap(
     app: &AppState,
-    hash: &str,
+    title: &crate::keeping::TitleKey,
+    cand: &release::ReleaseInfo,
+    torrent_id: &str,
+    path: &str,
+    still_improves: &StillImproves<'_>,
+) -> Result<(), UpgradeSkip> {
+    let hash = &cand.info_hash;
+    let (read, _) = app.store.try_languages_of(hash).await.unwrap_or_default();
+    let Some(file) = quality_as_read(&read, path, &QualitySummary::of(cand)) else {
+        discard_staged(app, hash, torrent_id).await;
+        return Err(UpgradeSkip::Deferred(
+            "what was read of a staged release is not stored; dropped it".into(),
+        ));
+    };
+    if still_improves(&file) {
+        return Ok(());
+    }
+    info!(
+        "upgrade: {} is dropped after its check: {LESS_THAN_ITS_NAME} ({:?})",
+        short_hash(hash),
+        file.kinds()
+    );
+    discard_staged(app, hash, torrent_id).await;
+    let mut found_again = release::ReleaseInfo {
+        read: None,
+        ..cand.clone()
+    };
+    let read = [(hash.to_ascii_lowercase(), read)].into();
+    crate::languages::as_read(&mut found_again, &read);
+    if still_improves(&QualitySummary::of_candidate(&found_again)) {
+        app.engine.note_undone_upgrade(title, hash);
+    }
+    Err(UpgradeSkip::NoChange(LESS_THAN_ITS_NAME.into()))
+}
+
+/// The quality of the file at `path` of a release of quality `release`, by what `read` holds of it,
+/// or `None` when that gives no reading of its picture.
+fn quality_as_read(
+    read: &ReadFiles,
     path: &str,
     release: &QualitySummary,
-    still_improves: &StillImproves<'_>,
-) -> bool {
-    let (readings, _) = app.store.try_languages_of(hash).await.unwrap_or_default();
-    let reading = readings.get(path).and_then(Option::as_ref);
-    let file = crate::languages::file_quality(release, path, reading);
-    let less = !still_improves(&file);
-    if less {
-        info!(
-            "upgrade: {} is dropped after its check: {LESS_THAN_ITS_NAME} ({:?})",
-            short_hash(hash),
-            file.kinds()
-        );
-    }
-    less
+) -> Option<QualitySummary> {
+    let reading = read.get(path)?.as_ref().filter(|r| r.video.is_some())?;
+    Some(crate::languages::file_quality(release, path, Some(reading)))
+}
+
+/// What the store holds of the files of the releases `found` that DMM read before, by hash. Read
+/// anew for each search, since a release an earlier search of the visit staged can be found again,
+/// and of the releases it found alone, since the whole table takes a while to decode.
+async fn readings_of_found(
+    app: &AppState,
+    found: &[release::RawCandidate],
+) -> Result<crate::languages::Readings, crate::error::AppError> {
+    let hashes = found.iter().map(|raw| raw.info_hash.to_ascii_lowercase());
+    app.store.try_readings_of(hashes.collect()).await
 }
 
 /// [`check_file`]'s verdict on a file from its probe's.
@@ -2995,7 +3038,7 @@ async fn kept_after_swap(
             }
         }
     };
-    let mut ranks: Vec<Option<points::Rank>> = vec![None; copies.len()];
+    let mut stay: Vec<Vec<points::Weight>> = vec![Vec::new(); copies.len()];
     for hash in replaced
         .iter()
         .filter(|h| !pruned.iter().any(|p| p.hash.eq_ignore_ascii_case(h)))
@@ -3012,7 +3055,7 @@ async fn kept_after_swap(
             None => rec,
         };
         let episode_files = crate::tasks::episode_copy_files(&rec, tmdb_id);
-        for (copy, rank) in copies.iter().zip(ranks.iter_mut()) {
+        for (copy, stay) in copies.iter().zip(stay.iter_mut()) {
             if decided.is_some_and(|decided| {
                 decided.decided().open(hash) || decided.decided().refuses(hash, tmdb_id, *copy)
             }) {
@@ -3036,26 +3079,28 @@ async fn kept_after_swap(
                     continue;
                 }
                 let served = served_quality(file.quality.as_ref(), &file.path);
-                let kept = points::rank(served.as_ref(), &app.config.acquisition.prefs);
-                *rank = (*rank).max(Some(kept));
+                // Dedup waits for a file that is due a read, and then removes the new copy.
+                let kept = points::Weight::of(served.as_ref(), &app.config.acquisition.prefs);
+                stay.push(kept.once_read());
             }
         }
     }
-    KeptAfterSwap { ranks }
+    KeptAfterSwap { stay }
 }
 
-/// What [`kept_after_swap`] found: for each film or episode the swap replaces, the highest rank of
-/// a copy of it that stays after the swap, `None` when none does.
+/// What [`kept_after_swap`] found: for each film or episode the swap replaces, the copies of it
+/// that stay after the swap.
 struct KeptAfterSwap {
-    ranks: Vec<Option<points::Rank>>,
+    stay: Vec<Vec<points::Weight>>,
 }
 
 impl KeptAfterSwap {
     /// Whether `cand`, a release of the title `tmdb_id`, is worth staging. It is not when every
-    /// film or episode the swap replaces keeps a copy at least as high as the rank dedup will give
-    /// the new one (its release's quality, or its file's where DMM read it before, capped by the
-    /// file the search result names): then none of the new copies is needed (rule 29), dedup removes
-    /// them, and the next visit would stage the release again. That is logged at debug.
+    /// film or episode the swap replaces keeps a copy that makes the new one redundant, as dedup
+    /// asks it ([`points::Weight::makes_redundant`]) of the quality it will give the new one (its
+    /// release's, or its file's where DMM read it before, capped by the file the search result
+    /// names): then none of the new copies is needed (rule 29), dedup removes them, and the next
+    /// visit would stage the release again. That is logged at debug.
     fn worth_staging(
         &self,
         tmdb_id: u64,
@@ -3067,15 +3112,15 @@ impl KeptAfterSwap {
             Some(name) => served_quality(Some(&quality), name),
             None => Some(quality),
         };
-        let rank = points::rank(served.as_ref(), prefs);
-        let undone = !self.ranks.is_empty()
+        let new = points::Weight::of(served.as_ref(), prefs);
+        let undone = !self.stay.is_empty()
             && self
-                .ranks
+                .stay
                 .iter()
-                .all(|kept| kept.is_some_and(|kept| kept >= rank));
+                .all(|stay| stay.iter().any(|kept| kept.makes_redundant(&new)));
         if undone {
             debug!(
-                "upgrade: tmdb {tmdb_id} {} not staged: a torrent the swap would replace stays (rule 40) with a copy dedup ranks at least as high, so dedup would remove the new one",
+                "upgrade: tmdb {tmdb_id} {} not staged: a torrent the swap would replace stays (rule 40) with a copy that makes the new one redundant, so dedup would remove it",
                 short_hash(&cand.info_hash)
             );
         }
@@ -4219,8 +4264,8 @@ fn refuses_season(away: &crate::corrections::Away, season: u32) -> bool {
 /// shows one, [`release::search_result_shows_a_set`], or its file list showed one,
 /// `AcquisitionEngine::is_known_set`), candidates whose reported file is a known-unverifiable
 /// container ([`known_unverifiable`]), anything a hard filter drops ([`release::hard_filter`]), and
-/// a release whose name gives only other languages than the title's
-/// ([`release::wrong_audio_language`] under the [`ordering_prefs`] of `req`), which never takes the
+/// a release whose name gives only other languages than the title's or whose file is too small to
+/// be one ([`release::comes_last`] under the [`ordering_prefs`] of `req`), which never takes the
 /// place of a copy whatever sets the bar (rule 10 of the points design). A release DMM read before
 /// counts by what its file says ([`crate::languages::as_read`]), so one dropped after its check is
 /// not staged again for a name that promises more, and is once an admin's points say so.
@@ -4239,9 +4284,7 @@ async fn rank_changes(
 ) -> Result<Vec<(release::ReleaseInfo, points::Improvement)>, UpgradeSkip> {
     let prefs = &app.config.acquisition.prefs;
     let order = ordering_prefs(app, req);
-    // What DMM read of the releases before, read now, since a release an earlier search of this visit
-    // staged may be found again.
-    let readings = app.store.try_all_readings().await.map_err(|e| {
+    let readings = readings_of_found(app, raws).await.map_err(|e| {
         warn!(
             "upgrade: tmdb {tmdb_id} — what was read from the releases before could not be read ({e}); not searched for until it can be"
         );
@@ -4306,7 +4349,7 @@ async fn rank_changes(
         {
             continue;
         }
-        if known_unverifiable(&r) || release::wrong_audio_language(&r, &order) {
+        if known_unverifiable(&r) || release::comes_last(&r, &order) {
             continue;
         }
         // Its place among the candidates, `None` for one a hard filter drops.
@@ -4454,9 +4497,8 @@ async fn try_upgrade_movie(
                 .find(|h| h.eq_ignore_ascii_case(&mark.hash))
         })
         .cloned();
-    let not_refused = film_copies
-        .iter()
-        .filter(|h| !turned_away.refuses(h, MediaKind::Movie, tmdb_id, &[]));
+    let refused = |h: &String| turned_away.refuses(h, MediaKind::Movie, tmdb_id, &[]);
+    let not_refused = film_copies.iter().filter(|h| !refused(h));
     let (wrong_copies, right_copies): (Vec<String>, Vec<String>) =
         not_refused.cloned().partition(wrong_sound);
     let bar_copies = match &picked {
@@ -4479,9 +4521,8 @@ async fn try_upgrade_movie(
         }
     };
     // A `Pending` copy is `observe`'s: it is still downloading or unchecked, and `observe` repoints
-    // the film's slot to it once it settles. A swap now would prune it mid-download (an uncached
-    // copy's quality makes any cached release read as an improvement). Reconsider the title once it
-    // has settled.
+    // the film's slot to it once it settles. A swap now would prune it mid-download. Reconsider the
+    // title once it has settled.
     if group_owned
         .iter()
         .any(|(_, r)| r.status == OwnedStatus::Pending)
@@ -4585,9 +4626,10 @@ async fn try_upgrade_movie(
         &req,
     )
     .await?;
+    // A copy turned away for the film sets no floor, as it sets no bar.
     let floor_copies: Vec<String> = film_copies
         .iter()
-        .filter(|h| !wrong_sound(h))
+        .filter(|h| !wrong_sound(h) && !refused(h))
         .cloned()
         .collect();
     let prefs = &app.config.acquisition.prefs;
@@ -4794,7 +4836,7 @@ async fn staged_torrent_info(
 /// Verified and `Fetched`, and return it for the film's slot. On any
 /// failure the candidate is cleaned up and the current release is left untouched (non-destructive).
 /// So it is when `still_improves` says no to the quality of its file now that the check has read it
-/// ([`is_worth_less`], rule 17 of the points design).
+/// ([`worth_the_swap`], rule 17 of the points design).
 async fn stage_and_verify(
     app: &UpgradePass<'_>,
     tmdb_id: u64,
@@ -4859,11 +4901,17 @@ async fn stage_and_verify(
     )
     .await
     .map_err(StagedReject::into_skip)?;
+    let title = (MediaType::Movie, tmdb_id);
+    worth_the_swap(
+        app,
+        &title,
+        cand,
+        &torrent_id,
+        &selected_path,
+        still_improves,
+    )
+    .await?;
     let quality = QualitySummary::of(cand);
-    if is_worth_less(app, &hash, &selected_path, &quality, still_improves).await {
-        discard_staged(app, &hash, &torrent_id).await;
-        return Err(UpgradeSkip::NoChange(LESS_THAN_ITS_NAME.into()));
-    }
     // Record it Verified and `Fetched`; on a failed write the candidate is rolled back and the
     // title deferred ([`record_staged`]).
     record_staged(
@@ -5351,10 +5399,10 @@ fn split_by_the_search(app: &UpgradePass<'_>, tmdb_id: u64, season: u32) -> bool
 /// [`known_unverifiable`]), best first under `prefs` (which callers pass as the title's
 /// [`ordering_prefs`]) in acquisition's order, `release::rank_key`. A pack DMM read before, as
 /// `readings` hold it, is ranked by what its file says ([`crate::languages::as_read`]). One whose
-/// name gives only other languages than the title's under those prefs
-/// ([`release::wrong_audio_language`]) is dropped: both callers judge a pack on its points only, so
-/// it could replace correct-language copies, and untagged audio
-/// tracks would let it pass the probe. So consolidation adopts the BEST pack, as acquisition would
+/// name gives only other languages than the title's under those prefs, or whose file is too small
+/// to be an episode ([`release::comes_last`]), is dropped: both callers judge a pack on its points
+/// only, so it could replace correct-language copies, and untagged audio tracks would let it pass
+/// the probe. So consolidation adopts the BEST pack, as acquisition would
 /// rank it, instead of the first acceptable one in raw scraper order (which, once adopted, the
 /// `already_pack` short-circuit would strand the season on). A single-episode
 /// torrent ([`is_single_episode_stream`]) is dropped too: Torrentio lists every E1 single under the
@@ -5377,7 +5425,7 @@ fn rank_cached_pack_candidates(
         })
         .filter(|r| r.cached)
         .filter(|r| !known_unverifiable(r))
-        .filter(|r| !release::wrong_audio_language(r, prefs))
+        .filter(|r| !release::comes_last(r, prefs))
         .filter(|r| {
             !owned_hashes
                 .iter()
@@ -5568,25 +5616,6 @@ async fn read_of_pack(app: &AppState, hash: &str, files: &PackFiles) -> Option<R
     let of_path = |path: &String| read.get(path)?.as_ref()?.video;
     let every_slot = files.in_slots.iter().all(|(_, p)| of_path(p).is_some());
     every_slot.then_some(read)
-}
-
-/// Rule 17 of the points design for a pack whose files passed [`check_staged_pack`]: whether one of
-/// the files a swap would put in a slot is worth less than `release`, the quality of the pack's
-/// names, promised for its episode ([`is_worth_less`]).
-async fn holds_a_lesser_file(
-    app: &AppState,
-    hash: &str,
-    files: &PackFiles,
-    release: &QualitySummary,
-    still_improves: &(dyn Fn((u32, u32), &QualitySummary) -> bool + Sync),
-) -> bool {
-    for (episode, path) in &files.in_slots {
-        let still = |file: &QualitySummary| still_improves(*episode, file);
-        if is_worth_less(app, hash, path, release, &still).await {
-            return true;
-        }
-    }
-    false
 }
 
 /// Whether `hash` was deleted for `season` for a file whose tracks cannot be parsed
@@ -5839,7 +5868,7 @@ async fn stage_and_await_cached(
 /// locate the target `(season, episode)` among the resolved files (rejecting a multi-season pack —
 /// that belongs to consolidation, not the per-episode path — and a candidate that turns out to lack
 /// the target episode), validate the title, and probe the same audio/subtitle gate as acquisition.
-/// The file the check read must also still be worth the swap (`still_improves`, [`is_worth_less`]).
+/// The file the check read must also still be worth the swap (`still_improves`, [`worth_the_swap`]).
 /// On success records the torrent as fetched for the episode ([`record_staged`]: `Verified`,
 /// `Fetched`) and returns it for the episode's slot. On any failure the staged torrent is cleaned up
 /// and the current release is left untouched (non-destructive). Episodes are read as acquisition
@@ -5934,11 +5963,9 @@ async fn stage_episode_candidate(
     )
     .await
     .map_err(StagedReject::into_skip)?;
+    let title = (MediaType::Show, tmdb_id);
+    worth_the_swap(app, &title, cand, &torrent_id, &file_path, still_improves).await?;
     let quality = QualitySummary::of(cand);
-    if is_worth_less(app, &hash, &file_path, &quality, still_improves).await {
-        discard_staged(app, &hash, &torrent_id).await;
-        return Err(UpgradeSkip::NoChange(LESS_THAN_ITS_NAME.into()));
-    }
     // A show with a translation records the episode searched, which the scan reads the names
     // against: another episode's number could read them in another numbering.
     let request = match numbering {
@@ -6001,13 +6028,32 @@ fn pack_prunable_after_repoint(
         .all(|ep| other_provides.contains(ep))
 }
 
-/// The singles of `raws` that phase (a2) may move an episode to from a pack's file served at
-/// `served` ([`episode_quality`]), best first: the cached improvements [`rank_changes`] ranks
-/// against that file, kept only when the pack may give the episode up for them
-/// ([`points::may_split`]); and not one found this tick to be no single (`not_singles`, see
-/// [`EpisodeTick`]), which this phase can never adopt.
+/// The file a pack serves an episode from, as phase (a2) judges a single against it.
+#[derive(Debug, Clone)]
+struct ServedFile {
+    /// The quality it is served at ([`episode_quality`]).
+    quality: QualitySummary,
+    /// What it counts as by its sound and subtitles.
+    standing: Standing,
+}
+
+impl ServedFile {
+    /// Whether the pack may give the episode up for a single of quality `single`
+    /// ([`points::may_split`]), which keeps the source of a file unchecked only for its languages
+    /// ([`keeps_the_tier`]).
+    fn gives_way_to(&self, single: &QualitySummary, prefs: &crate::config::QualityPrefs) -> bool {
+        points::may_split(single, &self.quality, prefs)
+            && keeps_the_tier(single, &self.quality, self.standing, prefs)
+    }
+}
+
+/// The singles of `raws` that phase (a2) may move an episode to from the file `served` of a pack,
+/// best first: the cached improvements [`rank_changes`] ranks against that file, kept only when the
+/// pack may give the episode up for them ([`ServedFile::gives_way_to`]); and not one found this tick
+/// to be no single (`not_singles`, see [`EpisodeTick`]), which this phase can never adopt.
 ///
-/// Why no show pass undoes another: each single (a2) adopts has the whole step more than the pack's
+/// Why no show pass undoes another for one pack and one single ([`points::may_split`] says what
+/// happens with a third copy): each single (a2) adopts has the whole step more than the pack's
 /// file for its episode, and consolidation takes a pack only for a loss of less than the step
 /// ([`points::may_gather`]), judging each staged episode at the file (a2) will read
 /// ([`staged_episode_quality`]). It therefore never takes the split pack back. A single of less than
@@ -6018,7 +6064,7 @@ async fn pack_split_candidates(
     app: &UpgradePass<'_>,
     tmdb_id: u64,
     raws: &[release::RawCandidate],
-    served: &QualitySummary,
+    served: &ServedFile,
     owned_hashes: &[String],
     req: &crate::store::AcquireRequest,
     not_singles: &std::collections::HashSet<String>,
@@ -6028,14 +6074,14 @@ async fn pack_split_candidates(
         MediaKind::Series,
         tmdb_id,
         raws,
-        served,
+        &served.quality,
         owned_hashes,
         req,
     )
     .await?;
     let prefs = &app.config.acquisition.prefs;
     ranked.retain(|(cand, _)| {
-        points::may_split(&QualitySummary::of_candidate(cand), served, prefs)
+        served.gives_way_to(&QualitySummary::of_candidate(cand), prefs)
             && !not_singles.contains(&cand.info_hash.to_ascii_lowercase())
     });
     Ok(ranked)
@@ -6070,7 +6116,7 @@ impl SingleSearch<'_> {
         app: &UpgradePass<'_>,
         tmdb_id: u64,
         (season, episode): (u32, u32),
-        bar: &QualitySummary,
+        bar: &ServedFile,
     ) -> Result<SinglesFound, ShowEpisodePass> {
         if move_waits(app) {
             return Err(ShowEpisodePass {
@@ -6892,7 +6938,7 @@ async fn replace_pack(
         return PackReplaced::Deferred;
     }
     let order = ordering_prefs(app, &rec.request);
-    let Ok(readings) = app.store.try_all_readings().await else {
+    let Ok(readings) = readings_of_found(app, &raws).await else {
         debug!("upgrade: tmdb {tmdb_id} s{season}: the readings could not be read; deferring");
         return PackReplaced::Deferred;
     };
@@ -7036,14 +7082,20 @@ async fn replace_pack(
         match check_staged_pack(app, staged, &checked, tmdb_id, &base).await {
             // Each file it puts in a slot must improve on the pack too, now that it was read.
             Ok(()) => {
-                let improves = |_, file: &QualitySummary| {
-                    points::improvement(&pack_q, file, prefs) != points::Improvement::None
-                };
-                if read_of_pack(app, &hash, &checked).await.is_none() {
+                let Some(read) = read_of_pack(app, &hash, &checked).await else {
                     discard_staged(app, &cand.info_hash, &torrent_id).await;
                     return PackReplaced::Waits;
-                }
-                if holds_a_lesser_file(app, &hash, &checked, &cand_q, &improves).await {
+                };
+                let improves = |path: &str| {
+                    quality_as_read(&read, path, &cand_q).is_some_and(|file| {
+                        points::improvement(&pack_q, &file, prefs) != points::Improvement::None
+                    })
+                };
+                if !checked.in_slots.iter().all(|(_, path)| improves(path)) {
+                    info!(
+                        "upgrade: tmdb {tmdb_id} s{season} pack {} is dropped after its check: {LESS_THAN_ITS_NAME}",
+                        short_hash(&cand.info_hash)
+                    );
                     discard_staged(app, &cand.info_hash, &torrent_id).await;
                     remember_lesser_pack(app, false, (tmdb_id, season, &hash));
                     continue;
@@ -7261,10 +7313,9 @@ async fn upgrade_show_episodes_and_packs(
 
     // (a) Per-singleton-episode upgrade/downgrade.
     let ceiling = app.config.acquisition.prefs.max_resolution.height();
-    // Settled singletons only. A `Pending` record is `observe`'s: still downloading (its
-    // acquire-time quality says `cached: false`, against which ANY cached release — of any
-    // resolution — reads as an upgrade) or unchecked, and a Pending pack acquired for one episode
-    // lists only that episode until it resolves. Swapping it would delete the download.
+    // Settled singletons only. A `Pending` record is `observe`'s: still downloading or unchecked,
+    // and a Pending pack acquired for one episode lists only that episode until it resolves.
+    // Swapping it would delete the download.
     for (hash, rec) in owned
         .iter()
         .filter(|(_, r)| r.provides.len() == 1 && r.status == OwnedStatus::Verified)
@@ -7283,7 +7334,7 @@ async fn upgrade_show_episodes_and_packs(
             continue;
         }
         // The singleton at its file's quality for the episode (`episode_quality`). No recorded
-        // quality → unknown, the lowest: any known cached candidate improves on it.
+        // quality → unknown and due a read, so it waits (rule 19 of the points design).
         let q = episode_quality(
             rec,
             records.get(&hash.to_ascii_lowercase()),
@@ -7635,7 +7686,10 @@ async fn upgrade_show_episodes_and_packs(
                     searched = false;
                     break;
                 }
-                let bar = QualitySummary::unknown();
+                let bar = ServedFile {
+                    quality: QualitySummary::unknown(),
+                    standing: Standing::WrongSound,
+                };
                 let search = SingleSearch {
                     imdb_id: &imdb_id,
                     request: &rec.request,
@@ -7656,10 +7710,8 @@ async fn upgrade_show_episodes_and_packs(
                     req: &found.req,
                     season,
                     episode,
-                    baseline: &bar,
-                    still_improves: &|file| {
-                        points::may_split(file, &bar, &app.config.acquisition.prefs)
-                    },
+                    baseline: &bar.quality,
+                    still_improves: &|file| bar.gives_way_to(file, &app.config.acquisition.prefs),
                     supersede: EpisodeSupersede::Pack {
                         hash: pack_hash,
                         provides: &rec.provides,
@@ -7721,7 +7773,7 @@ async fn upgrade_show_episodes_and_packs(
         // skipped. Phase (a) has judged a singleton of it against the singleton's own bar, and
         // with none the episode monitor fetches the episode as a missing one, as for an episode
         // only a turned-away singleton serves.
-        let mut served: Vec<((u32, u32), QualitySummary)> = Vec::new();
+        let mut served: Vec<((u32, u32), ServedFile)> = Vec::new();
         // The pack's file of each such episode that was read and is unchecked, by episode.
         let mut unchecked_files: std::collections::HashMap<(u32, u32), String> =
             std::collections::HashMap::new();
@@ -7760,12 +7812,12 @@ async fn upgrade_show_episodes_and_packs(
             }
             // A file read and found unchecked whose search found nothing waits a week (ruling AK
             // of the unread-files plan).
-            let unchecked = pack_record
+            let (path, standing) = pack_record
                 .and_then(|record| {
                     standing_in(decided, pack_hash, record, tmdb_id, Some((season, episode)))
                 })
-                .filter(|(_, standing)| q.unverified && matches!(standing, Standing::Unchecked(_)));
-            if let Some((path, _)) = unchecked {
+                .unwrap_or((String::new(), Standing::Unjudged));
+            if q.unverified && matches!(standing, Standing::Unchecked(_)) {
                 if !due_a_search(decided, pack_hash, &path) {
                     debug!(
                         "upgrade: tmdb {tmdb_id} pack {} s{season}e{episode}: a replacement for its unchecked tracks was searched for less than a week ago",
@@ -7775,14 +7827,16 @@ async fn upgrade_show_episodes_and_packs(
                 }
                 unchecked_files.insert((season, episode), path);
             }
-            served.push(((season, episode), q));
+            let quality = q;
+            served.push(((season, episode), ServedFile { quality, standing }));
         }
         let prefs = &app.config.acquisition.prefs;
-        served.sort_by_key(|(episode, q)| (points::rank(Some(q), prefs), *episode));
+        served.sort_by_key(|(episode, f)| (points::rank(Some(&f.quality), prefs), *episode));
         // Set when the sample's results improve nothing of the sample: the other episodes whose
         // file one of those same results would improve, the only ones still searched this visit.
         let mut worth_searching: Option<std::collections::HashSet<(u32, u32)>> = None;
-        for (i, ((season, episode), q)) in served.iter().cloned().enumerate() {
+        for (i, ((season, episode), file)) in served.iter().cloned().enumerate() {
+            let q = &file.quality;
             if worth_searching
                 .as_ref()
                 .is_some_and(|worth| !worth.contains(&(season, episode)))
@@ -7803,7 +7857,7 @@ async fn upgrade_show_episodes_and_packs(
             // A search that failed is treated as "nothing better" for this episode.
             let SinglesFound {
                 req, raws, ranked, ..
-            } = match search.run(app, tmdb_id, (season, episode), &q).await {
+            } = match search.run(app, tmdb_id, (season, episode), &file).await {
                 Ok(found) => found,
                 Err(stop) => {
                     return ShowEpisodePass {
@@ -7819,12 +7873,13 @@ async fn upgrade_show_episodes_and_packs(
                 if i == 0 {
                     // The sample does not stand for a file that ranks higher but gives way for
                     // less: an unchecked one, or one of unknown quality, does so at equal points.
+                    // Nor does a sample without its subtitles, which no lower source replaces.
                     // So the sample's own results are judged against every other
                     // file the pack serves before the pack is given up, with no further scrape.
                     // Each result is judged as a release of the other file's episode, so one a
                     // person corrected away from that episode promises nothing there.
                     let mut worth = std::collections::HashSet::new();
-                    for (other, other_q) in &served[1..] {
+                    for (other, other_file) in &served[1..] {
                         let other_req = crate::store::AcquireRequest {
                             season: Some(other.0),
                             episode: Some(other.1),
@@ -7834,7 +7889,7 @@ async fn upgrade_show_episodes_and_packs(
                             app,
                             tmdb_id,
                             &raws,
-                            other_q,
+                            other_file,
                             group_hashes,
                             &other_req,
                             &tick.not_singles,
@@ -7882,8 +7937,8 @@ async fn upgrade_show_episodes_and_packs(
                 req: &req,
                 season,
                 episode,
-                baseline: &q,
-                still_improves: &|file| points::may_split(file, &q, prefs),
+                baseline: q,
+                still_improves: &|single| file.gives_way_to(single, prefs),
                 supersede: EpisodeSupersede::Pack {
                     hash: pack_hash,
                     provides: &rec.provides,
@@ -8308,8 +8363,8 @@ async fn consolidate_show_seasons(
         }
 
         // Per-episode owned quality across ALL records that supply an episode of this season (the
-        // prune below supersedes any of them), each at its own file's; an unknown-quality
-        // contributor is the lowest.
+        // prune below supersedes any of them), each at its own file's. One of unknown quality counts
+        // as the lowest, and one with none recorded is due a read and holds the pack back.
         let season_owned_q = season_owned_quality(owned, records, decided, tmdb_id, season);
         // The copies consolidating this season repoints or prunes: those of its aired and owned
         // episodes.
@@ -8426,7 +8481,7 @@ async fn consolidate_show_seasons(
         // resolution ceiling, cam/telesync, ruled-out kinds — are applied inside the helper: a pack
         // above the ceiling would pass the no-regression check yet violate it, so it's excluded).
         let order = ordering_prefs(app, &sample.request);
-        let readings = app.store.try_all_readings().await.map_err(|e| {
+        let readings = readings_of_found(app, &raws).await.map_err(|e| {
             UpgradeSkip::Deferred(format!("s{season} the readings could not be read ({e})"))
         })?;
         // Ruling 29, read for the season's first candidate that gets that far: the copies a
@@ -11378,7 +11433,7 @@ mod tests {
             let pass = UpgradePass::new(&app);
             let replaced = ["hold".to_string()];
             let kept = kept_after_swap(&pass, &FILM, &replaced, &[], Replacing::Film).await;
-            assert_eq!(kept.ranks[0].is_some(), holds, "{read:?}");
+            assert_eq!(!kept.stay[0].is_empty(), holds, "{read:?}");
         }
     }
 
@@ -14139,13 +14194,12 @@ mod tests {
         .await;
     }
 
-    /// Ruling 29 for the rule that replaces an unchecked copy: the film's only copy is an unchecked
-    /// 1080p BluRay file in a torrent added directly that holds a file DMM could not place, which
-    /// rule 40 keeps after any swap. A checked 1080p WEB release has fewer points, and dedup would
-    /// remove it beside the BluRay copy that stays, so it is never staged. Over two visits, with
-    /// dedup between them, nothing is added.
+    /// The film's only copy is an unchecked 1080p BluRay file in a torrent added directly that holds
+    /// a file DMM could not place, which rule 40 keeps after any swap. A checked 1080p WEB release
+    /// has fewer points, so it does not improve on the copy. Over two visits, with dedup between
+    /// them, nothing is added.
     #[tokio::test]
-    async fn an_unchecked_copy_that_stays_is_not_replaced_by_a_copy_dedup_would_remove() {
+    async fn an_unchecked_copy_that_stays_is_not_replaced_by_a_release_of_fewer_points() {
         let store = mem_store().await;
         let web = QualitySummary::of(&release::parse(&web_1080_candidate()));
         let path = "M.2020.1080p.BluRay.mkv";
@@ -15342,6 +15396,153 @@ mod tests {
         }
     }
 
+    /// Rule 17 where the search does not say what DMM read (ruling 31 of the points plan): the
+    /// result names no file, so its resolution goes on being the one its name promises. A single at
+    /// 1080p by its name whose file is named 720p is worth nothing beside a 720p copy. It is staged
+    /// once, and once more when the points change.
+    #[tokio::test]
+    async fn a_release_whose_search_result_names_no_file_is_not_staged_again_either() {
+        let name = "S.S01E01.1080p.BluRay.x265\nRD+".to_string();
+        let new = Offer {
+            wanted: episode_wanted(E1),
+            candidate: RawCandidate {
+                name: "Torrentio\n1080p".into(),
+                description: name,
+                info_hash: "hnew".into(),
+                file_idx: None,
+                file_name: None,
+            },
+            tracks: None,
+            pack: vec![("S.S01E01.720p.mkv".into(), E1, Some(english().tracks))],
+        };
+        let held = QualitySummary {
+            source_tier: 6_000,
+            ..q720_web()
+        };
+        let copies = vec![Shelf::episodes(&[(E1, held, english())])];
+        let shelf = Shelf::with_slots(copies, vec![new]).await;
+        for pass in 1..=3 {
+            shelf.pass().await;
+            assert_eq!(shelf.added(), ["hnew"], "pass {pass}");
+            assert_eq!(*shelf.deleted.lock().unwrap(), ["hnew"], "pass {pass}");
+        }
+        assert_eq!(shelf.serves(slot_of(E1)).await, "hold");
+        shelf
+            .change_config(|c| c.acquisition.prefs.points.step = 25)
+            .await;
+        shelf.pass().await;
+        assert_eq!(shelf.added(), ["hnew", "hnew"]);
+    }
+
+    /// Ruling 35 of the points plan: a release whose reading could not be stored says nothing of its
+    /// file, so it is deleted and the title waits for the next pass. No lesser release is taken in
+    /// its place, and the search does not count as one that found nothing. For a film and an
+    /// episode at 720p, one that lacks its subtitles, and one with the wrong sound.
+    #[tokio::test]
+    async fn a_release_whose_reading_is_not_stored_is_dropped_and_the_title_waits() {
+        for (wanted, slot) in [
+            (FILM_WANTED, movie_slot(SET_FILM)),
+            (episode_wanted(E1), slot_of(E1)),
+        ] {
+            for held in [english(), reading(&["eng"], &[]), russian()] {
+                let case = format!("{wanted:?} holding {:?}", held.tracks);
+                let offers = vec![
+                    offer(wanted, "hbest", "1080p.BluRay", english()),
+                    offer(wanted, "hworse", "1080p.HDTV", english()),
+                ];
+                let old = QualitySummary {
+                    source_tier: 1_000,
+                    ..q720_web()
+                };
+                let (shelf, path) = match wanted.1 {
+                    None => (Shelf::film(old, held, offers).await, OLD_FILM.to_string()),
+                    Some(episode) => {
+                        let copies = vec![Shelf::episodes(&[(episode, old, held)])];
+                        let shelf = Shelf::with_slots(copies, offers).await;
+                        (shelf, Shelf::old_path(episode))
+                    }
+                };
+                shelf.app.store.fail_readings_of(Some("hbest"));
+                shelf.pass().await;
+                assert_eq!(shelf.added(), ["hbest"], "{case}");
+                assert_eq!(*shelf.deleted.lock().unwrap(), ["hbest"], "{case}");
+                assert_eq!(shelf.holds().await, ["hold"], "{case}");
+                assert_eq!(shelf.serves(slot.clone()).await, "hold", "{case}");
+                assert_eq!(shelf.searched(&path).await, None, "{case}");
+
+                shelf.app.store.fail_readings_of(None);
+                shelf.pass().await;
+                assert_eq!(shelf.added(), ["hbest", "hbest"], "{case}");
+                assert_eq!(shelf.holds().await, ["hbest"], "{case}");
+            }
+        }
+    }
+
+    /// Ruling 33 of the points plan: a release of under 50 MB takes the place of no copy, not even
+    /// of one with the wrong sound, whatever its name promises.
+    #[tokio::test]
+    async fn a_release_too_small_to_be_one_replaces_no_copy() {
+        for (size, taken) in [("20 MB", false), ("8 GB", true)] {
+            let sized = |mut offer: Offer| {
+                offer.candidate.description += &format!("\n\u{1f4be} {size}");
+                offer
+            };
+            for held in [english(), russian()] {
+                let case = format!("{size} for {:?}", held.tracks);
+                let new = sized(offer(FILM_WANTED, "hnew", "1080p.BluRay", english()));
+                let film = Shelf::film(q720_web(), held.clone(), vec![new]).await;
+                let new = sized(offer(episode_wanted(E1), "hnew", "1080p.BluRay", english()));
+                let copies = vec![Shelf::episodes(&[(E1, q720_web(), held.clone())])];
+                let episode = Shelf::with_slots(copies, vec![new]).await;
+                let files = [(E1, Some(english())), (E2, Some(english()))];
+                let new = sized(pack_offer("hnew", "1080p.BluRay", &files));
+                let copies = vec![
+                    single("hold", E1, q720_web(), held.clone()),
+                    single("hold2", E2, q720_web(), held.clone()),
+                ];
+                let pack = Shelf::with_slots(copies, vec![new]).await;
+                pack.airs(&[E1, E2]);
+                for shelf in [film, episode, pack] {
+                    shelf.pass().await;
+                    assert_eq!(shelf.added().len(), usize::from(taken), "{case}");
+                }
+            }
+        }
+    }
+
+    /// Rule 24 of the releases design: a copy an admin turned away sets no bar, so it holds back no
+    /// corrective downgrade either. The film is held at 2160p and in a 1080p Remux that is turned
+    /// away or is not, and a 1080p WEB release is to be had.
+    #[tokio::test]
+    async fn a_turned_away_copy_holds_back_no_corrective_downgrade() {
+        for turned_away in [true, false] {
+            let film = |hash, path, quality| {
+                let file = film_file_of(path, SET_FILM, quality);
+                let titles = vec![the_film(SET_FILM)];
+                let record = crate::torrents::fixtures::added_directly(titles, vec![file]);
+                (hash, record, vec![english()])
+            };
+            let copies = vec![
+                film("hold", OLD_FILM, q2160_remux()),
+                film("hother", "M.2020.other.mkv", q1080_remux()),
+            ];
+            let new = offer(FILM_WANTED, "hnew", "1080p.WEB-DL", english());
+            let shelf = Shelf::with_slots(copies, vec![new]).await;
+            allow_downgrade(&shelf.app);
+            if turned_away {
+                let everything = crate::turned_away::Scope::Everything;
+                turn_away(&shelf.app.store, "hother", everything).await;
+            }
+            shelf.pass().await;
+            let added = shelf.added();
+            assert_eq!(
+                added.len(),
+                usize::from(turned_away),
+                "{turned_away}: {added:?}"
+            );
+        }
+    }
+
     /// Rule 17: from then on the release counts by its file, so no later pass stages it again.
     #[tokio::test]
     async fn the_next_pass_does_not_stage_it_again() {
@@ -15571,13 +15772,20 @@ mod tests {
             ..title
         };
         let french = || reading(&["fre"], &["eng"]);
-        for (quality, taken) in [
-            ("1080p.WEB-DL", false),
-            ("720p.BluRay", false),
-            ("1080p.BluRay", true),
+        let q720_bluray = || QualitySummary {
+            source_tier: 6_000,
+            ..q720_web()
+        };
+        for (old, quality, taken) in [
+            (q1080_bluray(), "1080p.WEB-DL", false),
+            (q1080_bluray(), "720p.BluRay", false),
+            (q1080_bluray(), "1080p.BluRay", true),
+            // More points, and yet a lower source.
+            (q720_bluray(), "1080p.WEB-DL", false),
+            (q720_bluray(), "1080p.BluRay", true),
         ] {
             for (read, new) in [(no_subtitles(), english()), (assumed(), french())] {
-                let case = format!("{quality} for {:?}", read.tracks);
+                let case = format!("{quality} for {}p and {:?}", old.resolution, read.tracks);
                 let retitled = |title: crate::torrents::HeldTitle| {
                     if read == assumed() {
                         in_french(title)
@@ -15585,7 +15793,7 @@ mod tests {
                         title
                     }
                 };
-                let file = film_file_of(OLD_FILM, SET_FILM, q1080_bluray());
+                let file = film_file_of(OLD_FILM, SET_FILM, old.clone());
                 let film = crate::torrents::fixtures::added_directly(
                     vec![retitled(the_film(SET_FILM))],
                     vec![file],
@@ -15599,9 +15807,9 @@ mod tests {
                 assert_eq!(shelf.holds().await, [expected], "{case}");
 
                 for pack in [false, true] {
-                    let mut episodes = vec![(E1, q1080_bluray(), read.clone())];
+                    let mut episodes = vec![(E1, old.clone(), read.clone())];
                     if pack {
-                        episodes.push((E2, q1080_bluray(), new.clone()));
+                        episodes.push((E2, old.clone(), new.clone()));
                     }
                     let (hash, mut record, reads) = Shelf::episodes(&episodes);
                     record.titles = vec![retitled(the_show())];
@@ -19969,10 +20177,10 @@ mod tests {
 
     #[tokio::test]
     async fn movie_corrective_downgrade_never_adopts_a_wrong_language_release() {
-        // The ceiling penalty on the over-ceiling owned copy dwarfs the wrong-language penalty, so the
-        // as-ranked improvement test can't see it: a Russian-tagged (name + 🇷🇺) 1080p replacement
-        // for an English-original 2160p copy must be dropped outright. Untagged audio tracks would
-        // let it pass the probe. The same release tagged English is adopted (control).
+        // Every release within the ceiling corrects a copy above it, whatever its language, so a
+        // Russian-tagged (name + 🇷🇺) 1080p replacement for an English-original 2160p copy must be
+        // dropped outright. Untagged audio tracks would let it pass the probe. The same release
+        // tagged English is adopted (control).
         let rus = RawCandidate {
             name: "Torrentio\n1080p".into(),
             description: "M.2020.1080p.BluRay.REMUX.x265.Rus\n🇷🇺\nRD+".into(),
@@ -28293,30 +28501,43 @@ mod tests {
         }
     }
 
-    /// Ruling 29 at phase (a): the episode's only copy is an unchecked 1080p BluRay file in a
-    /// singleton added directly that holds a file DMM could not place, which rule 40 keeps after
-    /// any swap. A checked 1080p WEB release has fewer points, and dedup would remove it beside the
-    /// BluRay copy that stays, so it is never staged. Over two visits, with dedup between them,
-    /// nothing is added.
+    /// Ruling 29 at phase (a) for a corrective downgrade: with `ALLOW_RESOLUTION_DOWNGRADE` on, the
+    /// episode's only copy is a 2160p file in a singleton added directly that holds a file DMM could
+    /// not place, which rule 40 keeps after any swap. A 1080p WEB release corrects it, but dedup
+    /// would remove it beside the 2160p copy that stays, so it is never staged. Over two visits,
+    /// with dedup between them, nothing is added.
     #[tokio::test]
-    async fn an_unchecked_episode_that_stays_is_not_replaced_by_a_copy_dedup_would_remove() {
-        let h = show_harness_singleton_720_ep().await;
+    async fn a_corrective_downgrade_of_an_episode_is_not_staged_over_a_copy_that_stays() {
+        stays_beside_every_release(q2160_remux(), true).await;
+    }
+
+    /// The same for an unchecked 1080p BluRay copy with downgrades off: a checked 1080p WEB release
+    /// has fewer points, so it does not improve on the copy.
+    #[tokio::test]
+    async fn an_unchecked_episode_that_stays_is_not_replaced_by_a_release_of_fewer_points() {
         let web = QualitySummary::of(&release::parse(&ep_1080_web_candidate()));
-        let episode_path = "S.S01E01.1080p.BluRay/S.S01E01.1080p.BluRay.mkv";
-        let unplaced_path = "S.S01E01.1080p.BluRay/Season 02/E01 - Title.mkv";
+        let unchecked = QualitySummary {
+            source_tier: 6_000,
+            unverified: true,
+            ..web
+        };
+        stays_beside_every_release(unchecked, false).await;
+    }
+
+    /// Two visits, with dedup between them, of an episode whose one copy, of quality `held`, sits in
+    /// a torrent added directly that rule 40 keeps, with a 1080p WEB release to be had and
+    /// downgrades on or off: nothing is added and the slot stays.
+    async fn stays_beside_every_release(held: QualitySummary, downgrades: bool) {
+        let h = show_harness_singleton_720_ep().await;
+        if downgrades {
+            allow_downgrade(&h.app);
+        }
+        let episode_path = "S.S01E01/S.S01E01.mkv";
+        let unplaced_path = "S.S01E01/Season 02/E01 - Title.mkv";
         let single = show_torrent(
             Origin::AddedDirectly,
             vec![
-                on_episode(
-                    episode_path,
-                    SHOW_TMDB,
-                    (1, 1),
-                    Some(QualitySummary {
-                        source_tier: 6_000,
-                        unverified: true,
-                        ..web
-                    }),
-                ),
+                on_episode(episode_path, SHOW_TMDB, (1, 1), Some(held)),
                 beside_the_show(unplaced_path),
             ],
         );

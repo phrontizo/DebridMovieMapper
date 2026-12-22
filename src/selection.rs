@@ -775,14 +775,16 @@ fn best_supplier<'s, 'a>(
 
 /// PURE planner for the films no `selection` slot covers. The VFS then serves a film from the
 /// torrent that holds the most bytes of it, whatever its file counts as. Plan a slot on the best
-/// other copy when that file has the wrong sound and another has not (rule 23 of the unread-files
-/// design), when that file is of a kind an admin ruled out and the other is not (rule 22 of the
-/// points design, [`points::gives_way`]), and on a kept file when that torrent's is another (rule
-/// 34 of the unread-files design). The copies are those [`plan_selection_repoints`] moves a slot
+/// other copy that a slot on that file would move to: when that file has the wrong sound and
+/// another has not (rule 23 of the unread-files design), when another is worth more by its points
+/// ([`points::takes_slot`], ruling 39 of the points plan), and on a kept file when that torrent's is
+/// another (rule 34 of the unread-files design). So the next repoint leaves the new slot where it
+/// is. The copies are those [`plan_selection_repoints`] moves a slot
 /// between, ranked as it ranks them, and none turned away for the film, of an open pick, or that may
 /// not serve a slot under `rules` and the title's sound (`Candidate::may_serve`: above the cap with
 /// `ALLOW_RESOLUTION_DOWNGRADE` on, or tagged only with other audio languages) gets the slot. A film
-/// whose largest file is fine gets none, and nor does one with a slot, even one on an absent copy.
+/// whose largest file no other outranks gets none, and nor does one with a slot, even one on an
+/// absent copy.
 pub(crate) fn plan_missing_film_slots(
     records: &[(String, TorrentRecord)],
     selection: &[(String, SelectionEntry)],
@@ -838,7 +840,7 @@ pub(crate) fn plan_missing_film_slots(
             .filter(|c| match c.standing {
                 Standing::Kept => shown_standing != Standing::Kept,
                 new => crate::languages::takes_slot(new, shown_standing).unwrap_or_else(|| {
-                    points::gives_way(shown_quality.as_ref(), c.quality.as_ref(), prefs)
+                    points::takes_slot(c.quality.as_ref(), shown_quality.as_ref(), prefs)
                 }),
             })
             .collect();
@@ -1715,10 +1717,8 @@ mod tests {
         FileRecord { quality, ..file }
     }
 
-    /// The planner's cheap pre-filter (a candidate file whose quality's rank doesn't beat the
-    /// served file's is skipped before its path is parsed) is exact only because the served quality
-    /// of a file exceeds the quality it is given in nothing: not in resolution, not in source tier,
-    /// and it never counts an unchecked copy as checked.
+    /// A name can only take from the quality a file is recorded with: the served quality exceeds it
+    /// in neither the resolution nor the source, and counts no unchecked copy as checked.
     #[test]
     fn served_quality_never_exceeds_the_recorded_one() {
         let unverified = Some(QualitySummary {
@@ -4554,6 +4554,112 @@ mod tests {
             );
             let moved: Vec<&str> = plan.iter().map(|r| r.to.hash.as_str()).collect();
             assert_eq!(moved, Vec::from_iter(to), "1080p at {p1080}, on {on}");
+        }
+    }
+
+    /// Ruling 39 of the points plan: a film no slot names is served by its points too, so it gets a
+    /// slot where one on the largest copy, the one shown, would move. Dedup and the repoint then
+    /// leave the new slot where it is.
+    #[test]
+    fn a_film_with_no_slot_gets_one_on_the_copy_with_more_points() {
+        let (web, bluray, remux) = (3_000, 6_000, 8_000);
+        let (mkv, avi) = ("Film.mkv", "Film.avi");
+        // The larger copy and the smaller one: the file's name, its quality and whether it was read.
+        for (case, large, small, slot) in [
+            (
+                "more points",
+                (mkv, 720, remux, true),
+                (mkv, 1080, web, true),
+                true,
+            ),
+            (
+                "fewer points",
+                (mkv, 1080, web, true),
+                (mkv, 720, remux, true),
+                false,
+            ),
+            (
+                "the same rank",
+                (mkv, 1080, web, true),
+                (mkv, 1080, web, true),
+                false,
+            ),
+            (
+                "the smaller one is still to be read",
+                (mkv, 720, remux, true),
+                (mkv, 1080, web, false),
+                false,
+            ),
+            (
+                "the larger one is still to be read",
+                (mkv, 720, remux, false),
+                (mkv, 1080, web, true),
+                false,
+            ),
+            (
+                "a check at equal points",
+                (avi, 1080, web, false),
+                (mkv, 1080, web, true),
+                true,
+            ),
+            (
+                "an unchecked one of the same resolution",
+                (mkv, 1080, web, true),
+                (avi, 1080, bluray, false),
+                false,
+            ),
+            (
+                "an unchecked one of a higher resolution",
+                (mkv, 1080, web, true),
+                (avi, 2160, web, false),
+                true,
+            ),
+        ] {
+            let (mut records, mut listing) = (Vec::new(), Vec::new());
+            let mut rows = Vec::new();
+            for (hash, bytes, (path, resolution, tier, read)) in
+                [("large", 9_000, large), ("small", 1_000, small)]
+            {
+                let title = in_english(film(FILM, "Skyfall", "2012"));
+                let file = rated(film_file(path, bytes, FILM), q(resolution, tier));
+                let (record, torrent) = read_torrent(hash, vec![title], vec![file]);
+                records.push(record);
+                listing.push(TorrentInfo { bytes, ..torrent });
+                if read {
+                    rows.push((hash, path, english()));
+                }
+            }
+            let tables = judged_in(
+                DecidedTables::default(),
+                &records,
+                &readings(rows),
+                &Keeps::new(),
+            );
+            let present: Vec<&TorrentInfo> = listing.iter().collect();
+            let prefs = crate::languages::fixtures::prefs();
+            let plan = |slots: &[_]| plan_slots(&records, slots, &present, OFF, &prefs, &tables);
+            let (made, moved) = plan(&[]);
+            assert!(moved.is_empty(), "{case}");
+            let on: Vec<&str> = made.iter().map(|c| c.to.hash.as_str()).collect();
+            assert_eq!(on, Vec::from_iter(slot.then_some("small")), "{case}");
+
+            // On the next scan.
+            let slots: Vec<_> = made.into_iter().map(|c| (c.slot, c.to)).collect();
+            if slots.is_empty() {
+                continue;
+            }
+            assert_eq!(plan(&slots), (vec![], vec![]), "{case}");
+            let files = listing.iter().map(|t| (t.hash.clone(), t)).collect();
+            let dedup = crate::tasks::plan_dedup(
+                &records,
+                &HashSet::from([(crate::vfs::MediaType::Movie, FILM)]),
+                &slots,
+                &files,
+                &prefs,
+                &Default::default(),
+                tables.decided(),
+            );
+            assert!(!dedup.remove.contains(&"small".to_string()), "{case}");
         }
     }
 

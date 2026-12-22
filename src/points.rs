@@ -520,43 +520,70 @@ pub fn rank(q: Option<&QualitySummary>, prefs: &QualityPrefs) -> Rank {
     }
 }
 
-/// Whether a slot may leave the copy of quality `cur` for the one of quality `new`: for a greater
-/// [`Rank`], once both were read (rule 19). A slot leaves a checked copy for an unchecked one only
-/// when the resolution of the unchecked one has more points (rule 20), since the upgrade engine
-/// takes a checked release of equal points in place of an unchecked copy and a repoint must not
-/// undo that, or when the checked one alone is ruled out (rule 22).
-/// [`crate::languages::takes_slot`] is asked before this one.
+/// What decides whether a copy may stand in for another of its film or episode: the slot asks
+/// [`Self::takes_slot_from`], and dedup and the prune after a swap ask [`Self::makes_redundant`],
+/// so that the three never disagree about the better copy (ruling 37 of the points plan).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Weight {
+    rank: Rank,
+    /// The points of its resolution alone.
+    of_the_resolution: i64,
+    /// It still has to be read for its picture ([`Rank::due`]).
+    due: bool,
+}
+
+impl Weight {
+    /// The weight of a copy of quality `q`.
+    pub fn of(q: Option<&QualitySummary>, prefs: &QualityPrefs) -> Weight {
+        let kinds = q.map(QualitySummary::kinds).unwrap_or_default();
+        Weight {
+            rank: rank(q, prefs),
+            of_the_resolution: prefs.points.parts(&kinds)[0].1,
+            due: Rank::due(q),
+        }
+    }
+
+    /// The weight once the copy has been read, taking its kinds for what they are now.
+    pub fn once_read(self) -> Weight {
+        Weight { due: false, ..self }
+    }
+
+    /// Whether a slot may leave the copy `cur` for this one: for a greater [`Rank`], once both were
+    /// read (rule 19), and off a checked copy only as [`Self::may_displace`] says.
+    pub fn takes_slot_from(&self, cur: &Weight) -> bool {
+        self.rank > cur.rank && self.may_displace(cur)
+    }
+
+    /// Whether this copy may cost `other` its place in the library, quality alone asked: its rank
+    /// is as high, both were read (rule 19), and `other` is no checked copy that a slot would not
+    /// leave for this one ([`Self::may_displace`]).
+    pub fn makes_redundant(&self, other: &Weight) -> bool {
+        self.rank >= other.rank && self.may_displace(other)
+    }
+
+    /// Whether both copies were read, and this one is checked or `other` is not. An unchecked copy
+    /// displaces a checked one only when its resolution has more points (rule 20), since the
+    /// upgrade engine takes a checked release of equal points in place of an unchecked copy and no
+    /// pass may undo that, or when the checked one alone is ruled out (rule 22).
+    fn may_displace(&self, other: &Weight) -> bool {
+        let (to, from) = (&self.rank, &other.rank);
+        !self.due
+            && !other.due
+            && (to.checked
+                || !from.checked
+                || (to.allowed && !from.allowed)
+                || self.of_the_resolution > other.of_the_resolution)
+    }
+}
+
+/// Whether a slot may leave the copy of quality `cur` for the one of quality `new`
+/// ([`Weight::takes_slot_from`]). [`crate::languages::takes_slot`] is asked before this one.
 pub fn takes_slot(
     new: Option<&QualitySummary>,
     cur: Option<&QualitySummary>,
     prefs: &QualityPrefs,
 ) -> bool {
-    if Rank::due(new) || Rank::due(cur) {
-        return false;
-    }
-    let (to, from) = (rank(new, prefs), rank(cur, prefs));
-    let of_the_resolution = |q: Option<&QualitySummary>| {
-        let kinds = q.map(QualitySummary::kinds).unwrap_or_default();
-        prefs.points.parts(&kinds)[0].1
-    };
-    to > from
-        && (to.checked
-            || !from.checked
-            || (to.allowed && !from.allowed)
-            || of_the_resolution(new) > of_the_resolution(cur))
-}
-
-/// Whether `shown`, the copy the library plays for a film with no slot, gives way to `other`: its
-/// kind alone is ruled out, and both were read (rules 19 and 22).
-pub fn gives_way(
-    shown: Option<&QualitySummary>,
-    other: Option<&QualitySummary>,
-    prefs: &QualityPrefs,
-) -> bool {
-    !Rank::due(shown)
-        && !Rank::due(other)
-        && !rank(shown, prefs).allowed
-        && rank(other, prefs).allowed
+    Weight::of(new, prefs).takes_slot_from(&Weight::of(cur, prefs))
 }
 
 /// Whether the resolution and the source of `q` are tagged by a name, in that order.
@@ -597,8 +624,9 @@ pub enum Improvement {
 /// A `Downgrade` corrects a copy above the highest resolution, whatever the points. Within it an
 /// `Upgrade` always has a greater [`Rank`] than the copy it replaces: the step more points, or the
 /// same points and what the copy lacks, a check or a known resolution and source, or a kind that is
-/// not ruled out. No swap is therefore undone later, by another swap, by dedup or by a repoint
-/// (`every_improvement_ranks_higher`).
+/// not ruled out. Such a swap is therefore not undone later, by another one, by dedup or by a
+/// repoint (`every_improvement_ranks_higher`). A pack that gathers a season ([`may_gather`]) is no
+/// `Upgrade`, and this says nothing of it.
 ///
 /// A `current` above the highest resolution gives only `Downgrade`s and any other only `Upgrade`s,
 /// which `upgrade::rank_changes` relies on.
@@ -746,7 +774,10 @@ pub fn may_gather(pack: &QualitySummary, owned: &QualitySummary, prefs: &Quality
 
 /// Whether a pack that serves an episode at `served` may give it up for `single` (rule 23): only
 /// for an `Upgrade`, so for the whole step, where gathering the episode again needs a loss of less
-/// than it. No pack is therefore gathered and split in turn.
+/// than it. One pack and one single therefore never trade an episode in turn. That promise is for
+/// the pair: a third copy can lead back to the first in steps that are each allowed, and a single
+/// that stays beside the pack with more points gets its slot back at the next repoint. Neither
+/// repeats, since consolidation leaves a season that a pack holds alone.
 pub fn may_split(single: &QualitySummary, served: &QualitySummary, prefs: &QualityPrefs) -> bool {
     improvement(served, single, prefs) == Improvement::Upgrade
 }
@@ -1569,6 +1600,53 @@ mod tests {
         assert!(rank(Some(&q(0, 0)), &prefs()) > none);
     }
 
+    /// Ruling 37: over all pairs of these copies, a copy makes another redundant exactly when a
+    /// slot would leave the other for it or the two are of equal rank, so dedup never deletes the
+    /// copy a slot stays on. That holds for the starting points, with 720p worth the most, and with
+    /// Remux ruled out.
+    #[test]
+    fn a_copy_makes_another_redundant_only_where_a_slot_would_leave_it() {
+        let mut copies = Vec::new();
+        for resolution in [0, 720, 1080, 2160] {
+            for tier in [0, 3_000, 8_000] {
+                let copy = q(resolution, tier);
+                let due = QualitySummary {
+                    kinds_due: true,
+                    ..copy.clone()
+                };
+                copies.extend([unchecked(copy.clone()), copy, due]);
+            }
+        }
+        let never = |points: i32| Kind {
+            points,
+            never: true,
+        };
+        for points in [
+            Points::default(),
+            Points {
+                p720: kind(3_000),
+                ..Points::default()
+            },
+            Points {
+                remux: never(80),
+                ..Points::default()
+            },
+        ] {
+            let prefs = with(points);
+            let weigh = |q| Weight::of(Some(q), &prefs);
+            for new in &copies {
+                for old in &copies {
+                    let equal = rank(Some(new), &prefs) == rank(Some(old), &prefs);
+                    let either_due = new.kinds_due || old.kinds_due;
+                    let expected =
+                        takes_slot(Some(new), Some(old), &prefs) || (equal && !either_due);
+                    let redundant = weigh(new).makes_redundant(&weigh(old));
+                    assert_eq!(redundant, expected, "{old:?} beside {new:?}");
+                }
+            }
+        }
+    }
+
     /// Rule 19: whatever the ranks. A copy with no quality counts as not read (ruling 17).
     #[test]
     fn a_slot_stays_while_either_copy_is_due() {
@@ -1604,10 +1682,7 @@ mod tests {
         assert!(rank(Some(&remux), &ruled) < rank(None, &ruled));
         assert!(takes_slot(Some(&nothing_known), Some(&remux), &ruled));
         assert!(!takes_slot(Some(&remux), Some(&nothing_known), &ruled));
-        assert!(gives_way(Some(&remux), Some(&nothing_known), &ruled));
-        assert!(!gives_way(Some(&nothing_known), Some(&remux), &ruled));
-        assert!(!gives_way(Some(&remux), Some(&remux), &ruled));
-        assert!(!gives_way(Some(&q(720, 0)), Some(&q(1080, 3_000)), &ruled));
+        assert!(!takes_slot(Some(&remux), Some(&remux), &ruled));
 
         let lower_first = with(Points {
             p1080: kind(3_000),

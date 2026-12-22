@@ -423,10 +423,10 @@ pub struct AcquisitionEngine {
     /// nothing in the account mirror, and the set may well be added by hand for its other films.
     sets_lacking_films: std::sync::Mutex<HashSet<(String, u64)>>,
     /// The releases an upgrade dropped before its swap because dedup would have deleted them again,
-    /// each by its title and lowercased hash ([`Self::upgrade_was_undone`]). In memory, like
-    /// `known_sets`, and not on the title's blacklist: nothing is wrong with the release, and a
-    /// title with no copy left may take it. With each the points it was judged by, since a change
-    /// of them may change dedup's answer.
+    /// or because their file is worth less than the search says of it, each by its title and
+    /// lowercased hash ([`Self::upgrade_was_undone`]). In memory, like `known_sets`, and not on the
+    /// title's blacklist: nothing is wrong with the release, and a title with no copy left may take
+    /// it. With each the points it was judged by, since a change of them may change the answer.
     undone_upgrades: std::sync::Mutex<HashMap<(TitleKey, String), Points>>,
     /// The releases fetched for a title and deleted because their file is of a kind an admin ruled
     /// out ([`Self::ruled_out_as_read`]), each by the title and its lowercased hash. A search ranks
@@ -1137,9 +1137,10 @@ impl AcquisitionEngine {
             .insert((hash.to_ascii_lowercase(), tmdb_id));
     }
 
-    /// Whether an upgrade of `title` dropped the release `hash` before its swap, because dedup
-    /// would have deleted it again for a copy the swap leaves (ruling V of the unread-files plan),
-    /// under the points still in force.
+    /// Whether an upgrade of `title` dropped the release `hash` before its swap, under the points
+    /// still in force, and would do so again: dedup would have deleted it for a copy the swap leaves
+    /// (ruling V of the unread-files plan), or its file was worth less than its name said and a
+    /// search does not show that (`upgrade::worth_the_swap`).
     pub(crate) fn upgrade_was_undone(&self, title: &TitleKey, hash: &str) -> bool {
         let dropped = (title.clone(), hash.to_ascii_lowercase());
         (self.undone().get(&dropped))
@@ -1341,13 +1342,6 @@ impl AcquisitionEngine {
             .corrected_away_from(req.kind, req.tmdb_id)
             .await
             .map_err(RankError::Corrections)?;
-        // Rule 17 of the points design: a release DMM read before is ranked by what its file says.
-        // Without the readings one that was deleted for its kind would be fetched again.
-        let readings = self
-            .store
-            .try_all_readings()
-            .await
-            .map_err(RankError::Readings)?;
         let wanted = wanted_episodes(req);
         let candidates = self
             .scraper
@@ -1360,6 +1354,14 @@ impl AcquisitionEngine {
             req.imdb_id,
             candidates.len()
         );
+        // Rule 17 of the points design: a release DMM read before is ranked by what its file says.
+        // Without the readings one that was deleted for its kind would be fetched again.
+        let found = candidates.iter().map(|c| c.info_hash.to_ascii_lowercase());
+        let readings = self
+            .store
+            .try_readings_of(found.collect())
+            .await
+            .map_err(RankError::Readings)?;
         // Fetch the per-title blacklist ONCE and test membership in memory, rather than one awaited
         // redb read per candidate (Torrentio commonly returns dozens of streams per title).
         let blacklist = self
@@ -9985,8 +9987,8 @@ mod tests {
     async fn observe_marks_uncached_acquired_quality_as_cached_on_verify() {
         // Regression: a movie acquired while UNCACHED records `quality.cached = false`. Once it
         // downloads and `observe` verifies it, the record is present/cached on the provider, so the
-        // snapshot MUST be refreshed — otherwise the upgrade engine's `!current.cached → any cached
-        // candidate is an upgrade` rule would later prune this working copy for a lower-quality one.
+        // snapshot is refreshed: the build before the points replaces an uncached copy by any
+        // cached release, one of lower quality too, and would do so after a roll back.
         let st = store();
         let uncached_quality = crate::release::QualitySummary {
             cached: false,
@@ -13660,6 +13662,35 @@ mod tests {
             .await;
         assert_eq!(status_of(&st, "h2").await, Some(OwnedStatus::Verified));
         assert_eq!(*provider.deleted.lock().unwrap(), ["tid_h1"]);
+    }
+
+    /// A copy the library held before is not deleted for its kind: one an account move brought over,
+    /// and one that lapsed and was added back. Each may be the only copy of its title, so it
+    /// settles, and the upgrade pass replaces it.
+    #[tokio::test]
+    async fn a_ruled_out_copy_the_library_held_before_is_kept() {
+        for (moved, re_added, kept) in [
+            (false, None, false),
+            (true, None, true),
+            (false, Some(OwnedStatus::Pending), true),
+            (false, Some(OwnedStatus::Verified), true),
+        ] {
+            let case = format!("moved {moved}, added back {re_added:?}");
+            let st = store();
+            let (eng, _, provider) = engine_without_dolby_vision_only(&st, vec![cand("h1", true)]);
+            eng.acquire(req()).await;
+            let mut rec = st.get_torrent("h1".into()).await.unwrap();
+            rec.re_added = re_added;
+            st.put_torrent("h1".into(), rec).await.unwrap();
+            if moved {
+                waiting_in_a_move(&st, "h1").await;
+            }
+            eng.observe(&[torrent("tid_h1", "h1", "downloaded", 100.0)])
+                .await;
+            let status = status_of(&st, "h1").await;
+            assert_eq!(status, kept.then_some(OwnedStatus::Verified), "{case}");
+            assert_eq!(provider.deleted.lock().unwrap().is_empty(), kept, "{case}");
+        }
     }
 
     /// Rule 17 again: once it was read, the release counts by its file, so no search fetches it

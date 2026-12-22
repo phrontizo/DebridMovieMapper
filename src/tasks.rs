@@ -3501,7 +3501,9 @@ pub(crate) struct DedupPlan {
 /// before an unknown one and a checked copy before an `unverified` one ([`crate::points::Rank`]).
 /// One copy serves a film or an episode at least as well as another when both files were read for
 /// their picture, or never will be ([`crate::points::Rank::due`], rule 19 of the points design),
-/// its rank is the same or better and it is no dub unless the other is one too. A dub is a file
+/// its rank is the same or better and it is no dub unless the other is one too. An unchecked copy
+/// serves as well as a checked one only where a slot would leave the checked one for it
+/// ([`crate::points::Weight::makes_redundant`], ruling 37 of the points plan). A dub is a file
 /// tagged only with audio languages other than the title's
 /// ([`crate::selection::copy_tags_wrong_audio`] under `prefs` with `AUDIO_LANGUAGE` resolved from any
 /// record of the title that records its languages, [`crate::selection::title_audio_prefs`]), so a dub
@@ -3717,7 +3719,6 @@ pub(crate) fn irreplaceable_torrents(
                     .unplaced(hash, &slot)
                     .into_iter()
                     .map(|standing| WeighedCopy {
-                        rank: crate::points::rank(quality, after.prefs),
                         standing,
                         newly_wrong: standing == crate::languages::Standing::WrongSound
                             && decided.judged.holds_newly_wrong(hash),
@@ -3877,10 +3878,8 @@ struct WeighedTorrent<'a> {
 struct WeighedCopy {
     /// The torrent's index in [`CopyTable::torrents`].
     torrent: usize,
-    /// The rank of the file the torrent serves the film or the episode from.
-    rank: crate::points::Rank,
-    /// That file still has to be read for its picture ([`crate::points::Rank::due`]).
-    due: bool,
+    /// The weight of the file the torrent serves the film or the episode from.
+    weight: crate::points::Weight,
     /// That file is tagged only with audio languages other than the title's, and its tracks do not
     /// state one of the title's.
     dub: bool,
@@ -3899,8 +3898,8 @@ struct WeighedCopy {
 
 impl WeighedCopy {
     /// The copy `copy` that the torrent `hash`, at `torrent` in the table, serves from its file
-    /// `path`, by what an admin decided and what the file counts as. It has the lowest rank until it
-    /// is [`Self::weighed`].
+    /// `path`, by what an admin decided and what the file counts as. Until it is [`Self::weighed`]
+    /// it counts as not read, so its points cost no copy anything.
     fn judged(
         torrent: usize,
         hash: &str,
@@ -3915,8 +3914,7 @@ impl WeighedCopy {
         let standing = decided.judged.standing(hash, path, &slot);
         WeighedCopy {
             torrent,
-            rank: crate::points::rank(None, prefs),
-            due: true,
+            weight: crate::points::Weight::of(None, prefs),
             dub: false,
             standing,
             newly_wrong: standing == crate::languages::Standing::WrongSound
@@ -3943,8 +3941,7 @@ impl WeighedCopy {
             && info.is_some_and(|info| crate::selection::copy_tags_wrong_audio(info, path, audio));
         let served = crate::selection::served_quality(quality, path);
         WeighedCopy {
-            rank: crate::points::rank(served.as_ref(), audio),
-            due: crate::points::Rank::due(served.as_ref()),
+            weight: crate::points::Weight::of(served.as_ref(), audio),
             dub,
             ..self
         }
@@ -3956,13 +3953,15 @@ impl WeighedCopy {
     /// with the wrong sound, one nobody has read or a kept one never does, and one that did not pass
     /// does not serve as well as one that did. A picked copy does as well as any other left.
     /// Otherwise it does when both files were read for their picture (rule 19 of the points design),
-    /// its rank is the same or better and it is no dub unless `mine` is one too. A `mine` turned
+    /// its rank is the same or better, it is no copy DMM cannot check beside a checked one that a
+    /// slot would not leave for it (ruling 37 of the points plan,
+    /// [`crate::points::Weight::makes_redundant`]), and it is no dub unless `mine` is one too. A `mine` turned
     /// away or with the wrong sound ranks below every other copy, and with the wrong sound it is
     /// worse than any dub, except in the day after a file of a torrent added by hand was read with
     /// it ([`WeighedCopy::newly_wrong`]): then no copy serves as well.
     fn serves_at_least_as_well_as(&self, mine: &WeighedCopy) -> bool {
         let wrong_sound = mine.standing == crate::languages::Standing::WrongSound;
-        let ranks_as_high = !self.due && !mine.due && self.rank >= mine.rank;
+        let ranks_as_high = self.weight.makes_redundant(&mine.weight);
         !self.turned_away
             && !mine.picked
             && !mine.newly_wrong
@@ -12189,8 +12188,7 @@ mod tests {
         use crate::scraper::MediaKind::Series;
         let fetched = || Origin::Fetched;
         let mirror = || Origin::AddedDirectly;
-        // The third number is the score each copy was recorded with then, which nothing reads now.
-        let q = |res: u16, tier: i64, _score: i64, unverified: bool| {
+        let q = |res: u16, tier: i64, unverified: bool| {
             Some(crate::release::QualitySummary {
                 unverified,
                 ..qs(res, tier)
@@ -12207,13 +12205,7 @@ mod tests {
             // Show A (tmdb 900500): English 1080p WEB singles E01–E03 + the Russian SD .avi pack E01–E04.
             (
                 "0c000000",
-                qrec(
-                    Series,
-                    900500,
-                    eps(1, 1, 4),
-                    q(0, 3_000, 1_003_002, true),
-                    fetched(),
-                ),
+                qrec(Series, 900500, eps(1, 1, 4), q(0, 3_000, true), fetched()),
             ),
             (
                 "c0000000",
@@ -12221,7 +12213,7 @@ mod tests {
                     Series,
                     900500,
                     vec![(1, 3)],
-                    q(1080, 3_000, 1_118_222, false),
+                    q(1080, 3_000, false),
                     fetched(),
                 ),
             ),
@@ -12231,7 +12223,7 @@ mod tests {
                     Series,
                     900500,
                     vec![(1, 2)],
-                    q(1080, 3_000, 1_118_302, false),
+                    q(1080, 3_000, false),
                     fetched(),
                 ),
             ),
@@ -12241,7 +12233,7 @@ mod tests {
                     Series,
                     900500,
                     vec![(1, 1)],
-                    q(1080, 3_000, 1_118_328, false),
+                    q(1080, 3_000, false),
                     fetched(),
                 ),
             ),
@@ -12252,7 +12244,7 @@ mod tests {
                     Series,
                     900500,
                     vec![(1, 1)],
-                    q(1080, 3_000, 1_113_000, false),
+                    q(1080, 3_000, false),
                     mirror(),
                 ),
             ),
@@ -12263,7 +12255,7 @@ mod tests {
                     Series,
                     900200,
                     show_b_pack,
-                    q(1080, 6_000, 1_122_052, false),
+                    q(1080, 6_000, false),
                     fetched(),
                 ),
             ),
@@ -12273,7 +12265,7 @@ mod tests {
                     Series,
                     900200,
                     eps(6, 1, 13),
-                    q(1080, 8_000, 1_123_016, false),
+                    q(1080, 8_000, false),
                     fetched(),
                 ),
             ),
@@ -12281,17 +12273,11 @@ mod tests {
             ("78000000", {
                 let mut all = eps(1, 1, 22);
                 all.extend(eps(2, 1, 13));
-                qrec(Series, 900100, all, q(0, 0, 1_000_022, true), fetched())
+                qrec(Series, 900100, all, q(0, 0, true), fetched())
             }),
             (
                 "e4000000",
-                qrec(
-                    Series,
-                    900100,
-                    show_c_s1_web,
-                    q(0, 3_000, 1_005_022, false),
-                    fetched(),
-                ),
+                qrec(Series, 900100, show_c_s1_web, q(0, 3_000, false), fetched()),
             ),
             // Show D (tmdb 900400): S03E01–07 1080p WEB + unknown-quality copies.
             (
@@ -12300,13 +12286,7 @@ mod tests {
             ),
             (
                 "d8000000",
-                qrec(
-                    Series,
-                    900400,
-                    eps(1, 1, 5),
-                    q(1080, 0, 1_115_200, false),
-                    fetched(),
-                ),
+                qrec(Series, 900400, eps(1, 1, 5), q(1080, 0, false), fetched()),
             ),
             (
                 "84000000",
@@ -12314,7 +12294,7 @@ mod tests {
                     Series,
                     900400,
                     vec![(2, 7)],
-                    q(1080, 3_000, 1_113_434, false),
+                    q(1080, 3_000, false),
                     fetched(),
                 ),
             ),
@@ -12324,19 +12304,13 @@ mod tests {
                     Series,
                     900400,
                     vec![(2, 6)],
-                    q(1080, 3_000, 1_113_220, false),
+                    q(1080, 3_000, false),
                     fetched(),
                 ),
             ),
             (
                 "18000000",
-                qrec(
-                    Series,
-                    900400,
-                    eps(3, 1, 8),
-                    q(720, 0, 1_079_004, false),
-                    fetched(),
-                ),
+                qrec(Series, 900400, eps(3, 1, 8), q(720, 0, false), fetched()),
             ),
             (
                 "48000000",
@@ -12344,7 +12318,7 @@ mod tests {
                     Series,
                     900400,
                     eps(3, 1, 7),
-                    q(1080, 3_000, 1_118_022, false),
+                    q(1080, 3_000, false),
                     fetched(),
                 ),
             ),
@@ -12352,13 +12326,7 @@ mod tests {
             // Show E (tmdb 900300): pre-existing S01 + S03 1080p REMUX + the S01–S03 BluRay pack.
             ("3c000000", {
                 let all: Vec<(u32, u32)> = (1..=3).flat_map(|s| eps(s, 1, 10)).collect();
-                qrec(
-                    Series,
-                    900300,
-                    all,
-                    q(1080, 6_000, 1_121_274, false),
-                    fetched(),
-                )
+                qrec(Series, 900300, all, q(1080, 6_000, false), fetched())
             }),
             (
                 "a8000000",
@@ -12366,7 +12334,7 @@ mod tests {
                     Series,
                     900300,
                     eps(1, 1, 10),
-                    q(1080, 8_000, 1_118_000, false),
+                    q(1080, 8_000, false),
                     mirror(),
                 ),
             ),
@@ -12376,7 +12344,7 @@ mod tests {
                     Series,
                     900300,
                     eps(3, 1, 10),
-                    q(1080, 8_000, 1_118_000, false),
+                    q(1080, 8_000, false),
                     mirror(),
                 ),
             ),
@@ -13082,6 +13050,155 @@ mod tests {
             assert!(removed(vec![]).is_empty(), "the MKV still has to be read");
             assert_eq!(removed(vec![("mkv", "Film.mkv", english())]), [goes]);
         }
+    }
+
+    /// Ruling 37 of the points plan: a copy DMM cannot check costs a checked one only where a slot
+    /// would leave the checked one for it, which is when its resolution has more points or the
+    /// checked one alone is ruled out. Dedup, the prune after a swap and the slot answer alike.
+    /// A checked 1080p WEB copy stands beside an AVI. The copy a swap brought in states no
+    /// language, so it costs neither of them (rule 15 of the unread-files design).
+    #[test]
+    fn an_avi_costs_a_checked_copy_only_where_a_slot_would_leave_it() {
+        type Set = fn(&mut crate::points::Points);
+        let start: Set = |_| {};
+        for (case, set, (resolution, tier), goes) in [
+            ("a 1080p Remux", start, (1080, 8_000), None),
+            ("a 720p BluRay", start, (720, 6_000), Some("avi")),
+            ("a 2160p BluRay", start, (2160, 6_000), Some("mkv")),
+            (
+                "a 720p Remux, with Remux at 2,000",
+                |points: &mut crate::points::Points| points.remux.points = 2_000,
+                (720, 8_000),
+                None,
+            ),
+            (
+                "a 720p BluRay, with 720p at 2,000",
+                |points: &mut crate::points::Points| points.p720.points = 2_000,
+                (720, 6_000),
+                Some("mkv"),
+            ),
+            (
+                "a 720p BluRay, with WEB ruled out",
+                |points: &mut crate::points::Points| points.web.never = true,
+                (720, 6_000),
+                Some("mkv"),
+            ),
+        ] {
+            let of_kind = |path: &str, resolution: u16, tier: i64| {
+                let mut rec = skyfall_at(path, resolution);
+                if let crate::torrents::Files::Read(files) = &mut rec.files {
+                    files[0].quality = Some(qs(resolution, tier));
+                }
+                rec
+            };
+            let held = vec![
+                ("mkv", of_kind("Film.mkv", 1080, 3_000)),
+                ("avi", of_kind("Film.avi", resolution, tier)),
+            ];
+            let mut prefs = crate::languages::fixtures::prefs();
+            set(&mut prefs.points);
+            let read = readings(vec![
+                ("mkv", "Film.mkv", english()),
+                ("new", "New.mkv", reading(&["?"], &["eng"])),
+            ]);
+            let judged = |records: &[_]| crate::selection::DecidedTables {
+                judged: Judged::of(records, &read, &Keeps::new(), &prefs),
+                ..Default::default()
+            };
+
+            let records = recs(held.clone());
+            let tables = judged(&records);
+            let listing = listing_of(&records);
+            let plan = plan_dedup(
+                &records,
+                &every_title(&records),
+                &[],
+                &files_of(&listing),
+                &prefs,
+                &Default::default(),
+                tables.decided(),
+            );
+            assert_eq!(removed(&plan), Vec::from_iter(goes), "dedup beside {case}");
+
+            let slot = [slot_on(crate::store::movie_slot(SKYFALL), "mkv")];
+            let moves = crate::selection::plan_selection_repoints(
+                &records,
+                &slot,
+                &listing.iter().collect::<Vec<_>>(),
+                crate::selection::RepointRules {
+                    max_resolution: 2160,
+                    allow_resolution_downgrade: false,
+                },
+                &prefs,
+                tables.decided(),
+            );
+            assert_eq!(moves.len() == 1, goes == Some("mkv"), "the slot and {case}");
+
+            let mut after = held;
+            after.push(("new", of_kind("New.mkv", 1080, 3_000)));
+            let records = recs(after);
+            let tables = judged(&records);
+            let listing = listing_of(&records);
+            let needed = irreplaceable_torrents(
+                &(MediaType::Movie, SKYFALL),
+                &hset(&["mkv"]),
+                AfterTheSwap {
+                    records: &records,
+                    selection: &[],
+                    staged: "new",
+                    present: &hset(&["mkv", "avi", "new"]),
+                    files: &files_of(&listing),
+                    prefs: &prefs,
+                    decided: tables.decided(),
+                },
+            );
+            assert_eq!(needed.is_empty(), goes == Some("mkv"), "a swap and {case}");
+        }
+    }
+
+    /// Rule 22 of the points design, as dedup deletes by it: a copy of a ruled-out kind stays while
+    /// it is alone, costs no allowed copy whatever its points, and goes once an allowed copy that
+    /// was read is there. Two ruled-out copies compete by their points.
+    #[test]
+    fn dedup_keeps_a_ruled_out_copy_only_until_an_allowed_one_was_read() {
+        let mut prefs = crate::languages::fixtures::prefs();
+        prefs.points.p1080.never = true;
+        prefs.points.p2160.never = true;
+        let removed_of = |copies: &[(&str, u16, bool)]| {
+            let path = |hash: &str| format!("{hash}.mkv");
+            let held = copies.iter();
+            let records = recs(
+                held.map(|(h, p, _)| (*h, skyfall_at(&path(h), *p)))
+                    .collect(),
+            );
+            let paths: Vec<_> = copies.iter().filter(|c| c.2).map(|c| path(c.0)).collect();
+            let rows = copies.iter().filter(|c| c.2).zip(&paths);
+            let read = readings(rows.map(|(c, p)| (c.0, p.as_str(), english())).collect());
+            let tables = crate::selection::DecidedTables {
+                judged: Judged::of(&records, &read, &Keeps::new(), &prefs),
+                ..Default::default()
+            };
+            let listing = listing_of(&records);
+            removed(&plan_dedup(
+                &records,
+                &every_title(&records),
+                &[],
+                &files_of(&listing),
+                &prefs,
+                &Default::default(),
+                tables.decided(),
+            ))
+        };
+        let (never, allowed) = (("never", 1080, true), ("allowed", 480, true));
+        assert!(removed_of(&[never]).is_empty(), "alone");
+        assert_eq!(removed_of(&[never, allowed]), ["never"]);
+        for unread in [
+            [never, ("allowed", 480, false)],
+            [("never", 1080, false), allowed],
+        ] {
+            assert!(removed_of(&unread).is_empty(), "{unread:?}");
+        }
+        assert_eq!(removed_of(&[never, ("more", 2160, true)]), ["never"]);
     }
 
     /// Ruling U: DMM fetched a 1080p copy whose tracks neither its check nor the reading job could

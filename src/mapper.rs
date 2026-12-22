@@ -279,9 +279,10 @@ mod tests {
     /// Two copies are compared in `points.rs` alone, so that every pass orders them alike. The scan
     /// reads the code under `src/` outside that file and the items marked `#[cfg(test)]`, and fails
     /// on a call of a comparison by one of its old names, on a `source_tier` or a `resolution`
-    /// beside a comparison operator, and on a total of points. `release.rs` ranks search results by
-    /// their totals, and a resolution may be held against 0, which says no name gives it. The scan
-    /// must find the comparisons of `points.rs`, or it reads nothing.
+    /// beside a comparison operator or in the key of an order, and on points of a kind or a total of
+    /// them. `release.rs` ranks search results by their totals, `releases.rs` shows the points of
+    /// each kind of one, and a resolution may be held against 0, which says no name gives it. The
+    /// scan must find the comparisons of `points.rs`, or it reads nothing.
     #[test]
     fn only_points_compares_two_copies() {
         let root = env!("CARGO_MANIFEST_DIR");
@@ -343,11 +344,18 @@ mod tests {
                     .iter()
                     .filter_map(|zero| after.strip_prefix(zero))
                     .any(|rest| !rest.starts_with(is_name));
-                !after.starts_with(is_name) && !against_none && is_compared(&code[..*at], after)
+                let before = &code[..*at];
+                let compared = is_compared(before, after) || orders_by_a_key(before);
+                !after.starts_with(is_name) && !against_none && compared
             });
-        let totals = code
-            .match_indices(".total(")
-            .filter(|_| file != "src/release.rs");
+        // The points of a kind or of all four, but for the two files that take a search result's.
+        let totals = [
+            (".total(", "src/release.rs"),
+            (".parts(", "src/releases.rs"),
+        ]
+        .into_iter()
+        .filter(|(_, allowed)| file != *allowed)
+        .flat_map(|(name, _)| code.match_indices(name));
         calls
             .chain(fields)
             .chain(totals)
@@ -371,7 +379,17 @@ mod tests {
             "a.resolution > b.resolution",
             "a.resolution.cmp(&b.resolution)",
             "a.source_tier == 10",
+            "copies.max_by_key(|q| q.resolution)",
+            "copies.sort_by_key(|q| (q.resolution, q.hash))",
+            "copies.min_by_key(|q| { let (_, q) = q; Reverse(q.source_tier) })",
+            "a.resolution.partial_cmp(&b.resolution)",
+            "a.source_tier.partial_cmp(&b.source_tier)",
+            "a.resolution.max(b)",
+            "a.source_tier.max(b)",
+            "a.resolution.lt(&b)",
+            "a.source_tier.lt(&b)",
             "points.total(&a.kinds())",
+            "points.parts(&a.kinds())[0].1 > points.parts(&b.kinds())[0].1",
             "effective_score(&a)",
         ] {
             assert_ne!(offences("src/upgrade.rs", read), 0, "{read}");
@@ -381,22 +399,54 @@ mod tests {
             "a.resolution != 0 && known",
             "a.resolution = b.resolution;",
             "// a.resolution > b.resolution",
-            "points.parts(&a.kinds())",
+            "copies.max_by_key(|q| q.bytes).map(|q| q.resolution)",
+            "f(copies.sort_by_key(|q| q.hash), a.resolution)",
         ] {
             assert_eq!(offences("src/upgrade.rs", read), 0, "{read}");
         }
-        let total = "points.total(&a.kinds())";
-        assert_eq!(offences("src/release.rs", total), 0, "the search's order");
+        for (file, read) in [
+            ("src/release.rs", "points.total(&a.kinds())"),
+            ("src/releases.rs", "points.parts(&a.kinds())"),
+        ] {
+            assert_eq!(offences(file, read), 0, "a search result's: {read}");
+        }
+    }
+
+    /// Whether `before` ends inside the arguments of a call that orders by a key, such as
+    /// `sort_by_key(|q| …`. It goes no further back than the function `before` ends in.
+    fn orders_by_a_key(before: &str) -> bool {
+        let function = before.rfind("\nfn ").max(before.rfind(" fn ")).unwrap_or(0);
+        let mut closed = 0;
+        for (at, c) in before[function..].char_indices().rev() {
+            match c {
+                ')' | ']' | '}' => closed += 1,
+                '(' | '[' | '{' if closed > 0 => closed -= 1,
+                '(' if before[..function + at].ends_with("_by_key") => return true,
+                _ => {}
+            }
+        }
+        false
     }
 
     /// Whether the field between `before`, which ends with the value it is read from, and `after`
-    /// stands beside a comparison operator, alone or as the last of a tuple.
+    /// stands beside a comparison operator, alone or as the last of a tuple. A `min` is none: it
+    /// caps what a file is served at.
     fn is_compared(before: &str, after: &str) -> bool {
         let after = after.trim_start_matches(|c: char| c == ')' || c.is_whitespace());
         let value = |c: char| c.is_alphanumeric() || "_.&*()".contains(c);
         let before = before.trim_end_matches(value).trim_end();
-        ["==", "!=", "<", ">", ".cmp("]
+        const CALLS: [&str; 7] = [
+            ".cmp(",
+            ".partial_cmp(",
+            ".max(",
+            ".lt(",
+            ".le(",
+            ".gt(",
+            ".ge(",
+        ];
+        ["==", "!=", "<", ">"]
             .iter()
+            .chain(&CALLS)
             .any(|op| after.starts_with(op))
             || ["==", "!=", "<=", ">=", " <", " >"]
                 .iter()
