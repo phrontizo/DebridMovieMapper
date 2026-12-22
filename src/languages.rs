@@ -351,7 +351,14 @@ pub(crate) fn as_read(info: &mut ReleaseInfo, readings: &Readings) -> bool {
         return false;
     }
     info.read = Some(kinds);
-    let from_the_image = quality.resolution == 0 && kinds.resolution.is_some();
+    comes_from_the_file(&quality, video)
+}
+
+/// Whether something of the kinds of `quality`, the quality of a file of which `video` was read,
+/// comes from the file itself: its codec, its picture, or, where no name gives a resolution, the
+/// size of its image.
+fn comes_from_the_file(quality: &QualitySummary, video: Video) -> bool {
+    let from_the_image = quality.resolution == 0 && quality.image_resolution.is_some();
     from_the_image || video.codec.is_some() || video.picture.is_some()
 }
 
@@ -743,6 +750,16 @@ impl Judged {
             None => quality.kinds_due = Container::from_name(path).is_verifiable(),
         }
         quality
+    }
+
+    /// Whether something of the kinds [`Self::as_judged`] puts on `quality`, that of the file `path`
+    /// of the torrent `hash`, comes from the file itself. When nothing does, they are what its names
+    /// say (rule 33 of the points design).
+    pub(crate) fn knows_its_kinds(&self, hash: &str, path: &str, quality: &QualitySummary) -> bool {
+        self.torrents
+            .get(&hash.to_ascii_lowercase())
+            .and_then(|torrent| torrent.files.get(path))
+            .is_some_and(|file| comes_from_the_file(quality, file.video))
     }
 
     /// Whether the torrent `hash` was among the records these standings were judged from.

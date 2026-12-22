@@ -156,6 +156,7 @@ It also puts the kinds of `points.md` on each file's quality, a kept file's too 
 `as_read` gives a release a search found the kinds of its file, when DMM has read the release before (planning decision 9 and ruling 31 of the points plan, `a_release_found_again_counts_by_the_file_that_was_read`).
 A search result that names a file takes the kinds of that file, or keeps those of its names when the file was not read: what DMM read of film A of a set says nothing of film B (`a_file_the_search_does_not_name_rules_nothing_out`).
 One that names no file takes the codec and the picture of the files that were read when those are all alike, and its resolution and source stay its own (rule 15 of the points design).
+Its answer says whether anything of those kinds came from the file itself, its codec, its picture or, where no name gives a resolution, the size of its image, and `knows_its_kinds` says the same of a file in the library; the pages show both (`ui.md`).
 
 `states_the_language` is true for a file whose tracks state a wanted language, and the test of a file's name for a dub is then not made (rule 21).
 

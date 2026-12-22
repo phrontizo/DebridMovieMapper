@@ -281,8 +281,9 @@ mod tests {
     /// on a call of a comparison by one of its old names, on a `source_tier` or a `resolution`
     /// beside a comparison operator or in the key of an order, and on points of a kind or a total of
     /// them. `release.rs` ranks search results by their totals, `releases.rs` shows the points of
-    /// each kind of one, and a resolution may be held against 0, which says no name gives it. The
-    /// scan must find the comparisons of `points.rs`, or it reads nothing.
+    /// each kind of one, a copy's page those of a file, and a resolution may be held against 0,
+    /// which says no name gives it. The scan must find the comparisons of `points.rs`, or it reads
+    /// nothing.
     #[test]
     fn only_points_compares_two_copies() {
         let root = env!("CARGO_MANIFEST_DIR");
@@ -348,10 +349,12 @@ mod tests {
                 let compared = is_compared(before, after) || orders_by_a_key(before);
                 !after.starts_with(is_name) && !against_none && compared
             });
-        // The points of a kind or of all four, but for the two files that take a search result's.
+        // The points of a kind or of all four, but for the two files that take a search result's and
+        // the page that shows a copy's.
         let totals = [
             (".total(", "src/release.rs"),
             (".parts(", "src/releases.rs"),
+            ("shown_parts(", "src/ui/pages/copy.rs"),
         ]
         .into_iter()
         .filter(|(_, allowed)| file != *allowed)
@@ -390,6 +393,7 @@ mod tests {
             "a.source_tier.lt(&b)",
             "points.total(&a.kinds())",
             "points.parts(&a.kinds())[0].1 > points.parts(&b.kinds())[0].1",
+            "points::shown_parts(&a, points).0[0].1 > 0",
             "effective_score(&a)",
         ] {
             assert_ne!(offences("src/upgrade.rs", read), 0, "{read}");
@@ -407,8 +411,9 @@ mod tests {
         for (file, read) in [
             ("src/release.rs", "points.total(&a.kinds())"),
             ("src/releases.rs", "points.parts(&a.kinds())"),
+            ("src/ui/pages/copy.rs", "points::shown_parts(&a, points)"),
         ] {
-            assert_eq!(offences(file, read), 0, "a search result's: {read}");
+            assert_eq!(offences(file, read), 0, "shown or ranked there: {read}");
         }
     }
 

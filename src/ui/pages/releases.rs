@@ -12,7 +12,7 @@ use super::copy::{code, size_text};
 use super::{form_error, message, thousands};
 use crate::corrections::Away;
 use crate::picking::{self, NotPickable, PickRequest, PickScope, PickState, Requested};
-use crate::points::{kind_words, AKind, Codec};
+use crate::points::{kind_words, part_words, AKind, Codec, Points};
 use crate::release::{HardFilter, Holds, Source};
 use crate::releases::{self, Facts, Line, Mark, Pick, ReleaseList, Unpickable, MOST_PASSED_OVER};
 use crate::scraper::MediaKind;
@@ -53,9 +53,13 @@ pub(crate) const RELEASES_ID: &str = "releases";
 /// The sentence of a release of several seasons (decision 23).
 const SEVERAL_SEASONS: &str = "This release holds several seasons, so it cannot be picked.";
 
-/// The sentence beside "Pick anyway" (rule 20 of the episode numbering design): the copy is a
-/// stopgap the upgrade engine replaces.
-const REPLACED_LATER: &str = "DMM replaces it when a release within the limit turns up.";
+/// The sentence beside "Pick anyway": the copy is a stopgap the upgrade engine replaces once a
+/// release within the limit turns up (rule 20 of the episode numbering design), one of no
+/// ruled-out kind (rule 32 of the points design), or one that is both.
+const WITHIN_THE_LIMIT: &str = "DMM replaces it when a release within the limit turns up.";
+const OF_AN_ALLOWED_KIND: &str = "DMM replaces it when a release of a kind you allow turns up.";
+const WITHIN_THE_LIMIT_AND_ALLOWED: &str =
+    "DMM replaces it when a release within the limit and of a kind you allow turns up.";
 
 /// The `did` of the page a change here leads back to, which says what it did.
 const DID_PICKED: &str = "picked";
@@ -525,6 +529,7 @@ async fn list(ctx: &Ctx, held: &Held<'_>, episode: Option<(u32, u32)>) -> Markup
         pick_allowed: pick_allowed.is_ok(),
         turned,
         limit: ctx.config.acquisition.prefs.max_resolution.height(),
+        points: &ctx.config.acquisition.prefs.points,
         line,
         name_id: format!("release-{number}"),
     };
@@ -626,6 +631,8 @@ struct Drawn<'a> {
     turned: &'a TurnedAway,
     /// The resolution cap set in Settings, as a height: 1080 for 1080p.
     limit: u16,
+    /// The points an admin set, for the kinds that are marked "Never".
+    points: &'a Points,
     line: &'a Line,
     /// The id of the line's name, which describes each of its buttons, so that a screen reader
     /// moving from button to button names the release.
@@ -634,11 +641,12 @@ struct Drawn<'a> {
 
 impl Drawn<'_> {
     /// The line (rules 3 to 8): its name, what it is, whether it is ready and its points, its
-    /// marks, how it scored, and its buttons. A line a hard filter dropped is greyed and names the
-    /// filter, with its marks and no points; it has no button unless only the resolution cap or a
-    /// ruled-out kind drops it, when it offers "Pick anyway" and "Never fetch this" (rule 17 of the
-    /// episode numbering design, rule 32 of the points design). `choice` says whether it is DMM's
-    /// choice.
+    /// marks, how it scored, and its buttons. A line a hard filter dropped is greyed. It has no
+    /// button unless only the resolution cap or a ruled-out kind drops it, when it offers "Pick
+    /// anyway" and "Never fetch this" (rule 17 of the episode numbering design, rule 32 of the
+    /// points design). One of a ruled-out kind is drawn as a ranked one is, with the kind among its
+    /// marks, since an admin can take "Never" off again (rule 31); any other names its filter in
+    /// place of its points and of how it scored. `choice` says whether it is DMM's choice.
     fn markup(&self, choice: bool) -> Markup {
         let id = self.name_id.as_str();
         let line = self.line;
@@ -646,59 +654,75 @@ impl Drawn<'_> {
         let name = info.name.trim();
         let marks = releases::marks(line, self.req, self.facts, choice);
         let pickable = releases::pickable(line, &marks);
-        let class = match line.parts {
-            Err(_) => "release filtered",
-            Ok(_) => "release",
+        let class = match line.filter {
+            Some(_) => "release filtered",
+            None => "release",
         };
-        let marks_drawn = html! {
-            @if !marks.is_empty() {
-                p.marks {
-                    @for (i, mark) in marks.iter().enumerate() {
-                        @if i > 0 { " " }
-                        span.mark { (mark_words(mark)) }
-                    }
-                }
-            }
-        };
+        let dropped = line.filter.and_then(|f| filter_words(f, self.limit));
+        let scored = dropped.is_none();
+        let offers = line.filter.is_none() || line.settings_alone;
+        // A camera recording is never fetched whatever its kinds are, so it names none.
+        let never = line.ruled_out.filter(|_| scored || line.settings_alone);
+        let words: Vec<String> = never
+            .map(|kind| format!("Never fetched: {}", kind_words(kind)))
+            .into_iter()
+            .chain(marks.iter().map(mark_words))
+            .collect();
         html! {
             li class=(class) {
                 p.name id=(id) {
                     @if name.is_empty() { "A release with no name" } @else { (name) }
                 }
                 p.facts { (facts_text(line, self.episode.is_some(), self.counts)) }
-                @match &line.parts {
-                    Err(filter) => {
-                        p.filter { (filter_words(*filter, self.limit)) }
-                        (marks_drawn)
-                        @if line.settings_alone {
-                            @if pickable == Err(Unpickable::SeveralSeasons) {
-                                p.hint { (SEVERAL_SEASONS) }
-                            }
-                            (self.actions(pickable))
-                        }
+                @match dropped {
+                    Some(filter) => p.filter { (filter) },
+                    None => p.ready {
+                        (ready_text(info.cached, info.seeders))
+                        " · Points " (signed(total(&line.parts), false))
                     },
-                    Ok(parts) => {
-                        p.ready {
-                            (ready_text(info.cached, info.seeders))
-                            " · Points " (signed(total(parts), false))
+                }
+                @if !words.is_empty() {
+                    p.marks {
+                        @for (i, words) in words.iter().enumerate() {
+                            @if i > 0 { " " }
+                            span.mark { (words) }
                         }
-                        (marks_drawn)
-                        @if pickable == Err(Unpickable::SeveralSeasons) {
-                            p.hint { (SEVERAL_SEASONS) }
-                        }
-                        details.scored {
-                            summary { "How it scored" }
-                            dl {
-                                @for ((kind, points), unstated) in parts.iter().zip(UNSTATED) {
-                                    dt { (kind.map_or(unstated, kind_words)) }
-                                    dd { (signed(*points, true)) }
-                                }
-                                dt { "Points" }
-                                dd { (signed(total(parts), false)) }
-                            }
-                        }
-                        (self.actions(pickable))
                     }
+                }
+                @if offers && pickable == Err(Unpickable::SeveralSeasons) {
+                    p.hint { (SEVERAL_SEASONS) }
+                }
+                @if scored {
+                    (self.how_it_scored())
+                }
+                @if offers {
+                    (self.actions(pickable))
+                }
+            }
+        }
+    }
+
+    /// "How it scored" (rule 31 of the points design): the four kinds with their points, one marked
+    /// "Never" saying so, and the total; then what the points come from and what comes before them
+    /// ([`notes`]).
+    fn how_it_scored(&self) -> Markup {
+        let parts = &self.line.parts;
+        html! {
+            details.scored {
+                summary { "How it scored" }
+                dl {
+                    @for ((kind, points), words) in parts.iter().zip(part_words(parts)) {
+                        dt {
+                            (words)
+                            @if kind.is_some_and(|kind| self.points.is_never(kind)) { " (never)" }
+                        }
+                        dd { (signed(*points, true)) }
+                    }
+                    dt { "Points" }
+                    dd { (signed(total(parts), false)) }
+                }
+                @for note in notes(self.line) {
+                    p { (note) }
                 }
             }
         }
@@ -736,8 +760,8 @@ impl Drawn<'_> {
                             },
                         }
                     }
-                    @if pick != Pick::Plain {
-                        span.hint { (REPLACED_LATER) }
+                    @if let Some(when) = replaced_when(pick, self.line.ruled_out.is_some()) {
+                        span.hint { (when) }
                     }
                 }
                 @if pickable == Err(Unpickable::TurnedAway) {
@@ -997,34 +1021,74 @@ fn sources(n: u32) -> String {
 }
 
 /// The filter that dropped a line (decision 17), a release above the cap naming its resolution and
-/// `limit`, the cap's (rule 18 of the episode numbering design).
-fn filter_words(filter: HardFilter, limit: u16) -> String {
+/// `limit`, the cap's (rule 18 of the episode numbering design). None for a ruled-out kind, which
+/// stands among the line's marks.
+fn filter_words(filter: HardFilter, limit: u16) -> Option<String> {
     match filter {
-        HardFilter::Cam => "A camera recording".to_string(),
+        HardFilter::Cam => Some("A camera recording".to_string()),
         HardFilter::AboveMaxResolution(res) => {
-            format!("{res}p, above the {limit}p limit set in Settings")
+            Some(format!("{res}p, above the {limit}p limit set in Settings"))
         }
-        HardFilter::RuledOut(kind) => format!("Never fetched: {}", kind_words(kind)),
-        HardFilter::NotReadyNoSeeders => "Not ready and no one shares it".to_string(),
+        HardFilter::RuledOut(_) => None,
+        HardFilter::NotReadyNoSeeders => Some("Not ready and no one shares it".to_string()),
     }
 }
 
-/// What "How it scored" calls each of the four kinds a release does not state, in their order.
-const UNSTATED: [&str; 4] = [
-    "Resolution not stated",
-    "Source not stated",
-    "Codec not stated",
-    "SDR (not stated)",
-];
+/// What the page says beside a line's `pick` of what becomes of the copy, `ruled_out` when a kind of
+/// the release is marked "Never"; none for a release that is ranked.
+fn replaced_when(pick: Pick, ruled_out: bool) -> Option<&'static str> {
+    match pick {
+        Pick::Plain => None,
+        Pick::OverTheCap if ruled_out => Some(WITHIN_THE_LIMIT_AND_ALLOWED),
+        Pick::OverTheCap => Some(WITHIN_THE_LIMIT),
+        Pick::RuledOut(_) => Some(OF_AN_ALLOWED_KIND),
+    }
+}
 
-/// The points of a release: the sum of its four kinds'.
-fn total(parts: &[(Option<AKind>, i64); 4]) -> i64 {
+/// The sentences under a line's points (rule 31 of the points design). First, of the points: that
+/// its kinds come from its file, and that a name without a source or a resolution costs the codec
+/// and the picture their points (rule 7). Then of what DMM asks before the points: that it is ready,
+/// and why it comes after every other release as ready (`release::comes_last`).
+fn notes(line: &Line) -> Vec<String> {
+    let [(resolution, _), (source, _), ..] = line.parts;
+    let missing = match (resolution, source) {
+        (Some(_), Some(_)) => None,
+        (Some(_), None) => Some("source is"),
+        (None, Some(_)) => Some("resolution is"),
+        (None, None) => Some("resolution and source are"),
+    };
+    let said = |when: bool, words: &str| when.then(|| words.to_string());
+    [
+        said(line.from_the_file, "From the file itself."),
+        missing.map(|missing| {
+            format!(
+                "Its {missing} not stated, so its codec and picture get the fewest points any \
+                 codec or picture has."
+            )
+        }),
+        said(line.info.cached, "Ready now"),
+        said(
+            line.another_language,
+            "Audio in another language: it comes after every other release that is as ready.",
+        ),
+        said(
+            line.too_small,
+            "Smaller than 50 MB: it comes after every other release that is as ready.",
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// The points of a release or a file: the sum of its four kinds'.
+pub(super) fn total(parts: &[(Option<AKind>, i64); 4]) -> i64 {
     parts.iter().map(|(_, points)| points).sum()
 }
 
 /// Points with their thousands grouped and a minus sign below 0, and, with `plus`, a plus sign for
 /// the rest: "+1,080", "−50".
-fn signed(points: i64, plus: bool) -> String {
+pub(super) fn signed(points: i64, plus: bool) -> String {
     let digits = thousands(points.unsigned_abs());
     match points {
         p if p < 0 => format!("\u{2212}{digits}"),

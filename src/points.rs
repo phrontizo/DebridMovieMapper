@@ -159,6 +159,25 @@ pub(crate) fn kind_words(kind: AKind) -> &'static str {
     }
 }
 
+/// What a page calls the four rows of [`Points::parts`]: each kind in its own words
+/// ([`kind_words`]), and one nothing says as "not stated". A picture nothing says counts as SDR, and
+/// is called so, but not where the resolution or the source is not known: every picture then counts
+/// as the lowest of its row (rules 6 and 7).
+pub(crate) fn part_words(parts: &[(Option<AKind>, i64); 4]) -> [&'static str; 4] {
+    let [resolution, source, codec, picture] = parts.map(|(kind, _)| kind);
+    let no_picture = if resolution.is_some() && source.is_some() {
+        "SDR (not stated)"
+    } else {
+        "Picture not stated"
+    };
+    [
+        resolution.map_or("Resolution not stated", kind_words),
+        source.map_or("Source not stated", kind_words),
+        codec.map_or("Codec not stated", kind_words),
+        picture.map_or(no_picture, kind_words),
+    ]
+}
+
 /// What a release or a file is, as far as its name or the file says. `None` is a kind nothing says.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub struct Kinds {
@@ -407,6 +426,11 @@ impl Points {
             .find(|kind| self.of(*kind).never)
     }
 
+    /// Whether "Never" is ticked for `kind`.
+    pub(crate) fn is_never(&self, kind: AKind) -> bool {
+        self.of(kind).never
+    }
+
     /// Whether a change to `new` can let a release beat a copy that kept its points: the step is
     /// smaller, a kind has more points, or a "Never" is gone.
     pub(crate) fn lets_more_win(&self, new: &Points) -> bool {
@@ -615,6 +639,16 @@ pub fn is_above(q: &QualitySummary, highest: u16) -> bool {
 /// release [`improvement`] lets through takes its place, whatever the points (rules 19 and 22).
 pub fn is_ruled_out(q: &QualitySummary, prefs: &QualityPrefs) -> bool {
     !q.kinds_due && prefs.points.ruled_out(&q.kinds()).is_some()
+}
+
+/// The kinds a copy of quality `q` counts as with their points ([`Points::parts`]), and whether one
+/// of them is ruled out, for its page (rule 33). Comparing two copies is for the functions above.
+pub(crate) fn shown_parts(
+    q: &QualitySummary,
+    points: &Points,
+) -> ([(Option<AKind>, i64); 4], bool) {
+    let kinds = q.kinds();
+    (points.parts(&kinds), points.ruled_out(&kinds).is_some())
 }
 
 /// What a change of the points does to one copy, for the screen that asks before it is saved
@@ -1260,6 +1294,72 @@ mod tests {
         assert_eq!(p.ruled_out(&all), Some(AKind::Codec(Codec::Av1)));
         all.codec = None;
         assert_eq!(p.ruled_out(&all), Some(AKind::Picture(Picture::Sdr)));
+    }
+
+    /// Rule 31: each of the 20 kinds has words of its own on the pages, and a row nothing says is
+    /// "not stated". A picture nothing says is SDR only where it counts as SDR.
+    #[test]
+    fn every_kind_has_words() {
+        let every = Resolution::ALL
+            .map(AKind::Resolution)
+            .into_iter()
+            .chain(Source::ALL.map(AKind::Source))
+            .chain(Codec::ALL.map(AKind::Codec))
+            .chain(Picture::ALL.map(AKind::Picture));
+        let words: Vec<&str> = every.map(kind_words).collect();
+        assert_eq!(
+            words,
+            [
+                "2160p",
+                "1440p",
+                "1080p",
+                "720p",
+                "576p",
+                "480p and lower",
+                "Remux",
+                "BluRay",
+                "WEB",
+                "HDTV",
+                "HEVC",
+                "AV1",
+                "H.264",
+                "Another codec",
+                "SDR",
+                "HDR10",
+                "HDR10+",
+                "HLG",
+                "Dolby Vision with an HDR10 picture",
+                "Dolby Vision only",
+            ]
+        );
+        let p = Points::default();
+        let said = |kinds: Kinds| part_words(&p.parts(&kinds));
+        let known = Kinds {
+            resolution: Some(Resolution::P720),
+            source: Some(Source::Web),
+            ..Kinds::default()
+        };
+        assert_eq!(
+            said(known),
+            ["720p", "WEB", "Codec not stated", "SDR (not stated)"]
+        );
+        assert_eq!(
+            said(Kinds {
+                source: None,
+                picture: Some(Picture::Hlg),
+                ..known
+            }),
+            ["720p", "Source not stated", "Codec not stated", "HLG"]
+        );
+        assert_eq!(
+            said(Kinds::default()),
+            [
+                "Resolution not stated",
+                "Source not stated",
+                "Codec not stated",
+                "Picture not stated",
+            ]
+        );
     }
 
     #[test]

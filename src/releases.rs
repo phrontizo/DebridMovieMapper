@@ -22,8 +22,19 @@ pub(crate) struct Line {
     /// The TMDB season it holds only part of, as its name gives it (`release::part_of`); `holds`
     /// is then `Unknown`.
     pub part_of: Option<u32>,
-    /// The points of its four kinds (`Points::parts`), or the hard filter that dropped it.
-    pub parts: Result<[(Option<AKind>, i64); 4], HardFilter>,
+    /// The hard filter that dropped it (`release::hard_filter`), `None` for one that is ranked.
+    pub filter: Option<HardFilter>,
+    /// The points of its four kinds (`Points::parts`), whether it was dropped or not.
+    pub parts: [(Option<AKind>, i64); 4],
+    /// The first of its kinds that is "Never" (`Points::ruled_out`), whatever dropped it.
+    pub ruled_out: Option<AKind>,
+    /// Whether its kinds come from its file, which DMM read before (`languages::as_read`).
+    pub from_the_file: bool,
+    /// Whether its name gives only sound in other languages than the title's
+    /// (`release::wrong_audio_language`), which puts it after every other as ready.
+    pub another_language: bool,
+    /// Whether its file is too small to be one (`release::is_too_small`), which does so too.
+    pub too_small: bool,
     /// Whether the search result shows a release of several films
     /// (`release::search_result_shows_a_set`).
     pub shows_a_set: bool,
@@ -137,7 +148,7 @@ pub(crate) async fn search(
             continue;
         }
         let line = line(c, &prefs, searched, numbering, readings);
-        if line.parts.is_ok() {
+        if line.filter.is_none() {
             infos.push(line.info.clone());
             scored.insert(hash, line);
         } else {
@@ -283,11 +294,11 @@ pub(crate) fn dmms_choice(
 /// numbering design), and one of a ruled-out kind [`Pick::RuledOut`] (rule 32 of the points design).
 /// A release that failed one of DMM's checks can be (rule 8).
 pub(crate) fn pickable(line: &Line, marks: &[Mark]) -> Result<Pick, Unpickable> {
-    let pick = match line.parts {
-        Ok(_) => Pick::Plain,
-        Err(HardFilter::AboveMaxResolution(_)) if line.settings_alone => Pick::OverTheCap,
-        Err(HardFilter::RuledOut(kind)) if line.settings_alone => Pick::RuledOut(kind),
-        Err(_) => return Err(Unpickable::Filtered),
+    let pick = match line.filter {
+        None => Pick::Plain,
+        Some(HardFilter::AboveMaxResolution(_)) if line.settings_alone => Pick::OverTheCap,
+        Some(HardFilter::RuledOut(kind)) if line.settings_alone => Pick::RuledOut(kind),
+        Some(_) => return Err(Unpickable::Filtered),
     };
     if matches!(line.holds, Holds::Seasons(..)) {
         return Err(Unpickable::SeveralSeasons);
@@ -331,14 +342,17 @@ fn line(
     readings: &Readings,
 ) -> Line {
     let mut info = release::parse(c);
-    crate::languages::as_read(&mut info, readings);
+    let from_the_file = crate::languages::as_read(&mut info, readings);
+    let kinds = info.kinds();
     Line {
         holds: release::holds_of(c, searched, numbering),
         part_of: release::part_of(c, searched, numbering),
-        parts: match release::hard_filter(&info, prefs) {
-            Some(filter) => Err(filter),
-            None => Ok(prefs.points.parts(&info.kinds())),
-        },
+        filter: release::hard_filter(&info, prefs),
+        parts: prefs.points.parts(&kinds),
+        ruled_out: prefs.points.ruled_out(&kinds),
+        from_the_file,
+        another_language: release::wrong_audio_language(&info, prefs),
+        too_small: release::is_too_small(&info),
         shows_a_set: release::search_result_shows_a_set(c),
         settings_alone: release::dropped_by_settings_alone(&info, prefs),
         info,
@@ -440,13 +454,13 @@ mod tests {
                 .collect();
         assert_eq!(expected, vec!["aaaa", "eeee", "cccc"]);
         assert_eq!(hashes(&list.ranked), expected);
-        assert!(list.ranked.iter().all(|l| l.parts.is_ok()));
+        assert!(list.ranked.iter().all(|l| l.filter.is_none()));
         assert_eq!(hashes(&list.filtered), vec!["bbbb", "dddd"]);
         assert_eq!(
-            list.filtered[0].parts,
-            Err(HardFilter::AboveMaxResolution(2160))
+            list.filtered[0].filter,
+            Some(HardFilter::AboveMaxResolution(2160))
         );
-        assert_eq!(list.filtered[1].parts, Err(HardFilter::Cam));
+        assert_eq!(list.filtered[1].filter, Some(HardFilter::Cam));
         assert_eq!(list.ranked[0].info.name, "Film.2021.1080p.BluRay.x265");
         assert_eq!(list.ranked[0].holds, Holds::Film);
         assert_eq!(list.ranked[0].info.source, Source::BluRay);
@@ -793,7 +807,7 @@ mod tests {
         };
         const UHD: &str = "Film.2021.2160p.BluRay.x265\n👤 50 💾 30 GB\nRD+";
         let uhd = line_of("hhhh", UHD, &film);
-        assert_eq!(uhd.parts, Err(HardFilter::AboveMaxResolution(2160)));
+        assert_eq!(uhd.filter, Some(HardFilter::AboveMaxResolution(2160)));
         assert!(uhd.settings_alone);
         assert_eq!(check(&uhd, &film), Ok(Pick::OverTheCap));
         assert_eq!(
@@ -806,8 +820,8 @@ mod tests {
         assert_eq!(check(&cam, &film), Err(Unpickable::Filtered));
         let dead = line_of("yyyy", "Film.2021.2160p.BluRay.x265\n👤 0 💾 30 GB", &film);
         assert_eq!(
-            dead.parts,
-            Err(HardFilter::AboveMaxResolution(2160)),
+            dead.filter,
+            Some(HardFilter::AboveMaxResolution(2160)),
             "the cap is the first filter it fails"
         );
         assert!(!dead.settings_alone);
@@ -847,7 +861,7 @@ mod tests {
         let check = |line: &Line| pickable(line, &marks(line, &film, &facts, false));
         let kind = AKind::Codec(crate::points::Codec::Hevc);
         let hevc = line_under(&ruled, PLAIN);
-        assert_eq!(hevc.parts, Err(HardFilter::RuledOut(kind)));
+        assert_eq!(hevc.filter, Some(HardFilter::RuledOut(kind)));
         assert_eq!(check(&hevc), Ok(Pick::RuledOut(kind)));
         assert_eq!(check(&line_under(&prefs(), PLAIN)), Ok(Pick::Plain));
         for (desc, answer) in [

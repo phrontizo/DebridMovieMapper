@@ -228,7 +228,7 @@ test("an admin's list of a title's releases is asked for, and a pick posts and r
   const listed = await answer(page, 'GET', film, () => page.getByRole('button', { name: 'Show the releases' }).click());
   expect(listed.status).toBe(200);
   expect(new URL(page.url()).searchParams.get('releases')).toBe('1');
-  await expect(page.locator('li.release')).toHaveCount(6);
+  await expect(page.locator('li.release')).toHaveCount(7);
   const line = page.locator('li.release').filter({ has: page.locator('p.name', { hasText: /^Zwart\.Hall\.2015\.1080p\.WEB-DL\.x265$/ }) });
   const picked = await answer(page, 'POST', `${film}/pick`, () => line.getByRole('button', { name: 'Pick this release' }).click());
   expect(picked).toEqual({ status: 303, location: `${film}?did=picked` });
@@ -245,6 +245,21 @@ test("an admin's pick of a release above the limit posts and redirects", async (
   const above = page.locator('li.release.filtered').filter({ has: page.locator('p.name', { hasText: /^Zwart\.Hall\.2015\.2160p\.REMUX\.HEVC$/ }) });
   await expect(above.locator('p.filter')).toHaveText('2160p, above the 1080p limit set in Settings');
   const picked = await answer(page, 'POST', `${film}/pick`, () => above.getByRole('button', { name: 'Pick anyway' }).click());
+  expect(picked).toEqual({ status: 303, location: `${film}?did=picked` });
+  await expect(page.getByRole('status')).toHaveText('DMM fetches the release you picked. This page says how far it has got.');
+});
+
+// Rules 31 and 32 of the points design: a release of a ruled-out kind says what it scored, and its
+// "Pick anyway" posts and redirects too.
+test("an admin's pick of a release of a ruled-out kind posts and redirects", async ({ page, context }) => {
+  const h = await start('household');
+  await signIn(context, h, 'admin');
+  const film = h.releases.film.path;
+  await page.goto(at(h, `${film}?releases=1`));
+  const ruledOut = page.locator('li.release.filtered').filter({ has: page.locator('p.name', { hasText: /^Zwart\.Hall\.2015\.1080p\.WEB-DL\.DV\.x265$/ }) });
+  await ruledOut.getByText('How it scored').click();
+  await expect(ruledOut.getByText('Dolby Vision only (never)')).toBeVisible();
+  const picked = await answer(page, 'POST', `${film}/pick`, () => ruledOut.getByRole('button', { name: 'Pick anyway' }).click());
   expect(picked).toEqual({ status: 303, location: `${film}?did=picked` });
   await expect(page.getByRole('status')).toHaveText('DMM fetches the release you picked. This page says how far it has got.');
 });

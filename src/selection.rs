@@ -464,10 +464,167 @@ impl<'c, 'a> Candidate<'c, 'a> {
     /// Its place among the candidates for a slot (rule 17 of the unread-files design): a kept file
     /// goes before any other, and one with the wrong sound after them.
     fn class(&self) -> u8 {
-        match self.standing {
-            Standing::Kept => 2,
-            Standing::WrongSound => 0,
-            _ => 1,
+        class_of(self.standing)
+    }
+}
+
+/// [`Candidate::class`] of a file of `standing`.
+fn class_of(standing: Standing) -> u8 {
+    match standing {
+        Standing::Kept => 2,
+        Standing::WrongSound => 0,
+        _ => 1,
+    }
+}
+
+/// How the pages order the copies of a title, so that a card's best copy and the first line of a
+/// title's page are the copy the library plays: a film's copy that plays first, then as
+/// [`plan_selection_repoints`] ranks what may take a slot. It moves nothing.
+pub(crate) struct CopyOrder {
+    /// The torrents that hold a title more than one holds, by lowercased hash, as judged.
+    records: HashMap<String, TorrentRecord>,
+    /// The torrent each film among them plays from, by lowercased hash.
+    plays: HashMap<u64, String>,
+    judged: Judged,
+    turned_away: crate::turned_away::TurnedAway,
+    prefs: crate::config::QualityPrefs,
+}
+
+/// A copy's place in a [`CopyOrder`], the greater first: the film plays from it, it can serve a slot
+/// ([`gives_servable_copies`]), it was not turned away, the class of its file's languages, and its
+/// rank.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(crate) struct CopyPlace {
+    plays: bool,
+    servable: bool,
+    not_turned_away: bool,
+    class: u8,
+    rank: points::Rank,
+}
+
+impl CopyOrder {
+    /// The order of the copies in `records` under `prefs`, with `infos` as the stored listings. A
+    /// title that one torrent holds needs none, so nothing is read for it. A read that fails is
+    /// logged, and the copies are then ranked without what it would have said.
+    pub(crate) async fn read<'a>(
+        store: &Store,
+        records: &[(String, TorrentRecord)],
+        infos: impl IntoIterator<Item = &'a TorrentInfo>,
+        prefs: &crate::config::QualityPrefs,
+    ) -> CopyOrder {
+        let mut holders: HashMap<_, usize> = HashMap::new();
+        let counting = || records.iter().filter(|(_, rec)| rec.counts());
+        for title in counting().flat_map(|(_, rec)| rec.title_keys()) {
+            *holders.entry(title).or_default() += 1;
+        }
+        let several = |rec: &TorrentRecord| rec.title_keys().iter().any(|t| holders[t] > 1);
+        let compared: Vec<(String, TorrentRecord)> = counting()
+            .filter(|(_, rec)| several(rec))
+            .map(|(hash, rec)| (hash.to_ascii_lowercase(), rec.clone()))
+            .collect();
+        let mut order = CopyOrder {
+            records: HashMap::new(),
+            plays: HashMap::new(),
+            judged: Judged::default(),
+            turned_away: Default::default(),
+            prefs: prefs.clone(),
+        };
+        if compared.is_empty() {
+            return order;
+        }
+        // A live pick needs no question of its own: the slot names its copy.
+        let hashes = compared.iter().map(|(hash, _)| hash.clone()).collect();
+        let read = async {
+            let readings = store.try_readings_of(hashes).await?;
+            let keeps = store.try_all_keeps().await?;
+            let judged = Judged::of(&compared, &readings, &keeps, prefs);
+            let turned_away = store.try_turned_away().await?;
+            Ok::<_, crate::error::AppError>((judged, turned_away))
+        };
+        match read.await {
+            Ok((judged, turned_away)) => {
+                order.judged = judged;
+                order.turned_away = turned_away;
+            }
+            Err(e) => warn!("A page ranks copies by what their records say alone: {e}"),
+        }
+        let selection = store.try_all_selection().await.unwrap_or_else(|e| {
+            warn!("A page could not read which copies the library plays: {e}");
+            Vec::new()
+        });
+        let present: Vec<&TorrentInfo> = infos.into_iter().collect();
+        let films: HashSet<u64> = holders
+            .iter()
+            .filter(|((media_type, _), held)| {
+                *media_type == crate::vfs::MediaType::Movie && **held > 1
+            })
+            .map(|((_, tmdb), _)| *tmdb)
+            .collect();
+        order.plays = films_shown_without_a_slot(&compared, &present, &films);
+        // A slot that names a copy no longer there leaves the film to the largest one, as in the
+        // VFS.
+        let there: HashSet<String> = present
+            .iter()
+            .map(|info| info.hash.to_ascii_lowercase())
+            .collect();
+        for (slot, entry) in selection {
+            let hash = entry.hash.to_ascii_lowercase();
+            if let Some(key) = parse_slot(&slot).filter(|key| key.is_movie) {
+                if films.contains(&key.tmdb) && there.contains(&hash) {
+                    order.plays.insert(key.tmdb, hash);
+                }
+            }
+        }
+        order.records = order.judged.all_as_judged(&compared).into_iter().collect();
+        order
+    }
+
+    /// The place of the copy of `kind` `tmdb` in the torrent `hash`, whose record is `rec`, among
+    /// the title's copies. The film's copy, or the largest file placed on the show's episodes,
+    /// speaks for the whole copy, as its quality does ([`TorrentRecord::quality_of`]).
+    pub(crate) fn place(
+        &self,
+        hash: &str,
+        rec: &TorrentRecord,
+        kind: crate::scraper::MediaKind,
+        tmdb: u64,
+    ) -> CopyPlace {
+        let hash = hash.to_ascii_lowercase();
+        let rec = self.records.get(&hash).unwrap_or(rec);
+        let film = kind == crate::scraper::MediaKind::Movie;
+        let files = rec.read_files();
+        let file = rec
+            .quality_files(kind, tmdb)
+            .into_iter()
+            .map(|i| &files[i])
+            .max_by_key(|file| file.bytes);
+        let quality = match file {
+            Some(file) => served_quality(file.quality.as_ref(), &file.path),
+            None => rec.quality_of(kind, tmdb).cloned(),
+        };
+        let standing = file.map_or(Standing::Unjudged, |file| {
+            let slots = crate::languages::slots_of(&file.placement);
+            slots.first().map_or(Standing::Unjudged, |slot| {
+                self.judged.standing(&hash, &file.path, slot)
+            })
+        });
+        // A show's copy is turned away when each of its episodes is: with one marked as bad it
+        // still plays the others.
+        let refuses =
+            |episodes: &[(u32, u32)]| self.turned_away.refuses(&hash, kind, tmdb, episodes);
+        let episodes = if film {
+            Vec::new()
+        } else {
+            rec.episodes_of(tmdb)
+        };
+        let turned_away =
+            refuses(&[]) || (!episodes.is_empty() && episodes.iter().all(|e| refuses(&[*e])));
+        CopyPlace {
+            plays: film && self.plays.get(&tmdb) == Some(&hash),
+            servable: gives_servable_copies(rec),
+            not_turned_away: !turned_away,
+            class: class_of(standing),
+            rank: points::rank(quality.as_ref(), &self.prefs),
         }
     }
 }

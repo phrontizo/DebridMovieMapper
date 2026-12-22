@@ -1780,8 +1780,8 @@ ol.releases {
 }
 
 /* A release a hard filter dropped is greyed: it can be read, and nothing on it can be pressed but
-   for one the resolution limit alone drops, whose "Pick anyway" and "Never fetch this" are buttons
-   as on any line. */
+   for one the resolution limit or a kind marked "Never" alone drops, whose "Pick anyway" and "Never
+   fetch this" are buttons as on any line. */
 .release.filtered {
   color: var(--text-dim);
 }
@@ -1802,7 +1802,12 @@ ol.releases {
 }
 
 /* "How it scored" opens under its release; it takes a plain button's edge, as the bar's "Menu"
-   does, so it reads as something to press and its edge reaches 3 to 1. */
+   does, so it reads as something to press and its edge reaches 3 to 1. On a greyed release its
+   words keep the text's colour, as a button's do. */
+.releases .scored {
+  margin-top: var(--space-1);
+}
+
 .releases summary {
   display: inline-flex;
   align-items: center;
@@ -1810,16 +1815,18 @@ ol.releases {
   border: 1px solid var(--border-control);
   border-radius: var(--radius-control);
   background: var(--bg);
+  color: var(--text);
   cursor: pointer;
 }
 
-/* How a release scored: each term's name and its points, the points right-aligned in one column. */
+/* How a release scored: each term's name and its points, the points right-aligned in one column. The
+   first row stands clear of the summary's focus outline. */
 .releases dl {
   display: grid;
   grid-template-columns: auto auto;
   justify-content: start;
   gap: 0 var(--space-4);
-  margin: 0 0 var(--space-2);
+  margin: var(--space-2) 0;
 }
 
 .releases dd {

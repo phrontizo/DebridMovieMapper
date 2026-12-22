@@ -23,6 +23,8 @@ The derived order of each enum is this one, so of two resolutions the higher is 
 `Source::of_tier` gives back the source whose `release::Source::tier_score` a quality stored.
 A camera recording and an untagged source both have tier 0 and are `None`.
 
+`kind_words` gives each of the 20 kinds the words the pages use for it, and `part_words` those of the four rows of `Points::parts`, a kind that nothing says being "not stated" (`every_kind_has_words`).
+
 `Kinds` holds one kind of each row, with `None` for a kind that nothing says.
 `release::ReleaseInfo::kinds` gives those of a release's name, or of its file when DMM read the release before (`languages::as_read`), and `release.md` says how a name is read.
 `release::QualitySummary::kinds` gives those of a copy's file: of its names as the quality is stored, and of the file itself on a record `languages::Judged::as_judged` hands out (`languages.md`).
@@ -61,6 +63,7 @@ Dedup, the selection repoint, `observe`'s pack gate, the upgrade engine and the 
 All of them read the four kinds through `QualitySummary::kinds`, so the size of the image counts wherever no name gives a resolution, the check against `MAX_RESOLUTION` included (`the_size_of_the_image_counts_in_every_comparison`).
 A test in `mapper.rs` (`only_points_compares_two_copies`) fails when a `source_tier` or a `resolution` is compared or used as the key of an order anywhere else, or the points of a copy are taken there.
 Only `release.rs`, which ranks search results, takes a total too, and `releases.rs` the points of each kind, which the release list shows.
+A copy's page shows those of a file, and takes them from `shown_parts`, which nothing else may call.
 A resolution may be held against 0, which says that no name gives it.
 The test also fails when it finds no comparison in `points.rs` itself, since it then reads nothing.
 It cannot see a comparison of values copied out of a quality first.

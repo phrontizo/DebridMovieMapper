@@ -583,7 +583,7 @@ async fn take_up(app: &AppState, config: &Arc<Config>, req: &PickRequest) -> Ste
     // the points design).
     use crate::release::HardFilter::AboveMaxResolution;
     let above_the_cap =
-        |line: &crate::releases::Line| matches!(line.parts, Err(AboveMaxResolution(_)));
+        |line: &crate::releases::Line| matches!(line.filter, Some(AboveMaxResolution(_)));
     let may_take = |line: &crate::releases::Line| {
         line.settings_alone && (req.over_the_cap || !above_the_cap(line))
     };

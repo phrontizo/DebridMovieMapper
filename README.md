@@ -552,9 +552,10 @@ When DMM cannot tell which file in the library they watched, it says so and leav
 
 An admin can see every release the search finds for a title and choose the one DMM fetches.
 At the end of a title's page, "Show the releases" searches once and lists them best first; on a show's page, choose the season and episode first.
-Each release says what it holds, its quality, its size and the language of its sound, whether the debrid service has it ready, and its points, and "How it scored" shows what its resolution, source, codec and picture earned.
+Each release says what it holds, its quality, its size and the language of its sound, whether the debrid service has it ready, and its points.
+"How it scored" shows what its resolution, source, codec and picture earned, whether they come from the file itself because DMM read that release before, and why a release comes last when its points are not the reason: its name gives only other languages, or its file is under 50 MB.
 Marks say which release the library holds, which one DMM would choose, which one an admin picked, which ones failed a check or were turned away, and which ones a correction moved to another title.
-A release DMM would never fetch, such as a camera recording, one above `MAX_RESOLUTION` or one of a kind marked "Never", is greyed at the end of the list with the reason.
+A release DMM would never fetch, such as a camera recording, one above `MAX_RESOLUTION` or one of a kind marked "Never", is greyed at the end of the list with the reason; one of a kind marked "Never" still shows its points.
 When the search numbers a show's episodes differently from TMDB, the list says which number the search knows the episode by.
 
 "Pick this release" asks DMM to fetch that release and swap it in for the copy the library holds.
@@ -740,7 +741,7 @@ With these a higher resolution always wins, then a better source, and HEVC and H
 - One copy replaces another when it has at least 20 more points, so HEVC or HDR alone replaces nothing. The Settings page sets that number too.
 - "Never" beside a kind keeps DMM from fetching it. A copy you already have of such a kind is replaced by any allowed release, and stays until there is one. A title with no other release stays without a copy until one appears.
 - What a name leaves out counts as the lowest of its row, except that a picture it doesn't mention counts as SDR. A name without a resolution or a source earns nothing for its codec and picture either.
-- A search result is judged by its name. Once DMM has read the file of a release or a copy, the codec and the picture come from the file.
+- A search result is judged by its name. Once DMM has read the file of a release or a copy, the codec and the picture come from the file. The copy's page shows an admin what each file counts as and its points, and says when only its name gave them.
 - An MKV or MP4 file DMM still has to read is not replaced or removed for its points, and no other copy is for it. DMM reads a few files at a time, so after an upgrade from a version without points most copies wait until it has been through the library.
 - The languages of a file, a file you keep, a release you picked and one you turned away all count before the points.
 

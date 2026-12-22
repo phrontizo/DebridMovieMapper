@@ -3,15 +3,16 @@
 // audit, and the small fault the follow-up files under it), an admin's
 // "Add to the list of" sits in one line with its button, and a poster whose address fails becomes
 // the plain block with the title's name. Finding 7's specs keep what the line said and carried.
-// An admin's page lists a title's releases on asking, and a pick says how far it has got; a
-// member's page has none of it. A release above the resolution limit can be picked anyway, the
-// list of an episode the search numbers differently says so, and a copy that lost its episodes is
-// said once.
+// An admin's page lists a title's releases on asking, with how each scored, and a pick says how far
+// it has got; a member's page has none of it. A release above the resolution limit can be picked
+// anyway, the list of an episode the search numbers differently says so, and a copy that lost its
+// episodes is said once.
 import { test, expect } from '@playwright/test';
 import { sidewaysScroll } from '../lib/inpage.js';
-import { keep } from '../lib/measure.js';
+import { keep, shotPath } from '../lib/measure.js';
 import { BROKEN_POSTER } from '../lib/pages.js';
 import { at, end, scenario, signIn, start } from '../lib/scenario.js';
+import { theme } from '../lib/survey.js';
 
 /** What the line of the availability box says and carries now. */
 const lineState = (line) =>
@@ -294,14 +295,16 @@ test('a film in a set DMM could not split says it stays, and why', async ({ page
 });
 
 // Rules 1 to 9 of the releases design. James lists Zwart Hall, which the library holds in one of
-// the six releases the search finds; one of the others failed a check, and the admin turned
+// the seven releases the search finds; one of the others failed a check, and the admin turned
 // another away. Opening the page lists nothing; "Show the releases" lists them all, best
 // first, with the copy the library holds marked, the one that failed a check and the one turned
-// away saying so, and the camera recording and the release above the highest resolution greyed at
-// the end with the filter that dropped each. The camera recording has nothing to press; the release
-// above the resolution limit, which the limit alone drops, offers "Pick anyway" with the sentence
-// that says DMM replaces it, and "Never fetch this" (rules 17 and 18 of the episode numbering
-// design). The page lands on the list, which sits at its end, so the press shows what it did.
+// away saying so, and the camera recording, the release above the highest resolution and the one of
+// a kind marked "Never" greyed at the end, each with what dropped it. The camera recording has
+// nothing to press; the release above the resolution limit, which the limit alone drops, offers
+// "Pick anyway" with the sentence that says DMM replaces it, and "Never fetch this" (rules 17 and 18
+// of the episode numbering design), and so does the one of a ruled-out kind, with a sentence of its
+// own (rule 32 of the points design). The page lands on the list, which sits at its end, so the
+// press shows what it did.
 test("an admin's page lists a film's releases on asking, with their marks, the filtered ones greyed", async ({ page, context }) => {
   await signIn(context, s, 'admin');
   const film = s.releases.film;
@@ -312,8 +315,8 @@ test("an admin's page lists a film's releases on asking, with their marks, the f
   await expect(page).toHaveURL(/#releases$/);
   await expect(page.locator('section#releases h2')).toBeInViewport();
   const lines = page.locator('li.release');
-  await expect(lines).toHaveCount(6);
-  await expect(page.locator('section.releases p.dim')).toHaveText('6 releases found, best first.');
+  await expect(lines).toHaveCount(7);
+  await expect(page.locator('section.releases p.dim')).toHaveText('7 releases found, best first.');
   const line = (name) => lines.filter({ has: page.locator('p.name', { hasText: new RegExp(`^${name.replaceAll('.', '\\.')}$`) }) });
   await expect(line('Zwart.Hall.2015.1080p.BluRay.x264').locator('.mark')).toContainText(['In the library']);
   await expect(line('Zwart.Hall.2015.1080p.BluRay.x265.HDR').locator('.mark')).toHaveText([/^Failed a check on .+: its sound is not in the language set$/]);
@@ -321,14 +324,22 @@ test("an admin's page lists a film's releases on asking, with their marks, the f
   await expect(turned.locator('.mark')).toHaveText([/^Never fetched since .+: Poor picture$/]);
   await expect(turned.getByRole('button')).toHaveText(['Allow again']);
   await expect(line('Zwart.Hall.2015.1080p.WEB-DL.x265').getByRole('button')).toHaveText(['Pick this release', 'Never fetch this']);
-  // The filtered lines come last, greyed, each naming its filter, with no points; only the one the
-  // limit alone drops has buttons.
+  // The filtered lines come last, greyed, each naming what dropped it; only those a setting alone
+  // drops have buttons.
   const filtered = page.locator('li.release.filtered');
   await expect(filtered.locator('p.filter')).toHaveText(['A camera recording', '2160p, above the 1080p limit set in Settings']);
   await expect(filtered.first().getByRole('button')).toHaveCount(0);
-  const above = filtered.last();
+  const above = line('Zwart.Hall.2015.2160p.REMUX.HEVC');
   await expect(above.getByRole('button')).toHaveText(['Pick anyway', 'Never fetch this']);
   await expect(above.locator('.actions .hint')).toHaveText('DMM replaces it when a release within the limit turns up.');
+  // The one of a ruled-out kind says which among its marks, and what it scored.
+  const ruledOut = line('Zwart.Hall.2015.1080p.WEB-DL.DV.x265');
+  await expect(ruledOut).toHaveClass(/filtered/);
+  await expect(ruledOut.locator('.mark')).toHaveText(['Never fetched: Dolby Vision only']);
+  await expect(ruledOut.getByRole('button')).toHaveText(['Pick anyway', 'Never fetch this']);
+  await expect(ruledOut.locator('.actions .hint')).toHaveText('DMM replaces it when a release of a kind you allow turns up.');
+  await ruledOut.getByText('How it scored').click();
+  await expect(ruledOut.locator('dl dt')).toHaveText(['1080p', 'WEB', 'HEVC', 'Dolby Vision only (never)', 'Points']);
   await expect(lines.last()).toHaveClass(/filtered/);
   // How a line scored opens under it: the four kinds with their points, and the total.
   const held = line('Zwart.Hall.2015.1080p.BluRay.x264');
@@ -340,6 +351,45 @@ test("an admin's page lists a film's releases on asking, with their marks, the f
   const never = page.locator('section.turned-away');
   await expect(never.getByRole('heading')).toHaveText('Releases DMM never fetches for this title');
   await expect(never.getByRole('listitem')).toHaveCount(1);
+});
+
+// Rule 31 of the points design: "How it scored" opens from the keyboard under each release that has
+// one, and its rows and sentences fit a window of 320 pixels, the longest name of a kind among them.
+// The screenshots are for people to look at.
+test('how each release scored opens from the keyboard and fits a window of 320 pixels', async ({ page, context }, testInfo) => {
+  await signIn(context, s, 'admin');
+  const size = page.viewportSize();
+  for (const width of [320, size.width]) {
+    await page.setViewportSize({ width, height: size.height });
+    await page.goto(at(s, `${s.releases.film.path}?releases=1`));
+    const opened = page.locator('details.scored');
+    await expect(opened).toHaveCount(5);
+    for (const details of await opened.all()) {
+      await details.locator('summary').focus();
+      await page.keyboard.press('Enter');
+      await expect(details).toHaveAttribute('open', '');
+      await expect(details.locator('dd')).toHaveCount(5);
+    }
+    await expect(opened.first().locator('p')).toHaveText(['Ready now']);
+    // The points stand in one column inside the window, beside names that may wrap.
+    const placed = await opened.locator('dl').evaluateAll((lists) =>
+      lists.map((list) => ({
+        rights: [...list.querySelectorAll('dd')].map((dd) => Math.round(dd.getBoundingClientRect().right)),
+        edge: list.closest('li').getBoundingClientRect().right,
+      })),
+    );
+    for (const { rights, edge } of placed) {
+      expect(new Set(rights).size, JSON.stringify(rights)).toBe(1);
+      expect(rights[0]).toBeLessThanOrEqual(Math.ceil(edge));
+    }
+    expect((await page.evaluate(sidewaysScroll)).overflow).toBeLessThanOrEqual(0);
+    for (const scheme of ['light', 'dark']) {
+      await theme(page, scheme);
+      await page.locator('section#releases').screenshot({ path: shotPath(testInfo, scheme, `title-releases-scored-${width}`) });
+    }
+    await theme(page, 'light');
+  }
+  await page.setViewportSize(size);
 });
 
 // Rule 33 of the releases design: a member's page of the same film has no box of releases, even

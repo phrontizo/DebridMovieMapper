@@ -2,8 +2,9 @@
 //! `docs/superpowers/specs/2026-12-13-re-match-design.md`): what the debrid service holds for one
 //! release, what DMM shows each of its files as and what it read of their languages (rules 39 and
 //! 40 of the unread-files design,
-//! `docs/superpowers/specs/2026-12-21-checking-unread-files-design.md`), and the screens through
-//! which an admin says what a file or a title of it really is, or removes such a correction.
+//! `docs/superpowers/specs/2026-12-21-checking-unread-files-design.md`), what each scores (rule 33
+//! of `docs/superpowers/specs/2026-12-21-points-design.md`), and the screens through which an admin
+//! says what a file or a title of it really is, or removes such a correction.
 //!
 //! `/ui/copy/{id}` names the copy by the first 16 characters of its hash and by no title
 //! (decision 15). `…/change` draws, by the fields it is given, the search for the right title,
@@ -29,9 +30,12 @@ use crate::corrections::{by_listed_path, Correction};
 use crate::fetch_pacing::FetchMiss;
 use crate::languages::{slots_of, Judged, Keep, Reading, Standing, Why};
 use crate::numbering::FileNumbering;
+use crate::points::{self, AKind, Codec, Points};
 use crate::probe::{to_iso639_2, Track, TrackKind};
 use crate::rd_client::TorrentInfo;
+use crate::release::QualitySummary;
 use crate::scraper::MediaKind;
+use crate::selection::served_quality;
 use crate::short_hash;
 use crate::store::{episode_slot, Store};
 use crate::tasks::media_type_of;
@@ -515,6 +519,10 @@ fn standing_line(standing: Standing, would_be_replaced: bool) -> Option<&'static
 /// of the request, as the copy's page says it.
 struct FileLanguages {
     judged: Judged,
+    /// The files of the copy with their kinds as DMM weighs them (`Judged::as_judged`), by path.
+    weighed: HashMap<String, QualitySummary>,
+    /// The points an admin set.
+    points: Points,
     /// The copy's readings, by path; `None` for a row that does not decode.
     readings: HashMap<String, Option<Reading>>,
     /// The decisions to keep a file of the copy whatever its languages, by path; `None` for a row
@@ -611,8 +619,20 @@ impl FileLanguages {
                 }
             }
         };
+        let weighed = judged
+            .as_judged(&copy.hash, &copy.record)
+            .read_files()
+            .iter()
+            .filter(|file| file.placement.title().is_some())
+            .filter_map(|file| {
+                let quality = served_quality(file.quality.as_ref(), &file.path)?;
+                Some((file.path.clone(), quality))
+            })
+            .collect();
         Ok(FileLanguages {
             judged,
+            weighed,
+            points: config.acquisition.prefs.points.clone(),
             readings,
             keeps,
             replaced,
@@ -649,6 +669,42 @@ impl FileLanguages {
     /// by: every slot of it is kept.
     fn kept(&self, hash: &str, file: &FileRecord) -> bool {
         self.shown_standing(hash, file) == Some(Standing::Kept)
+    }
+
+    /// What `file` of the copy `hash` scores (rule 33 of the points design): "1080p, BluRay, HEVC,
+    /// SDR: 1,155 points.", then that only its names say so, and that one of the kinds is marked
+    /// "Never". None for a file placed on no film or episode, and for one with no quality on
+    /// record, which has not been judged by its name yet.
+    fn kinds_line(&self, hash: &str, file: &FileRecord) -> Option<String> {
+        let quality = self.weighed.get(&file.path)?;
+        let (parts, ruled_out) = points::shown_parts(quality, &self.points);
+        // The words stand in one sentence, so after the first those that are no name start small.
+        let another = points::kind_words(AKind::Codec(Codec::Another));
+        let kinds: Vec<String> = points::part_words(&parts)
+            .into_iter()
+            .enumerate()
+            .map(|(i, words)| {
+                if i > 0 && (words.ends_with(" not stated") || words == another) {
+                    words.to_lowercase()
+                } else {
+                    words.to_string()
+                }
+            })
+            .collect();
+        let total = super::releases::total(&parts);
+        let unit = if total.abs() == 1 { "point" } else { "points" };
+        let mut line = format!(
+            "{}: {} {unit}.",
+            kinds.join(", "),
+            super::releases::signed(total, false)
+        );
+        if !self.judged.knows_its_kinds(hash, &file.path, quality) {
+            line.push_str(" By its name only.");
+        }
+        if ruled_out {
+            line.push_str(" You ruled out this kind.");
+        }
+        Some(line)
     }
 
     /// Whether the upgrade pass would replace a failing file placed on `title`.
@@ -1623,6 +1679,9 @@ async fn copy_page_with(
                                         @if let Some(lines) = &lines {
                                             @if let Some(read) = &lines.read {
                                                 p.languages { (read) }
+                                            }
+                                            @if let Some(kinds) = languages.as_ref().and_then(|l| l.kinds_line(&copy.hash, file)) {
+                                                p.kinds { (kinds) }
                                             }
                                             @if let Some(said) = &lines.said {
                                                 p.languages { (said) }
@@ -4188,6 +4247,239 @@ mod tests {
                 }
                 assert_wording(&body);
             }
+        }
+
+        // ── each file's kinds and points (rule 33 of the points design) ───────
+
+        /// The page of a pack of Breaking Bad whose files are `files`, one for each episode: a path,
+        /// the quality its names gave, and what DMM read of its picture, `None` for a file it has
+        /// not read. The points are DMM's own as `set` leaves them.
+        async fn scored_pack(
+            files: &[(
+                &str,
+                crate::release::QualitySummary,
+                Option<crate::probe::Video>,
+            )],
+            set: impl FnOnce(&mut crate::points::Points),
+        ) -> String {
+            use crate::languages::fixtures::{in_english, mkv};
+            let r = rig().await;
+            set_languages(&r, true);
+            let mut config = (*r.app.config.get()).clone();
+            set(&mut config.acquisition.prefs.points);
+            r.app.config.set(config);
+            let records = (1..)
+                .zip(files)
+                .map(|(e, (path, quality, _))| FileRecord {
+                    quality: Some(quality.clone()),
+                    ..episode_file(path, GB, 1396, &[(1, e)])
+                })
+                .collect();
+            let titles = vec![in_english(show(1396, "Breaking Bad", "2008"))];
+            hold(&r.store, PACK, added_directly(titles, records), None).await;
+            for (path, _, video) in files {
+                let Some(video) = *video else { continue };
+                let read = crate::probe::Probed {
+                    tracks: mkv(&["eng"], &["eng"]),
+                    video,
+                };
+                r.store
+                    .put_reading(PACK.into(), path.to_string(), GB, read, 1)
+                    .await
+                    .unwrap();
+            }
+            copy_page_of(&r, PACK_ID).await
+        }
+
+        /// What the page says of the kinds and the points of the file `path`.
+        fn kinds_of(body: &str, path: &str) -> Option<String> {
+            let start = body.find(&format!(">{path}<")).expect("the file");
+            let block = &body[start..start + body[start..].find("</li>").expect("its end")];
+            let said = block.split(r#"<p class="kinds">"#).nth(1)?;
+            said.split("</p>").next().map(str::to_string)
+        }
+
+        fn bluray() -> crate::release::QualitySummary {
+            crate::release::QualitySummary {
+                cached: true,
+                resolution: 1080,
+                source_tier: 6_000,
+                codec: Some(crate::points::Codec::H264),
+                ..Default::default()
+            }
+        }
+
+        /// Rules 15 and 33: under a file's languages the page says the four kinds it counts as, its
+        /// codec and picture from the file itself, and their sum, as DMM weighs the file: one named
+        /// 720p in a 1080p pack is 720p. A kind nothing states says so.
+        #[tokio::test]
+        async fn a_file_shows_its_kinds_and_points() {
+            use crate::points::{Codec, Picture};
+            use crate::probe::Video;
+            let video = |codec, picture| {
+                Some(Video {
+                    codec: Some(codec),
+                    picture,
+                    width: 1920,
+                    height: 1080,
+                })
+            };
+            let untagged = crate::release::QualitySummary {
+                source_tier: 0,
+                codec: None,
+                ..bluray()
+            };
+            let body = scored_pack(
+                &[
+                    (
+                        "Pack/One.S01E01.mkv",
+                        bluray(),
+                        video(Codec::Hevc, Some(Picture::DolbyVisionWithHdr10)),
+                    ),
+                    (
+                        "Pack/Two.S01E02.720p.mkv",
+                        bluray(),
+                        video(Codec::Av1, Some(Picture::Hlg)),
+                    ),
+                    (
+                        "Pack/Three.S01E03.mkv",
+                        untagged,
+                        video(Codec::Another, None),
+                    ),
+                    (
+                        "Pack/Four.S01E04.mkv",
+                        bluray(),
+                        video(Codec::Another, Some(Picture::Sdr)),
+                    ),
+                ],
+                |points| {
+                    points.hlg.points = -900;
+                    points.another.points = -1_139;
+                },
+            )
+            .await;
+            for (path, said) in [
+                (
+                    "Pack/One.S01E01.mkv",
+                    "1080p, BluRay, HEVC, Dolby Vision with an HDR10 picture: 1,155 points.",
+                ),
+                (
+                    "Pack/Two.S01E02.720p.mkv",
+                    "720p, BluRay, AV1, HLG: \u{2212}120 points.",
+                ),
+                (
+                    "Pack/Three.S01E03.mkv",
+                    "1080p, source not stated, another codec, picture not stated: \u{2212}949 points.",
+                ),
+                (
+                    "Pack/Four.S01E04.mkv",
+                    "1080p, BluRay, another codec, SDR: 1 point.",
+                ),
+            ] {
+                assert_eq!(kinds_of(&body, path).as_deref(), Some(said), "{path}");
+            }
+            let block = file_block(&body, "Pack/One.S01E01.mkv");
+            assert!(
+                block.find("Sound: English") < block.find("1080p, BluRay"),
+                "{block}"
+            );
+        }
+
+        /// Rule 33: a file whose kinds nothing but its names gave says so: one DMM has not read for
+        /// its picture yet, one in a container it cannot read, and one that states neither.
+        #[tokio::test]
+        async fn a_file_not_read_yet_says_its_name_is_all() {
+            use crate::points::Codec;
+            use crate::probe::Video;
+            let states_its_codec = Video {
+                codec: Some(Codec::H264),
+                ..Default::default()
+            };
+            let body = scored_pack(
+                &[
+                    ("Pack/One.S01E01.mkv", bluray(), None),
+                    ("Pack/Two.S01E02.avi", bluray(), None),
+                    ("Pack/Three.S01E03.mkv", bluray(), Some(Video::default())),
+                    ("Pack/Four.S01E04.mkv", bluray(), Some(states_its_codec)),
+                ],
+                |_| {},
+            )
+            .await;
+            const SAID: &str = "1080p, BluRay, H.264, SDR (not stated): 1,140 points.";
+            for path in [
+                "Pack/One.S01E01.mkv",
+                "Pack/Two.S01E02.avi",
+                "Pack/Three.S01E03.mkv",
+            ] {
+                let by_name = format!("{SAID} By its name only.");
+                assert_eq!(kinds_of(&body, path), Some(by_name), "{path}");
+            }
+            assert_eq!(
+                kinds_of(&body, "Pack/Four.S01E04.mkv").as_deref(),
+                Some(SAID)
+            );
+        }
+
+        /// Rule 33: a file of a kind marked "Never" says so, and keeps the points its kinds have.
+        #[tokio::test]
+        async fn a_ruled_out_file_says_so() {
+            use crate::points::{Codec, Picture};
+            use crate::probe::Video;
+            let only = Video {
+                codec: Some(Codec::Hevc),
+                picture: Some(Picture::DolbyVisionOnly),
+                ..Default::default()
+            };
+            let by_its_name = crate::release::QualitySummary {
+                picture: Some(Picture::DolbyVisionOnly),
+                ..bluray()
+            };
+            let web = crate::release::QualitySummary {
+                source_tier: 3_000,
+                ..by_its_name
+            };
+            let body = scored_pack(
+                &[
+                    ("Pack/One.S01E01.mkv", bluray(), Some(only)),
+                    ("Pack/Two.S01E02.mkv", web, None),
+                    ("Pack/Three.S01E03.mkv", bluray(), None),
+                ],
+                |points| points.dolby_vision_only.never = true,
+            )
+            .await;
+            for (path, said) in [
+                (
+                    "Pack/One.S01E01.mkv",
+                    "1080p, BluRay, HEVC, Dolby Vision only: 1,155 points. You ruled out this kind.",
+                ),
+                (
+                    "Pack/Two.S01E02.mkv",
+                    "1080p, WEB, H.264, Dolby Vision only: 1,110 points. By its name only. You ruled out this kind.",
+                ),
+                (
+                    "Pack/Three.S01E03.mkv",
+                    "1080p, BluRay, H.264, SDR (not stated): 1,140 points. By its name only.",
+                ),
+            ] {
+                assert_eq!(kinds_of(&body, path).as_deref(), Some(said), "{path}");
+            }
+        }
+
+        /// A file shown beside a title is no copy, one with no quality on record has not been judged
+        /// by its name yet, and while the readings cannot be read nobody can say what a file counts
+        /// as: none of them says any kind.
+        #[tokio::test]
+        async fn a_file_dmm_does_not_weigh_says_no_kinds() {
+            let r = rig().await;
+            pack_held(&r.store).await;
+            set_languages(&r, true);
+            let body = copy_page_of(&r, PACK_ID).await;
+            for path in [MAKING_OF.to_string(), pack_file(4)] {
+                assert_eq!(kinds_of(&body, &path), None, "{path}");
+            }
+            r.store.make_json_table_unreadable("file_languages");
+            let body = copy_page_of(&r, PACK_ID).await;
+            assert!(!body.contains(r#"class="kinds""#), "{body}");
         }
 
         const WRONG_SOUND_ONLY: &str = "Its sound is not in the language set.";

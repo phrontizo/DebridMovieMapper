@@ -16,11 +16,12 @@ A hash the search gives twice is listed once, as its first result.
 `readings` is what DMM read of the releases' files, and a release it read before counts by its file (`languages::as_read`).
 
 The answer is a `ReleaseList`.
-`ranked` holds the releases `release::rank` keeps, in its order (rule 4).
-`filtered` holds the ones a hard filter dropped, in the order the search gave them; each `Line` there carries its `HardFilter` in `parts` in place of its points.
+`ranked` holds the releases `release::rank` keeps, in its order (rule 4), which is the order `acquire` fetches in (`the_order_of_the_list_is_the_order_dmm_fetches_in`).
+`filtered` holds the ones a hard filter dropped, in the order the search gave them; each `Line` there carries its `HardFilter` in `filter`, which is `None` on a ranked one.
 Nothing is left out for the blacklist, a correction or a turned-away row: those are marks.
 
-A `Line` holds the parsed release (`ReleaseInfo`, with its name, which is empty for a result that names neither its release nor its file, so a page must give such a line words of its own), what it holds (`release::holds_of`), the TMDB season it holds only part of (`release::part_of`), the points of its four kinds (`Points::parts`), whether the search result shows a release of several films (`release::search_result_shows_a_set`), and `settings_alone`, whether only the resolution cap or a ruled-out kind drops it (`release::dropped_by_settings_alone`).
+A `Line` holds the parsed release (`ReleaseInfo`, with its name, which is empty for a result that names neither its release nor its file, so a page must give such a line words of its own), what it holds (`release::holds_of`), the TMDB season it holds only part of (`release::part_of`), the points of its four kinds (`Points::parts`), which a dropped one has too, whether the search result shows a release of several films (`release::search_result_shows_a_set`), and `settings_alone`, whether only the resolution cap or a ruled-out kind drops it (`release::dropped_by_settings_alone`).
+For "How it scored" it also says the first of its kinds that is "Never" (`ruled_out`), whether its kinds come from its file (`from_the_file`, the answer of `languages::as_read`), and the two reasons `release::comes_last` knows for putting it after every other release as ready: `another_language` and `too_small`.
 
 ## The marks
 

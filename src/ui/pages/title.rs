@@ -12,7 +12,6 @@ use crate::app_state::AppState;
 use crate::config::Config;
 use crate::correcting::{self, Refused, Subject};
 use crate::keeping::{self, TitleKey};
-use crate::points;
 use crate::release::QualitySummary;
 use crate::scraper::MediaKind;
 use crate::store::ListSnapshot;
@@ -1182,20 +1181,20 @@ fn arrival(
     }
 }
 
-/// One line per copy of `title` the library holds, the best first as dedup ranks them, or `None`
-/// when it holds none. Each copy is a counting torrent of `records` that holds the title
-/// (`TorrentRecord::copy_of`), and a show copy holds the episodes its record supplies, as the
-/// episode monitor counts them (`tasks::group_owned`). `unfinished` says by a copy's hash whether
-/// the last listing showed its torrent not complete, and `in_details` whether its torrent is among
-/// the stored details: a copy whose torrent has left the account ([`CopyStanding::Gone`]) is not
-/// one the library holds, as its card counts it. `progress` gives a copy's download progress by
-/// its hash, and `name_of` names a title as its card does. Each line comes with its copy's hash,
-/// which only an admin's page turns into the address of the copy's page, and the episodes it
-/// supplies, and is given in its parts ([`copy_parts`]).
+/// One line per copy of `title` the library holds, in `order`, the copy the library plays or the
+/// best one first, or `None` when it holds none. Each copy is a counting torrent of `records` that
+/// holds the title (`TorrentRecord::copy_of`), and a show copy holds the episodes its record
+/// supplies, as the episode monitor counts them (`tasks::group_owned`). `unfinished` says by a
+/// copy's hash whether the last listing showed its torrent not complete, and `in_details` whether
+/// its torrent is among the stored details: a copy whose torrent has left the account
+/// ([`CopyStanding::Gone`]) is not one the library holds, as its card counts it. `progress` gives a
+/// copy's download progress by its hash, and `name_of` names a title as its card does. Each line
+/// comes with its copy's hash, which only an admin's page turns into the address of the copy's
+/// page, and the episodes it supplies, and is given in its parts ([`copy_parts`]).
 fn holds_lines(
     records: &[(String, TorrentRecord)],
     title: &TitleKey,
-    prefs: &crate::config::QualityPrefs,
+    order: &crate::selection::CopyOrder,
     unfinished: impl Fn(&str) -> bool,
     in_details: impl Fn(&str) -> bool,
     progress: impl Fn(&str) -> Option<f64>,
@@ -1214,11 +1213,11 @@ fn holds_lines(
         .iter()
         .filter_map(|c| by_hash.get(&c.hash).map(|rec| (c, *rec)))
         .collect();
-    copies.sort_by(|(a, a_rec), (b, b_rec)| {
-        points::rank(b_rec.quality_of(kind, title.1), prefs)
-            .cmp(&points::rank(a_rec.quality_of(kind, title.1), prefs))
-            .then_with(|| a.episodes.iter().min().cmp(&b.episodes.iter().min()))
-            .then_with(|| a.hash.cmp(&b.hash))
+    // A place is worked out from the names of the copy's files, so once for each copy.
+    copies.sort_by_cached_key(|(c, rec)| {
+        let place = order.place(&c.hash, rec, kind, title.1);
+        let first_episode = c.episodes.iter().min().copied();
+        (std::cmp::Reverse(place), first_episode, c.hash.clone())
     });
     Some(
         copies
@@ -1388,7 +1387,7 @@ async fn show(
     let holds = holds_lines(
         &records,
         &title,
-        &ctx.config.acquisition.prefs,
+        library.copy_order(),
         |hash| ctx.app.engine.unfinished().is_unfinished(hash),
         |hash| library.in_details(hash),
         |hash| ctx.app.engine.download_progress(hash),
@@ -2605,6 +2604,70 @@ mod tests {
             ]
         );
         reads_as_a_page_should(&body);
+    }
+
+    /// "What the library holds" lists the copy the library plays first, as the film's card names it,
+    /// and a show's copies as the planners rank them: a season in Russian that is larger and has
+    /// more points comes after one in English.
+    #[tokio::test]
+    async fn the_copies_stand_in_the_order_dmm_ranks_them() {
+        use crate::torrents::fixtures::{added_directly, episode_file, show};
+        use crate::ui::model::test_support::{hold_torrent, two_copies_of_a_film, Case};
+        let never = |r: &Rig| {
+            let mut config = (*r.app.config.get()).clone();
+            config.acquisition.prefs.points.dolby_vision_only.never = true;
+            r.app.config.set(config);
+        };
+        let bluray = "Film · 1080p BluRay · added directly";
+        let web = "Film · 1080p WEB · added directly";
+        for case in Case::ALL {
+            let r = rig(Arc::new(MockScraper::default())).await;
+            never(&r);
+            known(&r.store, MediaType::Movie, 1, "Alpha", Some("tt0000001")).await;
+            two_copies_of_a_film(&r.store, case).await;
+            let (_, body) = r.page("/ui/title/m/1").await;
+            let order = if case.plays_the_bluray() {
+                [bluray, web]
+            } else {
+                [web, bluray]
+            };
+            assert_eq!(items(&body, "holds"), order, "{case:?}");
+        }
+
+        let r = rig(Arc::new(MockScraper::default())).await;
+        known(&r.store, MediaType::Show, 2, "Bravo", Some("tt0000002")).await;
+        for (n, resolution, sound) in [(41, 1080, "rus"), (42, 720, "eng")] {
+            let path = format!("Bravo.S01.{resolution}p/Bravo.S01E01.mkv");
+            let file = crate::torrents::FileRecord {
+                quality: Some(QualitySummary {
+                    cached: true,
+                    resolution,
+                    source_tier: 6_000,
+                    ..Default::default()
+                }),
+                ..episode_file(&path, 1_000 * u64::from(resolution), 2, &[(1, 1)])
+            };
+            let bravo = crate::languages::fixtures::in_english(show(2, "Bravo", "2011"));
+            hold_torrent(
+                &r.store,
+                &hash(n),
+                added_directly(vec![bravo], vec![file.clone()]),
+            )
+            .await;
+            let read = crate::languages::fixtures::mkv(&[sound], &["eng"]).into();
+            r.store
+                .put_reading(hash(n), path, file.bytes, read, 1)
+                .await
+                .unwrap();
+        }
+        let (_, body) = r.page("/ui/title/s/2").await;
+        assert_eq!(
+            items(&body, "holds"),
+            [
+                "1 episode, season 1 · 720p BluRay · added directly",
+                "1 episode, season 1 · 1080p BluRay · added directly",
+            ]
+        );
     }
 
     /// Rule 32 of the re-match design: an admin reaches each copy's page from its line of "What the
@@ -7603,6 +7666,436 @@ mod tests {
             assert_eq!(buttons_of(line), vec!["Pick anyway", "Never fetch this"]);
             assert!(!line.contains(r#"name="over""#), "{line}");
             reads_as_a_page_should(&body);
+        }
+
+        // ── how a release scored (the points design) ──────────────────────────
+
+        /// The sentences under the rows of a line's "How it scored".
+        fn notes_of(line: &str) -> Vec<String> {
+            line.split("</dl>")
+                .nth(1)
+                .and_then(|after| after.split("</details>").next())
+                .unwrap_or_else(|| panic!("no \"How it scored\" in {line}"))
+                .split("<p>")
+                .skip(1)
+                .map(|p| p.split("</p>").next().unwrap().to_string())
+                .collect()
+        }
+
+        /// The sentence beside the button of a line.
+        fn hint_of(line: &str) -> Option<&str> {
+            let hint = line.split(r#"<span class="hint">"#).nth(1)?;
+            hint.split("</span>").next()
+        }
+
+        /// The film's list as Ada sees it, with the points as `set` leaves DMM's own.
+        async fn film_list(
+            results: Vec<RawCandidate>,
+            set: impl FnOnce(&mut crate::points::Points),
+        ) -> (Rig, String, String) {
+            let (r, _, _, token) = setup(results).await;
+            let mut config = (*r.app.config.get()).clone();
+            config.acquisition.prefs.points = Default::default();
+            set(&mut config.acquisition.prefs.points);
+            r.app.config.set(config);
+            listed(&r.store, &r.sam, FILM, EntryOrigin::Ui, 10).await;
+            let body = page_as(&r, &token, "/ui/title/m/1?releases=1").await;
+            reads_as_a_page_should(&body);
+            (r, token, body)
+        }
+
+        /// The line of the release `name` on `body`.
+        fn line_of<'a>(body: &'a str, name: &str) -> &'a str {
+            release_lines(body)
+                .into_iter()
+                .find(|l| name_of(l) == name)
+                .unwrap_or_else(|| panic!("no {name} in {body}"))
+        }
+
+        /// Rule 31 of the points design: "How it scored" lists the four kinds with their points and
+        /// the total, then what DMM asks before the points: whether the release is ready, and why
+        /// it comes after every other as ready, when its name gives only other languages or its
+        /// file is too small to be one (ruling 33 of the points plan).
+        #[tokio::test]
+        async fn the_parts_are_the_four_kinds_and_their_total() {
+            const ANOTHER_LANGUAGE: &str =
+                "Audio in another language: it comes after every other release that is as ready.";
+            const TOO_SMALL: &str =
+                "Smaller than 50 MB: it comes after every other release that is as ready.";
+            let results = vec![
+                result(
+                    91,
+                    "Alpha.2010.1080p.BluRay.DV.HDR10.x265",
+                    "👤 30 💾 12 GB\nRD+",
+                ),
+                result(92, "Alpha.2010.720p.WEB.SDR.x264", "👤 14 💾 3 GB"),
+                result(93, "Alpha.2010.1080p.WEB.SDR.AV1.RUS", "👤 5 💾 4 GB\nRD+"),
+                result(94, "Alpha.2010.1080p.REMUX.HLG.VC-1", "👤 5 💾 20 MB\nRD+"),
+                result(95, "Alpha.2010.1080p.HDTV.SDR.x264.RUS", "👤 5 💾 20 MB"),
+            ];
+            let (_, _, body) = film_list(results, |points| {
+                points.dolby_vision_with_hdr10.points = -1_200;
+            })
+            .await;
+            for (name, parts, notes) in [
+                (
+                    "Alpha.2010.1080p.BluRay.DV.HDR10.x265",
+                    [
+                        "1080p +1,080",
+                        "BluRay +60",
+                        "HEVC +15",
+                        "Dolby Vision with an HDR10 picture −1,200",
+                        "Points −45",
+                    ],
+                    vec!["Ready now"],
+                ),
+                (
+                    "Alpha.2010.720p.WEB.SDR.x264",
+                    ["720p +720", "WEB +30", "H.264 +0", "SDR +0", "Points 750"],
+                    vec![],
+                ),
+                (
+                    "Alpha.2010.1080p.WEB.SDR.AV1.RUS",
+                    [
+                        "1080p +1,080",
+                        "WEB +30",
+                        "AV1 +0",
+                        "SDR +0",
+                        "Points 1,110",
+                    ],
+                    vec!["Ready now", ANOTHER_LANGUAGE],
+                ),
+                (
+                    "Alpha.2010.1080p.REMUX.HLG.VC-1",
+                    [
+                        "1080p +1,080",
+                        "Remux +80",
+                        "Another codec +0",
+                        "HLG +0",
+                        "Points 1,160",
+                    ],
+                    vec!["Ready now", TOO_SMALL],
+                ),
+                (
+                    "Alpha.2010.1080p.HDTV.SDR.x264.RUS",
+                    [
+                        "1080p +1,080",
+                        "HDTV +10",
+                        "H.264 +0",
+                        "SDR +0",
+                        "Points 1,090",
+                    ],
+                    vec![ANOTHER_LANGUAGE, TOO_SMALL],
+                ),
+            ] {
+                let line = line_of(&body, name);
+                assert_eq!(parts_of(line), parts, "{name}");
+                assert_eq!(notes_of(line), notes, "{name}");
+            }
+        }
+
+        /// Rules 6 and 7 of the points design: a kind the name does not give is "not stated". A
+        /// picture nobody states counts as SDR, and says so. Without a source or a resolution the
+        /// codec and the picture count as the lowest of their row, so a picture not stated is no
+        /// SDR then, and a sentence says why HEVC earns less than its points.
+        #[tokio::test]
+        async fn a_kind_the_name_does_not_give_says_so() {
+            let results = vec![
+                result(91, "Alpha.2010.1080p.BluRay", "👤 30 💾 12 GB"),
+                result(92, "Alpha.2010.1080p.x265", "👤 30 💾 12 GB"),
+                result(93, "Alpha.2010.BluRay.x265", "👤 30 💾 12 GB"),
+                result(94, "Alpha.2010", "👤 30 💾 12 GB"),
+            ];
+            let (_, _, body) = film_list(results, |points| points.hlg.points = -7).await;
+            for (name, parts, notes) in [
+                (
+                    "Alpha.2010.1080p.BluRay",
+                    [
+                        "1080p +1,080",
+                        "BluRay +60",
+                        "Codec not stated +0",
+                        "SDR (not stated) +0",
+                        "Points 1,140",
+                    ],
+                    vec![],
+                ),
+                (
+                    "Alpha.2010.1080p.x265",
+                    [
+                        "1080p +1,080",
+                        "Source not stated +10",
+                        "HEVC +0",
+                        "Picture not stated −7",
+                        "Points 1,083",
+                    ],
+                    vec!["Its source is not stated, so its codec and picture get the fewest points any codec or picture has."],
+                ),
+                (
+                    "Alpha.2010.BluRay.x265",
+                    [
+                        "Resolution not stated +480",
+                        "BluRay +60",
+                        "HEVC +0",
+                        "Picture not stated −7",
+                        "Points 533",
+                    ],
+                    vec!["Its resolution is not stated, so its codec and picture get the fewest points any codec or picture has."],
+                ),
+                (
+                    "Alpha.2010",
+                    [
+                        "Resolution not stated +480",
+                        "Source not stated +10",
+                        "Codec not stated +0",
+                        "Picture not stated −7",
+                        "Points 483",
+                    ],
+                    vec!["Its resolution and source are not stated, so its codec and picture get the fewest points any codec or picture has."],
+                ),
+            ] {
+                let line = line_of(&body, name);
+                assert_eq!(parts_of(line), parts, "{name}");
+                assert_eq!(notes_of(line), notes, "{name}");
+            }
+        }
+
+        /// The reading of the file of the release `hash(n)`, named `name`, whose picture is `video`.
+        async fn read_before(store: &Store, n: u64, name: &str, video: crate::probe::Video) {
+            let probed = crate::probe::Probed {
+                tracks: crate::languages::fixtures::mkv(&["eng"], &["eng"]),
+                video,
+            };
+            store
+                .put_reading(hash(n), format!("{name}/{name}.mkv"), 1, probed, 1)
+                .await
+                .unwrap();
+        }
+
+        /// Rules 17 and 31 of the points design: a release DMM read before is scored by its file,
+        /// and says so, whether it can be fetched or its file turned out to be of a kind marked
+        /// "Never". One whose file says nothing of its codec or picture is scored by its name.
+        #[tokio::test]
+        async fn a_release_read_before_says_its_kinds_are_the_files() {
+            use crate::points::{Codec, Picture};
+            use crate::probe::Video;
+            let names = [
+                "Alpha.2010.1080p.WEB.x264",
+                "Alpha.2010.1080p.BluRay.HDR.x265",
+                "Alpha.2010.720p.WEB.x264",
+                "Alpha.2010.720p.HDTV.x264",
+            ];
+            let results = (91..)
+                .zip(names)
+                .map(|(n, name)| result(n, name, "👤 30 💾 12 GB\nRD+"))
+                .collect();
+            let (r, token, _) = film_list(results, |p| p.dolby_vision_only.never = true).await;
+            let video = |codec, picture| Video {
+                codec: Some(codec),
+                picture,
+                width: 1920,
+                height: 1080,
+            };
+            read_before(
+                &r.store,
+                91,
+                names[0],
+                video(Codec::Hevc, Some(Picture::Hdr10)),
+            )
+            .await;
+            read_before(
+                &r.store,
+                92,
+                names[1],
+                video(Codec::Hevc, Some(Picture::DolbyVisionOnly)),
+            )
+            .await;
+            read_before(&r.store, 93, names[2], Video::default()).await;
+            let body = page_as(&r, &token, "/ui/title/m/1?releases=1").await;
+            const FROM_THE_FILE: &str = "From the file itself.";
+            for (name, parts, notes) in [
+                (
+                    names[0],
+                    [
+                        "1080p +1,080",
+                        "WEB +30",
+                        "HEVC +15",
+                        "HDR10 +0",
+                        "Points 1,125",
+                    ],
+                    vec![FROM_THE_FILE, "Ready now"],
+                ),
+                (
+                    names[1],
+                    [
+                        "1080p +1,080",
+                        "BluRay +60",
+                        "HEVC +15",
+                        "Dolby Vision only (never) +0",
+                        "Points 1,155",
+                    ],
+                    vec![FROM_THE_FILE, "Ready now"],
+                ),
+                (
+                    names[2],
+                    [
+                        "720p +720",
+                        "WEB +30",
+                        "H.264 +0",
+                        "SDR (not stated) +0",
+                        "Points 750",
+                    ],
+                    vec!["Ready now"],
+                ),
+                (
+                    names[3],
+                    [
+                        "720p +720",
+                        "HDTV +10",
+                        "H.264 +0",
+                        "SDR (not stated) +0",
+                        "Points 730",
+                    ],
+                    vec!["Ready now"],
+                ),
+            ] {
+                let line = line_of(&body, name);
+                assert_eq!(parts_of(line), parts, "{name}");
+                assert_eq!(notes_of(line), notes, "{name}");
+            }
+            assert_eq!(
+                marks_of(line_of(&body, names[1])),
+                ["Never fetched: Dolby Vision only"]
+            );
+        }
+
+        /// Rules 31 and 32 of the points design: a release of a ruled-out kind comes last and
+        /// greyed, says the kind among its marks and in "How it scored", and offers "Pick anyway"
+        /// beside what DMM does with the copy later (ruling 69 of the points plan). One above the
+        /// limit too names both; the sentence of one that is only above it is as before.
+        #[tokio::test]
+        async fn a_ruled_out_release_says_which_kind_and_can_be_picked_anyway() {
+            let results = vec![
+                result(91, "Alpha.2010.1080p.WEB.DV.x265", "👤 50 💾 9 GB\nRD+"),
+                result(92, "Alpha.2010.2160p.WEB.DV.x265", "👤 50 💾 9 GB\nRD+"),
+                result(93, "Alpha.2010.2160p.WEB.HDR.x265", "👤 50 💾 9 GB\nRD+"),
+                result(94, "Alpha.2010.720p.WEB.x264", "👤 50 💾 9 GB\nRD+"),
+                result(95, "Alpha.2010.720p.WEB.DV.x265", "👤 0 💾 9 GB"),
+                result(96, "Alpha.2010.1080p.HDCAM.DV.x265", "👤 5 💾 9 GB"),
+            ];
+            let (_, _, body) = film_list(results, |p| p.dolby_vision_only.never = true).await;
+            const NEVER: &str = "Never fetched: Dolby Vision only";
+            const ABOVE: &str =
+                r#"<p class="filter">2160p, above the 1080p limit set in Settings</p>"#;
+            let anyway = || vec!["Pick anyway".to_string(), "Never fetch this".to_string()];
+
+            let ruled_out = line_of(&body, "Alpha.2010.1080p.WEB.DV.x265");
+            assert!(ruled_out.starts_with(" filtered\">"), "{ruled_out}");
+            assert_eq!(marks_of(ruled_out), [NEVER]);
+            assert!(
+                text(ruled_out).contains("Ready now · Points 1,125"),
+                "{ruled_out}"
+            );
+            assert!(!ruled_out.contains(r#"class="filter""#), "{ruled_out}");
+            assert_eq!(parts_of(ruled_out)[3], "Dolby Vision only (never) +0");
+            assert_eq!(buttons_of(ruled_out), anyway());
+            assert_eq!(
+                hint_of(ruled_out),
+                Some("DMM replaces it when a release of a kind you allow turns up.")
+            );
+
+            let both = line_of(&body, "Alpha.2010.2160p.WEB.DV.x265");
+            assert!(both.contains(ABOVE), "{both}");
+            assert_eq!(marks_of(both), [NEVER]);
+            assert_eq!(buttons_of(both), anyway());
+            assert_eq!(
+                hint_of(both),
+                Some("DMM replaces it when a release within the limit and of a kind you allow turns up.")
+            );
+
+            let above = line_of(&body, "Alpha.2010.2160p.WEB.HDR.x265");
+            assert!(above.contains(ABOVE), "{above}");
+            assert!(marks_of(above).is_empty(), "{above}");
+            assert_eq!(buttons_of(above), anyway());
+            assert_eq!(
+                hint_of(above),
+                Some("DMM replaces it when a release within the limit turns up.")
+            );
+
+            // One nobody shares cannot be fetched at all, and a camera recording is never fetched
+            // whatever its kinds, so neither offers a pick.
+            let dead = line_of(&body, "Alpha.2010.720p.WEB.DV.x265");
+            assert_eq!(marks_of(dead), [NEVER]);
+            assert!(text(dead).contains("Not ready: 0 sources"), "{dead}");
+            let cam = line_of(&body, "Alpha.2010.1080p.HDCAM.DV.x265");
+            assert!(marks_of(cam).is_empty(), "{cam}");
+            for line in [dead, cam] {
+                assert!(buttons_of(line).is_empty(), "{line}");
+            }
+
+            let lines = release_lines(&body);
+            assert_eq!(name_of(lines[0]), "Alpha.2010.720p.WEB.x264");
+            assert!(
+                lines[1..].iter().all(|l| l.starts_with(" filtered")),
+                "{body}"
+            );
+        }
+
+        /// Rules 9 to 11 and 17 of the points design: the list stands in the order DMM fetches in,
+        /// which is `acquire`'s own ranking of the same search under the same settings.
+        #[tokio::test]
+        async fn the_order_of_the_list_is_the_order_dmm_fetches_in() {
+            use crate::points::{Codec, Picture};
+            let results = vec![
+                result(91, "Alpha.2010.1080p.REMUX.x265", "👤 90 💾 30 GB"),
+                result(92, "Alpha.2010.1080p.BluRay.x265", "👤 5 💾 20 MB\nRD+"),
+                result(93, "Alpha.2010.1080p.BluRay.x265.RUS", "👤 5 💾 12 GB\nRD+"),
+                result(94, "Alpha.2010.720p.WEB.x264", "👤 5 💾 2 GB\nRD+"),
+                result(95, "Alpha.2010.1080p.WEB.x264", "👤 5 💾 6 GB\nRD+"),
+                result(96, "Alpha.2010.1080p.WEB.HDR.x264", "👤 5 💾 5 GB\nRD+"),
+                result(97, "Alpha.2010.720p.WEB.SDR.x264", "👤 5 💾 9 GB\nRD+"),
+            ];
+            let (r, token, _) = film_list(results, |points| {
+                // An admin who wants no HDR, and 720p before 1080p.
+                points.hdr10.points = -500;
+                points.p720.points = 2_000;
+            })
+            .await;
+            // Its name promises SDR, and its file is HDR10.
+            let video = crate::probe::Video {
+                codec: Some(Codec::H264),
+                picture: Some(Picture::Hdr10),
+                ..Default::default()
+            };
+            read_before(&r.store, 97, "Alpha.2010.720p.WEB.SDR.x264", video).await;
+            let body = page_as(&r, &token, "/ui/title/m/1?releases=1").await;
+            let shown: Vec<String> = release_lines(&body).into_iter().map(name_of).collect();
+            assert_eq!(
+                shown,
+                [
+                    "Alpha.2010.720p.WEB.x264",
+                    "Alpha.2010.720p.WEB.SDR.x264",
+                    "Alpha.2010.1080p.WEB.x264",
+                    "Alpha.2010.1080p.WEB.HDR.x264",
+                    "Alpha.2010.1080p.BluRay.x265.RUS",
+                    "Alpha.2010.1080p.BluRay.x265",
+                    "Alpha.2010.1080p.REMUX.x265",
+                ]
+            );
+            let config = r.app.config.get();
+            let req = crate::tasks::build_acquire_request(
+                &r.app.tmdb_client,
+                1,
+                MediaKind::Movie,
+                None,
+                None,
+                Some("tt0000001".into()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let fetched = r.app.engine.rank_candidates_under(&config, &req).await;
+            let fetched: Vec<String> = fetched.unwrap().into_iter().map(|c| c.name).collect();
+            assert_eq!(shown, fetched);
         }
 
         /// Rule 17: a camera recording above the cap, and a release above it that is not ready and
