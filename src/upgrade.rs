@@ -261,6 +261,33 @@ pub async fn run_upgrade_once(app: &AppState) {
     .await
 }
 
+/// Why the upgrade pass leaves a title alone for what the lists say of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LeftAlone {
+    /// The title is on no list and leaving, and is removed once its delay is over.
+    Leaving,
+    /// Nobody lists the title, and it is in the library only because it came along inside
+    /// torrents DMM fetched for other titles (rule 27).
+    OnlyCameAlong,
+}
+
+/// Whether the upgrade pass leaves the title `key` alone for the lists, read as `on_a_list` and
+/// `leaving` ([`crate::keeping::listed_and_leaving`]), over the records that hold it. A copy's page
+/// asks it too, so that it promises no replacement the pass will not look for (ruling AD of the
+/// unread-files plan).
+pub(crate) fn left_alone_for_the_lists(
+    on_a_list: &std::collections::HashSet<crate::keeping::TitleKey>,
+    leaving: &std::collections::HashMap<crate::keeping::TitleKey, u64>,
+    records: &[(String, TorrentRecord)],
+    key: &crate::keeping::TitleKey,
+) -> Option<LeftAlone> {
+    if leaving.contains_key(key) {
+        return Some(LeftAlone::Leaving);
+    }
+    (!on_a_list.contains(key) && crate::keeping::only_came_along(records, key))
+        .then_some(LeftAlone::OnlyCameAlong)
+}
+
 /// [`run_upgrade_once`] with its two TMDB lookups injected, so tests drive them offline: the
 /// `details` fetch (used only by the per-title language backfill, [`LanguageBackfill`]) and a
 /// show's aired `(season, episode)` set and whether the lookup was complete (used only by
@@ -431,10 +458,19 @@ where
     for ((mt, tmdb_id), g) in &groups {
         let key = (mt.clone(), *tmdb_id);
         // Left out before the queue, so a leaving title takes no budget slot, and its cursor is
-        // left as it was, so it is visited soon once it is back on a list.
-        if leaving.contains_key(&key) {
-            debug!("upgrade: tmdb {tmdb_id} is on no list and leaving; not upgrading it");
-            continue;
+        // left as it was, so it is visited soon once it is back on a list. Rule 27: a title in the
+        // library only because it came along inside torrents DMM fetched for other titles gets
+        // nothing upgraded while nobody lists it, and is left out the same way.
+        match left_alone_for_the_lists(&on_a_list, &leaving, &records, &key) {
+            Some(LeftAlone::Leaving) => {
+                debug!("upgrade: tmdb {tmdb_id} is on no list and leaving; not upgrading it");
+                continue;
+            }
+            Some(LeftAlone::OnlyCameAlong) => {
+                debug!("upgrade: tmdb {tmdb_id} only came along with other titles and nobody lists it; not upgrading it");
+                continue;
+            }
+            None => {}
         }
         if moving.contains(&key) {
             debug!("upgrade: tmdb {tmdb_id} has a release that a move still waits for; not upgrading it");
@@ -442,13 +478,6 @@ where
         }
         if *mt == MediaType::Show && numbers_waiting.contains(tmdb_id) {
             debug!("upgrade: tmdb {tmdb_id} waits until its new episode numbers are in force; not upgrading it");
-            continue;
-        }
-        // Rule 27: a title in the library only because it came along inside torrents DMM fetched
-        // for other titles gets nothing upgraded while nobody lists it. Left out like a leaving
-        // title, so it is visited once a list holds it.
-        if !on_a_list.contains(&key) && crate::keeping::only_came_along(&records, &key) {
-            debug!("upgrade: tmdb {tmdb_id} only came along with other titles and nobody lists it; not upgrading it");
             continue;
         }
         let kind = MediaKind::from(mt);

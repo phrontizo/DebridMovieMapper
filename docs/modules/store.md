@@ -241,6 +241,7 @@ A table that cannot be read fails `try_all_readings`, and nothing may then be re
 `try_all_keeps` reads the table by hash, then path, and gives `None` for a row that does not decode, whose file still counts as kept (`a_kept_row_that_does_not_decode_still_keeps_its_file`).
 `stop_keeping` deletes such a row, and `end_keep_for` fails on it.
 A table that cannot be read fails `try_all_keeps`, and nothing may then be replaced or deleted for its languages (rule 36).
+`try_languages_of(hash)` reads one release's rows of both tables in one transaction, by prefix, for a copy's page. It gives `None` for a row that does not decode without logging it, and fails when either table cannot be read (`the_languages_of_one_release_are_read_alone`).
 `name_languages_as_listed(hash, info)` names a release's files in both tables as a debrid account's listing names them, matching each by its path, else by its name and size (`torrents::pair_with_listing`).
 It needs no record of the release (`a_move_renames_readings_and_kept_files_by_name_and_size`).
 When rows at two paths name one listed file, the one with the newer `at` stays, at the listed path, and the other is deleted (`the_edges_of_a_renaming`).

@@ -218,6 +218,13 @@ fn turned_away_key(hash: &str, scope: crate::turned_away::Scope) -> String {
     }
 }
 
+/// The readings and the decisions to keep a file of one release, each by path
+/// ([`Store::try_languages_of`]); `None` for a row that does not decode.
+pub type ReleaseLanguages = (
+    HashMap<String, Option<Reading>>,
+    HashMap<String, Option<Keep>>,
+);
+
 /// The key of a `file_languages` or `kept_files` row: `<hash>|<path>`, the hash in lower case. The
 /// path can hold a `|` too, so only the first one ends the hash.
 fn file_key(hash: &str, path: &str) -> String {
@@ -7945,6 +7952,33 @@ impl Store {
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || {
             file_rows::<Keep>(&db, KEPT_FILES_TABLE, "its file counts as kept")
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
+    /// The readings and the decisions to keep a file of the release `hash` alone, each by path, read
+    /// in one transaction, as a copy's page shows them. A row that does not decode is `None` and is
+    /// not logged here: the jobs that read every row log it. A read that fails as a whole fails the
+    /// call.
+    pub async fn try_languages_of(&self, hash: &str) -> Result<ReleaseLanguages, AppError> {
+        fn decoded<T: serde::de::DeserializeOwned>(
+            rows: Vec<(String, Vec<u8>)>,
+        ) -> HashMap<String, Option<T>> {
+            rows.into_iter()
+                .map(|(path, raw)| (path, serde_json::from_slice(&raw).ok()))
+                .collect()
+        }
+        let db = self.db.clone();
+        let hash = hash.to_string();
+        let result = tokio::task::spawn_blocking(move || -> Result<_, AppError> {
+            let txn = db.begin_read().map_err(db_err)?;
+            let readings = txn.open_table(FILE_LANGUAGES_TABLE).map_err(db_err)?;
+            let keeps = txn.open_table(KEPT_FILES_TABLE).map_err(db_err)?;
+            Ok((
+                decoded(rows_of_release(&readings, &hash)?),
+                decoded(rows_of_release(&keeps, &hash)?),
+            ))
         })
         .await;
         Self::flatten_join_app(result)
@@ -18219,6 +18253,53 @@ mod tests {
 
         st.make_json_table_unreadable("file_languages");
         assert!(st.try_all_readings().await.is_err());
+    }
+
+    /// A copy's page reads the readings and keeps of its own release alone, whatever case its hash
+    /// is given in: another release's rows, one whose hash begins with this one's among them, are
+    /// left unread. A row of its own that does not decode is `None`, and a table that cannot be
+    /// read fails the call.
+    #[tokio::test]
+    async fn the_languages_of_one_release_are_read_alone() {
+        let st = Store::in_memory();
+        st.put_reading("AAAA".into(), "E01.mkv".into(), 1, mkv(&["eng"], &[]), 5)
+            .await
+            .unwrap();
+        st.put_raw_row("file_languages", "aaaa|E02.mkv", b"not a reading");
+        st.put_reading("aaaab".into(), "E03.mkv".into(), 1, vec![], 5)
+            .await
+            .unwrap();
+        st.put_raw_row("file_languages", "bbbb|E04.mkv", b"not a reading");
+        let keep = Keep {
+            by: "u1".into(),
+            by_name: "Ada".into(),
+            at: 5,
+            bytes: 1,
+            ended_for: Vec::new(),
+        };
+        st.keep_files("aaaa".into(), vec![("E01.mkv".into(), keep.clone())])
+            .await
+            .unwrap();
+        st.keep_files("bbbb".into(), vec![("E04.mkv".into(), keep.clone())])
+            .await
+            .unwrap();
+
+        let (readings, keeps) = st.try_languages_of("aaaa").await.unwrap();
+        assert_eq!(paths(&readings), ["E01.mkv", "E02.mkv"]);
+        assert_eq!(
+            readings["E01.mkv"].as_ref().unwrap().tracks,
+            mkv(&["eng"], &[])
+        );
+        assert_eq!(readings["E02.mkv"], None);
+        assert_eq!(keeps, HashMap::from([("E01.mkv".to_string(), Some(keep))]));
+        let (readings, _) = st.try_languages_of("AAAA").await.unwrap();
+        assert_eq!(paths(&readings), ["E01.mkv", "E02.mkv"]);
+
+        for table in ["file_languages", "kept_files"] {
+            st.make_json_table_unreadable(table);
+            assert!(st.try_languages_of("aaaa").await.is_err(), "{table}");
+            st.make_json_table_readable(table);
+        }
     }
 
     #[tokio::test]

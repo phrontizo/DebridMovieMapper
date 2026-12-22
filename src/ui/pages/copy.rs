@@ -142,6 +142,9 @@ struct Held {
     hash: String,
     record: TorrentRecord,
     listing: Option<TorrentInfo>,
+    /// The records that hold any title the copy holds, its own among them: what the page judges
+    /// the languages of its files by.
+    relatives: Vec<(String, TorrentRecord)>,
 }
 
 /// The copy whose hash starts with `id`: `None` when no copy's does, or more than one's.
@@ -149,15 +152,22 @@ async fn find(store: &Store, id: &str) -> Result<Option<Held>, crate::error::App
     if !is_copy_id(id) {
         return Ok(None);
     }
-    let mut found = store
-        .try_all_torrents()
-        .await?
-        .into_iter()
+    let records = store.try_all_torrents().await?;
+    let mut found = records
+        .iter()
         .filter(|(hash, _)| hash.to_ascii_lowercase().starts_with(id));
     let (Some((hash, record)), None) = (found.next(), found.next()) else {
         return Ok(None);
     };
-    let hash = hash.to_ascii_lowercase();
+    let (hash, record) = (hash.to_ascii_lowercase(), record.clone());
+    let titles = record.title_keys();
+    let relatives = records
+        .into_iter()
+        .filter(|(other, rec)| {
+            other.eq_ignore_ascii_case(&hash)
+                || rec.title_keys().iter().any(|key| titles.contains(key))
+        })
+        .collect();
     let mut infos: Vec<(String, TorrentInfo)> = store.load_all_infos().await.into_iter().collect();
     infos.sort_by(|a, b| a.0.cmp(&b.0));
     let listing = infos
@@ -168,6 +178,7 @@ async fn find(store: &Store, id: &str) -> Result<Option<Held>, crate::error::App
         hash,
         record,
         listing,
+        relatives,
     }))
 }
 
@@ -464,11 +475,11 @@ fn languages_line(reading: &Reading) -> String {
 }
 
 /// The sentence a copy's page adds under a file of `standing` (rules 39 and 40): what is wrong with
-/// a file with the wrong sound or without the wanted subtitles, and, while the upgrade engine is
-/// on, what DMM does about it; that a file due a read is not checked yet. None for any other, a
-/// kept file's included.
-fn standing_line(standing: Standing, engine_on: bool) -> Option<&'static str> {
-    Some(match (standing, engine_on) {
+/// a file with the wrong sound or without the wanted subtitles, and, when the upgrade pass would
+/// replace it, what DMM does about it; that a file due a read is not checked yet. None for any
+/// other, a kept file's included.
+fn standing_line(standing: Standing, would_be_replaced: bool) -> Option<&'static str> {
+    Some(match (standing, would_be_replaced) {
         (Standing::WrongSound, true) => {
             "Its sound is not in the language set. DMM replaces it when it finds a better release."
         }
@@ -489,27 +500,16 @@ struct FileLanguages {
     judged: Judged,
     /// The copy's readings, by path; `None` for a row that does not decode.
     readings: HashMap<String, Option<Reading>>,
-    engine_on: bool,
+    /// The titles of the copy whose failing files the upgrade pass would replace.
+    replaced: HashSet<(MediaType, u64)>,
 }
 
 impl FileLanguages {
     /// Read what the page says of the languages of `copy`'s files. `None`, logged, when the
-    /// records, the readings or the decisions to keep a file cannot be read: the page then says so
-    /// once, and nothing of any file (rule 11 of the unread-files design).
+    /// readings or the decisions to keep a file cannot be read: the page then says so once, and
+    /// nothing of any file (rule 11 of the unread-files design).
     async fn read(ctx: &Ctx, copy: &Held) -> Option<FileLanguages> {
-        let store = &ctx.app.store;
-        let read = async {
-            let records = store.try_all_torrents().await?;
-            let mut readings = store.try_all_readings().await?;
-            let keeps = store.try_all_keeps().await?;
-            let prefs = &ctx.config.acquisition.prefs;
-            Ok::<_, crate::error::AppError>(FileLanguages {
-                judged: Judged::of(&records, &readings, &keeps, prefs),
-                readings: readings.remove(&copy.hash).unwrap_or_default(),
-                engine_on: ctx.config.upgrade.enabled(),
-            })
-        };
-        match read.await {
+        match Self::read_from(&ctx.app.store, &ctx.config, copy).await {
             Ok(languages) => Some(languages),
             Err(e) => {
                 warn!(
@@ -521,12 +521,71 @@ impl FileLanguages {
         }
     }
 
+    /// [`Self::read`] from `store` under `config`. Only the copy's own readings and keeps are read,
+    /// and its files are judged with the languages of their titles that any record of
+    /// `copy.relatives` has.
+    ///
+    /// A failing file is promised a replacement only while the upgrade engine is on and the pass
+    /// visits its title: not one that is leaving, nor one that only came along, as
+    /// [`crate::upgrade::left_alone_for_the_lists`] says, nor any while the lists cannot be read
+    /// (ruling AD of the unread-files plan). A set DMM could not split is promised its own, since
+    /// its slots are replaced one at a time, and so is a file before setup is finished and in the
+    /// day after a language setting changed, since the replacement only waits.
+    async fn read_from(
+        store: &Store,
+        config: &crate::config::Config,
+        copy: &Held,
+    ) -> Result<FileLanguages, crate::error::AppError> {
+        let (readings, keeps) = store.try_languages_of(&copy.hash).await?;
+        let judged = Judged::of(
+            &copy.relatives,
+            &HashMap::from([(copy.hash.clone(), readings.clone())]),
+            &HashMap::from([(copy.hash.clone(), keeps)]),
+            &config.acquisition.prefs,
+        );
+        let replaced = if !config.upgrade.enabled() {
+            HashSet::new()
+        } else {
+            match store.list_snapshot().await {
+                Ok(lists) => {
+                    let (on_a_list, leaving) = crate::keeping::listed_and_leaving(&lists);
+                    let left_alone = |key: &(MediaType, u64)| {
+                        crate::upgrade::left_alone_for_the_lists(
+                            &on_a_list,
+                            &leaving,
+                            &copy.relatives,
+                            key,
+                        )
+                        .is_some()
+                    };
+                    let titles = copy.record.title_keys().into_iter();
+                    titles.filter(|key| !left_alone(key)).collect()
+                }
+                Err(e) => {
+                    warn!(
+                        "A copy's page could not read the lists, so it promises no replacement \
+                         for {}: {e}",
+                        short_hash(&copy.hash)
+                    );
+                    HashSet::new()
+                }
+            }
+        };
+        Ok(FileLanguages {
+            judged,
+            readings,
+            replaced,
+        })
+    }
+
     /// The lines under `file` of the copy `hash`: what DMM read of its languages, and the sentence
     /// of what it counts as. Neither for a file placed on no film or episode (rule 39). A file
     /// counts as it does for its first slot that a decision to keep it does not hold (ruling D of
     /// the unread-files plan).
     fn lines(&self, hash: &str, file: &FileRecord) -> (Option<String>, Option<&'static str>) {
-        let slots = slots_of(&file.placement);
+        let (Some(title), slots) = (file.placement.title(), slots_of(&file.placement)) else {
+            return (None, None);
+        };
         if slots.is_empty() {
             return (None, None);
         }
@@ -536,9 +595,10 @@ impl FileLanguages {
             .find(|standing| *standing != Standing::Kept)
             .unwrap_or(Standing::Kept);
         let reading = self.readings.get(&file.path).and_then(Option::as_ref);
+        let key = (media_type_of(title.kind), title.tmdb_id);
         (
             reading.map(languages_line),
-            standing_line(standing, self.engine_on),
+            standing_line(standing, self.replaced.contains(&key)),
         )
     }
 }
@@ -1310,8 +1370,12 @@ async fn copy_page(ctx: &Ctx, copy: &Held, form: &Form) -> Response<Body> {
     let bad = format!("{}/bad", copy_path(&copy.hash));
     let whole_mark = marks.whole();
     let languages = FileLanguages::read(ctx, copy).await;
-    let languages_unread =
-        languages.is_none() && files.iter().any(|f| f.placement.title().is_some());
+    // Only a film or episode file DMM reads would have said anything of its languages.
+    let languages_unread = languages.is_none()
+        && files.iter().any(|f| {
+            f.placement.title().is_some()
+                && crate::release::Container::from_name(&f.path).is_verifiable()
+        });
     page(
         StatusCode::OK,
         layout(
@@ -3160,9 +3224,74 @@ mod tests {
         fn a_code_without_a_name_is_shown_in_capitals() {
             use crate::languages::fixtures::reading;
             assert_eq!(
-                languages_line(&reading(&["est", "eng"], &["fil"])),
-                "Sound: EST, English. Subtitles: FIL."
+                languages_line(&reading(&["haw", "eng"], &["qaa"])),
+                "Sound: HAW, English. Subtitles: QAA."
             );
+        }
+
+        /// A language whose code has two three-letter forms, one for libraries and one for
+        /// terminology, has its name under both.
+        #[test]
+        fn both_forms_of_a_code_name_the_language() {
+            use crate::ui::pages::releases::language_name;
+            for (b, t) in [
+                ("alb", "sqi"),
+                ("arm", "hye"),
+                ("baq", "eus"),
+                ("bur", "mya"),
+                ("chi", "zho"),
+                ("cze", "ces"),
+                ("dut", "nld"),
+                ("fre", "fra"),
+                ("geo", "kat"),
+                ("ger", "deu"),
+                ("gre", "ell"),
+                ("ice", "isl"),
+                ("mac", "mkd"),
+                ("may", "msa"),
+                ("per", "fas"),
+                ("rum", "ron"),
+                ("slo", "slk"),
+                ("wel", "cym"),
+            ] {
+                assert!(language_name(b).is_some(), "{b}");
+                assert_eq!(language_name(b), language_name(t), "{b} {t}");
+                assert_eq!(to_iso639_2(t), b, "{t}");
+            }
+        }
+
+        /// The common languages a file's tracks name have their English names, whichever of a
+        /// code's two forms, or its two-letter one, the file writes.
+        #[test]
+        fn common_languages_have_their_names() {
+            use crate::languages::fixtures::reading;
+            for (sound, subtitles, said) in [
+                (
+                    &["ron", "rum", "ro"][..],
+                    &["hrv", "srp", "per", "fas"][..],
+                    "Sound: Romanian. Subtitles: Croatian, Serbian, Persian.",
+                ),
+                (
+                    &["yue", "cmn", "zho"],
+                    &["may", "msa", "ind", "tgl", "fil"],
+                    "Sound: Cantonese, Mandarin, Chinese. Subtitles: Malay, Indonesian, Tagalog, \
+                     Filipino.",
+                ),
+                (
+                    &["est", "lav", "lit", "ice", "isl"],
+                    &["cat", "baq", "eus", "glg", "slo", "slk", "slv", "bul"],
+                    "Sound: Estonian, Latvian, Lithuanian, Icelandic. Subtitles: Catalan, Basque, \
+                     Galician, Slovak, Slovenian, Bulgarian.",
+                ),
+                (
+                    &["ukr", "heb", "tha", "vie"],
+                    &["tam", "tel", "ben"],
+                    "Sound: Ukrainian, Hebrew, Thai, Vietnamese. Subtitles: Tamil, Telugu, \
+                     Bengali.",
+                ),
+            ] {
+                assert_eq!(languages_line(&reading(sound, subtitles)), said);
+            }
         }
 
         /// Rules 39 and 40: a file with the wrong sound, and one without the wanted subtitles, say
@@ -3320,6 +3449,348 @@ mod tests {
                     assert!(!text.contains(said), "{table}: {said}: {text}");
                 }
                 assert_wording(&body);
+            }
+        }
+
+        const WRONG_SOUND_ONLY: &str = "Its sound is not in the language set.";
+        const NO_SUBTITLES_ONLY: &str = "It has no subtitles in the language set.";
+
+        /// The page of `id`, which must be drawn.
+        async fn copy_page_of(r: &Rig, id: &str) -> String {
+            let (status, body) = r.page(&format!("/ui/copy/{id}")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_wording(&body);
+            body
+        }
+
+        /// Whether the pack's failing files are promised a replacement: S01E02 with the wrong sound
+        /// and S01E03 without subtitles. Both say what is wrong either way.
+        fn pack_is_promised(body: &str) -> bool {
+            let (wrong, bare) = (
+                file_block(body, &pack_file(2)),
+                file_block(body, &pack_file(3)),
+            );
+            assert!(wrong.contains(WRONG_SOUND_ONLY), "{wrong}");
+            assert!(bare.contains(NO_SUBTITLES_ONLY), "{bare}");
+            let promised = wrong.contains(WRONG_SOUND) && bare.contains(NO_SUBTITLES);
+            assert_eq!(
+                promised,
+                main_of(body).contains("DMM replaces it"),
+                "{body}"
+            );
+            promised
+        }
+
+        /// Ruling AD: the upgrade pass skips a title that is on no list and leaving, so the page
+        /// promises its failing files nothing; once a list holds it again, it does.
+        #[tokio::test]
+        async fn a_leaving_title_is_promised_no_replacement() {
+            let r = rig().await;
+            pack_held(&r.store).await;
+            set_languages(&r, true);
+            let breaking_bad = (MediaType::Show, 1396);
+            let leaving =
+                crate::keeping::listed_and_leaving(&r.store.list_snapshot().await.unwrap());
+            assert!(!leaving.1.contains_key(&breaking_bad));
+            assert!(pack_is_promised(&copy_page_of(&r, PACK_ID).await));
+
+            r.store
+                .set_leaving_if_unlisted(vec![breaking_bad.clone()], 5)
+                .await
+                .unwrap();
+            let lists = r.store.list_snapshot().await.unwrap();
+            let (on_a_list, leaving) = crate::keeping::listed_and_leaving(&lists);
+            let records = r.store.try_all_torrents().await.unwrap();
+            assert_eq!(
+                crate::upgrade::left_alone_for_the_lists(
+                    &on_a_list,
+                    &leaving,
+                    &records,
+                    &breaking_bad
+                ),
+                Some(crate::upgrade::LeftAlone::Leaving)
+            );
+            assert!(!pack_is_promised(&copy_page_of(&r, PACK_ID).await));
+
+            let entry = new_entry(
+                &r.admin.id,
+                MediaType::Show,
+                1396,
+                EntryOrigin::Ui,
+                10,
+                false,
+            );
+            r.store
+                .apply_list_changes(vec![ListChange::Add(entry)], 10)
+                .await
+                .unwrap();
+            assert!(pack_is_promised(&copy_page_of(&r, PACK_ID).await));
+        }
+
+        /// The hash of a pack DMM fetched for Better Call Saul that holds an episode of Breaking
+        /// Bad too, and the id of its page.
+        const SAUL: &str = "cccccccccccccccc0123456789abcdef01234567";
+        const SAUL_ID: &str = "cccccccccccccccc";
+        const SAUL_FILE: &str = "Saul.And.Bad/Better.Call.Saul.S01E01.mkv";
+        const BAD_FILE: &str = "Saul.And.Bad/Breaking.Bad.S01E01.mkv";
+
+        /// Ruling AD and rule 27: the upgrade pass skips a title nobody lists that only came along
+        /// inside a torrent DMM fetched for another title, so the page promises its failing file
+        /// nothing, while the title the torrent was fetched for is promised its replacement.
+        #[tokio::test]
+        async fn a_title_that_only_came_along_is_promised_no_replacement() {
+            use crate::languages::fixtures::{in_english, mkv};
+            use crate::torrents::fixtures::fetched;
+            let r = rig().await;
+            set_languages(&r, true);
+            let saul = in_english(show(60059, "Better Call Saul", "2015"));
+            let bad = in_english(show(1396, "Breaking Bad", "2008"));
+            let files = vec![
+                episode_file(SAUL_FILE, GB, 60059, &[(1, 1)]),
+                episode_file(BAD_FILE, GB, 1396, &[(1, 1)]),
+            ];
+            hold(
+                &r.store,
+                SAUL,
+                fetched(&saul, vec![saul.clone(), bad], files),
+                None,
+            )
+            .await;
+            for path in [SAUL_FILE, BAD_FILE] {
+                r.store
+                    .put_reading(SAUL.into(), path.into(), GB, mkv(&["rus"], &["eng"]), 1)
+                    .await
+                    .unwrap();
+            }
+            let records = r.store.try_all_torrents().await.unwrap();
+            assert!(crate::keeping::only_came_along(
+                &records,
+                &(MediaType::Show, 1396)
+            ));
+
+            let body = copy_page_of(&r, SAUL_ID).await;
+            let came_along = file_block(&body, BAD_FILE);
+            assert!(came_along.contains(WRONG_SOUND_ONLY), "{came_along}");
+            assert!(!came_along.contains("DMM replaces it"), "{came_along}");
+            let fetched_for = file_block(&body, SAUL_FILE);
+            assert!(fetched_for.contains(WRONG_SOUND), "{fetched_for}");
+
+            let entry = new_entry(
+                &r.admin.id,
+                MediaType::Show,
+                1396,
+                EntryOrigin::Ui,
+                10,
+                false,
+            );
+            r.store
+                .apply_list_changes(vec![ListChange::Add(entry)], 10)
+                .await
+                .unwrap();
+            let body = copy_page_of(&r, SAUL_ID).await;
+            assert!(file_block(&body, BAD_FILE).contains(WRONG_SOUND), "{body}");
+        }
+
+        /// Ruling AD: while the lists cannot be read, DMM cannot know whether the pass skips the
+        /// title, so the page says only what is wrong.
+        #[tokio::test]
+        async fn lists_that_cannot_be_read_promise_nothing() {
+            for table in ["watchlist", "list_left"] {
+                let r = rig().await;
+                pack_held(&r.store).await;
+                set_languages(&r, true);
+                r.store.make_json_table_unreadable(table);
+                assert!(r.store.list_snapshot().await.is_err(), "{table}");
+                assert!(
+                    !pack_is_promised(&copy_page_of(&r, PACK_ID).await),
+                    "{table}"
+                );
+            }
+        }
+
+        /// Ruling AD: a set DMM could not split is replaced one slot at a time (rules 26 and 31),
+        /// so its film file with the wrong sound is promised its replacement.
+        #[tokio::test]
+        async fn a_set_dmm_could_not_split_is_promised_its_replacement() {
+            use crate::languages::fixtures::{in_english, mkv};
+            use crate::torrents::fixtures::unplaced;
+            const SET: &str = "dddddddddddddddd0123456789abcdef01234567";
+            const FILM: &str = "Heat.Set/Heat.1995.mkv";
+            let r = rig().await;
+            set_languages(&r, true);
+            let record = added_directly(
+                vec![in_english(film(949, "Heat", "1995"))],
+                vec![
+                    film_file(FILM, 9 * GB, 949),
+                    unplaced("Heat.Set/Untitled.mkv", 9 * GB),
+                ],
+            );
+            assert!(crate::keeping::is_unsplit_set(&record, &[]));
+            hold(&r.store, SET, record, None).await;
+            r.store
+                .put_reading(SET.into(), FILM.into(), GB, mkv(&["rus"], &["eng"]), 1)
+                .await
+                .unwrap();
+            let body = copy_page_of(&r, "dddddddddddddddd").await;
+            assert!(file_block(&body, FILM).contains(WRONG_SOUND), "{body}");
+        }
+
+        /// Ruling AD: in the day after a language setting changed the replacement only waits, so
+        /// the promise stands.
+        #[tokio::test]
+        async fn the_day_after_a_language_change_keeps_the_promise() {
+            let r = rig().await;
+            pack_held(&r.store).await;
+            set_languages(&r, true);
+            r.store
+                .set_ui_setting("languages_changed_at", crate::now_unix_secs().to_string())
+                .await
+                .unwrap();
+            assert!(r.store.languages_changed_at().await.unwrap().is_some());
+            assert!(pack_is_promised(&copy_page_of(&r, PACK_ID).await));
+        }
+
+        /// Ruling AD: before first-start setup is finished the replacement only waits, so what the
+        /// page would say of the copy keeps the promise. No page is drawn then: each leads to setup.
+        #[tokio::test]
+        async fn before_setup_the_promise_stands() {
+            let r = rig().await;
+            pack_held(&r.store).await;
+            set_languages(&r, true);
+            r.store.mark_setup_finished(0).await.unwrap();
+            assert_eq!(r.store.setup_finished_at().await, None);
+            let (status, _) = r.page(&format!("/ui/copy/{PACK_ID}")).await;
+            assert_eq!(status, StatusCode::SEE_OTHER);
+            let copy = find(&r.store, PACK_ID).await.unwrap().unwrap();
+            let languages = FileLanguages::read_from(&r.store, &r.app.config.get(), &copy)
+                .await
+                .unwrap();
+            let record = copy.record.read_files().to_vec();
+            let said = |path: &str| {
+                let file = record.iter().find(|f| f.path == path).unwrap();
+                languages.lines(&copy.hash, file).1
+            };
+            assert_eq!(said(&pack_file(2)), Some(WRONG_SOUND));
+            assert_eq!(said(&pack_file(3)), Some(NO_SUBTITLES));
+        }
+
+        /// Rule 11: a reading row that does not decode is no reading: the file says nothing of its
+        /// languages and is not checked yet, and the page is drawn without the problem line.
+        #[tokio::test]
+        async fn a_reading_that_does_not_decode_is_not_checked_yet() {
+            let r = rig().await;
+            pack_held(&r.store).await;
+            set_languages(&r, true);
+            let key = format!("{PACK}|{}", pack_file(1));
+            r.store
+                .put_raw_row("file_languages", &key, b"not a reading");
+            let body = copy_page_of(&r, PACK_ID).await;
+            let block = file_block(&body, &pack_file(1));
+            assert!(block.contains(NOT_CHECKED), "{block}");
+            assert!(!block.contains("Sound"), "{block}");
+            assert!(!body.contains(r#"<p class="problem">"#), "{body}");
+        }
+
+        /// Rule 39: a file whose tracks could not be parsed says that DMM could not read its
+        /// languages, as a line of its own.
+        #[tokio::test]
+        async fn a_file_whose_tracks_could_not_be_read_says_so() {
+            let r = rig().await;
+            pack_held(&r.store).await;
+            set_languages(&r, true);
+            r.store
+                .put_reading(PACK.into(), pack_file(4), GB, Vec::new(), 1)
+                .await
+                .unwrap();
+            let body = copy_page_of(&r, PACK_ID).await;
+            assert!(
+                body.contains(r#"<p class="languages">DMM could not read its languages.</p>"#),
+                "{body}"
+            );
+            assert!(
+                !file_block(&body, &pack_file(4)).contains(NOT_CHECKED),
+                "{body}"
+            );
+        }
+
+        /// The hash of a copy of Heat in a container DMM does not read, and the id of its page.
+        const AVI: &str = "eeeeeeeeeeeeeeee0123456789abcdef01234567";
+        const AVI_ID: &str = "eeeeeeeeeeeeeeee";
+        const AVI_FILM: &str = "Heat.1995/Heat.1995.avi";
+
+        /// Rules 11 and 39: DMM reads no AVI, so such a film file says nothing of its languages,
+        /// and a copy with no film or episode file DMM reads draws no problem line while the
+        /// readings cannot be read; one MKV beside the film changes neither.
+        #[tokio::test]
+        async fn a_file_dmm_does_not_read_says_nothing() {
+            use crate::languages::fixtures::in_english;
+            let r = rig().await;
+            set_languages(&r, true);
+            let record = added_directly(
+                vec![in_english(film(949, "Heat", "1995"))],
+                vec![
+                    film_file(AVI_FILM, 9 * GB, 949),
+                    beside("Heat.1995/Heat.Trailer.mkv", GB / 10, MediaKind::Movie, 949),
+                ],
+            );
+            hold(&r.store, AVI, record, None).await;
+            let body = copy_page_of(&r, AVI_ID).await;
+            let block = file_block(&body, AVI_FILM);
+            for said in ["Sound", NOT_CHECKED, "language set"] {
+                assert!(!block.contains(said), "{said}: {block}");
+            }
+            for table in ["file_languages", "kept_files"] {
+                r.store.make_json_table_unreadable(table);
+                let body = copy_page_of(&r, AVI_ID).await;
+                assert!(!body.contains(r#"<p class="problem">"#), "{table}: {body}");
+                r.store.make_json_table_readable(table);
+            }
+        }
+
+        /// Ruling D: a file of two episodes counts as it does for its first slot a decision to keep
+        /// it does not hold. Kept for both, it says nothing more; with the keep ended for either
+        /// episode, it says its sound is wrong.
+        #[tokio::test]
+        async fn a_file_of_two_episodes_counts_for_its_first_slot_not_kept() {
+            use crate::languages::fixtures::{in_english, mkv};
+            use crate::languages::Keep;
+            const DOUBLE: &str = "Breaking.Bad.S01.1080p/Breaking.Bad.S01E05E06.1080p.mkv";
+            let r = rig().await;
+            set_languages(&r, true);
+            let record = added_directly(
+                vec![in_english(show(1396, "Breaking Bad", "2008"))],
+                vec![episode_file(DOUBLE, GB, 1396, &[(1, 5), (1, 6)])],
+            );
+            hold(&r.store, PACK, record, None).await;
+            r.store
+                .put_reading(PACK.into(), DOUBLE.into(), GB, mkv(&["rus"], &["eng"]), 1)
+                .await
+                .unwrap();
+            for (ended, said) in [
+                (None, None),
+                (Some(5), Some(WRONG_SOUND)),
+                (Some(6), Some(WRONG_SOUND)),
+            ] {
+                let keep = Keep {
+                    by: r.admin.id.clone(),
+                    by_name: "Ada".into(),
+                    at: 1,
+                    bytes: GB,
+                    ended_for: ended
+                        .map(|e| vec![episode_slot(1396, 1, e)])
+                        .unwrap_or_default(),
+                };
+                r.store
+                    .keep_files(PACK.into(), vec![(DOUBLE.into(), keep)])
+                    .await
+                    .unwrap();
+                let body = copy_page_of(&r, PACK_ID).await;
+                let block = file_block(&body, DOUBLE);
+                assert!(block.contains("Sound: Russian."), "{ended:?}: {block}");
+                match said {
+                    Some(said) => assert!(block.contains(said), "{ended:?}: {block}"),
+                    None => assert!(!block.contains("language set"), "{ended:?}: {block}"),
+                }
             }
         }
     }
