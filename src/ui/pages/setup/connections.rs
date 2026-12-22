@@ -2243,6 +2243,7 @@ mod tests {
                 ..Default::default()
             });
         }
+        crate::languages::fixtures::read_every_file(&store).await;
         // A user lists film 10, which the library lacks.
         crate::tasks::test_support::list(
             &store,

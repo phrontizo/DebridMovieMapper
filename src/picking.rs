@@ -1085,6 +1085,7 @@ mod job_tests {
         Arc::new(CannedProber(Ok(vec![Track {
             kind: TrackKind::Audio,
             language: Some(language.into()),
+            assumed: false,
         }])))
     }
 
@@ -1375,14 +1376,15 @@ mod job_tests {
         .await;
         let mut woken = app.pick_nudge.subscribe();
         woken.borrow_and_update();
+        let pick = film_pick();
         assert_eq!(
-            request(&app, film_pick()).await.unwrap(),
+            request(&app, pick.clone()).await.unwrap(),
             Requested::Recorded
         );
         assert!(woken.has_changed().unwrap(), "the job is woken");
         assert!(scraper.asked().is_empty());
         assert!(added.lock().unwrap().is_empty());
-        assert_eq!(requests(&store).await, vec![film_pick()]);
+        assert_eq!(requests(&store).await, vec![pick]);
     }
 
     /// Rule 34: before first-start setup is finished a pick is recorded and waits; the job adds
@@ -2043,6 +2045,7 @@ mod job_tests {
             Ok(vec![Track {
                 kind: TrackKind::Audio,
                 language: Some("eng".into()),
+                assumed: false,
             }])
         }
     }
@@ -2206,6 +2209,7 @@ mod job_tests {
             Ok(vec![Track {
                 kind: TrackKind::Audio,
                 language: Some(self.language.into()),
+                assumed: false,
             }])
         }
     }
@@ -2299,6 +2303,7 @@ mod job_tests {
             Ok(vec![Track {
                 kind: TrackKind::Audio,
                 language: Some("eng".into()),
+                assumed: false,
             }])
         }
     }
@@ -2314,7 +2319,8 @@ mod job_tests {
             .put_owned("hpick".into(), fetched_pick(OwnedStatus::Pending))
             .await
             .unwrap();
-        store.put_pick_request(film_pick()).await.unwrap();
+        let waiting = film_pick();
+        store.put_pick_request(waiting.clone()).await.unwrap();
         let deleted = Arc::new(Mutex::new(Vec::new()));
         let app = app_with(
             scraper(vec![film_release(true)]),
@@ -2327,7 +2333,7 @@ mod job_tests {
             store.clone(),
             Arc::new(FetchingProber {
                 store: store.clone(),
-                waiting: film_pick(),
+                waiting,
             }),
         )
         .await;
@@ -2352,8 +2358,8 @@ mod job_tests {
         assert!(store.get_torrent("hold".into()).await.is_none());
     }
 
-    /// A probe that hears English and, as it runs, arms `switch` so the commit after the next
-    /// fails.
+    /// A probe that hears English and, as it runs, arms `switch` to let two more commits through,
+    /// the reading's and the settled copy's, and fail the next.
     struct ArmingProber {
         switch: crate::store::fail_writes::WriteFailSwitch,
         per_commit: usize,
@@ -2361,10 +2367,11 @@ mod job_tests {
     #[async_trait]
     impl Prober for ArmingProber {
         async fn probe(&self, _url: &str) -> Result<Vec<Track>, ProbeError> {
-            self.switch.arm_after(1, self.per_commit);
+            self.switch.arm_after(2, self.per_commit);
             Ok(vec![Track {
                 kind: TrackKind::Audio,
                 language: Some("eng".into()),
+                assumed: false,
             }])
         }
     }
@@ -2625,6 +2632,7 @@ mod job_tests {
             Ok(vec![Track {
                 kind: TrackKind::Audio,
                 language: Some("eng".into()),
+                assumed: false,
             }])
         }
     }
@@ -3590,6 +3598,7 @@ mod job_tests {
             Ok(vec![Track {
                 kind: TrackKind::Audio,
                 language: Some("eng".into()),
+                assumed: false,
             }])
         }
     }

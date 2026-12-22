@@ -1,0 +1,92 @@
+# `language_check.rs`
+
+The reading job: it reads the sound and subtitle tracks of the library's files that nobody has read, and stores them.
+It adds, deletes and replaces nothing.
+The rule numbers are those of the design `docs/superpowers/specs/2026-12-21-checking-unread-files-design.md`, and what the tracks mean is `languages.md`.
+
+A fetch reads the one file it checks, so without this job nobody knows the languages of a torrent added by hand, or of the other files of a fetched pack.
+
+## Which files are due
+
+`due_files` is pure and gives the files to read, in the order to read them.
+A file is due when all of these hold:
+
+- `languages::files_to_read` names it (rule 1): it is an MKV or MP4 placed as a film or on an episode, in a `Verified` record that counts, and its torrent was added by hand or holds more than one such copy (`a_mirrored_mkv_is_due_and_a_fetched_single_is_not`, `every_file_of_a_fetched_pack_but_the_one_checked_is_due`).
+- It has no reading (`Store::try_all_readings`).
+  A reading that does not decode counts as none, so its file is read again, that of a fetched single too, and the new reading replaces the row (rule 11, `a_reading_that_does_not_decode_is_read_again_once`).
+- Its title is not leaving, and its release's corrections row, if it has one, decodes (rule 3).
+- Its torrent is one the library can serve (`tasks::serving_torrents`): listed as finished and not hidden by the instant repair.
+- The torrent's file list has it at the path in the record (`a_file_the_listing_does_not_serve_is_not_due`).
+- It is not waiting out a day after three tries (below).
+
+A file that a correction places on a title becomes due the same way (rule 2, `a_file_a_correction_places_becomes_due`).
+
+Files of torrents added by hand come first, then those of fetched ones, and within each the torrent that came to the library last (rule 5).
+A torrent an account move wrote again keeps the time it first came (`TorrentRecord::in_library_since`).
+
+## A run
+
+The scheduler runs `run_once` every `RUN_EVERY` (15 minutes), and nothing wakes it earlier (`scheduler.md`), so a file a correction places is read up to 15 minutes later.
+A run asks the debrid service for at most `FILES_PER_RUN` (30) files, one after another (`a_run_reads_thirty_files_one_after_another`).
+It holds `AppState::run_gate` for reading and ends at the next file while a switch to another debrid account waits (`a_waiting_move_ends_the_run_at_the_next_file`).
+It looks for a waiting switch again between the TMDB lookup of a title and the read of its file, since TMDB can take longer than a switch waits (`a_move_that_comes_while_tmdb_is_asked_ends_the_run_before_the_file`).
+
+It does nothing before first-start setup is finished, or while no provider or no TMDB key is set.
+It also does nothing when the records, the lists, the corrections, the readings or the file lists cannot be read, or on a listing that failed or is suspect (`tasks::listing_is_suspect`), and logs why at warn (`a_run_reads_nothing_while_the_readings_cannot_be_read`).
+It works out what to read from the records first and lists the account only when there is something, so a library that is read costs the debrid service nothing (`nothing_due_asks_the_provider_nothing`).
+A cached file list is used only while the listing still has its torrent id, because a file resolved by an old id gives no address.
+
+`AcquisitionEngine::read_tracks` reads each file (`acquire.md`).
+The probe fetches the bytes itself and not through WebDAV, so a read does not count as playback and holds back no upgrade, dedup or removal (`a_read_does_not_count_as_playback`).
+The run does not wait for an idle library either, since it deletes nothing.
+
+A run that read something logs one line at info, such as `languages: read 30 file(s): 4 with the wrong sound, 2 without the wanted subtitles; 322 still due`.
+The counts come from `languages::judge` under the configuration the run started with.
+Files left unchecked for another reason are in the first number only.
+
+## A file that gives no answer
+
+A file whose address does not resolve, whose read is cut short or whose tracks cannot be stored has been tried and not read.
+It is asked for once in a run and counts as one of the thirty.
+`Tries` counts such tries for each file (rule 6).
+A file with fewer of them is read first, so one bad file does not hold up the rest, and after three a file waits a day between tries.
+The counts are kept in memory, and a restart forgets them.
+
+Three such files in a row end the run, because the service, or the way to it, is out then (`three_files_in_a_row_with_no_answer_end_the_run`).
+A file that was read, or that could not be parsed, starts that count again (`an_answer_between_failures_lets_the_run_go_on_to_its_thirtieth_file`).
+The three count as tries like any other.
+Without that they would come first again in every later run, and three files that never answer would keep the rest of the library unread.
+In a long outage each run moves three files behind those not tried yet, and in a small library a file may then wait up to a day after the service is back.
+
+A 429, from the debrid service for the address or from its CDN for the file, ends the run (`a_busy_service_ends_the_run`, `a_busy_cdn_ends_the_run`).
+The busy answer is no try, and no file waits a day for it.
+It does put the file behind those not asked yet, because a 429 can be about one file, such as a limit on an address somebody is playing, and that file would otherwise come first in every run and end it (`a_file_that_is_always_busy_does_not_keep_the_others_unread`).
+A busy answer costs the file one place in the order, as a try with no answer does, until the file is read (`a_busy_answer_moves_a_file_back_and_counts_for_nothing_else`).
+
+The provider's cached address of a file is dropped only when the CDN refused it with a 403, 404 or 410 (`a_failed_read_is_a_try_and_only_a_refused_address_is_dropped`).
+Players share that cache, and a timeout or a 5xx says nothing against the address.
+
+## A file that cannot be parsed
+
+A file in which the probe finds nothing to parse may have no tracks it can read, but one failed request inside the probe, or an error page sent with a 200, looks the same.
+The run stores nothing for it at first, so the file stays due.
+Once three runs in a row have found that, the third stores a reading with no tracks, and the file is not read again (`a_file_that_cannot_be_parsed_is_stored_with_no_tracks_after_three_runs`).
+
+Such a read is an answer, so it is none of the three tries after which a file waits a day.
+The file keeps the place in the order it would have untried, and is read in each of the next runs whatever its earlier tries were (`a_file_whose_last_read_found_nothing_to_parse_keeps_its_place`).
+A try with no answer in between starts the count of three again, and from then on the file's tries with no answer decide its place and its waits as before (`a_read_with_no_answer_starts_the_count_of_unparsed_reads_again`).
+A busy answer changes neither count, but it moves such a file back like any other.
+When the empty reading cannot be stored, that is a try with no answer (`an_unparsed_file_that_cannot_be_stored_is_a_try_with_no_answer`).
+
+## The languages of the title
+
+Under `AUDIO_LANGUAGE=original` a file is judged by its title's languages, so the run has them before it reads the file (rule 12).
+When the file's record has never had them, it fetches them from TMDB with `upgrade::LanguageBackfill` and stores them in every record that holds the title.
+It does so even when the record has the title's original language, because a fetch also accepts the other languages TMDB lists for it.
+A run asks TMDB once for a title.
+
+While TMDB cannot be reached, the title's files wait for a later run, with no try noted, and the run goes on with the titles whose languages are known.
+A title TMDB refuses, such as an id it does not know, counts as a try of each of its files, so after three runs it is asked about once a day (`a_title_whose_languages_tmdb_cannot_give_waits`).
+Neither counts as one of the thirty.
+
+Under any other sound setting the title's languages play no part, and the run neither fetches nor waits for them.

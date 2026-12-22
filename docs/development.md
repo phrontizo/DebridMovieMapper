@@ -228,6 +228,7 @@ Do not commit, and do not merge, if any test of its gate fails.
   It checks that Torrentio is asked for S05E09 and answers with more than one release, at least one named S05E09.
   It searches through the configured provider's address (`SCRAPER_ADDON_URL`, or Torrentio with the provider's token) when a token is set, else through Torrentio's plain address, and adds nothing to any account.
 - `probe_integration_test` probes a cached *Sintel* file through BOTH providers' CDNs and asserts the probe reaches a verdict without deferring, guarding the 206/200 range-response handling.
+  It also asserts that a sound track was read, so that `languages::judge` can judge the file.
   It runs RD + TorBox, each skips if its token is unset or blank, and it cleans up after itself.
 
 ## Supplementary test files

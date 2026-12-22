@@ -414,6 +414,11 @@ pub struct AcquisitionEngine {
     /// `known_sets`, and not on the title's blacklist: a hash blacklisted for any title counts for
     /// nothing in the account mirror, and the set may well be added by hand for its other films.
     sets_lacking_films: std::sync::Mutex<HashSet<(String, u64)>>,
+    /// The releases an upgrade dropped before its swap because dedup would have deleted them again,
+    /// each by its title and lowercased hash ([`Self::upgrade_was_undone`]). In memory, like
+    /// `known_sets`, and not on the title's blacklist: nothing is wrong with the release, and a
+    /// title with no copy left may take it.
+    undone_upgrades: std::sync::Mutex<HashSet<(crate::keeping::TitleKey, String)>>,
     /// Wakes the reconcile job and the episode monitor (`scheduler::periodic_or_nudged`), which
     /// `AppState::reconcile_nudge` shares ([`Self::reconcile_nudge`]).
     reconcile_nudge: tokio::sync::watch::Sender<u64>,
@@ -603,11 +608,12 @@ pub(crate) fn pick_slot_files(
 
 /// What people said of the releases that `observe` reads as it settles a copy: the corrections of
 /// the copy's files (rule 16 of the re-match design), and the releases an admin turned away (rule
-/// 29 of the releases design).
+/// 29 of the releases design). With them the settings the sound of a file is judged by.
 #[derive(Clone, Copy)]
 struct Said<'a> {
     corrections: &'a [Correction],
     turned_away: &'a crate::turned_away::TurnedAway,
+    prefs: &'a QualityPrefs,
 }
 
 /// `ACQUIRE_DEAD_TIMEOUT_SECS` from `config`.
@@ -914,6 +920,14 @@ pub fn locator_for(info: &TorrentInfo, hash: &str, path: &str) -> FileLocator {
     })
 }
 
+/// The size of the file `info` lists at `path`, 0 when it lists none there.
+fn listed_bytes(info: &TorrentInfo, path: &str) -> u64 {
+    info.files
+        .iter()
+        .find(|f| f.path == path)
+        .map_or(0, |f| f.bytes)
+}
+
 /// The verdict of probing a cached file's tracks against the language requirement.
 /// `pub` so the upgrade/consolidation engine can apply the same probe gate as acquisition.
 pub enum VerifyResult {
@@ -921,6 +935,62 @@ pub enum VerifyResult {
     Accept,
     Reject(&'static str),
     Defer,
+}
+
+/// What a read of a library file's tracks gave ([`AcquisitionEngine::read_tracks`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TrackRead {
+    /// The tracks, now stored as the file's reading.
+    Read(Vec<Track>),
+    /// No track could be parsed from what came back. Nothing is stored for it, since one failed
+    /// request, or an error page sent as a file, looks the same.
+    Unparsed,
+    /// Nothing about the file: its address did not resolve, the read was cut short, or what was
+    /// read could not be stored.
+    NoAnswer,
+    /// The debrid service or its CDN is throttling: the account as a whole, or this file alone.
+    Busy,
+}
+
+/// Whether a failed resolve says the debrid service is throttling (a 429 that outlasted the
+/// client's retries).
+fn says_busy(e: &AppError) -> bool {
+    match e {
+        AppError::RateLimited => true,
+        AppError::Http(e) => crate::provider::is_provider_busy(e),
+        _ => false,
+    }
+}
+
+/// The verdict a check of a file with these `tracks` gives for `langreq`, whether they were read
+/// just now or stored from an earlier read.
+pub(crate) fn verdict_on(tracks: &[Track], langreq: &probe::LangReq) -> VerifyResult {
+    match probe::verify(tracks, langreq) {
+        Verify::Pass => VerifyResult::Pass,
+        Verify::FailAudio => VerifyResult::Reject("BadAudio"),
+        Verify::FailSubtitle => VerifyResult::Reject("BadSubtitle"),
+        Verify::Inconclusive => VerifyResult::Accept,
+    }
+}
+
+/// The languages a file is checked for: those `prefs` want, for the title `req` names.
+pub(crate) fn lang_req(prefs: &QualityPrefs, req: &AcquireRequest) -> probe::LangReq {
+    probe::LangReq {
+        audio: prefs.audio.clone(),
+        subtitle: prefs.subtitle.clone(),
+        original_language: req.original_language.clone(),
+        spoken_languages: req.spoken_languages.clone().unwrap_or_default(),
+    }
+}
+
+/// Whether a check of a file for `req` checks no audio language at all: under
+/// `AUDIO_LANGUAGE=original`, with the title's languages never fetched and no original language
+/// recorded, the wanted set is empty and `probe::verify` skips the audio check, so its `Pass`
+/// proves nothing about the audio.
+pub(crate) fn audio_unchecked(prefs: &QualityPrefs, req: &AcquireRequest) -> bool {
+    prefs.audio == crate::config::AudioReq::Original
+        && req.spoken_languages.is_none()
+        && crate::config::original_audio_languages(req.original_language.as_deref(), &[]).is_empty()
 }
 
 /// Number of consecutive deferred (transient-CDN) probes for a downloaded-but-Pending torrent
@@ -986,6 +1056,7 @@ impl AcquisitionEngine {
             fetching_enabled: std::sync::atomic::AtomicBool::new(true),
             known_sets: std::sync::Mutex::new(HashSet::new()),
             sets_lacking_films: std::sync::Mutex::new(HashSet::new()),
+            undone_upgrades: std::sync::Mutex::new(HashSet::new()),
             reconcile_nudge: tokio::sync::watch::channel(0).0,
             pick_nudge: tokio::sync::watch::channel(0).0,
             #[cfg(test)]
@@ -1038,6 +1109,27 @@ impl AcquisitionEngine {
     fn note_lacks_the_film(&self, hash: &str, tmdb_id: u64) {
         self.sets_lacking()
             .insert((hash.to_ascii_lowercase(), tmdb_id));
+    }
+
+    /// Whether an upgrade of `title` dropped the release `hash` before its swap, because dedup
+    /// would have deleted it again for a copy the swap leaves (ruling V of the unread-files plan).
+    pub(crate) fn upgrade_was_undone(&self, title: &crate::keeping::TitleKey, hash: &str) -> bool {
+        self.undone()
+            .contains(&(title.clone(), hash.to_ascii_lowercase()))
+    }
+
+    /// Note that an upgrade of `title` dropped the release `hash` so
+    /// ([`Self::upgrade_was_undone`]).
+    pub(crate) fn note_undone_upgrade(&self, title: &crate::keeping::TitleKey, hash: &str) {
+        self.undone()
+            .insert((title.clone(), hash.to_ascii_lowercase()));
+    }
+
+    /// The upgrades dropped so, for a moment's read or write.
+    fn undone(&self) -> std::sync::MutexGuard<'_, HashSet<(crate::keeping::TitleKey, String)>> {
+        self.undone_upgrades
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// The sets known to lack a film, for a moment's read or write.
@@ -1863,6 +1955,21 @@ impl AcquisitionEngine {
         // it otherwise for a move's.
         if let Some(info) = &adding.info {
             record.name_files_as_listed(info);
+            // The kept files and the readings are named with them, before the record is written: a
+            // crash between the two leaves them under the names the next add gives. When it fails,
+            // it is done before the record's files are read (`tasks::place_listed`), or by
+            // `observe` for a move's.
+            if let Err(e) = self
+                .store
+                .name_languages_as_listed(hash.to_string(), info.clone())
+                .await
+            {
+                warn!(
+                    "acquire: tmdb {} — the kept files of {} could not be named as the debrid service lists them ({e})",
+                    req.tmdb_id,
+                    short_hash(hash)
+                );
+            }
         }
         // The file a correction places on the film is the one selected (rule 16 of the re-match
         // design). When the corrections cannot be read nothing is selected here; `observe` selects
@@ -2077,13 +2184,18 @@ impl AcquisitionEngine {
         req: &AcquireRequest,
     ) -> VerifyResult {
         let locator = locator_for(info, hash, file_path);
-        self.verify_file(prefs, &locator, req).await
+        let bytes = listed_bytes(info, file_path);
+        self.verify_file(prefs, &locator, bytes, req).await
     }
 
+    /// Read the tracks of the file at `locator`, of `bytes`, and judge them for `req`. The tracks
+    /// are stored whatever the verdict (`Store::put_reading`), so the file is not read again
+    /// (rule 10 of the unread-files design); a store that cannot be written changes no verdict.
     async fn verify_file(
         &self,
         prefs: &QualityPrefs,
         locator: &FileLocator,
+        bytes: u64,
         req: &AcquireRequest,
     ) -> VerifyResult {
         let url = match self.provider.resolve_url(locator).await {
@@ -2098,22 +2210,25 @@ impl AcquisitionEngine {
                 return VerifyResult::Defer;
             }
         };
-        let langreq = probe::LangReq {
-            audio: prefs.audio.clone(),
-            subtitle: prefs.subtitle.clone(),
-            original_language: req.original_language.clone(),
-            spoken_languages: req.spoken_languages.clone().unwrap_or_default(),
-        };
+        let langreq = lang_req(prefs, req);
         match self.prober.probe(&url).await {
-            Ok(tracks) => match probe::verify(&tracks, &langreq) {
-                Verify::Pass => VerifyResult::Pass,
-                Verify::FailAudio => VerifyResult::Reject("BadAudio"),
-                Verify::FailSubtitle => VerifyResult::Reject("BadSubtitle"),
-                Verify::Inconclusive => VerifyResult::Accept,
-            },
+            Ok(tracks) => {
+                let (hash, path) = (locator.hash.clone(), locator.file_path.clone());
+                if let Err(e) = self
+                    .store
+                    .put_reading(hash, path, bytes, tracks.clone(), now_secs())
+                    .await
+                {
+                    warn!(
+                        "verify: tmdb {} hash {}: the languages read from its file could not be stored: {e}",
+                        req.tmdb_id, short_hash(&locator.hash)
+                    );
+                }
+                verdict_on(&tracks, &langreq)
+            }
             Err(ProbeError::Corrupt) => VerifyResult::Reject("Corrupt"),
             Err(ProbeError::Unsupported) | Err(ProbeError::TracksNotFound) => VerifyResult::Accept,
-            Err(ProbeError::Transient) => {
+            Err(ProbeError::Transient | ProbeError::Busy | ProbeError::Refused) => {
                 debug!(
                     "verify: probe transient for tmdb {} hash {} (file_id={}) — fetched url ok but the probe window read failed; defer",
                     req.tmdb_id, short_hash(&locator.hash), locator.file_id
@@ -2125,6 +2240,61 @@ impl AcquisitionEngine {
                 VerifyResult::Defer
             }
         }
+    }
+
+    /// Read the tracks of the library's file at `locator`, of `bytes`, and store them
+    /// ([`Self::store_tracks`]), for the reading job (`language_check`). It judges nothing, resolves
+    /// the file once and probes it once. Nothing is stored for a file that cannot be parsed, which
+    /// is the job's to decide. The address the provider cached is dropped only when the CDN refused
+    /// it: players share it, and a timeout or a 5xx says nothing against it.
+    pub(crate) async fn read_tracks(&self, locator: &FileLocator, bytes: u64) -> TrackRead {
+        let named = short_hash(&locator.hash);
+        let url = match self.provider.resolve_url(locator).await {
+            Ok(url) => url,
+            Err(e) if says_busy(&e) => return TrackRead::Busy,
+            Err(e) => {
+                debug!("languages: a file of {named} did not resolve ({e})");
+                return TrackRead::NoAnswer;
+            }
+        };
+        match self.prober.probe(&url).await {
+            Ok(tracks) => self.store_tracks(locator, bytes, tracks).await,
+            Err(ProbeError::Busy) => TrackRead::Busy,
+            Err(ProbeError::Transient) => TrackRead::NoAnswer,
+            Err(ProbeError::Refused) => {
+                self.provider.invalidate(locator).await;
+                TrackRead::NoAnswer
+            }
+            Err(
+                e @ (ProbeError::Corrupt | ProbeError::Unsupported | ProbeError::TracksNotFound),
+            ) => {
+                debug!("languages: a file of {named} could not be parsed ({e:?})");
+                TrackRead::Unparsed
+            }
+        }
+    }
+
+    /// Store `tracks` as the reading of the library's file at `locator`, of `bytes`: `Read` with
+    /// them, or `NoAnswer` when they cannot be stored, which leaves the file unread.
+    pub(crate) async fn store_tracks(
+        &self,
+        locator: &FileLocator,
+        bytes: u64,
+        tracks: Vec<Track>,
+    ) -> TrackRead {
+        let (hash, path) = (locator.hash.clone(), locator.file_path.clone());
+        let stored = self
+            .store
+            .put_reading(hash, path, bytes, tracks.clone(), now_secs())
+            .await;
+        if let Err(e) = stored {
+            warn!(
+                "languages: the tracks of a file of {} could not be stored ({e})",
+                short_hash(&locator.hash)
+            );
+            return TrackRead::NoAnswer;
+        }
+        TrackRead::Read(tracks)
     }
 
     /// Settle the torrent `observe` checked ([`Store::settle_fetched`]) and write the `selection`
@@ -2141,8 +2311,11 @@ impl AcquisitionEngine {
     /// supplies the episodes they name, and none its name gives (rule 16 of the re-match design).
     /// A copy takes the slot of a film or an episode its release is turned away for (rule 29 of
     /// the releases design) only when the slot is empty or already names it, never one another
-    /// copy holds (ruling 9). An episode's slot held by a copy turned away for that episode goes to
-    /// this copy whatever their quality (rule 25).
+    /// copy holds (ruling 9). A film's slot stays with a file an admin keeps
+    /// ([`Self::keeps_the_film_slot`]). An episode's slot held by a copy turned away for that episode
+    /// goes to this copy whatever their quality (rule 25). Between two copies that are not turned
+    /// away the languages of the two files, judged by the settings `prefs`, come before their
+    /// quality ([`crate::languages::takes_slot`]).
     async fn record_verified(
         &self,
         hash: &str,
@@ -2155,6 +2328,7 @@ impl AcquisitionEngine {
         let Said {
             corrections,
             turned_away,
+            prefs,
         } = said;
         let req = &settling.req;
         // Compute the episode set for a series (this hash's `provides` — the season-pack churn fix);
@@ -2248,8 +2422,8 @@ impl AcquisitionEngine {
             .and_then(|rec| rec.quality_of(req.kind, req.tmdb_id).cloned());
 
         // Write the selection slot(s). For a MOVIE the acquire path is authoritative for the single
-        // title slot (re-acquire repoints to the fresh copy), so write it unless the copy is turned
-        // away for the film and another copy holds the slot. For a SERIES
+        // title slot (re-acquire repoints to the fresh copy), so write it unless another copy holds
+        // the slot and this one is turned away for the film or that one's file is kept. For a SERIES
         // pack, DON'T let a pack take a sibling-episode slot that already serves a different,
         // BETTER release: it would serve a worse file, and the scan loop's selection repoint would
         // move the slot straight back. `provides` (set above) already covers the whole pack
@@ -2286,6 +2460,16 @@ impl AcquisitionEngine {
                     );
                     return true;
                 }
+                // Nor does any copy take the slot from a file an admin keeps for the film (rule 34
+                // of the unread-files design), unless that copy is turned away for it.
+                if let Some(held) = existing.as_ref().filter(|held| {
+                    !held.hash.eq_ignore_ascii_case(hash)
+                        && !turned_away.refuses(&held.hash, MediaKind::Movie, id, &[])
+                }) {
+                    if self.keeps_the_film_slot(&slot, id, held, prefs).await {
+                        return true;
+                    }
+                }
                 let unless = existing
                     .map(|existing| existing.hash)
                     .filter(|held| turned_away.refuses(held, MediaKind::Movie, id, &[]));
@@ -2300,12 +2484,14 @@ impl AcquisitionEngine {
                 .await;
             }
             MediaKind::Series => {
+                // What the languages of the library's files count as, read once a slot needs it.
+                let mut judged: Option<Option<crate::selection::DecidedTables>> = None;
                 for (s, e, path) in &eps {
                     let slot = crate::store::episode_slot(id, *s, *e);
                     let turned_away_for_it =
                         turned_away.refuses(hash, MediaKind::Series, id, &[(*s, *e)]);
                     let existing = self.store.get_selection(slot.clone()).await;
-                    let unless = existing
+                    let mut unless = existing
                         .as_ref()
                         .map(|existing| existing.hash.clone())
                         .filter(|held| {
@@ -2363,17 +2549,43 @@ impl AcquisitionEngine {
                             {
                                 true
                             }
+                            // Before the quality, the languages of the two files: a kept file
+                            // keeps its slot, one with the wrong sound gives it up to any other,
+                            // and this copy takes none with the wrong sound, nor with a file nobody
+                            // has read from a checked one (rules 16, 17 and 34 of the unread-files
+                            // design). While they cannot be told the slot stays.
                             Some(old) => {
-                                let old_quality = crate::selection::episode_slot_quality(
-                                    &old,
-                                    id,
-                                    &existing.file_path,
-                                );
-                                (new_quality.is_some() || old_quality.is_some())
-                                    && crate::selection::takes_slot_from(
-                                        (new_quality.as_ref(), path),
-                                        (old_quality, &existing.file_path),
-                                    )
+                                if judged.is_none() {
+                                    judged = Some(self.judged_for_a_slot(prefs).await);
+                                }
+                                if let Some(Some(tables)) = &judged {
+                                    let standing = |hash: &str, path: &str| {
+                                        tables.judged.standing(hash, path, &slot)
+                                    };
+                                    let by_sound = crate::languages::takes_slot(
+                                        standing(hash, path),
+                                        standing(&existing.hash, &existing.file_path),
+                                    );
+                                    // The mark of a pick with the wrong sound holds nothing.
+                                    if tables.void_picks.contains(&slot) {
+                                        unless = Some(existing.hash.clone());
+                                    }
+                                    by_sound.unwrap_or_else(|| {
+                                        let old = tables.judged.as_judged(&existing.hash, &old);
+                                        let old_quality = crate::selection::episode_slot_quality(
+                                            &old,
+                                            id,
+                                            &existing.file_path,
+                                        );
+                                        (new_quality.is_some() || old_quality.is_some())
+                                            && crate::selection::takes_slot_from(
+                                                (new_quality.as_ref(), path),
+                                                (old_quality, &existing.file_path),
+                                            )
+                                    })
+                                } else {
+                                    false
+                                }
                             }
                         },
                     };
@@ -2392,6 +2604,70 @@ impl AcquisitionEngine {
             }
         }
         true
+    }
+
+    /// Whether the slot `slot` of the film `tmdb_id` stays with `held`, the copy that serves it,
+    /// because an admin keeps that copy's file for the film: the film's copy in its torrent, which
+    /// the library plays whatever file the slot names. It stays too when what is kept cannot be
+    /// read. A copy with no record any more keeps no slot.
+    async fn keeps_the_film_slot(
+        &self,
+        slot: &str,
+        tmdb_id: u64,
+        held: &crate::store::SelectionEntry,
+        prefs: &QualityPrefs,
+    ) -> bool {
+        let Some(rec) = self.store.get_torrent(held.hash.clone()).await else {
+            return false;
+        };
+        let keeps = match self.store.try_all_keeps().await {
+            Ok(keeps) => keeps,
+            Err(e) => {
+                warn!("observe: tmdb {tmdb_id} the files an admin keeps could not be read ({e}); the film's slot stays with another copy");
+                return true;
+            }
+        };
+        let path = rec
+            .film_copy(tmdb_id)
+            .map_or(held.file_path.clone(), |copy| copy.path.clone());
+        let records = [(held.hash.clone(), rec)];
+        let judged = crate::languages::Judged::of(&records, &Default::default(), &keeps, prefs);
+        let kept = judged.standing(&held.hash, &path, slot) == crate::languages::Standing::Kept;
+        if kept {
+            debug!("observe: tmdb {tmdb_id} an admin keeps the file its slot names; the slot stays with it");
+        }
+        kept
+    }
+
+    /// What each file of the library counts as under `prefs`, read now for a slot another copy
+    /// serves. `None`, and no such slot is taken, when it cannot be read or a language setting
+    /// changed less than a day ago (rule 14 of the unread-files design).
+    async fn judged_for_a_slot(
+        &self,
+        prefs: &QualityPrefs,
+    ) -> Option<crate::selection::DecidedTables> {
+        let read = async {
+            let records = self.store.try_all_torrents().await?;
+            let now = now_secs();
+            crate::selection::DecidedTables::read_all_but_open_picks(
+                &self.store,
+                &records,
+                prefs,
+                now,
+            )
+            .await
+        };
+        match read.await {
+            Ok(tables) if tables.settling => {
+                debug!("observe: a language setting changed less than a day ago; no slot moves to the copy just checked");
+                None
+            }
+            Ok(tables) => Some(tables),
+            Err(e) => {
+                warn!("observe: what an admin decided could not be read ({e}); no slot another copy serves moves to the copy just checked");
+                None
+            }
+        }
     }
 
     /// Write `entry` to `slot` as `record_verified` writes the slots of a copy it settled, unless a
@@ -2922,6 +3198,22 @@ impl AcquisitionEngine {
                     }
                 }
             }
+            // The kept files and the readings are named so too, whether the record needed it or
+            // not: the add may have named the record's files and failed at these. Only the kept
+            // files hold the torrent back: settled, it could lose the decision to keep one.
+            if brought_by_a_move {
+                if let Err(e) = self
+                    .store
+                    .name_languages_as_listed(hash.clone(), info.clone())
+                    .await
+                {
+                    warn!(
+                        "observe: hash {}: its kept files could not be named as the new account lists them ({e}); trying again next tick",
+                        short_hash(hash)
+                    );
+                    continue;
+                }
+            }
             // Rules 35 and 36: a film's release whose whole file list, before anything is
             // selected, holds more than one feature-sized video holds several films. The fetch
             // judges a release by the file list the add returns; one it could not judge (its list
@@ -3262,8 +3554,9 @@ impl AcquisitionEngine {
                 }
             }
             let locator = locator_for(&info, hash, &selected_path);
+            let bytes = listed_bytes(&info, &selected_path);
             match self
-                .verify_file(&config.acquisition.prefs, &locator, req)
+                .verify_file(&config.acquisition.prefs, &locator, bytes, req)
                 .await
             {
                 // The tracks couldn't be read, so the release's own name is the only evidence of
@@ -3318,6 +3611,7 @@ impl AcquisitionEngine {
                             Said {
                                 corrections: corrected,
                                 turned_away,
+                                prefs: &config.acquisition.prefs,
                             },
                         )
                         .await
@@ -3861,16 +4155,11 @@ impl AcquisitionEngine {
         release::wrong_audio_language(&named, &prefs)
     }
 
-    /// Whether a probe of a file for `req` checked no audio language at all: under
-    /// `AUDIO_LANGUAGE=original`, with the title's languages never fetched and no original language
-    /// recorded, the wanted set is empty and `probe::verify` skips the audio check, so its `Pass`
-    /// proves nothing about the audio. The upgrade engine asks the same, with the prefs of its own
-    /// pass, before it stages or adopts anything (`upgrade::staging_probe`).
+    /// Whether a probe of a file for `req` checked no audio language at all ([`audio_unchecked`]).
+    /// The upgrade engine asks the same, with the prefs of its own pass, before it stages or adopts
+    /// anything (`upgrade::staging_probe`).
     pub(crate) fn audio_unchecked(&self, prefs: &QualityPrefs, req: &AcquireRequest) -> bool {
-        prefs.audio == crate::config::AudioReq::Original
-            && req.spoken_languages.is_none()
-            && crate::config::original_audio_languages(req.original_language.as_deref(), &[])
-                .is_empty()
+        audio_unchecked(prefs, req)
     }
 
     /// Whether a single-film release of `req`'s film is still untried (rule 35): one the search
@@ -9208,6 +9497,7 @@ mod tests {
             Arc::new(CannedProber(Ok(vec![Track {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("eng".into()),
+                assumed: false,
             }]))),
             st.clone(),
         );
@@ -9287,6 +9577,7 @@ mod tests {
             Arc::new(CannedProber(Ok(vec![Track {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("eng".into()),
+                assumed: false,
             }]))),
             st.clone(),
         );
@@ -9400,6 +9691,7 @@ mod tests {
             Arc::new(CannedProber(Ok(vec![Track {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("eng".into()),
+                assumed: false,
             }]))),
             st.clone(),
         );
@@ -9465,6 +9757,7 @@ mod tests {
                 Arc::new(CannedProber(Ok(vec![Track {
                     kind: crate::probe::TrackKind::Audio,
                     language: Some("eng".into()),
+                    assumed: false,
                 }]))),
                 st.clone(),
             );
@@ -9480,6 +9773,80 @@ mod tests {
                 st.try_live_slot_picks().await.unwrap().len(),
                 usize::from(picked)
             );
+        }
+    }
+
+    /// Rule 34 of the unread-files design: a copy `observe` settles takes no film slot from a file
+    /// an admin keeps, nor from any other copy while what is kept cannot be read. A keep that has
+    /// ended for the film holds nothing, and nor does one on a copy turned away for it, as with a
+    /// pick. An empty slot is taken whatever can be read.
+    #[tokio::test]
+    async fn observe_leaves_a_film_slot_a_kept_file_holds() {
+        use crate::languages::fixtures::keep;
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        let slot = crate::store::movie_slot(27205);
+        for (case, held_by) in [
+            ("not kept", "h1"),
+            ("kept", "hkept"),
+            ("ended", "h1"),
+            ("turned away", "h1"),
+            ("unreadable", "hkept"),
+            ("unreadable, no slot", "h1"),
+        ] {
+            let st = store();
+            st.put_owned(
+                "h1".into(),
+                TitleCopy {
+                    request: req(),
+                    origin: Origin::Fetched,
+                    added_at: now_secs(),
+                    status: OwnedStatus::Pending,
+                    provides: vec![],
+                    quality: None,
+                },
+            )
+            .await
+            .unwrap();
+            let title = film(27205, "Inception", "2010");
+            let held = added_directly(vec![title], vec![film_file("Kept.mkv", 1, 27205)]);
+            st.put_torrent("hkept".into(), held).await.unwrap();
+            if case != "unreadable, no slot" {
+                // The slot names another file than the film's, which the library plays all the same.
+                let entry = crate::store::SelectionEntry {
+                    hash: "hkept".into(),
+                    file_path: "stale.mkv".into(),
+                };
+                st.put_selection(slot.clone(), entry).await.unwrap();
+            }
+            if case != "not kept" {
+                let ended: &[&str] = if case == "ended" { &[&slot] } else { &[] };
+                st.keep_files("hkept".into(), vec![("Kept.mkv".into(), keep(ended))])
+                    .await
+                    .unwrap();
+            }
+            if case == "turned away" {
+                turn_away(&st, "hkept", crate::turned_away::Scope::Everything).await;
+            }
+            if case.starts_with("unreadable") {
+                st.make_json_table_unreadable("kept_files");
+            }
+            let eng = engine(
+                provider_returning("downloaded", "h1"),
+                Arc::new(MockScraper::default()),
+                Arc::new(OkValidator(true)),
+                Arc::new(CannedProber(Ok(vec![Track {
+                    kind: crate::probe::TrackKind::Audio,
+                    language: Some("eng".into()),
+                    assumed: false,
+                }]))),
+                st.clone(),
+            );
+            eng.observe(&[torrent("tid_h1", "h1", "downloaded", 100.0)])
+                .await;
+            let status = st.get_owned("h1".into()).await.unwrap().status;
+            assert_eq!(status, OwnedStatus::Verified, "{case}");
+            let named = st.get_selection(slot.clone()).await.unwrap().hash;
+            assert_eq!(named, held_by, "{case}");
         }
     }
 
@@ -9517,6 +9884,7 @@ mod tests {
             Arc::new(CannedProber(Ok(vec![Track {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("eng".into()),
+                assumed: false,
             }]))),
             st.clone(),
         );
@@ -10790,6 +11158,7 @@ mod tests {
             Arc::new(CannedProber(Ok(vec![Track {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("rus".into()),
+                assumed: false,
             }]))),
             st.clone(),
         );
@@ -10844,6 +11213,7 @@ mod tests {
             Arc::new(CannedProber(Ok(vec![Track {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("eng".into()),
+                assumed: false,
             }]))),
             st.clone(),
         );
@@ -11841,6 +12211,7 @@ mod tests {
             Arc::new(CannedProber(Ok(vec![Track {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("fra".into()),
+                assumed: false,
             }]))),
             st.clone(),
         );
@@ -11887,6 +12258,7 @@ mod tests {
             Arc::new(CannedProber(Ok(vec![Track {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("eng".into()),
+                assumed: false,
             }]))),
             st.clone(),
         );
@@ -11950,6 +12322,207 @@ mod tests {
             rec.quality.expect("quality kept").unverified,
             "an unverifiable Accept must be flagged unverified"
         );
+    }
+
+    /// Rule 10: the check of a fetch stores the tracks it read, whatever its verdict, under the
+    /// file's path and size as the debrid service lists it, so the file is not read a second time.
+    /// A probe that gave no tracks stores nothing.
+    #[tokio::test]
+    async fn a_fetch_check_stores_what_it_read() {
+        use crate::languages::fixtures::mkv;
+        let started = now_secs();
+        for (probed, kept) in [
+            (Ok(mkv(&["eng"], &["eng"])), true),
+            (Ok(mkv(&["rus"], &[])), false),
+            (Err(ProbeError::Transient), true),
+        ] {
+            let st = store();
+            seed_pending_with_quality(&st).await;
+            let eng = engine(
+                provider_returning("downloaded", "h1"),
+                Arc::new(MockScraper::default()),
+                Arc::new(OkValidator(true)),
+                Arc::new(CannedProber(probed.clone())),
+                st.clone(),
+            );
+            eng.observe(&[torrent("tid_h1", "h1", "downloaded", 100.0)])
+                .await;
+            assert_eq!(st.get_owned("h1".into()).await.is_some(), kept);
+
+            let mut readings = st.all_readings().await;
+            let read = readings
+                .remove("h1")
+                .and_then(|mut files| files.remove("Movie.2023.1080p.x265.mkv"));
+            match probed {
+                Ok(tracks) => {
+                    let read = read.expect("what the check read is stored");
+                    assert!(read.at >= started);
+                    assert_eq!((read.bytes, read.tracks), (10, tracks));
+                }
+                Err(_) => assert_eq!(read, None),
+            }
+            assert!(readings.is_empty(), "{readings:?}");
+        }
+    }
+
+    /// A probe that the CDN throttled or refused defers a fetch's check, stores nothing and drops
+    /// the address, as one that was cut short does.
+    #[tokio::test]
+    async fn a_fetch_check_defers_on_a_busy_cdn_and_a_refused_address_as_on_a_cut_read() {
+        for failed in [ProbeError::Transient, ProbeError::Busy, ProbeError::Refused] {
+            let st = store();
+            let info = provider_returning("downloaded", "h1")
+                .get_torrent_info("tid_h1")
+                .await
+                .unwrap();
+            let provider = Arc::new(MockProvider {
+                resolved_url: Some("https://cdn/file".into()),
+                ..Default::default()
+            });
+            let eng = engine(
+                provider.clone(),
+                Arc::new(MockScraper::default()),
+                Arc::new(OkValidator(true)),
+                Arc::new(CannedProber(Err(failed))),
+                st.clone(),
+            );
+            let verdict = eng
+                .probe_file(&prefs(), &info, "h1", "Movie.2023.1080p.x265.mkv", &req())
+                .await;
+            assert!(matches!(verdict, VerifyResult::Defer), "{failed:?}");
+            assert_eq!(
+                provider
+                    .invalidate_calls
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "{failed:?}"
+            );
+            assert!(st.all_readings().await.is_empty(), "{failed:?}");
+        }
+    }
+
+    /// The read of a library file stores the tracks it gave, and nothing when none could be parsed,
+    /// which is an answer of its own (ruling O). A resolve or a CDN that throttles is told apart
+    /// from any other failure. The address is dropped only when the CDN refused it: players share
+    /// it, and nothing else speaks against it.
+    #[tokio::test]
+    async fn reading_a_library_file_stores_it_and_tells_a_busy_service_from_no_answer() {
+        use crate::languages::fixtures::mkv;
+        const PATH: &str = "Movie.2023.1080p.x265.mkv";
+        let tracks = mkv(&["rus"], &[]);
+        for (resolve, probed, want, dropped) in [
+            (None, Ok(tracks.clone()), TrackRead::Read(tracks), 0),
+            (None, Err(ProbeError::Corrupt), TrackRead::Unparsed, 0),
+            (None, Err(ProbeError::Unsupported), TrackRead::Unparsed, 0),
+            (
+                None,
+                Err(ProbeError::TracksNotFound),
+                TrackRead::Unparsed,
+                0,
+            ),
+            (None, Err(ProbeError::Transient), TrackRead::NoAnswer, 0),
+            (None, Err(ProbeError::Refused), TrackRead::NoAnswer, 1),
+            (None, Err(ProbeError::Busy), TrackRead::Busy, 0),
+            (Some(429), Ok(vec![]), TrackRead::Busy, 0),
+            (Some(401), Ok(vec![]), TrackRead::NoAnswer, 0),
+        ] {
+            let st = store();
+            let provider = Arc::new(MockProvider {
+                resolved_url: Some("https://cdn/file".into()),
+                resolve_status: resolve.map(|s| ("t1".to_string(), s)).into_iter().collect(),
+                ..Default::default()
+            });
+            let eng = engine(
+                provider.clone(),
+                Arc::new(MockScraper::default()),
+                Arc::new(OkValidator(true)),
+                Arc::new(CannedProber(probed.clone())),
+                st.clone(),
+            );
+            let locator = FileLocator {
+                hash: "H1".into(),
+                torrent_id: "t1".into(),
+                file_path: PATH.into(),
+                ..Default::default()
+            };
+            let case = format!("{resolve:?} {probed:?}");
+
+            let read = eng.read_tracks(&locator, 10).await;
+
+            assert_eq!(read, want, "{case}");
+            assert_eq!(
+                provider.resolve_calls.lock().unwrap().len(),
+                1,
+                "{case}: asked once"
+            );
+            assert_eq!(
+                provider
+                    .invalidate_calls
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                dropped,
+                "{case}"
+            );
+            let stored = st
+                .all_readings()
+                .await
+                .remove("h1")
+                .and_then(|mut files| files.remove(PATH))
+                .map(|r| (r.bytes, r.tracks));
+            match want {
+                TrackRead::Read(tracks) => assert_eq!(stored, Some((10, tracks)), "{case}"),
+                _ => assert_eq!(stored, None, "{case}"),
+            }
+        }
+        assert!(says_busy(&AppError::RateLimited));
+        assert!(!says_busy(&AppError::Unavailable));
+    }
+
+    /// A file whose tracks could not be stored is still unread, so the job counts the try and waits
+    /// longer after each instead of reading it again at every run.
+    #[tokio::test]
+    async fn a_library_file_read_and_not_stored_gave_no_answer() {
+        let (st, switch) = crate::store::fail_writes::fail_after_arm_store();
+        let per_commit = crate::store::fail_writes::syncs_per_commit(&st, &switch).await;
+        switch.arm_after(0, per_commit);
+        let eng = engine(
+            provider_returning("downloaded", "h1"),
+            Arc::new(MockScraper::default()),
+            Arc::new(OkValidator(true)),
+            Arc::new(CannedProber(Ok(crate::languages::fixtures::mkv(
+                &["eng"],
+                &[],
+            )))),
+            st,
+        );
+        let read = eng.read_tracks(&FileLocator::default(), 10).await;
+        assert_eq!(read, TrackRead::NoAnswer);
+    }
+
+    /// The verdict comes from what was read, stored or not.
+    #[tokio::test]
+    async fn a_reading_that_cannot_be_stored_changes_no_verdict() {
+        use crate::languages::fixtures::mkv;
+        let (st, switch) = crate::store::fail_writes::fail_after_arm_store();
+        let per_commit = crate::store::fail_writes::syncs_per_commit(&st, &switch).await;
+        switch.arm_after(0, per_commit);
+        for (sound, passes) in [("eng", true), ("rus", false)] {
+            let provider = provider_returning("downloaded", "h1");
+            let info = provider.get_torrent_info("tid_h1").await.unwrap();
+            let eng = engine(
+                provider,
+                Arc::new(MockScraper::default()),
+                Arc::new(OkValidator(true)),
+                Arc::new(CannedProber(Ok(mkv(&[sound], &[])))),
+                st.clone(),
+            );
+            let verdict = eng
+                .probe_file(&prefs(), &info, "h1", "Movie.2023.1080p.x265.mkv", &req())
+                .await;
+            assert_eq!(matches!(verdict, VerifyResult::Pass), passes);
+            assert_eq!(matches!(verdict, VerifyResult::Reject("BadAudio")), !passes);
+        }
+        switch.disarm();
+        assert!(switch.reopen().all_readings().await.is_empty());
     }
 
     /// Run one `observe` tick over a downloaded torrent `hd` named `torrent_name`, whose one file
@@ -12082,6 +12655,7 @@ mod tests {
             Arc::new(CannedProber(Ok(vec![Track {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("eng".into()),
+                assumed: false,
             }]))),
             st.clone(),
         );
@@ -13491,6 +14065,87 @@ mod tests {
         );
     }
 
+    /// Rule 36: a moved torrent whose record names its files as the new account lists them, but
+    /// whose kept file is still stored under its old path, as when the first write went in and the
+    /// second did not, is not settled before the kept file is renamed: settled, it would lose the
+    /// decision to keep the file.
+    #[tokio::test]
+    async fn a_moved_torrent_waits_until_its_kept_file_is_named_as_listed() {
+        let (st, switch) = crate::store::fail_writes::fail_after_arm_store();
+        crate::tasks::test_support::list(
+            &st,
+            "alex",
+            crate::vfs::MediaType::Movie,
+            165,
+            crate::watchlist::EntryOrigin::Ui,
+            1,
+        )
+        .await;
+        let moved = TorrentRecord {
+            origin: Origin::AddedDirectly,
+            fetched_for: None,
+            ..placed_set_for_part_two(OwnedStatus::Pending, None)
+        };
+        st.put_torrent("hset".into(), moved).await.unwrap();
+        let kept = crate::languages::Keep {
+            by: "a1".into(),
+            by_name: "Alex".into(),
+            at: 1,
+            bytes: 28_000_000_000,
+            ended_for: vec![],
+            slots: Vec::new(),
+        };
+        // As the other debrid service listed the set: under the torrent's own folder.
+        st.keep_files(
+            "hset".into(),
+            vec![(format!("Trilogy{PART_TWO_FILE}"), kept.clone())],
+        )
+        .await
+        .unwrap();
+        waiting_in_a_move(&st, "hset").await;
+        let provider = provider_of_the_set("downloaded");
+        let first_tick = Arc::new(RecordingProber::default());
+        let observed = |st: &Store, prober: Arc<RecordingProber>| {
+            let eng = engine(
+                provider.clone(),
+                Arc::new(MockScraper::default()),
+                Arc::new(OkValidator(true)),
+                prober,
+                st.clone(),
+            );
+            let torrents = provider.torrents.clone();
+            async move { eng.observe(&torrents).await }
+        };
+        let per_commit = crate::store::fail_writes::syncs_per_commit(&st, &switch).await;
+        switch.arm_after(0, per_commit);
+
+        observed(&st, first_tick.clone()).await;
+
+        switch.disarm();
+        assert!(
+            first_tick.urls.lock().unwrap().is_empty(),
+            "nothing is checked in the tick whose renaming failed"
+        );
+        let reopened = switch.reopen();
+        assert_eq!(
+            reopened.get_torrent("hset".into()).await.map(|r| r.status),
+            Some(OwnedStatus::Pending)
+        );
+
+        // Rule 11: readings that cannot be read hold no torrent back.
+        reopened.make_json_table_unreadable("file_languages");
+        observed(&reopened, Arc::default()).await;
+
+        assert_eq!(
+            reopened.get_torrent("hset".into()).await.map(|r| r.status),
+            Some(OwnedStatus::Verified)
+        );
+        assert_eq!(
+            reopened.try_all_keeps().await.unwrap()["hset"],
+            HashMap::from([(PART_TWO_FILE.to_string(), Some(kept))])
+        );
+    }
+
     /// Ruling 25 leaves a fetch in the new account alone: a set fetched there for Part II after a
     /// move, which the move does not wait for, is judged as before. While a single-film release is
     /// untried it is deleted again, not blacklisted, and Part II is fetched again.
@@ -13785,6 +14440,7 @@ mod tests {
         let prober = Arc::new(CannedProber(Ok(vec![Track {
             kind: crate::probe::TrackKind::Audio,
             language: Some("fra".into()),
+            assumed: false,
         }])));
         let (provider, validator) = corrected_copy_checked(
             &st,
@@ -15853,7 +16509,16 @@ mod tests {
         pack_q: Option<crate::release::QualitySummary>,
         checked: bool,
     ) -> Store {
-        let st = store();
+        run_pack_gate_in(store(), single_q, pack_q, checked).await
+    }
+
+    /// [`run_pack_gate_probed`] over the store `st`.
+    async fn run_pack_gate_in(
+        st: Store,
+        single_q: Option<crate::release::QualitySummary>,
+        pack_q: Option<crate::release::QualitySummary>,
+        checked: bool,
+    ) -> Store {
         let base = AcquireRequest {
             imdb_id: "tt1".into(),
             tmdb_id: 27205,
@@ -15940,6 +16605,7 @@ mod tests {
             vec![Track {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("eng".into()),
+                assumed: false,
             }]
         } else {
             vec![]
@@ -15957,6 +16623,91 @@ mod tests {
         ])
         .await;
         st
+    }
+
+    /// Which copy serves S01E01 once the pack settled, with the single at `single` and the pack at
+    /// `pack` pixels, the tracks of their files for the episode read as given, and `ready` run on
+    /// the store before.
+    async fn first_episode_served_by(
+        (single, single_read): (u16, Option<&[&str]>),
+        (pack, pack_read): (u16, Option<&[&str]>),
+        ready: impl AsyncFnOnce(&Store),
+    ) -> String {
+        let q = |resolution: u16| {
+            Some(crate::release::QualitySummary {
+                cached: true,
+                source_tier: 6_000,
+                resolution,
+                score: 1,
+                unverified: false,
+            })
+        };
+        let st = store();
+        let read = [
+            ("hsingle", "E01.single.mkv", single_read),
+            ("hpack", "Show.S01E01.mkv", pack_read),
+        ];
+        for (hash, path, sound) in read {
+            let Some(sound) = sound else { continue };
+            let tracks = crate::languages::fixtures::mkv(sound, &["eng"]);
+            st.put_reading(hash.into(), path.into(), 1, tracks, 1)
+                .await
+                .unwrap();
+        }
+        ready(&st).await;
+        let st = run_pack_gate_in(st, q(single), q(pack), true).await;
+        let slot = |e| st.get_selection(crate::store::episode_slot(27205, 1, e));
+        assert_eq!(
+            slot(2).await.unwrap().hash,
+            "hpack",
+            "an empty slot is taken"
+        );
+        slot(1).await.unwrap().hash
+    }
+
+    /// Rule 17 in `observe`'s gate, before the quality: a holder with the wrong sound gives its slot
+    /// to a worse file, and an unread file takes none from a checked holder.
+    #[tokio::test]
+    async fn observe_pack_slot_gate_asks_the_sound_before_the_quality() {
+        let (eng, rus): (Option<&[&str]>, Option<&[&str]>) = (Some(&["eng"]), Some(&["rus"]));
+        for (single, pack, served_by) in [
+            ((1080, rus), (720, eng), "hpack"),
+            ((1080, rus), (720, None), "hpack"),
+            ((1080, rus), (1080, rus), "hsingle"),
+            ((720, eng), (1080, None), "hsingle"),
+            ((720, eng), (1080, eng), "hpack"),
+            ((720, eng), (1080, rus), "hsingle"),
+            ((720, None), (1080, None), "hpack"),
+        ] {
+            let served = first_episode_served_by(single, pack, async |_| {}).await;
+            assert_eq!(served, served_by, "{single:?} and {pack:?}");
+        }
+    }
+
+    /// The gate leaves the slot of a kept file, moves none in the day after a language setting
+    /// changed, and none while what an admin keeps cannot be read.
+    #[tokio::test]
+    async fn observe_pack_slot_gate_leaves_a_kept_file_and_waits_out_a_changed_setting() {
+        let (eng, rus): (Option<&[&str]>, Option<&[&str]>) = (Some(&["eng"]), Some(&["rus"]));
+        let keep = async |st: &Store| {
+            let keep = crate::languages::fixtures::keep(&[]);
+            st.keep_files("hsingle".into(), vec![("E01.single.mkv".into(), keep)])
+                .await
+                .unwrap();
+        };
+        let served = first_episode_served_by((720, rus), (1080, eng), keep).await;
+        assert_eq!(served, "hsingle");
+        for (ago, served_by) in [(6 * 3600, "hsingle"), (2 * 86_400, "hpack")] {
+            let changed = async |st: &Store| {
+                let at = (now_secs() - ago).to_string();
+                st.set_ui_setting("languages_changed_at", at).await.unwrap();
+            };
+            let served = first_episode_served_by((720, rus), (1080, eng), changed).await;
+            assert_eq!(served, served_by, "{ago}");
+        }
+        let unreadable = async |st: &Store| st.make_json_table_unreadable("kept_files");
+        let served = first_episode_served_by((720, rus), (1080, eng), unreadable).await;
+        assert_eq!(served, "hsingle");
     }
 
     /// The gate ranks like the scan loop's selection repoint (quality first, the score only within
@@ -16122,6 +16873,7 @@ mod tests {
             Ok(vec![Track {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("eng".into()),
+                assumed: false,
             }])
         }
     }
@@ -16182,6 +16934,11 @@ mod tests {
         )
         .await
         .unwrap();
+        // The pack's file for the single's episode was read, so quality decides the slot.
+        let tracks = crate::languages::fixtures::mkv(&["eng"], &["eng"]);
+        st.put_reading("hpack".into(), "Show.S01E01.mkv".into(), 1, tracks, 1)
+            .await
+            .unwrap();
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
             torrent_info: Some(TI {
                 id: "tid_hpack".into(),
@@ -16320,6 +17077,7 @@ mod tests {
             Arc::new(CannedProber(Ok(vec![Track {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("eng".into()),
+                assumed: false,
             }]))),
             st.clone(),
         );

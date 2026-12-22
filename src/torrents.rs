@@ -84,6 +84,26 @@ pub enum Placement {
     },
 }
 
+impl Placement {
+    /// The title the file is a copy of; `None` for a copy of nothing, as a placement on no episode
+    /// is too.
+    pub fn title(&self) -> Option<TitleRef> {
+        match self {
+            Placement::Film { tmdb_id } => Some(TitleRef {
+                kind: MediaKind::Movie,
+                tmdb_id: *tmdb_id,
+            }),
+            Placement::Episodes { tmdb_id, episodes } => {
+                (!episodes.is_empty()).then_some(TitleRef {
+                    kind: MediaKind::Series,
+                    tmdb_id: *tmdb_id,
+                })
+            }
+            Placement::Nothing { .. } => None,
+        }
+    }
+}
+
 /// One video file of a torrent: a file that can be shown (`vfs::emittable_video_files`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileRecord {
@@ -568,7 +588,7 @@ impl TorrentRecord {
     }
 
     /// Its read files; none while they are unread.
-    fn read_files(&self) -> &[FileRecord] {
+    pub(crate) fn read_files(&self) -> &[FileRecord] {
         match &self.files {
             Files::Read(files) => files,
             Files::Unread { .. } => &[],

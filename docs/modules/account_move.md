@@ -140,6 +140,7 @@ For each waiting release, against what the library holds (rules 32 to 34, `a_run
   Only the episodes of a show whose numbering changed since the switch are placed again (below).
   The same hash holds the same files, but Real-Debrid lists a torrent's files without the torrent's own folder and TorBox with it, while the tree matches a placement to a listed file by its exact path.
   So the record's files are named as the new account lists them (ruling 25, `TorrentRecord::name_files_as_listed`): at the add when it returns the file list, else when `observe` first has it (`a_set_moved_to_the_other_debrid_service_keeps_a_folder_for_each_film`, `a_moved_set_listed_only_after_the_add_is_named_as_listed_by_observe`).
+  The readings and the kept files stored under the hash are named so at the same two moments (`Store::name_languages_as_listed`).
   Each file is matched by its path, else by its name and size, and keeps its placement and quality under the listed path; a file the new listing does not hold is dropped with its placement, as a file no longer listed is.
   Within one service the paths are the same, and nothing is renamed.
   The add selects the files the record holds, so on Real-Debrid the new account holds what the old one did, and `observe` selects the same files when the add's selection did not take.

@@ -33,10 +33,14 @@ Authoritative tables hold what exists nowhere else:
   None of the three expires, and a move to another debrid account keeps them.
   They were added without a schema bump, as `corrections` was.
   A `turned_away` row that does not decode refuses its release for everything.
+- `kept_files` holds the files an admin keeps whatever their languages are, by the release's hash and the file's path.
+  A row outlives the torrent's record, and a move to another debrid account keeps it.
+  It was added without a schema bump, as `corrections` was.
+  A row that does not decode still keeps its file.
 - `users` holds the accounts.
 - `watchlist`, `list_left` and `leaving` hold who lists what, what left each list and when each unlisted title started leaving.
 - `watch_state` holds what each user has watched, which Jellyfin stops reporting once a title leaves the library.
-- `ui_settings` holds the settings record, the setup draft, the designated user, the webhook secret and the `stall_timeout_raised` row, which records the stall timeout's one raise (`docs/modules/settings.md`), and the `meta` table holds the time setup finished.
+- `ui_settings` holds the settings record, the setup draft, the designated user, the webhook secret, the time a language setting last changed (`languages_changed_at`) and the `stall_timeout_raised` row, which records the stall timeout's one raise (`docs/modules/settings.md`), and the `meta` table holds the time setup finished.
   The settings record holds every setting but the six that stay in the environment, so losing it loses them (`docs/modules/settings.md`).
   It is stored as text, not encrypted (rule 29 of the settings design), so `metadata.db` and every copy or backup of it carry the provider token, the TMDB key, the Jellyfin key, the release search address, which can hold the provider token, and the proxy address, which can hold a user name and a password.
   The copy the v9 to v10 step saves carries them too.
@@ -46,6 +50,7 @@ The rest can be rebuilt.
 `episode_plans` holds what the episode monitor last planned to fetch for each listed show, and its next run writes it again.
 `numbering` holds each show's translation between the search's episode numbers and TMDB's, and the reconcile job reads a show with no row again.
 It was added without a schema bump too.
+`file_languages` holds the sound and subtitle languages read from each file, also added without a schema bump; a file with no row, or whose row does not decode, counts as unread.
 `titles` is fetched again from TMDB, except an IMDB id an earlier build's setup imported from a Trakt row: a refresh keeps a stored IMDB id when TMDB returns none (`titles::fetch_record`), the daily prune keeps a record that holds one, and losing the table loses such an id.
 `removed_hashes` keeps a day of removals so the account mirror does not adopt a deleted copy from an older listing.
 `stuck_since` keeps since when each unfinished torrent has been stuck, so a restart does not start the time again; losing it starts every stuck torrent's time again from the next listing.
@@ -53,7 +58,7 @@ It was added without a schema bump, like `staging`: `ensure_schema` creates it o
 `torrent_infos`, `blacklist`, `upgrade_checks` and `staging` are as `docs/architecture.md` describes.
 
 A genuinely corrupt / damaged `metadata.db` (a bad-header `Io(InvalidData)`, a truncated file, redb's `Corrupted`/`RepairAborted`) is **moved aside** to `<db_path>.corrupt` (or `<db_path>.corrupt.<n>` when that name already exists, so an earlier backup is never clobbered) and recreated rather than crashing the service.
-The old file is kept as `<db_path>.corrupt`, but the recreated DB starts without the users, lists, watch state, the torrents' records, corrections, turned-away releases, picks, selections and blacklist, and with setup unfinished (only the `torrent_infos` cache and the `upgrade_checks` cursor regenerate), so this is not lossless.
+The old file is kept as `<db_path>.corrupt`, but the recreated DB starts without the users, lists, watch state, the torrents' records, corrections, turned-away releases, picks, kept files, readings, selections and blacklist, and with setup unfinished (only the `torrent_infos` cache and the `upgrade_checks` cursor regenerate), so this is not lossless.
 Its settings record is seeded from the environment again at that start, and the file moved aside can still hold the old record, with the tokens, keys and addresses listed above.
 A truncated file whose intact header records a longer layout makes redb panic inside `Database::create`; `try_open` catches the panic and treats it as corruption.
 Authoritative tables added in later phases are migrated, never silently dropped (e.g. v7→v8 rewrites owned records in place to flag `quality.unverified` on those a `selection` entry serves from a non-MKV/MP4 file — engine-acquired copies; pre-existing account-mirror copies have no selection entry and are not flagged retroactively).
@@ -115,7 +120,7 @@ A `selection` row that does not decode is left as it is and logged the same way.
 
 ## Stored types and the schema version
 
-The rule below covers the rows stored as JSON records: the torrent's record of `torrents.rs`, those of the record types in `store.rs`, `watchlist.rs`, `users.rs`, `watch_state.rs` and `titles.rs`, the setup draft (`setup.rs`, under a `ui_settings` key), the settings record (`settings.rs`, under another), the state of an account move (`account_move.rs`, under a third), the `torrent_infos` rows, each a `TorrentInfo` (`rd_client.rs`), the `stuck_since` rows, each an `unfinished::StuckSince`, the `corrections` rows, each a list of `corrections::Correction`, the `turned_away` rows, each a `turned_away::TurnedAwayRow`, the `pick_requests` and `slot_picks` rows, each a `picking::PickRequest` or a `picking::SlotPick`, and the `numbering` rows, each a `numbering::NumberingRow`.
+The rule below covers the rows stored as JSON records: the torrent's record of `torrents.rs`, those of the record types in `store.rs`, `watchlist.rs`, `users.rs`, `watch_state.rs` and `titles.rs`, the setup draft (`setup.rs`, under a `ui_settings` key), the settings record (`settings.rs`, under another), the state of an account move (`account_move.rs`, under a third), the `torrent_infos` rows, each a `TorrentInfo` (`rd_client.rs`), the `stuck_since` rows, each an `unfinished::StuckSince`, the `corrections` rows, each a list of `corrections::Correction`, the `turned_away` rows, each a `turned_away::TurnedAwayRow`, the `pick_requests` and `slot_picks` rows, each a `picking::PickRequest` or a `picking::SlotPick`, the `file_languages` and `kept_files` rows, each a `languages::Reading` or a `languages::Keep`, and the `numbering` rows, each a `numbering::NumberingRow`.
 Every field of the settings record has a default and it holds no enum, so a new setting is a new field and needs no version step.
 `leaving`, `removed_hashes`, `upgrade_checks` and `meta` hold integers, and the other `ui_settings` values are plain strings, so it does not reach them.
 A new enum variant, or a new field without `#[serde(default)]`, in a stored type raises the schema version, as the comment above the stored types in `store.rs` says.

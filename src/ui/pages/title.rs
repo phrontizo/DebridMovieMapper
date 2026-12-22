@@ -7104,6 +7104,20 @@ mod tests {
             assert_eq!(scraper.call_count(), 0);
         }
 
+        /// A release's line names a language its flags give, from the names a copy's page uses:
+        /// a release flagged 🇷🇴 says "Audio: Romanian".
+        #[tokio::test]
+        async fn a_line_names_the_language_of_a_release_flagged_ro() {
+            let flagged = result(61, "Alpha.2010.1080p.WEB.x264", "👤 5 💾 4 GB 🇷🇴\nRD+");
+            let (r, _, _, token) = setup(vec![flagged]).await;
+            listed(&r.store, &r.sam, FILM, EntryOrigin::Ui, 10).await;
+            let body = page_as(&r, &token, "/ui/title/m/1?releases=1").await;
+            let lines = release_lines(&body);
+            assert_eq!(lines.len(), 1, "{body}");
+            let line = text(lines[0]);
+            assert!(line.contains("4 GB · Audio: Romanian"), "{line}");
+        }
+
         /// A page that shows the list asks for it again with the other of `releases=1` and
         /// `releases=2`, so its address differs by more than `#releases`: a browser only scrolls
         /// to a fragment of the address it is on, and the press would then search nothing. Both
@@ -8465,6 +8479,75 @@ mod tests {
                 let resp = r.send(&token, "/ui/title/m/1/allow", &form).await;
                 assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{form}");
             }
+        }
+
+        /// Ruling AF of the unread-files plan: "Never fetch this" ends every decision to keep a file
+        /// of the release it turns away, from a film's page and from an episode of a show, and
+        /// leaves another release's alone.
+        #[tokio::test]
+        async fn never_fetch_this_ends_the_keeps_of_the_release() {
+            use crate::torrents::fixtures::{episode_file, fetched, film, film_file, show};
+            let (r, _, _, token) = setup(film_results()).await;
+            let keep = |path: &str| {
+                let keep = crate::languages::Keep {
+                    by: "a1".into(),
+                    by_name: "Ada".into(),
+                    at: 1,
+                    bytes: 1,
+                    ended_for: vec![],
+                    slots: Vec::new(),
+                };
+                (path.to_string(), keep)
+            };
+            let alpha = fetched(
+                &film(1, "Alpha", "2010"),
+                vec![film(1, "Alpha", "2010")],
+                vec![film_file("Alpha.mkv", 8_000_000_000, 1)],
+            );
+            crate::ui::model::test_support::hold_torrent(&r.store, &hash(52), alpha).await;
+            let a_show = show(7, "Seven", "2019");
+            let files = vec![
+                episode_file("S01E01.mkv", 1, 7, &[(1, 1)]),
+                episode_file("S01E02.mkv", 1, 7, &[(1, 2)]),
+            ];
+            let pack = fetched(&a_show, vec![a_show.clone()], files);
+            crate::ui::model::test_support::hold_torrent(&r.store, &hash(53), pack).await;
+            r.store
+                .keep_files(hash(52), vec![keep("Alpha.mkv")])
+                .await
+                .unwrap();
+            r.store
+                .keep_files(hash(53), vec![keep("S01E01.mkv"), keep("S01E02.mkv")])
+                .await
+                .unwrap();
+            r.store
+                .keep_files(hash(54), vec![keep("Other.mkv")])
+                .await
+                .unwrap();
+            let kept = || async {
+                let mut hashes: Vec<String> =
+                    r.store.try_all_keeps().await.unwrap().into_keys().collect();
+                hashes.sort_unstable();
+                hashes
+            };
+
+            let resp = r
+                .send(&token, "/ui/title/m/1/never", &format!("hash={}", hash(52)))
+                .await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+            assert_eq!(kept().await, [hash(53), hash(54)]);
+
+            let form = format!("hash={}&season=1&episode=2", hash(53));
+            let resp = r.send(&token, "/ui/title/s/7/never", &form).await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+            assert_eq!(kept().await, [hash(54)]);
+            assert!(!r
+                .store
+                .try_turned_away()
+                .await
+                .unwrap()
+                .of(&hash(53))
+                .is_empty());
         }
 
         /// Rule 32 and ruling 25: a title that is leaving, that only came along inside a set, or

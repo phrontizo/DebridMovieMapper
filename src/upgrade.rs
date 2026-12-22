@@ -6,13 +6,14 @@
 
 use crate::acquire::TitleCheck;
 use crate::app_state::AppState;
+use crate::languages::Standing;
 use crate::now_unix_secs as now_secs;
 use crate::release::{self, QualitySummary};
 use crate::scraper::MediaKind;
 use crate::short_hash;
 use crate::store::{movie_slot, OwnedStatus};
 use crate::tmdb_client::TitleDetails;
-use crate::torrents::{Files, Origin, TitleCopy, TorrentRecord};
+use crate::torrents::{FileRecord, Files, Origin, Placement, TitleCopy, TorrentRecord};
 use crate::vfs::MediaType;
 use std::future::Future;
 use std::time::Duration;
@@ -29,7 +30,7 @@ use tracing::{debug, info, warn};
 /// another, would fare no better. A switch to another debrid account waiting for the run gate ends
 /// the pass the same way ([`move_waits`]).
 #[derive(Debug)]
-enum UpgradeSkip {
+pub(crate) enum UpgradeSkip {
     Deferred(String),
     NoChange(String),
     Busy(String),
@@ -39,13 +40,18 @@ enum UpgradeSkip {
 /// the provider busy.
 #[derive(Debug)]
 enum SwapSkip {
-    /// A provider listing failed, a copy the swap changes started being read (both roll the staged
-    /// copy back), a selection write failed (the staged copy stays owned, the old one in place), or
-    /// the staged copy's record no longer stands (nothing pruned). Retried on a later tick.
+    /// A provider listing failed, a copy the swap changes started being read, or what the swap is
+    /// judged by could not be read (each rolls the staged copy back), a selection write failed (the
+    /// staged copy stays owned, the old one in place), or the staged copy's record no longer stands
+    /// (nothing pruned). Retried on a later tick.
     Deferred(String),
     /// None of the copies the swap replaces is in the account any more: the staged copy was rolled
     /// back and there is nothing left to upgrade.
     Gone(String),
+    /// Dedup would delete the staged copy again for a copy the swap leaves
+    /// ([`undone_by_dedup`]): it was rolled back and is remembered for the title
+    /// ([`crate::acquire::AcquisitionEngine::note_undone_upgrade`]). The next candidate is tried.
+    Undone(String),
 }
 
 impl From<SwapSkip> for UpgradeSkip {
@@ -54,14 +60,30 @@ impl From<SwapSkip> for UpgradeSkip {
     fn from(skip: SwapSkip) -> Self {
         match skip {
             SwapSkip::Deferred(reason) => UpgradeSkip::Deferred(reason),
-            SwapSkip::Gone(reason) => UpgradeSkip::NoChange(reason),
+            SwapSkip::Gone(reason) | SwapSkip::Undone(reason) => UpgradeSkip::NoChange(reason),
         }
     }
 }
 
+/// How many releases one pass adopts in place of files with the wrong sound or unchecked ones
+/// (rule 29 of the unread-files design). The rest wait for the next pass, so a changed setting or a
+/// library read for the first time is worked off over days.
+const LANGUAGE_SWAPS_PER_PASS: usize = 20;
+
+/// How many releases one pass stages for files with the wrong sound or unchecked ones, adopted or
+/// not (ruling AK of the unread-files plan). A release that fails its check is deleted again, so
+/// [`LANGUAGE_SWAPS_PER_PASS`] alone would leave the adds unbounded: a title tries its ranked
+/// releases until one passes.
+const LANGUAGE_ADDS_PER_PASS: usize = 3 * LANGUAGE_SWAPS_PER_PASS;
+
+/// Why a title with such a file waits for the next pass.
+const ENOUGH_REPLACED: &str =
+    "the pass has replaced, or staged releases for, as many files with the wrong sound or unchecked tracks as it may";
+
 /// One title queued for an upgrade pass ([`run_upgrade_once_with`]): its owned hashes (`hashes`,
 /// sorted), split into those `present` (in the pass's provider listing, or `Pending`) and those
-/// `absent` from it, plus its representative owned record.
+/// `absent` from it, plus its representative owned record, and how the fetch of its languages ended
+/// ([`LanguageBackfill::run`]).
 struct PassTitle {
     tmdb_id: u64,
     media_type: MediaType,
@@ -69,6 +91,7 @@ struct PassTitle {
     present: Vec<String>,
     absent: Vec<String>,
     rec: TitleCopy,
+    languages: Result<(), UpgradeSkip>,
 }
 
 /// One upgrade pass: the shared state, and the configuration the pass read when it started. It
@@ -93,15 +116,34 @@ struct UpgradePass<'a> {
     /// Set when a read of [`decided`] has failed, so the questions about stopgaps
     /// ([`stopgap_tables`]) neither read again nor warn again.
     decided_failed: std::sync::atomic::AtomicBool,
+    /// How many releases the pass has adopted in place of files with the wrong sound or unchecked
+    /// ones ([`LANGUAGE_SWAPS_PER_PASS`]).
+    language_swaps: std::sync::atomic::AtomicUsize,
+    /// How many releases the pass has staged for such files, adopted or not
+    /// ([`LANGUAGE_ADDS_PER_PASS`]).
+    language_adds: std::sync::atomic::AtomicUsize,
+    /// The releases whose check gave no answer in this pass, as [`UNANSWERED`] counts them: once a
+    /// pass ([`note_unanswered`]).
+    unanswered: std::sync::Mutex<std::collections::HashSet<UnansweredKey>>,
+    /// It is the upgrade pass and not a pick's, so a check that gives no answer counts.
+    counts_unanswered: bool,
+    /// The cached file lists were read once in this pass, so [`may_stage`] does not read them again.
+    infos_readable: std::sync::atomic::AtomicBool,
     /// The show being visited, with the translations in force its searches and readings go by
     /// ([`UpgradePass::numberings_of`]).
     show_numberings: std::sync::Mutex<Option<(u64, std::sync::Arc<crate::numbering::Numberings>)>>,
+    /// The show being visited, with the readings the checks of its staged packs go by
+    /// ([`UpgradePass::readings_of`]).
+    show_readings: std::sync::Mutex<Option<(u64, std::sync::Arc<crate::languages::Readings>)>>,
 }
 
 impl<'a> UpgradePass<'a> {
     /// A pass over `app` under the configuration it holds now.
     fn new(app: &'a AppState) -> Self {
-        Self::with_config(app, app.config.get())
+        Self {
+            counts_unanswered: true,
+            ..Self::with_config(app, app.config.get())
+        }
     }
 
     /// A pass over `app` under `config`, the configuration a run of the pick job started with.
@@ -112,7 +154,52 @@ impl<'a> UpgradePass<'a> {
             listing: std::sync::OnceLock::new(),
             decided: tokio::sync::OnceCell::new(),
             decided_failed: std::sync::atomic::AtomicBool::new(false),
+            language_swaps: std::sync::atomic::AtomicUsize::new(0),
+            language_adds: std::sync::atomic::AtomicUsize::new(0),
+            unanswered: std::sync::Mutex::new(std::collections::HashSet::new()),
+            counts_unanswered: false,
+            infos_readable: std::sync::atomic::AtomicBool::new(false),
             show_numberings: std::sync::Mutex::new(None),
+            show_readings: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Whether the pass may still replace files with the wrong sound and unchecked ones: it has
+    /// adopted fewer than [`LANGUAGE_SWAPS_PER_PASS`] releases for them, and staged fewer than
+    /// [`LANGUAGE_ADDS_PER_PASS`].
+    fn language_swaps_left(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.language_swaps.load(Relaxed) < LANGUAGE_SWAPS_PER_PASS
+            && self.language_adds.load(Relaxed) < LANGUAGE_ADDS_PER_PASS
+    }
+
+    /// Count a release about to be staged for a file with the wrong sound or an unchecked one, when
+    /// `for_languages` says it is staged for one ([`LANGUAGE_ADDS_PER_PASS`], ruling AK of the
+    /// unread-files plan). False, and nothing counted, once the pass has staged as many as it may:
+    /// the title then waits for the next pass, as at [`LANGUAGE_SWAPS_PER_PASS`]. Asked right
+    /// after [`may_stage`].
+    fn may_add_for_languages(&self, for_languages: bool) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !for_languages {
+            return true;
+        }
+        // A pass visits one title at a time, so nothing counts between the load and the add.
+        if self.language_adds.load(Relaxed) >= LANGUAGE_ADDS_PER_PASS {
+            return false;
+        }
+        if self.language_adds.fetch_add(1, Relaxed) + 1 == LANGUAGE_ADDS_PER_PASS {
+            info!("upgrade: staged {LANGUAGE_ADDS_PER_PASS} releases for files with the wrong sound or unchecked tracks; the others wait for the next pass");
+        }
+        true
+    }
+
+    /// Count a release adopted in place of such a file. One staged and dropped is not counted.
+    fn count_language_swap(&self) {
+        let before = self
+            .language_swaps
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if before + 1 == LANGUAGE_SWAPS_PER_PASS {
+            info!("upgrade: replaced {LANGUAGE_SWAPS_PER_PASS} files with the wrong sound or unchecked tracks; the others wait for the next pass");
         }
     }
 
@@ -133,6 +220,25 @@ impl<'a> UpgradePass<'a> {
                 numberings
             }
         }
+    }
+
+    /// The readings the checks of staged packs in the visit of the show `show` go by
+    /// ([`check_staged_pack`]): the table is read at the visit's first check and kept until
+    /// another show is visited. A table that cannot be read holds no reading (rule 11 of the
+    /// unread-files design), and each file is then read.
+    async fn readings_of(&self, show: u64) -> std::sync::Arc<crate::languages::Readings> {
+        if let Some((visited, readings)) =
+            &*self.show_readings.lock().unwrap_or_else(|e| e.into_inner())
+        {
+            if *visited == show {
+                return readings.clone();
+            }
+        }
+        let read = self.app.store.try_all_readings().await.unwrap_or_default();
+        let readings = std::sync::Arc::new(read);
+        *self.show_readings.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((show, readings.clone()));
+        readings
     }
 
     /// Start the visit of the show `show`: its numbering is read now, before any search.
@@ -182,11 +288,12 @@ impl std::ops::Deref for UpgradePass<'_> {
 /// For SHOWS, four layered passes: per-singleton-episode upgrade/downgrade, upgrade of episodes
 /// served from a within-ceiling multi-episode pack, over-ceiling season-pack correction, then
 /// full-season consolidation of scattered per-episode torrents into a cached pack.
-/// Each title (movie or show) is one budget unit. Titles holding a copy that needs attention (see
-/// [`needs_attention`]) go first, then the rest, each least-recently-checked first; by default
+/// Each title (movie or show) is one budget unit. Titles go by [`Attention`], those holding a file
+/// with the wrong sound first, each group least-recently-checked first; by default
 /// (`UPGRADE_BUDGET_PER_TICK` unset) every title is visited, and a budget caps the pass as
 /// [`upgrade_batch`] describes. Until first-start setup is finished the pass returns at once, and
-/// so it does while no provider or no TMDB key is set (`Connections::ready_to_run`).
+/// so it does while no provider or no TMDB key is set (`Connections::ready_to_run`) and in the day
+/// after a language setting changed.
 pub async fn run_upgrade_once(app: &AppState) {
     run_upgrade_once_with(
         app,
@@ -197,6 +304,33 @@ pub async fn run_upgrade_once(app: &AppState) {
         },
     )
     .await
+}
+
+/// Why the upgrade pass leaves a title alone for what the lists say of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LeftAlone {
+    /// The title is on no list and leaving, and is removed once its delay is over.
+    Leaving,
+    /// Nobody lists the title, and it is in the library only because it came along inside
+    /// torrents DMM fetched for other titles (rule 27).
+    OnlyCameAlong,
+}
+
+/// Whether the upgrade pass leaves the title `key` alone for the lists, read as `on_a_list` and
+/// `leaving` ([`crate::keeping::listed_and_leaving`]), over the records that hold it. A copy's page
+/// asks it too, so that it promises no replacement the pass will not look for (ruling AD of the
+/// unread-files plan).
+pub(crate) fn left_alone_for_the_lists(
+    on_a_list: &std::collections::HashSet<crate::keeping::TitleKey>,
+    leaving: &std::collections::HashMap<crate::keeping::TitleKey, u64>,
+    records: &[(String, TorrentRecord)],
+    key: &crate::keeping::TitleKey,
+) -> Option<LeftAlone> {
+    if leaving.contains_key(key) {
+        return Some(LeftAlone::Leaving);
+    }
+    (!on_a_list.contains(key) && crate::keeping::only_came_along(records, key))
+        .then_some(LeftAlone::OnlyCameAlong)
 }
 
 /// [`run_upgrade_once`] with its two TMDB lookups injected, so tests drive them offline: the
@@ -272,6 +406,19 @@ where
     {
         debug!("upgrade: start-up grace still running; deferring the pass (cursors unchanged)");
         return;
+    }
+    // In the day after a language setting changed nothing is replaced (rule 14 of the unread-files
+    // design), and a release staged then would only be dropped again before its swap.
+    match app.store.languages_changed_at().await {
+        Ok(changed_at) if crate::languages::settling(changed_at, now_secs()) => {
+            debug!("upgrade: {LANGUAGES_SETTLING}; skipping the pass (cursors unchanged)");
+            return;
+        }
+        Ok(_) => {}
+        Err(e) => {
+            warn!("upgrade: when a language setting last changed could not be read ({e}); skipping the pass (cursors unchanged)");
+            return;
+        }
     }
     // One provider listing for the pass: only owned copies still in the account count as a title's
     // copies. A record outlives its torrent (the user deleted it, or its cache lapsed) until the
@@ -350,17 +497,25 @@ where
             return;
         }
     };
-    // The copies the records give, grouped by title (one per title a torrent holds); titles needing
-    // attention go first, then the least-recently-checked.
+    // The copies the records give, grouped by title (one per title a torrent holds).
     let groups = crate::tasks::group_owned(&crate::torrents::copies(&records));
-    let mut queue = Vec::with_capacity(groups.len());
+    let mut titles = Vec::with_capacity(groups.len());
     for ((mt, tmdb_id), g) in &groups {
         let key = (mt.clone(), *tmdb_id);
         // Left out before the queue, so a leaving title takes no budget slot, and its cursor is
-        // left as it was, so it is visited soon once it is back on a list.
-        if leaving.contains_key(&key) {
-            debug!("upgrade: tmdb {tmdb_id} is on no list and leaving; not upgrading it");
-            continue;
+        // left as it was, so it is visited soon once it is back on a list. Rule 27: a title in the
+        // library only because it came along inside torrents DMM fetched for other titles gets
+        // nothing upgraded while nobody lists it, and is left out the same way.
+        match left_alone_for_the_lists(&on_a_list, &leaving, &records, &key) {
+            Some(LeftAlone::Leaving) => {
+                debug!("upgrade: tmdb {tmdb_id} is on no list and leaving; not upgrading it");
+                continue;
+            }
+            Some(LeftAlone::OnlyCameAlong) => {
+                debug!("upgrade: tmdb {tmdb_id} only came along with other titles and nobody lists it; not upgrading it");
+                continue;
+            }
+            None => {}
         }
         if moving.contains(&key) {
             debug!("upgrade: tmdb {tmdb_id} has a release that a move still waits for; not upgrading it");
@@ -368,13 +523,6 @@ where
         }
         if *mt == MediaType::Show && numbers_waiting.contains(tmdb_id) {
             debug!("upgrade: tmdb {tmdb_id} waits until its new episode numbers are in force; not upgrading it");
-            continue;
-        }
-        // Rule 27: a title in the library only because it came along inside torrents DMM fetched
-        // for other titles gets nothing upgraded while nobody lists it. Left out like a leaving
-        // title, so it is visited once a list holds it.
-        if !on_a_list.contains(&key) && crate::keeping::only_came_along(&records, &key) {
-            debug!("upgrade: tmdb {tmdb_id} only came along with other titles and nobody lists it; not upgrading it");
             continue;
         }
         let kind = MediaKind::from(mt);
@@ -424,37 +572,86 @@ where
                 .ok();
             continue;
         }
-        let last = app.store.get_upgrade_checked(&g.media_type, *tmdb_id).await;
-        // Only a copy still in the account can be replaced, so only those make a title one that
-        // needs attention: a gone copy of unknown quality must not take an attention slot. Each is
-        // the title's own copy in its torrent ([`copy_in`]).
-        let present_copies: Vec<TitleCopy> = present
-            .iter()
-            .filter_map(|h| copy_in(by_hash.get(&h.to_ascii_lowercase())?, kind, *tmdb_id))
-            .collect();
-        let attention = needs_attention(&present_copies, ceiling);
-        let title = PassTitle {
+        titles.push(PassTitle {
             tmdb_id: *tmdb_id,
             media_type: g.media_type.clone(),
             hashes: g.hashes.clone(),
             present,
             absent,
             rec,
-        };
+            languages: Ok(()),
+        });
+    }
+    // Legacy and mirror records predate `spoken_languages`. A file is judged against the languages
+    // of its title, so those of every title that lacks them are fetched, once, before the pass reads
+    // what each file counts as ([`decided`]); the staging probes then accept a title's spoken
+    // languages under AUDIO_LANGUAGE=original too. A transient TMDB failure defers the title's visit
+    // instead of judging and probing it with the original-only rule.
+    let mut backfill = LanguageBackfill::new(fetch_details);
+    for title in &mut titles {
+        if app.run_gate.switch_waiting() {
+            info!("upgrade: a move to another debrid account is waiting; ending the pass here");
+            return;
+        }
+        title.languages = backfill
+            .run(
+                app,
+                title.tmdb_id,
+                &title.media_type,
+                &title.hashes,
+                &mut title.rec,
+            )
+            .await;
+    }
+    // Titles needing attention go first, then the least-recently-checked.
+    let weighed_by = stopgap_tables(app).await;
+    let slots: Option<std::collections::HashMap<String, crate::store::SelectionEntry>> =
+        (app.store.try_all_selection().await)
+            .ok()
+            .map(|slots| slots.into_iter().collect());
+    let mut queue = Vec::with_capacity(titles.len());
+    for title in titles {
+        let last = app
+            .store
+            .get_upgrade_checked(&title.media_type, title.tmdb_id)
+            .await;
+        // Only a copy still in the account can be replaced, so only those make a title one that
+        // needs attention: a gone copy of unknown quality must not take an attention slot. Read now,
+        // with the languages just fetched.
+        let kind = MediaKind::from(&title.media_type);
+        let mut attention = Attention::None;
+        for h in &title.present {
+            let Some(rec) = app.store.get_torrent(h.clone()).await else {
+                continue;
+            };
+            let serving = (slots.as_ref(), title.present.as_slice());
+            let asks = attention_of(
+                app,
+                weighed_by,
+                serving,
+                (h, &rec),
+                kind,
+                title.tmdb_id,
+                ceiling,
+            );
+            attention = attention.min(asks.unwrap_or(Attention::None));
+        }
         queue.push((last, attention, (attention, title)));
     }
     let queued = queue.len();
-    let attention = queue.iter().filter(|(_, a, _)| *a).count();
+    let waiting = |wanted: Attention| queue.iter().filter(|(_, a, _)| *a == wanted).count();
+    let wrong_sound = waiting(Attention::WrongSound);
+    let attention = wrong_sound + waiting(Attention::Unchecked);
     let batch = upgrade_batch(queue, budget);
     info!(
-        "upgrade: visiting {} of {} title(s); {} of the {} holding a copy of unknown or unchecked quality go first",
+        "upgrade: visiting {} of {} title(s); {} of the {} holding a copy with the wrong sound ({}), or of unknown or unchecked quality, go first",
         batch.len(),
         queued,
-        batch.iter().filter(|(a, _)| *a).count(),
-        attention
+        batch.iter().filter(|(a, _)| *a != Attention::None).count(),
+        attention,
+        wrong_sound
     );
 
-    let mut backfill = LanguageBackfill::new(fetch_details);
     for (_, title) in batch {
         if app.run_gate.switch_waiting() {
             info!("upgrade: a move to another debrid account is waiting; ending the pass here");
@@ -466,7 +663,8 @@ where
             hashes,
             present,
             absent,
-            mut rec,
+            rec,
+            languages,
         } = title;
         // Skip a title a player is reading, BEFORE stamping the cursor (and before scraping): its
         // swap would only defer, and stamping `upgrade_checked` for it would push it to the back of
@@ -481,14 +679,7 @@ where
             );
             continue;
         }
-        // Legacy/mirror records predate `spoken_languages`: fetch the title's TMDB languages once
-        // (before dispatch) so this visit's staging probes already accept its spoken languages under
-        // AUDIO_LANGUAGE=original. A transient TMDB failure defers the title instead of probing it
-        // with the original-only rule.
-        let backfilled = backfill
-            .run(app, tmdb_id, &media_type, &hashes, &mut rec)
-            .await;
-        let outcome = match backfilled {
+        let outcome = match languages {
             Err(skip) => Err(skip),
             // Still no language to check a candidate's audio against (TMDB refused the backfill
             // for this id, or its write failed): under AUDIO_LANGUAGE=original every staging probe
@@ -543,10 +734,18 @@ where
                 break;
             }
             Err(UpgradeSkip::Busy(reason)) => {
-                warn!(
-                    "upgrade: the provider is busy ({}); ending the pass at tmdb {} (cursor unchanged)",
-                    reason, tmdb_id
-                );
+                // Nor does a pass go on once a language setting has changed ([`may_stage`]).
+                let changed_at = app.store.languages_changed_at().await.ok().flatten();
+                if crate::languages::settling(changed_at, now_secs()) {
+                    info!(
+                        "upgrade: {LANGUAGES_SETTLING}; ending the pass at tmdb {tmdb_id} (cursor unchanged)"
+                    );
+                } else {
+                    warn!(
+                        "upgrade: the provider is busy ({}); ending the pass at tmdb {} (cursor unchanged)",
+                        reason, tmdb_id
+                    );
+                }
                 break;
             }
         }
@@ -672,18 +871,337 @@ fn copy_in(rec: &TorrentRecord, kind: MediaKind, tmdb_id: u64) -> Option<TitleCo
     }
 }
 
-/// [`copy_in`] of the torrent `hash`, as its record is now.
+/// `rec`, the record of the torrent `hash`, as the pass weighs its copy of the title `kind`
+/// `tmdb_id`: each file marked unverified or not by the languages read from it
+/// ([`crate::languages::Judged::as_judged`]), so an unchecked file falls under the rule for a copy
+/// whose tracks could not be checked. While the title's languages are not known
+/// ([`crate::languages::sound_not_known`], after TMDB refused them) no file is marked for its own,
+/// so none is replaced for them. Without `decided` the record is weighed as it is.
+fn weighed(
+    app: &UpgradePass<'_>,
+    decided: Option<&crate::selection::DecidedTables>,
+    hash: &str,
+    rec: &TorrentRecord,
+    kind: MediaKind,
+    tmdb_id: u64,
+) -> TorrentRecord {
+    let Some(decided) = decided else {
+        return rec.clone();
+    };
+    let mut weighed = decided.judged.as_judged(hash, rec);
+    let prefs = &app.config.acquisition.prefs;
+    let not_known = rec
+        .copy_of(kind, tmdb_id)
+        .is_some_and(|copy| crate::languages::sound_not_known(prefs, &copy.request));
+    if let (true, Files::Read(files), Files::Read(recorded)) =
+        (not_known, &mut weighed.files, &rec.files)
+    {
+        for (file, recorded) in files.iter_mut().zip(recorded) {
+            if let (Some(quality), Some(recorded)) = (&mut file.quality, &recorded.quality) {
+                quality.unverified &= recorded.unverified;
+            }
+        }
+    }
+    weighed
+}
+
+/// The record of the torrent `hash` as it is now, [`weighed`] for its copy of the title `kind`
+/// `tmdb_id`.
+async fn weighed_record(
+    app: &UpgradePass<'_>,
+    hash: &str,
+    kind: MediaKind,
+    tmdb_id: u64,
+) -> Option<TorrentRecord> {
+    let rec = app.store.get_torrent(hash.to_string()).await?;
+    let decided = stopgap_tables(app).await;
+    Some(weighed(app, decided, hash, &rec, kind, tmdb_id))
+}
+
+/// [`copy_in`] of the torrent `hash`, as its record is now ([`weighed_record`]).
 async fn title_copy(
-    app: &AppState,
+    app: &UpgradePass<'_>,
     hash: &str,
     kind: MediaKind,
     tmdb_id: u64,
 ) -> Option<TitleCopy> {
     copy_in(
-        &app.store.get_torrent(hash.to_string()).await?,
+        &weighed_record(app, hash, kind, tmdb_id).await?,
         kind,
         tmdb_id,
     )
+}
+
+/// The file `rec`, the record of the torrent `hash`, holds the film `tmdb_id` in (`episode`
+/// `None`), or serves the episode `episode` of the show `tmdb_id` from
+/// ([`crate::tasks::episode_copy_files`]), and what it counts as there. `None` when no file is
+/// placed on it.
+fn standing_in(
+    decided: &crate::selection::DecidedTables,
+    hash: &str,
+    rec: &TorrentRecord,
+    tmdb_id: u64,
+    episode: Option<(u32, u32)>,
+) -> Option<(String, Standing)> {
+    let (file, slot) = match episode {
+        None => (rec.film_copy(tmdb_id)?, movie_slot(tmdb_id)),
+        Some((s, e)) => (
+            crate::tasks::episode_copy_files(rec, tmdb_id).remove(&(s, e))?,
+            crate::store::episode_slot(tmdb_id, s, e),
+        ),
+    };
+    let standing = decided.judged.standing(hash, &file.path, &slot);
+    Some((file.path.clone(), standing))
+}
+
+/// [`standing_in`] of the film `tmdb_id` in the torrent `hash`, as its record is now.
+async fn film_standing(
+    app: &UpgradePass<'_>,
+    decided: &crate::selection::DecidedTables,
+    hash: &str,
+    tmdb_id: u64,
+) -> Option<(String, Standing)> {
+    let rec = app.store.get_torrent(hash.to_string()).await?;
+    standing_in(decided, hash, &rec, tmdb_id, None)
+}
+
+/// Whether the file `path` of the torrent `hash`, which has the wrong sound or was read and found
+/// unchecked, is due a search for a replacement (rule 30 of the unread-files design, ruling AK of
+/// its plan, [`crate::languages::search_due`]).
+fn due_a_search(decided: &crate::selection::DecidedTables, hash: &str, path: &str) -> bool {
+    crate::languages::search_due(
+        decided.judged.searched_at(hash, path),
+        decided.languages_changed_at,
+        now_secs(),
+    )
+}
+
+/// Note that a search for a replacement of the file `path` of the torrent `hash`, which has the
+/// wrong sound or is unchecked, found nothing that could be taken, so the next one waits
+/// ([`due_a_search`]). Only a file with a stored reading is noted. Called only for a search that
+/// ran to its end: one that was deferred is made again on the next pass.
+async fn note_searched(app: &AppState, hash: &str, path: &str) {
+    let noted = app
+        .store
+        .note_searched(hash.to_string(), path.to_string(), now_secs())
+        .await;
+    if let Err(e) = noted {
+        warn!(
+            "upgrade: the search for a file of {} could not be noted ({e}); it is made again on the next pass",
+            short_hash(hash)
+        );
+    }
+}
+
+/// Rule 24's last sentence: whether `cand` keeps the source tier of a file unchecked only for its
+/// languages, one of quality `current` that counts as `standing`: one without the wanted subtitles,
+/// or whose sound fails only by an assumed language. Any other file asks nothing of the tier here.
+fn keeps_the_tier(
+    cand: &release::ReleaseInfo,
+    current: &QualitySummary,
+    standing: Standing,
+) -> bool {
+    use crate::languages::Why::{AssumedSound, Subtitles};
+    let for_languages = matches!(standing, Standing::Unchecked(Subtitles | AssumedSound));
+    !(for_languages && current.unverified) || cand.source.tier_score() >= current.source_tier
+}
+
+/// Whether an admin keeps a file of the episode `episode` of the show `tmdb_id` in one of
+/// `records`, by lowercased hash. The file holds the episode's slot (rule 34 of the unread-files
+/// design), so the episode is left alone.
+fn keeps_a_file_of(
+    decided: &crate::selection::DecidedTables,
+    records: &std::collections::HashMap<String, TorrentRecord>,
+    tmdb_id: u64,
+    episode: (u32, u32),
+) -> bool {
+    let slot = crate::store::episode_slot(tmdb_id, episode.0, episode.1);
+    records.iter().any(|(hash, rec)| {
+        rec.episode_files(tmdb_id)
+            .into_iter()
+            .filter(|(s, e, _)| (*s, *e) == episode)
+            .any(|(.., file)| decided.judged.standing(hash, &file.path, &slot) == Standing::Kept)
+    })
+}
+
+/// The file of `rec`, the record of the torrent `hash`, that serves the episode `episode` of the
+/// show `tmdb_id`, and what it counts as there: the file `selected`, the entry of the episode's
+/// slot, names when it names a file of this torrent, else the one [`standing_in`] gives.
+fn serving_file(
+    decided: &crate::selection::DecidedTables,
+    hash: &str,
+    rec: &TorrentRecord,
+    tmdb_id: u64,
+    episode: (u32, u32),
+    selected: Option<&crate::store::SelectionEntry>,
+) -> Option<(String, Standing)> {
+    let named = selected.filter(|sel| {
+        sel.hash.eq_ignore_ascii_case(hash)
+            && rec.read_files().iter().any(|f| f.path == sel.file_path)
+    });
+    match named {
+        Some(sel) => {
+            let slot = crate::store::episode_slot(tmdb_id, episode.0, episode.1);
+            let standing = decided.judged.standing(hash, &sel.file_path, &slot);
+            Some((sel.file_path.clone(), standing))
+        }
+        None => standing_in(decided, hash, rec, tmdb_id, Some(episode)),
+    }
+}
+
+/// The episodes of the show `tmdb_id` whose file with the wrong sound the scan's next selection
+/// repoint takes the slot from, for a file without it
+/// ([`crate::selection::episodes_given_the_right_sound`], ruling X of the unread-files plan). They
+/// are planned as the scan plans them: over the copies of the show in the torrents the pass's
+/// listing shows, less those the instant repair hides and those whose corrections row does not
+/// decode, under the pass's settings and what it read of the admins' decisions (`decided`). The
+/// pass searches for no replacement of such a file. When a table cannot be read, there are none,
+/// and the files are searched for.
+async fn left_to_the_repoint(
+    app: &UpgradePass<'_>,
+    decided: &crate::selection::DecidedTables,
+    tmdb_id: u64,
+) -> std::collections::HashSet<(u32, u32)> {
+    let read = async {
+        let infos = app.store.try_all_infos().await?;
+        let corrections = app.store.try_all_corrections().await?;
+        let records = app.store.try_all_torrents().await?;
+        let selection = app.store.try_all_selection().await?;
+        Ok::<_, crate::error::AppError>((infos, corrections, records, selection))
+    };
+    let (infos, corrections, records, selection) = match read.await {
+        Ok(read) => read,
+        Err(e) => {
+            warn!("upgrade: tmdb {tmdb_id} the library could not be read to plan the repoint ({e}); each file with the wrong sound is searched for");
+            return Default::default();
+        }
+    };
+    let listing = app.listing.get().map(Vec::as_slice).unwrap_or_default();
+    let hidden = app.repair_manager.hidden_torrent_ids().await;
+    let serving = crate::tasks::serving_torrents(listing, &hidden, infos.values());
+    let present: Vec<&crate::rd_client::TorrentInfo> = serving
+        .into_values()
+        .filter(|info| {
+            !corrections
+                .unreadable
+                .contains(&info.hash.to_ascii_lowercase())
+        })
+        .collect();
+    let of_the_show = |kind: MediaKind, id: u64| kind == MediaKind::Series && id == tmdb_id;
+    let records: Vec<(String, TorrentRecord)> = records
+        .into_iter()
+        .filter(|(_, rec)| rec.titles.iter().any(|t| of_the_show(t.kind, t.tmdb_id)))
+        .collect();
+    let selection: Vec<(String, crate::store::SelectionEntry)> = selection
+        .into_iter()
+        .filter(|(slot, _)| {
+            crate::selection::parse_slot(slot)
+                .is_some_and(|key| !key.is_movie && key.tmdb == tmdb_id)
+        })
+        .collect();
+    let prefs = &app.config.acquisition.prefs;
+    let rules = crate::selection::RepointRules {
+        max_resolution: prefs.max_resolution.height(),
+        allow_resolution_downgrade: app.config.allow_resolution_downgrade,
+    };
+    crate::selection::episodes_given_the_right_sound(
+        &records, &selection, &present, rules, prefs, decided, tmdb_id,
+    )
+}
+
+/// What a pack of a show serves, as phase (a2) of the pass sorts its episodes
+/// ([`pack_episodes`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct PackEpisodes {
+    /// The episodes it serves other than with a file with the wrong sound.
+    served: Vec<(u32, u32)>,
+    /// Its files with the wrong sound that a search is made for, each with the episodes it serves.
+    wrong_files: Vec<(String, Vec<(u32, u32)>)>,
+}
+
+/// Sort the episodes `copy`, the copy of the show `tmdb_id` in the pack `pack_hash`, provides into
+/// those it serves and the files with the wrong sound it serves them with, read NOW (not at the
+/// visit's start): a swap may already have moved a slot. `owned` are the show's copies and
+/// `records` their records by lowercased hash ([`show_copies`]), and `present` every torrent still
+/// in the account, those adopted during the visit too.
+///
+/// An episode whose slot names the pack is served by it. One with no slot, or whose slot names a
+/// copy that is not in the account, is served by whichever torrent holds it, and counts as served
+/// by the pack when its file has the wrong sound, or when no other copy holds it and its file was
+/// read and lacks the wanted subtitles or passes only by an assumed language (rule 27 of the
+/// unread-files design). The pack's other files without a slot stay out. An episode whose file an
+/// admin keeps is left out (rule 34). A file with the wrong sound is searched for, unless the pack
+/// is turned away for the episode or the scan's repoint gives the episode a file without it
+/// ([`left_to_the_repoint`], ruling X).
+async fn pack_episodes(
+    app: &UpgradePass<'_>,
+    decided: &crate::selection::DecidedTables,
+    tmdb_id: u64,
+    (pack_hash, copy): (&str, &TitleCopy),
+    owned: &[(String, TitleCopy)],
+    records: &std::collections::HashMap<String, TorrentRecord>,
+    present: &[String],
+) -> PackEpisodes {
+    use crate::languages::Why::{AssumedSound, Subtitles};
+    let pack_record = records.get(&pack_hash.to_ascii_lowercase());
+    let mut sorted = PackEpisodes::default();
+    // Planned on the first file with the wrong sound that asks.
+    let mut left: Option<std::collections::HashSet<(u32, u32)>> = None;
+    for &(s, e) in &copy.provides {
+        let slot = crate::store::episode_slot(tmdb_id, s, e);
+        let selected = app.store.get_selection(slot.clone()).await;
+        let names_the_pack = selected
+            .as_ref()
+            .is_some_and(|sel| sel.hash.eq_ignore_ascii_case(pack_hash));
+        let names_another = !names_the_pack
+            && selected
+                .as_ref()
+                .is_some_and(|sel| present.iter().any(|h| h.eq_ignore_ascii_case(&sel.hash)));
+        let file = pack_record.and_then(|rec| {
+            serving_file(decided, pack_hash, rec, tmdb_id, (s, e), selected.as_ref())
+        });
+        let served = names_the_pack
+            || !names_another
+                && match &file {
+                    Some((_, Standing::WrongSound)) => true,
+                    Some((_, Standing::Unchecked(Subtitles | AssumedSound))) => {
+                        let only_here = !owned.iter().any(|(h, other)| {
+                            !h.eq_ignore_ascii_case(pack_hash) && other.provides.contains(&(s, e))
+                        });
+                        only_here
+                            && episode_quality(copy, pack_record, tmdb_id, (s, e))
+                                .is_some_and(|q| q.unverified)
+                    }
+                    _ => false,
+                };
+        if !served {
+            continue;
+        }
+        if keeps_a_file_of(decided, records, tmdb_id, (s, e)) {
+            debug!("upgrade: tmdb {tmdb_id} s{s}e{e}: an admin keeps a file of it; not replacing");
+            continue;
+        }
+        let refused = decided
+            .turned_away
+            .refuses(pack_hash, MediaKind::Series, tmdb_id, &[(s, e)]);
+        match file {
+            Some((path, Standing::WrongSound)) if !refused => {
+                if left.is_none() {
+                    left = Some(left_to_the_repoint(app, decided, tmdb_id).await);
+                }
+                if left.as_ref().is_some_and(|left| left.contains(&(s, e))) {
+                    debug!("upgrade: tmdb {tmdb_id} s{s}e{e} has the wrong sound; the selection repoint gives it another copy");
+                    continue;
+                }
+                match sorted.wrong_files.iter_mut().find(|(p, _)| *p == path) {
+                    Some((_, episodes)) => episodes.push((s, e)),
+                    None => sorted.wrong_files.push((path, vec![(s, e)])),
+                }
+            }
+            _ => sorted.served.push((s, e)),
+        }
+    }
+    sorted
 }
 
 /// The torrent `hash` as a copy of the title `kind` `tmdb_id` it holds, as its record is now
@@ -729,30 +1247,25 @@ fn episode_quality(
     }
 }
 
-/// Each episode of the show `title` that the staged torrent `info` supplies, at the quality
-/// [`episode_quality`] will read it at once the scan has placed the torrent: the record the scan
-/// writes for a torrent DMM fetched for the show places each file on its episodes, read in one
-/// numbering for each name group, as the check reads them, under the show's translation
-/// `numbering` for the episode `searched` it was fetched for
+/// The files of the staged torrent `info`, fetched for the show `tmdb_id`, as the scan will place
+/// them: each on its episodes, read in one numbering for each name group, as the check reads them,
+/// under the show's translation `numbering` for the episode `searched` it was fetched for
 /// ([`crate::schema_v10::show_placements`], rule 12), every such file at the recorded release
-/// `quality` (`Store::place_unread`), and the episode is read at its file as
-/// [`crate::tasks::episode_copy_files`] picks it, the largest placed on it. Every name group
-/// ([`crate::placing::name_groups`]) is read as the show's here; the scan places each group but the
-/// show's own by a TMDB search for it, and leaves out of the show a group TMDB does not match to
-/// it, so its record can then hold fewer of these files. A file the release's
-/// `corrections` place is placed as its correction says, whatever its name gives (rule 6 of the
-/// re-match design, ruling 8), as [`crate::acquire::episode_files_as_corrected`] maps it, and takes
-/// no part in choosing the numbering of the others.
-fn staged_episode_quality(
+/// `quality` (`Store::place_unread`). Every name group ([`crate::placing::name_groups`]) is read as
+/// the show's here; the scan places each group but the show's own by a TMDB search for it, and
+/// leaves out of the show a group TMDB does not match to it, so its record can then hold fewer of
+/// these files. A file the release's `corrections` place is placed as its correction says, whatever
+/// its name gives (rule 6 of the re-match design, ruling 8), as
+/// [`crate::acquire::episode_files_as_corrected`] maps it, and takes no part in choosing the
+/// numbering of the others.
+fn staged_show_files(
     info: &crate::rd_client::TorrentInfo,
-    title: crate::torrents::HeldTitle,
+    tmdb_id: u64,
     quality: &QualitySummary,
     corrections: &[crate::corrections::Correction],
     numbering: Option<&crate::numbering::Numbering>,
     searched: Option<crate::numbering::Ep>,
-) -> std::collections::BTreeMap<(u32, u32), QualitySummary> {
-    use crate::torrents::{FileRecord, Placement};
-    let tmdb_id = title.tmdb_id;
+) -> Vec<FileRecord> {
     let corrected = crate::corrections::by_listed_path(corrections, info);
     let videos = crate::vfs::emittable_video_files(info);
     let uncorrected: Vec<&crate::rd_client::TorrentFile> = videos
@@ -763,7 +1276,7 @@ fn staged_episode_quality(
     let mut by_name =
         crate::schema_v10::show_placements(info, &uncorrected, tmdb_id, numbering, searched)
             .into_iter();
-    let files = videos
+    videos
         .iter()
         .map(|f| {
             let (placement, numbering) = match corrected.get(&f.path) {
@@ -784,7 +1297,23 @@ fn staged_episode_quality(
                 numbering,
             }
         })
-        .collect();
+        .collect()
+}
+
+/// Each episode of the show `title` that the staged torrent `info` supplies, at the quality
+/// [`episode_quality`] will read it at once the scan has placed the torrent: its files as
+/// [`staged_show_files`] places them, and the episode at its file as
+/// [`crate::tasks::episode_copy_files`] picks it, the largest placed on it.
+fn staged_episode_quality(
+    info: &crate::rd_client::TorrentInfo,
+    title: crate::torrents::HeldTitle,
+    quality: &QualitySummary,
+    corrections: &[crate::corrections::Correction],
+    numbering: Option<&crate::numbering::Numbering>,
+    searched: Option<crate::numbering::Ep>,
+) -> std::collections::BTreeMap<(u32, u32), QualitySummary> {
+    let tmdb_id = title.tmdb_id;
+    let files = staged_show_files(info, tmdb_id, quality, corrections, numbering, searched);
     let placed = TorrentRecord {
         origin: Origin::Fetched,
         added_at: 0,
@@ -806,27 +1335,33 @@ fn staged_episode_quality(
         .collect()
 }
 
-/// The torrent `hash` as a copy of `episode` of the show `tmdb_id`, as its record is now: its copy
-/// of the show ([`TorrentRecord::copy_of`]) at the quality of its file for that episode
-/// ([`episode_quality`]). `None` when it holds no copy of the show.
+/// The torrent `hash` as a copy of `episode` of the show `tmdb_id`, as its record is now
+/// ([`weighed_record`]): its copy of the show ([`TorrentRecord::copy_of`]) at the quality of its
+/// file for that episode ([`episode_quality`]). `None` when it holds no copy of the show.
 async fn episode_copy(
-    app: &AppState,
+    app: &UpgradePass<'_>,
     hash: &str,
     tmdb_id: u64,
     episode: (u32, u32),
 ) -> Option<TitleCopy> {
-    let record = app.store.get_torrent(hash.to_string()).await?;
+    let record = weighed_record(app, hash, MediaKind::Series, tmdb_id).await?;
     let mut copy = record.copy_of(MediaKind::Series, tmdb_id)?;
     copy.quality = episode_quality(&copy, Some(&record), tmdb_id, episode);
     Some(copy)
 }
 
 /// The torrent `hash` as the copy an episode slot of the show `tmdb_id` that names the file `path`
-/// serves, as its record is now: its copy of the show ([`TorrentRecord::copy_of`]) at the quality
-/// the selection repoint ranks that slot at ([`crate::selection::episode_slot_quality`],
-/// [`served_quality`]). `None` when it holds no copy of the show.
-async fn slot_copy(app: &AppState, hash: &str, tmdb_id: u64, path: &str) -> Option<TitleCopy> {
-    let record = app.store.get_torrent(hash.to_string()).await?;
+/// serves, as its record is now ([`weighed_record`]): its copy of the show
+/// ([`TorrentRecord::copy_of`]) at the quality the selection repoint ranks that slot at
+/// ([`crate::selection::episode_slot_quality`], [`served_quality`]). `None` when it holds no copy
+/// of the show.
+async fn slot_copy(
+    app: &UpgradePass<'_>,
+    hash: &str,
+    tmdb_id: u64,
+    path: &str,
+) -> Option<TitleCopy> {
+    let record = weighed_record(app, hash, MediaKind::Series, tmdb_id).await?;
     let mut copy = record.copy_of(MediaKind::Series, tmdb_id)?;
     copy.quality = served_quality(
         crate::selection::episode_slot_quality(&record, tmdb_id, path),
@@ -846,17 +1381,17 @@ struct ShowCopies {
 }
 
 /// The copies of the show `tmdb_id` that the torrents `hashes` hold, read from their records as
-/// they are now ([`TorrentRecord::copy_of`]), with each record. A copy's
+/// they are now ([`weighed_record`], [`TorrentRecord::copy_of`]), with each record. A copy's
 /// `provides` is the episodes its torrent places a file on for this show, whatever else the torrent
 /// holds: a torrent that also holds another show counts with this show's episodes only, and one
 /// whose files all sit beside the show, with no episode read (rule 42), counts with none, so no
 /// phase replaces or prunes it as a copy of the show. A torrent that holds no copy of the show is
 /// left out.
-async fn show_copies(app: &AppState, tmdb_id: u64, hashes: &[String]) -> ShowCopies {
+async fn show_copies(app: &UpgradePass<'_>, tmdb_id: u64, hashes: &[String]) -> ShowCopies {
     let mut owned = Vec::with_capacity(hashes.len());
     let mut records = std::collections::HashMap::with_capacity(hashes.len());
     for h in hashes {
-        let Some(record) = app.store.get_torrent(h.clone()).await else {
+        let Some(record) = weighed_record(app, h, MediaKind::Series, tmdb_id).await else {
             continue;
         };
         if let Some(copy) = record.copy_of(MediaKind::Series, tmdb_id) {
@@ -882,32 +1417,85 @@ fn needs_attention<'a>(records: impl IntoIterator<Item = &'a TitleCopy>, ceiling
         })
 }
 
-/// This pass's titles, in visiting order, from `queue` = `(last_checked, needs_attention, title)`.
-/// Each group is ordered least-recently-checked first (ties keep the queue's order). With no budget,
-/// or one covering the queue, every title is visited, attention titles first. A smaller budget gives
-/// half of itself (rounded down) to the attention titles checked least recently and the rest to the
+/// How soon a pass visits a title (rule 25 of the unread-files design), in visiting order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Attention {
+    /// It holds a file with the wrong sound.
+    WrongSound,
+    /// It holds a file that was read and is unchecked, or a copy [`needs_attention`] names.
+    Unchecked,
+    None,
+}
+
+/// How soon the copy of the title `kind` `tmdb_id` in `rec`, the record of the torrent `hash`, asks
+/// for a visit. Every file placed on the title counts, not only the one the copy takes its quality
+/// from, but a file with the wrong sound only for a slot it may still serve, as [`pack_episodes`]
+/// asks it: one that names the torrent, names no copy in the account (`present`, the title's
+/// torrents there), or does not exist. `slots` is the `selection` table, `None` when it could not
+/// be read, and then every such file counts. `None` when the torrent has no settled copy of it.
+fn attention_of(
+    app: &UpgradePass<'_>,
+    decided: Option<&crate::selection::DecidedTables>,
+    (slots, present): (
+        Option<&std::collections::HashMap<String, crate::store::SelectionEntry>>,
+        &[String],
+    ),
+    (hash, rec): (&str, &TorrentRecord),
+    kind: MediaKind,
+    tmdb_id: u64,
+    ceiling: u16,
+) -> Option<Attention> {
+    let rec = weighed(app, decided, hash, rec, kind, tmdb_id);
+    let copy = copy_in(&rec, kind, tmdb_id).filter(|c| c.status == OwnedStatus::Verified)?;
+    let title = crate::torrents::TitleRef { kind, tmdb_id };
+    let files = || {
+        let files = rec.read_files().iter();
+        files.filter(|f| f.placement.title() == Some(title))
+    };
+    let may_serve = |slot: &String| {
+        slots.is_none_or(|slots| {
+            slots.get(slot).is_none_or(|entry| {
+                entry.hash.eq_ignore_ascii_case(hash)
+                    || !present.iter().any(|h| h.eq_ignore_ascii_case(&entry.hash))
+            })
+        })
+    };
+    let wrong_sound = |f: &FileRecord| {
+        decided.is_some_and(|decided| {
+            crate::languages::slots_of(&f.placement).iter().any(|slot| {
+                may_serve(slot)
+                    && decided.judged.standing(hash, &f.path, slot) == Standing::WrongSound
+            })
+        })
+    };
+    let unchecked = |f: &FileRecord| f.quality.as_ref().is_some_and(|q| q.unverified);
+    Some(if files().any(wrong_sound) {
+        Attention::WrongSound
+    } else if files().any(unchecked) || needs_attention([&copy], ceiling) {
+        Attention::Unchecked
+    } else {
+        Attention::None
+    })
+}
+
+/// This pass's titles, in visiting order, from `queue` = `(last_checked, attention, title)`: by
+/// [`Attention`], then least-recently-checked first (ties keep the queue's order). With no budget,
+/// or one covering the queue, every title is visited. A smaller budget gives half of itself (rounded
+/// down) to the titles that need attention, those with the wrong sound first, and the rest to the
 /// remaining titles checked least recently, attention or not — so attention titles that never find
 /// a better copy can't crowd the others out of a capped pass.
-fn upgrade_batch<T>(mut queue: Vec<(u64, bool, T)>, budget: Option<usize>) -> Vec<T> {
-    queue.sort_by_key(|(last, ..)| *last); // stable
+fn upgrade_batch<T>(mut queue: Vec<(u64, Attention, T)>, budget: Option<usize>) -> Vec<T> {
     let budget = budget.unwrap_or(usize::MAX);
-    if budget >= queue.len() {
-        let (first, rest): (Vec<_>, Vec<_>) = queue.into_iter().partition(|(_, a, _)| *a);
-        return first.into_iter().chain(rest).map(|(.., t)| t).collect();
+    queue.sort_by_key(|(last, attention, _)| (*attention, *last)); // stable
+    if budget < queue.len() {
+        let needing = queue.partition_point(|(_, a, _)| *a != Attention::None);
+        let mut rest = queue.split_off(needing.min(budget / 2));
+        rest.sort_by_key(|(last, ..)| *last);
+        rest.truncate(budget - queue.len());
+        queue.extend(rest);
+        queue.sort_by_key(|(last, attention, _)| (*attention, *last));
     }
-    let reserved = budget / 2;
-    let mut picked = Vec::with_capacity(budget);
-    let mut rest = Vec::with_capacity(queue.len());
-    for entry in queue {
-        if entry.1 && picked.len() < reserved {
-            picked.push(entry);
-        } else {
-            rest.push(entry);
-        }
-    }
-    let fill = budget - picked.len();
-    picked.extend(rest.into_iter().take(fill));
-    picked.into_iter().map(|(.., t)| t).collect()
+    queue.into_iter().map(|(.., t)| t).collect()
 }
 
 /// One-time backfill of a title's TMDB languages for owned records that predate
@@ -922,8 +1510,9 @@ fn upgrade_batch<T>(mut queue: Vec<(u64, bool, T)>, budget: Option<usize>) -> Ve
 /// legacy episode whose group's representative was acquired after the field existed, or a mirror
 /// record that joined later). One fetch then fills every record, so it is never repeated for that
 /// group. Holds a per-tick memory of a transient TMDB failure so an outage costs one (slow, retrying)
-/// fetch per tick rather than one per title.
-struct LanguageBackfill<F> {
+/// fetch per tick rather than one per title. The reading job (`language_check`) fetches the
+/// languages of the titles it is about to judge with one of its own.
+pub(crate) struct LanguageBackfill<F> {
     fetch: F,
     /// Set once a transient TMDB failure is seen this tick: later titles that need a backfill are
     /// deferred without another fetch.
@@ -935,7 +1524,7 @@ where
     F: Fn(u64, MediaType) -> Fut,
     Fut: Future<Output = Result<TitleDetails, reqwest::Error>>,
 {
-    fn new(fetch: F) -> Self {
+    pub(crate) fn new(fetch: F) -> Self {
         Self {
             fetch,
             tmdb_unavailable: false,
@@ -950,7 +1539,7 @@ where
     /// so no staging probe runs with the original-only rule (which could blacklist correct
     /// spoken-language releases for the blacklist TTL); its cursor stays unstamped and it is
     /// retried next tick.
-    async fn run(
+    pub(crate) async fn run(
         &mut self,
         app: &AppState,
         tmdb_id: u64,
@@ -969,7 +1558,7 @@ where
         match (self.fetch)(tmdb_id, media_type.clone()).await {
             Ok(details) => {
                 debug!(
-                    "upgrade: tmdb {} backfilled languages (original {:?}, spoken {:?})",
+                    "languages: tmdb {} backfilled (original {:?}, spoken {:?})",
                     tmdb_id, details.original_language, details.spoken_languages
                 );
                 persist_title_languages(
@@ -987,7 +1576,7 @@ where
             // languages (the pre-backfill rule). A rejected key is not permanent: it defers below.
             Err(e) if crate::tmdb_client::error_is_permanent(&e) => {
                 debug!(
-                    "upgrade: tmdb {} language backfill refused ({}); proceeding with the recorded languages",
+                    "languages: tmdb {} backfill refused ({}); its recorded languages stay as they are",
                     tmdb_id, e
                 );
                 Ok(())
@@ -1061,6 +1650,7 @@ async fn staging_probe(
 /// A staged candidate as [`check_staged`] judges it: its infohash, the torrent id its add returned
 /// and its `TorrentInfo` after the file selection, with the release's corrections
 /// ([`staging_corrections`]).
+#[derive(Clone, Copy)]
 struct StagedCandidate<'a> {
     hash: &'a str,
     torrent_id: &'a str,
@@ -1145,9 +1735,22 @@ async fn check_staged(
     let Err(fail) = check_file(app, &staged, path, kind, tmdb_id, episode, probe_req).await else {
         return Ok(());
     };
+    Err(turn_down(app, &staged, kind, tmdb_id, fail).await)
+}
+
+/// Delete the staged candidate `staged` that a check turned down for `fail`, blacklisting it under
+/// `(kind, tmdb_id)` for a wrong title or a probe reject, and say what the staging site does next.
+/// A check that gave no answer is counted for the title ([`note_unanswered`]).
+async fn turn_down(
+    app: &UpgradePass<'_>,
+    staged: &StagedCandidate<'_>,
+    kind: MediaKind,
+    tmdb_id: u64,
+    fail: FileFail,
+) -> StagedReject {
     let StagedCandidate {
         hash, torrent_id, ..
-    } = staged;
+    } = *staged;
     discard_staged(app, hash, torrent_id).await;
     let blacklist = |reason: &'static str| async move {
         let _ = app
@@ -1155,7 +1758,7 @@ async fn check_staged(
             .blacklist_add(kind, tmdb_id, hash.to_string(), reason, now_secs())
             .await;
     };
-    Err(match fail {
+    match fail {
         FileFail::WrongTitle => {
             blacklist("WrongTitle").await;
             StagedReject::NextCandidate {
@@ -1175,8 +1778,11 @@ async fn check_staged(
                 reason,
             }
         }
-        FileFail::ProbeDeferred => StagedReject::ProbeDeferred,
-    })
+        FileFail::ProbeDeferred => {
+            note_unanswered(app, kind, tmdb_id, hash);
+            StagedReject::ProbeDeferred
+        }
+    }
 }
 
 /// Why [`check_file`] turned a file down.
@@ -1203,11 +1809,36 @@ async fn check_file(
     path: &str,
     kind: MediaKind,
     tmdb_id: u64,
+    episode: (Option<u32>, Option<u32>),
+    probe_req: &crate::store::AcquireRequest,
+) -> Result<(), FileFail> {
+    check_title(app, staged, path, kind, tmdb_id, episode, probe_req).await?;
+    let StagedCandidate { hash, fresh, .. } = *staged;
+    probe_verdict(staging_probe(app, fresh, hash, path, probe_req).await)
+}
+
+/// [`check_file`]'s verdict on a file from its probe's.
+fn probe_verdict(verdict: crate::acquire::VerifyResult) -> Result<(), FileFail> {
+    match verdict {
+        crate::acquire::VerifyResult::Pass => Ok(()),
+        crate::acquire::VerifyResult::Accept => Err(FileFail::Unverifiable),
+        crate::acquire::VerifyResult::Reject(reason) => Err(FileFail::ProbeRejected(reason)),
+        crate::acquire::VerifyResult::Defer => Err(FileFail::ProbeDeferred),
+    }
+}
+
+/// The title check of [`check_file`]: of `path` on the whole path and the torrent name, or none
+/// for a file the release's corrections place on the title and episode checked.
+async fn check_title(
+    app: &UpgradePass<'_>,
+    staged: &StagedCandidate<'_>,
+    path: &str,
+    kind: MediaKind,
+    tmdb_id: u64,
     (season, episode): (Option<u32>, Option<u32>),
     probe_req: &crate::store::AcquireRequest,
 ) -> Result<(), FileFail> {
     let StagedCandidate {
-        hash,
         fresh,
         corrections,
         numbering,
@@ -1248,15 +1879,165 @@ async fn check_file(
             .await
     };
     match check {
-        TitleCheck::Match => {}
-        TitleCheck::Mismatch => return Err(FileFail::WrongTitle),
-        TitleCheck::Unavailable => return Err(FileFail::TitleUnavailable),
+        TitleCheck::Match => Ok(()),
+        TitleCheck::Mismatch => Err(FileFail::WrongTitle),
+        TitleCheck::Unavailable => Err(FileFail::TitleUnavailable),
     }
-    match staging_probe(app, fresh, hash, path, probe_req).await {
-        crate::acquire::VerifyResult::Pass => Ok(()),
-        crate::acquire::VerifyResult::Accept => Err(FileFail::Unverifiable),
-        crate::acquire::VerifyResult::Reject(reason) => Err(FileFail::ProbeRejected(reason)),
-        crate::acquire::VerifyResult::Defer => Err(FileFail::ProbeDeferred),
+}
+
+/// Rule 28 of the unread-files design and ruling Z of its plan: the checks of a staged pack before
+/// its swap, each file with an episode of the show `tmdb_id` it holds ([`pack_files_to_read`]),
+/// and `base` the show's request. The first file the swap puts in a slot has the title check of
+/// [`check_staged`], and every file the staging probe ([`staging_probe`]) under `base` for its
+/// episode, judged by the reading stored of the file when the visit read one
+/// ([`UpgradePass::readings_of`]), so that a file read on an earlier visit is not read again. A
+/// file the probe reads has its reading stored, so none the scan places is left due a read.
+///
+/// The pack passes when every file the swap puts in a slot passes. At the first that does not, it
+/// is deleted. It is blacklisted for a file with the wrong title, the wrong sound or no wanted
+/// subtitles, and not for a file whose tracks cannot be parsed ([`StagedReject::NextCandidate`]
+/// either way); such a pack is remembered for the season instead ([`UNREADABLE_PACKS`], ruling AA).
+/// A file in no slot that does not pass costs the pack nothing. A read of any file that gives no
+/// answer defers the pack.
+async fn check_staged_pack(
+    app: &UpgradePass<'_>,
+    staged: StagedCandidate<'_>,
+    files: &PackFiles,
+    tmdb_id: u64,
+    base: &crate::store::AcquireRequest,
+) -> Result<(), StagedReject> {
+    let readings = app.readings_of(tmdb_id).await;
+    let stored = readings
+        .iter()
+        .find(|(hash, _)| hash.eq_ignore_ascii_case(staged.hash))
+        .map(|(_, files)| files);
+    let in_slots = files.in_slots.iter().map(|file| (file, true));
+    let others = files.others.iter().map(|file| (file, false));
+    let mut read = std::collections::HashSet::new();
+    for (i, (((season, episode), path), in_slot)) in in_slots.chain(others).enumerate() {
+        if !read.insert(path.as_str()) {
+            continue;
+        }
+        let req = crate::store::AcquireRequest {
+            season: Some(*season),
+            episode: Some(*episode),
+            ..base.clone()
+        };
+        let checked_title = if i == 0 {
+            let episode = (Some(*season), Some(*episode));
+            check_title(
+                app,
+                &staged,
+                path,
+                MediaKind::Series,
+                tmdb_id,
+                episode,
+                &req,
+            )
+            .await
+        } else {
+            Ok(())
+        };
+        let verdict = match checked_title {
+            Err(fail) => Err(fail),
+            Ok(()) => match stored.and_then(|files| files.get(path)?.as_ref()) {
+                Some(reading) => probe_verdict(stored_verdict(app, &reading.tracks, &req)),
+                None => {
+                    let fresh = staged.fresh;
+                    probe_verdict(staging_probe(app, fresh, staged.hash, path, &req).await)
+                }
+            },
+        };
+        let fail = match verdict {
+            Ok(()) => continue,
+            // Tracks that cannot be parsed say nothing wrong of the pack.
+            Err(FileFail::ProbeRejected("Corrupt")) => FileFail::Unverifiable,
+            Err(fail) => fail,
+        };
+        if !in_slot && fail != FileFail::ProbeDeferred {
+            debug!(
+                "upgrade: tmdb {tmdb_id} pack {}: its file for s{season}e{episode}, in no slot, did not pass ({fail:?}); that costs the pack nothing",
+                short_hash(staged.hash)
+            );
+            continue;
+        }
+        debug!(
+            "upgrade: tmdb {tmdb_id} pack {}: its file for s{season}e{episode} did not pass ({fail:?})",
+            short_hash(staged.hash)
+        );
+        // A pack whose tracks cannot be parsed would be staged and deleted again on every visit.
+        // One that is accepted only because no language is known for the show is not remembered:
+        // the languages may come.
+        let prefs = &app.config.acquisition.prefs;
+        if fail == FileFail::Unverifiable && !app.engine.audio_unchecked(prefs, &req) {
+            remember_unreadable_pack(app, tmdb_id, *season, staged.hash);
+        }
+        return Err(turn_down(app, &staged, MediaKind::Series, tmdb_id, fail).await);
+    }
+    Ok(())
+}
+
+/// The files of a staged pack [`check_staged_pack`] reads before its swap
+/// ([`pack_files_to_read`]), each with an episode of the show it holds.
+#[derive(Debug)]
+struct PackFiles {
+    /// The files the swap puts in a slot, each with the episode of its slot: each must pass.
+    in_slots: Vec<((u32, u32), String)>,
+    /// Every other file the scan will place on an episode, with the first such episode: read so
+    /// that none is left due a read, and one that does not pass costs the pack nothing.
+    others: Vec<((u32, u32), String)>,
+}
+
+/// The files of a staged pack [`check_staged_pack`] reads before its swap: `slot_files`, each with
+/// the episode whose slot it takes, then each other file the scan will place on an episode of the
+/// show `tmdb_id` (`placed`, [`staged_show_files`]), with the first episode it is placed on, but
+/// those placed only on episodes in `left_out`. Dedup and phase (a2) weigh those files too, and one
+/// left unread would keep every copy it could replace (ruling V of the unread-files plan). With
+/// no slot file, `first`, the pack's first file, stands for the pack in a slot.
+fn pack_files_to_read(
+    slot_files: &[((u32, u32), String)],
+    placed: &[FileRecord],
+    tmdb_id: u64,
+    left_out: &std::collections::HashSet<(u32, u32)>,
+    first: ((u32, u32), &str),
+) -> PackFiles {
+    let mut in_slots = slot_files.to_vec();
+    if in_slots.is_empty() {
+        in_slots.push((first.0, first.1.to_string()));
+    }
+    let mut others: Vec<((u32, u32), String)> = Vec::new();
+    for file in placed {
+        let Placement::Episodes {
+            tmdb_id: show,
+            episodes,
+        } = &file.placement
+        else {
+            continue;
+        };
+        let Some(&episode) = episodes.iter().find(|ep| !left_out.contains(ep)) else {
+            continue;
+        };
+        let listed = |files: &[((u32, u32), String)]| files.iter().any(|(_, p)| *p == file.path);
+        if *show == tmdb_id && !listed(&in_slots) && !listed(&others) {
+            others.push((episode, file.path.clone()));
+        }
+    }
+    PackFiles { in_slots, others }
+}
+
+/// What the staging probe makes of a file of the release `req` names from its `tracks` as stored:
+/// the verdict of a read of the file now ([`staging_probe`]).
+fn stored_verdict(
+    app: &UpgradePass<'_>,
+    tracks: &[crate::probe::Track],
+    req: &crate::store::AcquireRequest,
+) -> crate::acquire::VerifyResult {
+    let prefs = &app.config.acquisition.prefs;
+    match crate::acquire::verdict_on(tracks, &crate::acquire::lang_req(prefs, req)) {
+        crate::acquire::VerifyResult::Pass if app.engine.audio_unchecked(prefs, req) => {
+            crate::acquire::VerifyResult::Accept
+        }
+        verdict => verdict,
     }
 }
 
@@ -1313,7 +2094,7 @@ async fn persist_title_languages(
             .await
         {
             debug!(
-                "upgrade: persisting TMDB languages for {} failed ({}); retrying next visit",
+                "languages: persisting TMDB languages for {} failed ({}); retrying next visit",
                 short_hash(h),
                 e
             );
@@ -1326,22 +2107,23 @@ async fn persist_title_languages(
 /// title's own copy in its torrent ([`title_copy`]: for a film, its own file's quality, never
 /// another title's a set holds), or `None` when no copy is left (all pruned concurrently; a
 /// dangling hash is skipped, not fatal). Ranked by [`best_quality`].
-async fn best_owned_quality(
+/// It gives the torrent of the copy that has it too.
+async fn best_owned_quality<'h>(
     app: &UpgradePass<'_>,
     kind: MediaKind,
     tmdb_id: u64,
-    owned_hashes: &[String],
-) -> Option<QualitySummary> {
-    let mut qualities = Vec::with_capacity(owned_hashes.len());
+    owned_hashes: &'h [String],
+) -> Option<(QualitySummary, &'h String)> {
+    let mut copies = Vec::with_capacity(owned_hashes.len());
     for h in owned_hashes {
         // A record concurrently pruned between grouping and here is no longer part of the owned set
         // the swap would delete, so SKIP it rather than aborting the whole baseline (which would
         // leave the title un-upgradeable while a dangling hash lingers in the group).
         if let Some(rec) = title_copy(app, h, kind, tmdb_id).await {
-            qualities.push(rec.quality);
+            copies.push((rec.quality, h));
         }
     }
-    best_quality(&app.config.acquisition.prefs, qualities)
+    best_quality(&app.config.acquisition.prefs, copies)
 }
 
 /// The best of the qualities of some copies (`None`: a copy with no recorded quality, which
@@ -1358,10 +2140,12 @@ async fn best_owned_quality(
 /// no longer masquerades as "best" and block its own corrective downgrade — e.g. owning only a 2160p
 /// copy under a 1080p ceiling must baseline off its (heavily penalised) effective score so a
 /// within-ceiling cached candidate can be recognised as an improvement.
-fn best_quality(
+/// Each copy carries a `T` beside its quality, such as its torrent or what its file counts as, and
+/// the best quality comes with what the copy that has it carries.
+fn best_quality<T: Clone>(
     prefs: &crate::config::QualityPrefs,
-    qualities: impl IntoIterator<Item = Option<QualitySummary>>,
-) -> Option<QualitySummary> {
+    copies: impl IntoIterator<Item = (Option<QualitySummary>, T)>,
+) -> Option<(QualitySummary, T)> {
     let ceiling = prefs.max_resolution.height();
     let key = |q: &QualitySummary| {
         (
@@ -1369,20 +2153,20 @@ fn best_quality(
             release::effective_score(q, prefs),
         )
     };
-    let mut best: Option<QualitySummary> = None;
+    let mut best: Option<(QualitySummary, T)> = None;
     // The highest-resolution unknown within-ceiling copy (see the floor below).
-    let mut floor: Option<QualitySummary> = None;
-    for q in qualities {
+    let mut floor: Option<(QualitySummary, T)> = None;
+    for (q, carried) in copies {
         let q = q.unwrap_or_else(QualitySummary::unknown);
         if release::is_unknown_quality(&q, ceiling)
             && floor
                 .as_ref()
-                .is_none_or(|f| (q.resolution, key(&q)) > (f.resolution, key(f)))
+                .is_none_or(|(f, _)| (q.resolution, key(&q)) > (f.resolution, key(f)))
         {
-            floor = Some(q.clone());
+            floor = Some((q.clone(), carried.clone()));
         }
-        if best.as_ref().is_none_or(|b| key(&q) > key(b)) {
-            best = Some(q);
+        if best.as_ref().is_none_or(|(b, _)| key(&q) > key(b)) {
+            best = Some((q, carried));
         }
     }
     // A known resolution stays a floor: an unknown within-ceiling copy at a HIGHER resolution than
@@ -1390,8 +2174,8 @@ fn best_quality(
     // baseline, so an improvement on it (a known release at or above that resolution) also improves
     // every other copy the swap would prune and never trades its resolution down. An over-ceiling
     // best is left alone: it already baselines the gated corrective-downgrade path.
-    if let (Some(b), Some(f)) = (&best, floor) {
-        if b.resolution <= ceiling && f.resolution > b.resolution {
+    if let (Some((b, _)), Some(f)) = (&best, floor) {
+        if b.resolution <= ceiling && f.0.resolution > b.resolution {
             best = Some(f);
         }
     }
@@ -1459,8 +2243,9 @@ fn drop_downgrades_below(
 /// still carries a known `quality`) as collateral of a within-ceiling upgrade, silently discarding
 /// content. With the flag on, every copy is replaced. A copy the film's slot holds as a stopgap
 /// ([`is_stopgap`]) is replaced whatever the flag; when the picks cannot be read, none counts as
-/// one. Whether a torrent that held a replaced copy is pruned is rule 40's question
-/// ([`prunable_after_swap`]).
+/// one. So is a copy with the wrong sound (rule 21 of the unread-files design): the flag protects a
+/// copy that is only too large. Whether a torrent that held a replaced copy is pruned is rule 40's
+/// question ([`prunable_after_swap`]).
 async fn supersede_hashes(
     app: &UpgradePass<'_>,
     tmdb_id: u64,
@@ -1478,8 +2263,17 @@ async fn supersede_hashes(
             .await
             .and_then(|r| r.quality)
             .is_some_and(|q| q.resolution > ceiling);
-        let stopgap = decided.is_some_and(|decided| is_stopgap(decided, &slot, h));
-        if !over_ceiling || stopgap {
+        let unprotected = match decided {
+            Some(decided) => {
+                is_stopgap(decided, &slot, h)
+                    || matches!(
+                        film_standing(app, decided, h, tmdb_id).await,
+                        Some((_, Standing::WrongSound))
+                    )
+            }
+            None => false,
+        };
+        if !over_ceiling || unprotected {
             prunable.push(h.clone());
         }
     }
@@ -1497,7 +2291,7 @@ async fn supersede_hashes(
 /// the contract reserves for the gated path, so callers skip the swap when this returns `true`.
 /// Always `false` when the flag is on (the gated downgrade path handles it) or when the slot has no
 /// selection / points outside the group / at a within-ceiling copy / at a copy the slot holds as a
-/// stopgap ([`is_stopgap`]), which is not retained.
+/// stopgap ([`is_stopgap`]) or one with the wrong sound, neither of which is retained.
 async fn served_slot_is_retained_over_ceiling(
     app: &UpgradePass<'_>,
     slot: &str,
@@ -1517,14 +2311,20 @@ async fn served_slot_is_retained_over_ceiling(
     {
         return false;
     }
-    if stopgap_tables(app)
-        .await
-        .is_some_and(|decided| is_stopgap(decided, slot, &sel.hash))
-    {
-        return false;
+    let episode_slot = crate::selection::parse_slot(slot).is_some_and(|key| key.episode.is_some());
+    if let Some(decided) = stopgap_tables(app).await {
+        let standing = if episode_slot {
+            decided.judged.standing(&sel.hash, &sel.file_path, slot)
+        } else {
+            film_standing(app, decided, &sel.hash, tmdb_id)
+                .await
+                .map_or(Standing::Unjudged, |(_, standing)| standing)
+        };
+        if is_stopgap(decided, slot, &sel.hash) || standing == Standing::WrongSound {
+            return false;
+        }
     }
     let ceiling = app.config.acquisition.prefs.max_resolution.height();
-    let episode_slot = crate::selection::parse_slot(slot).is_some_and(|key| key.episode.is_some());
     let served = if episode_slot && kind == MediaKind::Series {
         slot_copy(app, &sel.hash, tmdb_id, &sel.file_path).await
     } else {
@@ -1570,10 +2370,15 @@ fn scrape_sample(owned: &[(String, TitleCopy)]) -> Option<TitleCopy> {
 /// A staged, verified replacement ready to be swapped in. `slot_files` maps each selection slot to
 /// the file_path within the staged torrent that should represent it (one entry for a movie, one per
 /// episode for a pack).
+#[derive(Debug)]
 struct StagedUpgrade {
     hash: String,
     torrent_id: String,
     slot_files: Vec<(String, String)>,
+    /// Its file list, as staging read it.
+    info: crate::rd_client::TorrentInfo,
+    /// Its files as the scan will place them. Its record holds them unread until then.
+    files: Vec<FileRecord>,
 }
 
 /// What a swap prunes once its slot(s) are repointed — settled by [`apply_upgrade`] against the
@@ -1605,34 +2410,74 @@ impl PrunePlan {
         }
     }
 
-    /// The torrents to prune, given the provider `listing` fetched for this swap. Called inside
-    /// [`apply_upgrade`]'s hold of `AppState::redundant_removal`, so everything it judges on, the
-    /// records and, for a pack, its slots and the show's other copies, is read under the lock.
+    /// The title the swap upgrades.
+    fn title(&self) -> crate::keeping::TitleKey {
+        match self {
+            PrunePlan::Replaced(r) => r.title.clone(),
+            PrunePlan::Pack { pack, .. } => (MediaType::Show, pack.tmdb_id),
+        }
+    }
+
+    /// The torrents to prune, given the provider `listing` fetched for this swap and the copy it is
+    /// about to swap in (`staged`), or `None` when dedup would then delete that copy again
+    /// ([`undone_by_dedup`]). Nothing is pruned, and the swap goes ahead, while a table dedup judges
+    /// by too cannot be read, since dedup then deletes nothing either. An error says why the swap
+    /// must wait: the cached file lists could not be read, or a language setting changed too
+    /// recently to tell. Called inside [`apply_upgrade`]'s hold of `AppState::redundant_removal`,
+    /// so everything it judges on, the records and, for a pack, its slots and the show's other
+    /// copies, is read under the lock.
     async fn resolve(
         &self,
         app: &AppState,
         listing: &[crate::rd_client::Torrent],
-    ) -> Vec<Prunable> {
-        match self {
-            PrunePlan::Replaced(r) => {
-                prunable_after_swap(
-                    app,
-                    &r.config,
-                    &r.title,
-                    &r.replaced,
-                    listing,
-                    Asked::AtTheSwap,
-                )
-                .await
-            }
+        staged: &StagedUpgrade,
+    ) -> Result<Option<Vec<Prunable>>, String> {
+        let (config, replaced, adopted) = match self {
+            PrunePlan::Replaced(r) => (&r.config, r.replaced.clone(), &[][..]),
             PrunePlan::Pack { pack, config } => {
-                let title = (MediaType::Show, pack.tmdb_id);
-                let superseded = pack.coverage(app).await.resolve(listing);
-                prunable_after_swap(app, config, &title, &superseded, listing, Asked::AtTheSwap)
-                    .await
+                let replaced = pack.coverage(app).await.resolve(listing);
+                (config, replaced, &pack.adopted[..])
             }
-        }
+        };
+        let asked = Asked::AtTheSwap {
+            staged: &staged.hash,
+            adopted,
+        };
+        let title = self.title();
+        judge_the_swap(app, config, &title, &replaced, asked, listing, staged).await
     }
+}
+
+/// The torrents of `replaced` a swap of the title `title` to `staged` prunes, given the provider
+/// `listing` fetched for it ([`LibraryNow::prunable`]), or `None` when dedup would then delete
+/// `staged` again ([`undone_by_dedup`]). Nothing is pruned, and the swap goes ahead, while a table
+/// dedup judges by too cannot be read, since dedup then deletes nothing either. An error says why
+/// the swap must wait: the cached file lists could not be read, or a language setting changed too
+/// recently to tell. Called under `AppState::redundant_removal`.
+async fn judge_the_swap(
+    app: &AppState,
+    config: &crate::config::Config,
+    title: &crate::keeping::TitleKey,
+    replaced: &[String],
+    asked: Asked<'_>,
+    listing: &[crate::rd_client::Torrent],
+    staged: &StagedUpgrade,
+) -> Result<Option<Vec<Prunable>>, String> {
+    let library = match LibraryNow::read(app, config, Some(staged)).await {
+        Ok(library) => library,
+        Err(unread) => {
+            asked.warn_unread(title, &unread);
+            return Ok(Some(Vec::new()));
+        }
+    };
+    let pruned = library.prunable(config, title, replaced, listing, asked);
+    if !undone_by_dedup(&library, config, &staged.hash, &pruned, listing)? {
+        return Ok(Some(pruned));
+    }
+    if library.decided.settling {
+        return Err("a language setting changed less than a day ago".into());
+    }
+    Ok(None)
 }
 
 /// What phase (a2) knows of a pack a swap may prune ([`PrunePlan::Pack`]). The coverage the
@@ -1697,6 +2542,11 @@ struct ReplacedPrune {
 /// - it is protected ([`crate::keeping::protected`]: by rule 31, added directly with a file DMM
 ///   could not place, by ruling 23, a set DMM could not split, or holding a file whose name gives
 ///   only episodes TMDB does not list while placing no episode of its show);
+/// - or an admin keeps a file of it (rule 34 of the unread-files design);
+/// - or a language setting changed less than a day ago (rule 14 of that design);
+/// - or, at a swap, it holds a copy of the swapped title whose place no copy left may take
+///   ([`crate::tasks::irreplaceable_torrents`]). A visit does not know the new copy's languages
+///   before it stages it, so it does not ask;
 /// - or it was added directly and its files are unread, unless a cached file list of it shows a
 ///   single feature-length video ([`crate::acquire::count_feature_videos`]), since the scan has not
 ///   yet said what it holds (rule 50): a list that shows more than one (a set the schema step
@@ -1728,139 +2578,298 @@ async fn prunable_after_swap(
     swapped: &crate::keeping::TitleKey,
     replaced: &[String],
     listing: &[crate::rd_client::Torrent],
-    asked: Asked,
+    asked: Asked<'_>,
 ) -> Vec<Prunable> {
     if replaced.is_empty() {
         return Vec::new();
     }
-    let (media_type, tmdb_id) = swapped;
-    let nothing_pruned = match asked {
-        Asked::AtTheSwap => "pruning nothing",
-        Asked::BeforeStaging => "every torrent a swap would replace counts as staying",
-    };
-    // Read before the records: a correction written after this puts off the prune's deletes
-    // (ruling 25, `Store::claim_for_removal`).
-    let written = app.store.corrections_written();
-    let records = match app.store.try_all_torrents().await {
-        Ok(records) => records,
-        Err(e) => {
-            warn!("upgrade: {media_type:?} tmdb {tmdb_id} the torrent records could not be read ({e}); {nothing_pruned}");
-            return Vec::new();
+    match LibraryNow::read(app, config, None).await {
+        Ok(library) => library.prunable(config, swapped, replaced, listing, asked),
+        Err(unread) => {
+            asked.warn_unread(swapped, &unread);
+            Vec::new()
         }
-    };
-    let lists = match app.store.list_snapshot().await {
-        Ok(lists) => lists,
-        Err(e) => {
-            warn!("upgrade: {media_type:?} tmdb {tmdb_id} the lists could not be read ({e}); {nothing_pruned}");
-            return Vec::new();
+    }
+}
+
+/// What rule 40 and dedup judge a swap by, read afresh in one go ([`LibraryNow::read`]).
+struct LibraryNow {
+    /// `Store::corrections_written` before the records were read: a correction written after that
+    /// puts off the prune's deletes (ruling 25, `Store::claim_for_removal`).
+    written: u64,
+    records: Vec<(String, TorrentRecord)>,
+    lists: crate::store::ListSnapshot,
+    /// What a person said of each release's files: a file a person placed protects nothing (rule 19
+    /// of the re-match design), and a release whose row does not decode serves nothing (ruling 10),
+    /// as dedup reads them.
+    corrections: crate::corrections::AllCorrections,
+    /// What an admin decided, as dedup reads it: a torrent holding another title's live pick is
+    /// needed while that title is kept (rule 18), a copy turned away covers nothing (rule 25), and
+    /// an open pick's copy serves nothing (decision 20).
+    decided: crate::selection::DecidedTables,
+    selection: Vec<(String, crate::store::SelectionEntry)>,
+    /// The ids of the torrents the instant repair hides.
+    hidden: std::collections::HashSet<String>,
+    /// The cached file lists, or why they could not be read.
+    infos: Result<std::collections::HashMap<String, crate::rd_client::TorrentInfo>, String>,
+    /// The file list of the copy about to be swapped in, by its lowercased hash, which the provider
+    /// listing may not show yet.
+    staged: Option<(String, crate::rd_client::TorrentInfo)>,
+}
+
+impl LibraryNow {
+    /// Read it, with the copy `staged` as it will be once its slots name it and the scan has placed
+    /// its files. The error names what could not be read.
+    async fn read(
+        app: &AppState,
+        config: &crate::config::Config,
+        staged: Option<&StagedUpgrade>,
+    ) -> Result<Self, String> {
+        let unread =
+            |what: &str, e: crate::error::AppError| format!("{what} could not be read ({e})");
+        let written = app.store.corrections_written();
+        let mut records =
+            (app.store.try_all_torrents().await).map_err(|e| unread("the torrent records", e))?;
+        let lists = (app.store.list_snapshot().await).map_err(|e| unread("the lists", e))?;
+        let corrections =
+            (app.store.try_all_corrections().await).map_err(|e| unread("the corrections", e))?;
+        if let Some(staged) = staged {
+            for (_, rec) in records
+                .iter_mut()
+                .filter(|(hash, rec)| hash.eq_ignore_ascii_case(&staged.hash) && !rec.files_read())
+            {
+                rec.files = Files::Read(staged.files.clone());
+            }
         }
-    };
-    // What a person said of each release's files: a file a person placed protects nothing (rule 19
-    // of the re-match design), and a release whose row does not decode serves nothing (ruling 10),
-    // as dedup reads them. Without them neither can be told, so nothing is pruned.
-    let corrections = match app.store.try_all_corrections().await {
-        Ok(corrections) => corrections,
-        Err(e) => {
-            warn!("upgrade: {media_type:?} tmdb {tmdb_id} the corrections could not be read ({e}); {nothing_pruned}");
-            return Vec::new();
+        let prefs = &config.acquisition.prefs;
+        let mut decided =
+            crate::selection::DecidedTables::read(&app.store, &records, prefs, now_secs())
+                .await
+                .map_err(|e| unread("what an admin decided", e))?;
+        let mut selection =
+            (app.store.try_all_selection().await).map_err(|e| unread("the slots", e))?;
+        if let Some(staged) = staged {
+            // The swap ends the pick of a slot it moves.
+            for (slot, file_path) in &staged.slot_files {
+                decided.picks.remove(slot);
+                decided.void_picks.remove(slot);
+                selection.retain(|(taken, _)| taken != slot);
+                let entry = crate::store::SelectionEntry {
+                    hash: staged.hash.clone(),
+                    file_path: file_path.clone(),
+                };
+                selection.push((slot.clone(), entry));
+            }
         }
-    };
-    // What an admin decided, as dedup reads it: a torrent holding another title's live pick is
-    // needed while that title is kept (rule 18), a copy turned away covers nothing (rule 25), and
-    // an open pick's copy serves nothing (decision 20). Read afresh with the records, so a pick
-    // swapped in while the pass ran counts.
-    let decided = match crate::selection::DecidedTables::read(&app.store).await {
-        Ok(decided) => decided,
-        Err(e) => {
-            warn!("upgrade: {media_type:?} tmdb {tmdb_id} the turned-away releases or the picks could not be read ({e}); {nothing_pruned}");
-            return Vec::new();
-        }
-    };
-    let (listed, leaving) = crate::keeping::listed_and_leaving(&lists);
-    let mut kept = crate::keeping::kept_titles(
-        &records,
-        &listed,
-        &leaving,
-        now_secs(),
-        config.watchlist.removal_delay_secs,
-    );
-    kept.remove(swapped);
-    let hidden = app.repair_manager.hidden_torrent_ids().await;
-    // The cached file lists. Where none of a torrent's can be read (the read fails, or its row does
-    // not decode), what an unread torrent holds is unknown, and the carve-out below keeps it.
-    let infos = match app.store.try_all_infos().await {
-        Ok(infos) => infos,
-        Err(e) => {
+        Ok(LibraryNow {
+            written,
+            records,
+            lists,
+            corrections,
+            decided,
+            selection,
+            hidden: app.repair_manager.hidden_torrent_ids().await,
+            infos: (app.store.try_all_infos().await)
+                .map_err(|e| unread("the cached file lists", e)),
+            staged: staged.map(|s| (s.hash.to_ascii_lowercase(), s.info.clone())),
+        })
+    }
+
+    /// The cached file lists, none when they could not be read.
+    fn infos(&self) -> impl Iterator<Item = &crate::rd_client::TorrentInfo> {
+        self.infos.iter().flat_map(|infos| infos.values())
+    }
+
+    /// The titles that are kept.
+    fn kept(
+        &self,
+        config: &crate::config::Config,
+    ) -> std::collections::HashSet<crate::keeping::TitleKey> {
+        let (listed, leaving) = crate::keeping::listed_and_leaving(&self.lists);
+        crate::keeping::kept_titles(
+            &self.records,
+            &listed,
+            &leaving,
+            now_secs(),
+            config.watchlist.removal_delay_secs,
+        )
+    }
+
+    /// The torrents that serve, as dedup counts them ([`crate::tasks::serving_torrents`]), and the
+    /// copy about to be swapped in.
+    fn serving(
+        &self,
+        listing: &[crate::rd_client::Torrent],
+    ) -> std::collections::HashMap<String, &crate::rd_client::TorrentInfo> {
+        let mut serving = crate::tasks::serving_torrents(listing, &self.hidden, self.infos());
+        serving.extend(self.staged.iter().map(|(hash, info)| (hash.clone(), info)));
+        serving.retain(|hash, _| !self.corrections.unreadable.contains(hash));
+        serving
+    }
+
+    /// The torrents to prune ([`prunable_after_swap`]).
+    fn prunable(
+        &self,
+        config: &crate::config::Config,
+        swapped: &crate::keeping::TitleKey,
+        replaced: &[String],
+        listing: &[crate::rd_client::Torrent],
+        asked: Asked<'_>,
+    ) -> Vec<Prunable> {
+        let (media_type, tmdb_id) = swapped;
+        let decided = &self.decided;
+        let corrections = &self.corrections;
+        let prefs = &config.acquisition.prefs;
+        // Where none of a torrent's file lists can be read (the read fails, or its row does not
+        // decode), what an unread torrent holds is unknown, and the carve-out below keeps it.
+        if let Err(unread) = &self.infos {
             let kept = match asked {
-                Asked::AtTheSwap => "keeping every unread torrent added directly",
+                Asked::AtTheSwap { .. } => "keeping every unread torrent added directly",
                 Asked::BeforeStaging => "every unread torrent added directly counts as staying",
             };
-            warn!("upgrade: {media_type:?} tmdb {tmdb_id} the cached file lists could not be read ({e}); {kept}");
-            std::collections::HashMap::new()
+            warn!("upgrade: {media_type:?} tmdb {tmdb_id} {unread}; {kept}");
         }
-    };
-    let mut serving = crate::tasks::serving_torrents(listing, &hidden, infos.values());
-    serving.retain(|hash, _| !corrections.unreadable.contains(hash));
-    let without: std::collections::HashSet<String> =
-        replaced.iter().map(|h| h.to_ascii_lowercase()).collect();
-    let needed = crate::tasks::needed_torrents(
-        &records,
-        &kept,
-        &without,
+        let mut kept = self.kept(config);
+        kept.remove(swapped);
+        let serving = self.serving(listing);
+        let without: std::collections::HashSet<String> =
+            replaced.iter().map(|h| h.to_ascii_lowercase()).collect();
+        let needed = crate::tasks::needed_torrents(
+            &self.records,
+            &kept,
+            &without,
+            &serving,
+            prefs,
+            decided.decided(),
+        );
+        // At a swap, the torrents with a copy of the swapped title whose place no copy left may
+        // take. Before staging the new copy's languages are unknown.
+        let irreplaceable = match asked {
+            Asked::BeforeStaging => Default::default(),
+            Asked::AtTheSwap { staged, adopted } => {
+                let mut files: std::collections::HashMap<String, &crate::rd_client::TorrentInfo> =
+                    self.infos()
+                        .map(|info| (info.hash.to_ascii_lowercase(), info))
+                        .collect();
+                files.extend(serving.iter().map(|(hash, info)| (hash.clone(), *info)));
+                // A copy left counts while its torrent can serve. One the scan has no file list of
+                // yet counts too.
+                let present: std::collections::HashSet<String> = listing
+                    .iter()
+                    .filter(|t| t.status == "downloaded" && !self.hidden.contains(&t.id))
+                    .map(|t| &t.hash)
+                    .chain(adopted)
+                    .map(|hash| hash.to_ascii_lowercase())
+                    .filter(|hash| {
+                        !corrections.unreadable.contains(hash)
+                            && (serving.contains_key(hash) || !files.contains_key(hash))
+                    })
+                    .collect();
+                crate::tasks::irreplaceable_torrents(
+                    swapped,
+                    &without,
+                    crate::tasks::AfterTheSwap {
+                        records: &self.records,
+                        selection: &self.selection,
+                        staged,
+                        present: &present,
+                        files: &files,
+                        prefs,
+                        decided: decided.decided(),
+                    },
+                )
+            }
+        };
+        // Per hash, the most feature-length videos any of its cached file lists shows.
+        let mut features: std::collections::HashMap<String, usize> = Default::default();
+        for info in self.infos() {
+            let count = features.entry(info.hash.to_ascii_lowercase()).or_default();
+            *count = (*count).max(crate::acquire::count_feature_videos(info));
+        }
+        let by_hash: std::collections::HashMap<String, &TorrentRecord> = self
+            .records
+            .iter()
+            .map(|(h, rec)| (h.to_ascii_lowercase(), rec))
+            .collect();
+        replaced
+            .iter()
+            .filter(|h| {
+                let lc = h.to_ascii_lowercase();
+                let rec = by_hash.get(&lc);
+                let why = if needed.contains(&lc) {
+                    Some("another title it holds needs it")
+                } else if decided.decided().open(&lc) {
+                    // Read afresh under `redundant_removal`, so a pick opened after the pass read
+                    // the requests counts: the pick job swaps this copy in.
+                    Some("a pick still open names it")
+                } else if decided.judged.holds_a_kept_file(&lc) {
+                    Some("an admin keeps a file of it")
+                } else if decided.settling {
+                    Some("a language setting changed less than a day ago")
+                } else if irreplaceable.contains(&lc) {
+                    Some("no copy left may take the place of one of its own")
+                } else if rec.is_some_and(|rec| crate::keeping::protected(rec, corrections.of(&lc)))
+                {
+                    Some("added directly with a file DMM could not place, a set DMM could not split, or holding only files of a show TMDB has no episode for")
+                } else if rec.is_some_and(|rec| {
+                    rec.origin == Origin::AddedDirectly
+                        && !rec.files_read()
+                        && features.get(&lc) != Some(&1)
+                }) {
+                    Some("added directly, its files unread, and no file list of it showing a single film")
+                } else {
+                    None
+                };
+                match (why, asked) {
+                    (Some(why), Asked::AtTheSwap { .. }) => debug!(
+                        "upgrade: {media_type:?} tmdb {tmdb_id} {} kept: {why}; only the slot moves",
+                        short_hash(h)
+                    ),
+                    (Some(why), Asked::BeforeStaging) => debug!(
+                        "upgrade: {media_type:?} tmdb {tmdb_id} {} would stay after a swap: {why}",
+                        short_hash(h)
+                    ),
+                    (None, _) => {}
+                }
+                why.is_none()
+            })
+            .map(|h| Prunable {
+                hash: h.clone(),
+                judged: crate::store::Judged::of(h, &self.records, corrections, self.written),
+            })
+            .collect()
+    }
+}
+
+/// Ruling V, asked between the check of a staged release and its swap: whether dedup would delete
+/// the copy `staged` once the swap has pruned `pruned`, because a copy the swap leaves serves
+/// everything it holds at least as well. The next visit would then stage the same release again,
+/// and every visit after it. `library` is the library with the copy in its slots
+/// ([`LibraryNow::read`]), and dedup's own planner answers ([`crate::tasks::plan_dedup`]). A copy
+/// that ranks higher than each one left is not undone: it takes its slots, and both stay. An error
+/// says why it cannot be told, and the swap then waits.
+fn undone_by_dedup(
+    library: &LibraryNow,
+    config: &crate::config::Config,
+    staged: &str,
+    pruned: &[Prunable],
+    listing: &[crate::rd_client::Torrent],
+) -> Result<bool, String> {
+    if let Err(unread) = &library.infos {
+        return Err(unread.clone());
+    }
+    let mut serving = library.serving(listing);
+    serving.retain(|hash, _| !pruned.iter().any(|p| p.hash.eq_ignore_ascii_case(hash)));
+    let plan = crate::tasks::plan_dedup(
+        &library.records,
+        &library.kept(config),
+        &library.selection,
         &serving,
         &config.acquisition.prefs,
-        decided.decided(),
+        &library.corrections,
+        library.decided.decided(),
     );
-    // Per hash, the most feature-length videos any of its cached file lists shows.
-    let mut features: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for info in infos.values() {
-        let count = features.entry(info.hash.to_ascii_lowercase()).or_default();
-        *count = (*count).max(crate::acquire::count_feature_videos(info));
-    }
-    let by_hash: std::collections::HashMap<String, &TorrentRecord> = records
-        .iter()
-        .map(|(h, rec)| (h.to_ascii_lowercase(), rec))
-        .collect();
-    replaced
-        .iter()
-        .filter(|h| {
-            let lc = h.to_ascii_lowercase();
-            let rec = by_hash.get(&lc);
-            let why = if needed.contains(&lc) {
-                Some("another title it holds needs it")
-            } else if decided.decided().open(&lc) {
-                // Read afresh under `redundant_removal`, so a pick opened after the pass read the
-                // requests counts: the pick job swaps this copy in.
-                Some("a pick still open names it")
-            } else if rec.is_some_and(|rec| crate::keeping::protected(rec, corrections.of(&lc))) {
-                Some("added directly with a file DMM could not place, a set DMM could not split, or holding only files of a show TMDB has no episode for")
-            } else if rec.is_some_and(|rec| {
-                rec.origin == Origin::AddedDirectly
-                    && !rec.files_read()
-                    && features.get(&lc) != Some(&1)
-            }) {
-                Some("added directly, its files unread, and no file list of it showing a single film")
-            } else {
-                None
-            };
-            match (why, asked) {
-                (Some(why), Asked::AtTheSwap) => debug!(
-                    "upgrade: {media_type:?} tmdb {tmdb_id} {} kept: {why}; only the slot moves",
-                    short_hash(h)
-                ),
-                (Some(why), Asked::BeforeStaging) => debug!(
-                    "upgrade: {media_type:?} tmdb {tmdb_id} {} would stay after a swap: {why}",
-                    short_hash(h)
-                ),
-                (None, _) => {}
-            }
-            why.is_none()
-        })
-        .map(|h| Prunable {
-            hash: h.clone(),
-            judged: crate::store::Judged::of(h, &records, &corrections, written),
-        })
-        .collect()
+    Ok(plan.remove.iter().any(|h| h.eq_ignore_ascii_case(staged)))
 }
 
 /// A torrent [`prunable_after_swap`] lets go, with what it was judged by: its record and its
@@ -1874,9 +2883,27 @@ struct Prunable {
 /// Who asks [`prunable_after_swap`], which its log lines say: a swap, of the torrents it has just
 /// replaced, or a visit before it stages a candidate, of those a swap would replace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Asked {
-    AtTheSwap,
+enum Asked<'a> {
+    AtTheSwap {
+        /// The hash of the copy just swapped in.
+        staged: &'a str,
+        /// The copies adopted earlier this visit, which count as present though the listing may
+        /// not show them yet.
+        adopted: &'a [String],
+    },
     BeforeStaging,
+}
+
+impl Asked<'_> {
+    /// Log that `unread` keeps every torrent whose copy of `swapped` is replaced.
+    fn warn_unread(&self, swapped: &crate::keeping::TitleKey, unread: &str) {
+        let (media_type, tmdb_id) = swapped;
+        let nothing_pruned = match self {
+            Asked::AtTheSwap { .. } => "pruning nothing",
+            Asked::BeforeStaging => "every torrent a swap would replace counts as staying",
+        };
+        warn!("upgrade: {media_type:?} tmdb {tmdb_id} {unread}; {nothing_pruned}");
+    }
 }
 
 /// What a swap replaces the copies of, as dedup compares copies: the film's, or those of these
@@ -1895,8 +2922,10 @@ enum Replacing<'a> {
 /// `tasks::CopyTable` takes, read from the torrent's record now. A record that does not count, is
 /// not settled, or whose files are unread serves nothing in dedup, and gives no rank. The torrents
 /// `staying`, which hold copies the swap does not replace, keep them whatever rule 40 says, and
-/// rank the same way. Nothing is deleted here, so no lock is taken: the swap asks rule 40 again
-/// under `AppState::redundant_removal`.
+/// rank the same way. A copy whose file was read and has the wrong sound or did not pass gives no
+/// rank: the new copy passes its check, and dedup lets no such copy cost one that passed
+/// ([`crate::languages::may_replace`]). Nothing is deleted here, so no lock is taken: the swap asks
+/// rule 40 again under `AppState::redundant_removal`.
 async fn kept_after_swap(
     app: &UpgradePass<'_>,
     swapped: &crate::keeping::TitleKey,
@@ -1958,6 +2987,10 @@ async fn kept_after_swap(
         if !rec.counts() || rec.status != OwnedStatus::Verified {
             continue;
         }
+        let rec = match decided {
+            Some(decided) => decided.judged.as_judged(hash, &rec),
+            None => rec,
+        };
         let episode_files = crate::tasks::episode_copy_files(&rec, tmdb_id);
         for (copy, rank) in copies.iter().zip(ranks.iter_mut()) {
             if decided.is_some_and(|decided| {
@@ -1970,6 +3003,18 @@ async fn kept_after_swap(
                 Some(episode) => episode_files.get(episode).copied(),
             };
             if let Some(file) = file {
+                let slot = match copy {
+                    None => movie_slot(tmdb_id),
+                    Some((s, e)) => crate::store::episode_slot(tmdb_id, *s, *e),
+                };
+                let standing =
+                    decided.map(|decided| decided.judged.standing(hash, &file.path, &slot));
+                if matches!(
+                    standing,
+                    Some(Standing::WrongSound | Standing::Unchecked(_))
+                ) {
+                    continue;
+                }
                 let kept = crate::selection::served_rank(file.quality.as_ref(), &file.path);
                 *rank = (*rank).max(Some(kept));
             }
@@ -2083,11 +3128,12 @@ impl PackPrune {
 /// Shared swap/prune tail used by the movie, per-episode, and pack-correction callers. Fetches the
 /// provider listing ONCE (before the final read check, so there is no network round-trip between
 /// that check and the destructive prune), checks that a copy the swap replaces is still in the
-/// account and that no copy the swap changes is being read, repoints every slot to the staged
-/// release, then prunes what `prune` resolves to against that listing. Non-destructive rollback: a
-/// mid-stage read of a changed copy (`Deferred`), or the replaced copies leaving the account
-/// (`Gone`), fully deletes the staged torrent + drops its records and leaves the current
-/// release intact. It adds nothing, so it never finds the provider busy ([`SwapSkip`]).
+/// account and that no copy the swap changes is being read, settles what `prune` resolves to against
+/// that listing and that dedup would not delete the staged copy again, repoints every slot to the
+/// staged release, then prunes. Non-destructive rollback: a mid-stage read of a changed copy or a
+/// table that cannot be read (`Deferred`), the replaced copies leaving the account (`Gone`), or a
+/// swap dedup would undo (`Undone`) fully deletes the staged torrent + drops its records and leaves
+/// the current release intact. It adds nothing, so it never finds the provider busy ([`SwapSkip`]).
 async fn apply_upgrade(
     app: &UpgradePass<'_>,
     staged: StagedUpgrade,
@@ -2189,6 +3235,24 @@ async fn apply_upgrade(
             short_hash(&staged.hash)
         )));
     }
+    // Judge the swap before it is made: what it prunes, and whether dedup would then delete the
+    // staged copy again (ruling V of the unread-files plan). The lock is still held, so dedup
+    // changes nothing before the prune, which checks each record again (`Store::claim_for_removal`).
+    let pruned = match prune.resolve(app, &listing, &staged).await {
+        Ok(Some(pruned)) => pruned,
+        Ok(None) => {
+            roll_back_recorded(app, &staged).await;
+            app.engine.note_undone_upgrade(&prune.title(), &staged.hash);
+            return Err(SwapSkip::Undone(format!(
+                "dedup would delete {} again for a copy that stays; rolled it back",
+                short_hash(&staged.hash)
+            )));
+        }
+        Err(reason) => {
+            roll_back_recorded(app, &staged).await;
+            return Err(SwapSkip::Deferred(format!("{reason}; deferring the swap")));
+        }
+    };
     for (slot, file_path) in &staged.slot_files {
         if let Err(e) = app
             .store
@@ -2208,7 +3272,6 @@ async fn apply_upgrade(
     }
     // What a swap prunes is a copy the pass's own listing showed, never one adopted this visit, so
     // the listing alone locates its torrents.
-    let pruned = prune.resolve(app, &listing).await;
     if !prune_behind_staged(app, &staged.hash, &pruned, &listing, &[]).await {
         return Err(SwapSkip::Deferred(format!(
             "the record of staged {} no longer stands as it was staged; not pruning what it supersedes",
@@ -2223,9 +3286,10 @@ async fn apply_upgrade(
 /// this" pressed while the pass ran does; one of them holds a live pick the pass did not read
 /// ([`UpgradePass::decided`]; a pass that read no marks read none); or a live pick passes `staged`
 /// over. A pick counts only as the repoint and dedup honour it ([`live_pick`]), so a mark on a
-/// copy turned away for its slot holds nothing (ruling 15). The turned-away releases and the live
-/// marks are read afresh, by a caller holding `AppState::redundant_removal`, and a read that fails
-/// defers too.
+/// copy turned away for its slot holds nothing (ruling 15). Nor when a language setting has changed
+/// since, or a file placed on one of the slots is now kept or no longer has the wrong sound the pass
+/// would replace it for (rules 14 and 34 of the unread-files design). All of it is read afresh, by
+/// a caller holding `AppState::redundant_removal`, and a read that fails defers too.
 async fn decided_since_the_pass_read(
     app: &UpgradePass<'_>,
     staged: &str,
@@ -2233,22 +3297,55 @@ async fn decided_since_the_pass_read(
 ) -> Option<String> {
     let short = short_hash(staged);
     let read_now = async {
-        Ok::<_, crate::error::AppError>(crate::selection::DecidedTables {
-            turned_away: app.store.try_turned_away().await?,
-            picks: app.store.try_live_slot_picks().await?,
-            open_picks: Default::default(),
-        })
+        let records = app.store.try_all_torrents().await?;
+        let prefs = &app.config.acquisition.prefs;
+        let now = crate::selection::DecidedTables::read_all_but_open_picks(
+            &app.store,
+            &records,
+            prefs,
+            now_secs(),
+        )
+        .await?;
+        Ok::<_, crate::error::AppError>((records, now))
     };
-    let now = match read_now.await {
-        Ok(now) => now,
+    let (records, now) = match read_now.await {
+        Ok(read) => read,
         Err(e) => {
             return Some(format!(
-                "the turned-away releases or the picks could not be read before the swap ({e}); deferring"
+                "what an admin decided could not be read before the swap ({e}); deferring"
             ))
         }
     };
+    if now.settling {
+        return Some(format!("{LANGUAGES_SETTLING}; deferring"));
+    }
     let read = app.decided.get();
+    // The files now placed on a slot, with the hash of each one's torrent.
+    let placed_on = |slot: &String| {
+        let mut placed = Vec::new();
+        for (hash, rec) in records.iter().filter(|(_, rec)| rec.counts()) {
+            for file in rec.read_files() {
+                if crate::languages::slots_of(&file.placement).contains(slot) {
+                    placed.push((hash, &file.path));
+                }
+            }
+        }
+        placed
+    };
     for slot in slots {
+        let judged_anew = placed_on(slot).into_iter().any(|(hash, path)| {
+            let was = read.map(|decided| decided.judged.standing(hash, path, slot));
+            match (was, now.judged.standing(hash, path, slot)) {
+                (was, Standing::Kept) => was != Some(Standing::Kept),
+                (Some(Standing::WrongSound), is) => is != Standing::WrongSound,
+                _ => false,
+            }
+        });
+        if judged_anew {
+            return Some(format!(
+                "a file on slot {slot} was kept, or no longer has the wrong sound, since the pass read it; deferring"
+            ));
+        }
         let refused = crate::selection::parse_slot(slot)
             .is_some_and(|key| now.decided().refuses(staged, key.tmdb, key.episode));
         if refused {
@@ -2724,7 +3821,9 @@ impl std::fmt::Display for PickNotSwapped {
 /// swap changes within the idle window of `config` (the configuration the pick job's run started
 /// with) defers it with nothing changed; the pick's record must stand
 /// (`Verified`, counting, holding the title); then every slot and its mark are written in one
-/// transaction, only while each slot still holds what was read ([`crate::store::Store::swap_in_pick_slots`]).
+/// transaction, only while each slot still holds what was read ([`crate::store::Store::swap_in_pick_slots`]),
+/// and with them the end of each decision to keep another copy's file for those slots
+/// ([`keeps_a_pick_ends`]).
 /// What is pruned then: for a film, its other copies ([`supersede_hashes`]); for a show, the copies
 /// that served the slots it filled, once no slot names them and every other episode they hold is
 /// held by another copy. Each through rule 40 ([`prunable_after_swap`]) and a claim right before
@@ -2863,10 +3962,18 @@ pub(crate) async fn swap_in_pick(
     if !stands {
         return Err("the pick's record no longer stands".into());
     }
-    match app.store.swap_in_pick_slots(writes).await {
-        Ok(true) => {}
-        Ok(false) => return Err("a slot changed since the swap read it".into()),
+    let ends = keeps_a_pick_ends(app, &hash, &records, &writes).await?;
+    let ended = match app.store.swap_in_pick_slots(writes, ends).await {
+        Ok(Some(ended)) => ended,
+        Ok(None) => return Err("a slot changed since the swap read it".into()),
         Err(e) => return Err(format!("the slots could not be written ({e})").into()),
+    };
+    for end in ended {
+        info!(
+            "picking: a kept file of {} is no longer kept for {} now the pick is in",
+            short_hash(&end.hash),
+            end.slot
+        );
     }
     info!(
         "picking: {media_type:?} {tmdb_id} now served from the pick {}",
@@ -2878,11 +3985,68 @@ pub(crate) async fn swap_in_pick(
         &title,
         &candidates,
         &listing,
-        Asked::AtTheSwap,
+        Asked::AtTheSwap {
+            staged: &hash,
+            adopted: &[],
+        },
     )
     .await;
     prune_claimed(app, &hash, &pruned, &listing, &[]).await;
     Ok(())
+}
+
+/// The ends of an admin's decisions to keep a file of another copy than the pick `hash` that the
+/// swap writes with the slots of `writes` (rule 37 of the unread-files design), so the repoint does
+/// not give a slot back to the kept file. A decision ends for each slot of `writes` its file is
+/// placed on, whether or not the kept copy is in the account (ruling AH of the unread-files plan),
+/// and stands for the file's other slots: by the copy's record, or with no record by the slots the
+/// decision stored when it was made. One already ended for a slot is not ended again. A row that
+/// does not decode holds nothing and is passed over (ruling AG). Keeps that cannot be read hold the
+/// pick back, since a kept file would take the slot back from it.
+async fn keeps_a_pick_ends(
+    app: &AppState,
+    hash: &str,
+    records: &[(String, crate::torrents::TorrentRecord)],
+    writes: &[crate::store::PickSlotWrite],
+) -> Result<Vec<crate::store::KeepEnd>, PickNotSwapped> {
+    let keeps = app
+        .store
+        .try_all_keeps()
+        .await
+        .map_err(|e| format!("the kept files could not be read ({e})"))?;
+    let mut ends = Vec::new();
+    for (kept_hash, rows) in &keeps {
+        if kept_hash.eq_ignore_ascii_case(hash) {
+            continue;
+        }
+        let rec = records
+            .iter()
+            .find(|(h, _)| h.eq_ignore_ascii_case(kept_hash))
+            .map(|(_, rec)| rec);
+        for (path, row) in rows {
+            let Some(keep) = row else {
+                continue;
+            };
+            let slots = match rec {
+                Some(rec) => match rec.read_files().iter().find(|f| &f.path == path) {
+                    Some(file) => crate::languages::slots_of(&file.placement),
+                    None => continue,
+                },
+                None => keep.slots.clone(),
+            };
+            for write in writes.iter().filter(|w| slots.contains(&w.slot)) {
+                if keep.ended_for.contains(&write.slot) {
+                    continue;
+                }
+                ends.push(crate::store::KeepEnd {
+                    hash: kept_hash.clone(),
+                    path: path.clone(),
+                    slot: write.slot.clone(),
+                });
+            }
+        }
+    }
+    Ok(ends)
 }
 
 /// Whether a candidate's addon-reported file is a container the probe can never read (a known file
@@ -2933,21 +4097,25 @@ async fn corrected_away_from(
 
 /// What an admin decided (rules 17 to 20 and 29 of the releases design): the releases turned away,
 /// the live pick marks and the picks still open ([`crate::selection::DecidedTables::read`]), read
-/// once for the pass. A read that fails defers, so nothing is staged until the tables can be read
-/// (decision 11 of the releases plan).
+/// once for the pass, and with them what the languages of each file count as. A read that fails
+/// defers, so nothing is staged until the tables can be read (decision 11 of the releases plan).
 async fn decided<'p>(
     app: &'p UpgradePass<'_>,
 ) -> Result<&'p crate::selection::DecidedTables, UpgradeSkip> {
     app.decided
-        .get_or_try_init(|| crate::selection::DecidedTables::read(&app.store))
+        .get_or_try_init(|| async {
+            let records = app.store.try_all_torrents().await?;
+            let prefs = &app.config.acquisition.prefs;
+            crate::selection::DecidedTables::read(&app.store, &records, prefs, now_secs()).await
+        })
         .await
         .map_err(|e| {
             app.decided_failed
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             warn!(
-                "upgrade: the turned-away releases or the picks could not be read ({e}); no title is searched for until they can be"
+                "upgrade: what an admin decided could not be read ({e}); no title is searched for until it can be"
             );
-            UpgradeSkip::Deferred("the turned-away releases or the picks could not be read".into())
+            UpgradeSkip::Deferred("what an admin decided could not be read".into())
         })
 }
 
@@ -2968,13 +4136,6 @@ async fn stopgap_tables<'p>(
         return None;
     }
     decided(app).await.ok()
-}
-
-/// The releases an admin turned away (rule 29 of the releases design), as [`decided`] reads them.
-async fn turned_away<'p>(
-    app: &'p UpgradePass<'_>,
-) -> Result<&'p crate::turned_away::TurnedAway, UpgradeSkip> {
-    decided(app).await.map(|decided| &decided.turned_away)
 }
 
 /// The live pick of `slot` (rules 16 and 17 of the releases design): its mark, live while the slot
@@ -3034,7 +4195,8 @@ fn refuses_season(away: &crate::corrections::Away, season: u32) -> bool {
 /// hashes, releases a person corrected away from the title or the episode `req` names (rule 20 of
 /// the re-match design) or an admin turned away for either (rule 29 of the releases design) or
 /// passed over for that slot when they picked the copy it holds ([`passed_over_for`], rule 17),
-/// for a film a release of several films (a set, rule 33: its search result
+/// releases dropped before because dedup would have deleted them again ([`undone_by_dedup`]), for
+/// a film a release of several films (a set, rule 33: its search result
 /// shows one, [`release::search_result_shows_a_set`], or its file list showed one,
 /// `AcquisitionEngine::is_known_set`), candidates whose reported file is a known-unverifiable
 /// container ([`known_unverifiable`]) and anything failing `score()`'s hard filters (ceiling / cam /
@@ -3090,6 +4252,7 @@ async fn rank_changes(
     let passed_over = slot
         .map(|slot| passed_over_for(decided, &slot))
         .unwrap_or_default();
+    let title = (MediaType::from(media), tmdb_id);
     let mut scored: Vec<(release::RankKey, release::ReleaseInfo, release::Improvement)> =
         Vec::new();
     for raw in raws {
@@ -3111,6 +4274,11 @@ async fn rank_changes(
             continue;
         }
         if turned_away.refuses(&hash, media, tmdb_id, &wanted) || passed_over.contains(&hash) {
+            continue;
+        }
+        // Nor one dropped before its swap because dedup would have deleted it again (ruling V of
+        // the unread-files plan).
+        if app.engine.upgrade_was_undone(&title, &hash) {
             continue;
         }
         // Rule 33: a film is never upgraded to a release of several films, whose search result
@@ -3238,6 +4406,8 @@ async fn try_upgrade_movie(
     owned_rec: &TitleCopy,
     idle_window: Duration,
 ) -> Result<(), UpgradeSkip> {
+    // Read first, since a copy is weighed by what its file counts as ([`weighed`]).
+    let decided = decided(app).await?;
     // The film's copies (rules 5 and 39): the torrents among `owned_hashes` (those still in the
     // provider account, which the pass passes) that hold a copy of it, each read as the film's own
     // file ([`film_copy_of`]), whatever else the torrent holds. A torrent that holds the film only
@@ -3267,8 +4437,9 @@ async fn try_upgrade_movie(
     //    upgraded as though it held only its other copies, and when it holds no other, the
     //    reconcile job fetches it as a missing film. A pick is judged against its own quality
     //    (rule 17 of the releases design): while the film's slot holds a live pick, the picked copy
-    //    alone sets the bar.
-    let decided = decided(app).await?;
+    //    alone sets the bar. Nor does a copy with the wrong sound set one (rule 20 of the
+    //    unread-files design): beside other copies it is replaced with them, and when every copy not
+    //    turned away has it, the bar is unknown quality, so the best release ready takes its place.
     // A copy of a pick still open is the pick job's, which swaps it in: reconsider the film once
     // the pick has ended, as a film with a `Pending` copy waits for `observe`.
     if holds_an_open_pick(decided, owned_hashes) {
@@ -3276,6 +4447,21 @@ async fn try_upgrade_movie(
             "a copy of the film belongs to a pick still open; deferring".into(),
         ));
     }
+    let mut standings: std::collections::HashMap<&String, (String, Standing)> =
+        std::collections::HashMap::new();
+    for h in &film_copies {
+        if let Some(found) = film_standing(app, decided, h, tmdb_id).await {
+            standings.insert(h, found);
+        }
+    }
+    let standing = |h: &String| standings.get(h).map_or(Standing::Unjudged, |(_, s)| *s);
+    // A kept file holds the film's slot (rule 34 of the unread-files design).
+    if film_copies.iter().any(|h| standing(h) == Standing::Kept) {
+        return Err(UpgradeSkip::NoChange(
+            "an admin keeps a copy of the film".into(),
+        ));
+    }
+    let wrong_sound = |h: &String| standing(h) == Standing::WrongSound;
     let turned_away = &decided.turned_away;
     let picked: Option<String> = live_pick(decided, &movie_slot(tmdb_id))
         .and_then(|mark| {
@@ -3284,22 +4470,29 @@ async fn try_upgrade_movie(
                 .find(|h| h.eq_ignore_ascii_case(&mark.hash))
         })
         .cloned();
-    let bar_copies: Vec<String> = match &picked {
+    let not_refused = film_copies
+        .iter()
+        .filter(|h| !turned_away.refuses(h, MediaKind::Movie, tmdb_id, &[]));
+    let (wrong_copies, right_copies): (Vec<String>, Vec<String>) =
+        not_refused.cloned().partition(wrong_sound);
+    let bar_copies = match &picked {
         Some(pick) => vec![pick.clone()],
-        None => film_copies
-            .iter()
-            .filter(|h| !turned_away.refuses(h, MediaKind::Movie, tmdb_id, &[]))
-            .cloned()
-            .collect(),
+        None => right_copies,
     };
-    if bar_copies.is_empty() && !film_copies.is_empty() {
+    let only_wrong_sound = bar_copies.is_empty() && !wrong_copies.is_empty();
+    if bar_copies.is_empty() && !only_wrong_sound && !film_copies.is_empty() {
         return Err(UpgradeSkip::NoChange(
             "every copy of the film is turned away; it is fetched as a missing film".into(),
         ));
     }
-    let Some(current) = best_owned_quality(app, MediaKind::Movie, tmdb_id, &bar_copies).await
-    else {
-        return Err(UpgradeSkip::NoChange("no owned copy left".into()));
+    // The bar, with what the file of the copy that sets it counts as.
+    let (current, bar_standing, bar_hash) = if only_wrong_sound {
+        (QualitySummary::unknown(), Standing::Unjudged, None)
+    } else {
+        match best_owned_quality(app, MediaKind::Movie, tmdb_id, &bar_copies).await {
+            Some((current, hash)) => (current, standing(hash), Some(hash)),
+            None => return Err(UpgradeSkip::NoChange("no owned copy left".into())),
+        }
     };
     // A `Pending` copy is `observe`'s: it is still downloading or unchecked, and `observe` repoints
     // the film's slot to it once it settles. A swap now would prune it mid-download (an uncached
@@ -3340,6 +4533,36 @@ async fn try_upgrade_movie(
             "served copy is over-ceiling and retained (corrective downgrade gated off)".into(),
         ));
     }
+    // The files a search is made for, when they have the wrong sound and nothing else is held, or
+    // when the file that sets the bar was read and is unchecked (ruling AK of the unread-files
+    // plan): each is searched for again only after a week, or once a changed setting has settled.
+    let searched_for: Vec<(&String, &String)> = if only_wrong_sound {
+        let files = wrong_copies.iter();
+        files
+            .filter_map(|h| Some((h, &standings.get(h)?.0)))
+            .collect()
+    } else if let (Standing::Unchecked(_), Some(hash)) = (bar_standing, bar_hash) {
+        standings
+            .get(hash)
+            .map(|(path, _)| (hash, path))
+            .into_iter()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if !searched_for.is_empty()
+        && !searched_for
+            .iter()
+            .any(|(h, path)| due_a_search(decided, h, path))
+    {
+        return Err(UpgradeSkip::NoChange(
+            "a replacement for its wrong sound or unchecked tracks was searched for less than a week ago".into(),
+        ));
+    }
+    let for_languages = only_wrong_sound || current.unverified;
+    if for_languages && !app.language_swaps_left() {
+        return Err(UpgradeSkip::Deferred(ENOUGH_REPLACED.into()));
+    }
     // Torrentio is IMDB-keyed: a record whose IMDB id never resolved (stored empty) can't be
     // scraped, so skip before the network call rather than issuing a fruitless empty-key request
     // every budgeted tick (mirrors `build_acquire_request`'s skip on the acquisition path). Resolve
@@ -3374,11 +4597,23 @@ async fn try_upgrade_movie(
         &req,
     )
     .await?;
+    let floor_copies: Vec<String> = film_copies
+        .iter()
+        .filter(|h| !wrong_sound(h))
+        .cloned()
+        .collect();
     drop_downgrades_below(
         &mut ranked,
-        within_ceiling_floor(app, MediaKind::Movie, tmdb_id, &film_copies).await,
+        within_ceiling_floor(app, MediaKind::Movie, tmdb_id, &floor_copies).await,
     );
+    ranked.retain(|(cand, _)| keeps_the_tier(cand, &current, bar_standing));
+    let found_nothing = async || {
+        for (hash, path) in &searched_for {
+            note_searched(app, hash, path).await;
+        }
+    };
     if ranked.is_empty() {
+        found_nothing().await;
         return Err(UpgradeSkip::NoChange("no meaningful upgrade".into()));
     }
     // The movie baseline spans every copy of the film in the account (the swap replaces the
@@ -3398,15 +4633,17 @@ async fn try_upgrade_movie(
     // as collateral. A torrent that held a replaced copy is pruned only when rule 40 lets it go
     // ([`prunable_after_swap`]); otherwise only the slot moves. With a live pick the candidate was
     // judged against the pick alone, so the swap replaces the pick and the copies no better than
-    // it; a copy above the pick is not replaced, and rule 40 or dedup settles it.
+    // it, those with the wrong sound among them; a copy above the pick is not replaced, and rule 40
+    // or dedup settles it.
     let replaceable: Vec<String> = match &picked {
         Some(_) => group_owned
             .iter()
-            .filter(|(_, copy)| {
-                copy.quality.as_ref().is_none_or(|q| {
-                    release::is_target_improvement(&current, q, &app.config.acquisition.prefs)
-                        != release::Improvement::Upgrade
-                })
+            .filter(|(h, copy)| {
+                wrong_sound(h)
+                    || copy.quality.as_ref().is_none_or(|q| {
+                        release::is_target_improvement(&current, q, &app.config.acquisition.prefs)
+                            != release::Improvement::Upgrade
+                    })
             })
             .map(|(h, _)| h.clone())
             .collect(),
@@ -3441,7 +4678,9 @@ async fn try_upgrade_movie(
         if !downgrade_allowed_or_log(app, tmdb_id, imp, old_hash, stopgap, &current, &cand) {
             break;
         }
-        if !kept.worth_staging(tmdb_id, &cand, &app.config.acquisition.prefs) {
+        if !kept.worth_staging(tmdb_id, &cand, &app.config.acquisition.prefs)
+            || never_answers(app, MediaKind::Movie, tmdb_id, &cand.info_hash)
+        {
             continue;
         }
         // Read re-check before staging each candidate (mirrors correct_over_ceiling_packs).
@@ -3450,15 +4689,15 @@ async fn try_upgrade_movie(
                 "a copy of the film is being read; deferring upgrade".into(),
             ));
         }
+        may_stage(app).await?;
+        if !app.may_add_for_languages(for_languages) {
+            return Err(UpgradeSkip::Deferred(ENOUGH_REPLACED.into()));
+        }
         match stage_and_verify(app, tmdb_id, &req, &cand).await {
             Ok(staged) => {
-                apply_upgrade(
+                let swapped = apply_upgrade(
                     app,
-                    StagedUpgrade {
-                        hash: staged.0.clone(),
-                        torrent_id: staged.1,
-                        slot_files: vec![(movie_slot(tmdb_id), staged.2)],
-                    },
+                    staged,
                     PrunePlan::Replaced(ReplacedPrune {
                         title: (MediaType::Movie, tmdb_id),
                         replaced: supersede.clone(),
@@ -3466,11 +4705,22 @@ async fn try_upgrade_movie(
                     }),
                     idle_window,
                 )
-                .await?;
+                .await;
+                match swapped {
+                    Ok(()) => {}
+                    Err(SwapSkip::Undone(reason)) => {
+                        info!("upgrade: tmdb {tmdb_id} {reason}; trying the next release");
+                        continue;
+                    }
+                    Err(skip) => return Err(skip.into()),
+                }
+                if for_languages {
+                    app.count_language_swap();
+                }
                 info!(
                     "upgrade: tmdb {} swapped to {}",
                     tmdb_id,
-                    short_hash(&staged.0)
+                    short_hash(&cand.info_hash)
                 );
                 return Ok(());
             }
@@ -3481,6 +4731,7 @@ async fn try_upgrade_movie(
             Err(skip @ (UpgradeSkip::Deferred(_) | UpgradeSkip::Busy(_))) => return Err(skip),
         }
     }
+    found_nothing().await;
     Err(UpgradeSkip::NoChange(
         "no acceptable upgrade candidate".into(),
     ))
@@ -3541,14 +4792,14 @@ async fn staged_torrent_info(
 
 /// Add the candidate, select its feature file and wait for it to resolve (it should be cached) via
 /// [`stage_and_await_cached`], run the shared title and probe gates ([`check_staged`]), record it
-/// Verified and `Fetched`, and return (hash, torrent_id, selected_file_path). On any
+/// Verified and `Fetched`, and return it for the film's slot. On any
 /// failure the candidate is cleaned up and the current release is left untouched (non-destructive).
 async fn stage_and_verify(
     app: &UpgradePass<'_>,
     tmdb_id: u64,
     base_req: &crate::store::AcquireRequest,
     cand: &release::ReleaseInfo,
-) -> Result<(String, String, String), UpgradeSkip> {
+) -> Result<StagedUpgrade, UpgradeSkip> {
     let hash = cand.info_hash.clone();
     let corrections = staging_corrections(app, tmdb_id, &hash).await?;
     // A provider add/info failure is transient → Deferred (retry next tick, keep the cursor) rather
@@ -3608,6 +4859,7 @@ async fn stage_and_verify(
     .map_err(StagedReject::into_skip)?;
     // Record it Verified and `Fetched`; on a failed write the candidate is rolled back and the
     // title deferred ([`record_staged`]).
+    let quality = QualitySummary::of(cand, &app.config.acquisition.prefs);
     record_staged(
         app,
         &hash,
@@ -3618,12 +4870,26 @@ async fn stage_and_verify(
             added_at: now_secs(),
             status: OwnedStatus::Verified,
             provides: vec![],
-            quality: Some(QualitySummary::of(cand, &app.config.acquisition.prefs)),
+            quality: Some(quality.clone()),
         },
     )
     .await
     .map_err(UpgradeSkip::Deferred)?;
-    Ok((hash, torrent_id, selected_path))
+    let bytes = fresh.files.iter().find(|f| f.path == selected_path);
+    let film = FileRecord {
+        path: selected_path.clone(),
+        bytes: bytes.map_or(0, |f| f.bytes),
+        placement: Placement::Film { tmdb_id },
+        quality: Some(quality),
+        numbering: crate::numbering::FileNumbering::AsNamed,
+    };
+    Ok(StagedUpgrade {
+        hash,
+        torrent_id,
+        slot_files: vec![(movie_slot(tmdb_id), selected_path)],
+        info: fresh,
+        files: vec![film],
+    })
 }
 
 /// Record a staged, verified candidate (`hash`, added as `torrent_id`) — the last step of every
@@ -4033,9 +5299,13 @@ fn pack_no_regression(
 /// with no recorded quality counts as [`QualitySummary::unknown`] — both axes unknown, the lowest —
 /// so it never blocks a pack (an over-ceiling copy is never unknown: its quality is re-derived from
 /// its file name at tick start, and its known resolution then blocks every within-ceiling pack).
+/// Under what an admin decided and the files' languages (`decided`), a file with the wrong sound
+/// sets no bar (rule 20 of the unread-files design), and an episode an admin keeps a file of is
+/// left out, as consolidation leaves it alone (rule 34).
 fn season_owned_quality(
     owned: &[(String, TitleCopy)],
     records: &std::collections::HashMap<String, TorrentRecord>,
+    decided: &crate::selection::DecidedTables,
     tmdb_id: u64,
     season: u32,
 ) -> Vec<(u32, QualitySummary)> {
@@ -4043,6 +5313,15 @@ fn season_owned_quality(
     for (hash, rec) in owned {
         let record = records.get(&hash.to_ascii_lowercase());
         for &(s, e) in rec.provides.iter().filter(|(s, _)| *s == season) {
+            if keeps_a_file_of(decided, records, tmdb_id, (s, e)) {
+                continue;
+            }
+            let wrong_sound = record
+                .and_then(|record| standing_in(decided, hash, record, tmdb_id, Some((s, e))))
+                .is_some_and(|(_, standing)| standing == Standing::WrongSound);
+            if wrong_sound {
+                continue;
+            }
             let q = episode_quality(rec, record, tmdb_id, (s, e))
                 .unwrap_or_else(QualitySummary::unknown);
             out.push((e, q));
@@ -4185,21 +5464,47 @@ static EPISODE_RANGE_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock
 /// fetched again at what is cached), and a pack dropped for a file below the old copy then waits
 /// for a restart: a consolidation is put off, and no copy is lost. In memory only: kept out of the
 /// acquisition blacklist, which would also keep the pack from being acquired for one of its
-/// episodes. Scoped to one `AppState` (by its `engine`; a `Weak` keeps the address from being
-/// reused), so separate states never share entries.
-type NotSeasonPacks = Vec<(
-    std::sync::Weak<crate::acquire::AcquisitionEngine>,
-    std::collections::HashSet<(u64, u32, String)>,
-)>;
-static NOT_SEASON_PACKS: std::sync::Mutex<NotSeasonPacks> = std::sync::Mutex::new(Vec::new());
+/// episodes. Only consolidation reads it: a pack it cannot use may still replace a pack whole
+/// (rule 26 of the unread-files design, pack correction). Scoped to one `AppState` (by its
+/// `engine`; a `Weak` keeps the address from being reused), so separate states never share
+/// entries.
+static NOT_SEASON_PACKS: std::sync::Mutex<PackMemo> = std::sync::Mutex::new(Vec::new());
 
-/// Run `f` on this `AppState`'s [`NOT_SEASON_PACKS`] entry, dropping the entries of states that are
-/// gone.
-fn with_not_season_packs<R>(
+/// Packs with a file a swap would put in a slot whose tracks cannot be parsed
+/// ([`check_staged_pack`], ruling AA of the unread-files plan), as `(tmdb_id, season, lowercased
+/// hash)`. Their files never change, so neither consolidation nor a pack's replacement stages one
+/// again for the season until a restart. In memory only, and scoped as [`NOT_SEASON_PACKS`] is.
+static UNREADABLE_PACKS: std::sync::Mutex<PackMemo> = std::sync::Mutex::new(Vec::new());
+
+/// A memory of packs per `AppState` ([`NOT_SEASON_PACKS`], [`UNREADABLE_PACKS`]).
+type PackMemo = Memo<std::collections::HashSet<(u64, u32, String)>>;
+
+/// A memory per `AppState`, kept for the process's life.
+type Memo<T> = Vec<(std::sync::Weak<crate::acquire::AcquisitionEngine>, T)>;
+
+/// A title, as `(is a film, TMDB id)`, and a release's lowercased hash: what [`UNANSWERED`] counts
+/// by.
+type UnansweredKey = (bool, u64, String);
+
+/// On how many passes a release's check gave no answer for a title (a read of its file failed
+/// transiently), as [`UnansweredKey`]s. A check that never answers would end the title's visit on
+/// every pass, so the releases below it would never be tried, and the release would be added and
+/// deleted every day. From [`UNANSWERED_PASSES`] on, the upgrade pass passes it over for the title
+/// until a restart (ruling AL of the unread-files plan). Scoped as [`NOT_SEASON_PACKS`] is. A pick
+/// neither counts nor asks: an admin chose that release.
+static UNANSWERED: std::sync::Mutex<Memo<std::collections::HashMap<UnansweredKey, u32>>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// After how many passes whose check of a release gave no answer [`UNANSWERED`] passes it over.
+const UNANSWERED_PASSES: u32 = 3;
+
+/// Run `f` on this `AppState`'s entry of `memo`, dropping the entries of states that are gone.
+fn with_memo<T: Default, R>(
+    memo: &std::sync::Mutex<Memo<T>>,
     app: &AppState,
-    f: impl FnOnce(&mut std::collections::HashSet<(u64, u32, String)>) -> R,
+    f: impl FnOnce(&mut T) -> R,
 ) -> R {
-    let mut memo = NOT_SEASON_PACKS
+    let mut memo = memo
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     memo.retain(|(w, _)| w.strong_count() > 0);
@@ -4207,10 +5512,7 @@ fn with_not_season_packs<R>(
     let i = match memo.iter().position(|(w, _)| std::ptr::eq(w.as_ptr(), me)) {
         Some(i) => i,
         None => {
-            memo.push((
-                std::sync::Arc::downgrade(&app.engine),
-                std::collections::HashSet::new(),
-            ));
+            memo.push((std::sync::Arc::downgrade(&app.engine), T::default()));
             memo.len() - 1
         }
     };
@@ -4219,16 +5521,70 @@ fn with_not_season_packs<R>(
 
 /// Whether `hash` already staged as unusable for `season` ([`NOT_SEASON_PACKS`]).
 fn known_not_a_season_pack(app: &AppState, tmdb_id: u64, season: u32, hash: &str) -> bool {
-    with_not_season_packs(app, |m| {
+    with_memo(&NOT_SEASON_PACKS, app, |m| {
         m.contains(&(tmdb_id, season, hash.to_ascii_lowercase()))
     })
 }
 
 /// Remember that `hash` is unusable as a pack for `season` ([`NOT_SEASON_PACKS`]).
 fn remember_not_a_season_pack(app: &AppState, tmdb_id: u64, season: u32, hash: &str) {
-    with_not_season_packs(app, |m| {
+    with_memo(&NOT_SEASON_PACKS, app, |m| {
         m.insert((tmdb_id, season, hash.to_ascii_lowercase()));
     });
+}
+
+/// Whether `hash` was deleted for `season` for a file whose tracks cannot be parsed
+/// ([`UNREADABLE_PACKS`]).
+fn known_unreadable_pack(app: &AppState, tmdb_id: u64, season: u32, hash: &str) -> bool {
+    with_memo(&UNREADABLE_PACKS, app, |m| {
+        m.contains(&(tmdb_id, season, hash.to_ascii_lowercase()))
+    })
+}
+
+/// Remember that `hash` was deleted for `season` for a file whose tracks cannot be parsed
+/// ([`UNREADABLE_PACKS`]).
+fn remember_unreadable_pack(app: &AppState, tmdb_id: u64, season: u32, hash: &str) {
+    with_memo(&UNREADABLE_PACKS, app, |m| {
+        m.insert((tmdb_id, season, hash.to_ascii_lowercase()));
+    });
+}
+
+/// The key of the release `hash` for the title `kind` `tmdb_id` in [`UNANSWERED`].
+fn unanswered_key(kind: MediaKind, tmdb_id: u64, hash: &str) -> UnansweredKey {
+    (kind == MediaKind::Movie, tmdb_id, hash.to_ascii_lowercase())
+}
+
+/// Whether the check of `hash` for the title `kind` `tmdb_id` gave no answer on
+/// [`UNANSWERED_PASSES`] passes, so the pass passes it over ([`UNANSWERED`]).
+fn never_answers(app: &AppState, kind: MediaKind, tmdb_id: u64, hash: &str) -> bool {
+    let key = unanswered_key(kind, tmdb_id, hash);
+    with_memo(&UNANSWERED, app, |m| {
+        m.get(&key).is_some_and(|n| *n >= UNANSWERED_PASSES)
+    })
+}
+
+/// Count that the check of `hash` for the title `kind` `tmdb_id` gave no answer in this pass, once
+/// a pass ([`UNANSWERED`]). A pick's pass counts nothing.
+fn note_unanswered(app: &UpgradePass<'_>, kind: MediaKind, tmdb_id: u64, hash: &str) {
+    let key = unanswered_key(kind, tmdb_id, hash);
+    if !app.counts_unanswered {
+        return;
+    }
+    let mut seen = app.unanswered.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.insert(key.clone()) {
+        return;
+    }
+    let passes = with_memo(&UNANSWERED, app, |m| {
+        let passes = m.entry(key).or_default();
+        *passes += 1;
+        *passes
+    });
+    if passes == UNANSWERED_PASSES {
+        info!(
+            "upgrade: {kind:?} tmdb {tmdb_id} the check of {} gave no answer on {passes} passes; the releases below it are tried until a restart",
+            short_hash(hash)
+        );
+    }
 }
 
 // ── per-episode upgrade/downgrade + over-ceiling pack correction ──────────────────────────────
@@ -4282,6 +5638,42 @@ const MOVE_WAITS: &str = "a move to another debrid account is waiting";
 /// unstamped: what it had in hand is settled and recorded, and the rest waits for the next pass.
 fn move_waits(app: &AppState) -> bool {
     app.run_gate.switch_waiting()
+}
+
+/// Why the pass stages nothing in the day after a language setting changed.
+const LANGUAGES_SETTLING: &str = "a language setting changed less than a day ago";
+
+/// Asked by every site of the pass right before it stages a release, so that none is added, checked
+/// and deleted only because its swap could not be made. In the day after a language setting changed
+/// (rule 14 of the unread-files design) the pass stops as at a busy provider. While the cached file
+/// lists cannot be read the title is deferred, since a swap is judged by them
+/// ([`undone_by_dedup`]). Once they have been read in a pass they are not read again for this
+/// question: the swap reads them anyway. An admin's pick does not ask ([`stage_pick`]).
+async fn may_stage(app: &UpgradePass<'_>) -> Result<(), UpgradeSkip> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let changed_at = app.store.languages_changed_at().await.map_err(|e| {
+        UpgradeSkip::Deferred(format!(
+            "when a language setting last changed could not be read ({e})"
+        ))
+    })?;
+    if crate::languages::settling(changed_at, now_secs()) {
+        return Err(UpgradeSkip::Busy(LANGUAGES_SETTLING.into()));
+    }
+    if app.infos_readable.load(Relaxed) {
+        return Ok(());
+    }
+    match app.store.try_all_infos().await {
+        Ok(_) => {
+            app.infos_readable.store(true, Relaxed);
+            Ok(())
+        }
+        Err(e) => {
+            warn!("upgrade: the cached file lists could not be read ({e}); nothing is staged until they can be");
+            Err(UpgradeSkip::Deferred(
+                "the cached file lists could not be read".into(),
+            ))
+        }
+    }
 }
 
 /// Add `hash`, select its video files (`selection`), and poll for the cached verdict. The staging
@@ -4394,15 +5786,14 @@ async fn stage_and_await_cached(
 /// that belongs to consolidation, not the per-episode path — and a candidate that turns out to lack
 /// the target episode), validate the title, and probe the same audio/subtitle gate as acquisition.
 /// On success records the torrent as fetched for the episode ([`record_staged`]: `Verified`,
-/// `Fetched`) and returns `(hash, torrent_id, file_path)`. On any failure the staged torrent is cleaned up and the
-/// current release is left untouched (non-destructive). Episodes are read as acquisition reads them
-/// ([`crate::acquire::episode_files_as_corrected`]: the release's corrections first, then the
-/// names, read in the numbering of the search for the target episode), so a single-file release
-/// that names its episode by an
-/// absolute number and no code (`[Group] Show - 05 (1080p).mkv`) is a single. A candidate that is
-/// no single for ANY episode — its files carry more than one distinct episode, or none that maps to
-/// one — is added to `not_singles` ([`EpisodeTick::not_singles`]): it is rejected here for every
-/// target episode, so the caller skips it for the rest of the tick.
+/// `Fetched`) and returns it for the episode's slot. On any failure the staged torrent is cleaned up
+/// and the current release is left untouched (non-destructive). Episodes are read as acquisition
+/// reads them ([`crate::acquire::episode_files_as_corrected`]: the release's corrections first, then
+/// the names, read in the numbering of the search for the target episode), so a single-file release
+/// that names its episode by an absolute number and no code (`[Group] Show - 05 (1080p).mkv`) is a
+/// single. A candidate that is no single for ANY episode — its files carry more than one distinct
+/// episode, or none that maps to one — is added to `not_singles` ([`EpisodeTick::not_singles`]): it
+/// is rejected here for every target episode, so the caller skips it for the rest of the tick.
 async fn stage_episode_candidate(
     app: &UpgradePass<'_>,
     tmdb_id: u64,
@@ -4410,7 +5801,7 @@ async fn stage_episode_candidate(
     cand: &release::ReleaseInfo,
     (season, episode): (u32, u32),
     not_singles: &mut std::collections::HashSet<String>,
-) -> Result<(String, String, String), UpgradeSkip> {
+) -> Result<StagedUpgrade, UpgradeSkip> {
     let hash = cand.info_hash.clone();
     let corrections = staging_corrections(app, tmdb_id, &hash).await?;
     let StagedTorrent {
@@ -4493,6 +5884,7 @@ async fn stage_episode_candidate(
         Some(_) => probe_req.clone(),
         None => base_req.clone(),
     };
+    let quality = QualitySummary::of(cand, &app.config.acquisition.prefs);
     record_staged(
         app,
         &hash,
@@ -4503,12 +5895,20 @@ async fn stage_episode_candidate(
             added_at: now_secs(),
             status: OwnedStatus::Verified,
             provides: vec![(season, episode)],
-            quality: Some(QualitySummary::of(cand, &app.config.acquisition.prefs)),
+            quality: Some(quality.clone()),
         },
     )
     .await
     .map_err(UpgradeSkip::Deferred)?;
-    Ok((hash, torrent_id, file_path))
+    let files = staged_show_files(&fresh, tmdb_id, &quality, &corrections, numbering, searched);
+    let slot = crate::store::episode_slot(tmdb_id, season, episode);
+    Ok(StagedUpgrade {
+        hash,
+        torrent_id,
+        slot_files: vec![(slot, file_path)],
+        info: fresh,
+        files,
+    })
 }
 
 /// Pure: may the multi-episode pack `pack_hash` be PRUNED once the slot for `repointed` moves to a
@@ -4604,6 +6004,85 @@ async fn pack_split_candidates(
             && !not_singles.contains(&cand.info_hash.to_ascii_lowercase())
     });
     Ok(ranked)
+}
+
+/// What every search of phase (a2) for a single to move an episode of a pack to has in common.
+struct SingleSearch<'a> {
+    imdb_id: &'a str,
+    /// The pack's request, whose season and episode each search sets.
+    request: &'a crate::store::AcquireRequest,
+    group_hashes: &'a [String],
+    not_singles: &'a std::collections::HashSet<String>,
+}
+
+/// What one search of phase (a2) found ([`SingleSearch::run`]).
+struct SinglesFound {
+    req: crate::store::AcquireRequest,
+    raws: Vec<release::RawCandidate>,
+    /// The candidates of `raws`, best first ([`pack_split_candidates`]).
+    ranked: Vec<(release::ReleaseInfo, release::Improvement)>,
+    /// Whether the search was answered. One that failed gives no candidate and says nothing about
+    /// what there is.
+    answered: bool,
+}
+
+impl SingleSearch<'_> {
+    /// Search for singles of one episode that improve on `bar`, or say how the show's visit stops:
+    /// a move to another account waits, the show's numbers moved, or the candidates could not be
+    /// ranked.
+    async fn run(
+        &self,
+        app: &UpgradePass<'_>,
+        tmdb_id: u64,
+        (season, episode): (u32, u32),
+        bar: &QualitySummary,
+    ) -> Result<SinglesFound, ShowEpisodePass> {
+        if move_waits(app) {
+            return Err(ShowEpisodePass {
+                busy: true,
+                ..Default::default()
+            });
+        }
+        let deferred = || ShowEpisodePass {
+            deferred: true,
+            ..Default::default()
+        };
+        let req = crate::store::AcquireRequest {
+            imdb_id: self.imdb_id.to_string(),
+            season: Some(season),
+            episode: Some(episode),
+            ..self.request.clone()
+        };
+        let found = app
+            .scraper
+            .find(self.imdb_id, MediaKind::Series, Some(season), Some(episode))
+            .await;
+        let answered = found.is_ok();
+        let mut raws = found.unwrap_or_default();
+        // Nor here can a stream named as a season pack be adopted (`is_pack_stream`).
+        raws.retain(|c| !is_pack_stream(c));
+        if app.numbers_moved(tmdb_id, self.imdb_id) {
+            debug!("upgrade: tmdb {tmdb_id} s{season}e{episode}: {NUMBERS_MOVED}; deferring");
+            return Err(deferred());
+        }
+        let ranked = pack_split_candidates(
+            app,
+            tmdb_id,
+            &raws,
+            bar,
+            self.group_hashes,
+            &req,
+            self.not_singles,
+        )
+        .await
+        .map_err(|_| deferred())?;
+        Ok(SinglesFound {
+            req,
+            raws,
+            ranked,
+            answered,
+        })
+    }
 }
 
 /// `(hash, provides)` for each of the show's CURRENT owned records other than `pack_hash`, re-read
@@ -4720,16 +6199,26 @@ struct EpisodeTarget<'a> {
     episode: u32,
     baseline: &'a QualitySummary,
     supersede: EpisodeSupersede<'a>,
+    /// The search is for a file with the wrong sound or an unchecked one, so each release staged
+    /// counts towards [`LANGUAGE_ADDS_PER_PASS`].
+    for_languages: bool,
 }
 
 /// Outcome of [`upgrade_episode_slot`].
 enum EpisodeUpgrade {
+    /// The pass has staged as many releases for languages as it may ([`LANGUAGE_ADDS_PER_PASS`]):
+    /// nothing was staged, and the episode waits for the next pass, unsearched as far as
+    /// [`note_searched`] is concerned. The show's other work goes on.
+    Waits,
     /// The slot was repointed to a newly-staged copy (recorded in [`EpisodeTick::adopted`]).
     Swapped,
-    /// Nothing was adopted for this episode (candidates exhausted, a gated-off downgrade, a
-    /// transient glitch on this episode, or the copy the swap replaces left the account) — move on
-    /// to the next episode.
+    /// Nothing that could be taken for this episode was found (candidates exhausted, or a gated-off
+    /// downgrade) — move on to the next episode.
     Unchanged,
+    /// Nothing was adopted, and that says nothing about what there is: a transient glitch on this
+    /// episode, or the copy the swap replaces left the account. Move on like [`Self::Unchanged`],
+    /// but note no search ([`note_searched`]).
+    Unsettled,
     /// A player is reading a copy the swap changes, or a post-stage `apply_upgrade` step deferred
     /// (a listing failure or a mid-stage read rolls the staged copy back; a failed selection write
     /// keeps it owned, possibly with some slots repointed, and leaves the old copy in place; a
@@ -4763,6 +6252,7 @@ async fn upgrade_episode_slot(
         episode,
         baseline,
         supersede,
+        for_languages,
     } = target;
     let copies = copies_serving(app, MediaKind::Series, tmdb_id, Some(&[(season, episode)])).await;
     // The copy the slot holds as a stopgap is replaced whatever `ALLOW_RESOLUTION_DOWNGRADE` says.
@@ -4787,6 +6277,9 @@ async fn upgrade_episode_slot(
             );
             continue;
         }
+        if never_answers(app, MediaKind::Series, tmdb_id, &cand_hash) {
+            continue;
+        }
         if !downgrade_allowed_or_log(
             app,
             tmdb_id,
@@ -4807,6 +6300,15 @@ async fn upgrade_episode_slot(
             // signal deferral so the caller leaves the cursor unstamped (unchanged behaviour).
             return EpisodeUpgrade::Deferred;
         }
+        match may_stage(app).await {
+            Ok(()) => {}
+            Err(UpgradeSkip::Busy(_)) => return EpisodeUpgrade::Busy,
+            Err(_) => return EpisodeUpgrade::Deferred,
+        }
+        if !app.may_add_for_languages(for_languages) {
+            debug!("upgrade: tmdb {tmdb_id} s{season}e{episode}: {ENOUGH_REPLACED}");
+            return EpisodeUpgrade::Waits;
+        }
         match stage_episode_candidate(
             app,
             tmdb_id,
@@ -4817,23 +6319,10 @@ async fn upgrade_episode_slot(
         )
         .await
         {
-            Ok((new_hash, tid, path)) => {
+            Ok(staged) => {
                 let prune = supersede.prune_plan(app, tmdb_id, (season, episode), &tick.adopted);
-                match apply_upgrade(
-                    app,
-                    StagedUpgrade {
-                        hash: new_hash.clone(),
-                        torrent_id: tid.clone(),
-                        slot_files: vec![(
-                            crate::store::episode_slot(tmdb_id, season, episode),
-                            path,
-                        )],
-                    },
-                    prune,
-                    idle_window,
-                )
-                .await
-                {
+                let (new_hash, tid) = (staged.hash.clone(), staged.torrent_id.clone());
+                match apply_upgrade(app, staged, prune, idle_window).await {
                     Ok(()) => {
                         info!(
                             "upgrade: tmdb {} s{}e{} swapped to {}",
@@ -4852,14 +6341,18 @@ async fn upgrade_episode_slot(
                             "upgrade: tmdb {} s{}e{} no change: {}",
                             tmdb_id, season, episode, reason
                         );
-                        return EpisodeUpgrade::Unchanged;
+                        return EpisodeUpgrade::Unsettled;
                     }
-                    // A post-stage defer: a listing failure or a mid-stage read rolled the staged
-                    // copy back, a failed selection write kept it owned (possibly with some slots
-                    // repointed; the old copy stays), or the staged copy's record no longer stood
-                    // (nothing pruned). Each must propagate so the caller leaves the round-robin
-                    // cursor unstamped and this work is reconsidered next tick — NOT swallowed as
-                    // a false "swapped".
+                    Err(SwapSkip::Undone(reason)) => {
+                        info!("upgrade: tmdb {tmdb_id} s{season}e{episode} {reason}; trying the next release");
+                        continue;
+                    }
+                    // A post-stage defer: a listing failure, a mid-stage read or a table that could
+                    // not be read rolled the staged copy back, a failed selection write kept it owned
+                    // (possibly with some slots repointed; the old copy stays), or the staged
+                    // copy's record no longer stood (nothing pruned). Each must propagate so the
+                    // caller leaves the round-robin cursor unstamped and this work is reconsidered
+                    // next tick — NOT swallowed as a false "swapped".
                     Err(SwapSkip::Deferred(_)) => return EpisodeUpgrade::Deferred,
                 }
             }
@@ -4878,7 +6371,7 @@ async fn upgrade_episode_slot(
                     "upgrade: tmdb {} s{}e{} deferred: {}",
                     tmdb_id, season, episode, reason
                 );
-                return EpisodeUpgrade::Unchanged;
+                return EpisodeUpgrade::Unsettled;
             }
             // The provider queued the add: the next episode's would be queued too.
             Err(UpgradeSkip::Busy(reason)) => {
@@ -4899,9 +6392,12 @@ async fn upgrade_episode_slot(
 /// copy keeps it) and pruning the old pack. Gated as a downgrade (`ALLOW_RESOLUTION_DOWNGRADE`).
 /// Keeps the old pack when no conforming replacement exists — a sole over-ceiling copy is never
 /// deleted with nothing to replace it — and never adopts a replacement carrying the title's
-/// wrong-language penalty ([`rank_cached_pack_candidates`]). A pack rule 40 would keep
-/// ([`prunable_after_swap`]) is not corrected at all, nor is one of a season the search has as
-/// several ([`split_by_the_search`]).
+/// wrong-language penalty ([`rank_cached_pack_candidates`]), nor one with a file the swap would
+/// place on an episode that does not pass its check ([`check_staged_pack`]). A pack rule 40 would
+/// keep ([`prunable_after_swap`]) is not corrected at all, nor is one of a season the search has as
+/// several ([`split_by_the_search`]) or one whose files are still being read
+/// ([`may_replace_whole`]). A pack with a file with the wrong sound or an unchecked one counts as
+/// one of rule 29's 20 when it is replaced, and waits for the next pass once they are used up.
 ///
 /// `exclude_hashes` are never staged as a replacement: every hash the show owns NOW (not just in the
 /// tick-start `owned` snapshot) — a single adopted earlier this tick is listed under the season's
@@ -4913,9 +6409,13 @@ async fn upgrade_episode_slot(
 /// Each replacement adopted is appended to `adopted` as `(hash, torrent id)`
 /// ([`ShowEpisodePass::adopted`]).
 ///
-/// Returns [`PackCorrection::Deferred`] if it DEFERRED mid-tick — a player is reading the pack
-/// ([`being_read`]), the replacement's title check had no verdict (TMDB unreachable) or its record
-/// write failed, OR a post-stage `apply_upgrade` step failed (a provider-listing fetch, a
+/// A pack a player is reading ([`being_read`]), or whose replacement gave no answer to a read of
+/// one of its files, waits for a later visit, and the next pack is searched for (ruling AC of the
+/// unread-files plan).
+///
+/// Returns [`PackCorrection::Deferred`] if a pack waits, or if it DEFERRED mid-tick: the
+/// replacement's title check had no verdict (TMDB unreachable) or its record write failed, OR a
+/// post-stage `apply_upgrade` step failed (a provider-listing fetch, a
 /// `put_selection` write, or the staged copy's record no longer standing, nothing pruned) — so the
 /// caller can leave the round-robin cursor unstamped and reconsider next tick;
 /// [`PackCorrection::Busy`] when a staging add found the provider busy; [`PackCorrection::Done`] on
@@ -4929,21 +6429,15 @@ async fn correct_over_ceiling_packs(
     idle_window: Duration,
     adopted: &mut Vec<(String, String)>,
 ) -> PackCorrection {
-    let prefs = &app.config.acquisition.prefs;
-    let ceiling = prefs.max_resolution.height();
-    // Fetch the per-title blacklist ONCE and test membership in memory (mirrors `rank_changes`),
-    // rather than one awaited redb read per ranked candidate.
-    let blacklist = app
-        .store
-        .blacklisted_hashes_for(MediaKind::Series, tmdb_id)
-        .await;
-    let Ok(corrected_away) = corrected_away_from(app, MediaKind::Series, tmdb_id).await else {
+    let ceiling = app.config.acquisition.prefs.max_resolution.height();
+    let Some(search) = PackSearch::read(app, tmdb_id, imdb_id, exclude_hashes, idle_window).await
+    else {
         return PackCorrection::Deferred;
     };
-    let Ok(decided) = decided(app).await else {
-        return PackCorrection::Deferred;
-    };
-    let turned_away = &decided.turned_away;
+    let decided = search.decided;
+    // Set when a pack holding a file with the wrong sound or an unchecked one is left for the next
+    // pass ([`LANGUAGE_SWAPS_PER_PASS`]).
+    let mut waiting = false;
     // Settled packs only: a `Pending` copy is `observe`'s.
     for (pack_hash, rec) in owned
         .iter()
@@ -4961,303 +6455,651 @@ async fn correct_over_ceiling_packs(
         if pack_q.resolution <= ceiling {
             continue; // within ceiling → not a correction target
         }
-        let season = rec.provides[0].0;
-        if rec.provides.iter().any(|(s, _)| *s != season) {
-            continue; // single-season packs only
-        }
-        if split_by_the_search(app, tmdb_id, season) {
-            debug!(
-                "upgrade: tmdb {} over-ceiling pack {} kept as it is: the search has season {} as several, and no pack of it is searched for",
-                tmdb_id, short_hash(pack_hash), season
-            );
+        let Some(season) = may_replace_whole(app, decided, tmdb_id, pack_hash, rec).await else {
             continue;
-        }
-        // Nor one the correction could not prune (rule 40 and ruling 26): added directly with a
-        // file DMM could not place, needed by another kept title, or added directly with its files
-        // still unread. Its slots would move and it would stay beside its replacement, which would
-        // stage another replacement on every visit. Asked before anything is staged, with an empty
-        // listing so that no torrent serves (`tasks::serving_torrents`): a pack that holds a copy
-        // of another kept title is left as it is. The carve-out for unread files reads the cached
-        // file lists whatever the listing, so it keeps here what the prune would keep.
-        if prunable_after_swap(
-            app,
-            &app.config,
-            &(MediaType::Show, tmdb_id),
-            std::slice::from_ref(pack_hash),
-            &[],
-            Asked::BeforeStaging,
-        )
-        .await
-        .is_empty()
-        {
-            debug!(
-                "upgrade: tmdb {} over-ceiling pack {} kept as it is: a correction could not prune it",
-                tmdb_id, short_hash(pack_hash)
-            );
-            continue;
-        }
-        // The exact episode set the OLD over-ceiling pack supplied: the replacement must cover all of
-        // these, and only their slots are candidates for a repoint (see `slot_files` below).
-        let need: Vec<u32> = rec.provides.iter().map(|(_, e)| *e).collect();
-        let need_set: std::collections::HashSet<u32> = need.iter().copied().collect();
-        let copies = copies_serving(app, MediaKind::Series, tmdb_id, Some(&rec.provides)).await;
-        // The releases passed over for an episode whose slot holds this pack as its pick (rule
-        // 17): the correction would move that slot, so it never moves it to one of them.
-        let passed_over: std::collections::HashSet<String> = rec
-            .provides
-            .iter()
-            .filter_map(|&(s, e)| {
-                live_pick(decided, &crate::store::episode_slot(tmdb_id, s, e))
-                    .filter(|mark| mark.hash.eq_ignore_ascii_case(pack_hash))
+        };
+        // A pack holding a file with the wrong sound, or one unchecked, is one of the files rule 29
+        // counts.
+        let record = app.store.get_torrent(pack_hash.clone()).await;
+        let wrong_sound = record.is_some_and(|record| {
+            rec.provides.iter().any(|&episode| {
+                standing_in(decided, pack_hash, &record, tmdb_id, Some(episode))
+                    .is_some_and(|(_, standing)| standing == Standing::WrongSound)
             })
-            .flat_map(|mark| mark.passed_over.iter().map(|h| h.to_ascii_lowercase()))
+        });
+        let for_languages = wrong_sound || pack_q.unverified;
+        if for_languages && !app.language_swaps_left() {
+            debug!(
+                "upgrade: tmdb {tmdb_id} s{season} pack {}: {ENOUGH_REPLACED}",
+                short_hash(pack_hash)
+            );
+            waiting = true;
+            continue;
+        }
+        let target = PackTarget {
+            hash: pack_hash,
+            rec,
+            season,
+            bar: pack_q,
+            fault: PackFault::AboveTheCap,
+            for_languages,
+        };
+        let replaced = replace_pack(app, &search, target, adopted).await;
+        match replaced {
+            PackReplaced::Deferred => return PackCorrection::Deferred,
+            PackReplaced::Busy => return PackCorrection::Busy,
+            PackReplaced::Waits => waiting = true,
+            PackReplaced::Replaced | PackReplaced::Searched => {}
+        }
+    }
+    if waiting {
+        PackCorrection::Deferred
+    } else {
+        PackCorrection::Done // completed the pass without a mid-tick defer
+    }
+}
+
+/// Rule 26 of the unread-files design, before phase (a) of a show visit: replace each pack of the
+/// show `tmdb_id` whose every copy has the wrong sound by one pack, along the path of
+/// [`correct_over_ceiling_packs`], against a bar of unknown quality and whatever
+/// `ALLOW_RESOLUTION_DOWNGRADE` says. Taken are only the packs that are `Verified` and of one
+/// season, that a swap could delete ([`may_replace_whole`]), whose every episode they serve, by its
+/// slot or with no slot as in rule 27 ([`pack_episodes`]), with a file with the wrong sound, one of
+/// them due a search ([`due_a_search`]). A pack whose files are still being read
+/// ([`crate::languages::Judged::still_being_read`]) waits. So does one a player is reading, or
+/// whose replacement gave no answer to a read of one of its files, and the visit goes on (ruling
+/// AC of the unread-files plan). A replacement counts as one of the 20 of rule 29, and none is
+/// searched for once they are used up.
+///
+/// `owned` and `records` are the show's copies and their records ([`show_copies`]), and
+/// `exclude_hashes` and `adopted` as for [`correct_over_ceiling_packs`]: the torrents in the
+/// account are those in either. A pack it searched for and did not replace is left to phase (a2),
+/// which searches for its files one at a time and notes those searches.
+async fn replace_wrong_sound_packs(
+    app: &UpgradePass<'_>,
+    tmdb_id: u64,
+    (owned, records): (
+        &[(String, TitleCopy)],
+        &std::collections::HashMap<String, TorrentRecord>,
+    ),
+    exclude_hashes: &[String],
+    imdb_id: &str,
+    idle_window: Duration,
+    adopted: &mut Vec<(String, String)>,
+) -> WrongSoundPacks {
+    let mut out = WrongSoundPacks::default();
+    let Some(search) = PackSearch::read(app, tmdb_id, imdb_id, exclude_hashes, idle_window).await
+    else {
+        out.ended = PackCorrection::Deferred;
+        return out;
+    };
+    let decided = search.decided;
+    for (pack_hash, rec) in owned
+        .iter()
+        .filter(|(_, r)| r.provides.len() > 1 && r.status == OwnedStatus::Verified)
+    {
+        if move_waits(app) {
+            out.ended = PackCorrection::Busy;
+            return out;
+        }
+        let present: Vec<String> = exclude_hashes
+            .iter()
+            .chain(adopted.iter().map(|(h, _)| h))
+            .cloned()
             .collect();
-        // A stopgap pack (rule 20 of the numbering design) is corrected whatever
-        // `ALLOW_RESOLUTION_DOWNGRADE` says: one that serves a slot, every slot it serves holding
-        // its stopgap mark.
-        let mut serves = Vec::new();
-        for &(s, e) in &rec.provides {
-            let slot = crate::store::episode_slot(tmdb_id, s, e);
-            if app
+        let PackEpisodes {
+            served,
+            wrong_files,
+        } = pack_episodes(
+            app,
+            decided,
+            tmdb_id,
+            (pack_hash, rec),
+            owned,
+            records,
+            &present,
+        )
+        .await;
+        let wrong: std::collections::HashSet<(u32, u32)> = wrong_files
+            .iter()
+            .flat_map(|(_, episodes)| episodes.iter().copied())
+            .collect();
+        if !served.is_empty() || !rec.provides.iter().all(|ep| wrong.contains(ep)) {
+            continue;
+        }
+        if !wrong_files
+            .iter()
+            .any(|(path, _)| due_a_search(decided, pack_hash, path))
+        {
+            continue;
+        }
+        let Some(season) = may_replace_whole(app, decided, tmdb_id, pack_hash, rec).await else {
+            continue;
+        };
+        if !app.language_swaps_left() {
+            debug!(
+                "upgrade: tmdb {tmdb_id} s{season} pack {}: {ENOUGH_REPLACED}",
+                short_hash(pack_hash)
+            );
+            out.waiting = true;
+            continue;
+        }
+        out.searched.push(pack_hash.to_ascii_lowercase());
+        let target = PackTarget {
+            hash: pack_hash,
+            rec,
+            season,
+            bar: QualitySummary::unknown(),
+            fault: PackFault::WrongSound,
+            for_languages: true,
+        };
+        let replaced = replace_pack(app, &search, target, adopted).await;
+        match replaced {
+            PackReplaced::Deferred => {
+                out.ended = PackCorrection::Deferred;
+                return out;
+            }
+            PackReplaced::Busy => {
+                out.ended = PackCorrection::Busy;
+                return out;
+            }
+            PackReplaced::Waits => out.waiting = true,
+            PackReplaced::Replaced | PackReplaced::Searched => {}
+        }
+    }
+    out
+}
+
+/// How [`replace_wrong_sound_packs`] ended.
+#[derive(Debug)]
+struct WrongSoundPacks {
+    ended: PackCorrection,
+    /// A pack waits for a later pass: rule 29's 20 are used up, a copy of it is being read, or a
+    /// read of a file of its replacement gave no answer.
+    waiting: bool,
+    /// The packs, by lowercased hash, searched for as a whole: phase (b) does not search for them
+    /// again.
+    searched: Vec<String>,
+}
+
+impl Default for WrongSoundPacks {
+    fn default() -> Self {
+        WrongSoundPacks {
+            ended: PackCorrection::Done,
+            waiting: false,
+            searched: Vec::new(),
+        }
+    }
+}
+
+/// Whether the pack `pack_hash`, the copy `rec` of the show `tmdb_id`, may be replaced by one pack,
+/// and the season it holds when it may: it is of one season, the search has that season as one
+/// ([`split_by_the_search`]), and a swap could delete it ([`prunable_after_swap`]). Its files are
+/// not being read ([`crate::languages::Judged::still_being_read`]).
+async fn may_replace_whole(
+    app: &UpgradePass<'_>,
+    decided: &crate::selection::DecidedTables,
+    tmdb_id: u64,
+    pack_hash: &str,
+    rec: &TitleCopy,
+) -> Option<u32> {
+    let season = rec.provides[0].0;
+    if rec.provides.iter().any(|(s, _)| *s != season) {
+        return None; // single-season packs only
+    }
+    if split_by_the_search(app, tmdb_id, season) {
+        debug!(
+            "upgrade: tmdb {} pack {} kept as it is: the search has season {} as several, and no pack of it is searched for",
+            tmdb_id, short_hash(pack_hash), season
+        );
+        return None;
+    }
+    // Planning decision 3 of the unread-files plan: a pack the reading job is still going through
+    // waits until it is read, or a day.
+    if decided.judged.still_being_read(pack_hash, now_secs()) {
+        debug!(
+            "upgrade: tmdb {} pack {} kept as it is for now: its files are still being read",
+            tmdb_id,
+            short_hash(pack_hash)
+        );
+        return None;
+    }
+    // Nor one the swap could not prune (rule 40 and ruling 26): added directly with a file DMM
+    // could not place, needed by another kept title, or added directly with its files still
+    // unread. Its slots would move and it would stay beside its replacement, which would stage
+    // another replacement on every visit. Asked before anything is staged, with an empty listing so
+    // that no torrent serves (`tasks::serving_torrents`): a pack that holds a copy of another kept
+    // title is left as it is. The carve-out for unread files reads the cached file lists whatever
+    // the listing, so it keeps here what the prune would keep.
+    let prunable = prunable_after_swap(
+        app,
+        &app.config,
+        &(MediaType::Show, tmdb_id),
+        &[pack_hash.to_string()],
+        &[],
+        Asked::BeforeStaging,
+    )
+    .await;
+    if prunable.is_empty() {
+        debug!(
+            "upgrade: tmdb {} pack {} kept as it is: a swap could not prune it",
+            tmdb_id,
+            short_hash(pack_hash)
+        );
+        return None;
+    }
+    Some(season)
+}
+
+/// What [`correct_over_ceiling_packs`] and [`replace_wrong_sound_packs`] search with, the show's
+/// tables read once: its blacklist, the releases corrected away from it and the admins' decisions.
+struct PackSearch<'p> {
+    tmdb_id: u64,
+    /// The id the show is searched for by.
+    imdb_id: &'p str,
+    /// Never staged as a replacement: every hash the show owns now.
+    exclude_hashes: &'p [String],
+    idle_window: Duration,
+    blacklist: std::collections::HashSet<String>,
+    corrected_away: std::collections::HashMap<String, crate::corrections::Away>,
+    decided: &'p crate::selection::DecidedTables,
+}
+
+impl<'p> PackSearch<'p> {
+    /// `None` when a table cannot be read.
+    async fn read(
+        app: &'p UpgradePass<'_>,
+        tmdb_id: u64,
+        imdb_id: &'p str,
+        exclude_hashes: &'p [String],
+        idle_window: Duration,
+    ) -> Option<PackSearch<'p>> {
+        // Fetch the per-title blacklist ONCE and test membership in memory (mirrors
+        // `rank_changes`), rather than one awaited redb read per ranked candidate.
+        let blacklist = app
+            .store
+            .blacklisted_hashes_for(MediaKind::Series, tmdb_id)
+            .await;
+        let corrected_away = corrected_away_from(app, MediaKind::Series, tmdb_id)
+            .await
+            .ok()?;
+        let decided = decided(app).await.ok()?;
+        Some(PackSearch {
+            tmdb_id,
+            imdb_id,
+            exclude_hashes,
+            idle_window,
+            blacklist,
+            corrected_away,
+            decided,
+        })
+    }
+}
+
+/// Why a pack is replaced by one pack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PackFault {
+    /// Its resolution is above the cap: a lower one is a corrective downgrade, behind
+    /// `ALLOW_RESOLUTION_DOWNGRADE` unless the pack is a stopgap.
+    AboveTheCap,
+    /// Every copy it holds has the wrong sound (rule 26 of the unread-files design).
+    WrongSound,
+}
+
+/// A pack [`replace_pack`] searches a replacement for.
+struct PackTarget<'a> {
+    hash: &'a str,
+    /// The copy of the show it holds.
+    rec: &'a TitleCopy,
+    /// The one season it holds.
+    season: u32,
+    /// What a replacement must improve on.
+    bar: QualitySummary,
+    fault: PackFault,
+    /// The replacement counts as one of rule 29's 20.
+    for_languages: bool,
+}
+
+/// How [`replace_pack`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PackReplaced {
+    /// A replacement was adopted.
+    Replaced,
+    /// None was, or the pack left the account.
+    Searched,
+    /// This pack waits for a later visit, and the visit goes on (ruling AC of the unread-files
+    /// plan): a copy of it is being read, or a read of a file of a replacement gave no answer.
+    /// The caller leaves the round-robin cursor unstamped.
+    Waits,
+    /// Deferred mid-tick: the caller leaves the round-robin cursor unstamped.
+    Deferred,
+    /// The provider is busy ([`UpgradeSkip::Busy`]): end the pass.
+    Busy,
+}
+
+/// Search for a pack that replaces `target`, a pack of the show searched for, and swap the first that
+/// improves on its bar, covers every episode it provides and whose files the swap puts in a slot
+/// all pass their check ([`check_staged_pack`], rule 28 of the unread-files design). The slots the
+/// pack serves (or that have none) move to the replacement, and the pack is pruned.
+async fn replace_pack(
+    app: &UpgradePass<'_>,
+    search: &PackSearch<'_>,
+    target: PackTarget<'_>,
+    adopted: &mut Vec<(String, String)>,
+) -> PackReplaced {
+    let PackSearch {
+        tmdb_id,
+        imdb_id,
+        exclude_hashes,
+        idle_window,
+        ..
+    } = *search;
+    let PackTarget {
+        hash: pack_hash,
+        rec,
+        season,
+        bar: pack_q,
+        fault,
+        for_languages,
+    } = target;
+    let prefs = &app.config.acquisition.prefs;
+    let decided = search.decided;
+    let turned_away = &decided.turned_away;
+    // The exact episode set the OLD pack supplied: the replacement must cover all of these, and
+    // only their slots are candidates for a repoint (see `slot_files` below).
+    let need: Vec<u32> = rec.provides.iter().map(|(_, e)| *e).collect();
+    let need_set: std::collections::HashSet<u32> = need.iter().copied().collect();
+    let copies = copies_serving(app, MediaKind::Series, tmdb_id, Some(&rec.provides)).await;
+    // The releases passed over for an episode whose slot holds this pack as its pick (rule
+    // 17): the swap would move that slot, so it never moves it to one of them.
+    let passed_over: std::collections::HashSet<String> = rec
+        .provides
+        .iter()
+        .filter_map(|&(s, e)| {
+            live_pick(decided, &crate::store::episode_slot(tmdb_id, s, e))
+                .filter(|mark| mark.hash.eq_ignore_ascii_case(pack_hash))
+        })
+        .flat_map(|mark| mark.passed_over.iter().map(|h| h.to_ascii_lowercase()))
+        .collect();
+    // A stopgap pack (rule 20 of the numbering design) is corrected whatever
+    // `ALLOW_RESOLUTION_DOWNGRADE` says: one that serves a slot, every slot it serves holding
+    // its stopgap mark.
+    let mut serves = Vec::new();
+    for &(s, e) in &rec.provides {
+        let slot = crate::store::episode_slot(tmdb_id, s, e);
+        if app
+            .store
+            .get_selection(slot.clone())
+            .await
+            .is_some_and(|sel| sel.hash.eq_ignore_ascii_case(pack_hash))
+        {
+            serves.push(slot);
+        }
+    }
+    let stopgap = !serves.is_empty()
+        && serves
+            .iter()
+            .all(|slot| is_stopgap(decided, slot, pack_hash));
+
+    let Ok(raws) = app
+        .scraper
+        .find(imdb_id, MediaKind::Series, Some(season), Some(1))
+        .await
+    else {
+        return PackReplaced::Searched;
+    };
+    if app.numbers_moved(tmdb_id, imdb_id) {
+        debug!("upgrade: tmdb {tmdb_id} s{season}: {NUMBERS_MOVED}; deferring");
+        return PackReplaced::Deferred;
+    }
+    let order = ordering_prefs(app, &rec.request);
+    for cand in rank_cached_pack_candidates(&raws, &order, exclude_hashes) {
+        let hash = cand.info_hash.to_ascii_lowercase();
+        if search.blacklist.contains(&hash) {
+            continue;
+        }
+        // Nor a pack a person corrected away from an episode of this season, or an admin
+        // turned away for one (decision 12 of the releases plan).
+        if search
+            .corrected_away
+            .get(&hash)
+            .is_some_and(|away| refuses_season(away, season))
+            || turned_away.refuses_season(&hash, tmdb_id, season)
+            || passed_over.contains(&hash)
+        {
+            continue;
+        }
+        // Nor one dropped before because dedup would have deleted it again (ruling V), or one
+        // with a file the swap would put in a slot whose tracks cannot be parsed (ruling AA).
+        if app
+            .engine
+            .upgrade_was_undone(&(MediaType::Show, tmdb_id), &hash)
+            || known_unreadable_pack(app, tmdb_id, season, &hash)
+            || never_answers(app, MediaKind::Series, tmdb_id, &hash)
+        {
+            continue;
+        }
+        let cand_q = QualitySummary::of(&cand, prefs);
+        let imp = release::is_target_improvement(&pack_q, &cand_q, prefs);
+        if imp == release::Improvement::None {
+            continue;
+        }
+        // Nor any other hash that has a record, of this show, another title or only shown:
+        // staging would overwrite its record (as in `rank_changes`).
+        if app
+            .store
+            .get_torrent(cand.info_hash.clone())
+            .await
+            .is_some()
+        {
+            continue;
+        }
+        // A pack with the wrong sound sets no bar, so nothing replaces it as a downgrade (rule 21).
+        if fault == PackFault::AboveTheCap
+            && !downgrade_allowed_or_log(app, tmdb_id, imp, pack_hash, stopgap, &pack_q, &cand)
+        {
+            break; // logged (dry-run); no candidate below would fare better — stop this pack
+        }
+        if being_read(app, &copies, idle_window).await {
+            return PackReplaced::Waits; // the pack is being read; retry it next tick
+        }
+        match may_stage(app).await {
+            Ok(()) => {}
+            Err(UpgradeSkip::Busy(_)) => return PackReplaced::Busy,
+            Err(_) => return PackReplaced::Deferred,
+        }
+        if !app.may_add_for_languages(for_languages) {
+            debug!(
+                "upgrade: tmdb {tmdb_id} pack {}: {ENOUGH_REPLACED}",
+                short_hash(pack_hash)
+            );
+            return PackReplaced::Waits;
+        }
+        let Ok(corrections) = staging_corrections(app, tmdb_id, &cand.info_hash).await else {
+            return PackReplaced::Deferred;
+        };
+
+        let StagedTorrent {
+            torrent_id, fresh, ..
+        } = match stage_and_await_cached(app, &cand.info_hash, FileSelection::AllVideos).await {
+            Ok(v) => v,
+            // The provider queued the add: every other pack's would be queued too.
+            Err(UpgradeSkip::Busy(_)) => return PackReplaced::Busy,
+            Err(_) => continue,
+        };
+        // Episodes as `observe` records them for the same torrent: the release's corrections
+        // first, then the names, code-less pack files under an explicit season included
+        // ([`crate::acquire::episode_files_as_corrected`]), in the numbering of the search for
+        // the season's first episode that found the pack, as the visit read it.
+        let numberings = app.numberings_of(tmdb_id);
+        let numbering = numberings.of(tmdb_id);
+        let searched = Some((season, 1));
+        let eps = crate::acquire::episode_files_as_corrected(
+            &fresh,
+            &corrections,
+            tmdb_id,
+            numbering,
+            searched,
+        );
+        if eps.iter().any(|(s, _, _)| *s != season) {
+            discard_staged(app, &cand.info_hash, &torrent_id).await;
+            continue; // multi-season pack; not a clean single-season replacement
+        }
+        if !need.iter().all(|e| eps.iter().any(|(_, pe, _)| pe == e)) {
+            discard_staged(app, &cand.info_hash, &torrent_id).await;
+            continue; // must cover every episode the old pack provided
+        }
+        let Some((rs, re, rpath)) = eps.iter().find(|(s, _, _)| *s == season) else {
+            discard_staged(app, &cand.info_hash, &torrent_id).await;
+            continue;
+        };
+        // Repoint only the old pack's episodes whose slot it serves (or that have none) — a slot
+        // already serving another owned copy (e.g. a better single adopted by phase (a)) keeps
+        // it; the old pack's prune doesn't touch that copy.
+        let mut slot_files: Vec<(String, String)> = Vec::new();
+        let mut in_slots: Vec<((u32, u32), String)> = Vec::new();
+        for (s, e, p) in eps.iter().filter(|(_, e, _)| need_set.contains(e)) {
+            let slot = crate::store::episode_slot(tmdb_id, *s, *e);
+            let served_elsewhere = app
                 .store
                 .get_selection(slot.clone())
                 .await
-                .is_some_and(|sel| sel.hash.eq_ignore_ascii_case(pack_hash))
-            {
-                serves.push(slot);
+                .is_some_and(|sel| !sel.hash.eq_ignore_ascii_case(pack_hash));
+            if !served_elsewhere {
+                slot_files.push((slot, p.clone()));
+                in_slots.push(((*s, *e), p.clone()));
             }
         }
-        let stopgap = !serves.is_empty()
-            && serves
-                .iter()
-                .all(|slot| is_stopgap(decided, slot, pack_hash));
-
-        let Ok(raws) = app
-            .scraper
-            .find(imdb_id, MediaKind::Series, Some(season), Some(1))
-            .await
-        else {
-            continue;
+        // Every file the swap puts in a slot, and every other file the scan will place on an
+        // episode, is read; the first must pass the title check, and those in a slot must pass
+        // (rule 28 and ruling Z).
+        let files = staged_show_files(&fresh, tmdb_id, &cand_q, &corrections, numbering, searched);
+        let none_left_out = std::collections::HashSet::new();
+        let first = ((*rs, *re), rpath.as_str());
+        let checked = pack_files_to_read(&in_slots, &files, tmdb_id, &none_left_out, first);
+        let base = crate::store::AcquireRequest {
+            imdb_id: imdb_id.to_string(),
+            ..rec.request.clone()
         };
-        if app.numbers_moved(tmdb_id, imdb_id) {
-            debug!("upgrade: tmdb {tmdb_id} s{season}: {NUMBERS_MOVED}; deferring");
-            return PackCorrection::Deferred;
+        let staged = StagedCandidate {
+            hash: &cand.info_hash,
+            torrent_id: &torrent_id,
+            fresh: &fresh,
+            corrections: &corrections,
+            numbering,
+            searched,
+        };
+        match check_staged_pack(app, staged, &checked, tmdb_id, &base).await {
+            Ok(()) => {}
+            Err(StagedReject::NextCandidate { why: reason, .. }) => {
+                debug!(
+                    "upgrade: tmdb {} s{} pack candidate {} not adopted: {}",
+                    tmdb_id,
+                    season,
+                    short_hash(&cand.info_hash),
+                    reason
+                );
+                continue;
+            }
+            // No verdict (TMDB unreachable): not blacklisted; defer the pack to a later tick.
+            Err(StagedReject::TitleUnavailable) => return PackReplaced::Deferred,
+            // A read that gave no answer (a CDN fetch that failed transiently) is not held against
+            // the candidate, and the pack waits for a later visit, which reads only the files
+            // read without an answer.
+            Err(StagedReject::ProbeDeferred) => return PackReplaced::Waits,
         }
-        let order = ordering_prefs(app, &rec.request);
-        for cand in rank_cached_pack_candidates(&raws, &order, exclude_hashes) {
-            let hash = cand.info_hash.to_ascii_lowercase();
-            if blacklist.contains(&hash) {
-                continue;
-            }
-            // Nor a pack a person corrected away from an episode of this season, or an admin
-            // turned away for one (decision 12 of the releases plan).
-            if corrected_away
-                .get(&hash)
-                .is_some_and(|away| refuses_season(away, season))
-                || turned_away.refuses_season(&hash, tmdb_id, season)
-                || passed_over.contains(&hash)
-            {
-                continue;
-            }
-            let cand_q = QualitySummary::of(&cand, prefs);
-            let imp = release::is_target_improvement(&pack_q, &cand_q, prefs);
-            if imp == release::Improvement::None {
-                continue;
-            }
-            // Nor any other hash that has a record, of this show, another title or only shown:
-            // staging would overwrite its record (as in `rank_changes`).
-            if app
-                .store
-                .get_torrent(cand.info_hash.clone())
-                .await
-                .is_some()
-            {
-                continue;
-            }
-            if !downgrade_allowed_or_log(app, tmdb_id, imp, pack_hash, stopgap, &pack_q, &cand) {
-                break; // logged (dry-run); no candidate below would fare better — stop this pack
-            }
-            if being_read(app, &copies, idle_window).await {
-                return PackCorrection::Deferred; // the pack is being read; leave the cursor unstamped, retry next tick
-            }
-            let Ok(corrections) = staging_corrections(app, tmdb_id, &cand.info_hash).await else {
-                return PackCorrection::Deferred;
-            };
-
-            let StagedTorrent {
-                torrent_id, fresh, ..
-            } = match stage_and_await_cached(app, &cand.info_hash, FileSelection::AllVideos).await {
-                Ok(v) => v,
-                // The provider queued the add: every other pack's would be queued too.
-                Err(UpgradeSkip::Busy(_)) => return PackCorrection::Busy,
-                Err(_) => continue,
-            };
-            // Episodes as `observe` records them for the same torrent: the release's corrections
-            // first, then the names, code-less pack files under an explicit season included
-            // ([`crate::acquire::episode_files_as_corrected`]), in the numbering of the search for
-            // the season's first episode that found the pack, as the visit read it.
-            let numberings = app.numberings_of(tmdb_id);
-            let numbering = numberings.of(tmdb_id);
-            let searched = Some((season, 1));
-            let eps = crate::acquire::episode_files_as_corrected(
-                &fresh,
-                &corrections,
-                tmdb_id,
-                numbering,
-                searched,
-            );
-            if eps.iter().any(|(s, _, _)| *s != season) {
-                discard_staged(app, &cand.info_hash, &torrent_id).await;
-                continue; // multi-season pack; not a clean single-season replacement
-            }
-            if !need.iter().all(|e| eps.iter().any(|(_, pe, _)| pe == e)) {
-                discard_staged(app, &cand.info_hash, &torrent_id).await;
-                continue; // must cover every episode the old pack provided
-            }
-            let Some((rs, re, rpath)) = eps.iter().find(|(s, _, _)| *s == season) else {
-                discard_staged(app, &cand.info_hash, &torrent_id).await;
-                continue;
-            };
-            let probe_req = crate::store::AcquireRequest {
-                imdb_id: imdb_id.to_string(),
-                season: Some(*rs),
-                episode: Some(*re),
-                ..rec.request.clone()
-            };
-            match check_staged(
-                app,
-                StagedCandidate {
-                    hash: &cand.info_hash,
-                    torrent_id: &torrent_id,
-                    fresh: &fresh,
-                    corrections: &corrections,
-                    numbering,
-                    searched,
-                },
-                rpath,
-                MediaKind::Series,
-                tmdb_id,
-                (Some(*rs), Some(*re)),
-                &probe_req,
-            )
-            .await
-            {
-                Ok(()) => {}
-                Err(StagedReject::NextCandidate { why: reason, .. }) => {
-                    debug!(
-                        "upgrade: tmdb {} s{} pack candidate {} not adopted: {}",
-                        tmdb_id,
-                        season,
-                        short_hash(&cand.info_hash),
-                        reason
-                    );
-                    continue;
+        let mut base_req = base;
+        // A show with a translation records the episode searched, which the scan reads the
+        // pack's names against, as it was read here.
+        if numbering.is_some() {
+            (base_req.season, base_req.episode) = (Some(season), Some(1));
+        }
+        // `provides` is every episode the replacement holds (it is single-season, checked
+        // above), extras included: `provides` never moves a slot, and leaving an extra out would
+        // make `monitor_episodes` treat it as unowned and acquire a duplicate single.
+        let mut provides: Vec<(u32, u32)> = eps.iter().map(|(s, e, _)| (*s, *e)).collect();
+        provides.sort_unstable();
+        provides.dedup();
+        if record_staged(
+            app,
+            &cand.info_hash,
+            &torrent_id,
+            TitleCopy {
+                request: base_req,
+                origin: Origin::Fetched,
+                added_at: now_secs(),
+                status: OwnedStatus::Verified,
+                provides,
+                quality: Some(cand_q.clone()),
+            },
+        )
+        .await
+        .is_err()
+        {
+            return PackReplaced::Deferred; // rolled back; reconsider the pack next tick
+        }
+        match apply_upgrade(
+            app,
+            StagedUpgrade {
+                hash: cand.info_hash.clone(),
+                torrent_id: torrent_id.clone(),
+                slot_files,
+                files,
+                info: fresh,
+            },
+            PrunePlan::Replaced(ReplacedPrune {
+                title: (MediaType::Show, tmdb_id),
+                replaced: vec![pack_hash.to_string()],
+                config: app.config.clone(),
+            }),
+            idle_window,
+        )
+        .await
+        {
+            Ok(()) => {
+                let why = match fault {
+                    PackFault::AboveTheCap => "pack corrected to within-ceiling",
+                    PackFault::WrongSound => "pack with the wrong sound replaced by",
+                };
+                info!(
+                    "upgrade: tmdb {} s{} {} {}",
+                    tmdb_id,
+                    season,
+                    why,
+                    short_hash(&cand.info_hash)
+                );
+                if for_languages {
+                    app.count_language_swap();
                 }
-                // No verdict (TMDB unreachable): not blacklisted; defer the pack to a later tick.
-                Err(StagedReject::TitleUnavailable) => return PackCorrection::Deferred,
-                // A deferred probe (a CDN fetch that failed transiently) is not held against the
-                // candidate. Like a failed add or an uncached pack, it moves on to the next
-                // candidate pack, which is staged and probed afresh (the movie path defers the
-                // title instead, and the per-episode path moves on to the next episode).
-                Err(StagedReject::ProbeDeferred) => continue,
+                adopted.push((cand.info_hash.clone(), torrent_id));
+                return PackReplaced::Replaced; // one replacement per pack per tick
             }
-            let mut base_req = crate::store::AcquireRequest {
-                imdb_id: imdb_id.to_string(),
-                ..rec.request.clone()
-            };
-            // A show with a translation records the episode searched, which the scan reads the
-            // pack's names against, as it was read here.
-            if numbering.is_some() {
-                (base_req.season, base_req.episode) = (Some(season), Some(1));
+            // The old pack left the account during the pass: the replacement was rolled back
+            // and there is nothing left to replace.
+            Err(SwapSkip::Gone(reason)) => {
+                debug!(
+                    "upgrade: tmdb {} s{} pack {}: {}",
+                    tmdb_id,
+                    season,
+                    short_hash(pack_hash),
+                    reason
+                );
+                return PackReplaced::Searched;
             }
-            // `provides` is every episode the replacement holds (it is single-season, checked
-            // above), extras included: `provides` never moves a slot, and leaving an extra out would
-            // make `monitor_episodes` treat it as unowned and acquire a duplicate single.
-            let mut provides: Vec<(u32, u32)> = eps.iter().map(|(s, e, _)| (*s, *e)).collect();
-            provides.sort_unstable();
-            provides.dedup();
-            if record_staged(
-                app,
-                &cand.info_hash,
-                &torrent_id,
-                TitleCopy {
-                    request: base_req,
-                    origin: Origin::Fetched,
-                    added_at: now_secs(),
-                    status: OwnedStatus::Verified,
-                    provides,
-                    quality: Some(cand_q.clone()),
-                },
-            )
-            .await
-            .is_err()
-            {
-                return PackCorrection::Deferred; // rolled back; reconsider the pack next tick
+            Err(SwapSkip::Undone(reason)) => {
+                info!("upgrade: tmdb {tmdb_id} s{season} pack {reason}; trying the next pack");
+                continue;
             }
-            // Repoint only the old pack's episodes whose slot it serves (or that have none) — a slot
-            // already serving another owned copy (e.g. a better single adopted by phase (a)) keeps
-            // it; the old pack's prune doesn't touch that copy.
-            let mut slot_files: Vec<(String, String)> = Vec::new();
-            for (s, e, p) in eps.iter().filter(|(_, e, _)| need_set.contains(e)) {
-                let slot = crate::store::episode_slot(tmdb_id, *s, *e);
-                let served_elsewhere = app
-                    .store
-                    .get_selection(slot.clone())
-                    .await
-                    .is_some_and(|sel| !sel.hash.eq_ignore_ascii_case(pack_hash));
-                if !served_elsewhere {
-                    slot_files.push((slot, p.clone()));
-                }
-            }
-            match apply_upgrade(
-                app,
-                StagedUpgrade {
-                    hash: cand.info_hash.clone(),
-                    torrent_id: torrent_id.clone(),
-                    slot_files,
-                },
-                PrunePlan::Replaced(ReplacedPrune {
-                    title: (MediaType::Show, tmdb_id),
-                    replaced: vec![pack_hash.clone()],
-                    config: app.config.clone(),
-                }),
-                idle_window,
-            )
-            .await
-            {
-                Ok(()) => {
-                    info!(
-                        "upgrade: tmdb {} s{} pack corrected to within-ceiling {}",
-                        tmdb_id,
-                        season,
-                        short_hash(&cand.info_hash)
-                    );
-                    adopted.push((cand.info_hash.clone(), torrent_id));
-                    break; // one correction per pack per tick
-                }
-                // The old pack left the account during the pass: the replacement was rolled back
-                // and there is nothing left to correct → the next pack.
-                Err(SwapSkip::Gone(reason)) => {
-                    debug!(
-                        "upgrade: tmdb {} s{} pack {}: {}",
-                        tmdb_id,
-                        season,
-                        short_hash(pack_hash),
-                        reason
-                    );
-                    break;
-                }
-                // A post-stage defer: a listing failure or a mid-stage read rolled the staged pack
-                // back, a failed selection write kept it owned (possibly with some slots repointed;
-                // the old pack stays), or the staged pack's record no longer stood (nothing
-                // pruned). Each must propagate so the caller leaves the round-robin cursor
-                // unstamped and this pack is reconsidered next tick — NOT swallowed as a false
-                // "pack corrected".
-                Err(SwapSkip::Deferred(_)) => return PackCorrection::Deferred,
-            }
+            // A post-stage defer: a listing failure, a mid-stage read or a table that could not
+            // be read rolled the staged pack back, a failed selection write kept it owned
+            // (possibly with some slots repointed; the old pack stays), or the staged pack's
+            // record no longer stood (nothing pruned). Each must propagate so the caller leaves
+            // the round-robin cursor unstamped and this pack is reconsidered next tick — NOT
+            // swallowed as a false "pack corrected".
+            Err(SwapSkip::Deferred(_)) => return PackReplaced::Deferred,
         }
     }
-    PackCorrection::Done // completed the pass without a mid-tick defer
+    PackReplaced::Searched
 }
 
 /// How [`correct_over_ceiling_packs`] ended.
@@ -5277,8 +7119,7 @@ enum PackCorrection {
 /// `try_consolidate_show` / `consolidate_show_seasons` split below. A per-candidate `NoChange`
 /// falls through to the next candidate, and a transient failure on one episode (a scrape, an add,
 /// a deferred probe) moves on to the next episode; but a DEFERRAL — a player reading a copy one of
-/// its swaps would change ([`being_read`], in the per-episode loops or in
-/// `correct_over_ceiling_packs`), or a post-stage `apply_upgrade` step failing (a provider-listing
+/// its swaps would change ([`being_read`], in the per-episode loops), or a post-stage `apply_upgrade` step failing (a provider-listing
 /// fetch, a `put_selection` write, or the staged copy's record no longer standing) — stops all
 /// further show work this tick.
 ///
@@ -5294,8 +7135,15 @@ async fn upgrade_show_episodes_and_packs(
     group_hashes: &[String],
     idle_window: Duration,
 ) -> ShowEpisodePass {
+    // Read first, since a copy is weighed by what its files count as ([`weighed`]).
+    let Ok(decided) = decided(app).await else {
+        return ShowEpisodePass {
+            deferred: true,
+            ..Default::default()
+        };
+    };
     // The show's copies, from the records: only the files placed on its episodes count.
-    let ShowCopies { owned, records } = show_copies(app, tmdb_id, group_hashes).await;
+    let ShowCopies { mut owned, records } = show_copies(app, tmdb_id, group_hashes).await;
     // Torrentio is IMDB-keyed: without an id anywhere in the group there is nothing to scrape.
     // Consolidation performs the identical check independently, so it self-skips too. Not a
     // deferral — there is no work to reconsider.
@@ -5305,6 +7153,53 @@ async fn upgrade_show_episodes_and_packs(
     let imdb_id = app.search_id_of(tmdb_id, &found);
     // What phases (a), (a2) and (b) adopted / found to be no single so far this tick.
     let mut tick = EpisodeTick::default();
+    // Set when a file with the wrong sound or an unchecked one is left for the next pass
+    // ([`LANGUAGE_SWAPS_PER_PASS`]): the show is then visited first again.
+    let mut waiting = false;
+    let refused = |hash: &str, episode: (u32, u32)| {
+        decided
+            .turned_away
+            .refuses(hash, MediaKind::Series, tmdb_id, &[episode])
+    };
+    // The episodes whose wrong sound the scan's repoint takes the slot from
+    // ([`left_to_the_repoint`]), planned on the first singleton with the wrong sound.
+    let mut left: Option<std::collections::HashSet<(u32, u32)>> = None;
+
+    // Rule 26 of the unread-files design: a pack whose every copy has the wrong sound is replaced
+    // by one pack first. One it did not replace goes on to phase (a2), and one it did is no longer
+    // owned.
+    let whole = replace_wrong_sound_packs(
+        app,
+        tmdb_id,
+        (&owned, &records),
+        group_hashes,
+        &imdb_id,
+        idle_window,
+        &mut tick.adopted,
+    )
+    .await;
+    match whole.ended {
+        PackCorrection::Done => {}
+        PackCorrection::Deferred => {
+            return ShowEpisodePass {
+                deferred: true,
+                adopted: tick.adopted,
+                ..Default::default()
+            }
+        }
+        PackCorrection::Busy => {
+            return ShowEpisodePass {
+                busy: true,
+                adopted: tick.adopted,
+                ..Default::default()
+            }
+        }
+    }
+    waiting |= whole.waiting;
+    if !tick.adopted.is_empty() {
+        let current = current_show_hashes(app, tmdb_id).await;
+        owned.retain(|(h, _)| current.contains(&h.to_ascii_lowercase()));
+    }
 
     // (a) Per-singleton-episode upgrade/downgrade.
     let ceiling = app.config.acquisition.prefs.max_resolution.height();
@@ -5325,6 +7220,10 @@ async fn upgrade_show_episodes_and_packs(
             };
         }
         let (season, episode) = rec.provides[0];
+        if keeps_a_file_of(decided, &records, tmdb_id, (season, episode)) {
+            debug!("upgrade: tmdb {tmdb_id} s{season}e{episode}: an admin keeps a file of it; not replacing");
+            continue;
+        }
         // The singleton at its file's quality for the episode (`episode_quality`). No recorded
         // quality → unknown, the lowest: any known cached candidate improves on it.
         let q = episode_quality(
@@ -5371,18 +7270,26 @@ async fn upgrade_show_episodes_and_packs(
         // slot it serves counts as missing. When the singleton is turned away and no other copy
         // serves the slot, the episode monitor fetches the episode as a missing one, as a film
         // whose every copy is turned away is fetched by the reconcile job.
-        let Ok(away) = turned_away(app).await else {
-            return ShowEpisodePass {
-                deferred: true,
-                adopted: tick.adopted,
-                ..Default::default()
-            };
-        };
-        let refused = |h: &str| away.refuses(h, MediaKind::Series, tmdb_id, &[(season, episode)]);
-        let served_other: Option<(String, String)> = app
-            .store
-            .get_selection(crate::store::episode_slot(tmdb_id, season, episode))
-            .await
+        // Nor does a copy with the wrong sound set one (rule 20 of the unread-files design). When
+        // the singleton has it and no other copy serves the slot, the bar is unknown quality, so the
+        // best release ready takes its place: such a file is wanted gone, and no job fetches the
+        // episode as a missing one while it is held.
+        // The singleton's file is the one its slot names when it names one of the torrent's.
+        let slot = crate::store::episode_slot(tmdb_id, season, episode);
+        let selected = app.store.get_selection(slot.clone()).await;
+        let singleton = records.get(&hash.to_ascii_lowercase()).and_then(|record| {
+            serving_file(
+                decided,
+                hash,
+                record,
+                tmdb_id,
+                (season, episode),
+                selected.as_ref(),
+            )
+        });
+        let standing = singleton.as_ref().map_or(Standing::Unjudged, |(_, s)| *s);
+        let wrong_sound = standing == Standing::WrongSound;
+        let served_other: Option<(String, String)> = selected
             .filter(|sel| !sel.hash.eq_ignore_ascii_case(hash))
             .and_then(|sel| {
                 group_hashes
@@ -5391,8 +7298,11 @@ async fn upgrade_show_episodes_and_packs(
                     .find(|h| h.eq_ignore_ascii_case(&sel.hash))
                     .map(|h| (h.clone(), sel.file_path))
             })
-            .filter(|(other, _)| !refused(other));
-        let singleton_refused = refused(hash);
+            .filter(|(other, path)| {
+                !refused(other, (season, episode))
+                    && decided.judged.standing(other, path, &slot) != Standing::WrongSound
+            });
+        let singleton_refused = refused(hash, (season, episode));
         if singleton_refused && served_other.is_none() {
             debug!(
                 "upgrade: tmdb {} s{}e{} is served only by a copy turned away for it; the episode monitor fetches it",
@@ -5400,35 +7310,80 @@ async fn upgrade_show_episodes_and_packs(
             );
             continue;
         }
-        let mut baseline = Vec::with_capacity(2);
-        if !singleton_refused {
+        let singleton_path = singleton.as_ref().map(|(path, _)| path.clone());
+        // The singleton's file, when the search is for a replacement of its wrong sound.
+        let searched_for = singleton
+            .filter(|_| wrong_sound && served_other.is_none())
+            .map(|(path, _)| path);
+        if let Some(path) = &searched_for {
+            if left.is_none() {
+                left = Some(left_to_the_repoint(app, decided, tmdb_id).await);
+            }
+            if left
+                .as_ref()
+                .is_some_and(|left| left.contains(&(season, episode)))
+            {
+                debug!("upgrade: tmdb {tmdb_id} s{season}e{episode} has the wrong sound; the selection repoint gives it another copy");
+                continue;
+            }
+            if !due_a_search(decided, hash, path) {
+                debug!("upgrade: tmdb {tmdb_id} s{season}e{episode}: a replacement for its wrong sound was searched for less than a week ago");
+                continue;
+            }
+        }
+        let mut baseline: Vec<(Option<QualitySummary>, Standing)> = Vec::with_capacity(2);
+        if !singleton_refused && !wrong_sound {
             if let Some(copy) = episode_copy(app, hash, tmdb_id, (season, episode)).await {
-                baseline.push(copy.quality);
+                baseline.push((copy.quality, standing));
             }
         }
         if let Some((other, path)) = &served_other {
             if let Some(copy) = slot_copy(app, other, tmdb_id, path).await {
-                baseline.push(copy.quality);
+                let standing = decided.judged.standing(other, path, &slot);
+                baseline.push((copy.quality, standing));
             }
         }
-        let q = if singleton_refused {
-            // The turned-away singleton sets no bar, so the copy the slot names must. When it
-            // cannot be read as a copy of the show, nothing sets one, and the episode is left to
-            // the episode monitor as one no other copy serves.
-            let Some(bar) = best_quality(&app.config.acquisition.prefs, baseline.iter().cloned())
-            else {
+        // The bar, with what the file of the copy that sets it counts as.
+        let best = best_quality(&app.config.acquisition.prefs, baseline.iter().cloned());
+        let (q, bar_standing) = if searched_for.is_some() {
+            (QualitySummary::unknown(), Standing::Unjudged)
+        } else if singleton_refused || wrong_sound {
+            // The singleton sets no bar, so the copy the slot names must. When it cannot be read as
+            // a copy of the show, nothing sets one, and the episode is left to the episode monitor
+            // as one no other copy serves.
+            let Some(bar) = best else {
                 debug!(
-                    "upgrade: tmdb {} s{}e{} has no bar: its singleton is turned away for it and the copy its slot names cannot be read",
+                    "upgrade: tmdb {} s{}e{} has no bar: its singleton is turned away for it or has the wrong sound, and the copy its slot names cannot be read",
                     tmdb_id, season, episode
                 );
                 continue;
             };
             bar
         } else if served_other.is_some() {
-            best_quality(&app.config.acquisition.prefs, baseline.iter().cloned()).unwrap_or(q)
+            best.unwrap_or((q, standing))
         } else {
-            q
+            (q, standing)
         };
+        // The singleton's file, when it sets the bar and was read and is unchecked: a search that
+        // found nothing for it waits a week too (ruling AK of the unread-files plan).
+        let unchecked_for = singleton_path.filter(|_| {
+            matches!(bar_standing, Standing::Unchecked(_))
+                && bar_standing == standing
+                && !singleton_refused
+                && searched_for.is_none()
+        });
+        if let Some(path) = &unchecked_for {
+            if !due_a_search(decided, hash, path) {
+                debug!("upgrade: tmdb {tmdb_id} s{season}e{episode}: a replacement for its unchecked tracks was searched for less than a week ago");
+                continue;
+            }
+        }
+        let for_languages = searched_for.is_some() || q.unverified;
+        if for_languages && !app.language_swaps_left() {
+            debug!("upgrade: tmdb {tmdb_id} s{season}e{episode}: {ENOUGH_REPLACED}");
+            waiting = true;
+            continue;
+        }
         let req = crate::store::AcquireRequest {
             imdb_id: imdb_id.clone(),
             season: Some(season),
@@ -5475,9 +7430,11 @@ async fn upgrade_show_episodes_and_packs(
                 ..Default::default()
             };
         };
+        ranked.retain(|(cand, _)| keeps_the_tier(cand, &q, bar_standing));
         // An over-ceiling singleton baselines the slot even when the copy the slot serves is a
         // within-ceiling one of unknown quality: the slot must not move below that copy.
-        drop_downgrades_below(&mut ranked, ceiling_floor(ceiling, baseline));
+        let qualities = baseline.into_iter().map(|(quality, _)| quality);
+        drop_downgrades_below(&mut ranked, ceiling_floor(ceiling, qualities));
         // Ruling 29: no candidate is staged that dedup would remove again once rule 40 has kept
         // the singleton.
         if !ranked.is_empty() {
@@ -5499,6 +7456,7 @@ async fn upgrade_show_episodes_and_packs(
             episode,
             baseline: &q,
             supersede: EpisodeSupersede::Singleton(hash),
+            for_languages,
         };
         match upgrade_episode_slot(app, tmdb_id, target, ranked, idle_window, &mut tick).await {
             EpisodeUpgrade::Deferred => {
@@ -5515,7 +7473,14 @@ async fn upgrade_show_episodes_and_packs(
                     ..Default::default()
                 };
             }
-            EpisodeUpgrade::Swapped | EpisodeUpgrade::Unchanged => {}
+            EpisodeUpgrade::Swapped if for_languages => app.count_language_swap(),
+            EpisodeUpgrade::Unchanged => {
+                if let Some(path) = searched_for.as_ref().or(unchecked_for.as_ref()) {
+                    note_searched(app, hash, path).await;
+                }
+            }
+            EpisodeUpgrade::Waits => waiting = true,
+            EpisodeUpgrade::Swapped | EpisodeUpgrade::Unsettled => {}
         }
     }
 
@@ -5547,28 +7512,132 @@ async fn upgrade_show_episodes_and_packs(
     // (`EpisodeTick::not_singles`) and counts as no improving candidate from then on, so a pack
     // whose sample improves only on such packs is skipped the same way: one scrape and at most one
     // staging, never adopted.
+    // The pack's files with the wrong sound go before all that, whatever the pack's resolution: each
+    // is searched for by itself, whatever the sample finds, against a bar of unknown quality (rules
+    // 21 and 27 of the unread-files design).
     for (pack_hash, rec) in owned
         .iter()
         .filter(|(_, r)| r.provides.len() > 1 && r.status == OwnedStatus::Verified)
     {
+        let pack_record = records.get(&pack_hash.to_ascii_lowercase());
+        // The episodes the pack serves, and its files with the wrong sound, each with the episodes
+        // it serves. A swap below reads the slots again when it judges the pack's prune
+        // (`PackSwap::coverage`).
+        let present: Vec<String> = group_hashes
+            .iter()
+            .chain(tick.adopted.iter().map(|(h, _)| h))
+            .cloned()
+            .collect();
+        let PackEpisodes {
+            served: served_by,
+            wrong_files,
+        } = pack_episodes(
+            app,
+            decided,
+            tmdb_id,
+            (pack_hash, rec),
+            &owned,
+            &records,
+            &present,
+        )
+        .await;
+        // Planning decision 3: none of the files of a pack still being read is replaced for its
+        // sound, so that rule 26 replaces the pack whole once it is read throughout.
+        let being_read = decided.judged.still_being_read(pack_hash, now_secs());
+        if being_read && !wrong_files.is_empty() {
+            debug!(
+                "upgrade: tmdb {tmdb_id} pack {}: its files are still being read; none is replaced for its sound yet",
+                short_hash(pack_hash)
+            );
+        }
+        for (path, episodes) in wrong_files.iter().filter(|_| !being_read) {
+            if !due_a_search(decided, pack_hash, path) {
+                debug!(
+                    "upgrade: tmdb {tmdb_id} pack {}: a replacement for the wrong sound of {episodes:?} was searched for less than a week ago",
+                    short_hash(pack_hash)
+                );
+                continue;
+            }
+            // The file has had its search once one was made for each of its episodes and one of them
+            // found nothing.
+            let (mut searched, mut found_nothing) = (true, false);
+            for &(season, episode) in episodes {
+                if !app.language_swaps_left() {
+                    debug!("upgrade: tmdb {tmdb_id} s{season}e{episode}: {ENOUGH_REPLACED}");
+                    waiting = true;
+                    searched = false;
+                    break;
+                }
+                let bar = QualitySummary::unknown();
+                let search = SingleSearch {
+                    imdb_id: &imdb_id,
+                    request: &rec.request,
+                    group_hashes,
+                    not_singles: &tick.not_singles,
+                };
+                let found = match search.run(app, tmdb_id, (season, episode), &bar).await {
+                    Ok(found) => found,
+                    Err(stop) => {
+                        return ShowEpisodePass {
+                            adopted: tick.adopted,
+                            ..stop
+                        }
+                    }
+                };
+                searched &= found.answered;
+                let target = EpisodeTarget {
+                    req: &found.req,
+                    season,
+                    episode,
+                    baseline: &bar,
+                    supersede: EpisodeSupersede::Pack {
+                        hash: pack_hash,
+                        provides: &rec.provides,
+                    },
+                    for_languages: true,
+                };
+                match upgrade_episode_slot(
+                    app,
+                    tmdb_id,
+                    target,
+                    found.ranked,
+                    idle_window,
+                    &mut tick,
+                )
+                .await
+                {
+                    EpisodeUpgrade::Deferred => {
+                        return ShowEpisodePass {
+                            deferred: true,
+                            adopted: tick.adopted,
+                            ..Default::default()
+                        };
+                    }
+                    EpisodeUpgrade::Busy => {
+                        return ShowEpisodePass {
+                            busy: true,
+                            adopted: tick.adopted,
+                            ..Default::default()
+                        };
+                    }
+                    EpisodeUpgrade::Swapped => app.count_language_swap(),
+                    EpisodeUpgrade::Unchanged => found_nothing = true,
+                    EpisodeUpgrade::Unsettled => searched = false,
+                    EpisodeUpgrade::Waits => {
+                        waiting = true;
+                        searched = false;
+                        break;
+                    }
+                }
+            }
+            if searched && found_nothing {
+                note_searched(app, pack_hash, path).await;
+            }
+        }
         // No recorded quality → unknown on both axes, the lowest (see `pack_split_no_regression`).
         let pack_q = rec.quality.clone().unwrap_or_else(QualitySummary::unknown);
         if pack_q.resolution > ceiling {
             continue; // over-ceiling → pack correction (b)
-        }
-        let pack_record = records.get(&pack_hash.to_ascii_lowercase());
-        // Read the pack's slots NOW (not at tick start): phase (a) above may already have moved one.
-        // A swap below reads them again when it judges the pack's prune (`PackSwap::coverage`).
-        let mut served_by: std::collections::HashMap<(u32, u32), String> =
-            std::collections::HashMap::new();
-        for &(s, e) in &rec.provides {
-            if let Some(sel) = app
-                .store
-                .get_selection(crate::store::episode_slot(tmdb_id, s, e))
-                .await
-            {
-                served_by.insert((s, e), sel.hash);
-            }
         }
         // Each episode the pack serves, at the quality the pack's file for it is served at
         // (`episode_quality`, as dedup judges it): a pack's files need not share one quality, and
@@ -5582,19 +7651,12 @@ async fn upgrade_show_episodes_and_packs(
         // skipped. Phase (a) has judged a singleton of it against the singleton's own bar, and
         // with none the episode monitor fetches the episode as a missing one, as for an episode
         // only a turned-away singleton serves.
-        let Ok(away) = turned_away(app).await else {
-            return ShowEpisodePass {
-                deferred: true,
-                adopted: tick.adopted,
-                ..Default::default()
-            };
-        };
         let mut served: Vec<((u32, u32), QualitySummary)> = Vec::new();
-        for (&(season, episode), hash) in &served_by {
-            if !hash.eq_ignore_ascii_case(pack_hash) {
-                continue;
-            }
-            if away.refuses(pack_hash, MediaKind::Series, tmdb_id, &[(season, episode)]) {
+        // The pack's file of each such episode that was read and is unchecked, by episode.
+        let mut unchecked_files: std::collections::HashMap<(u32, u32), String> =
+            std::collections::HashMap::new();
+        for (season, episode) in served_by {
+            if refused(pack_hash, (season, episode)) {
                 debug!(
                     "upgrade: tmdb {} pack {} s{}e{} is turned away for the episode it serves; the episode monitor fetches it",
                     tmdb_id, short_hash(pack_hash), season, episode
@@ -5610,6 +7672,28 @@ async fn upgrade_show_episodes_and_packs(
                 );
                 continue;
             }
+            if q.unverified && !app.language_swaps_left() {
+                debug!("upgrade: tmdb {tmdb_id} s{season}e{episode}: {ENOUGH_REPLACED}");
+                waiting = true;
+                continue;
+            }
+            // A file read and found unchecked whose search found nothing waits a week (ruling AK
+            // of the unread-files plan).
+            let unchecked = pack_record
+                .and_then(|record| {
+                    standing_in(decided, pack_hash, record, tmdb_id, Some((season, episode)))
+                })
+                .filter(|(_, standing)| q.unverified && matches!(standing, Standing::Unchecked(_)));
+            if let Some((path, _)) = unchecked {
+                if !due_a_search(decided, pack_hash, &path) {
+                    debug!(
+                        "upgrade: tmdb {tmdb_id} pack {} s{season}e{episode}: a replacement for its unchecked tracks was searched for less than a week ago",
+                        short_hash(pack_hash)
+                    );
+                    continue;
+                }
+                unchecked_files.insert((season, episode), path);
+            }
             served.push(((season, episode), q));
         }
         served.sort_by_key(|(episode, q)| (release::quality_rank(Some(q)), *episode));
@@ -5623,57 +7707,33 @@ async fn upgrade_show_episodes_and_packs(
             {
                 continue;
             }
-            if move_waits(app) {
-                return ShowEpisodePass {
-                    busy: true,
-                    adopted: tick.adopted,
-                    ..Default::default()
-                };
+            if q.unverified && !app.language_swaps_left() {
+                debug!("upgrade: tmdb {tmdb_id} s{season}e{episode}: {ENOUGH_REPLACED}");
+                waiting = true;
+                continue;
             }
-            let req = crate::store::AcquireRequest {
-                imdb_id: imdb_id.clone(),
-                season: Some(season),
-                episode: Some(episode),
-                ..rec.request.clone()
-            };
-            let raws = match app
-                .scraper
-                .find(&imdb_id, MediaKind::Series, Some(season), Some(episode))
-                .await
-            {
-                Ok(mut raws) => {
-                    // Nor here can a stream named as a season pack (`is_pack_stream`).
-                    raws.retain(|c| !is_pack_stream(c));
-                    raws
-                }
-                Err(_) => Vec::new(), // transient; treated as "nothing better" for this episode
-            };
-            if app.numbers_moved(tmdb_id, &imdb_id) {
-                debug!("upgrade: tmdb {tmdb_id} s{season}e{episode}: {NUMBERS_MOVED}; deferring");
-                return ShowEpisodePass {
-                    deferred: true,
-                    adopted: tick.adopted,
-                    ..Default::default()
-                };
-            }
-            let Ok(ranked) = pack_split_candidates(
-                app,
-                tmdb_id,
-                &raws,
-                &q,
+            let search = SingleSearch {
+                imdb_id: &imdb_id,
+                request: &rec.request,
                 group_hashes,
-                &req,
-                &tick.not_singles,
-            )
-            .await
-            else {
-                return ShowEpisodePass {
-                    deferred: true,
-                    adopted: tick.adopted,
-                    ..Default::default()
-                };
+                not_singles: &tick.not_singles,
+            };
+            // A search that failed is treated as "nothing better" for this episode.
+            let SinglesFound {
+                req, raws, ranked, ..
+            } = match search.run(app, tmdb_id, (season, episode), &q).await {
+                Ok(found) => found,
+                Err(stop) => {
+                    return ShowEpisodePass {
+                        adopted: tick.adopted,
+                        ..stop
+                    }
+                }
             };
             if ranked.is_empty() {
+                if let Some(path) = unchecked_files.get(&(season, episode)) {
+                    note_searched(app, pack_hash, path).await;
+                }
                 if i == 0 {
                     // No one order makes the sample stand for files that are each better on a
                     // different axis, so the sample's own results are judged against every other
@@ -5744,8 +7804,17 @@ async fn upgrade_show_episodes_and_packs(
                     hash: pack_hash,
                     provides: &rec.provides,
                 },
+                for_languages: q.unverified,
             };
-            match upgrade_episode_slot(app, tmdb_id, target, ranked, idle_window, &mut tick).await {
+            let upgraded =
+                upgrade_episode_slot(app, tmdb_id, target, ranked, idle_window, &mut tick).await;
+            if let (EpisodeUpgrade::Unchanged, Some(path)) =
+                (&upgraded, unchecked_files.get(&(season, episode)))
+            {
+                note_searched(app, pack_hash, path).await;
+            }
+            match upgraded {
+                EpisodeUpgrade::Waits => waiting = true,
                 EpisodeUpgrade::Deferred => {
                     return ShowEpisodePass {
                         deferred: true,
@@ -5761,10 +7830,14 @@ async fn upgrade_show_episodes_and_packs(
                     };
                 }
                 // The pack prune read the slots afresh; the next episode's will too.
-                EpisodeUpgrade::Swapped => {}
+                EpisodeUpgrade::Swapped => {
+                    if q.unverified {
+                        app.count_language_swap();
+                    }
+                }
                 // Every improving candidate the sample had was no single: the same packs top the
                 // other episodes' queries, so skip the rest of the pack as for an unimprovable one.
-                EpisodeUpgrade::Unchanged
+                EpisodeUpgrade::Unchanged | EpisodeUpgrade::Unsettled
                     if !sample.is_empty()
                         && sample.iter().all(|h| tick.not_singles.contains(h)) =>
                 {
@@ -5774,7 +7847,7 @@ async fn upgrade_show_episodes_and_packs(
                     );
                     break;
                 }
-                EpisodeUpgrade::Unchanged => {}
+                EpisodeUpgrade::Unchanged | EpisodeUpgrade::Unsettled => {}
             }
         }
     }
@@ -5786,9 +7859,17 @@ async fn upgrade_show_episodes_and_packs(
     // defer signal (equivalent to `episode_deferred || pack_deferred` with episode_deferred=false).
     // Its candidate exclusion is every hash the show owns NOW (re-read: singles adopted above, or a
     // record added concurrently), not just the tick-start snapshot. Its per-candidate owned-hash
-    // skip already covers these; the exclusion drops them before they are scored.
+    // skip already covers these; the exclusion drops them before they are scored. A pack above the
+    // ceiling whose files phase (a2) replaced one by one, for their wrong sound, is no longer owned,
+    // nor is one rule 26 replaced whole; and one rule 26 searched for this visit is not searched
+    // for again.
+    let current = current_show_hashes(app, tmdb_id).await;
+    owned.retain(|(h, _)| {
+        let h = h.to_ascii_lowercase();
+        current.contains(&h) && !whole.searched.contains(&h)
+    });
     let mut exclude: Vec<String> = group_hashes.to_vec();
-    exclude.extend(current_show_hashes(app, tmdb_id).await);
+    exclude.extend(current);
     let ended = correct_over_ceiling_packs(
         app,
         tmdb_id,
@@ -5800,7 +7881,7 @@ async fn upgrade_show_episodes_and_packs(
     )
     .await;
     ShowEpisodePass {
-        deferred: ended == PackCorrection::Deferred,
+        deferred: waiting || ended == PackCorrection::Deferred,
         busy: ended == PackCorrection::Busy,
         adopted: tick.adopted,
     }
@@ -6091,6 +8172,8 @@ async fn consolidate_show_seasons(
     let corrected_away = corrected_away_from(app, MediaKind::Series, tmdb_id).await?;
     let decided = decided(app).await?;
     let turned_away = &decided.turned_away;
+    // Set when a season is left for the next pass ([`LANGUAGE_SWAPS_PER_PASS`]).
+    let mut waiting = false;
     for season in seasons {
         // One search per season: a waiting switch stops the pass before the next one. A season
         // consolidated already is recorded and stays.
@@ -6143,7 +8226,7 @@ async fn consolidate_show_seasons(
         // Per-episode owned quality across ALL records that supply an episode of this season (the
         // prune below supersedes any of them), each at its own file's; an unknown-quality
         // contributor is the lowest.
-        let season_owned_q = season_owned_quality(owned, records, tmdb_id, season);
+        let season_owned_q = season_owned_quality(owned, records, decided, tmdb_id, season);
         // The copies consolidating this season repoints or prunes: those of its aired and owned
         // episodes.
         let mut season_eps: Vec<(u32, u32)> = season_aired.iter().map(|e| (season, *e)).collect();
@@ -6196,6 +8279,46 @@ async fn consolidate_show_seasons(
             );
             continue;
         }
+        // Rule 34 of the unread-files design: an episode an admin keeps a file of is left out. It
+        // sets no bar (`season_owned_quality`) and keeps its slot, and no copy of it is replaced.
+        let kept_episodes: std::collections::HashSet<(u32, u32)> = season_eps
+            .iter()
+            .copied()
+            .filter(|&episode| keeps_a_file_of(decided, records, tmdb_id, episode))
+            .collect();
+        // Ruling AB: a pack would put no episode of a season whose every aired episode is kept in
+        // a slot, and would stay beside the copies it replaces nothing of.
+        if season_aired
+            .iter()
+            .all(|&e| kept_episodes.contains(&(season, e)))
+        {
+            debug!("consolidate: tmdb {tmdb_id} s{season}: an admin keeps a file of every aired episode; no pack is searched for");
+            continue;
+        }
+        // A copy of a kept episode is neither replaced nor pruned: the episode's slot stays where
+        // it is and may name it.
+        let holds_a_kept_episode =
+            |rec: &TitleCopy| rec.provides.iter().any(|ep| kept_episodes.contains(ep));
+        // Rule 29: a pack that replaces a file with the wrong sound or an unchecked one counts as
+        // one of the 20, and none is searched for once they are used up.
+        let for_languages = owned.iter().any(|(hash, rec)| {
+            let record = records.get(&hash.to_ascii_lowercase());
+            rec.provides
+                .iter()
+                .filter(|ep| ep.0 == season && !kept_episodes.contains(ep))
+                .any(|&ep| {
+                    let wrong_sound = record
+                        .and_then(|record| standing_in(decided, hash, record, tmdb_id, Some(ep)))
+                        .is_some_and(|(_, standing)| standing == Standing::WrongSound);
+                    wrong_sound
+                        || episode_quality(rec, record, tmdb_id, ep).is_some_and(|q| q.unverified)
+                })
+        });
+        if for_languages && !app.language_swaps_left() {
+            debug!("consolidate: tmdb {tmdb_id} s{season}: {ENOUGH_REPLACED}");
+            waiting = true;
+            continue;
+        }
 
         // Scrape the season (episode 1 query returns season packs too), by the IMDb id the show's
         // translation was read under, so the search translates by the numbering the pack is read
@@ -6230,13 +8353,19 @@ async fn consolidate_show_seasons(
         let mut kept: Option<KeptAfterSwap> = None;
         for r in rank_cached_pack_candidates(&raws, &order, group_hashes) {
             let hash = r.info_hash.to_ascii_lowercase();
+            // Nor one dropped before because dedup would have deleted it again (ruling V).
             if blacklist.contains(&hash)
                 || known_not_a_season_pack(app, tmdb_id, season, &r.info_hash)
+                || known_unreadable_pack(app, tmdb_id, season, &r.info_hash)
                 || corrected_away
                     .get(&hash)
                     .is_some_and(|away| refuses_season(away, season))
                 || turned_away.refuses_season(&hash, tmdb_id, season)
                 || passed_over.contains(&hash)
+                || app
+                    .engine
+                    .upgrade_was_undone(&(MediaType::Show, tmdb_id), &hash)
+                || never_answers(app, MediaKind::Series, tmdb_id, &hash)
             {
                 continue;
             }
@@ -6262,11 +8391,16 @@ async fn consolidate_show_seasons(
                 continue;
             }
             if kept.is_none() {
-                let aired: Vec<(u32, u32)> = season_aired.iter().map(|e| (season, *e)).collect();
+                let aired: Vec<(u32, u32)> = season_aired
+                    .iter()
+                    .map(|e| (season, *e))
+                    .filter(|ep| !kept_episodes.contains(ep))
+                    .collect();
                 let replaced: Vec<String> = owned
                     .iter()
                     .filter(|(_, rec)| {
                         !rec.provides.is_empty()
+                            && !holds_a_kept_episode(rec)
                             && rec
                                 .provides
                                 .iter()
@@ -6303,6 +8437,12 @@ async fn consolidate_show_seasons(
             // account is never staged (see `add_staging_candidate`); it, a failed add and an
             // uncached pack all move on to the next pack (the helper deletes what it added). A busy
             // provider would queue the next pack's add too, so it ends the pass.
+            may_stage(app).await?;
+            if !app.may_add_for_languages(for_languages) {
+                debug!("consolidate: tmdb {tmdb_id} s{season}: {ENOUGH_REPLACED}");
+                waiting = true;
+                break;
+            }
             let corrections = staging_corrections(app, tmdb_id, &r.info_hash).await?;
             let StagedTorrent {
                 torrent_id, fresh, ..
@@ -6412,38 +8552,41 @@ async fn consolidate_show_seasons(
                 remember_not_a_season_pack(app, tmdb_id, season, &r.info_hash);
                 continue;
             }
-            // Validate the show identity on a representative episode file, then apply the SAME
-            // probe gate as acquisition on that representative episode before adopting. A pack with
-            // no file in the season can't pass `consolidation_target`, but the adopt path below must
-            // never be reachable without both gates, so it is dropped here too.
+            // Validate the show identity on a representative episode file, then read every file
+            // the pack would put in a slot, each of which must pass the same probe gate as
+            // acquisition (rule 28 of the unread-files design). A pack with no file in the season
+            // can't pass `consolidation_target`, but the adopt path below must never be reachable
+            // without both gates, so it is dropped here too.
             let Some((es, ee, path)) = eps.iter().find(|(s, _, _)| *s == season) else {
                 discard_staged(app, &r.info_hash, &torrent_id).await;
                 continue;
             };
-            // Per-episode request so the probe's language check uses the right original_language.
-            let probe_req = crate::store::AcquireRequest {
-                season: Some(*es),
-                episode: Some(*ee),
-                ..sample.request.clone()
-            };
-            match check_staged(
-                app,
-                StagedCandidate {
-                    hash: &r.info_hash,
-                    torrent_id: &torrent_id,
-                    fresh: &fresh,
-                    corrections: &corrections,
-                    numbering,
-                    searched,
-                },
-                path,
-                MediaKind::Series,
+            // The slots the pack takes, each with the file it names: those of the season's
+            // episodes but the kept ones.
+            let slot_files: Vec<((u32, u32), String)> = eps
+                .iter()
+                .filter(|(s, e, _)| *s == season && !kept_episodes.contains(&(*s, *e)))
+                .map(|(s, e, path)| ((*s, *e), path.clone()))
+                .collect();
+            let placed = staged_show_files(
+                &fresh,
                 tmdb_id,
-                (Some(*es), Some(*ee)),
-                &probe_req,
-            )
-            .await
-            {
+                &input.pack_quality,
+                &corrections,
+                numbering,
+                searched,
+            );
+            let first = ((*es, *ee), path.as_str());
+            let checked = pack_files_to_read(&slot_files, &placed, tmdb_id, &kept_episodes, first);
+            let staged = StagedCandidate {
+                hash: &r.info_hash,
+                torrent_id: &torrent_id,
+                fresh: &fresh,
+                corrections: &corrections,
+                numbering,
+                searched,
+            };
+            match check_staged_pack(app, staged, &checked, tmdb_id, &sample.request).await {
                 Ok(()) => {}
                 Err(StagedReject::NextCandidate { why: reason, .. }) => {
                     debug!(
@@ -6493,12 +8636,14 @@ async fn consolidate_show_seasons(
             // Every owned hash this pack fully supersedes for the season (pruned below when rule 40
             // lets it go): every episode such a copy provides is in this season and in the new
             // pack, so no held episode is left on a slot that isn't repointed. A copy with no
-            // `provides` (files beside the show with no episode read, rule 42) is never one.
+            // `provides` (files beside the show with no episode read, rule 42) is never one, nor is
+            // a copy of a kept episode, whose slot stays where it is.
             let superseded: Vec<&(String, TitleCopy)> = owned
                 .iter()
                 .filter(|(h, rec)| {
                     !h.eq_ignore_ascii_case(&r.info_hash)
                         && !rec.provides.is_empty()
+                        && !holds_a_kept_episode(rec)
                         && rec
                             .provides
                             .iter()
@@ -6513,7 +8658,7 @@ async fn consolidate_show_seasons(
             // copy adopted earlier this visit counts as present even before the listing shows its
             // add (as for phase (a2)'s pack prune, `PackPrune::resolve`).
             let mut replaced: Vec<String> = superseded.iter().map(|(h, _)| h.clone()).collect();
-            for (s, e, _) in eps.iter().filter(|(s, _, _)| *s == season) {
+            for ((s, e), _) in &slot_files {
                 if let Some(sel) = app
                     .store
                     .get_selection(crate::store::episode_slot(tmdb_id, *s, *e))
@@ -6589,6 +8734,61 @@ async fn consolidate_show_seasons(
             )
             .await
             .map_err(|e| UpgradeSkip::Deferred(format!("s{season} {e}")))?;
+            // What the swap prunes: every owned hash this new pack fully supersedes for the
+            // season (`superseded` above) — scattered single episodes AND any smaller/older pack
+            // (e.g. a prior full-season pack that didn't cover a newly-aired episode), never the
+            // adopted pack — that rule 40 lets go ([`LibraryNow::prunable`]): one another kept
+            // title needs, or one added directly with a file DMM could not place, stays with its
+            // slots moved. Judged with the pack's files as the scan will place them, all read by
+            // now, so a pack dedup would delete again for a copy that stays is rolled back,
+            // remembered for the show and the next candidate tried (ruling V of the unread-files
+            // plan). The provider listing was fetched once above, before the read check, and is
+            // reused here.
+            let staged = StagedUpgrade {
+                hash: r.info_hash.clone(),
+                torrent_id: torrent_id.clone(),
+                slot_files: slot_files
+                    .iter()
+                    .map(|((s, e), path)| {
+                        (crate::store::episode_slot(tmdb_id, *s, *e), path.clone())
+                    })
+                    .collect(),
+                files: placed,
+                info: fresh.clone(),
+            };
+            let superseded: Vec<String> = superseded.iter().map(|(h, _)| h.clone()).collect();
+            let adopted_hashes: Vec<String> = adopted.iter().map(|(h, _)| h.clone()).collect();
+            let swapped = (MediaType::Show, tmdb_id);
+            let asked = Asked::AtTheSwap {
+                staged: &r.info_hash,
+                adopted: &adopted_hashes,
+            };
+            let judged = judge_the_swap(
+                app,
+                &app.config,
+                &swapped,
+                &superseded,
+                asked,
+                &listing,
+                &staged,
+            )
+            .await;
+            let pruned = match judged {
+                Ok(Some(pruned)) => pruned,
+                Ok(None) => {
+                    roll_back_recorded(app, &staged).await;
+                    app.engine.note_undone_upgrade(&swapped, &r.info_hash);
+                    info!(
+                        "consolidate: tmdb {tmdb_id} s{season}: dedup would delete pack {} again for a copy that stays; rolled it back, trying the next pack",
+                        short_hash(&r.info_hash)
+                    );
+                    continue;
+                }
+                Err(reason) => {
+                    roll_back_recorded(app, &staged).await;
+                    return Err(UpgradeSkip::Deferred(format!("s{season} {reason}")));
+                }
+            };
             // Repoint every episode slot of this season to the pack. If any repoint fails to
             // persist, DEFER the prune below: deleting a scattered episode whose slot still points at
             // the old (about-to-be-deleted) hash would break that episode's playback. Nothing is lost
@@ -6600,14 +8800,11 @@ async fn consolidate_show_seasons(
             // Unlike `apply_upgrade`, no "pack still owned?" check is needed before the repoint:
             // `record_staged` wrote the pack's record just above with no network call in between.
             let mut repoint_ok = true;
-            for (s, e, path) in &eps {
-                if *s != season {
-                    continue;
-                }
+            for (slot, path) in &staged.slot_files {
                 if app
                     .store
                     .put_selection(
-                        crate::store::episode_slot(tmdb_id, *s, *e),
+                        slot.clone(),
                         crate::store::SelectionEntry {
                             hash: r.info_hash.clone(),
                             file_path: path.clone(),
@@ -6624,25 +8821,9 @@ async fn consolidate_show_seasons(
                     "s{season} selection repoint failed; deferring prune"
                 )));
             }
-            // Prune every owned hash this new pack fully supersedes for the season (`superseded`
-            // above) — scattered single episodes AND any smaller/older pack (e.g. a prior
-            // full-season pack that didn't cover a newly-aired episode), never the adopted pack —
-            // that rule 40 lets go ([`prunable_after_swap`]): one another kept title needs, or one
-            // added directly with a file DMM could not place, stays with its slots moved.
-            // (The provider listing was fetched once at the top of this consolidation block,
-            // before the idle gate — reused here for all prunes; a copy adopted earlier this visit
-            // that it doesn't show yet is deleted by the id its add returned.) Nothing is pruned
-            // once the pack's own record no longer stands ([`prune_behind_staged`]).
-            let superseded: Vec<String> = superseded.iter().map(|(h, _)| h.clone()).collect();
-            let pruned = prunable_after_swap(
-                app,
-                &app.config,
-                &(MediaType::Show, tmdb_id),
-                &superseded,
-                &listing,
-                Asked::AtTheSwap,
-            )
-            .await;
+            // Prune what the swap was judged to prune above. A copy adopted earlier this visit
+            // that the listing doesn't show yet is deleted by the id its add returned. Nothing is
+            // pruned once the pack's own record no longer stands ([`prune_behind_staged`]).
             if !prune_behind_staged(app, &r.info_hash, &pruned, &listing, adopted).await {
                 return Err(UpgradeSkip::Deferred(format!(
                     "s{season} the record of pack {} no longer stands as it was staged; not pruning what it supersedes",
@@ -6655,8 +8836,14 @@ async fn consolidate_show_seasons(
                 season,
                 short_hash(&r.info_hash)
             );
+            if for_languages {
+                app.count_language_swap();
+            }
             break; // one pack per season per tick
         }
+    }
+    if waiting {
+        return Err(UpgradeSkip::Deferred(ENOUGH_REPLACED.into()));
     }
     Ok(())
 }
@@ -6861,12 +9048,14 @@ mod tests {
         }
     }
 
-    /// A prober whose verdict is `VerifyResult::Pass` for any language requirement: one audio track
-    /// with no language tag (inconclusive, never a positive violation) and no subtitle requirement.
+    /// A prober whose verdict is `VerifyResult::Pass` for a title in English and for one whose
+    /// languages are unknown: one English audio track, and no subtitle requirement. A copy that
+    /// passes with no stated language would cost no copy that states one.
     fn passing_prober() -> Arc<dyn crate::acquire::Prober> {
         Arc::new(CannedProber(Ok(vec![Track {
             kind: TrackKind::Audio,
-            language: None,
+            language: Some("eng".into()),
+            assumed: false,
         }])))
     }
 
@@ -8248,6 +10437,12 @@ mod tests {
             hash: "hnew".into(),
             torrent_id: "tnew".into(),
             slot_files: vec![(movie_slot(27205), "new.mkv".into())],
+            info: listed_files("tnew", "hnew", &["new.mkv"]),
+            files: vec![crate::torrents::fixtures::film_file(
+                "new.mkv",
+                8_000_000_000,
+                27205,
+            )],
         }
     }
 
@@ -8402,6 +10597,704 @@ mod tests {
         );
         assert_eq!(*deleted.lock().unwrap(), vec!["told".to_string()]);
         assert!(store.get_torrent("hold2".into()).await.is_some());
+    }
+
+    // ── what the sound of a file says of the copy a swap replaces ─────────────────────────────
+
+    use crate::languages::fixtures::{in_english, keep, reading};
+    use crate::languages::Reading;
+
+    const FILM: MediaTypeAndId = (MediaType::Movie, 27205);
+    type MediaTypeAndId = (MediaType, u64);
+
+    /// A file of film 27205 at `path`, at `resolution` BluRay.
+    fn film_file_at(path: &str, resolution: u16) -> crate::torrents::FileRecord {
+        crate::torrents::FileRecord {
+            quality: Some(QualitySummary {
+                cached: true,
+                source_tier: 6_000,
+                resolution,
+                score: 1,
+                unverified: false,
+            }),
+            ..crate::torrents::fixtures::film_file(path, 1, 27205)
+        }
+    }
+
+    /// The film's copies `hold`, added directly at 1080p, whose file is `old.mkv`, and `hnew`,
+    /// fetched at 720p and not placed yet, whose file is `new.mkv`: the slot is on `hnew`, as a swap
+    /// has just left it, and both torrents are in the account. `old` and `new` are the readings of
+    /// the two files.
+    async fn film_just_swapped(old: Option<Reading>, new: Reading) -> (Store, AppState) {
+        use crate::torrents::fixtures::{added_directly, fetched, film};
+        let store = mem_store().await;
+        let title = in_english(film(27205, "Inception", "2010"));
+        let hold = added_directly(vec![title.clone()], vec![film_file_at("old.mkv", 1080)]);
+        store.put_torrent("hold".into(), hold).await.unwrap();
+        let staged = TorrentRecord {
+            files: crate::torrents::Files::Unread {
+                episodes: vec![],
+                quality: film_file_at("new.mkv", 720).quality,
+            },
+            ..fetched(&title, vec![title.clone()], vec![])
+        };
+        store.put_torrent("hnew".into(), staged).await.unwrap();
+        let entry = SelectionEntry {
+            hash: "hnew".into(),
+            file_path: "new.mkv".into(),
+        };
+        store.put_selection(movie_slot(27205), entry).await.unwrap();
+        for (hash, path, reading) in [("hold", "old.mkv", old), ("hnew", "new.mkv", Some(new))] {
+            let Some(read) = reading else { continue };
+            store
+                .put_reading(hash.into(), path.into(), 1, read.tracks, 1)
+                .await
+                .unwrap();
+        }
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            torrents: listing_of(&["hold", "hnew"]),
+            ..Default::default()
+        });
+        let app = app_with(Arc::new(MockScraper::default()), provider, store.clone());
+        let mut config = (*app.config.get()).clone();
+        config.acquisition.prefs = crate::languages::fixtures::prefs();
+        app.config.set(config);
+        (store, app)
+    }
+
+    /// Of `replaced`, the torrents a swap of `title` onto `hnew` prunes, with `present` in the
+    /// account.
+    async fn pruned_of(
+        app: &AppState,
+        title: &MediaTypeAndId,
+        replaced: &[&str],
+        present: &[&str],
+        asked: Asked<'_>,
+    ) -> Vec<String> {
+        let replaced: Vec<String> = replaced.iter().map(|h| h.to_string()).collect();
+        prunable_after_swap(
+            app,
+            &app.config.get(),
+            title,
+            &replaced,
+            &listing_of(present),
+            asked,
+        )
+        .await
+        .into_iter()
+        .map(|p| p.hash)
+        .collect()
+    }
+
+    const ONTO_HNEW: Asked<'static> = Asked::AtTheSwap {
+        staged: "hnew",
+        adopted: &[],
+    };
+
+    fn russian() -> Reading {
+        reading(&["rus"], &["eng"])
+    }
+
+    fn english() -> Reading {
+        reading(&["eng"], &["eng"])
+    }
+
+    /// Rules 15 and 18 at the swap: the copy it replaces goes only when a copy left may take its
+    /// place. Before staging nothing is asked of the sound, so the visit goes on.
+    #[tokio::test]
+    async fn a_swap_deletes_only_a_copy_the_new_one_may_replace() {
+        let unstated = || reading(&["?"], &["eng"]);
+        let no_subtitles = || reading(&["eng"], &[]);
+        for (old, new, goes) in [
+            (Some(russian()), english(), true),
+            (Some(russian()), no_subtitles(), false),
+            (Some(russian()), russian(), false),
+            (Some(english()), english(), true),
+            (Some(english()), unstated(), false),
+            (Some(unstated()), unstated(), true),
+            (Some(english()), no_subtitles(), false),
+            (Some(no_subtitles()), no_subtitles(), true),
+            (None, english(), true),
+        ] {
+            let case = format!("{old:?} for {new:?}");
+            let (_, app) = film_just_swapped(old, new).await;
+            let both = ["hold", "hnew"];
+            let pruned = pruned_of(&app, &FILM, &["hold"], &both, ONTO_HNEW).await;
+            assert_eq!(pruned == ["hold"], goes, "{case}");
+            let before = pruned_of(&app, &FILM, &["hold"], &both, Asked::BeforeStaging).await;
+            assert_eq!(before, ["hold"], "{case}");
+        }
+    }
+
+    /// Ruling AJ at the swap: `hold`, added by hand, was read with the wrong sound. Its slot has
+    /// moved, but the swap deletes it only once its reading is a day old. A copy DMM fetched is not
+    /// held back.
+    #[tokio::test]
+    async fn a_swap_deletes_a_dub_added_by_hand_only_a_day_after_its_read() {
+        let day = crate::languages::SETTLE_SECS;
+        for (origin, ago, goes) in [
+            (Origin::AddedDirectly, 60, false),
+            (Origin::AddedDirectly, day - 60, false),
+            (Origin::AddedDirectly, day + 60, true),
+            (Origin::Fetched, 60, true),
+        ] {
+            let case = format!("{origin:?} read {ago} s ago");
+            let (store, app) = film_just_swapped(None, english()).await;
+            let tracks = russian().tracks;
+            let at = now_secs() - ago;
+            store
+                .put_reading("hold".into(), "old.mkv".into(), 1, tracks, at)
+                .await
+                .unwrap();
+            store
+                .update_torrent("hold".into(), move |rec| {
+                    rec.origin = origin;
+                    true
+                })
+                .await
+                .unwrap();
+            let both = ["hold", "hnew"];
+            let pruned = pruned_of(&app, &FILM, &["hold"], &both, ONTO_HNEW).await;
+            assert_eq!(pruned == ["hold"], goes, "{case}: {pruned:?}");
+        }
+    }
+
+    /// Ruling W: the staged copy, a 720p one that states no language, may not take the place of the
+    /// 1080p `hold`, which states English. Another copy left lets `hold` go only when it also
+    /// serves the film at least as well, as dedup compares them: a worse copy never does, whether it
+    /// was checked or cannot be, nor one tagged only as a dub.
+    #[tokio::test]
+    async fn a_worse_copy_left_lets_a_swap_delete_no_copy() {
+        use crate::torrents::fixtures::{added_directly, film};
+        for (path, resolution, name, goes) in [
+            ("third.mkv", 1080, "Inception.2010", true),
+            ("third.mkv", 480, "Inception.2010", false),
+            ("third.mkv", 720, "Inception.2010", false),
+            ("third.avi", 480, "Inception.2010", false),
+            // An AVI is never as good as a checked file of its quality.
+            ("third.avi", 1080, "Inception.2010", false),
+            ("third.avi", 2160, "Inception.2010", true),
+            ("third.avi", 2160, "Inception.2010.RUS", false),
+        ] {
+            let case = format!("{path} {resolution} {name}");
+            let (store, app) = film_just_swapped(Some(english()), reading(&["?"], &["eng"])).await;
+            let title = in_english(film(27205, "Inception", "2010"));
+            let third = added_directly(vec![title], vec![film_file_at(path, resolution)]);
+            store.put_torrent("third".into(), third).await.unwrap();
+            if path == "third.mkv" {
+                store
+                    .put_reading("third".into(), path.into(), 1, english().tracks, 1)
+                    .await
+                    .unwrap();
+            }
+            let info = TorrentInfo {
+                filename: name.into(),
+                ..listed_files("tthird", "third", &[path])
+            };
+            store
+                .put_infos(vec![(info.id.clone(), info)])
+                .await
+                .unwrap();
+            let here = ["hold", "hnew", "third"];
+            let pruned = pruned_of(&app, &FILM, &["hold"], &here, ONTO_HNEW).await;
+            assert_eq!(pruned == ["hold"], goes, "{case}");
+        }
+    }
+
+    /// Another copy that stays and serves the film as well counts beside the staged one, while it
+    /// is in the account and settled.
+    #[tokio::test]
+    async fn a_swap_deletes_a_copy_another_copy_left_serves_as_well() {
+        use crate::torrents::fixtures::{added_directly, film};
+        let (store, app) = film_just_swapped(Some(english()), reading(&["?"], &["eng"])).await;
+        let title = in_english(film(27205, "Inception", "2010"));
+        let third = added_directly(vec![title], vec![film_file_at("third.mkv", 1080)]);
+        store
+            .put_torrent("third".into(), third.clone())
+            .await
+            .unwrap();
+        let tracks = english().tracks;
+        store
+            .put_reading("third".into(), "third.mkv".into(), 1, tracks, 1)
+            .await
+            .unwrap();
+        let here = ["hold", "hnew", "third"];
+        let pruned = pruned_of(&app, &FILM, &["hold"], &here, ONTO_HNEW).await;
+        assert_eq!(pruned, ["hold"]);
+        let gone = ["hold", "hnew"];
+        assert!(pruned_of(&app, &FILM, &["hold"], &gone, ONTO_HNEW)
+            .await
+            .is_empty());
+        // Replaced by the same swap, it is on its way out too.
+        let replaced = ["hold", "third"];
+        assert!(pruned_of(&app, &FILM, &replaced, &here, ONTO_HNEW)
+            .await
+            .is_empty());
+        let pending = TorrentRecord {
+            status: OwnedStatus::Pending,
+            ..third
+        };
+        store.put_torrent("third".into(), pending).await.unwrap();
+        assert!(pruned_of(&app, &FILM, &["hold"], &here, ONTO_HNEW)
+            .await
+            .is_empty());
+    }
+
+    /// Rulings S and U: a pick whose tracks its check could not find is swapped in, and in a
+    /// container the probe parses it is unchecked, so the checked copy it replaces stays. For an
+    /// AVI, which nobody can check, that copy goes as before.
+    #[tokio::test]
+    async fn a_pick_whose_tracks_were_not_found_leaves_the_checked_copy() {
+        for (path, stays) in [("new.mkv", true), ("new.avi", false)] {
+            let (store, app) = film_just_swapped(Some(english()), english()).await;
+            // The pick is in place of `hnew`, nothing was read of it, and the slot is still on the
+            // copy it replaces.
+            let quality = QualitySummary {
+                unverified: true,
+                ..film_file_at(path, 1080).quality.unwrap()
+            };
+            let pick = TorrentRecord {
+                files: crate::torrents::Files::Unread {
+                    episodes: vec![],
+                    quality: Some(quality),
+                },
+                ..store.get_torrent("hnew".into()).await.unwrap()
+            };
+            store.put_torrent("hpick".into(), pick).await.unwrap();
+            store
+                .mark_removed_and_forget("hnew".into(), 1)
+                .await
+                .unwrap();
+            let slot = movie_slot(27205);
+            let entry = SelectionEntry {
+                hash: "hold".into(),
+                file_path: "old.mkv".into(),
+            };
+            store.put_selection(slot.clone(), entry).await.unwrap();
+
+            let swapped = swap_in_pick(
+                &app,
+                &app.config.get(),
+                FILM,
+                "hpick",
+                &[(slot.clone(), path.to_string())],
+                vec![(slot.clone(), crate::selection::fixtures::mark("hpick"))],
+                true,
+            )
+            .await;
+            assert!(swapped.is_ok(), "{path}");
+            let named = store.get_selection(slot).await.unwrap().hash;
+            assert_eq!(named, "hpick", "{path}");
+            let held = store.get_torrent("hold".into()).await.is_some();
+            assert_eq!(held, stays, "{path}");
+        }
+    }
+
+    /// Rule 34: a torrent that holds a kept file stays, and a visit counts it as staying before it
+    /// stages a candidate. One whose keeps cannot be read stays too.
+    #[tokio::test]
+    async fn a_swap_never_deletes_the_torrent_of_a_kept_file() {
+        let (store, app) = film_just_swapped(Some(russian()), english()).await;
+        let slot = movie_slot(27205);
+        let both = ["hold", "hnew"];
+        for (ended, stays) in [(false, true), (true, false)] {
+            let ended_for: Vec<&str> = if ended { vec![&slot] } else { vec![] };
+            let row = ("old.mkv".to_string(), keep(&ended_for));
+            store.keep_files("hold".into(), vec![row]).await.unwrap();
+            for asked in [ONTO_HNEW, Asked::BeforeStaging] {
+                let pruned = pruned_of(&app, &FILM, &["hold"], &both, asked).await;
+                assert_eq!(pruned.is_empty(), stays, "{asked:?}");
+            }
+        }
+        store.make_json_table_unreadable("kept_files");
+        for asked in [ONTO_HNEW, Asked::BeforeStaging] {
+            let pruned = pruned_of(&app, &FILM, &["hold"], &both, asked).await;
+            assert!(pruned.is_empty(), "{asked:?}");
+        }
+    }
+
+    /// Rule 37: a pick swapped into a slot ends an admin's decision to keep another copy's file
+    /// for that slot alone. The kept file of two episodes keeps the other one. A decision that does
+    /// not decode holds nothing and does not hold the pick back (ruling AG), and one of a copy with
+    /// no record ends by the slots it stored when it was made (ruling AH).
+    #[tokio::test]
+    async fn picking_another_release_ends_it_for_that_episode_only() {
+        use crate::torrents::fixtures::{added_directly, episode_file, fetched, show};
+        const DOUBLE: &str = "old/S01E05E06.mkv";
+        let (e5, e6) = (
+            crate::store::episode_slot(7, 1, 5),
+            crate::store::episode_slot(7, 1, 6),
+        );
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Case {
+            Decodes,
+            DoesNotDecode,
+            NoRecord,
+        }
+        for case in [Case::Decodes, Case::DoesNotDecode, Case::NoRecord] {
+            let store = mem_store().await;
+            let title = in_english(show(7, "A Show", "2020"));
+            let file = episode_file(DOUBLE, 1, 7, &[(1, 5), (1, 6)]);
+            let hold = added_directly(vec![title.clone()], vec![file]);
+            if case != Case::NoRecord {
+                store.put_torrent("hold".into(), hold).await.unwrap();
+            }
+            let tracks = russian().tracks;
+            store
+                .put_reading("hold".into(), DOUBLE.into(), 1, tracks, 1)
+                .await
+                .unwrap();
+            let files = vec![episode_file("new/S01E05.mkv", 1, 7, &[(1, 5)])];
+            let pick = fetched(&title, vec![title.clone()], files);
+            store.put_torrent("hpick".into(), pick).await.unwrap();
+            for slot in [&e5, &e6] {
+                let entry = SelectionEntry {
+                    hash: "hold".into(),
+                    file_path: DOUBLE.into(),
+                };
+                store.put_selection(slot.clone(), entry).await.unwrap();
+            }
+            if case == Case::DoesNotDecode {
+                store.put_raw_row("kept_files", &format!("hold|{DOUBLE}"), b"not a decision");
+            } else {
+                let kept = crate::languages::Keep {
+                    slots: vec![e5.clone(), e6.clone()],
+                    ..keep(&[])
+                };
+                let row = (DOUBLE.to_string(), kept);
+                store.keep_files("hold".into(), vec![row]).await.unwrap();
+            }
+            let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+                torrents: listing_of(&["hold", "hpick"]),
+                ..Default::default()
+            });
+            let app = app_with(Arc::new(MockScraper::default()), provider, store.clone());
+
+            let swapped = swap_in_pick(
+                &app,
+                &app.config.get(),
+                (MediaType::Show, 7),
+                "hpick",
+                &[(e5.clone(), "new/S01E05.mkv".to_string())],
+                vec![(e5.clone(), crate::selection::fixtures::mark("hpick"))],
+                true,
+            )
+            .await;
+            let serves = |slot: String| async { store.get_selection(slot).await.unwrap().hash };
+            assert!(swapped.is_ok(), "{case:?}: {:?}", swapped.err());
+            assert_eq!(serves(e5.clone()).await, "hpick", "{case:?}");
+            assert_eq!(serves(e6.clone()).await, "hold", "{case:?}");
+            let keeps = store.try_all_keeps().await.unwrap();
+            let row = keeps["hold"][DOUBLE].clone();
+            match case {
+                Case::DoesNotDecode => assert_eq!(row, None),
+                _ => assert_eq!(
+                    row.unwrap().ended_for,
+                    std::slice::from_ref(&e5),
+                    "{case:?}"
+                ),
+            }
+        }
+    }
+
+    /// Ruling AE: a pick whose slots cannot be written ends no keep, since the ends are written in
+    /// the transaction that writes the slots. (A slot that changed since the swap read it is the
+    /// store's test, `a_pick_ends_keeps_only_with_the_slots_it_writes`.)
+    #[tokio::test]
+    async fn a_pick_that_is_not_swapped_in_ends_no_keep() {
+        use crate::torrents::fixtures::{added_directly, episode_file, fetched, show};
+        let e5 = crate::store::episode_slot(7, 1, 5);
+        let store = mem_store().await;
+        let title = in_english(show(7, "A Show", "2020"));
+        let file = episode_file("old/S01E05.mkv", 1, 7, &[(1, 5)]);
+        let hold = added_directly(vec![title.clone()], vec![file]);
+        store.put_torrent("hold".into(), hold).await.unwrap();
+        let files = vec![episode_file("new/S01E05.mkv", 1, 7, &[(1, 5)])];
+        let pick = fetched(&title, vec![title.clone()], files);
+        store.put_torrent("hpick".into(), pick).await.unwrap();
+        let entry = SelectionEntry {
+            hash: "hold".into(),
+            file_path: "old/S01E05.mkv".into(),
+        };
+        store.put_selection(e5.clone(), entry).await.unwrap();
+        let row = ("old/S01E05.mkv".to_string(), keep(&[]));
+        store.keep_files("hold".into(), vec![row]).await.unwrap();
+        // The write of the slots and their marks fails.
+        store.make_json_table_unreadable("slot_picks");
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            torrents: listing_of(&["hold", "hpick"]),
+            ..Default::default()
+        });
+        let app = app_with(Arc::new(MockScraper::default()), provider, store.clone());
+
+        let swapped = swap_in_pick(
+            &app,
+            &app.config.get(),
+            (MediaType::Show, 7),
+            "hpick",
+            &[(e5.clone(), "new/S01E05.mkv".to_string())],
+            vec![(e5.clone(), crate::selection::fixtures::mark("hpick"))],
+            true,
+        )
+        .await;
+        assert!(swapped.is_err());
+        assert_eq!(store.get_selection(e5.clone()).await.unwrap().hash, "hold");
+        let keeps = store.try_all_keeps().await.unwrap();
+        let row = keeps["hold"]["old/S01E05.mkv"].clone().unwrap();
+        assert!(row.ended_for.is_empty(), "{row:?}");
+    }
+
+    /// Finding N1 of the second review: a pick touches only the keeps of files placed on the slots
+    /// it takes. Three picks of another show leave a keep of a copy with no record, whose stored
+    /// slots are of the first show, and one of a copy of the first show, as they were.
+    #[tokio::test]
+    async fn picks_of_other_titles_leave_a_keep_as_it_is() {
+        use crate::torrents::fixtures::{added_directly, episode_file, fetched, show};
+        let store = mem_store().await;
+        let first = in_english(show(7, "A Show", "2020"));
+        let file = episode_file("old/S01E05.mkv", 1, 7, &[(1, 5)]);
+        let hold = added_directly(vec![first], vec![file]);
+        store.put_torrent("hold".into(), hold).await.unwrap();
+        store
+            .keep_files("hold".into(), vec![("old/S01E05.mkv".into(), keep(&[]))])
+            .await
+            .unwrap();
+        let gone = crate::languages::Keep {
+            slots: vec![crate::store::episode_slot(7, 1, 1)],
+            ..keep(&[])
+        };
+        store
+            .keep_files("gone".into(), vec![("Gone.S01E01.mkv".into(), gone)])
+            .await
+            .unwrap();
+        let before = store.try_all_keeps().await.unwrap();
+        let other = in_english(show(8, "Another Show", "2021"));
+        let picks = ["hpick1", "hpick2", "hpick3"];
+        for (e, pick) in (1..).zip(picks) {
+            let path = format!("{pick}/S01E0{e}.mkv");
+            let files = vec![episode_file(&path, 1, 8, &[(1, e)])];
+            let rec = fetched(&other, vec![other.clone()], files);
+            store.put_torrent(pick.into(), rec).await.unwrap();
+        }
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            torrents: listing_of(&["hold", "hpick1", "hpick2", "hpick3"]),
+            ..Default::default()
+        });
+        let app = app_with(Arc::new(MockScraper::default()), provider, store.clone());
+        for (e, pick) in (1..).zip(picks) {
+            let slot = crate::store::episode_slot(8, 1, e);
+            let swapped = swap_in_pick(
+                &app,
+                &app.config.get(),
+                (MediaType::Show, 8),
+                pick,
+                &[(slot.clone(), format!("{pick}/S01E0{e}.mkv"))],
+                vec![(slot.clone(), crate::selection::fixtures::mark(pick))],
+                true,
+            )
+            .await;
+            assert!(swapped.is_ok(), "{pick}: {:?}", swapped.err());
+            assert_eq!(store.get_selection(slot).await.unwrap().hash, pick);
+        }
+        assert_eq!(store.try_all_keeps().await.unwrap(), before);
+    }
+
+    /// A pack the swap replaces stays while the files of the new one that would serve its checked
+    /// episodes are unread, before and after the scan has placed them.
+    #[tokio::test]
+    async fn a_swap_onto_an_unread_pack_deletes_no_checked_one() {
+        use crate::torrents::fixtures::{added_directly, episode_file, fetched, show};
+        let title = in_english(show(7, "A Show", "2020"));
+        let files = |dir: &str| {
+            [1, 2]
+                .map(|e| episode_file(&format!("{dir}/S01E0{e}.mkv"), 1, 7, &[(1, e)]))
+                .to_vec()
+        };
+        let show = (MediaType::Show, 7);
+        for placed in [false, true] {
+            let store = mem_store().await;
+            let hold = added_directly(vec![title.clone()], files("old"));
+            store.put_torrent("hold".into(), hold).await.unwrap();
+            let staged = fetched(&title, vec![title.clone()], files("new"));
+            let staged = TorrentRecord {
+                files: if placed {
+                    staged.files.clone()
+                } else {
+                    crate::torrents::Files::Unread {
+                        episodes: vec![(1, 1), (1, 2)],
+                        quality: None,
+                    }
+                },
+                ..staged
+            };
+            store.put_torrent("hnew".into(), staged).await.unwrap();
+            for e in [1, 2] {
+                let entry = SelectionEntry {
+                    hash: "hnew".into(),
+                    file_path: format!("new/S01E0{e}.mkv"),
+                };
+                let slot = crate::store::episode_slot(7, 1, e);
+                store.put_selection(slot, entry).await.unwrap();
+            }
+            let app = app_with(
+                Arc::new(MockScraper::default()),
+                Arc::new(MockProvider::default()),
+                store.clone(),
+            );
+            let read = async |hash: &str, path: &str| {
+                store
+                    .put_reading(hash.into(), path.into(), 1, english().tracks, 1)
+                    .await
+                    .unwrap();
+            };
+            read("hold", "old/S01E01.mkv").await;
+            read("hold", "old/S01E02.mkv").await;
+            read("hnew", "new/S01E01.mkv").await;
+            let both = ["hold", "hnew"];
+            let pruned = pruned_of(&app, &show, &["hold"], &both, ONTO_HNEW).await;
+            assert!(pruned.is_empty(), "{placed}");
+            read("hnew", "new/S01E02.mkv").await;
+            let pruned = pruned_of(&app, &show, &["hold"], &both, ONTO_HNEW).await;
+            assert_eq!(pruned, ["hold"], "{placed}");
+        }
+    }
+
+    /// Ruling 29, as dedup weighs copies: a copy that stays after the swap and is read as wrong or
+    /// unchecked holds nothing against the new one, since dedup would not remove the new one for it.
+    #[tokio::test]
+    async fn a_staying_copy_that_did_not_pass_holds_nothing_against_a_new_one() {
+        use crate::torrents::fixtures::{added_directly, film, unplaced};
+        for (read, holds) in [
+            (Some(english()), true),
+            (None, true),
+            (Some(russian()), false),
+            (Some(reading(&["eng"], &[])), false),
+        ] {
+            let (store, app) = film_just_swapped(read.clone(), english()).await;
+            // A file DMM could not place keeps the torrent whatever replaces its film.
+            let title = in_english(film(27205, "Inception", "2010"));
+            let files = vec![film_file_at("old.mkv", 1080), unplaced("Other.mkv", 1)];
+            store
+                .put_torrent("hold".into(), added_directly(vec![title], files))
+                .await
+                .unwrap();
+            let pass = UpgradePass::new(&app);
+            let replaced = ["hold".to_string()];
+            let kept = kept_after_swap(&pass, &FILM, &replaced, &[], Replacing::Film).await;
+            assert_eq!(kept.ranks[0].is_some(), holds, "{read:?}");
+        }
+    }
+
+    /// Rule 14, for the whole of a day: a language set by mistake and put back changes no copy, no
+    /// slot and no reading.
+    #[tokio::test]
+    async fn a_language_changed_and_put_back_within_the_day_changes_nothing() {
+        use crate::torrents::fixtures::{added_directly, film};
+        let store = mem_store().await;
+        let title = in_english(film(27205, "Inception", "2010"));
+        let copies = [
+            ("small", "small.mkv", 720, english()),
+            ("big", "big.mkv", 1080, russian()),
+        ];
+        for (hash, path, resolution, read) in &copies {
+            let file = film_file_at(path, *resolution);
+            let record = added_directly(vec![title.clone()], vec![file]);
+            store.put_torrent(hash.to_string(), record).await.unwrap();
+            store
+                .put_reading(
+                    hash.to_string(),
+                    path.to_string(),
+                    1,
+                    read.tracks.clone(),
+                    1,
+                )
+                .await
+                .unwrap();
+        }
+        let entry = SelectionEntry {
+            hash: "small".into(),
+            file_path: "small.mkv".into(),
+        };
+        store
+            .put_selection(movie_slot(27205), entry.clone())
+            .await
+            .unwrap();
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            torrents: listing_of(&["small", "big"]),
+            deleted: deleted.clone(),
+            ..Default::default()
+        });
+        let app = app_with(Arc::new(MockScraper::default()), provider, store.clone());
+        let read = store.all_readings().await;
+
+        // One tick's dedup and repoint, and the prune of a swap onto `big`, with the sound set to
+        // `sound` for `ago` seconds: what was deleted so far, the film's slot, and how many torrents
+        // the swap would prune.
+        let tick = async |sound: crate::config::AudioReq, ago: u64| {
+            let mut config = (*app.config.get()).clone();
+            config.acquisition.prefs.audio = sound;
+            let at = (now_secs() - ago).to_string();
+            store
+                .set_ui_setting("languages_changed_at", at)
+                .await
+                .unwrap();
+            let infos: Vec<TorrentInfo> = copies
+                .iter()
+                .map(|(hash, path, _, _)| TorrentInfo {
+                    id: format!("t{hash}"),
+                    hash: hash.to_string(),
+                    status: "downloaded".into(),
+                    files: vec![TorrentFile {
+                        id: 0,
+                        path: path.to_string(),
+                        bytes: 1,
+                        selected: 1,
+                    }],
+                    ..Default::default()
+                })
+                .collect();
+            let current: Vec<_> = infos
+                .into_iter()
+                .map(|info| (info, title.metadata()))
+                .collect();
+            let hidden = std::collections::HashSet::new();
+            let listing = app.provider.get_torrents().await.unwrap();
+            crate::tasks::dedup_owned(&app, &config, &listing, &hidden, &current, true).await;
+            crate::selection::repoint_to_better_copies(
+                &store,
+                &app.read_activity,
+                Duration::from_secs(300),
+                &hidden,
+                &crate::tasks::test_support::shown_as_identified(current),
+                crate::selection::RepointRules {
+                    max_resolution: 1080,
+                    allow_resolution_downgrade: false,
+                },
+                &config.acquisition.prefs,
+            )
+            .await;
+            let replaced = ["small".to_string()];
+            let onto_big = Asked::AtTheSwap {
+                staged: "big",
+                adopted: &[],
+            };
+            let pruned =
+                prunable_after_swap(&app, &config, &FILM, &replaced, &listing, onto_big).await;
+            let slot = store.get_selection(movie_slot(27205)).await.unwrap();
+            (deleted.lock().unwrap().clone(), slot, pruned.len())
+        };
+        use crate::config::AudioReq;
+        let nothing = (Vec::<String>::new(), entry, 0);
+        assert_eq!(tick(AudioReq::Lang("ru".into()), 6 * 3600).await, nothing);
+        // Put back, which starts the day again.
+        assert_eq!(tick(AudioReq::Original, 60).await, nothing);
+        assert_eq!(store.all_readings().await, read);
+        // Two days on the English copy is the one kept, as before the change.
+        let (deletes, slot, _) = tick(AudioReq::Original, 2 * 86_400).await;
+        assert_eq!(slot.hash, "small");
+        assert_eq!(deletes, ["tbig"]);
+        assert_eq!(store.all_readings().await, read);
     }
 
     /// [`prune_behind_staged`], which consolidation prunes the scattered singles through as well:
@@ -8572,6 +11465,8 @@ mod tests {
                         hash: "hgone".into(),
                         torrent_id: "tgone".into(),
                         slot_files: vec![],
+                        info: TorrentInfo::default(),
+                        files: vec![],
                     },
                 )
                 .await;
@@ -8751,6 +11646,7 @@ mod tests {
         let prober: Arc<dyn crate::acquire::Prober> = Arc::new(CannedProber(Ok(vec![Track {
             kind: TrackKind::Audio,
             language: Some("ita".into()),
+            assumed: false,
         }])));
         let app = app_with_prober(scraper, provider, store.clone(), prober);
 
@@ -8782,6 +11678,36 @@ mod tests {
             deleted.lock().unwrap().contains(&"tnew".to_string()),
             "staged torrent must be cleaned up after probe reject"
         );
+    }
+
+    /// Rule 10: a staged release the probe rejects for its sound is deleted, and what was read from
+    /// it is stored all the same.
+    #[tokio::test]
+    async fn a_staged_upgrade_rejected_for_its_sound_stores_what_was_read() {
+        let store = mem_store().await;
+        put_movie_copy(&store, 27205, "tt1", "hold").await;
+        let scraper = Arc::new(MockScraper {
+            candidates: vec![remux_candidate()],
+            ..Default::default()
+        });
+        let info = remux_info();
+        let (path, bytes) = (info.files[0].path.clone(), info.files[0].bytes);
+        let provider = Arc::new(staging_mock(vec![hold_torrent()], info));
+        let tracks = crate::languages::fixtures::mkv(&["ita"], &["eng"]);
+        let prober = Arc::new(CannedProber(Ok(tracks.clone())));
+        let app = app_with_prober(scraper, provider, store.clone(), prober);
+
+        run_upgrade_once(&app).await;
+
+        assert!(
+            store
+                .is_blacklisted(MediaKind::Movie, 27205, "hnew".into())
+                .await
+        );
+        let readings = store.all_readings().await;
+        let read = &readings["hnew"][&path];
+        assert_eq!((read.bytes, &read.tracks), (bytes, &tracks));
+        assert_eq!(readings.len(), 1);
     }
 
     /// A prober whose tracks can't be read (`Unsupported` → `VerifyResult::Accept`): the release's
@@ -8937,6 +11863,7 @@ mod tests {
             Arc::new(CannedProber(Ok(vec![Track {
                 kind: TrackKind::Audio,
                 language: Some("eng".into()),
+                assumed: false,
             }]))),
         )
         .await;
@@ -9032,6 +11959,7 @@ mod tests {
         let prober: Arc<dyn crate::acquire::Prober> = Arc::new(CannedProber(Ok(vec![Track {
             kind: TrackKind::Audio,
             language: Some("eng".into()),
+            assumed: false,
         }])));
         let app = app_with_prober(scraper, provider, store.clone(), prober);
 
@@ -9428,6 +12356,7 @@ mod tests {
         let prober: Arc<dyn crate::acquire::Prober> = Arc::new(CannedProber(Ok(vec![Track {
             kind: TrackKind::Audio,
             language: Some("eng".into()),
+            assumed: false,
         }])));
         app_with_prober(scraper, provider, store.clone(), prober)
     }
@@ -10607,6 +13536,7 @@ mod tests {
                     .unwrap();
             }
             store.put_torrent(hash.into(), rec).await.unwrap();
+            crate::languages::fixtures::read_every_file(store).await;
             listing.push(Torrent {
                 id: format!("t-{hash}"),
                 hash: hash.into(),
@@ -11107,6 +14037,3451 @@ mod tests {
         assert_eq!(set_film_slot(&store).await, "hnew", "the slot moves");
         assert!(store.get_torrent("hnew".into()).await.is_some());
         assert_eq!(store.get_torrent("hset".into()).await, Some(set));
+    }
+
+    // ── a swap dedup would undo ───────────────────────────────────────────────────────────────
+
+    /// Say that a language setting changed `ago` seconds ago.
+    async fn languages_changed(store: &Store, ago: u64) {
+        let at = (now_secs() - ago).to_string();
+        store
+            .set_ui_setting("languages_changed_at", at)
+            .await
+            .unwrap();
+    }
+
+    /// A prober that gives the address of each torrent the tracks set for it.
+    #[derive(Default)]
+    struct SoundAt {
+        sounds: std::collections::HashMap<String, Vec<Track>>,
+        /// What happens to this store while the next address is probed.
+        meanwhile: std::sync::Mutex<Option<(Store, Meanwhile)>>,
+        /// Every address probed, in order.
+        probed: std::sync::Mutex<Vec<String>>,
+        /// Addresses that give no answer for now, whatever `sounds` holds for them.
+        silent: std::sync::Mutex<std::collections::HashSet<String>>,
+        /// Addresses whose tracks cannot be parsed.
+        corrupt: std::sync::Mutex<std::collections::HashSet<String>>,
+    }
+
+    /// What happens to a store while a pass checks a staged release.
+    #[derive(Debug, Clone)]
+    enum Meanwhile {
+        ALanguageSettingChanges,
+        TheFileListsCannotBeRead,
+        /// An admin keeps this file of this torrent.
+        AFileIsKept(&'static str, String),
+        /// This file of this torrent is read again, of 8 GB, and holds these tracks.
+        AFileIsReadAgain(&'static str, String, Vec<Track>),
+    }
+
+    impl SoundAt {
+        fn meanwhile(&self, store: &Store, what: Meanwhile) {
+            *self.meanwhile.lock().unwrap() = Some((store.clone(), what));
+        }
+    }
+
+    #[async_trait]
+    impl crate::acquire::Prober for SoundAt {
+        async fn probe(&self, url: &str) -> Result<Vec<Track>, ProbeError> {
+            let meanwhile = self.meanwhile.lock().unwrap().take();
+            match meanwhile {
+                Some((store, Meanwhile::ALanguageSettingChanges)) => {
+                    languages_changed(&store, 0).await
+                }
+                Some((store, Meanwhile::TheFileListsCannotBeRead)) => {
+                    store.make_json_table_unreadable("torrent_infos")
+                }
+                Some((store, Meanwhile::AFileIsKept(hash, path))) => store
+                    .keep_files(hash.into(), vec![(path, keep(&[]))])
+                    .await
+                    .unwrap(),
+                Some((store, Meanwhile::AFileIsReadAgain(hash, path, tracks))) => store
+                    .put_reading(hash.into(), path, 8_000_000_000, tracks, 2)
+                    .await
+                    .unwrap(),
+                None => {}
+            }
+            self.probed.lock().unwrap().push(url.to_string());
+            if self.silent.lock().unwrap().contains(url) {
+                return Err(ProbeError::Transient);
+            }
+            if self.corrupt.lock().unwrap().contains(url) {
+                return Err(ProbeError::Corrupt);
+            }
+            self.sounds.get(url).cloned().ok_or(ProbeError::Transient)
+        }
+    }
+
+    /// What a [`Library`] holds one copy of.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Holding {
+        Film,
+        Episode,
+        /// A season of two episodes.
+        Pack,
+    }
+
+    impl Holding {
+        fn files(self, tag: &str) -> Vec<crate::torrents::FileRecord> {
+            use crate::torrents::fixtures::{episode_file, film_file};
+            let episode = |e: u32| {
+                let path = format!("S.S01E0{e}.{tag}.mkv");
+                episode_file(&path, 8_000_000_000, SHOW_TMDB, &[(1, e)])
+            };
+            match self {
+                Holding::Film => {
+                    let path = format!("M.2020.{tag}.mkv");
+                    vec![film_file(&path, 8_000_000_000, SET_FILM)]
+                }
+                Holding::Episode => vec![episode(1)],
+                Holding::Pack => vec![episode(1), episode(2)],
+            }
+        }
+
+        fn slots(self) -> Vec<String> {
+            let episode = |e| crate::store::episode_slot(SHOW_TMDB, 1, e);
+            match self {
+                Holding::Film => vec![movie_slot(SET_FILM)],
+                Holding::Episode => vec![episode(1)],
+                Holding::Pack => vec![episode(1), episode(2)],
+            }
+        }
+
+        fn title(self) -> crate::torrents::HeldTitle {
+            in_english(match self {
+                Holding::Film => crate::torrents::fixtures::film(SET_FILM, "M", "2020"),
+                _ => crate::torrents::fixtures::show(SHOW_TMDB, "S", "2019"),
+            })
+        }
+
+        fn kind_and_id(self) -> (MediaKind, u64) {
+            match self {
+                Holding::Film => (MediaKind::Movie, SET_FILM),
+                _ => (MediaKind::Series, SHOW_TMDB),
+            }
+        }
+
+        /// A cached 1080p release of it with the hash `hash`.
+        fn release(self, hash: &str) -> RawCandidate {
+            RawCandidate {
+                info_hash: hash.into(),
+                ..match self {
+                    Holding::Film => remux_candidate(),
+                    Holding::Episode => ep_1080_remux_candidate(),
+                    Holding::Pack => season_pack_candidate(),
+                }
+            }
+        }
+    }
+
+    /// A library and the debrid account behind it over several visits: the account lists what a
+    /// visit added and drops what it deleted.
+    struct Library {
+        holding: Holding,
+        app: AppState,
+        scraper: Arc<MockScraper>,
+        prober: Arc<SoundAt>,
+        added: Arc<std::sync::Mutex<Vec<String>>>,
+        /// The file list of every torrent, by hash, which is its id too.
+        infos: std::collections::HashMap<String, TorrentInfo>,
+    }
+
+    impl Library {
+        /// `holding` held as `hold`, a REMUX copy added directly at `resolution` whose files state
+        /// English and serve. A search finds the 1080p releases `finds`, best first, each a hash
+        /// with the language its sound states, `?` for none.
+        async fn new(holding: Holding, resolution: u16, finds: &[(&str, &str)]) -> Library {
+            let store = mem_store().await;
+            let files: Vec<_> = holding
+                .files(&format!("{resolution}p.REMUX"))
+                .into_iter()
+                .map(|file| crate::torrents::FileRecord {
+                    quality: Some(QualitySummary {
+                        resolution,
+                        ..q1080_remux()
+                    }),
+                    ..file
+                })
+                .collect();
+            for (slot, file) in holding.slots().into_iter().zip(&files) {
+                let entry = SelectionEntry {
+                    hash: "hold".into(),
+                    file_path: file.path.clone(),
+                };
+                store.put_selection(slot, entry).await.unwrap();
+            }
+            let listed = |hash: &str, files: &[crate::torrents::FileRecord]| {
+                let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+                TorrentInfo {
+                    links: vec![format!("https://cdn/{hash}"); files.len()],
+                    ..listed_files(hash, hash, &paths)
+                }
+            };
+            let mut infos = std::collections::HashMap::new();
+            infos.insert("hold".to_string(), listed("hold", &files));
+            let hold = crate::torrents::fixtures::added_directly(vec![holding.title()], files);
+            store.put_torrent("hold".into(), hold).await.unwrap();
+            let mut sounds = std::collections::HashMap::new();
+            let mut urls = std::collections::HashMap::new();
+            for (hash, sound) in finds {
+                let files = holding.files("1080p.REMUX");
+                let tracks = crate::languages::fixtures::mkv(&[sound], &["eng"]);
+                sounds.insert(format!("https://cdn/{hash}"), tracks);
+                urls.insert(hash.to_string(), format!("https://cdn/{hash}"));
+                infos.insert(hash.to_string(), listed(hash, &files));
+            }
+            let added = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let provider = MockProvider {
+                torrents: vec![Torrent {
+                    id: "hold".into(),
+                    hash: "hold".into(),
+                    status: "downloaded".into(),
+                    ..Default::default()
+                }],
+                torrent_info_by_id: infos.clone(),
+                resolved_url_by_torrent_id: urls,
+                lists_what_changed: true,
+                added: added.clone(),
+                ..Default::default()
+            };
+            let scraper = Arc::new(MockScraper {
+                candidates: finds
+                    .iter()
+                    .map(|(hash, _)| holding.release(hash))
+                    .collect(),
+                ..Default::default()
+            });
+            let prober = Arc::new(SoundAt {
+                sounds,
+                ..Default::default()
+            });
+            let app = app_with_prober(
+                scraper.clone(),
+                Arc::new(provider),
+                store.clone(),
+                prober.clone(),
+            );
+            crate::languages::fixtures::read_every_file(&store).await;
+            let library = Library {
+                holding,
+                app,
+                scraper,
+                prober,
+                added,
+                infos,
+            };
+            library.scan().await;
+            library
+        }
+
+        /// Replace copies above the cap whatever they are, or only stopgaps, one of which `hold` is
+        /// then.
+        async fn replace_above_the_cap(&self, whatever_they_are: bool) {
+            let mut config = (*self.app.config.get()).clone();
+            config.allow_resolution_downgrade = whatever_they_are;
+            self.app.config.set(config);
+            if !whatever_they_are {
+                for slot in self.holding.slots() {
+                    stopgap(&self.app.store, slot, "hold", &[]).await;
+                }
+            }
+        }
+
+        /// The scan's tick once the idle window is over: it caches the file lists, places the files
+        /// of what a visit staged, and runs dedup.
+        async fn scan(&self) {
+            let store = &self.app.store;
+            let listing = self.app.provider.get_torrents().await.unwrap();
+            let infos: Vec<TorrentInfo> = listing
+                .iter()
+                .map(|t| self.infos[&t.hash].clone())
+                .collect();
+            store
+                .put_infos(infos.iter().map(|i| (i.id.clone(), i.clone())).collect())
+                .await
+                .unwrap();
+            for t in listing.iter().filter(|t| t.hash != "hold") {
+                let placed = crate::torrents::Placed {
+                    titles: vec![self.holding.title()],
+                    files: self.holding.files("1080p.REMUX"),
+                };
+                store.place_unread(t.hash.clone(), placed).await.unwrap();
+                store
+                    .update_torrent(t.hash.clone(), |rec| {
+                        rec.added_at = 1;
+                        true
+                    })
+                    .await
+                    .unwrap();
+            }
+            let current: Vec<(TorrentInfo, MediaMetadata)> = infos
+                .into_iter()
+                .map(|info| {
+                    let meta = crate::identification::fallback_metadata(&info);
+                    (info, meta)
+                })
+                .collect();
+            crate::tasks::dedup_owned(
+                &self.app,
+                &self.app.config.get(),
+                &listing,
+                &std::collections::HashSet::new(),
+                &current,
+                true,
+            )
+            .await;
+        }
+
+        /// A visit of the title, then the scan's tick.
+        async fn visit(&self) {
+            self.pass().await;
+            self.scan().await;
+        }
+
+        /// A visit of the title.
+        async fn pass(&self) {
+            if self.holding == Holding::Film {
+                run_upgrade_once(&self.app).await;
+            } else {
+                let hashes = self.holds().await;
+                let pass = UpgradePass::new(&self.app);
+                upgrade_show_episodes_and_packs(&pass, SHOW_TMDB, &hashes, Duration::ZERO).await;
+            }
+        }
+
+        fn added(&self) -> Vec<String> {
+            self.added.lock().unwrap().clone()
+        }
+
+        /// The hashes of the torrents it holds, sorted.
+        async fn holds(&self) -> Vec<String> {
+            let records = self.app.store.all_torrents().await;
+            let mut hashes: Vec<String> = records.into_iter().map(|(hash, _)| hash).collect();
+            hashes.sort();
+            hashes
+        }
+
+        /// The hash its first slot names, `nothing` when it has none.
+        async fn serves(&self) -> String {
+            let slot = self.holding.slots().remove(0);
+            let entry = self.app.store.get_selection(slot).await;
+            entry.map_or("nothing".into(), |entry| entry.hash)
+        }
+    }
+
+    /// Ruling V: a copy above the cap states its language, and the release that would replace it
+    /// passes with none stated. The old copy then stays, and dedup would rank it higher and delete
+    /// the new one, which the next visit would stage again. So the release is dropped before the
+    /// swap, with downgrades on or for a stopgap with them off, and remembered: the second visit
+    /// stages nothing. It is not blacklisted, since a title with no copy may take it.
+    #[tokio::test]
+    async fn a_release_dedup_would_remove_again_is_dropped_before_the_swap_and_remembered() {
+        for holding in [Holding::Film, Holding::Episode, Holding::Pack] {
+            for downgrades in [true, false] {
+                let case = format!("{holding:?}, downgrades {downgrades}");
+                let library = Library::new(holding, 2160, &[("hnew", "?")]).await;
+                library.replace_above_the_cap(downgrades).await;
+                for visit in 1..=2 {
+                    library.visit().await;
+                    assert_eq!(library.added(), ["hnew"], "{case}, visit {visit}");
+                    assert_eq!(library.holds().await, ["hold"], "{case}, visit {visit}");
+                    assert_eq!(library.serves().await, "hold", "{case}, visit {visit}");
+                    let searches = library.scraper.call_count();
+                    assert_eq!(searches, visit, "{case}: each visit searches");
+                }
+                let (kind, tmdb_id) = holding.kind_and_id();
+                let store = &library.app.store;
+                let blacklisted = store.is_blacklisted(kind, tmdb_id, "hnew".into()).await;
+                assert!(!blacklisted, "{case}");
+                let marks = store.try_live_slot_picks().await.unwrap().len();
+                let expected = if downgrades { 0 } else { holding.slots().len() };
+                assert_eq!(marks, expected, "{case}: the stopgap's mark stands");
+            }
+        }
+    }
+
+    /// The candidates after a dropped one are tried: the next release states the language and
+    /// replaces the copy above the cap.
+    #[tokio::test]
+    async fn the_release_after_a_dropped_one_is_tried() {
+        for holding in [Holding::Film, Holding::Episode, Holding::Pack] {
+            let finds = [("hnew", "?"), ("hsaid", "eng")];
+            let library = Library::new(holding, 2160, &finds).await;
+            library.replace_above_the_cap(true).await;
+            for visit in 1..=2 {
+                library.visit().await;
+                let case = format!("{holding:?}, visit {visit}");
+                assert_eq!(library.added(), ["hnew", "hsaid"], "{case}");
+                assert_eq!(library.holds().await, ["hsaid"], "{case}");
+                assert_eq!(library.serves().await, "hsaid", "{case}");
+            }
+        }
+    }
+
+    /// Planning decision 4: a 1080p release that passes with no stated language over a 720p copy
+    /// that states it takes the slot, and both stay, since each serves something the other does
+    /// not. The second visit adds nothing.
+    #[tokio::test]
+    async fn a_better_release_with_no_stated_language_is_adopted_beside_the_old_copy() {
+        for holding in [Holding::Film, Holding::Episode] {
+            let library = Library::new(holding, 720, &[("hnew", "?")]).await;
+            for visit in 1..=2 {
+                library.visit().await;
+                let case = format!("{holding:?}, visit {visit}");
+                assert_eq!(library.added(), ["hnew"], "{case}");
+                assert_eq!(library.holds().await, ["hnew", "hold"], "{case}");
+                assert_eq!(library.serves().await, "hnew", "{case}");
+            }
+        }
+    }
+
+    /// In the day after a language setting changed a swap deletes nothing, so dedup would delete a
+    /// release adopted in place of a copy above the cap once the day is over. A visit in that day
+    /// stages none. A release staged as the setting changes is dropped and not remembered, so the
+    /// first visit after the day replaces the copy with it.
+    #[tokio::test]
+    async fn no_copy_above_the_cap_is_replaced_in_the_day_after_a_language_setting_changed() {
+        let library = Library::new(Holding::Film, 2160, &[("hnew", "eng")]).await;
+        library.replace_above_the_cap(true).await;
+        let store = library.app.store.clone();
+        languages_changed(&store, 3600).await;
+        library.visit().await;
+        assert!(library.added().is_empty());
+        languages_changed(&store, 2 * 86_400).await;
+        library
+            .prober
+            .meanwhile(&store, Meanwhile::ALanguageSettingChanges);
+        library.visit().await;
+        assert_eq!(library.added(), ["hnew"]);
+        assert_eq!(library.holds().await, ["hold"]);
+        languages_changed(&store, 2 * 86_400).await;
+        library.visit().await;
+        assert_eq!(library.added(), ["hnew", "hnew"]);
+        assert_eq!(library.holds().await, ["hnew"]);
+    }
+
+    /// While the cached file lists cannot be read nothing is staged, since the swap would wait and
+    /// the release would be added, checked and deleted on every pass.
+    #[tokio::test]
+    async fn nothing_is_staged_while_the_cached_file_lists_cannot_be_read() {
+        for holding in [Holding::Film, Holding::Episode, Holding::Pack] {
+            let library = Library::new(holding, 2160, &[("hnew", "eng")]).await;
+            library.replace_above_the_cap(true).await;
+            let store = &library.app.store;
+            store.make_json_table_unreadable("torrent_infos");
+            for _ in 1..=2 {
+                library.pass().await;
+                assert!(library.added().is_empty(), "{holding:?}");
+                assert_eq!(library.serves().await, "hold", "{holding:?}");
+            }
+            store.make_json_table_readable("torrent_infos");
+            library.visit().await;
+            assert_eq!(library.added(), ["hnew"], "{holding:?}");
+            assert_eq!(library.serves().await, "hnew", "{holding:?}");
+        }
+    }
+
+    /// A swap waits while the cached file lists cannot be read, since dedup reads the files its
+    /// scan found and could delete the new copy again. The old copy and its slot stay.
+    #[tokio::test]
+    async fn a_swap_waits_while_the_cached_file_lists_cannot_be_read() {
+        let library = Library::new(Holding::Film, 2160, &[("hnew", "?")]).await;
+        library.replace_above_the_cap(true).await;
+        let store = &library.app.store;
+        library
+            .prober
+            .meanwhile(store, Meanwhile::TheFileListsCannotBeRead);
+        run_upgrade_once(&library.app).await;
+        assert_eq!(library.added(), ["hnew"]);
+        assert_eq!(library.holds().await, ["hold"]);
+        assert_eq!(library.serves().await, "hold");
+        store.make_json_table_readable("torrent_infos");
+        // The release was not judged, so it is staged again.
+        library.visit().await;
+        assert_eq!(library.added(), ["hnew", "hnew"]);
+    }
+
+    // ── copies with the wrong sound ─────────────────────────────────────
+
+    /// What a search asks for: the film with this TMDB id, or one episode of the show with it.
+    type Wanted = (u64, Option<(u32, u32)>);
+
+    /// A torrent by its hash, with its record and what was read from each of its files.
+    type HeldCopy = (String, TorrentRecord, Vec<Reading>);
+
+    /// A cached release that a search for `wanted` finds: one file, or a season pack.
+    struct Offer {
+        wanted: Wanted,
+        candidate: RawCandidate,
+        /// What its file holds, or `None` when a read of it gives no answer.
+        tracks: Option<Vec<Track>>,
+        /// A season pack's files. Empty for a release of one file.
+        pack: Vec<PackFile>,
+    }
+
+    /// A file of a season pack on offer: its path, the episode it holds and what it holds (`None`:
+    /// a read of it gives no answer).
+    type PackFile = (String, (u32, u32), Option<Vec<Track>>);
+
+    /// `hash`, a release of `wanted` whose name says `quality` (`720p.WEB-DL`), read as `read`.
+    fn offer(wanted: Wanted, hash: &str, quality: &str, read: Reading) -> Offer {
+        let stem = match wanted.1 {
+            None => "M.2020".to_string(),
+            Some((s, e)) => format!("S.S{s:02}E{e:02}"),
+        };
+        let resolution = quality.split('.').next().unwrap();
+        Offer {
+            wanted,
+            candidate: RawCandidate {
+                name: format!("Torrentio\n{resolution}"),
+                description: format!("{stem}.{quality}.x265\nRD+"),
+                info_hash: hash.into(),
+                file_idx: Some(0),
+                file_name: Some(format!("{stem}.{quality}.mkv")),
+            },
+            tracks: Some(read.tracks),
+            pack: Vec::new(),
+        }
+    }
+
+    /// `hash`, a pack of season 1 whose name says `quality`, found by the search for its first
+    /// episode: a file for each of `files`, read as given (`None`: a read gives no answer).
+    fn pack_offer(hash: &str, quality: &str, files: &[((u32, u32), Option<Reading>)]) -> Offer {
+        let resolution = quality.split('.').next().unwrap();
+        let path = |(s, e): (u32, u32)| format!("S.S01.{quality}/S.S{s:02}E{e:02}.{quality}.mkv");
+        Offer {
+            wanted: episode_wanted(E1),
+            candidate: RawCandidate {
+                name: format!("Torrentio\n{resolution}"),
+                description: format!("S.S01.{quality}.x265\nRD+"),
+                info_hash: hash.into(),
+                file_idx: None,
+                file_name: None,
+            },
+            tracks: None,
+            pack: files
+                .iter()
+                .map(|(episode, read)| {
+                    let tracks = read.as_ref().map(|r| r.tracks.clone());
+                    (path(*episode), *episode, tracks)
+                })
+                .collect(),
+        }
+    }
+
+    /// The address a [`Shelf`] gives the file `index` of the pack `hash`.
+    fn pack_file_url(hash: &str, index: usize) -> String {
+        format!("https://cdn/{hash}/{index}")
+    }
+
+    /// A search that finds the offers of what it is asked for, unless it is down, and records what
+    /// it was asked.
+    struct Offers {
+        found: Vec<(Wanted, RawCandidate)>,
+        asked: std::sync::Mutex<Vec<Wanted>>,
+        down: std::sync::atomic::AtomicBool,
+    }
+    #[async_trait]
+    impl Scraper for Offers {
+        async fn find(
+            &self,
+            imdb_id: &str,
+            _kind: MediaKind,
+            season: Option<u32>,
+            episode: Option<u32>,
+        ) -> Result<Vec<RawCandidate>, crate::error::AppError> {
+            let tmdb_id = imdb_id.trim_start_matches("tt").parse().unwrap();
+            let wanted = (tmdb_id, season.zip(episode));
+            self.asked.lock().unwrap().push(wanted);
+            if self.down.load(Ordering::SeqCst) {
+                return Err(crate::error::AppError::Config("the search is down".into()));
+            }
+            let found = self.found.iter().filter(|(w, _)| *w == wanted);
+            Ok(found.map(|(_, candidate)| candidate.clone()).collect())
+        }
+    }
+
+    fn the_film(tmdb_id: u64) -> crate::torrents::HeldTitle {
+        in_english(crate::torrents::fixtures::film(tmdb_id, "M", "2020"))
+    }
+
+    fn the_show() -> crate::torrents::HeldTitle {
+        in_english(crate::torrents::fixtures::show(SHOW_TMDB, "S", "2019"))
+    }
+
+    fn episode_file_of(
+        path: &str,
+        episodes: &[(u32, u32)],
+        quality: QualitySummary,
+    ) -> crate::torrents::FileRecord {
+        crate::torrents::FileRecord {
+            quality: Some(quality),
+            ..crate::torrents::fixtures::episode_file(path, 8_000_000_000, SHOW_TMDB, episodes)
+        }
+    }
+
+    fn unverified(quality: QualitySummary) -> QualitySummary {
+        QualitySummary {
+            unverified: true,
+            ..quality
+        }
+    }
+
+    const E1: (u32, u32) = (1, 1);
+    const E2: (u32, u32) = (1, 2);
+    const E3: (u32, u32) = (1, 3);
+
+    fn slot_of(episode: (u32, u32)) -> String {
+        crate::store::episode_slot(SHOW_TMDB, episode.0, episode.1)
+    }
+
+    /// A library of torrents whose files have been read, and the debrid account behind it, over
+    /// several days: the account lists what a pass added and drops what it deleted. The sound is
+    /// `original`, the subtitles `en`, and every title is in English.
+    struct Shelf {
+        app: AppState,
+        offers: Arc<Offers>,
+        prober: Arc<SoundAt>,
+        added: Arc<std::sync::Mutex<Vec<String>>>,
+        /// The torrents deleted from the account, which it no longer lists.
+        deleted: Arc<std::sync::Mutex<Vec<String>>>,
+        listings: Arc<AtomicUsize>,
+        /// The file list of every torrent, by hash, which is its id too.
+        infos: std::collections::HashMap<String, TorrentInfo>,
+        /// What the scan places of each release a search finds.
+        placed: std::collections::HashMap<String, crate::torrents::Placed>,
+        /// The show's episodes TMDB lists as aired. With none, nothing is consolidated.
+        aired: std::sync::Mutex<Vec<(u32, u32)>>,
+    }
+
+    impl Shelf {
+        /// The torrents `copies`, each a hash, its record and what was read from each of its files,
+        /// with the releases `offers` to be found. No slot is written.
+        async fn new(
+            copies: Vec<(&str, TorrentRecord, Vec<Reading>)>,
+            offers: Vec<Offer>,
+        ) -> Shelf {
+            let store = mem_store().await;
+            let listed = |hash: &str, files: &[crate::torrents::FileRecord]| {
+                let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+                TorrentInfo {
+                    links: vec![format!("https://cdn/{hash}"); files.len()],
+                    ..listed_files(hash, hash, &paths)
+                }
+            };
+            let mut infos = std::collections::HashMap::new();
+            let mut torrents = Vec::new();
+            for (hash, record, reads) in copies {
+                for (file, read) in record.read_files().iter().zip(reads) {
+                    let path = file.path.clone();
+                    store
+                        .put_reading(hash.into(), path, file.bytes, read.tracks, 1)
+                        .await
+                        .unwrap();
+                }
+                infos.insert(hash.to_string(), listed(hash, record.read_files()));
+                torrents.push(Torrent {
+                    id: hash.into(),
+                    hash: hash.into(),
+                    status: "downloaded".into(),
+                    ..Default::default()
+                });
+                store.put_torrent(hash.into(), record).await.unwrap();
+            }
+            // The file lists as the last scan cached them.
+            let cached = infos.iter().map(|(id, info)| (id.clone(), info.clone()));
+            store.put_infos(cached.collect()).await.unwrap();
+            let mut placed = std::collections::HashMap::new();
+            let mut sounds = std::collections::HashMap::new();
+            let mut found = Vec::new();
+            for offer in offers {
+                let hash = offer.candidate.info_hash.clone();
+                if !offer.pack.is_empty() {
+                    let mut files = Vec::new();
+                    let mut links = Vec::new();
+                    for (index, (path, episode, tracks)) in offer.pack.into_iter().enumerate() {
+                        let url = pack_file_url(&hash, index);
+                        if let Some(tracks) = tracks {
+                            sounds.insert(url.clone(), tracks);
+                        }
+                        links.push(url);
+                        files.push(crate::torrents::fixtures::episode_file(
+                            &path,
+                            8_000_000_000,
+                            SHOW_TMDB,
+                            &[episode],
+                        ));
+                    }
+                    let info = TorrentInfo {
+                        links,
+                        ..listed(&hash, &files)
+                    };
+                    infos.insert(hash.clone(), info);
+                    let titles = vec![the_show()];
+                    placed.insert(hash.clone(), crate::torrents::Placed { titles, files });
+                    found.push((offer.wanted, offer.candidate));
+                    continue;
+                }
+                let path = offer.candidate.file_name.clone().unwrap();
+                let (title, file) = match offer.wanted {
+                    (film, None) => (
+                        the_film(film),
+                        crate::torrents::fixtures::film_file(&path, 8_000_000_000, film),
+                    ),
+                    (show, Some(episode)) => (
+                        the_show(),
+                        crate::torrents::fixtures::episode_file(
+                            &path,
+                            8_000_000_000,
+                            show,
+                            &[episode],
+                        ),
+                    ),
+                };
+                infos.insert(hash.clone(), listed(&hash, std::slice::from_ref(&file)));
+                let titles = vec![title];
+                let files = vec![file];
+                placed.insert(hash.clone(), crate::torrents::Placed { titles, files });
+                if let Some(tracks) = offer.tracks {
+                    sounds.insert(format!("https://cdn/{hash}"), tracks);
+                }
+                found.push((offer.wanted, offer.candidate));
+            }
+            let added = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let listings = Arc::new(AtomicUsize::new(0));
+            // Each file resolves to its own link: a pack's files are read one by one.
+            let provider = MockProvider {
+                torrents,
+                torrent_info_by_id: infos.clone(),
+                resolve_by_link: true,
+                lists_what_changed: true,
+                added: added.clone(),
+                deleted: deleted.clone(),
+                get_torrents_calls: listings.clone(),
+                ..Default::default()
+            };
+            let offers = Arc::new(Offers {
+                found,
+                asked: std::sync::Mutex::new(Vec::new()),
+                down: std::sync::atomic::AtomicBool::new(false),
+            });
+            let prober = Arc::new(SoundAt {
+                sounds,
+                ..Default::default()
+            });
+            let app = app_with_prober(offers.clone(), Arc::new(provider), store, prober.clone());
+            let mut config = (*app.config.get()).clone();
+            config.acquisition.prefs = crate::languages::fixtures::prefs();
+            app.config.set(config);
+            Shelf {
+                app,
+                offers,
+                prober,
+                added,
+                deleted,
+                listings,
+                infos,
+                placed,
+                aired: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        /// [`Shelf::new`] with a slot for each film and episode, on the first copy of it.
+        async fn with_slots(
+            copies: Vec<(&str, TorrentRecord, Vec<Reading>)>,
+            offers: Vec<Offer>,
+        ) -> Shelf {
+            let mut slots = Vec::new();
+            for (hash, record, _) in &copies {
+                for file in record.read_files() {
+                    for slot in crate::languages::slots_of(&file.placement) {
+                        let entry = SelectionEntry {
+                            hash: hash.to_string(),
+                            file_path: file.path.clone(),
+                        };
+                        slots.push((slot, entry));
+                    }
+                }
+            }
+            let shelf = Shelf::new(copies, offers).await;
+            for (slot, entry) in slots {
+                let store = &shelf.app.store;
+                store.create_selection_if_absent(slot, entry).await.unwrap();
+            }
+            shelf
+        }
+
+        /// The film [`SET_FILM`] held as `hold`, a torrent added directly.
+        async fn film(quality: QualitySummary, read: Reading, offers: Vec<Offer>) -> Shelf {
+            let file = film_file_of("M.2020.old.mkv", SET_FILM, quality);
+            let record =
+                crate::torrents::fixtures::added_directly(vec![the_film(SET_FILM)], vec![file]);
+            Shelf::with_slots(vec![("hold", record, vec![read])], offers).await
+        }
+
+        /// The torrent `hold`, added directly, with one file for each of `episodes`.
+        fn episodes(
+            episodes: &[((u32, u32), QualitySummary, Reading)],
+        ) -> (&'static str, TorrentRecord, Vec<Reading>) {
+            let files = episodes
+                .iter()
+                .map(|(ep, quality, _)| {
+                    episode_file_of(&Shelf::old_path(*ep), &[*ep], quality.clone())
+                })
+                .collect();
+            let record = crate::torrents::fixtures::added_directly(vec![the_show()], files);
+            let reads = episodes.iter().map(|(_, _, read)| read.clone()).collect();
+            ("hold", record, reads)
+        }
+
+        /// The path of the file `hold` has for an episode.
+        fn old_path((s, e): (u32, u32)) -> String {
+            format!("S.S{s:02}E{e:02}.old.mkv")
+        }
+
+        async fn change_config(&self, change: impl FnOnce(&mut Config)) {
+            let mut config = (*self.app.config.get()).clone();
+            change(&mut config);
+            self.app.config.set(config);
+        }
+
+        /// One upgrade pass, in which TMDB is asked for no languages and lists the episodes set by
+        /// [`Shelf::airs`] as aired, none by default, so that nothing is consolidated.
+        async fn pass(&self) {
+            let pairs = self.aired.lock().unwrap().clone();
+            run_upgrade_once_with(
+                &self.app,
+                |_, _| async { panic!("every title has its languages") },
+                |_| {
+                    let pairs = pairs.clone();
+                    async move {
+                        crate::tasks::AiredEpisodes {
+                            complete: !pairs.is_empty(),
+                            pairs,
+                            ..Default::default()
+                        }
+                    }
+                },
+            )
+            .await;
+        }
+
+        /// TMDB lists `episodes` of the show as aired from now on.
+        fn airs(&self, episodes: &[(u32, u32)]) {
+            *self.aired.lock().unwrap() = episodes.to_vec();
+        }
+
+        /// One visit of the show's episodes and packs, without consolidation, and how many releases
+        /// it adopted in place of files with the wrong sound or unchecked ones.
+        async fn visit_the_show(&self) -> usize {
+            let pass = UpgradePass::new(&self.app);
+            let listing = self.app.provider.get_torrents().await.unwrap();
+            pass.listing.set(listing).unwrap();
+            let hashes = self.holds().await;
+            upgrade_show_episodes_and_packs(&pass, SHOW_TMDB, &hashes, Duration::ZERO).await;
+            pass.language_swaps
+                .load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        /// The addresses probed since the last call.
+        fn probed(&self) -> Vec<String> {
+            std::mem::take(&mut *self.prober.probed.lock().unwrap())
+        }
+
+        /// Whether the release `hash` is on the show's blacklist.
+        async fn blacklisted(&self, hash: &str) -> bool {
+            let store = &self.app.store;
+            store
+                .is_blacklisted(MediaKind::Series, SHOW_TMDB, hash.into())
+                .await
+        }
+
+        /// The scan's tick once the idle window is over: it caches the file lists, places the files
+        /// of what a pass staged, and runs dedup and the selection repoint.
+        async fn scan(&self) {
+            let store = &self.app.store;
+            let config = self.app.config.get();
+            let listing = self.app.provider.get_torrents().await.unwrap();
+            let infos: Vec<TorrentInfo> = listing
+                .iter()
+                .map(|t| self.infos[&t.hash].clone())
+                .collect();
+            store
+                .put_infos(infos.iter().map(|i| (i.id.clone(), i.clone())).collect())
+                .await
+                .unwrap();
+            for t in &listing {
+                let Some(placed) = self.placed.get(&t.hash) else {
+                    continue;
+                };
+                store
+                    .place_unread(t.hash.clone(), placed.clone())
+                    .await
+                    .unwrap();
+                store
+                    .update_torrent(t.hash.clone(), |rec| {
+                        rec.added_at = 1;
+                        true
+                    })
+                    .await
+                    .unwrap();
+            }
+            let current: Vec<(TorrentInfo, MediaMetadata)> = infos
+                .into_iter()
+                .map(|info| {
+                    let meta = crate::identification::fallback_metadata(&info);
+                    (info, meta)
+                })
+                .collect();
+            let hidden = std::collections::HashSet::new();
+            crate::tasks::dedup_owned(&self.app, &config, &listing, &hidden, &current, true).await;
+            crate::selection::repoint_to_better_copies(
+                store,
+                &self.app.read_activity,
+                Duration::from_secs(300),
+                &hidden,
+                &crate::tasks::test_support::shown_as_identified(current),
+                crate::selection::RepointRules {
+                    max_resolution: config.acquisition.prefs.max_resolution.height(),
+                    allow_resolution_downgrade: config.allow_resolution_downgrade,
+                },
+                &config.acquisition.prefs,
+            )
+            .await;
+        }
+
+        /// A day of the library: the pass, then the scan.
+        async fn day(&self) {
+            self.pass().await;
+            self.scan().await;
+        }
+
+        fn added(&self) -> Vec<String> {
+            self.added.lock().unwrap().clone()
+        }
+
+        /// What was searched for since the last call.
+        fn asked(&self) -> Vec<Wanted> {
+            std::mem::take(&mut *self.offers.asked.lock().unwrap())
+        }
+
+        /// The hashes of the torrents it holds, sorted.
+        async fn holds(&self) -> Vec<String> {
+            let records = self.app.store.all_torrents().await;
+            let mut hashes: Vec<String> = records.into_iter().map(|(hash, _)| hash).collect();
+            hashes.sort();
+            hashes
+        }
+
+        /// The hash `slot` names, `nothing` when there is no such slot.
+        async fn serves(&self, slot: String) -> String {
+            let entry = self.app.store.get_selection(slot).await;
+            entry.map_or("nothing".into(), |entry| entry.hash)
+        }
+
+        /// When a search last found nothing for the file `path` of `hold`.
+        async fn searched(&self, path: &str) -> Option<u64> {
+            let readings = self.app.store.all_readings().await;
+            readings["hold"][path].searched_at
+        }
+
+        /// When a search last found nothing for the file `path` of `hash`.
+        async fn searched_in(&self, hash: &str, path: &str) -> Option<u64> {
+            let readings = self.app.store.all_readings().await;
+            readings.get(hash)?.get(path)?.searched_at
+        }
+
+        /// Note that the last search for that file was `ago` seconds ago.
+        async fn searched_ago(&self, path: &str, ago: u64) {
+            self.app
+                .store
+                .note_searched("hold".into(), path.into(), now_secs() - ago)
+                .await
+                .unwrap();
+        }
+    }
+
+    const FILM_WANTED: Wanted = (SET_FILM, None);
+    const OLD_FILM: &str = "M.2020.old.mkv";
+
+    fn episode_wanted(episode: (u32, u32)) -> Wanted {
+        (SHOW_TMDB, Some(episode))
+    }
+
+    /// Rule 20: the resolution of a copy with the wrong sound sets no bar, so a 720p release in
+    /// English takes its place, and the next day changes nothing.
+    #[tokio::test]
+    async fn a_russian_1080p_film_is_replaced_by_an_english_720p_release() {
+        let new = offer(FILM_WANTED, "hnew", "720p.WEB-DL", english());
+        let shelf = Shelf::film(q1080_remux(), russian(), vec![new]).await;
+        for day in 1..=2 {
+            shelf.day().await;
+            assert_eq!(shelf.added(), ["hnew"], "day {day}");
+            assert_eq!(shelf.holds().await, ["hnew"], "day {day}");
+            assert_eq!(shelf.serves(movie_slot(SET_FILM)).await, "hnew");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_russian_1080p_film_is_replaced_by_the_best_ready_release_within_the_cap() {
+        let offers = vec![
+            offer(FILM_WANTED, "h720", "720p.WEB-DL", english()),
+            offer(FILM_WANTED, "h2160", "2160p.WEB-DL", english()),
+            offer(FILM_WANTED, "h1080", "1080p.WEB-DL", english()),
+        ];
+        let shelf = Shelf::film(q1080_remux(), russian(), offers).await;
+        for day in 1..=2 {
+            shelf.day().await;
+            assert_eq!(shelf.added(), ["h1080"], "day {day}");
+            assert_eq!(shelf.holds().await, ["h1080"], "day {day}");
+        }
+    }
+
+    /// With no release on offer, and with one that has the wrong sound too.
+    #[tokio::test]
+    async fn a_wrong_sound_film_with_nothing_on_offer_stays() {
+        for offers in [
+            vec![],
+            vec![offer(FILM_WANTED, "hnew", "1080p.WEB-DL", russian())],
+        ] {
+            let staged = offers.len();
+            let shelf = Shelf::film(q1080_remux(), russian(), offers).await;
+            for _ in 1..=2 {
+                shelf.day().await;
+                assert_eq!(shelf.added().len(), staged);
+                assert_eq!(shelf.holds().await, ["hold"]);
+                assert_eq!(shelf.serves(movie_slot(SET_FILM)).await, "hold");
+            }
+        }
+    }
+
+    /// An episode held alone is replaced as a film is.
+    #[tokio::test]
+    async fn a_russian_episode_is_replaced_by_an_english_one_of_a_lower_resolution() {
+        let new = offer(episode_wanted(E1), "hnew", "720p.WEB-DL", english());
+        let copies = vec![Shelf::episodes(&[(E1, q1080_remux(), russian())])];
+        let shelf = Shelf::with_slots(copies, vec![new]).await;
+        for day in 1..=2 {
+            shelf.day().await;
+            assert_eq!(shelf.added(), ["hnew"], "day {day}");
+            assert_eq!(shelf.holds().await, ["hnew"], "day {day}");
+            assert_eq!(shelf.serves(slot_of(E1)).await, "hnew", "day {day}");
+        }
+    }
+
+    /// Rule 20 beside another copy: the English copy sets the bar, so a release no better than it
+    /// is not staged, and the Russian copy holds no better one back.
+    #[tokio::test]
+    async fn a_film_held_in_russian_and_english_is_upgraded_from_the_english_copy() {
+        for (russian_copy, quality, taken) in [
+            (q2160_remux(), "720p.WEB-DL", false),
+            (q2160_remux(), "1080p.WEB-DL", true),
+            (q1080_remux(), "720p.WEB-DL", false),
+            (q1080_remux(), "1080p.WEB-DL", true),
+        ] {
+            let new = offer(FILM_WANTED, "hnew", quality, english());
+            let copy = |path: &str, quality: QualitySummary| {
+                let file = film_file_of(path, SET_FILM, quality);
+                crate::torrents::fixtures::added_directly(vec![the_film(SET_FILM)], vec![file])
+            };
+            let copies = vec![
+                ("hold", copy(OLD_FILM, russian_copy), vec![russian()]),
+                ("hgood", copy("good.mkv", q720_web()), vec![english()]),
+            ];
+            let shelf = Shelf::with_slots(copies, vec![new]).await;
+            shelf.pass().await;
+            assert_eq!(shelf.added().len(), usize::from(taken), "{quality}");
+            assert_eq!(shelf.asked(), [FILM_WANTED], "{quality}");
+            if taken {
+                assert_eq!(shelf.holds().await, ["hnew"], "{quality}");
+            } else {
+                assert_eq!(shelf.searched(OLD_FILM).await, None, "{quality}");
+            }
+        }
+    }
+
+    /// Rule 21, for a film and for a file of a pack, whose other file stays.
+    #[tokio::test]
+    async fn a_wrong_sound_copy_above_the_cap_is_replaced_with_downgrades_off() {
+        let new = offer(FILM_WANTED, "hnew", "1080p.WEB-DL", english());
+        let shelf = Shelf::film(q2160_remux(), russian(), vec![new]).await;
+        assert!(!shelf.app.config.get().allow_resolution_downgrade);
+        for day in 1..=2 {
+            shelf.day().await;
+            assert_eq!(shelf.added(), ["hnew"], "day {day}");
+            assert_eq!(shelf.holds().await, ["hnew"], "day {day}");
+        }
+
+        let new = |ep| offer(episode_wanted(ep), "hnew", "1080p.WEB-DL", english());
+        let copies = vec![Shelf::episodes(&[
+            (E1, q2160_remux(), russian()),
+            (E2, q2160_remux(), english()),
+        ])];
+        let shelf = Shelf::with_slots(copies, vec![new(E1)]).await;
+        for day in 1..=2 {
+            shelf.day().await;
+            assert_eq!(shelf.added(), ["hnew"], "day {day}");
+            assert_eq!(shelf.holds().await, ["hnew", "hold"], "day {day}");
+            assert_eq!(shelf.serves(slot_of(E1)).await, "hnew", "day {day}");
+            assert_eq!(shelf.serves(slot_of(E2)).await, "hold", "day {day}");
+        }
+    }
+
+    /// Rule 24: a file unchecked for its subtitles, or for an assumed sound language, gives way to
+    /// a checked release of its tier and resolution, never of a lower one, though a WEB release in
+    /// x265 scores above it. For a film, an episode alone and an episode of a pack.
+    #[tokio::test]
+    async fn a_film_without_its_subtitles_is_not_replaced_by_a_lower_tier_or_resolution() {
+        let no_subtitles = || reading(&["eng"], &[]);
+        let assumed = || reading(&["eng*", "rus"], &["eng"]);
+        let in_french = |title: crate::torrents::HeldTitle| crate::torrents::HeldTitle {
+            original_language: Some("fr".into()),
+            spoken_languages: Some(vec!["fr".into()]),
+            ..title
+        };
+        let french = || reading(&["fre"], &["eng"]);
+        for (quality, taken) in [
+            ("1080p.WEB-DL", false),
+            ("720p.BluRay", false),
+            ("1080p.BluRay", true),
+        ] {
+            for (read, new) in [(no_subtitles(), english()), (assumed(), french())] {
+                let case = format!("{quality} for {:?}", read.tracks);
+                let retitled = |title: crate::torrents::HeldTitle| {
+                    if read == assumed() {
+                        in_french(title)
+                    } else {
+                        title
+                    }
+                };
+                let file = film_file_of(OLD_FILM, SET_FILM, q1080_bluray());
+                let film = crate::torrents::fixtures::added_directly(
+                    vec![retitled(the_film(SET_FILM))],
+                    vec![file],
+                );
+                let new_film = offer(FILM_WANTED, "hnew", quality, new.clone());
+                let copies = vec![("hold", film, vec![read.clone()])];
+                let shelf = Shelf::with_slots(copies, vec![new_film]).await;
+                shelf.day().await;
+                assert_eq!(shelf.added().len(), usize::from(taken), "{case}");
+                let expected = if taken { "hnew" } else { "hold" };
+                assert_eq!(shelf.holds().await, [expected], "{case}");
+
+                for pack in [false, true] {
+                    let mut episodes = vec![(E1, q1080_bluray(), read.clone())];
+                    if pack {
+                        episodes.push((E2, q1080_bluray(), new.clone()));
+                    }
+                    let (hash, mut record, reads) = Shelf::episodes(&episodes);
+                    record.titles = vec![retitled(the_show())];
+                    let new = offer(episode_wanted(E1), "hnew", quality, new.clone());
+                    let shelf = Shelf::with_slots(vec![(hash, record, reads)], vec![new]).await;
+                    shelf.day().await;
+                    assert_eq!(shelf.added().len(), usize::from(taken), "{case}, {pack}");
+                    assert_eq!(shelf.serves(slot_of(E1)).await, expected, "{case}, {pack}");
+                }
+            }
+        }
+    }
+
+    /// Rule 27: the mirror gives the episodes of a pack added directly no slot. The one that fails
+    /// is replaced and its slot names the new copy, whether it has the wrong sound or no subtitles,
+    /// and whether it has no slot or one that names a copy no longer there. The other nine are
+    /// left as they were, with no slot, though better releases of them are to be found.
+    #[tokio::test]
+    async fn a_failing_file_of_a_mirrored_pack_with_no_slot_is_replaced_and_the_slot_names_the_new_copy(
+    ) {
+        for (failing, left_behind) in [
+            (russian(), false),
+            (russian(), true),
+            (reading(&["eng"], &[]), false),
+            (reading(&["eng"], &[]), true),
+        ] {
+            let case = format!("{:?}, {left_behind}", failing.tracks);
+            let episodes: Vec<_> = (1..=10)
+                .map(|e| {
+                    let read = if e == 3 { failing.clone() } else { english() };
+                    ((1, e), q1080_web(), read)
+                })
+                .collect();
+            let offers = (1..=10)
+                .map(|e| {
+                    let hash = format!("hnew{e}");
+                    offer(episode_wanted((1, e)), &hash, "1080p.BluRay", english())
+                })
+                .collect();
+            let shelf = Shelf::new(vec![Shelf::episodes(&episodes)], offers).await;
+            if left_behind {
+                let entry = SelectionEntry {
+                    hash: "hgone".into(),
+                    file_path: "gone.mkv".into(),
+                };
+                shelf
+                    .app
+                    .store
+                    .put_selection(slot_of(E3), entry)
+                    .await
+                    .unwrap();
+            }
+            for day in 1..=3 {
+                shelf.day().await;
+                assert_eq!(shelf.asked(), [episode_wanted(E3)], "{case}, day {day}");
+                assert_eq!(shelf.added(), ["hnew3"], "{case}, day {day}");
+                assert_eq!(shelf.holds().await, ["hnew3", "hold"], "{case}, day {day}");
+                for e in 1..=10 {
+                    let serves = shelf.serves(slot_of((1, e))).await;
+                    let expected = if e == 3 { "hnew3" } else { "nothing" };
+                    assert_eq!(serves, expected, "{case}, day {day}, episode {e}");
+                }
+            }
+        }
+    }
+
+    /// Nor is one that nobody has read, one whose tracks could not be parsed, or one an admin
+    /// keeps searched for while it has no slot.
+    #[tokio::test]
+    async fn a_passing_file_of_such_a_pack_is_searched_for_never() {
+        let offers = [E1, E2, E3]
+            .map(|e| offer(episode_wanted(e), "hnew", "1080p.BluRay.REMUX", english()))
+            .into();
+        let no_tracks = reading(&[], &[]);
+        let copies = vec![Shelf::episodes(&[
+            (E1, q720_web(), english()),
+            (E2, q720_web(), no_tracks),
+            (E3, q720_web(), russian()),
+        ])];
+        let shelf = Shelf::new(copies, offers).await;
+        let kept = (Shelf::old_path(E3), keep(&[]));
+        let store = &shelf.app.store;
+        store.keep_files("hold".into(), vec![kept]).await.unwrap();
+        shelf.pass().await;
+        assert!(shelf.asked().is_empty());
+        assert!(shelf.added().is_empty());
+    }
+
+    /// Rule 27: a failing file with no slot is left alone when another copy that is there holds
+    /// its episode: the scan gives that episode a slot.
+    #[tokio::test]
+    async fn a_wrong_file_whose_episode_another_copy_holds_is_not_searched_for() {
+        let good = crate::torrents::fixtures::added_directly(
+            vec![the_show()],
+            vec![
+                episode_file_of("good/S01E01.mkv", &[E1], q720_web()),
+                episode_file_of("good/S01E04.mkv", &[(1, 4)], q720_web()),
+            ],
+        );
+        let copies = vec![
+            Shelf::episodes(&[(E1, q1080_web(), russian()), (E2, q1080_web(), english())]),
+            ("hgood", good, vec![english(), english()]),
+        ];
+        let new = offer(episode_wanted(E1), "hnew", "720p.WEB-DL", english());
+        let shelf = Shelf::new(copies, vec![new]).await;
+        shelf.day().await;
+        assert!(!shelf.added().contains(&"hnew".to_string()));
+        assert_eq!(shelf.serves(slot_of(E1)).await, "hgood");
+    }
+
+    /// What a day leaves of the library: the torrents it holds and the copy each episode slot of
+    /// `episodes` names.
+    async fn left_of(shelf: &Shelf, episodes: &[(u32, u32)]) -> (Vec<String>, Vec<String>) {
+        let mut slots = Vec::new();
+        for &episode in episodes {
+            slots.push(shelf.serves(slot_of(episode)).await);
+        }
+        (shelf.holds().await, slots)
+    }
+
+    /// A second day adds, moves and deletes nothing.
+    async fn the_next_day_changes_nothing(shelf: &Shelf, episodes: &[(u32, u32)], case: &str) {
+        let (added, left) = (shelf.added(), left_of(shelf, episodes).await);
+        shelf.day().await;
+        assert_eq!(shelf.added(), added, "{case}: the next day");
+        assert_eq!(left_of(shelf, episodes).await, left, "{case}: the next day");
+    }
+
+    /// Ruling X of the unread-files plan: the episodes of a pack in Russian are searched for when
+    /// the selection repoint would move none of their slots, here because the other pack's name
+    /// tags only Russian and its sound states no language, or nobody has read it.
+    #[tokio::test]
+    async fn a_wrong_pack_beside_one_the_repoint_takes_no_slot_for_is_searched_for() {
+        for read in [Some(reading(&["und"], &["eng"])), None] {
+            let case = format!("{read:?}");
+            let dub = crate::torrents::fixtures::added_directly(
+                vec![the_show()],
+                vec![
+                    episode_file_of("S.S01.RUS/S.S01E01.RUS.mkv", &[E1], q720_web()),
+                    episode_file_of("S.S01.RUS/S.S01E02.RUS.mkv", &[E2], q720_web()),
+                ],
+            );
+            let reads = read.map(|r| vec![r.clone(), r]).unwrap_or_default();
+            let copies = vec![
+                Shelf::episodes(&[(E1, q1080_web(), russian()), (E2, q1080_web(), russian())]),
+                ("hdub", dub, reads),
+            ];
+            let offers = [E1, E2]
+                .map(|e| {
+                    let hash = format!("hnew{}", e.1);
+                    offer(episode_wanted(e), &hash, "1080p.WEB-DL", english())
+                })
+                .into();
+            let shelf = Shelf::with_slots(copies, offers).await;
+            shelf.day().await;
+            let asked = shelf.asked();
+            assert!(asked.contains(&episode_wanted(E1)), "{case}: {asked:?}");
+            assert!(asked.contains(&episode_wanted(E2)), "{case}: {asked:?}");
+            assert_eq!(shelf.added(), ["hnew1", "hnew2"], "{case}");
+            assert_eq!(shelf.serves(slot_of(E1)).await, "hnew1", "{case}");
+            assert_eq!(shelf.serves(slot_of(E2)).await, "hnew2", "{case}");
+            the_next_day_changes_nothing(&shelf, &[E1, E2], &case).await;
+        }
+    }
+
+    /// The same pack beside one in English that the repoint moves the slots to: nothing is
+    /// searched for, and dedup then deletes the pack in Russian.
+    #[tokio::test]
+    async fn a_wrong_pack_beside_one_the_repoint_moves_the_slots_to_is_not_searched_for() {
+        let good = crate::torrents::fixtures::added_directly(
+            vec![the_show()],
+            vec![
+                episode_file_of("S.S01/S.S01E01.mkv", &[E1], q720_web()),
+                episode_file_of("S.S01/S.S01E02.mkv", &[E2], q720_web()),
+            ],
+        );
+        let copies = vec![
+            Shelf::episodes(&[(E1, q1080_web(), russian()), (E2, q1080_web(), russian())]),
+            ("hgood", good, vec![english(), english()]),
+        ];
+        let offers = [E1, E2]
+            .map(|e| {
+                let hash = format!("hnew{}", e.1);
+                offer(episode_wanted(e), &hash, "1080p.WEB-DL", english())
+            })
+            .into();
+        let shelf = Shelf::with_slots(copies, offers).await;
+        shelf.day().await;
+        let asked = shelf.asked();
+        assert!(!asked.contains(&episode_wanted(E1)), "{asked:?}");
+        assert!(!asked.contains(&episode_wanted(E2)), "{asked:?}");
+        assert!(shelf.added().is_empty());
+        assert_eq!(shelf.holds().await, ["hgood"]);
+        the_next_day_changes_nothing(&shelf, &[E1, E2], "hgood").await;
+    }
+
+    /// Rulings X and Y: a pack serves its second episode in Russian, and another torrent holds an
+    /// English file of the first two. The pack is needed for its other episodes, so it stays, and
+    /// the second episode's slot goes to the file of two episodes, with no search, whether the
+    /// episode had a slot on the pack or none.
+    #[tokio::test]
+    async fn a_wrong_episode_another_file_carries_second_takes_that_file_without_a_search() {
+        for slots in [true, false] {
+            let case = format!("slots: {slots}");
+            let double = crate::torrents::fixtures::added_directly(
+                vec![the_show()],
+                vec![episode_file_of("S.S01E01E02.mkv", &[E1, E2], q720_web())],
+            );
+            let copies = vec![
+                Shelf::episodes(&[
+                    (E1, q1080_web(), english()),
+                    (E2, q1080_web(), russian()),
+                    (E3, q1080_web(), english()),
+                ]),
+                ("hdouble", double, vec![english()]),
+            ];
+            let offers = vec![offer(episode_wanted(E2), "hnew2", "720p.WEB-DL", english())];
+            let shelf = if slots {
+                Shelf::with_slots(copies, offers).await
+            } else {
+                Shelf::new(copies, offers).await
+            };
+            shelf.day().await;
+            let asked = shelf.asked();
+            assert!(!asked.contains(&episode_wanted(E2)), "{case}: {asked:?}");
+            assert!(shelf.added().is_empty(), "{case}");
+            assert_eq!(shelf.holds().await, ["hdouble", "hold"], "{case}");
+            assert_eq!(shelf.serves(slot_of(E1)).await, "hold", "{case}");
+            assert_eq!(shelf.serves(slot_of(E2)).await, "hdouble", "{case}");
+            the_next_day_changes_nothing(&shelf, &[E1, E2, E3], &case).await;
+        }
+    }
+
+    /// Phase (a) judges the file the episode's slot names when it names the torrent's: an English
+    /// 1080p file beside a larger Russian one is no file with the wrong sound, so a 720p release
+    /// does not take its place.
+    #[tokio::test]
+    async fn the_file_an_episode_slot_names_is_judged_and_not_the_torrent_s_largest() {
+        let english_file = episode_file_of("S.S01E01.eng.mkv", &[E1], q1080_web());
+        let russian_file = crate::torrents::FileRecord {
+            bytes: 9_000_000_000,
+            ..episode_file_of("S.S01E01.rus.mkv", &[E1], q1080_remux())
+        };
+        let record = crate::torrents::fixtures::added_directly(
+            vec![the_show()],
+            vec![english_file, russian_file],
+        );
+        let copies = vec![("hold", record, vec![english(), russian()])];
+        let new = offer(episode_wanted(E1), "hnew", "720p.WEB-DL", english());
+        let shelf = Shelf::with_slots(copies, vec![new]).await;
+        let named = shelf.app.store.get_selection(slot_of(E1)).await.unwrap();
+        assert_eq!(named.file_path, "S.S01E01.eng.mkv");
+        shelf.pass().await;
+        assert!(shelf.added().is_empty());
+        assert_eq!(shelf.holds().await, ["hold"]);
+    }
+
+    /// Rule 26: the shortcut that gives up on a pack at the first search with nothing better does
+    /// not hold for files with the wrong sound.
+    #[tokio::test]
+    async fn each_wrong_file_of_a_pack_is_searched_for_when_the_first_finds_nothing() {
+        let copies = vec![Shelf::episodes(&[
+            (E1, q720_web(), russian()),
+            (E2, q1080_web(), russian()),
+            (E3, q1080_web(), english()),
+        ])];
+        let new = offer(episode_wanted(E2), "hnew", "720p.WEB-DL", english());
+        let shelf = Shelf::with_slots(copies, vec![new]).await;
+        for day in 1..=2 {
+            shelf.day().await;
+            assert_eq!(shelf.added(), ["hnew"], "day {day}");
+            assert_eq!(shelf.serves(slot_of(E1)).await, "hold", "day {day}");
+            assert_eq!(shelf.serves(slot_of(E2)).await, "hnew", "day {day}");
+            assert_eq!(shelf.serves(slot_of(E3)).await, "hold", "day {day}");
+            let asked = shelf.asked();
+            assert_eq!(
+                asked.contains(&episode_wanted(E1)),
+                day == 1,
+                "the search for the first is not repeated: {asked:?}"
+            );
+        }
+    }
+
+    /// A film, an episode alone and an episode of a pack, each held in Russian, with the path of
+    /// the file and what is searched for.
+    async fn held_in_russian(
+        offers: impl Fn(Wanted) -> Vec<Offer>,
+    ) -> Vec<(Shelf, String, Wanted)> {
+        let wanted = episode_wanted(E1);
+        let file = film_file_of(OLD_FILM, SET_FILM, q1080_remux());
+        let film = crate::torrents::fixtures::added_directly(vec![the_film(SET_FILM)], vec![file]);
+        let film = ("hold", film, vec![russian()]);
+        let single = Shelf::episodes(&[(E1, q1080_remux(), russian())]);
+        let pack = Shelf::episodes(&[
+            (E1, q1080_remux(), russian()),
+            (E2, q1080_remux(), english()),
+        ]);
+        let mut shelves = Vec::new();
+        for (copy, path, wanted) in [
+            (film, OLD_FILM.to_string(), FILM_WANTED),
+            (single, Shelf::old_path(E1), wanted),
+            (pack, Shelf::old_path(E1), wanted),
+        ] {
+            let shelf = Shelf::with_slots(vec![copy], offers(wanted)).await;
+            shelves.push((shelf, path, wanted));
+        }
+        shelves
+    }
+
+    const DAY: u64 = 86_400;
+
+    /// Rule 30. A release that fails its check counts as nothing found.
+    #[tokio::test]
+    async fn a_search_that_found_nothing_is_not_repeated_for_a_week() {
+        for failing in [false, true] {
+            let offers = |wanted| {
+                let hash = "hbad";
+                let failing = failing.then(|| offer(wanted, hash, "1080p.WEB-DL", russian()));
+                failing.into_iter().collect()
+            };
+            for (shelf, path, wanted) in held_in_russian(offers).await {
+                let searches = async || {
+                    shelf.day().await;
+                    shelf.asked().iter().filter(|w| **w == wanted).count()
+                };
+                assert_eq!(searches().await, 1, "{wanted:?}");
+                assert!(shelf.searched(&path).await.is_some());
+                assert_eq!(searches().await, 0, "{wanted:?}: the next day");
+                shelf.searched_ago(&path, 6 * DAY).await;
+                assert_eq!(searches().await, 0, "{wanted:?}: six days later");
+                shelf.searched_ago(&path, 7 * DAY).await;
+                assert_eq!(searches().await, 1, "{wanted:?}: a week later");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_search_that_found_nothing_is_not_repeated_for_a_week_unless_the_language_changed() {
+        for (shelf, path, wanted) in held_in_russian(|_| vec![]).await {
+            // The pack's other episode is searched for as ever.
+            let searches = async || {
+                shelf.day().await;
+                shelf.asked().iter().filter(|w| **w == wanted).count()
+            };
+            assert_eq!(searches().await, 1, "{wanted:?}");
+            // Changed an hour before the search, two days ago: the change has settled since.
+            shelf.searched_ago(&path, 2 * DAY).await;
+            languages_changed(&shelf.app.store, 2 * DAY + 3600).await;
+            assert_eq!(searches().await, 1, "{wanted:?}: once the change settled");
+            assert_eq!(searches().await, 0, "{wanted:?}: the next day");
+        }
+    }
+
+    /// A search that is down, and a check that gives no answer, say nothing of what there is.
+    #[tokio::test]
+    async fn a_deferred_search_is_tried_again_the_next_day() {
+        for down in [true, false] {
+            let offers = |wanted| {
+                let new = offer(wanted, "hnew", "1080p.WEB-DL", english());
+                vec![Offer {
+                    tracks: down.then(|| english().tracks),
+                    ..new
+                }]
+            };
+            for (shelf, path, wanted) in held_in_russian(offers).await {
+                shelf.offers.down.store(down, Ordering::SeqCst);
+                for day in 1..=2 {
+                    shelf.day().await;
+                    assert!(shelf.asked().contains(&wanted), "{wanted:?}, day {day}");
+                    assert_eq!(shelf.searched(&path).await, None, "{wanted:?}, day {day}");
+                }
+                assert_eq!(shelf.holds().await, ["hold"], "{wanted:?}");
+            }
+        }
+    }
+
+    /// Ruling V: a release dedup deleted again, or would, is not taken, so a file whose only
+    /// release it is has had its search.
+    #[tokio::test]
+    async fn a_file_whose_only_release_was_dropped_for_dedup_has_had_its_search() {
+        let offers = |wanted| vec![offer(wanted, "hnew", "1080p.WEB-DL", english())];
+        for (shelf, path, wanted) in held_in_russian(offers).await {
+            let kind = match wanted.1 {
+                None => MediaType::Movie,
+                Some(_) => MediaType::Show,
+            };
+            let engine = &shelf.app.engine;
+            engine.note_undone_upgrade(&(kind, wanted.0), "hnew");
+            shelf.day().await;
+            assert!(shelf.added().is_empty(), "{wanted:?}");
+            assert!(shelf.searched(&path).await.is_some(), "{wanted:?}");
+        }
+    }
+
+    /// The films 1 to `count`, each a Russian copy added directly, and an English release of each.
+    fn russian_films(count: u64) -> (Vec<HeldCopy>, Vec<Offer>) {
+        let copies = (1..=count)
+            .map(|id| {
+                let file = film_file_of(OLD_FILM, id, q1080_web());
+                let record =
+                    crate::torrents::fixtures::added_directly(vec![the_film(id)], vec![file]);
+                (format!("hold{id:02}"), record, vec![russian()])
+            })
+            .collect();
+        let offers = (1..=count)
+            .map(|id| {
+                offer(
+                    (id, None),
+                    &format!("hnew{id:02}"),
+                    "1080p.WEB-DL",
+                    english(),
+                )
+            })
+            .collect();
+        (copies, offers)
+    }
+
+    fn by_name(copies: &[HeldCopy]) -> Vec<(&str, TorrentRecord, Vec<Reading>)> {
+        copies
+            .iter()
+            .map(|(hash, record, reads)| (hash.as_str(), record.clone(), reads.clone()))
+            .collect()
+    }
+
+    /// Rule 29: 20 releases take the place of wrong-sound or unchecked files in one pass. The rest
+    /// wait for the next one, unsearched, and an ordinary upgrade goes on. The files that wait are
+    /// a film's, an episode's held alone and those of a pack.
+    #[tokio::test]
+    async fn the_twenty_first_replacement_waits_and_an_ordinary_upgrade_after_it_goes_on() {
+        let (mut films, mut offers) = russian_films(20);
+        let ordinary = film_file_of(OLD_FILM, 90, q720_web());
+        films.push((
+            "hplain".into(),
+            crate::torrents::fixtures::added_directly(vec![the_film(90)], vec![ordinary]),
+            vec![english()],
+        ));
+        offers.push(offer((90, None), "hbetter", "1080p.WEB-DL", english()));
+        let unchecked = film_file_of(OLD_FILM, 91, q1080_web());
+        films.push((
+            "hunread".into(),
+            crate::torrents::fixtures::added_directly(vec![the_film(91)], vec![unchecked]),
+            vec![reading(&["eng"], &[])],
+        ));
+        offers.push(offer((91, None), "hchecked", "1080p.WEB-DL", english()));
+        let shelf = Shelf::with_slots(by_name(&films), offers).await;
+        shelf.pass().await;
+        let added = shelf.added();
+        assert_eq!(added.len(), 21, "{added:?}");
+        assert!(added.contains(&"hbetter".to_string()), "{added:?}");
+        assert!(!shelf.asked().contains(&(91, None)), "no search is spent");
+        let waits = shelf
+            .app
+            .store
+            .get_upgrade_checked(&MediaType::Movie, 91)
+            .await;
+        assert_eq!(waits, 0, "visited soon again");
+        shelf.scan().await;
+        shelf.day().await;
+        assert!(shelf.added().contains(&"hchecked".to_string()));
+    }
+
+    /// The same inside one show, whose visit is then not finished.
+    #[tokio::test]
+    async fn the_twenty_first_file_of_a_show_waits_for_the_next_pass() {
+        let ep = |e: u32| (1, e);
+        let mut episodes: Vec<_> = (1..=21).map(|e| (ep(e), q1080_web(), russian())).collect();
+        episodes.push((ep(22), q1080_web(), reading(&["eng"], &[])));
+        episodes.push((ep(23), q720_web(), english()));
+        let offers = (1..=23)
+            .map(|e| {
+                let hash = format!("hnew{e}");
+                offer(episode_wanted(ep(e)), &hash, "1080p.WEB-DL", english())
+            })
+            .collect();
+        let shelf = Shelf::with_slots(vec![Shelf::episodes(&episodes)], offers).await;
+        shelf.day().await;
+        let added = shelf.added();
+        assert_eq!(added.len(), 21, "{added:?}");
+        for (e, went) in [(20, true), (21, false), (22, false), (23, true)] {
+            assert_eq!(added.contains(&format!("hnew{e}")), went, "{e}: {added:?}");
+        }
+        assert_eq!(shelf.searched(&Shelf::old_path(ep(21))).await, None);
+        let store = &shelf.app.store;
+        let visited = store.get_upgrade_checked(&MediaType::Show, SHOW_TMDB).await;
+        assert_eq!(visited, 0, "visited soon again");
+        shelf.day().await;
+        assert_eq!(shelf.added().len(), 23);
+        assert!(!shelf.holds().await.contains(&"hold".to_string()));
+    }
+
+    /// The count is of releases adopted: one that fails its check takes none of the 20.
+    #[tokio::test]
+    async fn a_staged_release_that_fails_does_not_count() {
+        let (films, mut offers) = russian_films(21);
+        offers[0].tracks = Some(russian().tracks);
+        let shelf = Shelf::with_slots(by_name(&films), offers).await;
+        shelf.pass().await;
+        assert_eq!(shelf.added().len(), 21);
+        let swapped = shelf.holds().await;
+        let swapped = swapped.iter().filter(|h| h.starts_with("hnew")).count();
+        assert_eq!(swapped, 20);
+    }
+
+    /// Ruling AK: every release staged for a file with the wrong sound or an unchecked one counts
+    /// towards [`LANGUAGE_ADDS_PER_PASS`], adopted or not, and the titles past it wait unsearched
+    /// for the next pass. A file unchecked for its languages whose search found nothing waits a
+    /// week, as one with the wrong sound does.
+    #[tokio::test]
+    async fn a_pass_adds_at_most_60_releases_for_languages() {
+        const TITLES: u64 = 25;
+        let mut films = Vec::new();
+        let mut offers = Vec::new();
+        for id in 1..=TITLES {
+            let file = film_file_of(OLD_FILM, id, q1080_web());
+            let record = crate::torrents::fixtures::added_directly(vec![the_film(id)], vec![file]);
+            films.push((format!("hold{id:02}"), record, vec![reading(&["eng"], &[])]));
+            for n in 1..=3 {
+                let hash = format!("hbad{id:02}{n}");
+                offers.push(offer((id, None), &hash, "1080p.WEB-DL", russian()));
+            }
+        }
+        let shelf = Shelf::with_slots(by_name(&films), offers).await;
+        shelf.pass().await;
+        let added = shelf.added();
+        assert_eq!(added.len(), LANGUAGE_ADDS_PER_PASS, "{added:?}");
+        let tried = |id: &u64| (1..=3).all(|n| added.contains(&format!("hbad{id:02}{n}")));
+        let (tried, waiting): (Vec<u64>, Vec<u64>) = (1..=TITLES).partition(tried);
+        assert_eq!(tried.len(), LANGUAGE_ADDS_PER_PASS / 3, "{added:?}");
+        let mut asked: Vec<u64> = shelf.asked().iter().map(|(id, _)| *id).collect();
+        asked.sort_unstable();
+        assert_eq!(asked, tried, "the titles past the cap are not searched");
+        shelf.pass().await;
+        let mut asked: Vec<u64> = shelf.asked().iter().map(|(id, _)| *id).collect();
+        asked.sort_unstable();
+        assert_eq!(
+            asked, waiting,
+            "only the titles that waited are searched the next day"
+        );
+        assert_eq!(shelf.added().len(), 3 * TITLES as usize);
+    }
+
+    /// Ruling AK: the file of an episode, held alone or in a pack, read and found without the
+    /// wanted subtitles, whose search found nothing, is searched for again only after a week.
+    #[tokio::test]
+    async fn an_unchecked_episode_whose_search_found_nothing_waits_a_week() {
+        let unchecked = || reading(&["eng"], &[]);
+        let single = Shelf::episodes(&[(E1, q1080_web(), unchecked())]);
+        let pack = Shelf::episodes(&[(E1, q720_web(), unchecked()), (E2, q1080_web(), english())]);
+        for (copy, held) in [(single, "alone"), (pack, "in a pack")] {
+            let failing = offer(episode_wanted(E1), "hbad", "1080p.WEB-DL", russian());
+            let shelf = Shelf::with_slots(vec![copy], vec![failing]).await;
+            let searches = async || {
+                shelf.pass().await;
+                let asked = shelf.asked();
+                asked.iter().filter(|w| **w == episode_wanted(E1)).count()
+            };
+            assert_eq!(searches().await, 1, "{held}");
+            assert_eq!(shelf.added(), ["hbad"], "{held}");
+            assert!(
+                shelf.searched(&Shelf::old_path(E1)).await.is_some(),
+                "{held}"
+            );
+            assert_eq!(searches().await, 0, "{held}: the next day");
+            shelf.searched_ago(&Shelf::old_path(E1), 7 * DAY).await;
+            assert_eq!(searches().await, 1, "{held}: a week later");
+        }
+    }
+
+    /// Ruling AL: a release whose check gives no answer ends the visit on three passes, as before.
+    /// On the fourth it is passed over, until a restart, and the release below it is staged. The
+    /// file is a film's, an episode's held alone and one of a pack.
+    #[tokio::test]
+    async fn a_release_whose_check_never_answers_is_passed_over_from_the_fourth_pass() {
+        let offers = |wanted| {
+            let mute = Offer {
+                tracks: None,
+                ..offer(wanted, "hmute", "1080p.BluRay", english())
+            };
+            vec![mute, offer(wanted, "hnext", "1080p.WEB-DL", english())]
+        };
+        for (shelf, _, wanted) in held_in_russian(offers).await {
+            for pass in 1..=3 {
+                shelf.pass().await;
+                assert_eq!(
+                    shelf.added(),
+                    vec!["hmute"; pass],
+                    "{wanted:?}, pass {pass}"
+                );
+            }
+            shelf.pass().await;
+            let added = shelf.added();
+            assert_eq!(added, ["hmute", "hmute", "hmute", "hnext"], "{wanted:?}");
+            assert!(
+                shelf.holds().await.contains(&"hnext".to_string()),
+                "{wanted:?}"
+            );
+        }
+    }
+
+    /// Rule 25, with a budget of four titles and without one. A title whose wrong file an admin
+    /// keeps is one of the rest.
+    #[tokio::test]
+    async fn titles_with_the_wrong_sound_are_visited_first() {
+        let film = |id: u64, read: Reading| {
+            let file = film_file_of(OLD_FILM, id, q1080_web());
+            let record = crate::torrents::fixtures::added_directly(vec![the_film(id)], vec![file]);
+            (format!("h{id}"), record, vec![read])
+        };
+        let mut films = vec![
+            film(1, english()),
+            film(2, russian()),
+            film(3, reading(&["eng"], &[])),
+            film(4, russian()),
+        ];
+        // The failing file of a pack is not its largest one.
+        let mut pack =
+            Shelf::episodes(&[(E1, q1080_web(), english()), (E2, q1080_web(), russian())]);
+        pack.1.titles = vec![the_show()];
+        films.push((pack.0.into(), pack.1, pack.2));
+        // The kept film is visited and not searched for. With the budget its visit is the last.
+        for (budget, searched) in [
+            (None, vec![4, SHOW_TMDB, 3, 1]),
+            (Some(4), vec![4, SHOW_TMDB, 3]),
+        ] {
+            let shelf = Shelf::with_slots(by_name(&films), vec![]).await;
+            let store = &shelf.app.store;
+            let kept = (OLD_FILM.to_string(), keep(&[]));
+            store.keep_files("h2".into(), vec![kept]).await.unwrap();
+            let last = |id| store.set_upgrade_checked(&MediaType::Movie, id, 10 - id);
+            for id in 1..=4 {
+                last(id).await.unwrap();
+            }
+            store
+                .set_upgrade_checked(&MediaType::Show, SHOW_TMDB, 100)
+                .await
+                .unwrap();
+            shelf
+                .change_config(|config| config.upgrade.budget_per_tick = budget)
+                .await;
+            shelf.pass().await;
+            let mut visited: Vec<u64> = shelf.asked().iter().map(|(id, _)| *id).collect();
+            visited.dedup();
+            assert_eq!(visited, searched, "{budget:?}");
+        }
+    }
+
+    /// Rule 25 counts a file with the wrong sound only while it serves its episode, or nothing
+    /// does: a pack kept for its other episodes, whose wrong file another copy has taken the slot
+    /// from, is visited in its turn and not first.
+    #[tokio::test]
+    async fn a_wrong_file_whose_slot_another_copy_holds_is_visited_in_its_turn() {
+        use crate::torrents::fixtures::added_directly;
+        let film = film_file_of(OLD_FILM, 1, q1080_web());
+        let film = (
+            "h1".to_string(),
+            added_directly(vec![the_film(1)], vec![film]),
+            vec![english()],
+        );
+        let single = episode_file_of("S.S01E02.single.mkv", &[E2], q1080_web());
+        let single = added_directly(vec![the_show()], vec![single]);
+        let pack = Shelf::episodes(&[(E1, q1080_web(), english()), (E2, q1080_web(), russian())]);
+        let copies = vec![
+            film,
+            ("hsingle".to_string(), single, vec![english()]),
+            (pack.0.to_string(), pack.1, pack.2),
+        ];
+        let shelf = Shelf::with_slots(by_name(&copies), vec![]).await;
+        assert_eq!(shelf.serves(slot_of(E2)).await, "hsingle");
+        let store = &shelf.app.store;
+        store
+            .set_upgrade_checked(&MediaType::Movie, 1, 1)
+            .await
+            .unwrap();
+        let show = store.set_upgrade_checked(&MediaType::Show, SHOW_TMDB, 100);
+        show.await.unwrap();
+        shelf.pass().await;
+        let mut visited: Vec<u64> = shelf.asked().iter().map(|(id, _)| *id).collect();
+        visited.dedup();
+        assert_eq!(visited, [1, SHOW_TMDB]);
+    }
+
+    /// Rule 34.
+    #[tokio::test]
+    async fn a_kept_film_and_a_kept_episode_are_not_upgraded() {
+        for read in [russian(), reading(&["eng"], &[])] {
+            let film = {
+                let file = film_file_of(OLD_FILM, SET_FILM, q720_web());
+                crate::torrents::fixtures::added_directly(vec![the_film(SET_FILM)], vec![file])
+            };
+            let single = Shelf::episodes(&[(E1, q720_web(), read.clone())]);
+            let pack = Shelf::episodes(&[
+                (E1, q720_web(), read.clone()),
+                (E2, q1080_remux(), english()),
+            ]);
+            for (copy, path, wanted, slot) in [
+                (
+                    ("hold", film, vec![read.clone()]),
+                    OLD_FILM.to_string(),
+                    FILM_WANTED,
+                    movie_slot(SET_FILM),
+                ),
+                (single, Shelf::old_path(E1), episode_wanted(E1), slot_of(E1)),
+                (pack, Shelf::old_path(E1), episode_wanted(E1), slot_of(E1)),
+            ] {
+                let new = offer(wanted, "hnew", "1080p.BluRay", english());
+                let shelf = Shelf::with_slots(vec![copy], vec![new]).await;
+                let store = &shelf.app.store;
+                let kept = (path, keep(&[]));
+                store.keep_files("hold".into(), vec![kept]).await.unwrap();
+                for _ in 1..=2 {
+                    shelf.day().await;
+                    assert!(!shelf.asked().contains(&wanted), "{wanted:?}");
+                    assert!(shelf.added().is_empty(), "{wanted:?}");
+                    assert_eq!(shelf.serves(slot.clone()).await, "hold", "{wanted:?}");
+                }
+            }
+        }
+    }
+
+    /// Rule 34: a kept copy of a film that has left the account holds nothing while it is gone, so
+    /// the other copy of the film is upgraded; when it comes back, it takes the film back, the copy
+    /// the upgrade fetched stays in the account, and the next day changes nothing.
+    #[tokio::test]
+    async fn a_kept_copy_that_left_the_account_holds_nothing_until_it_returns() {
+        let kept = {
+            let file = film_file_of(OLD_FILM, SET_FILM, q1080_web());
+            crate::torrents::fixtures::added_directly(vec![the_film(SET_FILM)], vec![file])
+        };
+        let other = {
+            let file = film_file_of("M.2020.720p.mkv", SET_FILM, q720_web());
+            crate::torrents::fixtures::added_directly(vec![the_film(SET_FILM)], vec![file])
+        };
+        let new = offer(FILM_WANTED, "hnew", "1080p.BluRay", english());
+        let shelf = Shelf::with_slots(
+            vec![
+                ("hold", kept, vec![russian()]),
+                ("hother", other, vec![english()]),
+            ],
+            vec![new],
+        )
+        .await;
+        let store = &shelf.app.store;
+        let admin = crate::ui::test_support::person(store, "Ada", crate::users::Role::Admin).await;
+        let paths = [OLD_FILM.to_string()];
+        let kept = crate::languages::keep(&shelf.app, "hold", &paths, &admin, 1).await;
+        assert_eq!(kept.unwrap(), crate::languages::KeepAnswer::Kept);
+        let slot = movie_slot(SET_FILM);
+        assert_eq!(shelf.serves(slot.clone()).await, "hold");
+
+        // The kept copy leaves the account.
+        shelf.deleted.lock().unwrap().push("hold".into());
+        shelf.day().await;
+        assert!(shelf.asked().contains(&FILM_WANTED));
+        assert_eq!(shelf.added(), ["hnew"]);
+        assert!(shelf.holds().await.contains(&"hnew".to_string()));
+
+        // It comes back, and takes the film back.
+        shelf.deleted.lock().unwrap().retain(|id| id != "hold");
+        shelf.scan().await;
+        assert_eq!(shelf.serves(slot.clone()).await, "hold");
+        let deleted = shelf.deleted.lock().unwrap().clone();
+        assert!(!deleted.contains(&"hnew".to_string()), "{deleted:?}");
+        assert!(!deleted.contains(&"hold".to_string()), "{deleted:?}");
+        let keeps = store.try_all_keeps().await.unwrap();
+        assert!(keeps["hold"].contains_key(OLD_FILM), "{keeps:?}");
+
+        // The next day fetches nothing for the film and moves nothing.
+        shelf.day().await;
+        assert!(!shelf.asked().contains(&FILM_WANTED));
+        assert_eq!(shelf.added(), ["hnew"]);
+        assert_eq!(shelf.serves(slot).await, "hold");
+        assert_eq!(*shelf.deleted.lock().unwrap(), deleted);
+    }
+
+    /// Rule 35: a file an admin keeps, through the keep the copy's page sends, takes its film's
+    /// slot from the copy that played it, and then a pass, a scan and a second pass change
+    /// nothing: nothing is fetched for the film, nothing is deleted, the slot stays on the kept
+    /// file and the other copy stays in the account.
+    #[tokio::test]
+    async fn a_kept_file_holds_its_slot_through_a_pass_a_scan_and_a_pass() {
+        let kept = {
+            let file = film_file_of(OLD_FILM, SET_FILM, q1080_web());
+            crate::torrents::fixtures::added_directly(vec![the_film(SET_FILM)], vec![file])
+        };
+        let other = {
+            let file = film_file_of("M.2020.720p.mkv", SET_FILM, q720_web());
+            crate::torrents::fixtures::added_directly(vec![the_film(SET_FILM)], vec![file])
+        };
+        let new = offer(FILM_WANTED, "hnew", "1080p.BluRay", english());
+        let shelf = Shelf::with_slots(
+            vec![
+                ("hold", kept, vec![russian()]),
+                ("hother", other, vec![english()]),
+            ],
+            vec![new],
+        )
+        .await;
+        let store = &shelf.app.store;
+        let slot = movie_slot(SET_FILM);
+        let on_other = SelectionEntry {
+            hash: "hother".into(),
+            file_path: "M.2020.720p.mkv".into(),
+        };
+        store.put_selection(slot.clone(), on_other).await.unwrap();
+        let admin = crate::ui::test_support::person(store, "Ada", crate::users::Role::Admin).await;
+        let paths = [OLD_FILM.to_string()];
+        let kept = crate::languages::keep(&shelf.app, "hold", &paths, &admin, 1).await;
+        assert_eq!(kept.unwrap(), crate::languages::KeepAnswer::Kept);
+        assert_eq!(shelf.serves(slot.clone()).await, "hold");
+
+        shelf.pass().await;
+        shelf.scan().await;
+        shelf.pass().await;
+        assert!(!shelf.asked().contains(&FILM_WANTED));
+        assert!(shelf.added().is_empty());
+        assert!(shelf.deleted.lock().unwrap().is_empty());
+        assert_eq!(shelf.serves(slot).await, "hold");
+        assert_eq!(shelf.holds().await, ["hold", "hother"]);
+    }
+
+    /// Ruling AH: a keep of a copy whose record is gone ends, when another release is picked for
+    /// one of its episodes, by the slots it stored, so the copy, once back, does not take that slot
+    /// from the pick, and the keep still holds its file's other episode.
+    #[tokio::test]
+    async fn a_kept_copy_with_no_record_does_not_take_back_a_slot_picked_meanwhile() {
+        const DOUBLE: &str = "old/S01E01E02.mkv";
+        let (e1, e2) = (
+            crate::store::episode_slot(SHOW_TMDB, 1, 1),
+            crate::store::episode_slot(SHOW_TMDB, 1, 2),
+        );
+        let hold = crate::torrents::fixtures::added_directly(
+            vec![the_show()],
+            vec![crate::torrents::fixtures::episode_file(
+                DOUBLE,
+                8_000_000_000,
+                SHOW_TMDB,
+                &[(1, 1), (1, 2)],
+            )],
+        );
+        let pick = crate::torrents::fixtures::fetched(
+            &the_show(),
+            vec![the_show()],
+            vec![crate::torrents::fixtures::episode_file(
+                "new/S01E01.mkv",
+                8_000_000_000,
+                SHOW_TMDB,
+                &[(1, 1)],
+            )],
+        );
+        let shelf = Shelf::with_slots(
+            vec![
+                ("hold", hold, vec![russian()]),
+                ("hpick", pick, vec![english()]),
+            ],
+            vec![],
+        )
+        .await;
+        let store = &shelf.app.store;
+        let admin = crate::ui::test_support::person(store, "Ada", crate::users::Role::Admin).await;
+        let paths = [DOUBLE.to_string()];
+        let kept = crate::languages::keep(&shelf.app, "hold", &paths, &admin, 1).await;
+        assert_eq!(kept.unwrap(), crate::languages::KeepAnswer::Kept);
+        assert_eq!(shelf.serves(e1.clone()).await, "hold");
+
+        // The copy's record goes, and another release is picked for its first episode.
+        let record = store.get_torrent("hold".into()).await.unwrap();
+        store.forget_torrent("hold".into()).await.unwrap();
+        let swapped = swap_in_pick(
+            &shelf.app,
+            &shelf.app.config.get(),
+            (MediaType::Show, SHOW_TMDB),
+            "hpick",
+            &[(e1.clone(), "new/S01E01.mkv".to_string())],
+            vec![(e1.clone(), crate::selection::fixtures::mark("hpick"))],
+            true,
+        )
+        .await;
+        assert!(swapped.is_ok(), "{:?}", swapped.err());
+        let keeps = store.try_all_keeps().await.unwrap();
+        let row = keeps["hold"][DOUBLE].clone().unwrap();
+        assert_eq!(row.ended_for, std::slice::from_ref(&e1));
+
+        // The copy comes back, and serves its second episode.
+        store.put_torrent("hold".into(), record).await.unwrap();
+        let entry = SelectionEntry {
+            hash: "hold".into(),
+            file_path: DOUBLE.into(),
+        };
+        store.put_selection(e2.clone(), entry).await.unwrap();
+        shelf.scan().await;
+        assert_eq!(shelf.serves(e1).await, "hpick");
+        assert_eq!(shelf.serves(e2).await, "hold");
+        assert!(shelf.deleted.lock().unwrap().is_empty());
+    }
+
+    /// Rule 14: the pass ends before it lists the account.
+    #[tokio::test]
+    async fn a_pass_in_the_day_after_a_change_searches_for_nothing() {
+        for (changed_ago, runs) in [(3600, false), (DAY + 60, true)] {
+            let new = offer(FILM_WANTED, "hnew", "1080p.WEB-DL", english());
+            let shelf = Shelf::film(q720_web(), russian(), vec![new]).await;
+            languages_changed(&shelf.app.store, changed_ago).await;
+            shelf.pass().await;
+            assert_eq!(!shelf.asked().is_empty(), runs, "{changed_ago}");
+            assert_eq!(shelf.listings.load(Ordering::SeqCst) > 0, runs);
+            assert_eq!(shelf.added().len(), usize::from(runs), "{changed_ago}");
+        }
+        // A time that cannot be read may be one of an hour ago.
+        let new = offer(FILM_WANTED, "hnew", "1080p.WEB-DL", english());
+        let shelf = Shelf::film(q720_web(), russian(), vec![new]).await;
+        let store = &shelf.app.store;
+        store
+            .set_ui_setting("languages_changed_at", "yesterday".into())
+            .await
+            .unwrap();
+        shelf.pass().await;
+        assert_eq!(shelf.listings.load(Ordering::SeqCst), 0);
+    }
+
+    /// Planning decision 1: a setting that changes while the pass runs stops every later staging,
+    /// and the release being checked is dropped. Nothing is counted as searched for.
+    #[tokio::test]
+    async fn a_pass_in_which_a_language_setting_changes_stages_nothing_more() {
+        let (films, offers) = russian_films(3);
+        let shelf = Shelf::with_slots(by_name(&films), offers).await;
+        shelf
+            .prober
+            .meanwhile(&shelf.app.store, Meanwhile::ALanguageSettingChanges);
+        shelf.pass().await;
+        assert_eq!(shelf.added(), ["hnew01"]);
+        assert_eq!(shelf.holds().await, ["hold01", "hold02", "hold03"]);
+        let read = shelf.app.store.all_readings().await;
+        assert!(read["hold01"][OLD_FILM].searched_at.is_none());
+        assert!(read["hold02"][OLD_FILM].searched_at.is_none());
+
+        // A show goes no further either.
+        let copies = vec![Shelf::episodes(&[
+            (E1, q1080_web(), russian()),
+            (E2, q1080_web(), russian()),
+            (E3, q1080_web(), russian()),
+        ])];
+        let offers = [(E1, "hnew1"), (E2, "hnew2"), (E3, "hnew3")]
+            .map(|(e, hash)| offer(episode_wanted(e), hash, "1080p.WEB-DL", english()))
+            .into();
+        let shelf = Shelf::with_slots(copies, offers).await;
+        shelf
+            .prober
+            .meanwhile(&shelf.app.store, Meanwhile::ALanguageSettingChanges);
+        shelf.pass().await;
+        assert_eq!(shelf.added(), ["hnew1"]);
+        assert_eq!(shelf.holds().await, ["hold"]);
+        assert_eq!(shelf.searched(&Shelf::old_path(E1)).await, None);
+    }
+
+    /// An admin's pick still goes through in the day after a language setting changed.
+    #[tokio::test]
+    async fn a_pick_is_staged_in_the_day_after_a_language_setting_changed() {
+        let new = offer(FILM_WANTED, "hnew", "1080p.WEB-DL", english());
+        let shelf = Shelf::film(q1080_remux(), russian(), vec![new]).await;
+        let store = &shelf.app.store;
+        languages_changed(store, 60).await;
+        pick_request(store, "hnew", crate::picking::PickState::Checking).await;
+        let requests = store.try_pick_requests().await.unwrap();
+        let cand = release::parse(&shelf.offers.found[0].1);
+        let areq = AcquireRequest {
+            imdb_id: "tt0027205".into(),
+            ..movie_req()
+        };
+        let config = shelf.app.config.get();
+        let staged = stage_pick(
+            &shelf.app,
+            &config,
+            &requests[0],
+            &areq,
+            &cand,
+            release::Holds::Film,
+        )
+        .await;
+        assert!(staged.is_ok(), "{:?}", staged.err());
+        assert_eq!(shelf.added(), ["hnew"]);
+    }
+
+    /// An admin presses "Keep this file anyway" while the pass checks a release to replace the
+    /// file with: the release is dropped, nothing is noted, and the file stays.
+    #[tokio::test]
+    async fn a_file_kept_while_the_pass_ran_is_not_replaced() {
+        let offers = |wanted| vec![offer(wanted, "hnew", "1080p.WEB-DL", english())];
+        for (shelf, path, wanted) in held_in_russian(offers).await {
+            shelf.prober.meanwhile(
+                &shelf.app.store,
+                Meanwhile::AFileIsKept("hold", path.clone()),
+            );
+            let slot = match wanted.1 {
+                None => movie_slot(SET_FILM),
+                Some(episode) => slot_of(episode),
+            };
+            for day in 1..=2 {
+                shelf.day().await;
+                assert_eq!(shelf.added(), ["hnew"], "{wanted:?}, day {day}");
+                assert_eq!(shelf.holds().await, ["hold"], "{wanted:?}, day {day}");
+                assert_eq!(shelf.serves(slot.clone()).await, "hold", "{wanted:?}");
+                assert_eq!(shelf.searched(&path).await, None, "{wanted:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wrong_file_being_played_is_left_for_the_next_pass() {
+        let offers = |wanted| vec![offer(wanted, "hnew", "1080p.WEB-DL", english())];
+        for (shelf, path, wanted) in held_in_russian(offers).await {
+            shelf.app.read_activity.touch("hold").await;
+            shelf.pass().await;
+            assert!(shelf.added().is_empty(), "{wanted:?}");
+            assert_eq!(shelf.holds().await, ["hold"], "{wanted:?}");
+            assert_eq!(shelf.searched(&path).await, None, "{wanted:?}");
+            // Once the window since the read is over.
+            shelf
+                .change_config(|config| config.upgrade.idle_secs = 0)
+                .await;
+            shelf.pass().await;
+            assert_eq!(shelf.added(), ["hnew"], "{wanted:?}");
+        }
+    }
+
+    /// The second film came along in a set DMM fetched for the first: it is replaced only once
+    /// someone lists it.
+    #[tokio::test]
+    async fn a_title_nobody_lists_that_only_came_along_is_not_replaced() {
+        let films = vec![the_film(SET_FILM), the_film(OTHER_FILM)];
+        let files = set_files(q1080_remux(), q1080_remux());
+        let set = crate::torrents::fixtures::fetched(&films[0], films.clone(), files);
+        let new_offer = || offer((OTHER_FILM, None), "hnew", "1080p.WEB-DL", english());
+        let copies = vec![("hold", set, vec![english(), russian()])];
+        for listed in [false, true] {
+            let shelf = Shelf::with_slots(copies.clone(), vec![new_offer()]).await;
+            if listed {
+                list_movie(&shelf.app.store, OTHER_FILM).await;
+            }
+            shelf.pass().await;
+            let expected: &[&str] = if listed { &["hnew"] } else { &[] };
+            assert_eq!(shelf.added(), expected, "{listed}");
+            assert_eq!(shelf.asked().contains(&(OTHER_FILM, None)), listed);
+        }
+    }
+
+    /// A file with the wrong sound sets no floor for a corrective downgrade: with downgrades on,
+    /// an English 720p release takes the place of an English copy above the cap and a Russian
+    /// 1080p one.
+    #[tokio::test]
+    async fn a_wrong_sound_copy_sets_no_floor_for_a_corrective_downgrade() {
+        let copy = |path: &str, quality: QualitySummary| {
+            let file = film_file_of(path, SET_FILM, quality);
+            crate::torrents::fixtures::added_directly(vec![the_film(SET_FILM)], vec![file])
+        };
+        let copies = vec![
+            ("hbig", copy("big.mkv", q2160_remux()), vec![english()]),
+            ("hold", copy(OLD_FILM, q1080_remux()), vec![russian()]),
+        ];
+        let new = offer(FILM_WANTED, "hnew", "720p.WEB-DL", english());
+        let shelf = Shelf::with_slots(copies, vec![new]).await;
+        shelf
+            .change_config(|config| config.allow_resolution_downgrade = true)
+            .await;
+        shelf.pass().await;
+        assert_eq!(shelf.added(), ["hnew"]);
+        assert_eq!(shelf.holds().await, ["hnew"]);
+    }
+
+    /// With a live pick, the swap replaces the copies no better than the pick and every copy with
+    /// the wrong sound, one above the pick too.
+    #[tokio::test]
+    async fn a_swap_past_a_pick_replaces_a_better_copy_with_the_wrong_sound() {
+        let copy = |path: &str, quality: QualitySummary| {
+            let file = film_file_of(path, SET_FILM, quality);
+            crate::torrents::fixtures::added_directly(vec![the_film(SET_FILM)], vec![file])
+        };
+        let copies = vec![
+            ("hpick", copy("pick.mkv", q720_web()), vec![english()]),
+            ("hold", copy(OLD_FILM, q1080_remux()), vec![russian()]),
+        ];
+        let new = offer(FILM_WANTED, "hnew", "1080p.WEB-DL", english());
+        let shelf = Shelf::with_slots(copies, vec![new]).await;
+        let mark = crate::selection::fixtures::mark("hpick");
+        let store = &shelf.app.store;
+        let picks = vec![(movie_slot(SET_FILM), mark)];
+        store.put_slot_picks(picks).await.unwrap();
+        shelf.pass().await;
+        assert_eq!(shelf.added(), ["hnew"]);
+        assert_eq!(shelf.holds().await, ["hnew"]);
+    }
+
+    /// A pack above the cap whose files all have the wrong sound, with no pack ready, is replaced by
+    /// single episodes, and the correction of packs above the cap then looks for no replacement of
+    /// it.
+    #[tokio::test]
+    async fn a_pack_replaced_for_its_sound_is_not_corrected_for_its_size() {
+        let copies = vec![Shelf::episodes(&[
+            (E1, q2160_remux(), russian()),
+            (E2, q2160_remux(), russian()),
+        ])];
+        let offers = [E1, E2]
+            .map(|e| {
+                let hash = format!("hnew{}", e.1);
+                offer(episode_wanted(e), &hash, "1080p.WEB-DL", english())
+            })
+            .into();
+        let shelf = Shelf::with_slots(copies, offers).await;
+        shelf
+            .change_config(|config| config.allow_resolution_downgrade = true)
+            .await;
+        shelf.pass().await;
+        assert_eq!(shelf.holds().await, ["hnew1", "hnew2"]);
+        // A search for a pack is one for the season's first episode: rule 26's, then one for each
+        // episode, and none by the correction of packs above the cap.
+        let mut asked = shelf.asked();
+        asked.sort();
+        let asked_for = [episode_wanted(E1), episode_wanted(E1), episode_wanted(E2)];
+        assert_eq!(asked, asked_for);
+    }
+
+    // ── packs with the wrong sound, and packs read whole ────────────────
+
+    /// The torrent `hash`, added directly, holding `episode` alone in a file of `quality`, read as
+    /// `read`.
+    fn single(
+        hash: &str,
+        episode: (u32, u32),
+        quality: QualitySummary,
+        read: Reading,
+    ) -> (&str, TorrentRecord, Vec<Reading>) {
+        let path = format!("{hash}/S.S{:02}E{:02}.mkv", episode.0, episode.1);
+        let file = episode_file_of(&path, &[episode], quality);
+        let record = crate::torrents::fixtures::added_directly(vec![the_show()], vec![file]);
+        (hash, record, vec![read])
+    }
+
+    /// The episodes 1 to `count` of season 1.
+    fn season(count: u32) -> Vec<(u32, u32)> {
+        (1..=count).map(|e| (1, e)).collect()
+    }
+
+    /// `hold`, a pack of `episodes` in files of `quality` in Russian.
+    fn russian_pack(
+        episodes: &[(u32, u32)],
+        quality: QualitySummary,
+    ) -> (&'static str, TorrentRecord, Vec<Reading>) {
+        let held: Vec<_> = episodes
+            .iter()
+            .map(|&episode| (episode, quality.clone(), russian()))
+            .collect();
+        Shelf::episodes(&held)
+    }
+
+    /// A release in English of each of `episodes` alone, `hnew<episode>`, whose name says
+    /// `quality`.
+    fn english_singles(episodes: &[(u32, u32)], quality: &str) -> Vec<Offer> {
+        episodes
+            .iter()
+            .map(|&(s, e)| {
+                offer(
+                    episode_wanted((s, e)),
+                    &format!("hnew{e}"),
+                    quality,
+                    english(),
+                )
+            })
+            .collect()
+    }
+
+    /// A pack of `episodes` in English.
+    fn in_english_pack(episodes: &[(u32, u32)]) -> Vec<((u32, u32), Option<Reading>)> {
+        episodes.iter().map(|&ep| (ep, Some(english()))).collect()
+    }
+
+    /// Rule 26: a season whose every file has the wrong sound is replaced by one pack, which takes
+    /// every slot and counts as one of the 20. The old pack goes, the singles on offer are not
+    /// taken, and the next day changes nothing.
+    #[tokio::test]
+    async fn a_russian_season_is_replaced_by_one_english_pack() {
+        let episodes = season(10);
+        let mut offers = vec![pack_offer(
+            "hpack",
+            "1080p.WEB-DL",
+            &in_english_pack(&episodes),
+        )];
+        offers.extend(english_singles(&episodes, "1080p.WEB-DL"));
+        let copies = vec![russian_pack(&episodes, q1080_web())];
+        let shelf = Shelf::with_slots(copies, offers).await;
+        assert_eq!(shelf.visit_the_show().await, 1, "one of the 20");
+        shelf.scan().await;
+        assert_eq!(shelf.added(), ["hpack"]);
+        let (holds, slots) = left_of(&shelf, &episodes).await;
+        assert_eq!(holds, ["hpack"]);
+        assert!(slots.iter().all(|slot| slot == "hpack"), "{slots:?}");
+        the_next_day_changes_nothing(&shelf, &episodes, "hpack").await;
+    }
+
+    /// Rules 20 and 21: the same when the pack in Russian is above the cap, or when the pack in
+    /// English has a lower resolution, with corrective downgrades off.
+    #[tokio::test]
+    async fn a_russian_season_is_replaced_by_one_english_pack_at_a_lower_resolution_and_with_downgrades_off(
+    ) {
+        for held in [q2160_remux(), q1080_remux()] {
+            let case = format!("held at {}p", held.resolution);
+            let episodes = season(3);
+            let offers = vec![pack_offer(
+                "hpack",
+                "720p.WEB-DL",
+                &in_english_pack(&episodes),
+            )];
+            let shelf = Shelf::with_slots(vec![russian_pack(&episodes, held)], offers).await;
+            shelf
+                .change_config(|config| config.allow_resolution_downgrade = false)
+                .await;
+            assert_eq!(shelf.visit_the_show().await, 1, "{case}");
+            shelf.scan().await;
+            let (holds, slots) = left_of(&shelf, &episodes).await;
+            assert_eq!(holds, ["hpack"], "{case}");
+            assert!(
+                slots.iter().all(|slot| slot == "hpack"),
+                "{case}: {slots:?}"
+            );
+            the_next_day_changes_nothing(&shelf, &episodes, &case).await;
+        }
+    }
+
+    /// Rule 26: with no pack ready, each file is replaced by a single, as in any other pack.
+    #[tokio::test]
+    async fn with_no_pack_ready_its_episodes_are_replaced_one_at_a_time() {
+        let episodes = season(3);
+        let offers = english_singles(&episodes, "1080p.WEB-DL");
+        let shelf = Shelf::with_slots(vec![russian_pack(&episodes, q1080_web())], offers).await;
+        assert_eq!(shelf.visit_the_show().await, 3);
+        shelf.scan().await;
+        let (holds, slots) = left_of(&shelf, &episodes).await;
+        assert_eq!(holds, ["hnew1", "hnew2", "hnew3"]);
+        assert_eq!(slots, ["hnew1", "hnew2", "hnew3"]);
+        the_next_day_changes_nothing(&shelf, &episodes, "singles").await;
+    }
+
+    /// A pack one of whose files has the right sound is not replaced whole: its files with the
+    /// wrong sound go one at a time, and the one that passes keeps its slot.
+    #[tokio::test]
+    async fn a_pack_with_one_good_file_goes_one_at_a_time() {
+        let episodes = season(3);
+        let held = Shelf::episodes(&[
+            (E1, q1080_web(), english()),
+            (E2, q1080_web(), russian()),
+            (E3, q1080_web(), russian()),
+        ]);
+        let mut offers = vec![pack_offer(
+            "hpack",
+            "1080p.WEB-DL",
+            &in_english_pack(&episodes),
+        )];
+        offers.extend(english_singles(&[E2, E3], "1080p.WEB-DL"));
+        let shelf = Shelf::with_slots(vec![held], offers).await;
+        shelf.day().await;
+        assert_eq!(shelf.added(), ["hnew2", "hnew3"]);
+        let (holds, slots) = left_of(&shelf, &episodes).await;
+        assert_eq!(holds, ["hnew2", "hnew3", "hold"]);
+        assert_eq!(slots, ["hold", "hnew2", "hnew3"]);
+        the_next_day_changes_nothing(&shelf, &episodes, "one good file").await;
+    }
+
+    /// A pack one of whose episodes another copy serves is not replaced whole: its other files go
+    /// one at a time, and it goes once none of its episodes needs it.
+    #[tokio::test]
+    async fn a_pack_half_replaced_is_not_searched_for_as_a_pack() {
+        let episodes = season(3);
+        let copies = vec![
+            single("h1", E1, q1080_web(), english()),
+            russian_pack(&episodes, q1080_web()),
+        ];
+        let mut offers = vec![pack_offer(
+            "hpack",
+            "1080p.WEB-DL",
+            &in_english_pack(&episodes),
+        )];
+        offers.extend(english_singles(&[E2, E3], "1080p.WEB-DL"));
+        let shelf = Shelf::with_slots(copies, offers).await;
+        shelf.day().await;
+        assert_eq!(shelf.added(), ["hnew2", "hnew3"]);
+        let (holds, slots) = left_of(&shelf, &episodes).await;
+        assert_eq!(holds, ["h1", "hnew2", "hnew3"]);
+        assert_eq!(slots, ["h1", "hnew2", "hnew3"]);
+        the_next_day_changes_nothing(&shelf, &episodes, "half replaced").await;
+    }
+
+    /// Rule 26: a pack of two seasons, and one that cannot be deleted (added directly with a file
+    /// DMM could not place), go one episode at a time from the start: a new pack would leave them
+    /// in place and be staged again every day.
+    #[tokio::test]
+    async fn a_pack_of_two_seasons_and_one_that_cannot_be_deleted_never_stage_a_pack() {
+        let two_seasons = vec![E1, (2, 2)];
+        let mut protected = russian_pack(&[E1, E2], q1080_web());
+        if let Files::Read(files) = &mut protected.1.files {
+            files.push(crate::torrents::fixtures::unplaced("extras.mkv", 1_000));
+        }
+        for (case, held, episodes) in [
+            (
+                "two seasons",
+                russian_pack(&two_seasons, q1080_web()),
+                two_seasons.clone(),
+            ),
+            ("cannot be deleted", protected, vec![E1, E2]),
+        ] {
+            let in_season_one: Vec<_> = episodes.iter().copied().filter(|(s, _)| *s == 1).collect();
+            let mut offers = vec![pack_offer(
+                "hpack",
+                "1080p.WEB-DL",
+                &in_english_pack(&in_season_one),
+            )];
+            offers.extend(english_singles(&episodes, "1080p.WEB-DL"));
+            let shelf = Shelf::with_slots(vec![held], offers).await;
+            for day in 1..=2 {
+                shelf.day().await;
+                let added = shelf.added();
+                assert!(
+                    !added.contains(&"hpack".to_string()),
+                    "{case}, day {day}: {added:?}"
+                );
+                for &(s, e) in &episodes {
+                    let serves = shelf.serves(slot_of((s, e))).await;
+                    assert_eq!(serves, format!("hnew{e}"), "{case}, day {day}, s{s}e{e}");
+                }
+            }
+        }
+    }
+
+    /// Planning decision 3: while a file of a pack is still due a read and its newest reading is
+    /// under a day old, none of its files is replaced for its sound. Once the rest is read and has
+    /// the wrong sound too, one pack replaces it all; when the rest is still unread a day after,
+    /// the file read is replaced alone.
+    #[tokio::test]
+    async fn a_pack_half_read_waits_a_day_for_the_rest() {
+        let episodes = season(3);
+        for rest_read in [true, false] {
+            let case = format!("the rest read: {rest_read}");
+            let (hash, record, mut reads) = russian_pack(&episodes, q1080_web());
+            reads.truncate(1);
+            let mut offers = vec![pack_offer(
+                "hpack",
+                "1080p.WEB-DL",
+                &in_english_pack(&episodes),
+            )];
+            offers.extend(english_singles(&episodes, "720p.WEB-DL"));
+            let shelf = Shelf::with_slots(vec![(hash, record, reads)], offers).await;
+            let store = &shelf.app.store;
+            let read = |episode: (u32, u32), at: u64| {
+                let path = Shelf::old_path(episode);
+                store.put_reading("hold".into(), path, 8_000_000_000, russian().tracks, at)
+            };
+            read(E1, now_secs() - 3600).await.unwrap();
+            shelf.day().await;
+            assert!(shelf.added().is_empty(), "{case}");
+            assert_eq!(shelf.searched(&Shelf::old_path(E1)).await, None, "{case}");
+            if rest_read {
+                for episode in [E2, E3] {
+                    read(episode, now_secs()).await.unwrap();
+                }
+                shelf.day().await;
+                assert_eq!(shelf.added(), ["hpack"], "{case}");
+                // The pack was added by hand and its files were read within the day, so it stays
+                // that day (ruling AJ of the unread-files plan), and goes once its readings are
+                // a day old.
+                assert_eq!(shelf.holds().await, ["hold", "hpack"], "{case}");
+                for episode in [E1, E2, E3] {
+                    read(episode, now_secs() - DAY - 1).await.unwrap();
+                }
+                shelf.scan().await;
+                assert_eq!(shelf.holds().await, ["hpack"], "{case}");
+            } else {
+                read(E1, now_secs() - 2 * DAY).await.unwrap();
+                shelf.day().await;
+                assert_eq!(shelf.added(), ["hnew1"], "{case}");
+                assert_eq!(shelf.serves(slot_of(E1)).await, "hnew1", "{case}");
+            }
+        }
+    }
+
+    /// Rule 28: a pack whose files are not all read and passed is not taken, by consolidation, in
+    /// place of a season with the wrong sound, or in place of a pack above the cap. It is deleted
+    /// and blacklisted, and the old copies keep their slots.
+    #[tokio::test]
+    async fn a_pack_with_one_russian_file_is_not_taken() {
+        let episodes = season(3);
+        let mixed = || {
+            vec![pack_offer(
+                "hpack",
+                "1080p.WEB-DL",
+                &[
+                    (E1, Some(english())),
+                    (E2, Some(russian())),
+                    (E3, Some(english())),
+                ],
+            )]
+        };
+        let singles = vec![
+            single("h1", E1, q720_web(), english()),
+            single("h2", E2, q720_web(), english()),
+            single("h3", E3, q720_web(), english()),
+        ];
+        let above_the_cap: Vec<_> = episodes
+            .iter()
+            .map(|&episode| (episode, q2160_remux(), english()))
+            .collect();
+        for (case, copies, downgrades) in [
+            ("consolidation", singles, false),
+            (
+                "the wrong sound",
+                vec![russian_pack(&episodes, q1080_web())],
+                false,
+            ),
+            ("above the cap", vec![Shelf::episodes(&above_the_cap)], true),
+        ] {
+            let shelf = Shelf::with_slots(copies, mixed()).await;
+            shelf.airs(&episodes);
+            shelf
+                .change_config(|config| config.allow_resolution_downgrade = downgrades)
+                .await;
+            let before = left_of(&shelf, &episodes).await;
+            shelf.day().await;
+            assert_eq!(shelf.added(), ["hpack"], "{case}");
+            assert!(shelf.blacklisted("hpack").await, "{case}");
+            let after = left_of(&shelf, &episodes).await;
+            assert_eq!(after, before, "{case}: the old copies are untouched");
+        }
+    }
+
+    /// A season held as `hold`, a pack in Russian, or as singles in English at 720p for
+    /// consolidation, and `hpack`, a 1080p pack in English on offer whose second file holds
+    /// `second`. TMDB lists the season as aired.
+    async fn a_pack_whose_second_file(second: Option<Reading>, consolidation: bool) -> Shelf {
+        let episodes = season(3);
+        let offers = vec![pack_offer(
+            "hpack",
+            "1080p.WEB-DL",
+            &[(E1, Some(english())), (E2, second), (E3, Some(english()))],
+        )];
+        let copies = if consolidation {
+            vec![
+                single("h1", E1, q720_web(), english()),
+                single("h2", E2, q720_web(), english()),
+                single("h3", E3, q720_web(), english()),
+            ]
+        } else {
+            vec![russian_pack(&episodes, q1080_web())]
+        };
+        let shelf = Shelf::with_slots(copies, offers).await;
+        shelf.airs(&episodes);
+        shelf
+    }
+
+    /// The searches for the files of `hold`, a season with the wrong sound, made a week ago, unless
+    /// the shelf consolidates.
+    async fn a_week_goes_by(shelf: &Shelf, consolidation: bool) {
+        if !consolidation {
+            for episode in season(3) {
+                shelf
+                    .searched_ago(&Shelf::old_path(episode), 8 * 86_400)
+                    .await;
+            }
+        }
+    }
+
+    /// Rule 28 and ruling AA: a pack with a file whose tracks cannot be parsed is deleted and not
+    /// blacklisted, in place of a season with the wrong sound and by consolidation. It is
+    /// remembered for the season, so the next day stages nothing.
+    #[tokio::test]
+    async fn a_pack_with_one_file_that_cannot_be_parsed_is_deleted_and_not_blacklisted() {
+        for consolidation in [false, true] {
+            let case = format!("consolidation {consolidation}");
+            let shelf = a_pack_whose_second_file(Some(english()), consolidation).await;
+            let corrupt = pack_file_url("hpack", 1);
+            shelf.prober.corrupt.lock().unwrap().insert(corrupt);
+            let before = left_of(&shelf, &season(3)).await;
+            for day in 1..=2 {
+                shelf.day().await;
+                assert_eq!(shelf.added(), ["hpack"], "{case}, day {day}");
+                assert!(!shelf.blacklisted("hpack").await, "{case}, day {day}");
+                let after = left_of(&shelf, &season(3)).await;
+                assert_eq!(after, before, "{case}, day {day}");
+                a_week_goes_by(&shelf, consolidation).await;
+            }
+        }
+    }
+
+    /// The same for a file whose reading holds no track: nothing in it can be checked.
+    #[tokio::test]
+    async fn a_pack_with_one_file_with_no_tracks_is_deleted_and_not_blacklisted() {
+        for consolidation in [false, true] {
+            let case = format!("consolidation {consolidation}");
+            let no_tracks = Some(reading(&[], &[]));
+            let shelf = a_pack_whose_second_file(no_tracks, consolidation).await;
+            let before = left_of(&shelf, &season(3)).await;
+            for day in 1..=2 {
+                shelf.day().await;
+                assert_eq!(shelf.added(), ["hpack"], "{case}, day {day}");
+                assert!(!shelf.blacklisted("hpack").await, "{case}, day {day}");
+                let after = left_of(&shelf, &season(3)).await;
+                assert_eq!(after, before, "{case}, day {day}");
+                a_week_goes_by(&shelf, consolidation).await;
+            }
+        }
+    }
+
+    /// Rule 28 and ruling AC: a read that gives no answer defers the pack, which is neither
+    /// blacklisted nor deleted from the search. The visit goes on to search for each file with
+    /// the wrong sound by itself, and notes the searches that found nothing. Once a week has gone
+    /// by, the next visit reads only the files it has no reading of.
+    #[tokio::test]
+    async fn a_read_with_no_answer_defers_the_pack_and_the_next_visit_reads_only_what_is_missing() {
+        let episodes = season(3);
+        let offers = vec![pack_offer(
+            "hpack",
+            "1080p.WEB-DL",
+            &in_english_pack(&episodes),
+        )];
+        let shelf = Shelf::with_slots(vec![russian_pack(&episodes, q1080_web())], offers).await;
+        let url = |index| pack_file_url("hpack", index);
+        shelf.prober.silent.lock().unwrap().insert(url(1));
+        shelf.day().await;
+        assert_eq!(shelf.probed(), [url(0), url(1)]);
+        assert_eq!(shelf.added(), ["hpack"]);
+        assert_eq!(shelf.holds().await, ["hold"]);
+        assert!(!shelf.blacklisted("hpack").await);
+        let asked: Vec<Wanted> = [E1, E1, E2, E3].map(episode_wanted).into();
+        assert_eq!(shelf.asked(), asked, "the pack, then each file by itself");
+        for &episode in &episodes {
+            let path = Shelf::old_path(episode);
+            assert!(shelf.searched(&path).await.is_some(), "{episode:?}");
+            shelf.searched_ago(&path, 8 * 86_400).await;
+        }
+        shelf.prober.silent.lock().unwrap().clear();
+        shelf.day().await;
+        assert_eq!(shelf.probed(), [url(1), url(2)]);
+        assert_eq!(shelf.added(), ["hpack", "hpack"]);
+        assert_eq!(shelf.holds().await, ["hpack"]);
+    }
+
+    /// Ruling AC: a pack whose file never answers waits, and the rest of the show goes on. The
+    /// third episode, a single, gets its upgrade the same day, and the pack is not searched for
+    /// again before a week is out.
+    #[tokio::test]
+    async fn a_pack_whose_file_never_answers_waits_while_the_rest_of_the_show_goes_on() {
+        let pair = [E1, E2];
+        let offers = vec![
+            pack_offer("hpack", "1080p.WEB-DL", &in_english_pack(&pair)),
+            offer(episode_wanted(E3), "hnew3", "1080p.WEB-DL", english()),
+        ];
+        let copies = vec![
+            russian_pack(&pair, q1080_web()),
+            single("h3", E3, q720_web(), english()),
+        ];
+        let shelf = Shelf::with_slots(copies, offers).await;
+        let silent = pack_file_url("hpack", 1);
+        shelf.prober.silent.lock().unwrap().insert(silent);
+        let episodes = season(3);
+        shelf.day().await;
+        assert_eq!(shelf.added(), ["hpack", "hnew3"]);
+        let (holds, slots) = left_of(&shelf, &episodes).await;
+        assert_eq!(holds, ["hnew3", "hold"]);
+        assert_eq!(slots, ["hold", "hold", "hnew3"]);
+        assert!(!shelf.blacklisted("hpack").await);
+        for day in 2..=3 {
+            shelf.asked();
+            shelf.day().await;
+            assert_eq!(shelf.added(), ["hpack", "hnew3"], "day {day}");
+            let searched_e1 = shelf.asked().contains(&episode_wanted(E1));
+            assert!(!searched_e1, "day {day}: not before its time");
+        }
+    }
+
+    /// Ruling Z: only the files the swap puts in a slot must pass. A file of the pack the scan
+    /// places on an episode with no slot is read and stored, and its Russian sound costs the pack
+    /// nothing: the pack is taken and nothing is blacklisted. The scan then gives that file the
+    /// slot of the episode it alone holds, and the next day changes nothing. Its one cost is a
+    /// search for that file the next day, beside the daily search for the first episode that a
+    /// pack whose third file is in English has too.
+    #[tokio::test]
+    async fn a_good_pack_with_a_russian_file_outside_its_slots_is_taken() {
+        for third_sound in [russian(), english()] {
+            let in_russian = third_sound == russian();
+            let case = format!("third file in Russian: {in_russian}");
+            let pair = [E1, E2];
+            let offers = vec![pack_offer(
+                "hpack",
+                "1080p.WEB-DL",
+                &[
+                    (E1, Some(english())),
+                    (E2, Some(english())),
+                    (E3, Some(third_sound.clone())),
+                ],
+            )];
+            let shelf = Shelf::with_slots(vec![russian_pack(&pair, q1080_web())], offers).await;
+            shelf.visit_the_show().await;
+            assert_eq!(shelf.added(), ["hpack"], "{case}");
+            assert_eq!(shelf.holds().await, ["hpack"], "{case}");
+            assert!(!shelf.blacklisted("hpack").await, "{case}");
+            let third = "S.S01.1080p.WEB-DL/S.S01E03.1080p.WEB-DL.mkv";
+            let readings = shelf.app.store.all_readings().await;
+            let stored = readings.get("hpack").and_then(|files| files.get(third));
+            let stored = stored.map(|r| r.tracks.clone());
+            assert_eq!(stored, Some(third_sound.tracks), "{case}");
+            shelf.scan().await;
+            shelf.asked();
+            the_next_day_changes_nothing(&shelf, &season(3), &case).await;
+            let mut asked = vec![episode_wanted(E1)];
+            if in_russian {
+                asked.insert(0, episode_wanted(E3));
+            }
+            assert_eq!(shelf.asked(), asked, "{case}");
+            let noted = shelf.searched_in("hpack", third).await.is_some();
+            assert_eq!(noted, in_russian, "{case}");
+        }
+    }
+
+    /// Ruling AA keeps its own memory. A season held as a pack in Russian of its first ten
+    /// episodes, and a single in English of the eleventh. Rule 26 searched for the pack a few days
+    /// ago, so on the first day consolidation stages the pack in English of the ten, finds the
+    /// eleventh missing and drops it for consolidation. Once the week is out, rule 26 still takes
+    /// it in place of the pack in Russian.
+    #[tokio::test]
+    async fn a_pack_consolidation_cannot_use_still_replaces_a_pack_with_the_wrong_sound() {
+        let ten = season(10);
+        let eleven = season(11);
+        let offers = vec![pack_offer("hpack", "1080p.WEB-DL", &in_english_pack(&ten))];
+        let copies = vec![
+            russian_pack(&ten, q1080_web()),
+            single("h11", (1, 11), q720_web(), english()),
+        ];
+        let shelf = Shelf::with_slots(copies, offers).await;
+        shelf.airs(&eleven);
+        for &episode in &ten {
+            shelf
+                .searched_ago(&Shelf::old_path(episode), 3 * 86_400)
+                .await;
+        }
+        shelf.day().await;
+        assert_eq!(shelf.added(), ["hpack"], "consolidation stages it");
+        assert_eq!(shelf.holds().await, ["h11", "hold"]);
+        for &episode in &ten {
+            shelf
+                .searched_ago(&Shelf::old_path(episode), 8 * 86_400)
+                .await;
+        }
+        shelf.day().await;
+        assert_eq!(shelf.added(), ["hpack", "hpack"], "rule 26 takes it");
+        let (holds, slots) = left_of(&shelf, &eleven).await;
+        assert_eq!(holds, ["h11", "hpack"]);
+        assert!(slots[..10].iter().all(|slot| slot == "hpack"), "{slots:?}");
+        assert_eq!(slots[10], "h11");
+    }
+
+    /// A pack serves its second episode in Russian, and a single in English takes its place. A
+    /// pack of the season whose second file is in Russian too is not taken by consolidation, so
+    /// the season is not folded back, and two more days change nothing.
+    #[tokio::test]
+    async fn a_pack_split_for_its_sound_is_not_folded_back() {
+        let episodes = season(3);
+        let copies = vec![
+            Shelf::episodes(&[(E1, q1080_web(), english()), (E2, q1080_web(), russian())]),
+            single("h3", E3, q1080_web(), english()),
+        ];
+        let offers = vec![
+            offer(episode_wanted(E2), "hnew2", "1080p.WEB-DL", english()),
+            pack_offer(
+                "hrus",
+                "1080p.BluRay",
+                &[
+                    (E1, Some(english())),
+                    (E2, Some(russian())),
+                    (E3, Some(english())),
+                ],
+            ),
+        ];
+        let shelf = Shelf::with_slots(copies, offers).await;
+        shelf.airs(&episodes);
+        shelf.day().await;
+        assert_eq!(shelf.added(), ["hnew2", "hrus"]);
+        assert!(shelf.blacklisted("hrus").await);
+        let (holds, slots) = left_of(&shelf, &episodes).await;
+        assert_eq!(holds, ["h3", "hnew2", "hold"]);
+        assert_eq!(slots, ["hold", "hnew2", "h3"]);
+        for _ in 1..=2 {
+            the_next_day_changes_nothing(&shelf, &episodes, "after the split").await;
+        }
+    }
+
+    /// Rule 34: an episode whose file an admin keeps is left out of consolidation. Its copy sets
+    /// no bar, keeps its slot and is not deleted, and the pack takes the other episodes.
+    #[tokio::test]
+    async fn consolidation_leaves_a_kept_episode_alone() {
+        let episodes = season(3);
+        let copies = vec![
+            single("h1", E1, q1080_remux(), english()),
+            single("h2", E2, q720_web(), english()),
+            single("h3", E3, q720_web(), english()),
+        ];
+        let offers = vec![pack_offer(
+            "hpack",
+            "1080p.WEB-DL",
+            &in_english_pack(&episodes),
+        )];
+        let shelf = Shelf::with_slots(copies, offers).await;
+        shelf.airs(&episodes);
+        let kept = ("h1/S.S01E01.mkv".to_string(), keep(&[]));
+        let store = &shelf.app.store;
+        store.keep_files("h1".into(), vec![kept]).await.unwrap();
+        shelf.day().await;
+        assert_eq!(shelf.added(), ["hpack"]);
+        let (holds, slots) = left_of(&shelf, &episodes).await;
+        assert_eq!(holds, ["h1", "hpack"]);
+        assert_eq!(slots, ["h1", "hpack", "hpack"]);
+        the_next_day_changes_nothing(&shelf, &episodes, "kept").await;
+    }
+
+    /// A season held as singles, the first a 1080p REMUX in Russian and the others 720p in
+    /// English, and a 1080p pack in English on offer.
+    async fn consolidating_a_russian_episode() -> Shelf {
+        let episodes = season(3);
+        let copies = vec![
+            single("h1", E1, q1080_remux(), russian()),
+            single("h2", E2, q720_web(), english()),
+            single("h3", E3, q720_web(), english()),
+        ];
+        let offers = vec![pack_offer(
+            "hpack",
+            "1080p.WEB-DL",
+            &in_english_pack(&episodes),
+        )];
+        let shelf = Shelf::with_slots(copies, offers).await;
+        shelf.airs(&episodes);
+        shelf
+    }
+
+    /// Rule 20 in consolidation: a file with the wrong sound sets no bar for the pack.
+    #[tokio::test]
+    async fn consolidation_takes_no_bar_from_a_file_with_the_wrong_sound() {
+        let shelf = consolidating_a_russian_episode().await;
+        shelf.day().await;
+        assert_eq!(shelf.added(), ["hpack"]);
+        let episodes = season(3);
+        let (holds, slots) = left_of(&shelf, &episodes).await;
+        assert_eq!(holds, ["hpack"]);
+        assert!(slots.iter().all(|slot| slot == "hpack"), "{slots:?}");
+        the_next_day_changes_nothing(&shelf, &episodes, "consolidated").await;
+    }
+
+    /// Rule 29: a consolidation in place of a file with the wrong sound, and a pack in place of a
+    /// season with the wrong sound, each count as one of the 20, and wait once they are used up.
+    #[tokio::test]
+    async fn a_pack_in_place_of_files_with_the_wrong_sound_is_one_of_the_20() {
+        let ordering = std::sync::atomic::Ordering::Relaxed;
+        for used in [LANGUAGE_SWAPS_PER_PASS - 1, LANGUAGE_SWAPS_PER_PASS] {
+            let taken = used < LANGUAGE_SWAPS_PER_PASS;
+            let shelf = consolidating_a_russian_episode().await;
+            let pass = UpgradePass::new(&shelf.app);
+            let listing = shelf.app.provider.get_torrents().await.unwrap();
+            pass.listing.set(listing).unwrap();
+            pass.language_swaps.store(used, ordering);
+            let hashes = shelf.holds().await;
+            let aired = |_| async {
+                crate::tasks::AiredEpisodes {
+                    pairs: season(3),
+                    complete: true,
+                    ..Default::default()
+                }
+            };
+            let consolidated =
+                try_consolidate_show(&pass, SHOW_TMDB, &hashes, &[], &[], Duration::ZERO, &aired)
+                    .await;
+            let case = format!("consolidation, {used} used: {consolidated:?}");
+            assert_eq!(shelf.added().len(), usize::from(taken), "{case}");
+            assert_eq!(
+                pass.language_swaps.load(ordering),
+                LANGUAGE_SWAPS_PER_PASS,
+                "{case}"
+            );
+
+            let episodes = season(3);
+            let offers = vec![pack_offer(
+                "hpack",
+                "1080p.WEB-DL",
+                &in_english_pack(&episodes),
+            )];
+            let shelf = Shelf::with_slots(vec![russian_pack(&episodes, q1080_web())], offers).await;
+            let pass = UpgradePass::new(&shelf.app);
+            let listing = shelf.app.provider.get_torrents().await.unwrap();
+            pass.listing.set(listing).unwrap();
+            pass.language_swaps.store(used, ordering);
+            let hashes = shelf.holds().await;
+            upgrade_show_episodes_and_packs(&pass, SHOW_TMDB, &hashes, Duration::ZERO).await;
+            let case = format!("the wrong sound, {used} used");
+            assert_eq!(shelf.added().len(), usize::from(taken), "{case}");
+            assert_eq!(
+                pass.language_swaps.load(ordering),
+                LANGUAGE_SWAPS_PER_PASS,
+                "{case}"
+            );
+        }
+    }
+
+    /// Ruling V and rule 28 at a consolidation: a pack nobody has read is read whole before the
+    /// swap, so the singles it replaces go, the scan's dedup leaves the pack, and the next day
+    /// changes nothing.
+    #[tokio::test]
+    async fn an_unread_pack_is_consolidated_and_dedup_then_leaves_it() {
+        let episodes = season(2);
+        let copies = vec![
+            single("h1", E1, q720_web(), english()),
+            single("h2", E2, q720_web(), english()),
+        ];
+        let offers = vec![pack_offer(
+            "hpack",
+            "1080p.WEB-DL",
+            &in_english_pack(&episodes),
+        )];
+        let shelf = Shelf::with_slots(copies, offers).await;
+        shelf.airs(&episodes);
+        shelf.pass().await;
+        assert_eq!(shelf.added(), ["hpack"]);
+        shelf.scan().await;
+        let (holds, slots) = left_of(&shelf, &episodes).await;
+        assert_eq!(holds, ["hpack"]);
+        assert_eq!(slots, ["hpack", "hpack"]);
+        the_next_day_changes_nothing(&shelf, &episodes, "consolidated").await;
+    }
+
+    /// Ruling V at a consolidation: a pack whose files state no language, beside singles of the
+    /// same quality that state theirs, would be deleted again by dedup. It is rolled back and remembered, so the next day
+    /// stages nothing.
+    #[tokio::test]
+    async fn a_consolidation_dedup_would_undo_is_not_staged_again() {
+        let episodes = season(2);
+        let copies = vec![
+            single("h1", E1, q1080_web(), english()),
+            single("h2", E2, q1080_web(), english()),
+        ];
+        let unstated = || Some(reading(&["?"], &["eng"]));
+        let offers = vec![pack_offer(
+            "hpack",
+            "1080p.WEB-DL",
+            &[(E1, unstated()), (E2, unstated())],
+        )];
+        let shelf = Shelf::with_slots(copies, offers).await;
+        shelf.airs(&episodes);
+        let before = left_of(&shelf, &episodes).await;
+        for day in 1..=2 {
+            shelf.day().await;
+            assert_eq!(shelf.added(), ["hpack"], "day {day}");
+            assert_eq!(left_of(&shelf, &episodes).await, before, "day {day}");
+        }
+    }
+
+    /// Ruling AB: consolidation takes no pack for a season whose every aired episode an admin
+    /// keeps a file of, since the pack would take no slot. Nothing is searched for.
+    #[tokio::test]
+    async fn consolidation_takes_no_pack_for_a_season_whose_every_episode_is_kept() {
+        let episodes = season(2);
+        let copies = vec![
+            single("h1", E1, q720_web(), english()),
+            single("h2", E2, q720_web(), english()),
+        ];
+        let offers = vec![pack_offer(
+            "hpack",
+            "1080p.WEB-DL",
+            &in_english_pack(&episodes),
+        )];
+        let shelf = Shelf::with_slots(copies, offers).await;
+        shelf.airs(&episodes);
+        let store = &shelf.app.store;
+        for (hash, path) in [("h1", "h1/S.S01E01.mkv"), ("h2", "h2/S.S01E02.mkv")] {
+            let kept = vec![(path.to_string(), keep(&[]))];
+            store.keep_files(hash.into(), kept).await.unwrap();
+        }
+        let before = left_of(&shelf, &episodes).await;
+        shelf.day().await;
+        assert!(shelf.added().is_empty());
+        assert!(shelf.asked().is_empty());
+        assert_eq!(left_of(&shelf, &episodes).await, before);
+    }
+
+    /// Rule 34 at a consolidation: a copy of an episode an admin keeps a file of is not pruned,
+    /// though it holds no kept file itself and another copy left could take its place, since the
+    /// slot of that episode stays where it is and names it.
+    #[tokio::test]
+    async fn consolidation_prunes_no_copy_of_a_kept_episode() {
+        let episodes = season(2);
+        let both = [E1, (2, 1)];
+        let files = both
+            .iter()
+            .map(|&ep| {
+                let path = format!("hboth/S.S{:02}E{:02}.mkv", ep.0, ep.1);
+                episode_file_of(&path, &[ep], q1080_web())
+            })
+            .collect();
+        let record = crate::torrents::fixtures::added_directly(vec![the_show()], files);
+        let copies = vec![
+            single("h1b", E1, q720_web(), english()),
+            ("hboth", record, vec![english(), english()]),
+            single("h1a", E1, q720_web(), english()),
+            single("h2", E2, q720_web(), english()),
+        ];
+        let offers = vec![pack_offer(
+            "hpack",
+            "1080p.WEB-DL",
+            &in_english_pack(&episodes),
+        )];
+        let shelf = Shelf::with_slots(copies, offers).await;
+        shelf.airs(&episodes);
+        let kept = ("h1a/S.S01E01.mkv".to_string(), keep(&[]));
+        let store = &shelf.app.store;
+        store.keep_files("h1a".into(), vec![kept]).await.unwrap();
+        shelf.pass().await;
+        assert_eq!(shelf.added(), ["hpack"]);
+        let (holds, slots) = left_of(&shelf, &episodes).await;
+        assert_eq!(holds, ["h1a", "h1b", "hboth", "hpack"]);
+        assert_eq!(slots, ["h1b", "hpack"]);
+    }
+
+    /// A pack above the cap with the wrong sound throughout is searched for whole by rule 26 and,
+    /// with nothing on offer, not searched for again by the correction of packs above the cap in
+    /// the same visit. Phase (a2) searches for each of its files.
+    #[tokio::test]
+    async fn a_pack_searched_for_its_sound_is_not_searched_for_again_for_its_size() {
+        let episodes = season(3);
+        let copies = vec![russian_pack(&episodes, q2160_remux())];
+        let shelf = Shelf::with_slots(copies, Vec::new()).await;
+        shelf
+            .change_config(|config| config.allow_resolution_downgrade = true)
+            .await;
+        shelf.visit_the_show().await;
+        let asked: Vec<Wanted> = [E1, E1, E2, E3].map(episode_wanted).into();
+        assert_eq!(shelf.asked(), asked);
+    }
+
+    /// Rule 29 in the correction of packs above the cap: a pack with one file with the wrong sound,
+    /// replaced for its size, counts as one of the 20, and waits once they are used up.
+    #[tokio::test]
+    async fn a_pack_above_the_cap_with_a_russian_file_is_one_of_the_20() {
+        let ordering = std::sync::atomic::Ordering::Relaxed;
+        for used in [0, LANGUAGE_SWAPS_PER_PASS] {
+            let taken = used == 0;
+            let episodes = season(2);
+            let held = [
+                (E1, q2160_remux(), russian()),
+                (E2, q2160_remux(), english()),
+            ];
+            let offers = vec![pack_offer(
+                "hpack",
+                "1080p.WEB-DL",
+                &in_english_pack(&episodes),
+            )];
+            let shelf = Shelf::with_slots(vec![Shelf::episodes(&held)], offers).await;
+            shelf
+                .change_config(|config| config.allow_resolution_downgrade = true)
+                .await;
+            let pass = UpgradePass::new(&shelf.app);
+            let listing = shelf.app.provider.get_torrents().await.unwrap();
+            pass.listing.set(listing).unwrap();
+            pass.language_swaps.store(used, ordering);
+            let hashes = shelf.holds().await;
+            upgrade_show_episodes_and_packs(&pass, SHOW_TMDB, &hashes, Duration::ZERO).await;
+            let case = format!("{used} used");
+            assert_eq!(shelf.added().len(), usize::from(taken), "{case}");
+            let counted = if taken { 1 } else { LANGUAGE_SWAPS_PER_PASS };
+            assert_eq!(pass.language_swaps.load(ordering), counted, "{case}");
+        }
+    }
+
+    /// Planning decision 3 in the correction of packs above the cap: a pack with a file nobody has
+    /// read, whose newest reading is under a day old, is not searched for until the day is out.
+    #[tokio::test]
+    async fn a_pack_above_the_cap_half_read_waits_a_day_for_the_rest() {
+        let episodes = season(2);
+        let (hash, record, mut reads) = Shelf::episodes(&[
+            (E1, q2160_remux(), english()),
+            (E2, q2160_remux(), english()),
+        ]);
+        reads.truncate(1);
+        let offers = vec![pack_offer(
+            "hpack",
+            "1080p.WEB-DL",
+            &in_english_pack(&episodes),
+        )];
+        let shelf = Shelf::with_slots(vec![(hash, record, reads)], offers).await;
+        shelf
+            .change_config(|config| config.allow_resolution_downgrade = true)
+            .await;
+        let read_at = |at: u64| {
+            let store = shelf.app.store.clone();
+            async move {
+                let path = Shelf::old_path(E1);
+                let tracks = english().tracks;
+                let read = store.put_reading("hold".into(), path, 8_000_000_000, tracks, at);
+                read.await.unwrap();
+            }
+        };
+        read_at(now_secs() - 3600).await;
+        shelf.visit_the_show().await;
+        assert!(shelf.added().is_empty());
+        assert!(shelf.asked().is_empty());
+        read_at(now_secs() - 2 * 86_400).await;
+        shelf.visit_the_show().await;
+        assert_eq!(shelf.added(), ["hpack"]);
+    }
+
+    /// A reading the staging probe stored, under the path the provider lists, is the one the check
+    /// of a staged pack finds on the next pass: on Real-Debrid, whose paths start with `/` and
+    /// pair a link with each selected file, and on TorBox, whose paths hold the torrent's folder.
+    #[tokio::test]
+    async fn a_pack_read_on_one_pass_is_not_read_again_on_the_next() {
+        let rd = ["/S.S01E01.1080p.WEB-DL.mkv", "/S.S01E02.1080p.WEB-DL.mkv"];
+        let torbox = [
+            "S.S01.1080p.WEB-DL/S.S01E01.1080p.WEB-DL.mkv",
+            "S.S01.1080p.WEB-DL/S.S01E02.1080p.WEB-DL.mkv",
+        ];
+        for (provider, paths, links) in [("Real-Debrid", rd, true), ("TorBox", torbox, false)] {
+            let info = TorrentInfo {
+                filename: "S.S01.1080p.WEB-DL".into(),
+                links: if links {
+                    vec!["https://rd/1".into(), "https://rd/2".into()]
+                } else {
+                    Vec::new()
+                },
+                ..listed_files("tpack", "hpack", &paths)
+            };
+            let url = "https://cdn/hpack".to_string();
+            let mock = MockProvider {
+                resolved_url_by_torrent_id: [("tpack".to_string(), url.clone())].into(),
+                ..Default::default()
+            };
+            let prober = Arc::new(SoundAt {
+                sounds: [(url, english().tracks)].into(),
+                ..Default::default()
+            });
+            let store = mem_store().await;
+            let scraper = Arc::new(MockScraper::default());
+            let app = app_with_prober(scraper, Arc::new(mock), store, prober.clone());
+            let mut config = (*app.config.get()).clone();
+            config.acquisition.prefs = crate::languages::fixtures::prefs();
+            app.config.set(config);
+            let record = crate::torrents::fixtures::added_directly(vec![the_show()], Vec::new());
+            let base = record.request_for(MediaKind::Series, SHOW_TMDB).unwrap();
+            let quality = q1080_web();
+            let searched = Some((1, 1));
+            for pass in 1..=2 {
+                let eps = crate::acquire::episode_files_as_corrected(
+                    &info,
+                    &[],
+                    SHOW_TMDB,
+                    None,
+                    searched,
+                );
+                let in_slots: Vec<((u32, u32), String)> =
+                    eps.iter().map(|(s, e, p)| ((*s, *e), p.clone())).collect();
+                let placed = staged_show_files(&info, SHOW_TMDB, &quality, &[], None, searched);
+                let first = (in_slots[0].0, in_slots[0].1.as_str());
+                let none = std::collections::HashSet::new();
+                let files = pack_files_to_read(&in_slots, &placed, SHOW_TMDB, &none, first);
+                let staged = StagedCandidate {
+                    hash: "hpack",
+                    torrent_id: "tpack",
+                    fresh: &info,
+                    corrections: &[],
+                    numbering: None,
+                    searched,
+                };
+                let upgrade = UpgradePass::new(&app);
+                let checked = check_staged_pack(&upgrade, staged, &files, SHOW_TMDB, &base).await;
+                assert!(checked.is_ok(), "{provider}, pass {pass}: {checked:?}");
+                let probed = std::mem::take(&mut *prober.probed.lock().unwrap()).len();
+                let expected = if pass == 1 { 2 } else { 0 };
+                assert_eq!(probed, expected, "{provider}, pass {pass}");
+            }
+        }
+    }
+
+    /// A pass that fetches the languages of several titles stops between two of them once a move
+    /// to another debrid account waits.
+    #[tokio::test]
+    async fn a_pass_fetches_no_further_languages_once_a_move_is_waiting() {
+        let (mut films, offers) = russian_films(2);
+        for (_, record, _) in &mut films {
+            for title in &mut record.titles {
+                title.original_language = None;
+                title.spoken_languages = None;
+            }
+        }
+        let shelf = Shelf::with_slots(by_name(&films), offers).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let switching = Arc::new(std::sync::Mutex::new(None));
+        let details = {
+            let (calls, switching) = (calls.clone(), switching.clone());
+            let gate = shelf.app.run_gate.clone();
+            move |_, _| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let (gate, switching) = (gate.clone(), switching.clone());
+                async move {
+                    let switch = {
+                        let gate = gate.clone();
+                        tokio::spawn(
+                            async move { gate.switch(Duration::from_secs(60)).await.is_some() },
+                        )
+                    };
+                    *switching.lock().unwrap() = Some(switch);
+                    while !gate.switch_waiting() {
+                        tokio::task::yield_now().await;
+                    }
+                    Ok(TitleDetails {
+                        original_language: Some("en".into()),
+                        spoken_languages: vec!["en".into()],
+                        ..fi_film_details()
+                    })
+                }
+            }
+        };
+        run_upgrade_once_with(&shelf.app, details, |_| async {
+            crate::tasks::AiredEpisodes::default()
+        })
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(shelf.added().is_empty());
+        let switch = switching.lock().unwrap().take().unwrap();
+        assert!(switch.await.unwrap(), "the move goes once the pass ends");
+    }
+
+    /// A file found with the wrong sound is read again while the pass checks a release to replace
+    /// it with, and has the wanted sound now: the release is dropped and the file stays.
+    #[tokio::test]
+    async fn a_file_read_again_in_the_wanted_sound_while_the_pass_ran_is_not_replaced() {
+        let offers = |wanted| vec![offer(wanted, "hnew", "1080p.WEB-DL", english())];
+        for (shelf, path, wanted) in held_in_russian(offers).await {
+            let tracks = english().tracks;
+            let again = Meanwhile::AFileIsReadAgain("hold", path.clone(), tracks);
+            shelf.prober.meanwhile(&shelf.app.store, again);
+            shelf.pass().await;
+            assert_eq!(shelf.added(), ["hnew"], "{wanted:?}");
+            assert_eq!(shelf.holds().await, ["hold"], "{wanted:?}");
+            assert_eq!(shelf.searched(&path).await, None, "{wanted:?}");
+        }
+    }
+
+    /// Rule 31: a torrent added directly with a file DMM could not place stays when its film is
+    /// replaced, and the next pass stages nothing for it. So does one whose other film nothing else
+    /// holds, and that film keeps its slot.
+    #[tokio::test]
+    async fn a_mirrored_torrent_with_an_unplaced_file_loses_the_slot_and_stays() {
+        let old = film_file_of(OLD_FILM, SET_FILM, q1080_remux());
+        let unplaced = crate::torrents::fixtures::unplaced("Home.Video.mkv", 8_000_000_000);
+        let other = film_file_of("N.2021.mkv", OTHER_FILM, q1080_remux());
+        let episode = episode_file_of(&Shelf::old_path(E1), &[E1], q1080_remux());
+        for (beside, titles) in [
+            (unplaced, vec![the_film(SET_FILM)]),
+            (other, vec![the_film(SET_FILM), the_film(OTHER_FILM)]),
+            (episode, vec![the_film(SET_FILM), the_show()]),
+        ] {
+            let case = beside.path.clone();
+            let slots = crate::languages::slots_of(&beside.placement);
+            let record =
+                crate::torrents::fixtures::added_directly(titles, vec![old.clone(), beside]);
+            let new = offer(FILM_WANTED, "hnew", "720p.WEB-DL", english());
+            let copies = vec![("hold", record, vec![russian(), english()])];
+            let shelf = Shelf::with_slots(copies, vec![new]).await;
+            for day in 1..=3 {
+                shelf.day().await;
+                assert_eq!(shelf.added(), ["hnew"], "{case}, day {day}");
+                assert_eq!(shelf.holds().await, ["hnew", "hold"], "{case}, day {day}");
+                assert_eq!(shelf.serves(movie_slot(SET_FILM)).await, "hnew", "{case}");
+                for slot in &slots {
+                    assert_eq!(shelf.serves(slot.clone()).await, "hold", "{case}");
+                }
+            }
+        }
+    }
+
+    /// One file carries two episodes in Russian. A release of the first leaves the torrent, which
+    /// serves the second; one of the second lets it go.
+    #[tokio::test]
+    async fn a_file_with_two_episodes_goes_only_when_both_are_replaced() {
+        for slots in [true, false] {
+            let path = "S.S01E01E02.old.mkv";
+            let file = episode_file_of(path, &[E1, E2], q1080_remux());
+            let record = crate::torrents::fixtures::added_directly(vec![the_show()], vec![file]);
+            let copies = vec![("hold", record, vec![russian()])];
+            let offers = vec![
+                offer(episode_wanted(E1), "hnew1", "720p.WEB-DL", english()),
+                offer(episode_wanted(E2), "hnew2", "720p.WEB-DL", english()),
+            ];
+            let shelf = if slots {
+                Shelf::with_slots(copies, offers).await
+            } else {
+                Shelf::new(copies, offers).await
+            };
+            // The release of the second episode is not to be had on the first day.
+            let hash = "hnew2".to_string();
+            let store = &shelf.app.store;
+            store
+                .blacklist_add(
+                    MediaKind::Series,
+                    SHOW_TMDB,
+                    hash.clone(),
+                    "BadAudio",
+                    now_secs(),
+                )
+                .await
+                .unwrap();
+            shelf.day().await;
+            assert_eq!(shelf.holds().await, ["hnew1", "hold"], "{slots}");
+            assert_eq!(shelf.serves(slot_of(E1)).await, "hnew1", "{slots}");
+            let second = if slots { "hold" } else { "nothing" };
+            assert_eq!(shelf.serves(slot_of(E2)).await, second, "{slots}");
+            assert!(
+                shelf.searched(path).await.is_some(),
+                "the second found none"
+            );
+
+            shelf.searched_ago(path, 8 * DAY).await;
+            store
+                .blacklist_remove(MediaKind::Series, SHOW_TMDB, hash)
+                .await
+                .unwrap();
+            for day in 1..=2 {
+                shelf.day().await;
+                assert_eq!(shelf.added(), ["hnew1", "hnew2"], "{slots}, day {day}");
+                assert_eq!(shelf.holds().await, ["hnew1", "hnew2"], "{slots}, {day}");
+                assert_eq!(shelf.serves(slot_of(E2)).await, "hnew2", "{slots}, {day}");
+            }
+        }
+    }
+
+    /// Nor is a search noted for such a file while the search for one of its episodes gave no
+    /// answer: a week's wait would hold that episode too.
+    #[tokio::test]
+    async fn a_file_with_two_episodes_is_not_searched_out_while_one_search_was_deferred() {
+        let path = "S.S01E01E02.old.mkv";
+        let file = episode_file_of(path, &[E1, E2], q1080_remux());
+        let record = crate::torrents::fixtures::added_directly(vec![the_show()], vec![file]);
+        let new = Offer {
+            tracks: None,
+            ..offer(episode_wanted(E2), "hnew2", "720p.WEB-DL", english())
+        };
+        let shelf = Shelf::with_slots(vec![("hold", record, vec![russian()])], vec![new]).await;
+        shelf.day().await;
+        // Rule 26's search for a pack of both, as one for the first, then one for each.
+        let both = [episode_wanted(E1), episode_wanted(E1), episode_wanted(E2)];
+        assert_eq!(shelf.asked(), both);
+        assert_eq!(shelf.searched(path).await, None);
+        shelf.day().await;
+        assert_eq!(shelf.asked(), both);
+    }
+
+    /// The pass fetches the languages of a title that has none before it judges its files, so a
+    /// copy in Russian is replaced in that pass. TMDB refusing them leaves the title's files as
+    /// they are: what they hold says nothing, and only an ordinary upgrade replaces one.
+    #[tokio::test]
+    async fn a_title_with_no_languages_is_judged_once_they_are_fetched() {
+        for (read, named) in [
+            (russian(), true),
+            (russian(), false),
+            (reading(&["eng"], &[]), false),
+        ] {
+            let case = format!("{:?}, {named}", read.tracks);
+            let file = film_file_of(OLD_FILM, SET_FILM, q1080_web());
+            let title = crate::torrents::fixtures::film(SET_FILM, "M", "2020");
+            let record = crate::torrents::fixtures::added_directly(vec![title], vec![file]);
+            let new = offer(FILM_WANTED, "hnew", "1080p.WEB-DL", english());
+            let copies = vec![("hold", record, vec![read])];
+            let shelf = Shelf::with_slots(copies, vec![new]).await;
+            let calls = Arc::new(AtomicUsize::new(0));
+            let details = canned_details(calls.clone(), || {
+                if !named {
+                    return Err(http_status_error(404));
+                }
+                Ok(TitleDetails {
+                    original_language: Some("en".into()),
+                    spoken_languages: vec!["en".into()],
+                    ..fi_film_details()
+                })
+            });
+            run_upgrade_once_with(&shelf.app, details, |_| async {
+                crate::tasks::AiredEpisodes::default()
+            })
+            .await;
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{case}");
+            assert_eq!(shelf.added().len(), usize::from(named), "{case}");
+            let expected = if named { "hnew" } else { "hold" };
+            assert_eq!(shelf.holds().await, [expected], "{case}");
+        }
+    }
+
+    /// An unchecked mark is lifted when the file's stored tracks pass: the copy is then as good as
+    /// a release like it, and no longer replaced by one.
+    #[tokio::test]
+    async fn a_file_that_was_read_and_passed_is_not_replaced_as_unchecked() {
+        let quality = QualitySummary {
+            score: 100_000_000,
+            ..unverified(q1080_web())
+        };
+        let new = || offer(FILM_WANTED, "hnew", "1080p.WEB-DL", english());
+        let unverified_low = unverified(q1080_web());
+        let shelf = Shelf::film(unverified_low, english(), vec![new()]).await;
+        shelf.pass().await;
+        assert!(shelf.added().is_empty());
+        let shelf = Shelf::film(quality, reading(&["eng"], &[]), vec![new()]).await;
+        shelf.pass().await;
+        assert!(shelf.added().is_empty(), "a lower score");
     }
 
     /// Rule 31: a second file of the film, beside the film's copy, is no file DMM could not place,
@@ -12362,15 +18737,16 @@ mod tests {
 
     #[test]
     fn upgrade_batch_puts_titles_needing_attention_first_and_never_starves_the_rest() {
-        // (last_checked, needs_attention, title)
+        use Attention::{None as Rest, Unchecked, WrongSound};
+        // (last_checked, attention, title)
         let queue = || {
             vec![
-                (5, true, "a1"),
-                (1, false, "r1"),
-                (7, true, "a3"),
-                (2, false, "r2"),
-                (6, true, "a2"),
-                (3, false, "r3"),
+                (5, Unchecked, "a1"),
+                (1, Rest, "r1"),
+                (7, Unchecked, "a3"),
+                (2, Rest, "r2"),
+                (6, Unchecked, "a2"),
+                (3, Rest, "r3"),
             ]
         };
         // No budget: every title, attention first, each group least recently checked first.
@@ -12394,15 +18770,68 @@ mod tests {
         assert_eq!(upgrade_batch(queue(), Some(1)), vec!["r1"]);
         // When every other title has had its turn, attention titles fill the remaining budget.
         let few = vec![
-            (9, false, "r1"),
-            (5, true, "a1"),
-            (6, true, "a2"),
-            (7, true, "a3"),
+            (9, Rest, "r1"),
+            (5, Unchecked, "a1"),
+            (6, Unchecked, "a2"),
+            (7, Unchecked, "a3"),
         ];
         assert_eq!(upgrade_batch(few, Some(3)), vec!["a1", "a2", "a3"]);
         // Equal cursors keep the queue's own order.
-        let tied = vec![(0, false, "x"), (0, false, "y"), (0, true, "z")];
+        let tied = vec![(0, Rest, "x"), (0, Rest, "y"), (0, Unchecked, "z")];
         assert_eq!(upgrade_batch(tied, None), vec!["z", "x", "y"]);
+        // Titles with the wrong sound go before the other attention titles, and take the reserved
+        // half first, however recently they were checked.
+        let wrong = || {
+            let mut queue = queue();
+            queue.extend([(9, WrongSound, "w2"), (8, WrongSound, "w1")]);
+            queue
+        };
+        assert_eq!(
+            upgrade_batch(wrong(), None),
+            vec!["w1", "w2", "a1", "a2", "a3", "r1", "r2", "r3"]
+        );
+        assert_eq!(
+            upgrade_batch(wrong(), Some(6)),
+            vec!["w1", "w2", "a1", "r1", "r2", "r3"]
+        );
+        assert_eq!(
+            upgrade_batch(wrong(), Some(3)),
+            vec!["w1", "r1", "r2"],
+            "the others keep their half"
+        );
+    }
+
+    #[test]
+    fn only_a_file_unchecked_for_its_languages_keeps_its_source_tier() {
+        use crate::languages::Why;
+        let web = &release::parse(&web_1080_candidate());
+        let bluray = |unverified: bool| QualitySummary {
+            cached: true,
+            source_tier: web.source.tier_score() + 1,
+            resolution: 1080,
+            score: 10,
+            unverified,
+        };
+        for why in [Why::Subtitles, Why::AssumedSound] {
+            assert!(!keeps_the_tier(
+                web,
+                &bluray(true),
+                Standing::Unchecked(why)
+            ));
+            assert!(keeps_the_tier(
+                web,
+                &bluray(false),
+                Standing::Unchecked(why)
+            ));
+        }
+        for standing in [
+            Standing::Unchecked(Why::Tracks),
+            Standing::Unchecked(Why::LanguageUnknown),
+            Standing::Unjudged,
+            Standing::Due,
+        ] {
+            assert!(keeps_the_tier(web, &bluray(true), standing), "{standing:?}");
+        }
     }
 
     #[test]
@@ -12481,6 +18910,7 @@ mod tests {
             &["a720web".into(), "b1080".into()],
         )
         .await
+        .map(|(best, _)| best)
         .expect("a baseline exists");
         assert_eq!((best.resolution, best.source_tier), (1080, 0));
         let prefs = &app.config.get().acquisition.prefs;
@@ -12514,6 +18944,7 @@ mod tests {
             &["b1080".into(), "cremux".into()],
         )
         .await
+        .map(|(best, _)| best)
         .expect("a baseline exists");
         assert_eq!(best.resolution, 1080);
     }
@@ -12556,6 +18987,7 @@ mod tests {
             &["aweb".into(), "zremux".into()],
         )
         .await
+        .map(|(best, _)| best)
         .expect("both qualities known");
         assert_eq!(
             best.source_tier, 8_000,
@@ -12585,6 +19017,7 @@ mod tests {
             ],
         )
         .await
+        .map(|(best, _)| best)
         .expect("a baseline exists");
         assert_eq!(
             best.source_tier, 8_000,
@@ -12599,6 +19032,7 @@ mod tests {
             &["bunknown".into()],
         )
         .await
+        .map(|(best, _)| best)
         .expect("unknown baseline");
         assert!(release::is_unknown_quality(&best, 1080));
         assert_eq!(
@@ -13954,7 +20388,8 @@ mod tests {
         ];
         // No record at hand: each copy's own quality stands for its episodes.
         let no_records = std::collections::HashMap::new();
-        let q = season_owned_quality(&owned, &no_records, SHOW_TMDB, 1);
+        let no_decisions = crate::selection::DecidedTables::default();
+        let q = season_owned_quality(&owned, &no_records, &no_decisions, SHOW_TMDB, 1);
         assert_eq!(
             q.len(),
             10,
@@ -13984,7 +20419,7 @@ mod tests {
         let mut owned2 = owned;
         owned2.retain(|(h, _)| h != "hp");
         owned2.push(("hx".to_string(), rec(vec![(1, 11)], None)));
-        let q2 = season_owned_quality(&owned2, &no_records, SHOW_TMDB, 1);
+        let q2 = season_owned_quality(&owned2, &no_records, &no_decisions, SHOW_TMDB, 1);
         assert_eq!(
             q2.len(),
             3,
@@ -15192,8 +21627,8 @@ mod tests {
         // If a `put_selection` repoint fails partway, the prune MUST be deferred — a scattered episode
         // whose slot still points at the about-to-be-deleted hash must never be orphaned. Nothing may
         // be deleted on the provider: the pack's own records have committed, so the staged pack is
-        // left for the duplicate-dedup pass. The store lets the staging intent's and the pack's record
-        // commits through and fails from the first repoint on.
+        // left for the duplicate-dedup pass. The store lets the commits of the staging intent, the
+        // probe's reading and the pack's record through and fails from the first repoint on.
         let (store, switch) = fail_after_arm_store();
         seed_two_scattered_episodes(&store).await;
         let per_commit = syncs_per_commit(&store, &switch).await;
@@ -15216,9 +21651,10 @@ mod tests {
         });
         let app = app_with(scraper, provider, store.clone());
 
-        // Arm AFTER seeding: the staging intent (opened, then given the torrent id) and the pack's
-        // record (written, then the intent closed) commit; the selection repoint fails.
-        switch.arm_after(4, per_commit);
+        // Arm AFTER seeding: the staging intent (opened, then given the torrent id), the probe's
+        // reading and the pack's record (written, then the intent closed) commit; the selection
+        // repoint fails.
+        switch.arm_after(5, per_commit);
         let res = consolidate_show_seasons(
             &UpgradePass::new(&app),
             SHOW_TMDB,
@@ -15301,9 +21737,10 @@ mod tests {
             provider,
             store.clone(),
         );
-        // The staging intent commits (opened, then given the torrent id); the record write fails.
+        // The staging intent (opened, then given the torrent id) and the probe's reading commit; the
+        // record write fails.
         let per_commit = syncs_per_commit(&store, &switch).await;
-        switch.arm_after(2, per_commit);
+        switch.arm_after(3, per_commit);
         let res = consolidate_show_seasons(
             &UpgradePass::new(&app),
             SHOW_TMDB,
@@ -15358,9 +21795,10 @@ mod tests {
             provider,
             store.clone(),
         );
-        // The staging intent commits (opened, then given the torrent id); the record write fails.
+        // The staging intent (opened, then given the torrent id) and the probe's reading commit; the
+        // record write fails.
         let per_commit = syncs_per_commit(&store, &switch).await;
-        switch.arm_after(2, per_commit);
+        switch.arm_after(3, per_commit);
         let res = try_upgrade_movie(
             &UpgradePass::new(&app),
             27205,
@@ -15382,9 +21820,10 @@ mod tests {
         // torrent is deleted, and the old singleton keeps its record and slot.
         let (store, switch) = fail_after_arm_store();
         let h = show_harness_singleton_720_ep_in(store.clone(), false).await;
-        // The staging intent commits (opened, then given the torrent id); the record write fails.
+        // The staging intent (opened, then given the torrent id) and the probe's reading commit; the
+        // record write fails.
         let per_commit = syncs_per_commit(&store, &switch).await;
-        switch.arm_after(2, per_commit);
+        switch.arm_after(3, per_commit);
         let res = stage_episode_candidate(
             &UpgradePass::new(&h.app),
             h.tmdb,
@@ -15500,9 +21939,10 @@ mod tests {
             h.pack_hash.clone(),
             store.get_owned(h.pack_hash.clone()).await.unwrap(),
         )];
-        // The staging intent commits (opened, then given the torrent id); the record write fails.
+        // The staging intent (opened, then given the torrent id) and the readings of the pack's two
+        // files commit; the record write fails.
         let per_commit = syncs_per_commit(&store, &switch).await;
-        switch.arm_after(2, per_commit);
+        switch.arm_after(4, per_commit);
         let deferred = correct_over_ceiling_packs(
             &UpgradePass::new(&h.app),
             h.tmdb,
@@ -16179,6 +22619,27 @@ mod tests {
         });
         let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
         let added = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let new_pack = TorrentInfo {
+            id: "tpack1080".into(),
+            hash: new_pack_hash.clone(),
+            status: "downloaded".into(),
+            files: vec![
+                TorrentFile {
+                    id: 0,
+                    path: "S.S01E01.1080p.BluRay.mkv".into(),
+                    bytes: 2_000_000_000,
+                    selected: 1,
+                },
+                TorrentFile {
+                    id: 1,
+                    path: "S.S01E02.1080p.BluRay.mkv".into(),
+                    bytes: 2_000_000_000,
+                    selected: 1,
+                },
+            ],
+            links: vec!["https://cdn/np1".into(), "https://cdn/np2".into()],
+            ..Default::default()
+        };
         let mut torrents = vec![Torrent {
             id: "tpack2160".into(),
             hash: pack_hash.clone(),
@@ -16199,27 +22660,7 @@ mod tests {
                 id: "tpack1080".into(),
                 uri: String::new(),
             }),
-            torrent_info: Some(TorrentInfo {
-                id: "tpack1080".into(),
-                hash: new_pack_hash.clone(),
-                status: "downloaded".into(),
-                files: vec![
-                    TorrentFile {
-                        id: 0,
-                        path: "S.S01E01.1080p.BluRay.mkv".into(),
-                        bytes: 2_000_000_000,
-                        selected: 1,
-                    },
-                    TorrentFile {
-                        id: 1,
-                        path: "S.S01E02.1080p.BluRay.mkv".into(),
-                        bytes: 2_000_000_000,
-                        selected: 1,
-                    },
-                ],
-                links: vec!["https://cdn/np1".into(), "https://cdn/np2".into()],
-                ..Default::default()
-            }),
+            torrent_info: Some(new_pack),
             resolved_url: Some("https://cdn/np1".into()),
             deleted: deleted.clone(),
             added: added.clone(),
@@ -16577,6 +23018,13 @@ mod tests {
                 selected: 1,
             })
             .collect();
+        let new_pack = TorrentInfo {
+            id: "tpack1080".into(),
+            hash: "hpack1080".into(),
+            status: "downloaded".into(),
+            files,
+            ..Default::default()
+        };
         let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
             torrents: vec![
@@ -16597,13 +23045,7 @@ mod tests {
                 id: "tpack1080".into(),
                 uri: String::new(),
             }),
-            torrent_info: Some(TorrentInfo {
-                id: "tpack1080".into(),
-                hash: "hpack1080".into(),
-                status: "downloaded".into(),
-                files,
-                ..Default::default()
-            }),
+            torrent_info: Some(new_pack),
             resolved_url: Some("https://cdn/np".into()),
             deleted: deleted.clone(),
             ..Default::default()
@@ -18681,9 +25123,11 @@ mod tests {
                 replaced: vec!["x".into()],
                 config: app.config.get(),
             })
-            .resolve(&app, &[])
+            .resolve(&app, &[], &staged_movie_swap())
             .await
+            .unwrap()
             .into_iter()
+            .flatten()
             .map(|p| p.hash)
             .collect::<Vec<_>>(),
             vec!["x".to_string()],
@@ -20538,27 +26982,28 @@ mod tests {
             }
             let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
             let added = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let new_pack = TorrentInfo {
+                id: "tpack1080".into(),
+                hash: "hpack1080".into(),
+                status: "downloaded".into(),
+                files: (0..2u32)
+                    .map(|i| TorrentFile {
+                        id: i,
+                        path: format!("T.S01E{:02}.1080p.BluRay.mkv", i + 1),
+                        bytes: 2_000_000_000,
+                        selected: 1,
+                    })
+                    .collect(),
+                links: vec!["https://cdn/np1".into(), "https://cdn/np2".into()],
+                ..Default::default()
+            };
             let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
                 torrents: vec![listed_torrent("tbeside", "hbeside")],
                 add_magnet: Some(AddMagnetResponse {
                     id: "tpack1080".into(),
                     uri: String::new(),
                 }),
-                torrent_info: Some(TorrentInfo {
-                    id: "tpack1080".into(),
-                    hash: "hpack1080".into(),
-                    status: "downloaded".into(),
-                    files: (0..2u32)
-                        .map(|i| TorrentFile {
-                            id: i,
-                            path: format!("T.S01E{:02}.1080p.BluRay.mkv", i + 1),
-                            bytes: 2_000_000_000,
-                            selected: 1,
-                        })
-                        .collect(),
-                    links: vec!["https://cdn/np1".into(), "https://cdn/np2".into()],
-                    ..Default::default()
-                }),
+                torrent_info: Some(new_pack),
                 resolved_url: Some("https://cdn/np1".into()),
                 deleted: deleted.clone(),
                 added: added.clone(),
@@ -21846,11 +28291,20 @@ mod tests {
         // already-pruned P1 as coverage and delete P2 too, losing E3/E4.
         let store = mem_store().await;
         for (h, e) in [("p1", 1u32), ("p2", 2)] {
-            let rec = TitleCopy {
-                provides: PACK_E1_E4.to_vec(),
-                ..ep_record(1, 1, q_sd_web_unverified())
-            };
-            store.put_owned(h.into(), rec).await.unwrap();
+            let files = PACK_E1_E4
+                .map(|(season, episode)| {
+                    on_episode(
+                        &format!("{h}/S.s01e{episode:02}.avi"),
+                        SHOW_TMDB,
+                        (season, episode),
+                        Some(q_sd_web_unverified()),
+                    )
+                })
+                .to_vec();
+            store
+                .put_torrent(h.into(), show_torrent(Origin::Fetched, files))
+                .await
+                .unwrap();
             store
                 .put_selection(
                     crate::store::episode_slot(SHOW_TMDB, 1, e),
@@ -22461,7 +28915,7 @@ mod tests {
                 .flat_map(|e| [(e, single_raw(e)), (e, pack_raw(e))])
                 .collect(),
             PackOpts {
-                infos: vec![pack_info],
+                infos: vec![pack_info.clone()],
                 live_listing: true,
                 ..Default::default()
             },
@@ -27213,6 +33667,7 @@ mod tests {
         let italian: Arc<dyn crate::acquire::Prober> = Arc::new(CannedProber(Ok(vec![Track {
             kind: TrackKind::Audio,
             language: Some("ita".into()),
+            assumed: false,
         }])));
         let app = app_with_prober(
             Arc::new(MockScraper {
@@ -27487,7 +33942,7 @@ mod tests {
         // No copy counts as a stopgap: the copy above the cap is neither replaced nor let go.
         assert_eq!(kept, (vec![], vec![], true));
         assert_eq!(
-            logs.matches("the turned-away releases or the picks could not be read")
+            logs.matches("what an admin decided could not be read")
                 .count(),
             1,
             "{logs}"
@@ -27499,7 +33954,7 @@ mod tests {
         .await;
         assert!(matches!(skip, Err(UpgradeSkip::Deferred(_))), "{skip:?}");
         assert!(
-            logs.contains("the turned-away releases or the picks could not be read"),
+            logs.contains("what an admin decided could not be read"),
             "{logs}"
         );
     }
@@ -27967,7 +34422,8 @@ mod tests {
             pick_request(&self.store, self.picked, crate::picking::PickState::Waiting).await;
             Ok(vec![Track {
                 kind: TrackKind::Audio,
-                language: None,
+                language: Some("eng".into()),
+                assumed: false,
             }])
         }
     }
@@ -28132,9 +34588,17 @@ mod tests {
             &mut std::collections::HashSet::new(),
         )
         .await;
+        let staged = res.unwrap();
         assert_eq!(
-            res.unwrap(),
-            ("hep".to_string(), "tep".to_string(), FILE.to_string())
+            (staged.hash.as_str(), staged.torrent_id.as_str()),
+            ("hep", "tep")
+        );
+        assert_eq!(
+            staged.slot_files,
+            [(
+                crate::store::episode_slot(SHOW_TMDB, 3, 9),
+                FILE.to_string()
+            )]
         );
         assert_eq!(
             validator.0.lock().unwrap().clone(),

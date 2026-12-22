@@ -38,7 +38,8 @@ A record that cannot be read stops the start and nothing is written over it: `lo
 Either failure is an `AppError::SettingsRecord` whose text `main` prints as it is and then exits 1: "The settings record in the database cannot be read (cause). It has been left as it is; restore the database from a copy, or start the build that wrote the record."
 The cause is the store's own (such as "ui_settings row settings does not decode") or "it does not decode as settings at line L, column C", and never the row's contents (`a_record_that_cannot_be_read_is_reported_as_such`).
 `save` writes the record with `Store::set_ui_setting`.
-`encode` gives the record's stored form, its JSON text, and is the one place it is built: `save`, `Store::begin_account_move` and `Store::begin_server_move` all store what it gives.
+`save_with_new_languages` writes a record that names another sound or subtitle language than the running configuration, together with the time of the change (`Store::save_settings_with_new_languages`, `store.md`).
+`encode` gives the record's stored form, its JSON text, and is the one place it is built: both saves, `Store::begin_account_move` and `Store::begin_server_move` all store what it gives.
 When the seed cannot be written, `load_or_seed` stops the start with "The settings could not be written to the database (cause). Nothing was stored, so the next start reads them from the environment again; check that the database file can be written and that its disk has space." (`a_seed_that_cannot_be_written_is_reported_as_such`).
 An environment the seed refuses is the seed's `AppError::Config`, which `main` prints as a `Configuration error`.
 

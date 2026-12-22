@@ -31,6 +31,8 @@ pub mod jellyfin_client;
 pub mod jellyfin_move;
 pub mod jellyfin_sync;
 pub mod keeping;
+pub mod language_check;
+pub mod languages;
 pub mod numbering;
 pub mod picking;
 pub mod placing;

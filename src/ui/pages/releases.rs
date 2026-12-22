@@ -881,12 +881,14 @@ fn audio_words(codes: &[String]) -> Option<String> {
     (!names.is_empty()).then(|| format!("Audio: {}", in_a_sentence(&names)))
 }
 
-/// The English name of a language code `release::parse` reads from a release's name.
-fn language_name(code: &str) -> Option<&'static str> {
+/// The English name of a language code `release::parse` reads from a release's name, or that
+/// `probe::to_iso639_2` makes of a track's code, which a copy's page names. A language with two
+/// three-letter codes, one for libraries and one for terminology, has its name under both.
+pub(super) fn language_name(code: &str) -> Option<&'static str> {
     Some(match code {
         "eng" => "English",
-        "fre" => "French",
-        "ger" => "German",
+        "fre" | "fra" => "French",
+        "ger" | "deu" => "German",
         "spa" => "Spanish",
         "ita" => "Italian",
         "rus" => "Russian",
@@ -896,24 +898,72 @@ fn language_name(code: &str) -> Option<&'static str> {
         "por" => "Portuguese",
         "pol" => "Polish",
         "ukr" => "Ukrainian",
-        "dut" => "Dutch",
-        "cze" => "Czech",
+        "dut" | "nld" => "Dutch",
+        "cze" | "ces" => "Czech",
+        "slo" | "slk" => "Slovak",
+        "slv" => "Slovenian",
+        "hrv" => "Croatian",
+        "srp" => "Serbian",
+        "bos" => "Bosnian",
+        "hbs" => "Serbo-Croatian",
+        "mac" | "mkd" => "Macedonian",
+        "bul" => "Bulgarian",
+        "rum" | "ron" => "Romanian",
         "hun" => "Hungarian",
         "fin" => "Finnish",
+        "est" => "Estonian",
+        "lav" => "Latvian",
+        "lit" => "Lithuanian",
         "swe" => "Swedish",
         "dan" => "Danish",
         "nor" => "Norwegian",
+        "nob" => "Norwegian Bokmål",
+        "nno" => "Norwegian Nynorsk",
+        "ice" | "isl" => "Icelandic",
+        "gle" => "Irish",
+        "wel" | "cym" => "Welsh",
+        "cat" => "Catalan",
+        "baq" | "eus" => "Basque",
+        "glg" => "Galician",
+        "alb" | "sqi" => "Albanian",
+        "gre" | "ell" => "Greek",
         "tur" => "Turkish",
-        "gre" => "Greek",
+        "arm" | "hye" => "Armenian",
+        "geo" | "kat" => "Georgian",
+        "aze" => "Azerbaijani",
+        "kaz" => "Kazakh",
+        "uzb" => "Uzbek",
         "heb" => "Hebrew",
         "ara" => "Arabic",
-        "chi" => "Chinese",
-        "tha" => "Thai",
-        "vie" => "Vietnamese",
+        "per" | "fas" => "Persian",
+        "kur" => "Kurdish",
+        "urd" => "Urdu",
+        "ben" => "Bengali",
+        "pan" => "Punjabi",
+        "guj" => "Gujarati",
+        "mar" => "Marathi",
+        "nep" => "Nepali",
+        "sin" => "Sinhala",
         "tam" => "Tamil",
         "tel" => "Telugu",
         "mal" => "Malayalam",
         "kan" => "Kannada",
+        "chi" | "zho" => "Chinese",
+        "yue" => "Cantonese",
+        "cmn" => "Mandarin",
+        "mon" => "Mongolian",
+        "tha" => "Thai",
+        "lao" => "Lao",
+        "khm" => "Khmer",
+        "bur" | "mya" => "Burmese",
+        "vie" => "Vietnamese",
+        "ind" => "Indonesian",
+        "may" | "msa" => "Malay",
+        "fil" => "Filipino",
+        "tgl" => "Tagalog",
+        "swa" => "Swahili",
+        "afr" => "Afrikaans",
+        "lat" => "Latin",
         _ => return None,
     })
 }
@@ -1318,8 +1368,8 @@ pub(super) async fn pick(ctx: &Ctx, title: (MediaType, u64), form: &Form) -> Res
 
 /// `POST /ui/title/{m|s}/{id}/never` (rule 27, decision 10): turn the release `hash` away for
 /// everything it holds, as "Turned away", listed under this title and each title its record holds,
-/// with the name the form sends, and lead back to the title. Nothing is fetched or removed here:
-/// the jobs that read the table do the rest.
+/// with the name the form sends, and lead back to the title. It ends every decision to keep a file
+/// of the release. Nothing is fetched or removed here: the jobs that read the table do the rest.
 pub(super) async fn never(ctx: &Ctx, title: (MediaType, u64), form: &Form) -> Response<Body> {
     if let Some(refused) = refuse_member(ctx) {
         return refused;
@@ -1361,7 +1411,14 @@ pub(super) async fn never(ctx: &Ctx, title: (MediaType, u64), form: &Form) -> Re
         by_name: ctx.user.name.clone(),
         at: ctx.now,
     };
-    match ctx.app.store.turn_away(vec![row]).await {
+    // The newer decision of an admin wins: turning the release away ends every decision to keep a
+    // file of it, in the same transaction (rule 37 of the unread-files design, ruling AF), so no
+    // kept file holds a slot on a release an admin has refused.
+    let saved = ctx
+        .app
+        .store
+        .turn_away_and_stop_keeping(vec![row], hash.clone());
+    match saved.await {
         Ok(()) => {
             info!(
                 "{} turned the release {} away from the page of {:?} {}",

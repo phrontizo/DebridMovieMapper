@@ -9,9 +9,12 @@
 //! no slot at all, so the VFS listed it once per copy. The scan loop runs
 //! [`repoint_to_better_copies`] after dedup, so every such episode gets a slot and every slot ends
 //! up serving the best present copy, judged by the file it would serve (a mixed-quality pack is not
-//! ranked by its best file). The copies are read from the torrents' records, file by file, so a
+//! ranked by its best file). Before quality it asks what the languages of the two files count as
+//! ([`crate::languages::takes_slot`]), and a film without a slot gets one when the copy the VFS
+//! would show has the wrong sound. The copies are read from the torrents' records, file by file, so a
 //! movie slot moves onto a film's copy inside a set of several films, and off one, like any other.
 
+use crate::languages::{Judged, Standing};
 use crate::rd_client::TorrentInfo;
 use crate::read_activity::ReadActivity;
 use crate::short_hash;
@@ -33,15 +36,19 @@ pub struct RepointRules {
     pub allow_resolution_downgrade: bool,
 }
 
-/// What an admin decided that the repoint and dedup read (rules 18, 25 and 29 of the releases
-/// design): the releases turned away, the live pick marks by slot (a mark is live while its slot
-/// names its hash, `Store::try_live_slot_picks`), and the lowercased hashes of the picks still
-/// open, requested and not yet swapped in or failed ([`DecidedTables::read`]).
+/// What comes before quality wherever copies are compared. What an admin decided (rules 18, 25 and
+/// 29 of the releases design): the releases turned away, the live pick marks by slot (a mark is
+/// live while its slot names its hash, `Store::try_live_slot_picks`), and the lowercased hashes of
+/// the picks still open, requested and not yet swapped in or failed. And what the sound and
+/// subtitles of each file count as, with the files an admin keeps (`judged`, rules 16 to 23 and 34
+/// of the unread-files design). [`DecidedTables::read`] reads it all.
 #[derive(Clone, Copy)]
 pub(crate) struct Decided<'a> {
     pub turned_away: &'a crate::turned_away::TurnedAway,
     pub picks: &'a HashMap<String, crate::picking::SlotPick>,
+    pub void_picks: &'a HashSet<String>,
     pub open_picks: &'a HashSet<String>,
+    pub judged: &'a Judged,
 }
 
 impl Decided<'_> {
@@ -66,6 +73,12 @@ impl Decided<'_> {
             .is_some_and(|mark| mark.hash.eq_ignore_ascii_case(hash))
     }
 
+    /// Whether a live mark on `slot` is known, which a move off the copy `hash` may write over: one
+    /// that names it, or one that holds nothing because the file has the wrong sound.
+    fn may_write_over_the_pick(&self, slot: &str, hash: &str) -> bool {
+        self.picked(slot, hash) || self.void_picks.contains(slot)
+    }
+
     /// Whether the copy `hash` belongs to a pick still open.
     pub(crate) fn open(&self, hash: &str) -> bool {
         self.open_picks.contains(&hash.to_ascii_lowercase())
@@ -77,17 +90,31 @@ impl Decided<'_> {
 pub(crate) struct DecidedTables {
     pub turned_away: crate::turned_away::TurnedAway,
     pub picks: HashMap<String, crate::picking::SlotPick>,
+    /// The slots whose live mark is not in `picks`, because the picked file has the wrong sound.
+    pub void_picks: HashSet<String>,
     pub open_picks: HashSet<String>,
+    pub judged: Judged,
+    /// The day after a language setting changed is still running, in which no slot moves and no
+    /// copy is removed (rule 14 of the unread-files design).
+    pub settling: bool,
+    /// When a language setting last changed ([`Store::languages_changed_at`]).
+    pub languages_changed_at: Option<u64>,
 }
 
 impl DecidedTables {
-    /// Read the turned-away releases, the live pick marks and the pick requests. A pick is open
+    /// Read the turned-away releases, the live pick marks and the pick requests, and judge the
+    /// files of `records`, the torrent records as just read, under `prefs` at `now`. A pick is open
     /// while its request has not failed: its copy, once in the library, is left alone until the
     /// pick job swaps it in (decision 20 of the releases plan). Any read that fails as a whole
-    /// fails the call, and the caller then moves and removes nothing (decision 11).
-    pub(crate) async fn read(store: &Store) -> Result<Self, crate::error::AppError> {
-        let turned_away = store.try_turned_away().await?;
-        let picks = store.try_live_slot_picks().await?;
+    /// fails the call, and the caller then moves and removes nothing (decision 11). That holds for
+    /// the stored readings too: without its reading a copy DMM fetched would count as one that
+    /// passed (rule 11 of the unread-files design).
+    pub(crate) async fn read(
+        store: &Store,
+        records: &[(String, TorrentRecord)],
+        prefs: &crate::config::QualityPrefs,
+        now: u64,
+    ) -> Result<Self, crate::error::AppError> {
         let open_picks = store
             .try_pick_requests()
             .await?
@@ -96,9 +123,46 @@ impl DecidedTables {
             .map(|req| req.hash.to_ascii_lowercase())
             .collect();
         Ok(DecidedTables {
+            open_picks,
+            ..Self::read_all_but_open_picks(store, records, prefs, now).await?
+        })
+    }
+
+    /// [`Self::read`] without the picks still open, for a caller that asks nothing of them.
+    pub(crate) async fn read_all_but_open_picks(
+        store: &Store,
+        records: &[(String, TorrentRecord)],
+        prefs: &crate::config::QualityPrefs,
+        now: u64,
+    ) -> Result<Self, crate::error::AppError> {
+        let turned_away = store.try_turned_away().await?;
+        let mut picks = store.try_live_slot_picks().await?;
+        let keeps = store.try_all_keeps().await?;
+        let languages_changed_at = store.languages_changed_at().await?;
+        let settling = crate::languages::settling(languages_changed_at, now);
+        let judged =
+            Judged::of(records, &store.try_all_readings().await?, &keeps, prefs).settled_at(now);
+        // A pick does not hold a slot whose file has the wrong sound (rule 22 of the unread-files
+        // design), so no reader of the marks sees its mark. In the day after a language setting
+        // changed it still does, since the change may be put back.
+        let mut void_picks = HashSet::new();
+        if !picks.is_empty() && !settling {
+            for (slot, entry) in store.try_all_selection().await? {
+                if picks.contains_key(&slot) && serves_wrong_sound(records, &judged, &slot, &entry)
+                {
+                    picks.remove(&slot);
+                    void_picks.insert(slot);
+                }
+            }
+        }
+        Ok(DecidedTables {
             turned_away,
             picks,
-            open_picks,
+            void_picks,
+            open_picks: HashSet::new(),
+            judged,
+            settling,
+            languages_changed_at,
         })
     }
 
@@ -107,9 +171,35 @@ impl DecidedTables {
         Decided {
             turned_away: &self.turned_away,
             picks: &self.picks,
+            void_picks: &self.void_picks,
             open_picks: &self.open_picks,
+            judged: &self.judged,
         }
     }
+}
+
+/// Whether the file `entry` serves for `slot` has the wrong sound: the film's copy in the entry's
+/// torrent, whatever file the entry names, or the episode's file it names.
+fn serves_wrong_sound(
+    records: &[(String, TorrentRecord)],
+    judged: &Judged,
+    slot: &str,
+    entry: &SelectionEntry,
+) -> bool {
+    let Some(key) = parse_slot(slot) else {
+        return false;
+    };
+    let film_copy = || {
+        records
+            .iter()
+            .find(|(hash, _)| hash.eq_ignore_ascii_case(&entry.hash))
+            .and_then(|(_, rec)| rec.film_copy(key.tmdb))
+    };
+    let path = match key.is_movie.then(film_copy).flatten() {
+        Some(copy) => copy.path.as_str(),
+        None => entry.file_path.as_str(),
+    };
+    judged.standing(&entry.hash, path, slot) == Standing::WrongSound
 }
 
 /// One planned slot change: `slot` moves from `from` (what it serves now) to `to`.
@@ -128,9 +218,10 @@ pub struct SlotRepoint {
 /// torrents with their files) give none. A copy supplies an episode with the largest file its
 /// record places on that episode as the FIRST one the file carries ([`FileIndex`]), so a
 /// multi-episode file is not a target for its later episodes (conservative: the VFS keeps such a
-/// file visible while any slot selects it), and a file the torrent places on another show never
-/// supplies it. It supplies a movie with the film's copy in its torrent
-/// ([`TorrentRecord::film_copy`]), inside a set of several films too (rule 41), and the slot then
+/// file visible while any slot selects it), unless the slot's file has the wrong sound: the
+/// largest file without it that carries the episode after another is then a candidate too (ruling
+/// Y of the unread-files plan). A file the torrent places on another show never supplies it. A copy
+/// supplies a movie with the film's copy in its torrent ([`TorrentRecord::film_copy`]), inside a set of several films too (rule 41), and the slot then
 /// names that file, never the torrent's largest, which in a set can be another film's. Either file
 /// must be one the listing shows (`vfs::emittable_video_files`). Both are ranked per served file
 /// (`served_rank`): that file's own quality (rule 4, as dedup ranks it, `tasks::plan_dedup`) as
@@ -154,7 +245,7 @@ pub struct SlotRepoint {
 /// `AUDIO_LANGUAGE` resolved against the title's recorded languages (the served record's, else any
 /// owned record of the title's) — the test the upgrade engine applies before it stages a release,
 /// and dedup before it counts one copy as making another redundant ([`copy_tags_wrong_audio`]).
-/// Mirror copies are never probed, so a better-ranked wrong-language copy would otherwise take
+/// No fetch checked a mirror copy, so a better-ranked wrong-language copy would otherwise take
 /// every slot it provides. Under the default `AUDIO_LANGUAGE=original` the test is inert for a title
 /// with no recorded language, as it is for acquisition; an explicit `AUDIO_LANGUAGE` applies it to
 /// every title.
@@ -165,8 +256,15 @@ pub struct SlotRepoint {
 /// slot only turned-away copies can serve stays. A mark on a copy turned away for its slot holds
 /// nothing. An open pick's copy is the pick job's to swap in: it is no candidate, and a slot it
 /// serves stays.
-/// Every repoint moves a slot strictly up in rank, or off a turned-away copy onto one that is not,
-/// so repeated passes converge.
+/// The languages of the two files come next ([`crate::languages::takes_slot`], rules 16, 17 and 34
+/// of the unread-files design). A kept file takes its slot from any other, a picked one too, and
+/// gives it to none. A slot whose file has the wrong sound moves to any copy that has not, a worse
+/// one too, and no slot moves onto the wrong sound except off a turned-away copy. A file nobody has
+/// read takes no slot from a checked one. Quality is judged with each file's `unverified` mark as
+/// its tracks set it ([`Judged::as_judged`]), and the audio-language test is not asked of a file
+/// whose tracks state a wanted language.
+/// Every repoint moves a slot strictly up, from a turned-away copy to one with the wrong sound, to
+/// any other, to a kept one, and to a higher rank among those others, so repeated passes converge.
 pub(crate) fn plan_selection_repoints(
     records: &[(String, TorrentRecord)],
     selection: &[(String, SelectionEntry)],
@@ -179,7 +277,8 @@ pub(crate) fn plan_selection_repoints(
         .iter()
         .map(|t| (t.hash.to_ascii_lowercase(), *t))
         .collect();
-    let by_title = servable_copies(records, &present_by_hash);
+    let records = &decided.judged.all_as_judged(records);
+    let by_title = servable_copies(records, &present_by_hash, decided.judged);
     let copies = crate::torrents::copies(records);
     let title_langs = title_language_requests(&copies);
 
@@ -210,12 +309,10 @@ pub(crate) fn plan_selection_repoints(
         }
         // A copy turned away for the slot ranks below every other copy of it (rule 25 of the
         // releases design), so any other copy takes the slot. Otherwise a live mark on the slot
-        // keeps it where it is (rule 18): a pick that was turned away after it was made no longer
-        // holds its slot.
+        // keeps it where it is (rule 18), unless another file is kept for the slot: a pick that was
+        // turned away after it was made no longer holds its slot.
         let cur_refused = decided.refuses(&current, tmdb, episode);
-        if !cur_refused && decided.picked(slot, &current) {
-            continue;
-        }
+        let picked = !cur_refused && decided.picked(slot, &current);
         // What the slot serves: a film's copy in the slot's torrent, which the VFS serves whatever
         // file the slot names, or the episode file the slot names, each at its own quality (rule
         // 4). A slot naming a file the record does not place on the show reads the copy's.
@@ -231,6 +328,7 @@ pub(crate) fn plan_selection_repoints(
             )
         };
         let cur_rank = served_rank(served_quality, served);
+        let cur_standing = decided.judged.standing(&current, served, slot);
         // The title's audio requirement, resolved as acquisition resolves it: from the served
         // copy's languages, else from any copy of the title that has them.
         let audio = title_audio_prefs(
@@ -238,54 +336,139 @@ pub(crate) fn plan_selection_repoints(
             &cur.copy.request,
             title_langs.get(&(is_movie, tmdb)).copied(),
         );
-        // Never undo what the upgrade engine adopts. Its unverified rule swaps an unchecked copy for
-        // a checked one of a possibly LOWER tier at the same resolution, so a checked slot moves onto
-        // an unchecked copy only for a strictly higher resolution. With downgrades allowed it moves
-        // slots off copies above the ceiling, so no slot moves onto one.
-        // A slot served by a copy turned away for it outranks no other copy.
-        let allowed = |rank: crate::release::QualityRank| {
-            (cur_refused || unchecked_may_displace(rank, cur_rank))
-                && !(rules.allow_resolution_downgrade && rank.resolution > rules.max_resolution)
+        // Whether a file outranks the served one is asked only when neither's sound decides it. A
+        // slot served by a copy turned away for it outranks no other copy. Never undo what the
+        // upgrade engine adopts: its unverified rule swaps an unchecked copy for a checked one of a
+        // possibly LOWER tier at the same resolution, so a checked slot moves onto an unchecked copy
+        // only for a strictly higher resolution.
+        let taking = |c: &ServableCopy, file: &FileRecord| {
+            let standing = decided.judged.standing(&c.hash, &file.path, slot);
+            if cur_refused {
+                Some(true)
+            } else if picked && standing != Standing::Kept {
+                Some(false)
+            } else {
+                crate::languages::takes_slot(standing, cur_standing)
+            }
         };
-        let best = group
+        let outranks = |rank| rank > cur_rank && unchecked_may_displace(rank, cur_rank);
+        // A file with the wrong sound gives its slot to a file that carries the episode after
+        // another too (ruling Y of the unread-files plan).
+        let later_too = cur_standing == Standing::WrongSound;
+        let candidates = group
             .iter()
             .filter(|c| {
                 c.hash != current
                     && !decided.open(&c.hash)
                     && !decided.refuses(&c.hash, tmdb, episode)
             })
-            .filter_map(|c| c.files().file_for(episode).map(|file| (c, file)))
-            // The quality-rank test is exact and cheap, so it runs before the parse:
-            // `served_rank` only ever lowers a quality's axes, so a file whose own quality does not
-            // outrank the served file can't serve better.
-            .filter(|(_, file)| {
-                cur_refused || crate::release::quality_rank(file.quality.as_ref()) > cur_rank
+            .flat_map(|c| {
+                let files = c.files().files_for(episode, later_too);
+                files.map(move |file| (c, file))
             })
-            .map(|(c, file)| (c, served_rank(file.quality.as_ref(), &file.path), file))
-            .filter(|(c, rank, file)| {
-                (cur_refused || *rank > cur_rank)
-                    && allowed(*rank)
-                    && !copy_tags_wrong_audio(c.torrent, &file.path, &audio)
+            .filter_map(|(c, file)| {
+                let takes = taking(c, file);
+                // The quality-rank test is exact and cheap, so it runs before the parse:
+                // `served_rank` only ever lowers a quality's axes, so a file whose own quality does
+                // not outrank the served file can't serve better.
+                if !takes.unwrap_or_else(|| {
+                    crate::release::quality_rank(file.quality.as_ref()) > cur_rank
+                }) {
+                    return None;
+                }
+                let candidate = Candidate::of(c, file, slot);
+                takes
+                    .unwrap_or_else(|| outranks(candidate.rank))
+                    .then_some(candidate)
             })
-            .max_by(|(a, rank_a, _), (b, rank_b, _)| {
-                // Highest rank, then score; on a full tie the SMALLER hash wins.
-                (rank_a, a.score())
-                    .cmp(&(rank_b, b.score()))
-                    .then_with(|| b.hash.cmp(&a.hash))
-            });
-        if let Some((c, _, file)) = best {
+            .filter(|c| c.may_serve(rules, &audio))
+            .collect();
+        if let Some(best) = best_of(candidates) {
             out.push(SlotRepoint {
                 slot: slot.clone(),
                 from: entry.clone(),
-                to: SelectionEntry {
-                    hash: c.hash.clone(),
-                    file_path: file.path.clone(),
-                },
+                to: best.entry(),
             });
         }
     }
     out.sort_by(|a, b| a.slot.cmp(&b.slot));
     out
+}
+
+/// A copy that could take a slot, with the file it would serve it from.
+struct Candidate<'c, 'a> {
+    copy: &'c ServableCopy<'a>,
+    file: &'a FileRecord,
+    /// The [`served_rank`] of `file`.
+    rank: crate::release::QualityRank,
+    /// What `file` counts as for the slot.
+    standing: Standing,
+}
+
+impl<'c, 'a> Candidate<'c, 'a> {
+    fn of(copy: &'c ServableCopy<'a>, file: &'a FileRecord, slot: &str) -> Self {
+        Candidate {
+            copy,
+            file,
+            rank: served_rank(file.quality.as_ref(), &file.path),
+            standing: copy.judged.standing(&copy.hash, &file.path, slot),
+        }
+    }
+
+    /// Whether the copy may take a slot at all: with `ALLOW_RESOLUTION_DOWNGRADE` on in `rules` it
+    /// is not above `MAX_RESOLUTION`, since the upgrade engine moves slots off such copies, and its
+    /// name does not say it is in other languages than `audio`. The name is not asked of a file
+    /// whose tracks state a wanted language, nor of one known to have the wrong sound, which only
+    /// serves a slot nothing better can. A kept file may take any slot.
+    fn may_serve(&self, rules: RepointRules, audio: &crate::config::QualityPrefs) -> bool {
+        let above_the_cap =
+            rules.allow_resolution_downgrade && self.rank.resolution > rules.max_resolution;
+        match self.standing {
+            Standing::Kept => true,
+            Standing::WrongSound => !above_the_cap,
+            _ => !above_the_cap && !self.is_a_dub(audio),
+        }
+    }
+
+    /// Whether the file is a dub by its name ([`copy_tags_wrong_audio`]), which its tracks do not
+    /// answer.
+    fn is_a_dub(&self, audio: &crate::config::QualityPrefs) -> bool {
+        let copy = self.copy;
+        !copy.judged.states_the_language(&copy.hash, &self.file.path)
+            && copy_tags_wrong_audio(copy.torrent, &self.file.path, audio)
+    }
+
+    fn entry(&self) -> SelectionEntry {
+        SelectionEntry {
+            hash: self.copy.hash.clone(),
+            file_path: self.file.path.clone(),
+        }
+    }
+
+    /// Its place among the candidates for a slot (rule 17 of the unread-files design): a kept file
+    /// goes before any other, and one with the wrong sound after them.
+    fn class(&self) -> u8 {
+        match self.standing {
+            Standing::Kept => 2,
+            Standing::WrongSound => 0,
+            _ => 1,
+        }
+    }
+}
+
+/// The candidate that takes the slot: the one of the highest class ([`Candidate::class`]), then the
+/// highest rank, then the highest score; on a full tie the SMALLER hash. A file nobody has read
+/// gives way to any that passed (rule 16 of the unread-files design).
+fn best_of<'c, 'a>(mut candidates: Vec<Candidate<'c, 'a>>) -> Option<Candidate<'c, 'a>> {
+    let passed = |c: &Candidate| matches!(c.standing, Standing::Passed { .. });
+    if candidates.iter().any(passed) {
+        candidates.retain(|c| c.standing != Standing::Due);
+    }
+    candidates.into_iter().max_by(|a, b| {
+        (a.class(), a.rank, a.copy.score())
+            .cmp(&(b.class(), b.rank, b.copy.score()))
+            .then_with(|| b.copy.hash.cmp(&a.copy.hash))
+    })
 }
 
 /// A title's copy that can serve a slot ([`servable_copies`]).
@@ -298,6 +481,7 @@ struct ServableCopy<'a> {
     /// copy's quality.
     copy: TitleCopy,
     record: &'a TorrentRecord,
+    judged: &'a Judged,
     /// Its torrent in the listing.
     torrent: &'a TorrentInfo,
     /// Its files that can serve the title's slots, indexed on the first lookup.
@@ -308,7 +492,7 @@ impl<'a> ServableCopy<'a> {
     /// The files it can serve the title's slots with ([`FileIndex`]).
     fn files(&self) -> &FileIndex<'a> {
         self.files
-            .get_or_init(|| FileIndex::of(self.record, self.torrent, self.title))
+            .get_or_init(|| FileIndex::of(self.record, self.torrent, self.title, self.judged))
     }
 
     /// Its quality's score, the lowest when it has no quality.
@@ -317,14 +501,40 @@ impl<'a> ServableCopy<'a> {
     }
 }
 
+/// The torrents of `listed` a slot may be served from, in their order: those the instant repair
+/// does not hide (`hidden_ids`, by torrent id), of a release whose corrections row decodes
+/// (`unreadable` holds the lowercased hashes whose row does not). What [`repoint_to_better_copies`]
+/// moves slots onto, and what a keep may take a slot for (`languages::slots_to_take`).
+pub(crate) fn servable_torrents<'a>(
+    listed: impl IntoIterator<Item = &'a TorrentInfo>,
+    hidden_ids: &HashSet<String>,
+    unreadable: &HashSet<String>,
+) -> Vec<&'a TorrentInfo> {
+    listed
+        .into_iter()
+        .filter(|info| !hidden_ids.contains(&info.id))
+        .filter(|info| !unreadable.contains(&info.hash.to_ascii_lowercase()))
+        .collect()
+}
+
+/// Whether `record`, once its torrent is servable ([`servable_torrents`]), gives copies a slot can
+/// name: settled (`Verified`) and with its files read, so it has a file a slot could name. Each
+/// title it holds gives a copy only where [`TorrentRecord::copy_of`] does, so a record that does
+/// not count gives none.
+pub(crate) fn gives_servable_copies(record: &TorrentRecord) -> bool {
+    record.status == OwnedStatus::Verified && record.files_read()
+}
+
 /// Per title (`(is_movie, tmdb_id)`), the copies of it that can serve a slot, in the order of
 /// `records`: the copies a record gives ([`TorrentRecord::copy_of`]) when it is settled
 /// (`Verified`), its files are read and its torrent is in the listing (`present_by_hash`, by
 /// lowercased hash). A record that is only shown gives no copy, since it counts for nothing (rule
 /// 7), and nor does a record whose files are unread, since it has no file a slot could name.
+/// `judged` says what each file counts as.
 fn servable_copies<'a>(
     records: &'a [(String, TorrentRecord)],
     present_by_hash: &HashMap<String, &'a TorrentInfo>,
+    judged: &'a Judged,
 ) -> HashMap<(bool, u64), Vec<ServableCopy<'a>>> {
     let mut by_title: HashMap<(bool, u64), Vec<ServableCopy<'a>>> = HashMap::new();
     for (hash, record) in records {
@@ -332,7 +542,7 @@ fn servable_copies<'a>(
         let Some(&torrent) = present_by_hash.get(&hash) else {
             continue;
         };
-        if record.status != OwnedStatus::Verified || !record.files_read() {
+        if !gives_servable_copies(record) {
             continue;
         }
         for held in &record.titles {
@@ -345,6 +555,7 @@ fn servable_copies<'a>(
                 title,
                 copy,
                 record,
+                judged,
                 torrent,
                 files: OnceCell::new(),
             });
@@ -375,11 +586,18 @@ type Supplier<'s, 'a> = (&'s ServableCopy<'a>, &'a FileRecord);
 /// `ALLOW_RESOLUTION_DOWNGRADE` on, one above `MAX_RESOLUTION`. When only one supplier qualifies it
 /// still gets the slot, which hides the other copy's file. A slot that exists, even one serving an
 /// absent copy (the VFS falls back for it), is not this planner's business, and nor are movies: the
-/// VFS shows one copy of a film without a slot. Slots otherwise come only from `observe` and the
-/// upgrade engine, so an episode whose engine copy came back without its records (deleted, re-added
-/// by hand and adopted by the account mirror) stayed listed twice for good. No slot is made on a
-/// copy turned away for the episode, or on an open pick's copy (`decided`), and a chosen
-/// multi-episode file takes no later episode it is turned away for.
+/// VFS shows one copy of a film without a slot ([`plan_missing_film_slots`] gives some of them one).
+/// A kept file goes before every other copy, and one with the wrong sound gets the slot only when no
+/// other copy qualifies (rules 17 and 34 of the unread-files design).
+/// When a file of the episode has the wrong sound and no file that carries it first may serve
+/// without, the largest file of another copy that carries it after another episode and has not the
+/// wrong sound gets the slot, and no slot of its other episodes (ruling Y of the unread-files
+/// plan); one copy that supplies the episode first is then enough.
+/// Slots otherwise come only from `observe` and the upgrade engine, so an episode whose engine copy
+/// came back without its records (deleted, re-added by hand and adopted by the account mirror)
+/// stayed listed twice for good. No slot is made on a copy turned away for the episode, or on an
+/// open pick's copy (`decided`), and a chosen multi-episode file takes no later episode it is turned
+/// away for.
 pub(crate) fn plan_missing_episode_slots(
     records: &[(String, TorrentRecord)],
     selection: &[(String, SelectionEntry)],
@@ -395,7 +613,8 @@ pub(crate) fn plan_missing_episode_slots(
         .map(|t| (t.hash.to_ascii_lowercase(), *t))
         .collect();
     let slotted: HashSet<&str> = selection.iter().map(|(slot, _)| slot.as_str()).collect();
-    let by_title = servable_copies(records, &present_by_hash);
+    let records = &decided.judged.all_as_judged(records);
+    let by_title = servable_copies(records, &present_by_hash, decided.judged);
     let all_copies = crate::torrents::copies(records);
     let title_langs = title_language_requests(&all_copies);
     let mut out = Vec::new();
@@ -418,20 +637,35 @@ pub(crate) fn plan_missing_episode_slots(
             &copies[0].copy.request,
             title_langs.get(&(false, tmdb)).copied(),
         );
-        // Every episode the copies supply, with the file each copy would serve for it.
+        // Every episode the copies supply, with the file each copy would serve for it, and apart
+        // from those the files that carry an episode after another, which serve it only in place
+        // of the wrong sound (ruling Y of the unread-files plan).
         let mut suppliers: BTreeMap<(u32, u32), Vec<Supplier>> = BTreeMap::new();
+        let mut later_suppliers: BTreeMap<(u32, u32), Vec<Supplier>> = BTreeMap::new();
+        let mut served_wrong: HashSet<(u32, u32)> = HashSet::new();
         for c in copies {
-            for (&episode, &file) in &c.files().by_episode {
+            let files = c.files();
+            for (&episode, &file) in &files.by_episode {
                 suppliers.entry(episode).or_default().push((c, file));
             }
+            for (&episode, &file) in &files.later {
+                later_suppliers.entry(episode).or_default().push((c, file));
+            }
+            served_wrong.extend(&files.wrong);
         }
+        let episodes: std::collections::BTreeSet<(u32, u32)> = suppliers
+            .keys()
+            .chain(
+                later_suppliers
+                    .keys()
+                    .filter(|ep| served_wrong.contains(ep)),
+            )
+            .copied()
+            .collect();
         // Planned slots per episode; a chosen multi-episode file's later episodes join them below.
         let mut planned: BTreeMap<(u32, u32), SelectionEntry> = BTreeMap::new();
         let mut later: Vec<((u32, u32), SelectionEntry)> = Vec::new();
-        for ((season, episode), candidates) in suppliers {
-            if candidates.len() < 2 {
-                continue;
-            }
+        for (season, episode) in episodes {
             let slot = crate::store::episode_slot(tmdb, season, episode);
             if slotted.contains(slot.as_str()) {
                 continue;
@@ -441,33 +675,56 @@ pub(crate) fn plan_missing_episode_slots(
             let refused = |c: &ServableCopy, ep: (u32, u32)| {
                 decided.open(&c.hash) || decided.refuses(&c.hash, tmdb, Some(ep))
             };
-            let best = candidates
-                .into_iter()
-                .filter(|(c, _)| !refused(c, (season, episode)))
-                .map(|(c, file)| (c, served_rank(file.quality.as_ref(), &file.path), file))
-                .filter(|(c, rank, file)| {
-                    !(rules.allow_resolution_downgrade && rank.resolution > rules.max_resolution)
-                        && !copy_tags_wrong_audio(c.torrent, &file.path, &audio)
-                })
-                .max_by(|(a, rank_a, _), (b, rank_b, _)| {
-                    // Highest rank, then score; on a full tie the SMALLER hash wins.
-                    (rank_a, a.score())
-                        .cmp(&(rank_b, b.score()))
-                        .then_with(|| b.hash.cmp(&a.hash))
-                });
-            if let Some((c, _, file)) = best {
-                let entry = SelectionEntry {
-                    hash: c.hash.clone(),
-                    file_path: file.path.clone(),
-                };
+            let leaves = |c: &ServableCopy| !refused(c, (season, episode));
+            let firsts = suppliers.get(&(season, episode));
+            let several = firsts.is_some_and(|found| found.len() > 1);
+            // The episode is served with the wrong sound when no file of it serves without, and a
+            // file that carries it after another then takes it.
+            let (best, by_a_later_one) = match best_supplier(firsts, &slot, leaves, rules, &audio) {
+                Some(best) if best.standing != Standing::WrongSound => (Some(best), false),
+                best => {
+                    let laters = later_suppliers.get(&(season, episode));
+                    let in_its_place = served_wrong
+                        .contains(&(season, episode))
+                        .then(|| best_supplier(laters, &slot, leaves, rules, &audio))
+                        .flatten();
+                    match in_its_place {
+                        Some(later) => (Some(later), true),
+                        None => (best, false),
+                    }
+                }
+            };
+            if !(several || by_a_later_one) {
+                continue;
+            }
+            if let Some(best) = best {
+                if by_a_later_one {
+                    planned.insert((season, episode), best.entry());
+                    continue;
+                }
+                let entry = best.entry();
                 // The file serves every episode it is placed on, as `observe` slots it: without a
-                // slot on its later episodes the VFS keeps the other copy's file for them.
-                if let Placement::Episodes { episodes, .. } = &file.placement {
+                // slot on its later episodes the VFS keeps the other copy's file for them. One with
+                // the wrong sound leaves those to a copy that has not.
+                let has_a_better = |(s, e): (u32, u32)| {
+                    let slot = crate::store::episode_slot(tmdb, s, e);
+                    copies.iter().any(|c| {
+                        let files = c.record.episode_files(tmdb);
+                        let mut of_it = files.iter().filter(|(fs, fe, _)| (*fs, *fe) == (s, e));
+                        !refused(c, (s, e))
+                            && of_it.any(|(_, _, f)| {
+                                c.judged.standing(&c.hash, &f.path, &slot) != Standing::WrongSound
+                            })
+                    })
+                };
+                let wrong_sound = best.standing == Standing::WrongSound;
+                if let Placement::Episodes { episodes, .. } = &best.file.placement {
                     later.extend(
                         episodes
                             .iter()
                             .skip(1)
-                            .filter(|&&ep| !refused(c, ep))
+                            .filter(|&&ep| !refused(best.copy, ep))
+                            .filter(|&&ep| !(wrong_sound && has_a_better(ep)))
                             .map(|&ep| (ep, entry.clone())),
                     );
                 }
@@ -486,6 +743,147 @@ pub(crate) fn plan_missing_episode_slots(
     }
     out.sort_by(|a, b| a.slot.cmp(&b.slot));
     out
+}
+
+/// Of the suppliers `found` of the episode whose slot is `slot`, the one that takes the slot
+/// ([`best_of`]): one that `leaves` and that [`Candidate::may_serve`] lets serve under `rules` and
+/// `audio`.
+fn best_supplier<'s, 'a>(
+    found: Option<&Vec<Supplier<'s, 'a>>>,
+    slot: &str,
+    leaves: impl Fn(&ServableCopy<'a>) -> bool,
+    rules: RepointRules,
+    audio: &crate::config::QualityPrefs,
+) -> Option<Candidate<'s, 'a>> {
+    let candidates = found
+        .into_iter()
+        .flatten()
+        .filter(|(c, _)| leaves(c))
+        .map(|&(c, file)| Candidate::of(c, file, slot))
+        .filter(|c| c.may_serve(rules, audio))
+        .collect();
+    best_of(candidates)
+}
+
+/// PURE planner for the films no `selection` slot covers. The VFS then serves a film from the
+/// torrent that holds the most bytes of it, whatever its file counts as. Plan a slot on the best
+/// other copy when that file has the wrong sound and another has not (rule 23 of the unread-files
+/// design), and on a kept file when that torrent's is another (rule 34). The copies are those
+/// [`plan_selection_repoints`] moves a slot between, ranked as it ranks them, and none turned away
+/// for the film, of an open pick, or that may not serve a slot under `rules` and the title's sound
+/// (`Candidate::may_serve`: above the cap with `ALLOW_RESOLUTION_DOWNGRADE` on, or tagged only with
+/// other audio languages) gets the slot. A film whose largest file is fine gets none, and nor does
+/// one with a slot, even one on an absent copy.
+pub(crate) fn plan_missing_film_slots(
+    records: &[(String, TorrentRecord)],
+    selection: &[(String, SelectionEntry)],
+    present: &[&TorrentInfo],
+    rules: RepointRules,
+    prefs: &crate::config::QualityPrefs,
+    decided: Decided<'_>,
+) -> Vec<SlotCreation> {
+    let present_by_hash: HashMap<String, &TorrentInfo> = present
+        .iter()
+        .map(|t| (t.hash.to_ascii_lowercase(), *t))
+        .collect();
+    let slotted: HashSet<&str> = selection.iter().map(|(slot, _)| slot.as_str()).collect();
+    let records = &decided.judged.all_as_judged(records);
+    let by_title = servable_copies(records, &present_by_hash, decided.judged);
+    let all_copies = crate::torrents::copies(records);
+    let title_langs = title_language_requests(&all_copies);
+    let holders = film_holders(records, &present_by_hash);
+    let mut out = Vec::new();
+    for (&(is_movie, tmdb), copies) in &by_title {
+        let slot = crate::store::movie_slot(tmdb);
+        if !is_movie || slotted.contains(slot.as_str()) {
+            continue;
+        }
+        // A film one torrent holds has no other copy to give the slot to.
+        let Some(holders) = holders.get(&tmdb).filter(|held| held.len() > 1) else {
+            continue;
+        };
+        let Some((shown, shown_file)) = largest_holder(holders, tmdb) else {
+            continue;
+        };
+        if decided.open(&shown) {
+            continue;
+        }
+        let shown_standing = decided.judged.standing(&shown, shown_file, &slot);
+        let audio = title_audio_prefs(
+            prefs,
+            &copies[0].copy.request,
+            title_langs.get(&(true, tmdb)).copied(),
+        );
+        let candidates = copies
+            .iter()
+            .filter(|c| {
+                c.hash != shown && !decided.open(&c.hash) && !decided.refuses(&c.hash, tmdb, None)
+            })
+            .filter_map(|c| Some(Candidate::of(c, c.files().file_for(None)?, &slot)))
+            .filter(|c| c.may_serve(rules, &audio))
+            .filter(|c| match c.standing {
+                Standing::Kept => shown_standing != Standing::Kept,
+                Standing::WrongSound => false,
+                _ => shown_standing == Standing::WrongSound,
+            })
+            .collect();
+        if let Some(best) = best_of(candidates) {
+            let to = best.entry();
+            out.push(SlotCreation { slot, to });
+        }
+    }
+    out.sort_by(|a, b| a.slot.cmp(&b.slot));
+    out
+}
+
+/// A present torrent whose record holds a film: its lowercased hash, record and file list.
+type FilmHolder<'a> = (String, &'a TorrentRecord, &'a TorrentInfo);
+
+/// The present torrents whose record holds each film, by the film's TMDB id.
+fn film_holders<'a>(
+    records: &'a [(String, TorrentRecord)],
+    present_by_hash: &HashMap<String, &'a TorrentInfo>,
+) -> HashMap<u64, Vec<FilmHolder<'a>>> {
+    let mut holders: HashMap<u64, Vec<FilmHolder<'a>>> = HashMap::new();
+    for (hash, rec) in records {
+        let hash = hash.to_ascii_lowercase();
+        let Some(&torrent) = present_by_hash.get(&hash) else {
+            continue;
+        };
+        for title in &rec.titles {
+            if title.kind == crate::scraper::MediaKind::Movie {
+                let held = holders.entry(title.tmdb_id).or_default();
+                held.push((hash.clone(), rec, torrent));
+            }
+        }
+    }
+    holders
+}
+
+/// The torrent the VFS serves the film `tmdb` from while no slot names one, by lowercased hash,
+/// with the path of its copy of the film: of `holders`, the present torrents that hold it, the one
+/// with the most bytes of it, then the smaller hash. A torrent of one title counts with its whole
+/// size and one of several with its listed copy of the film, as the VFS counts them (`vfs`,
+/// `GroupMember::bytes_of_film`). A record with no copy of the film gives an empty path.
+fn largest_holder<'a>(holders: &[FilmHolder<'a>], tmdb: u64) -> Option<(String, &'a str)> {
+    holders
+        .iter()
+        .filter_map(|(hash, rec, torrent)| {
+            let files = crate::vfs::emittable_video_files(torrent);
+            if files.is_empty() {
+                return None;
+            }
+            let path = rec.film_copy(tmdb).map_or("", |copy| copy.path.as_str());
+            let bytes = if rec.titles.len() > 1 {
+                let copy = files.iter().find(|f| f.path == path);
+                copy.map_or(0, |f| f.bytes)
+            } else {
+                torrent.bytes
+            };
+            Some((bytes, hash, path))
+        })
+        .max_by(|(a, hash_a, _), (b, hash_b, _)| a.cmp(b).then_with(|| hash_b.cmp(hash_a)))
+        .map(|(_, hash, path)| (hash.clone(), path))
 }
 
 /// Per title (`(is_movie, tmdb_id)`), the request of the first owned record (present or not) that
@@ -532,7 +930,8 @@ pub(crate) fn title_audio_prefs(
 /// other than the title's: [`crate::release::wrong_audio_language`] under `audio` (the prefs
 /// resolved for the title, [`title_audio_prefs`]) on the copy's torrent name, the file name and
 /// every directory above it, one per line so no tag runs across a `/` (a pack may tag a season's
-/// language on its folder only). Mirror copies are never probed, so the tags are all there is. The
+/// language on its folder only). It goes by the tags alone, so the planners and dedup do not ask it
+/// of a file whose stored tracks state a wanted language ([`Judged::states_the_language`]). The
 /// selection planner never moves a slot onto such a file, and dedup never lets it make a
 /// right-language copy redundant.
 pub(crate) fn copy_tags_wrong_audio(
@@ -566,14 +965,33 @@ pub(crate) fn copy_tags_wrong_audio(
 /// no other file stands in while the listing does not show it. A show's are, per episode, the
 /// largest file whose FIRST placed episode it is (what an episode copy serves). Of equally large
 /// files the LAST in the record's order, which is the provider's, wins, as `Iterator::max_by_key`
-/// picks.
+/// picks. A file kept for an episode goes before any other, and serves each episode it is placed on:
+/// it holds the slots of all of them (rule 34 of the unread-files design).
+/// Apart from those, per episode, the largest shown file without the wrong sound that carries it
+/// after another episode (`later`), which only takes a slot off a file with the wrong sound (ruling
+/// Y of the unread-files plan), and the episodes a shown file of the copy serves with the wrong
+/// sound (`wrong`).
 struct FileIndex<'a> {
     film: Option<&'a FileRecord>,
     by_episode: HashMap<(u32, u32), &'a FileRecord>,
+    later: HashMap<(u32, u32), &'a FileRecord>,
+    wrong: HashSet<(u32, u32)>,
 }
 
 impl<'a> FileIndex<'a> {
-    fn of(record: &'a TorrentRecord, torrent: &TorrentInfo, (is_movie, tmdb): (bool, u64)) -> Self {
+    fn of(
+        record: &'a TorrentRecord,
+        torrent: &TorrentInfo,
+        (is_movie, tmdb): (bool, u64),
+        judged: &Judged,
+    ) -> Self {
+        let standing = |path: &str, season: u32, episode: u32| {
+            let slot = crate::store::episode_slot(tmdb, season, episode);
+            judged.standing(&torrent.hash, path, &slot)
+        };
+        let kept = |path: &str, season: u32, episode: u32| {
+            standing(path, season, episode) == Standing::Kept
+        };
         let shown: HashSet<&str> = crate::vfs::emittable_video_files(torrent)
             .into_iter()
             .map(|f| f.path.as_str())
@@ -581,6 +999,8 @@ impl<'a> FileIndex<'a> {
         let mut index = FileIndex {
             film: None,
             by_episode: HashMap::new(),
+            later: HashMap::new(),
+            wrong: HashSet::new(),
         };
         if is_movie {
             index.film = record
@@ -589,17 +1009,31 @@ impl<'a> FileIndex<'a> {
             return index;
         }
         for (season, episode, f) in record.episode_files(tmdb) {
+            if !shown.contains(f.path.as_str()) {
+                continue;
+            }
             let first = match &f.placement {
                 Placement::Episodes { episodes, .. } => {
                     episodes.first() == Some(&(season, episode))
                 }
                 Placement::Film { .. } | Placement::Nothing { .. } => false,
             };
-            if !first || !shown.contains(f.path.as_str()) {
+            let this = standing(&f.path, season, episode);
+            let is_kept = this == Standing::Kept;
+            if this == Standing::WrongSound {
+                index.wrong.insert((season, episode));
+            }
+            if !(first || is_kept) {
+                if this != Standing::WrongSound {
+                    let later = index.later.entry((season, episode)).or_insert(f);
+                    if f.bytes >= later.bytes {
+                        *later = f;
+                    }
+                }
                 continue;
             }
             let best = index.by_episode.entry((season, episode)).or_insert(f);
-            if f.bytes >= best.bytes {
+            if (is_kept, f.bytes) >= (kept(&best.path, season, episode), best.bytes) {
                 *best = f;
             }
         }
@@ -612,6 +1046,19 @@ impl<'a> FileIndex<'a> {
             None => self.film,
             Some(ep) => self.by_episode.get(&ep).copied(),
         }
+    }
+
+    /// The files this copy may serve a slot with: [`Self::file_for`]'s, and with `later_too` the
+    /// file without the wrong sound that carries the episode after another.
+    fn files_for(
+        &self,
+        episode: Option<(u32, u32)>,
+        later_too: bool,
+    ) -> impl Iterator<Item = &'a FileRecord> {
+        let later = episode
+            .filter(|_| later_too)
+            .and_then(|ep| self.later.get(&ep).copied());
+        self.file_for(episode).into_iter().chain(later)
     }
 }
 
@@ -749,7 +1196,8 @@ fn unchecked_may_displace(
 /// [`unchecked_may_displace`]), or equal with a score at least as high. `observe`'s gate for a newly
 /// verified pack meeting a slot another owned release serves. [`plan_selection_repoints`] moves a
 /// slot only on a STRICTLY higher served rank under the same rules, so it never moves a slot back
-/// from what this gate chose.
+/// from what this gate chose. Both ask it only where [`crate::languages::takes_slot`] leaves the
+/// answer to quality.
 pub(crate) fn takes_slot_from(
     new: (Option<&crate::release::QualitySummary>, &str),
     cur: (Option<&crate::release::QualitySummary>, &str),
@@ -813,17 +1261,72 @@ pub(crate) fn parse_slot(slot: &str) -> Option<SlotKey> {
     }
 }
 
-/// Plan [`plan_missing_episode_slots`] and [`plan_selection_repoints`] over the current library and,
-/// when the library is idle (a new or moved slot changes which file an episode shows, so it would
-/// cut off a stream of that episode), apply them. Each write is a compare-and-set: a created slot
-/// only while the slot is still absent ([`Store::create_selection_if_absent`]), a repoint only while
-/// the slot still holds what was planned from ([`Store::repoint_selection_if`]), so a slot the
-/// upgrade engine or `observe` wrote, or dedup cleared, since the plan is left alone. Torrents hidden
+/// What [`repoint_to_better_copies`] plans over `records`, `selection` and `present`: the slots
+/// [`plan_missing_episode_slots`] and [`plan_missing_film_slots`] make, and the moves of
+/// [`plan_selection_repoints`]. In the day after a language setting changed no slot moves, and no
+/// film is given one for its languages, so a mistaken setting can be put back (rule 14 of the
+/// unread-files design).
+pub(crate) fn plan_slots(
+    records: &[(String, TorrentRecord)],
+    selection: &[(String, SelectionEntry)],
+    present: &[&TorrentInfo],
+    rules: RepointRules,
+    prefs: &crate::config::QualityPrefs,
+    tables: &DecidedTables,
+) -> (Vec<SlotCreation>, Vec<SlotRepoint>) {
+    let decided = tables.decided();
+    let mut creations =
+        plan_missing_episode_slots(records, selection, present, rules, prefs, decided);
+    if tables.settling {
+        return (creations, Vec::new());
+    }
+    creations.extend(plan_missing_film_slots(
+        records, selection, present, rules, prefs, decided,
+    ));
+    let repoints = plan_selection_repoints(records, selection, present, rules, prefs, decided);
+    (creations, repoints)
+}
+
+/// The episodes of the show `tmdb` whose slot [`plan_slots`] moves onto, or makes on, a file that
+/// has not the wrong sound. The upgrade pass leaves the wrong sound of such an episode to the
+/// scan's repoint and searches for no replacement of it (ruling X of the unread-files plan).
+pub(crate) fn episodes_given_the_right_sound(
+    records: &[(String, TorrentRecord)],
+    selection: &[(String, SelectionEntry)],
+    present: &[&TorrentInfo],
+    rules: RepointRules,
+    prefs: &crate::config::QualityPrefs,
+    tables: &DecidedTables,
+    tmdb: u64,
+) -> HashSet<(u32, u32)> {
+    let (creations, repoints) = plan_slots(records, selection, present, rules, prefs, tables);
+    let made = creations.into_iter().map(|c| (c.slot, c.to));
+    let moved = repoints.into_iter().map(|r| (r.slot, r.to));
+    made.chain(moved)
+        .filter(|(slot, to)| {
+            tables.judged.standing(&to.hash, &to.file_path, slot) != Standing::WrongSound
+        })
+        .filter_map(|(slot, _)| {
+            let key = parse_slot(&slot)?;
+            (!key.is_movie && key.tmdb == tmdb)
+                .then_some(key.episode)
+                .flatten()
+        })
+        .collect()
+}
+
+/// Plan [`plan_missing_episode_slots`], [`plan_missing_film_slots`] and [`plan_selection_repoints`]
+/// over the current library ([`plan_slots`]) and, when the library is idle (a new or moved slot
+/// changes which file an episode shows, so it would cut off a stream of that episode), apply them.
+/// Each write is a compare-and-set: a created slot only while the slot is still absent
+/// ([`Store::create_selection_if_absent`]), a repoint only while the slot still holds what was
+/// planned from ([`Store::repoint_selection_unless_picked`]), so a slot the upgrade engine or
+/// `observe` wrote, or dedup cleared, since the plan is left alone. Torrents hidden
 /// by repair are not candidates, and a wholesale-empty listing plans nothing. Nothing moves either
-/// while the turned-away releases, the pick marks or the pick requests cannot be read
-/// ([`DecidedTables::read`]). `current` is what the
-/// scan tick shows, of which only each torrent's listing is read. Returns how many slots were
-/// created or moved; the VFS shows the change on the next scan tick.
+/// while what an admin decided cannot be read ([`DecidedTables::read`]). In the day after a language
+/// setting changed only the missing episode slots are made (rule 14 of the unread-files design).
+/// `current` is what the scan tick shows, of which only each torrent's listing is read. Returns how
+/// many slots were created or moved; the VFS shows the change on the next scan tick.
 pub async fn repoint_to_better_copies(
     store: &Store,
     read_activity: &ReadActivity,
@@ -833,11 +1336,12 @@ pub async fn repoint_to_better_copies(
     rules: RepointRules,
     prefs: &crate::config::QualityPrefs,
 ) -> usize {
-    let present: Vec<&TorrentInfo> = current
-        .iter()
-        .map(|shown| &shown.info)
-        .filter(|info| !hidden_ids.contains(&info.id))
-        .collect();
+    let no_corrections = HashSet::new();
+    let present = servable_torrents(
+        current.iter().map(|shown| &shown.info),
+        hidden_ids,
+        &no_corrections,
+    );
     if present.is_empty() {
         return 0;
     }
@@ -851,52 +1355,34 @@ pub async fn repoint_to_better_copies(
             return 0;
         }
     };
-    let present: Vec<&TorrentInfo> = present
-        .into_iter()
-        .filter(|info| {
-            !corrections
-                .unreadable
-                .contains(&info.hash.to_ascii_lowercase())
-        })
-        .collect();
+    let present = servable_torrents(present, hidden_ids, &corrections.unreadable);
     if present.is_empty() {
         return 0;
     }
     // What an admin decided: a picked slot stays (rule 18), a turned-away copy takes no slot and
     // gives its slots up to any other copy (rules 25 and 29), and an open pick's copy is left to
     // the pick job. Without them nothing moves this tick (decision 11 of the releases plan).
-    let decided = match DecidedTables::read(store).await {
+    let records = store.all_torrents().await;
+    let now = crate::now_unix_secs();
+    let decided = match DecidedTables::read(store, &records, prefs, now).await {
         Ok(decided) => decided,
         Err(e) => {
-            warn!("selection: the turned-away releases or the picks could not be read ({e}); no slot is moved this tick");
+            warn!("selection: what an admin decided could not be read ({e}); no slot is moved this tick");
             return 0;
         }
     };
-    let records = store.all_torrents().await;
     let selection = store.all_selection().await;
-    let creations = plan_missing_episode_slots(
-        &records,
-        &selection,
-        &present,
-        rules,
-        prefs,
-        decided.decided(),
-    );
-    let plan = plan_selection_repoints(
-        &records,
-        &selection,
-        &present,
-        rules,
-        prefs,
-        decided.decided(),
-    );
+    if decided.settling {
+        debug!("selection: a language setting changed less than a day ago; no slot is moved");
+    }
+    let (creations, plan) = plan_slots(&records, &selection, &present, rules, prefs, &decided);
     if plan.is_empty() && creations.is_empty() {
         return 0;
     }
     if !read_activity.all_idle(idle_window).await {
         debug!(
-            "selection: {} slot(s) could serve a better copy and {} episode(s) held by several \
-             copies have none — library not idle, deferring",
+            "selection: {} slot(s) could serve a better copy and {} film(s) or episode(s) held by \
+             several copies have none — library not idle, deferring",
             plan.len(),
             creations.len()
         );
@@ -930,13 +1416,14 @@ pub async fn repoint_to_better_copies(
 /// Write each repoint of `plan`, planned under `decided`, as a compare-and-set that also gives way
 /// to a live pick ([`Store::repoint_selection_unless_picked`]): a pick swapped in on the entry a
 /// repoint was planned from, after `decided` was read, holds its slot (rule 18 of the releases
-/// design). A pick the plan saw on that entry, which it moves off only because the copy is turned
-/// away for the slot, is named as one it may replace. Returns how many slots moved.
+/// design). A pick the plan saw on that entry is named as one it may replace: the plan moves off it
+/// only because the copy is turned away for the slot, its file has the wrong sound, or another file
+/// is kept for the slot. Returns how many slots moved.
 async fn write_repoints(store: &Store, plan: &[SlotRepoint], decided: Decided<'_>) -> usize {
     let mut moved = 0usize;
     for r in plan {
         let seen = decided
-            .picked(&r.slot, &r.from.hash)
+            .may_write_over_the_pick(&r.slot, &r.from.hash)
             .then(|| r.from.hash.clone());
         match store
             .repoint_selection_unless_picked(r.slot.clone(), r.from.clone(), r.to.clone(), seen)
@@ -999,6 +1486,7 @@ pub(crate) mod fixtures {
                 .map(|(slot, hash)| (slot, mark(hash)))
                 .collect(),
             open_picks: open.iter().map(|h| h.to_string()).collect(),
+            ..Default::default()
         }
     }
 
@@ -2335,8 +2823,7 @@ mod tests {
 
     /// A copy tagged only with another audio language never takes a slot from the copy it serves,
     /// exactly as the upgrade engine never stages one (`release::wrong_audio_language` under the
-    /// title's resolved `AUDIO_LANGUAGE`): mirror copies are never probed, so the tag is all there
-    /// is.
+    /// title's resolved `AUDIO_LANGUAGE`).
     /// A copy that also carries the title's language, or no language tag, still takes the slot, and
     /// under the default `AUDIO_LANGUAGE=original` with no language recorded for the title the check
     /// is inert.
@@ -3677,6 +4164,707 @@ mod tests {
         assert_eq!(store.get_selection(slot).await.unwrap().hash, "remux");
     }
 
+    // ── what the sound of a file says of its slot ─────────────────────────────────────────────
+
+    use crate::languages::fixtures::{in_english, kept, reading, readings};
+    use crate::languages::{Keeps, Reading, Readings};
+
+    const FILM: u64 = 37724;
+
+    /// The name of the file of the film's copy in the torrent `hash`.
+    fn path_of(hash: &str) -> String {
+        format!("{hash}/Film.mkv")
+    }
+
+    /// A film's copy in a torrent added directly, at `resolution`, its file at `path`, in English.
+    fn film_copy_at(
+        hash: &str,
+        path: &str,
+        resolution: u16,
+    ) -> ((String, TorrentRecord), TorrentInfo) {
+        let title = in_english(film(FILM, "Skyfall", "2012"));
+        let bytes = u64::from(resolution);
+        let file = rated(film_file(path, bytes, FILM), q(resolution, 6_000, 1));
+        let (record, torrent) = read_torrent(hash, vec![title], vec![file]);
+        (record, TorrentInfo { bytes, ..torrent })
+    }
+
+    /// The film held as each of `copies`, a hash and a resolution, each file at [`path_of`].
+    fn film_held(copies: &[(&str, u16)]) -> (Vec<(String, TorrentRecord)>, Vec<TorrentInfo>) {
+        copies
+            .iter()
+            .map(|(hash, resolution)| film_copy_at(hash, &path_of(hash), *resolution))
+            .unzip()
+    }
+
+    /// The film's file in each torrent of `rows`, read.
+    fn film_readings(rows: Vec<(&str, Reading)>) -> Readings {
+        let mut out = Readings::new();
+        for (hash, reading) in rows {
+            out.entry(hash.into())
+                .or_default()
+                .insert(path_of(hash), Some(reading));
+        }
+        out
+    }
+
+    /// `tables` with the files of `records` judged by `readings` and `keeps`, under the default
+    /// settings.
+    fn judged_in(
+        tables: DecidedTables,
+        records: &[(String, TorrentRecord)],
+        readings: &Readings,
+        keeps: &Keeps,
+    ) -> DecidedTables {
+        let prefs = crate::languages::fixtures::prefs();
+        DecidedTables {
+            judged: Judged::of(records, readings, keeps, &prefs),
+            ..tables
+        }
+    }
+
+    /// Where the film's slot moves from `on`, with the copies `copies`.
+    fn film_moves(
+        copies: &[(&str, u16)],
+        on: &str,
+        rows: Vec<(&str, Reading)>,
+        keeps: &Keeps,
+        tables: DecidedTables,
+    ) -> Option<String> {
+        let (records, listing) = film_held(copies);
+        let tables = judged_in(tables, &records, &film_readings(rows), keeps);
+        moved_to(&records, &listing, on, &path_of(on), &tables)
+    }
+
+    /// Where the film's slot, serving the file `path` of the torrent `on`, moves.
+    fn moved_to(
+        records: &[(String, TorrentRecord)],
+        listing: &[TorrentInfo],
+        on: &str,
+        path: &str,
+        tables: &DecidedTables,
+    ) -> Option<String> {
+        let present: Vec<&TorrentInfo> = listing.iter().collect();
+        let prefs = crate::languages::fixtures::prefs();
+        let selection = [(movie_slot(FILM), sel(on, path))];
+        let plan =
+            plan_selection_repoints(records, &selection, &present, OFF, &prefs, tables.decided());
+        assert!(plan.len() < 2, "{plan:?}");
+        plan.into_iter().next().map(|r| r.to.hash)
+    }
+
+    fn russian() -> Reading {
+        reading(&["rus"], &["eng"])
+    }
+
+    fn english() -> Reading {
+        reading(&["eng"], &["eng"])
+    }
+
+    /// Read, with the wanted sound and without the wanted subtitles.
+    fn no_subtitles() -> Reading {
+        reading(&["eng"], &[])
+    }
+
+    #[test]
+    fn a_1080p_russian_copy_gives_its_slot_to_a_720p_english_one() {
+        let copies = [("big", 1080), ("small", 720)];
+        let rows = || vec![("big", russian()), ("small", english())];
+        let none = Keeps::new();
+        let to = film_moves(&copies, "big", rows(), &none, DecidedTables::default());
+        assert_eq!(to.as_deref(), Some("small"));
+        // And it takes no slot back.
+        let to = film_moves(&copies, "small", rows(), &none, DecidedTables::default());
+        assert_eq!(to, None);
+    }
+
+    #[test]
+    fn an_unchecked_copy_takes_the_slot_of_a_wrong_sound_one() {
+        let copies = [("big", 1080), ("small", 720)];
+        let none = Keeps::new();
+        for rows in [
+            vec![("big", russian()), ("small", no_subtitles())],
+            vec![("big", russian())], // `small` is due
+        ] {
+            let to = film_moves(&copies, "big", rows, &none, DecidedTables::default());
+            assert_eq!(to.as_deref(), Some("small"));
+        }
+        // Between a checked copy and an unchecked one the slot goes by rank as before.
+        let rows = vec![("big", no_subtitles()), ("small", english())];
+        let to = film_moves(&copies, "small", rows, &none, DecidedTables::default());
+        assert_eq!(to.as_deref(), Some("big"));
+    }
+
+    #[test]
+    fn only_a_wrong_sound_and_a_turned_away_copy_the_wrong_sound_one_serves() {
+        let copies = [("turned", 1080), ("wrong", 720)];
+        let turned = || decided(vec![whole("turned")], vec![], &[]);
+        let rows = || vec![("turned", english()), ("wrong", russian())];
+        let none = Keeps::new();
+        let to = film_moves(&copies, "turned", rows(), &none, turned());
+        assert_eq!(to.as_deref(), Some("wrong"));
+        let to = film_moves(&copies, "wrong", rows(), &none, turned());
+        assert_eq!(to, None);
+        // Any copy that has not the wrong sound goes before it.
+        let copies = [("turned", 1080), ("wrong", 720), ("low", 480)];
+        let to = film_moves(&copies, "turned", rows(), &none, turned());
+        assert_eq!(to.as_deref(), Some("low"));
+    }
+
+    #[test]
+    fn a_kept_file_takes_its_slot_back_and_leaves_it_for_nothing() {
+        let copies = [("kept", 720), ("other", 1080)];
+        let rows = || vec![("kept", russian()), ("other", english())];
+        let keeps = kept(&[("kept", &path_of("kept"))]);
+        let to = film_moves(&copies, "other", rows(), &keeps, DecidedTables::default());
+        assert_eq!(to.as_deref(), Some("kept"));
+        let to = film_moves(&copies, "kept", rows(), &keeps, DecidedTables::default());
+        assert_eq!(to, None);
+        // From a pick too, but a kept copy that is turned away takes nothing.
+        let picked = decided(vec![], vec![(movie_slot(FILM), "other")], &[]);
+        let to = film_moves(&copies, "other", rows(), &keeps, picked);
+        assert_eq!(to.as_deref(), Some("kept"));
+        let turned = decided(vec![whole("kept")], vec![], &[]);
+        assert_eq!(film_moves(&copies, "other", rows(), &keeps, turned), None);
+    }
+
+    /// The show 7's first episode held by the 720p `single`, which passed, and by the 1080p `pack`.
+    fn single_and_pack() -> (Vec<(String, TorrentRecord)>, Vec<TorrentInfo>) {
+        let title = in_english(show(7, "A Show", "2020"));
+        let episode = |path: &str, e: u32, resolution: u16| {
+            rated(episode_file(path, 1, 7, &[(1, e)]), q(resolution, 6_000, 1))
+        };
+        let (single, single_info) = read_torrent(
+            "single",
+            vec![title.clone()],
+            vec![episode("S01E01.mkv", 1, 720)],
+        );
+        let (pack, pack_info) = read_torrent(
+            "pack",
+            vec![title],
+            vec![
+                episode("P/S01E01.mkv", 1, 1080),
+                episode("P/S01E02.mkv", 2, 1080),
+            ],
+        );
+        (vec![single, pack], vec![single_info, pack_info])
+    }
+
+    #[test]
+    fn an_unread_1080p_pack_takes_no_slot_from_a_checked_720p_copy() {
+        let (records, listing) = single_and_pack();
+        let present: Vec<&TorrentInfo> = listing.iter().collect();
+        let selection = [(episode_slot(7, 1, 1), sel("single", "S01E01.mkv"))];
+        let moved = |rows| {
+            let read = readings(rows);
+            let tables = judged_in(DecidedTables::default(), &records, &read, &Keeps::new());
+            let plan = plan_selection_repoints(
+                &records,
+                &selection,
+                &present,
+                OFF,
+                &crate::languages::fixtures::prefs(),
+                tables.decided(),
+            );
+            plan.into_iter().map(|r| r.to.hash).collect::<Vec<_>>()
+        };
+        let single = ("single", "S01E01.mkv", english());
+        assert!(moved(vec![single.clone()]).is_empty());
+        let read = vec![single, ("pack", "P/S01E01.mkv", english())];
+        assert_eq!(moved(read), ["pack"]);
+        // Neither read: by rank, as before.
+        assert_eq!(moved(vec![]), ["pack"]);
+    }
+
+    /// Planning decision 10: a file whose tracks state the wanted language is no dub, whatever its
+    /// name says. One that states none still is, by its name.
+    #[test]
+    fn tracks_that_state_the_language_outweigh_a_name_that_says_rus() {
+        let named = "tagged/Film.RUS.1080p.mkv";
+        let (tagged, tagged_info) = film_copy_at("tagged", named, 1080);
+        let (plain, plain_info) = film_copy_at("plain", &path_of("plain"), 720);
+        let (records, listing) = (vec![tagged, plain], vec![tagged_info, plain_info]);
+        for (sound, to) in [("eng", Some("tagged")), ("?", None)] {
+            let read = readings(vec![
+                ("tagged", named, reading(&[sound], &["eng"])),
+                ("plain", &path_of("plain"), english()),
+            ]);
+            let tables = judged_in(DecidedTables::default(), &records, &read, &Keeps::new());
+            let moved = moved_to(&records, &listing, "plain", &path_of("plain"), &tables);
+            assert_eq!(moved.as_deref(), to, "{sound}");
+        }
+    }
+
+    /// The copy a slot made for the film without one serves.
+    fn film_slot_on(
+        copies: &[(&str, u16)],
+        rows: Vec<(&str, Reading)>,
+        keeps: &Keeps,
+        tables: DecidedTables,
+    ) -> Option<String> {
+        let (records, listing) = film_held(copies);
+        let present: Vec<&TorrentInfo> = listing.iter().collect();
+        let tables = judged_in(tables, &records, &film_readings(rows), keeps);
+        let plan = plan_missing_film_slots(
+            &records,
+            &[],
+            &present,
+            OFF,
+            &crate::languages::fixtures::prefs(),
+            tables.decided(),
+        );
+        assert!(plan.len() < 2, "{plan:?}");
+        plan.into_iter().next().map(|c| {
+            assert_eq!(c.slot, movie_slot(FILM));
+            assert_eq!(c.to.file_path, path_of(&c.to.hash));
+            c.to.hash
+        })
+    }
+
+    /// Rule 23: without a slot the tree shows a film's copy with the most bytes.
+    #[test]
+    fn a_film_with_no_slot_gets_one_when_its_largest_copy_has_the_wrong_sound() {
+        let none = Keeps::new();
+        let copies = [("big", 1080), ("mid", 720), ("low", 480)];
+        let rows = || {
+            vec![
+                ("big", russian()),
+                ("mid", no_subtitles()),
+                ("low", english()),
+            ]
+        };
+        let on = film_slot_on(&copies, rows(), &none, DecidedTables::default());
+        assert_eq!(on.as_deref(), Some("mid"), "the best that has not");
+        // A copy turned away, or one of an open pick, gets no slot.
+        let tables = decided(vec![whole("mid")], vec![], &[]);
+        let on = film_slot_on(&copies, rows(), &none, tables);
+        assert_eq!(on.as_deref(), Some("low"));
+        let tables = decided(vec![], vec![], &["mid"]);
+        let on = film_slot_on(&copies, rows(), &none, tables);
+        assert_eq!(on.as_deref(), Some("low"));
+        // With no other copy to serve it, it gets none.
+        let rows = vec![("big", russian()), ("mid", russian()), ("low", russian())];
+        let on = film_slot_on(&copies, rows, &none, DecidedTables::default());
+        assert_eq!(on, None);
+    }
+
+    #[test]
+    fn a_film_with_no_slot_gets_none_when_the_largest_is_fine() {
+        let none = Keeps::new();
+        let copies = [("big", 1080), ("low", 480)];
+        for rows in [
+            vec![("big", english()), ("low", russian())],
+            vec![("big", no_subtitles()), ("low", english())],
+            vec![("low", english())],
+        ] {
+            let on = film_slot_on(&copies, rows, &none, DecidedTables::default());
+            assert_eq!(on, None);
+        }
+        // A slot that exists is another planner's business, one on a copy that is gone too.
+        let (records, listing) = film_held(&copies);
+        let present: Vec<&TorrentInfo> = listing.iter().collect();
+        let read = film_readings(vec![("big", russian()), ("low", english())]);
+        let tables = judged_in(DecidedTables::default(), &records, &read, &none);
+        let created_beside = |selection: &[(String, SelectionEntry)]| {
+            let prefs = crate::languages::fixtures::prefs();
+            let decided = tables.decided();
+            let plan = plan_missing_film_slots(&records, selection, &present, OFF, &prefs, decided);
+            plan.into_iter().map(|c| c.to.hash).collect::<Vec<_>>()
+        };
+        assert_eq!(created_beside(&[]), ["low"], "without a slot it gets one");
+        let gone = [(movie_slot(FILM), sel("gone", "Film.mkv"))];
+        assert!(created_beside(&gone).is_empty());
+    }
+
+    /// With `ALLOW_RESOLUTION_DOWNGRADE` on, a copy above the cap gets no slot, which the repoint
+    /// would never move one onto.
+    #[test]
+    fn a_film_with_no_slot_gets_none_on_a_copy_above_the_cap() {
+        let (records, listing) = film_held(&[("big", 1080), ("mid", 720), ("low", 480)]);
+        let present: Vec<&TorrentInfo> = listing.iter().collect();
+        let rows = vec![("big", russian()), ("mid", english()), ("low", english())];
+        let read = film_readings(rows);
+        let tables = judged_in(DecidedTables::default(), &records, &read, &Keeps::new());
+        let prefs = crate::languages::fixtures::prefs();
+        let capped = RepointRules {
+            max_resolution: 480,
+            allow_resolution_downgrade: true,
+        };
+        for (rules, to) in [(OFF, "mid"), (capped, "low")] {
+            let decided = tables.decided();
+            let plan = plan_missing_film_slots(&records, &[], &present, rules, &prefs, decided);
+            let on: Vec<String> = plan.into_iter().map(|c| c.to.hash).collect();
+            assert_eq!(on, [to], "{rules:?}");
+        }
+    }
+
+    /// Rule 34: a kept file is the one the library plays, so a film without a slot that would show
+    /// a larger copy gets a slot on it.
+    #[test]
+    fn a_film_with_no_slot_gets_one_on_its_kept_copy() {
+        let copies = [("big", 1080), ("small", 720)];
+        let rows = || vec![("big", english()), ("small", russian())];
+        let small = kept(&[("small", &path_of("small"))]);
+        let on = film_slot_on(&copies, rows(), &small, DecidedTables::default());
+        assert_eq!(on.as_deref(), Some("small"));
+        let big = kept(&[("big", &path_of("big"))]);
+        let on = film_slot_on(&copies, rows(), &big, DecidedTables::default());
+        assert_eq!(on, None, "the tree shows it as it is");
+    }
+
+    /// An episode without a slot gets one on a copy with the wrong sound only when no other
+    /// supplies it, and a file chosen so takes none of its later episodes from another copy.
+    #[test]
+    fn a_wrong_sound_file_gets_a_missing_episode_slot_only_when_no_other_supplies_it() {
+        let (records, listing) = single_and_pack();
+        let present: Vec<&TorrentInfo> = listing.iter().collect();
+        let created = |rows| {
+            let read = readings(rows);
+            let tables = judged_in(DecidedTables::default(), &records, &read, &Keeps::new());
+            plan_missing_episode_slots(
+                &records,
+                &[],
+                &present,
+                OFF,
+                &crate::languages::fixtures::prefs(),
+                tables.decided(),
+            )
+            .into_iter()
+            .map(|c| c.to.hash)
+            .collect::<Vec<_>>()
+        };
+        let pack = ("pack", "P/S01E01.mkv", russian());
+        let single = |reading| ("single", "S01E01.mkv", reading);
+        assert_eq!(created(vec![pack.clone(), single(english())]), ["single"]);
+        assert_eq!(created(vec![pack, single(russian())]), ["pack"]);
+
+        // Both suppliers of the first episode have the wrong sound. The chosen file carries the
+        // second episode too, which another copy holds with the wanted sound.
+        let title = in_english(show(7, "A Show", "2020"));
+        let torrents = [
+            ("double", "S01E01E02.mkv", vec![(1, 1), (1, 2)], 1080),
+            ("low", "S01E01.mkv", vec![(1, 1)], 720),
+            ("second", "S01E02.mkv", vec![(1, 2)], 720),
+        ];
+        let (records, listing): (Vec<_>, Vec<_>) = torrents
+            .iter()
+            .map(|(hash, path, episodes, resolution)| {
+                let file = episode_file(path, 1, 7, episodes);
+                let file = rated(file, q(*resolution, 6_000, 1));
+                read_torrent(hash, vec![title.clone()], vec![file])
+            })
+            .unzip();
+        let present: Vec<&TorrentInfo> = listing.iter().collect();
+        for (second, slots) in [(english(), 1), (russian(), 2)] {
+            let read = readings(vec![
+                ("double", "S01E01E02.mkv", russian()),
+                ("low", "S01E01.mkv", russian()),
+                ("second", "S01E02.mkv", second),
+            ]);
+            let tables = judged_in(DecidedTables::default(), &records, &read, &Keeps::new());
+            let plan = plan_missing_episode_slots(
+                &records,
+                &[],
+                &present,
+                OFF,
+                &crate::languages::fixtures::prefs(),
+                tables.decided(),
+            );
+            assert_eq!(plan.len(), slots, "{plan:?}");
+            assert!(plan.iter().all(|c| c.to.hash == "double"), "{plan:?}");
+        }
+    }
+
+    /// A pack serves its two episodes, and another torrent holds one file of both at a lower
+    /// resolution, with the read sound of each file as `pack_second` and `double` say.
+    fn pack_beside_a_double(
+        pack_second: Reading,
+        double: Reading,
+    ) -> (
+        Vec<(String, TorrentRecord)>,
+        Vec<TorrentInfo>,
+        DecidedTables,
+    ) {
+        let title = in_english(show(7, "A Show", "2020"));
+        let file = |path: &str, episodes: &[(u32, u32)], resolution: u16| {
+            rated(episode_file(path, 1, 7, episodes), q(resolution, 6_000, 1))
+        };
+        let (pack, pack_info) = read_torrent(
+            "pack",
+            vec![title.clone()],
+            vec![
+                file("P/S01E01.mkv", &[(1, 1)], 1080),
+                file("P/S01E02.mkv", &[(1, 2)], 1080),
+            ],
+        );
+        let (double_rec, double_info) = read_torrent(
+            "double",
+            vec![title],
+            vec![file("S01E01E02.mkv", &[(1, 1), (1, 2)], 720)],
+        );
+        let records = vec![pack, double_rec];
+        let read = readings(vec![
+            ("pack", "P/S01E01.mkv", english()),
+            ("pack", "P/S01E02.mkv", pack_second),
+            ("double", "S01E01E02.mkv", double),
+        ]);
+        let tables = judged_in(DecidedTables::default(), &records, &read, &Keeps::new());
+        (records, vec![pack_info, double_info], tables)
+    }
+
+    /// Ruling Y of the unread-files plan: a file of two episodes takes the slot of its second one
+    /// when the file that serves it has the wrong sound, and only then.
+    #[test]
+    fn a_file_of_two_episodes_takes_its_second_one_s_slot_off_the_wrong_sound() {
+        let slot = episode_slot(7, 1, 2);
+        for (second, double, moves) in [
+            (russian(), english(), true),
+            (english(), english(), false),
+            (russian(), russian(), false),
+        ] {
+            let case = format!("{:?}, {:?}", second.tracks, double.tracks);
+            let (records, listing, tables) = pack_beside_a_double(second, double);
+            let present: Vec<&TorrentInfo> = listing.iter().collect();
+            let selection = [
+                (episode_slot(7, 1, 1), sel("pack", "P/S01E01.mkv")),
+                (slot.clone(), sel("pack", "P/S01E02.mkv")),
+            ];
+            let prefs = crate::languages::fixtures::prefs();
+            let plan = plan_selection_repoints(
+                &records,
+                &selection,
+                &present,
+                OFF,
+                &prefs,
+                tables.decided(),
+            );
+            let expected = moves.then(|| SlotRepoint {
+                slot: slot.clone(),
+                from: sel("pack", "P/S01E02.mkv"),
+                to: sel("double", "S01E01E02.mkv"),
+            });
+            assert_eq!(plan, Vec::from_iter(expected), "{case}");
+        }
+    }
+
+    /// The same for the second episode without a slot: the slot is made on the file of two
+    /// episodes. The first episode's slot goes by rank, as ever.
+    #[test]
+    fn a_file_of_two_episodes_gets_its_second_one_s_missing_slot_off_the_wrong_sound() {
+        for (second, double, made) in [
+            (russian(), english(), Some("double")),
+            (english(), english(), None),
+            (russian(), russian(), None),
+        ] {
+            let case = format!("{:?}, {:?}", second.tracks, double.tracks);
+            let (records, listing, tables) = pack_beside_a_double(second, double);
+            let present: Vec<&TorrentInfo> = listing.iter().collect();
+            let prefs = crate::languages::fixtures::prefs();
+            let plan =
+                plan_missing_episode_slots(&records, &[], &present, OFF, &prefs, tables.decided());
+            let on = |e: u32| {
+                let slot = episode_slot(7, 1, e);
+                plan.iter()
+                    .find(|c| c.slot == slot)
+                    .map(|c| c.to.hash.as_str())
+            };
+            assert_eq!(on(1), Some("pack"), "{case}");
+            assert_eq!(on(2), made, "{case}");
+        }
+    }
+
+    /// `records` and the film's slot on `on`, stored, with the film's files read as `rows` say.
+    async fn stored(
+        records: &[(String, TorrentRecord)],
+        on: &str,
+        rows: Vec<(&str, Reading)>,
+    ) -> Store {
+        let store = Store::in_memory();
+        for (hash, record) in records {
+            store
+                .put_torrent(hash.clone(), record.clone())
+                .await
+                .unwrap();
+        }
+        store
+            .put_selection(movie_slot(FILM), sel(on, &path_of(on)))
+            .await
+            .unwrap();
+        for (hash, reading) in rows {
+            store
+                .put_reading(
+                    hash.into(),
+                    path_of(hash),
+                    reading.bytes,
+                    reading.tracks,
+                    reading.at,
+                )
+                .await
+                .unwrap();
+        }
+        store
+    }
+
+    /// Run the executor over `listing` with the library idle, and give the hash the film's slot
+    /// then names.
+    async fn served_after(
+        store: &Store,
+        listing: &[TorrentInfo],
+        prefs: &crate::config::QualityPrefs,
+    ) -> String {
+        let meta = film(FILM, "Skyfall", "2012").metadata();
+        let current = crate::tasks::test_support::shown_as_identified(
+            listing
+                .iter()
+                .map(|info| (info.clone(), meta.clone()))
+                .collect(),
+        );
+        let _ = repoint_to_better_copies(
+            store,
+            &ReadActivity::without_startup_grace(),
+            Duration::from_secs(300),
+            &HashSet::new(),
+            &current,
+            OFF,
+            prefs,
+        )
+        .await;
+        store.get_selection(movie_slot(FILM)).await.unwrap().hash
+    }
+
+    /// Rule 22: the mark of a pick whose file has the wrong sound holds nothing, once that file is
+    /// read.
+    #[tokio::test]
+    async fn a_pick_does_not_hold_a_slot_with_the_wrong_sound() {
+        let prefs = crate::languages::fixtures::prefs();
+        let (records, listing) = film_held(&[("big", 1080), ("small", 720)]);
+        for (picked, serves) in [
+            (Some(russian()), "small"),
+            (Some(no_subtitles()), "big"),
+            (None, "big"),
+        ] {
+            let mut rows = vec![("small", english())];
+            rows.extend(picked.clone().map(|reading| ("big", reading)));
+            let store = stored(&records, "big", rows).await;
+            store
+                .put_slot_picks(vec![(movie_slot(FILM), mark("big"))])
+                .await
+                .unwrap();
+            let read = DecidedTables::read(&store, &records, &prefs, 1).await;
+            assert_eq!(
+                read.unwrap().decided().picked(&movie_slot(FILM), "big"),
+                serves == "big",
+                "{picked:?}"
+            );
+            assert_eq!(served_after(&store, &listing, &prefs).await, serves);
+        }
+    }
+
+    /// Without the decisions to keep a file, or the time a language setting changed, nothing moves.
+    #[tokio::test]
+    async fn keeps_that_cannot_be_read_move_nothing() {
+        let prefs = crate::languages::fixtures::prefs();
+        let (records, listing) = film_held(&[("big", 1080), ("small", 720)]);
+        for unreadable in [None, Some("kept_files"), Some("ui_settings")] {
+            let rows = vec![("big", russian()), ("small", english())];
+            let store = stored(&records, "big", rows).await;
+            if let Some(table) = unreadable {
+                store.make_json_table_unreadable(table);
+            }
+            let read = DecidedTables::read(&store, &records, &prefs, 1).await;
+            assert_eq!(read.is_err(), unreadable.is_some(), "{unreadable:?}");
+            // With every table readable the slot moves off the wrong sound.
+            let serves = if unreadable.is_some() { "big" } else { "small" };
+            let served = served_after(&store, &listing, &prefs).await;
+            assert_eq!(served, serves, "{unreadable:?}");
+        }
+    }
+
+    /// Rule 11 and ruling T: a reading that cannot be read is no pass. DMM fetched the Russian 1080p
+    /// copy, and somebody added the English 720p one, which serves. While the readings table cannot
+    /// be read no table is, so no slot moves. A row that does not decode makes its own file due,
+    /// though the check of its fetch passed, and a due file takes no slot from a checked one.
+    #[tokio::test]
+    async fn a_reading_that_cannot_be_read_moves_no_slot() {
+        let prefs = crate::languages::fixtures::prefs();
+        let (mut records, listing) = film_held(&[("big", 1080), ("small", 720)]);
+        records[0].1.origin = Origin::Fetched;
+        let slot = movie_slot(FILM);
+        for damaged in ["nothing", "a row", "the table"] {
+            let rows = vec![("big", russian()), ("small", english())];
+            let store = stored(&records, "small", rows).await;
+            match damaged {
+                "a row" => {
+                    let key = format!("big|{}", path_of("big"));
+                    store.put_raw_row("file_languages", &key, b"not a reading");
+                }
+                "the table" => store.make_json_table_unreadable("file_languages"),
+                _ => {}
+            }
+            let read = DecidedTables::read(&store, &records, &prefs, 1).await;
+            assert_eq!(read.is_err(), damaged == "the table", "{damaged}");
+            if let Ok(tables) = read {
+                let of = |hash: &str| tables.judged.standing(hash, &path_of(hash), &slot);
+                let big = match damaged {
+                    "a row" => Standing::Due,
+                    _ => Standing::WrongSound,
+                };
+                assert_eq!(of("big"), big, "{damaged}");
+                assert_eq!(of("small"), Standing::Passed { stated: true });
+            }
+            let served = served_after(&store, &listing, &prefs).await;
+            assert_eq!(served, "small", "{damaged}");
+        }
+    }
+
+    /// Rule 14: for the day after a language setting changed no slot moves, and a missing episode
+    /// slot is still made.
+    #[tokio::test]
+    async fn no_slot_moves_for_a_day_after_a_language_setting_changed() {
+        let prefs = crate::languages::fixtures::prefs();
+        let now = crate::now_unix_secs();
+        let (records, listing) = film_held(&[("big", 1080), ("small", 720)]);
+        for (ago, serves) in [(6 * 3600, "big"), (2 * 86_400, "small")] {
+            let rows = vec![("big", russian()), ("small", english())];
+            let store = stored(&records, "big", rows).await;
+            store
+                .set_ui_setting("languages_changed_at", (now - ago).to_string())
+                .await
+                .unwrap();
+            let tables = DecidedTables::read(&store, &records, &prefs, now)
+                .await
+                .unwrap();
+            assert_eq!(tables.settling, serves == "big", "{ago}");
+            assert_eq!(served_after(&store, &listing, &prefs).await, serves);
+        }
+
+        let (records, listing) = single_and_pack();
+        let store = Store::in_memory();
+        for (hash, record) in records {
+            store.put_torrent(hash, record).await.unwrap();
+        }
+        store
+            .set_ui_setting("languages_changed_at", now.to_string())
+            .await
+            .unwrap();
+        let meta = show(7, "A Show", "2020").metadata();
+        let current = crate::tasks::test_support::shown_as_identified(
+            listing.into_iter().map(|i| (i, meta.clone())).collect(),
+        );
+        let made = repoint_to_better_copies(
+            &store,
+            &ReadActivity::without_startup_grace(),
+            Duration::from_secs(300),
+            &HashSet::new(),
+            &current,
+            OFF,
+            &prefs,
+        )
+        .await;
+        assert_eq!(made, 1);
+        assert!(store.get_selection(episode_slot(7, 1, 1)).await.is_some());
+    }
+
     /// Decision 11: a pass that cannot read the turned-away releases, the marks or the pick
     /// requests moves and creates no slot that tick, and says so at warn.
     #[tokio::test]
@@ -3705,7 +4893,7 @@ mod tests {
                 "{table}"
             );
             assert!(
-                logs.contains("selection: the turned-away releases or the picks could not be read"),
+                logs.contains("selection: what an admin decided could not be read"),
                 "{table}: {logs}"
             );
         }

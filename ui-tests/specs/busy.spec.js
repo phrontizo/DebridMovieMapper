@@ -914,6 +914,10 @@ const WAITS = [
   // A mark of a copy as bad, which reads the lists and the records to say what DMM does next, and
   // writes the mark.
   ['POST', /^\/ui\/copy\/[0-9a-f]{16}\/bad$/, null, 'Marking…'],
+  // A keep of a copy's file whatever its languages, which reads the languages, the marks and the
+  // slots before it writes the decision and the slots; and its end.
+  ['POST', /^\/ui\/copy\/[0-9a-f]{16}\/keep$/, null, 'Keeping…'],
+  ['POST', /^\/ui\/copy\/[0-9a-f]{16}\/unkeep$/, null, 'Stopping…'],
   // A member's change of a title on her own list, the same three steps as a copy's change.
   ['GET', /^\/ui\/title\/[ms]\/\d+\/change$/, (f) => f.labels.includes('Search'), 'Searching…'],
   ['GET', /^\/ui\/title\/[ms]\/\d+\/change$/, (f) => f.labels.includes('Next'), 'Checking…'],
@@ -972,7 +976,7 @@ function formKinds() {
 }
 
 /**
- * The twenty-six kinds of form that wait which the survey draws, by address: every one of [`WAITS`],
+ * The twenty-eight kinds of form that wait which the survey draws, by address: every one of [`WAITS`],
  * setup's two that wait only with Jellyfin included, since the setup scenario has Jellyfin, but a
  * member's search and season and episode forms, since the survey shows only her confirming screen,
  * that of her film, the household's film 120.
@@ -996,6 +1000,8 @@ const WAITING_SEEN = [
   'POST /ui/copy/{id}/change: Changing…',
   'POST /ui/copy/{id}/undo: Removing…',
   'POST /ui/copy/{id}/bad: Marking…',
+  'POST /ui/copy/{id}/keep: Keeping…',
+  'POST /ui/copy/{id}/unkeep: Stopping…',
   'POST /ui/title/m/120/change: Changing…',
   'GET /ui/title/m/{id}: Searching…',
   'GET /ui/title/s/{id}: Searching…',

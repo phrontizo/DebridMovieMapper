@@ -15,7 +15,7 @@ Each table is a page and each row a control.
 "Result" says whether the press did what its words promise, by the check the walk makes for it, whether it was refused for a reason the page gives, or whether it failed.
 A link that leaves the pages is listed with where it leads, and not followed.
 
-68 pages, 1209 controls on them, 729 presses.
+71 pages, 1259 controls on them, 752 presses.
 
 ## signin
 
@@ -712,6 +712,33 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Remove the correction" | POST /ui/copy/{id}/undo (file, drawn) | 303, 200 | /ui/copy/{id}?did=undone&file=1 | "The.Quiet.Harbour.1080p.BluRay.x264"; notice: "Correction removed: The.Quiet.Harbour.Director.Commentary.mkv is a file beside The Quiet Harbour (2019) again." | Done: says what the file is again |
 | Link "Back to the copy" | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "The.Quiet.Harbour.1080p.BluRay.x264" | Done: shows the page it names |
 
+## copy-pack
+
+In the `household` scenario, signed in as the admin: 28 controls, 19 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
+
+| Control | Sent | Answer | Ended on | The page there | Result |
+|---|---|---|---|---|---|
+| Link "Mark as bad" | GET /ui/copy/{id}/bad | 200 | /ui/copy/{id}/bad | "Mark as bad" | Done: shows the page it names |
+| Link "Change" (Zynd Valley (2019), a show) | GET /ui/copy/{id}/change?title=s.212 | 200 | /ui/copy/{id}/change?title=s.212 | "Change Zynd Valley (2019)" | Done: shows the page it names |
+| Link "Not a film or an episode" (Zynd Valley (2019), a show) | GET /ui/copy/{id}/change?title=s.212&to=none | 200 | /ui/copy/{id}/change?title=s.212&to=none | "Change Zynd Valley (2019)" | Done: shows the page it names |
+| Link "Change" (/Zynd.Valley.S01.1080p.BluRay.x264/Zynd.Valley.S01E01.1080p.…) | GET /ui/copy/{id}/change?file=0 | 200 | /ui/copy/{id}/change?file=0 | "Change what this file is" | Done: shows the page it names |
+| Link "Not a film or an episode" (/Zynd.Valley.S01.1080p.BluRay.x264/Zynd.Valley.S01E01.1080p.…) | GET /ui/copy/{id}/change?file=0&to=none | 200 | /ui/copy/{id}/change?file=0&to=none | "Change what this file is" | Done: shows the page it names |
+| Link "Mark this episode as bad: S01E01" (/Zynd.Valley.S01.1080p.BluRay.x264/Zynd.Valley.S01E01.1080p.…) | GET /ui/copy/{id}/bad?file=0 | 200 | /ui/copy/{id}/bad?file=0 | "Mark this episode as bad" | Done: shows the page it names |
+| Link "Change" (/Zynd.Valley.S01.1080p.BluRay.x264/Zynd.Valley.S01E02.1080p.…) | GET /ui/copy/{id}/change?file=1 | 200 | /ui/copy/{id}/change?file=1 | "Change what this file is" | Done: shows the page it names |
+| Link "Not a film or an episode" (/Zynd.Valley.S01.1080p.BluRay.x264/Zynd.Valley.S01E02.1080p.…) | GET /ui/copy/{id}/change?file=1&to=none | 200 | /ui/copy/{id}/change?file=1&to=none | "Change what this file is" | Done: shows the page it names |
+| Link "Keep this file anyway: S01E03" (/Zynd.Valley.S01.1080p.BluRay.x264/Zynd.Valley.S01E03.1080p.…) | GET /ui/copy/{id}/keep?file=2 | 200 | /ui/copy/{id}/keep?file=2 | "Keep this file anyway" | Done: shows the page it names |
+| Link "Change" (/Zynd.Valley.S01.1080p.BluRay.x264/Zynd.Valley.S01E03.1080p.…) | GET /ui/copy/{id}/change?file=2 | 200 | /ui/copy/{id}/change?file=2 | "Change what this file is" | Done: shows the page it names |
+| Link "Not a film or an episode" (/Zynd.Valley.S01.1080p.BluRay.x264/Zynd.Valley.S01E03.1080p.…) | GET /ui/copy/{id}/change?file=2&to=none | 200 | /ui/copy/{id}/change?file=2&to=none | "Change what this file is" | Done: shows the page it names |
+| Link "Mark this episode as bad: S01E03" (/Zynd.Valley.S01.1080p.BluRay.x264/Zynd.Valley.S01E03.1080p.…) | GET /ui/copy/{id}/bad?file=2 | 200 | /ui/copy/{id}/bad?file=2 | "Mark this episode as bad" | Done: shows the page it names |
+| Link "Change" (/Zynd.Valley.S01.1080p.BluRay.x264/Zynd.Valley.S01E04.1080p.…) | GET /ui/copy/{id}/change?file=3 | 200 | /ui/copy/{id}/change?file=3 | "Change what this file is" | Done: shows the page it names |
+| Link "Not a film or an episode" (/Zynd.Valley.S01.1080p.BluRay.x264/Zynd.Valley.S01E04.1080p.…) | GET /ui/copy/{id}/change?file=3&to=none | 200 | /ui/copy/{id}/change?file=3&to=none | "Change what this file is" | Done: shows the page it names |
+| Link "Mark this episode as bad: S01E04" (/Zynd.Valley.S01.1080p.BluRay.x264/Zynd.Valley.S01E04.1080p.…) | GET /ui/copy/{id}/bad?file=3 | 200 | /ui/copy/{id}/bad?file=3 | "Mark this episode as bad" | Done: shows the page it names |
+| Link "Stop keeping it: S01E05" (/Zynd.Valley.S01.1080p.BluRay.x264/Zynd.Valley.S01E05.1080p.…) | GET /ui/copy/{id}/unkeep?file=4 | 200 | /ui/copy/{id}/unkeep?file=4 | "Stop keeping it" | Done: shows the page it names |
+| Link "Change" (/Zynd.Valley.S01.1080p.BluRay.x264/Zynd.Valley.S01E05.1080p.…) | GET /ui/copy/{id}/change?file=4 | 200 | /ui/copy/{id}/change?file=4 | "Change what this file is" | Done: shows the page it names |
+| Link "Not a film or an episode" (/Zynd.Valley.S01.1080p.BluRay.x264/Zynd.Valley.S01E05.1080p.…) | GET /ui/copy/{id}/change?file=4&to=none | 200 | /ui/copy/{id}/change?file=4&to=none | "Change what this file is" | Done: shows the page it names |
+| Link "Mark this episode as bad: S01E05" (/Zynd.Valley.S01.1080p.BluRay.x264/Zynd.Valley.S01E05.1080p.…) | GET /ui/copy/{id}/bad?file=4 | 200 | /ui/copy/{id}/bad?file=4 | "Mark this episode as bad" | Done: shows the page it names |
+
 ## copy-bad-form
 
 In the `household` scenario, signed in as the admin: 11 controls, 2 controls pressed here.
@@ -720,6 +747,26 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
 | Button "Mark as bad" | POST /ui/copy/{id}/bad (file, reason); chose: reason | 303, 200 | /ui/copy/{id}?did=bad&file=2 | "Zynd.Valley.S01.1080p.BluRay.x264"; notice: "S01E03 marked as bad. DMM fetches a replacement and keeps this copy until one passes its checks." | Done: says the copy is marked as bad and what DMM does next |
+| Link "Back to the copy" | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "Zynd.Valley.S01.1080p.BluRay.x264" | Done: shows the page it names |
+
+## copy-keep
+
+In the `household` scenario, signed in as the admin: 11 controls, 2 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
+
+| Control | Sent | Answer | Ended on | The page there | Result |
+|---|---|---|---|---|---|
+| Button "Keep it" | POST /ui/copy/{id}/keep (file, path) | 303, 200 | /ui/copy/{id}?did=kept&file=2 | "Zynd.Valley.S01.1080p.BluRay.x264"; notice: "Kept." | Done: says the file is kept |
+| Link "Back to the copy" | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "Zynd.Valley.S01.1080p.BluRay.x264" | Done: shows the page it names |
+
+## copy-unkeep
+
+In the `household` scenario, signed in as the admin: 11 controls, 2 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
+
+| Control | Sent | Answer | Ended on | The page there | Result |
+|---|---|---|---|---|---|
+| Button "Stop keeping it" | POST /ui/copy/{id}/unkeep (file, path) | 303, 200 | /ui/copy/{id}?did=unkept&file=4 | "Zynd.Valley.S01.1080p.BluRay.x264"; notice: "No longer kept." | Done: says the file is no longer kept |
 | Link "Back to the copy" | GET /ui/copy/{id} | 200 | /ui/copy/{id} | "Zynd.Valley.S01.1080p.BluRay.x264" | Done: shows the page it names |
 
 ## copy-marked-bad

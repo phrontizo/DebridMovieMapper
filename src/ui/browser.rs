@@ -1782,8 +1782,11 @@ const MARKED_SHOW: (MediaType, u64) = (MediaType::Show, 212);
 /// it holds:
 /// - [`MARKED_FILM`], Zyl Moor, whose copy Alex marked as bad four days ago for its sound, and
 ///   whose search for a replacement found nothing yesterday.
-/// - [`MARKED_SHOW`], Zynd Valley, whose first season is one pack of a file for each of its three
-///   episodes, whose S01E02 Alex marked as bad two days ago for its language.
+/// - [`MARKED_SHOW`], Zynd Valley, made in English, whose first season is one pack of a file for
+///   each of its five episodes, whose S01E02 Alex marked as bad two days ago for its language. DMM
+///   read a file of each kind of the pack: S01E01 has English sound and subtitles, S01E02 Russian
+///   sound, S01E03 no subtitles, and S01E04 is not read yet. S01E05 has French sound, and Alex
+///   keeps it whatever its languages since three days ago.
 ///
 /// The titles, each with its page's address and its name, and the pages of the two copies.
 async fn hold_marked_bad(app: &AppState, alex: &UserRecord, james: &UserRecord, now: u64) -> Value {
@@ -1813,8 +1816,8 @@ async fn hold_marked_bad(app: &AppState, alex: &UserRecord, james: &UserRecord, 
             MARKED_SHOW.1,
             TitleRecord {
                 status: Some(ShowStatus::Ended),
-                episode_count: Some(3),
-                aired_episode_count: Some(3),
+                episode_count: Some(5),
+                aired_episode_count: Some(5),
                 ..record(
                     "Zynd Valley",
                     "2019",
@@ -1840,12 +1843,17 @@ async fn hold_marked_bad(app: &AppState, alex: &UserRecord, james: &UserRecord, 
         ))],
     );
     let pack_name = "Zynd.Valley.S01.1080p.BluRay.x264";
+    let pack_file = |e: u32| format!("/{pack_name}/Zynd.Valley.S01E0{e}.1080p.BluRay.x264.mkv");
     let pack_copy = added_directly(
-        vec![show(MARKED_SHOW.1, "Zynd Valley", "2019")],
-        (1..=3)
+        vec![crate::languages::fixtures::in_english(show(
+            MARKED_SHOW.1,
+            "Zynd Valley",
+            "2019",
+        ))],
+        (1..=5)
             .map(|e| {
                 hd_file(episode_file(
-                    &format!("/{pack_name}/Zynd.Valley.S01E0{e}.1080p.BluRay.x264.mkv"),
+                    &pack_file(e),
                     1_500_000_000,
                     MARKED_SHOW.1,
                     &[(1, e)],
@@ -1946,6 +1954,37 @@ async fn hold_marked_bad(app: &AppState, alex: &UserRecord, james: &UserRecord, 
         .unwrap();
     store
         .record_fetch_miss(movie_slot(MARKED_FILM.1), ago(1))
+        .await
+        .unwrap();
+    let read: [(u32, &[&str], &[&str]); 4] = [
+        (1, &["eng"], &["eng"]),
+        (2, &["rus"], &["eng"]),
+        (3, &["eng"], &[]),
+        (5, &["fre"], &["eng"]),
+    ];
+    for (e, sound, subtitles) in read {
+        let tracks = crate::languages::fixtures::mkv(sound, subtitles);
+        store
+            .put_reading(
+                pack_hash.clone(),
+                pack_file(e),
+                1_500_000_000,
+                tracks,
+                ago(1),
+            )
+            .await
+            .unwrap();
+    }
+    let kept = crate::languages::Keep {
+        by: alex.id.clone(),
+        by_name: alex.name.clone(),
+        at: ago(3),
+        bytes: 1_500_000_000,
+        ended_for: Vec::new(),
+        slots: Vec::new(),
+    };
+    store
+        .keep_files(pack_hash.clone(), vec![(pack_file(5), kept)])
         .await
         .unwrap();
     list(store, james, &MARKED_FILM, EntryOrigin::Ui, false, ago(15)).await;
@@ -2131,6 +2170,8 @@ async fn household_of(jellyfin: bool) -> Scenario {
     let stubs = Stubs::start().await;
     let mut settings = seeded(&stubs);
     settings.identity.debrid_account = Some(ACCOUNT.to_string());
+    // English subtitles are wanted, so a file without them is drawn as one that fails the check.
+    settings.quality.subtitle_language = "en".to_string();
     if jellyfin {
         name_jellyfin(&mut settings, &stubs);
     }
@@ -3804,8 +3845,8 @@ mod tests {
 
     /// The admin's stops of a mark as bad draw what the specs check: the film's copy marked as
     /// bad, whose search found nothing else since, offers no mark of its own; the pack with S01E02
-    /// marked offers a mark of the whole copy and of each of its two other episodes, and the form
-    /// of the third asks why with five radio buttons and one filled button. Each title's page lists
+    /// marked offers a mark of the whole copy and of each of its other episodes, and the form of
+    /// the third asks why with five radio buttons and one filled button. Each title's page lists
     /// what was turned away for it.
     #[tokio::test]
     async fn the_households_marked_bad_copies_draw_what_the_specs_check() {
@@ -3823,12 +3864,47 @@ mod tests {
         assert!(page.contains("S01E02 marked as bad by Alex on "), "{page}");
         for href in [
             format!(r#"<a href="{pack}/bad">Mark as bad</a>"#),
-            format!(r#"<a href="{pack}/bad?file=0">Mark this episode as bad</a>"#),
-            format!(r#"<a href="{pack}/bad?file=2">Mark this episode as bad</a>"#),
+            format!(
+                r#"<a href="{pack}/bad?file=0" aria-label="Mark this episode as bad: S01E01">Mark this episode as bad</a>"#
+            ),
+            format!(
+                r#"<a href="{pack}/bad?file=2" aria-label="Mark this episode as bad: S01E03">Mark this episode as bad</a>"#
+            ),
+            format!(
+                r#"<a href="{pack}/bad?file=3" aria-label="Mark this episode as bad: S01E04">Mark this episode as bad</a>"#
+            ),
+            format!(
+                r#"<a href="{pack}/bad?file=4" aria-label="Mark this episode as bad: S01E05">Mark this episode as bad</a>"#
+            ),
         ] {
             assert!(page.contains(&href), "{href}: {page}");
         }
         assert!(!page.contains(&format!("{pack}/bad?file=1")), "{page}");
+
+        // The stops of a keep: S01E03 lacks the wanted subtitles and is offered one, and S01E05,
+        // which Alex keeps, is offered its end. S01E02, marked as bad, is offered none.
+        for href in [
+            format!(
+                r#"<a href="{pack}/keep?file=2" aria-label="Keep this file anyway: S01E03">Keep this file anyway</a>"#
+            ),
+            format!(
+                r#"<a href="{pack}/unkeep?file=4" aria-label="Stop keeping it: S01E05">Stop keeping it</a>"#
+            ),
+        ] {
+            assert_eq!(page.matches(&href).count(), 1, "{href}: {page}");
+        }
+        assert!(!page.contains(&format!("{pack}/keep?file=1")), "{page}");
+        for (path, button) in [
+            (format!("{pack}/keep?file=2"), "Keep it"),
+            (format!("{pack}/unkeep?file=4"), "Stop keeping it"),
+        ] {
+            let screen = page_of(&s, "admin", &path).await;
+            assert_eq!(
+                crate::ui::test_support::filled_buttons(&screen),
+                [button],
+                "{path}: {screen}"
+            );
+        }
 
         let form = page_of(&s, "admin", &format!("{pack}/bad?file=2")).await;
         assert_eq!(form.matches(r#"type="radio""#).count(), 5, "{form}");
@@ -3852,6 +3928,41 @@ mod tests {
             // the film's search that found nothing included.
             assert_eq!(ribbon_in(&page), None, "{page}");
         }
+    }
+
+    /// The pack's page, which the survey of every page draws, says under each episode file what
+    /// DMM read of its languages: one file passed, one has the wrong sound, one lacks the wanted
+    /// subtitles, one is not checked yet, and one Alex keeps whatever its languages. The film's
+    /// copy added at the debrid service is not read yet either.
+    #[tokio::test]
+    async fn the_households_pack_says_what_languages_each_file_has() {
+        let s = household().await;
+        let pack = s.json["copies"]["pack"].as_str().unwrap();
+        let page = page_of(&s, "admin", pack).await;
+        for line in [
+            "Sound: English. Subtitles: English.",
+            "Sound: Russian. Subtitles: English.",
+            "Its sound is not in the language set. DMM replaces it when it finds a better release.",
+            "Sound: English. No subtitles.",
+            "It has no subtitles in the language set. DMM replaces it when it finds one with the \
+             same picture or better.",
+            "DMM has not checked its languages yet.",
+            "Sound: French. Subtitles: English.",
+        ] {
+            let drawn = format!(r#"<p class="languages">{line}</p>"#);
+            assert_eq!(page.matches(&drawn).count(), 1, "{line}: {page}");
+        }
+        let kept = regex::Regex::new(
+            r#"<p class="languages">Kept by Alex on \d{1,2} [A-Z][a-z]{2}, though its sound is not in the language set\.</p>"#,
+        )
+        .unwrap();
+        assert_eq!(kept.find_iter(&page).count(), 1, "{page}");
+        let film = s.json["copies"]["marked_bad"].as_str().unwrap();
+        let page = page_of(&s, "admin", film).await;
+        assert!(
+            page.contains(r#"<p class="languages">DMM has not checked its languages yet.</p>"#),
+            "{page}"
+        );
     }
 
     /// The member's stops of the change of a title on her own list draw what the specs press: her

@@ -321,6 +321,9 @@ pub struct MockProvider {
     /// `fail_get_torrents`), so a test can fail a LATER listing — e.g. the upgrade engine's post-stage
     /// prune listing — while an earlier one (its pre-add presence check) succeeds.
     pub fail_get_torrents_after: Option<usize>,
+    /// When `true`, `get_torrents` also lists every torrent added (with `torrent_info_by_id`, whose
+    /// ids are infohashes) and none that was deleted, as an account does over several passes.
+    pub lists_what_changed: bool,
     /// Counts `get_torrents` calls (drives `fail_get_torrents_after`).
     pub get_torrents_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// When `true`, `delete_torrent` returns a `reqwest::Error` (still recording the attempted id)
@@ -350,6 +353,11 @@ pub struct MockProvider {
     /// test can tell which file of a torrent was resolved: the flat `resolved_url` is the same for
     /// every file.
     pub resolve_by_link: bool,
+    /// Torrent ids whose `resolve_url` answers an error with this HTTP status, so a test can tell
+    /// a busy service (429) from a refusal.
+    pub resolve_status: std::collections::HashMap<String, u16>,
+    /// Records the torrent id of every `resolve_url` call, in call order.
+    pub resolve_calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     /// What `account_id` answers: this id, or with none (the default) a 503, as from a provider
     /// that is down. Shared, so a test can bring the provider back between two calls.
     pub account_id: std::sync::Arc<std::sync::Mutex<Option<String>>>,
@@ -373,6 +381,18 @@ impl DebridProvider for MockProvider {
         if self.fail_get_torrents || self.fail_get_torrents_after.is_some_and(|ok| call >= ok) {
             // Drive an immediate URL-parse failure to produce a reqwest::Error without any I/O.
             return reqwest::Client::new().get("").send().await.map(|_| vec![]);
+        }
+        if self.lists_what_changed {
+            let deleted = self.deleted.lock().unwrap();
+            let added = self.added.lock().unwrap();
+            let added = added.iter().map(|hash| Torrent {
+                id: hash.clone(),
+                hash: hash.clone(),
+                status: "downloaded".into(),
+                ..Default::default()
+            });
+            let all = self.torrents.iter().cloned().chain(added);
+            return Ok(all.filter(|t| !deleted.contains(&t.id)).collect());
         }
         Ok(self.torrents.clone())
     }
@@ -433,6 +453,14 @@ impl DebridProvider for MockProvider {
         Ok(())
     }
     async fn resolve_url(&self, loc: &FileLocator) -> Result<String, crate::error::AppError> {
+        self.resolve_calls
+            .lock()
+            .unwrap()
+            .push(loc.torrent_id.clone());
+        if let Some(&status) = self.resolve_status.get(&loc.torrent_id) {
+            let status = reqwest::StatusCode::from_u16(status).expect("a status code");
+            return Err(synthetic_status_error(status, b"resolve refused").into());
+        }
         if self.resolve_by_link {
             return loc.link.clone().ok_or(crate::error::AppError::Unavailable);
         }

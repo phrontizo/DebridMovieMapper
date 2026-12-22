@@ -1,14 +1,15 @@
 //! The screens of a change of what a copy's files are, drawn by a copy's page for an admin and by a
 //! title's page for a member changing a title on their own list: the search for the right title,
 //! the season and episode of a show chosen for one file or one episode, the screen that says what
-//! the change does and confirms it, and a refusal in place of any of them.
+//! the change does and confirms it, and a refusal in place of any of them. A copy's page draws the
+//! screens that keep a file whatever its languages, or stop keeping it, with the same parts.
 
 use super::copy::{record_name, sentences_for, To, CHANGING, CHECKING};
 use super::not_found;
 use crate::correcting::{Plan, Refused, Target};
 use crate::scraper::MediaKind;
 use crate::torrents::TitleRef;
-use crate::ui::html::{layout, Nav};
+use crate::ui::html::{layout, Nav, Notice};
 use crate::ui::http::{page, Form};
 use crate::ui::title_search::{
     find_by_imdb, imdb_number, query_of, read_searches, results_region, results_said, searches_of,
@@ -102,10 +103,28 @@ impl Steps<'_> {
 
     /// The screen with a refusal in the problem colour and the way back, and no button.
     pub(super) fn refused(&self, refused: Refused, sentence: &str) -> Response<Body> {
+        self.stopped((self.words.status)(refused), sentence)
+    }
+
+    /// The screen with `sentence` in the problem colour and the way back, and no button, answering
+    /// with `status`.
+    pub(super) fn stopped(&self, status: StatusCode, sentence: &str) -> Response<Body> {
         self.screen(
-            (self.words.status)(refused),
+            status,
             html! {
                 p.problem role="alert" { (sentence) }
+                p.alone { (self.back()) }
+            },
+        )
+    }
+
+    /// The screen with `sentence` as a plain notice and the way back, and no button: a step that
+    /// was done already, which is no problem.
+    pub(super) fn done_already(&self, sentence: &str) -> Response<Body> {
+        self.screen(
+            StatusCode::OK,
+            html! {
+                (Notice::plain(sentence))
                 p.alone { (self.back()) }
             },
         )
@@ -332,14 +351,29 @@ impl Steps<'_> {
             .collect();
         let said = sentences_for(&plan, &users, &listings, &|_| None, Some(&self.ctx.user.id));
         let status = problem.map_or(StatusCode::OK, self.words.status);
+        let mut confirm = confirm;
+        confirm.fields.push(("drawn", drawn));
+        self.confirms(status, problem.map(self.words.sent), &said, &confirm)
+    }
+
+    /// A confirming screen that says `said`, what the step does, one sentence a line, above a form
+    /// with one filled button that sends `confirm`'s fields, and the way back. `problem` is drawn
+    /// above them in the problem colour.
+    pub(super) fn confirms(
+        &self,
+        status: StatusCode,
+        problem: Option<&str>,
+        said: &[String],
+        confirm: &Confirm,
+    ) -> Response<Body> {
         self.screen(
             status,
             html! {
                 @if let Some(problem) = problem {
-                    p.problem role="alert" { ((self.words.sent)(problem)) }
+                    p.problem role="alert" { (problem) }
                 }
                 ul.effects {
-                    @for sentence in &said {
+                    @for sentence in said {
                         li { (sentence) }
                     }
                 }
@@ -348,7 +382,6 @@ impl Steps<'_> {
                         @for (name, value) in &confirm.fields {
                             input type="hidden" name=(name) value=(value);
                         }
-                        input type="hidden" name="drawn" value=(drawn);
                         button.primary type="submit" { (confirm.button) }
                     }
                     (self.back())

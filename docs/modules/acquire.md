@@ -9,6 +9,15 @@ The scan tick stops it so while a switch to another debrid account waits (`accou
 The configuration gives the quality prefs, `MAX_ACQUIRE_ATTEMPTS`, `STALL_TIMEOUT_SECS` and `ACQUIRE_DEAD_TIMEOUT_SECS`, and the re-acquire `observe` starts for a copy it rejects runs under `observe`'s configuration.
 A save that lands in the middle of an `acquire` does not change that call's preferences (`a_run_keeps_the_configuration_it_started_with`).
 `probe_file` and `audio_unchecked`, which the upgrade engine calls, take the prefs from the caller, so a pass probes under the configuration it started with.
+Whenever a probe gives tracks, `verify_file` stores them with the file's listed size (`Store::put_reading`) before it judges them, so the checks of `observe`, of the upgrade's staging and of a pick each leave a reading, also for a release they then reject (`a_fetch_check_stores_what_it_read`, `a_staged_upgrade_rejected_for_its_sound_stores_what_was_read`).
+A probe that fails stores nothing, and a reading that cannot be stored is logged and changes no verdict (`a_reading_that_cannot_be_stored_changes_no_verdict`).
+`read_tracks` reads and stores the tracks of a library file for the reading job, and judges nothing (`language_check.md`).
+It resolves the file once and probes it once, and answers a `TrackRead` (`reading_a_library_file_stores_it_and_tells_a_busy_service_from_no_answer`).
+A file in which nothing could be parsed is `Unparsed`, and nothing is stored for it: the job stores a reading with no tracks through `store_tracks` once three runs in a row got that answer.
+A 429 on the resolve or from the CDN is `Busy`.
+Any other failed resolve is `NoAnswer`, and so is any other failed read.
+The provider forgets the address it gave (`DebridProvider::invalidate`) only when the CDN refused it with a 403, 404 or 410, because players share that address; `verify_file` has it forgotten after every failed read.
+Tracks that cannot be stored are `NoAnswer` too, so the job waits longer between its tries of the file (`a_library_file_read_and_not_stored_gave_no_answer`).
 `rank_candidates` is the scrape, blacklist filter and rank that `acquire` starts with, on its own: it returns the candidates `acquire` would try, best first, and adds and records nothing.
 `acquire` runs the same steps through the private `scrape_and_rank`, which also returns how many candidates the scrape found, so its log lines read as they did before.
 `rank_candidates` does not look at the fetching flag, since a scrape adds nothing, and a failed scrape is its error; `acquire` logs that error at warn and answers `TemporarilyUnavailable`.
@@ -81,6 +90,8 @@ Until it is complete it stays `Pending` (`a_re_added_lapsed_copy_added_directly_
 A lapsed copy added directly that was still `Pending`, a move's not yet settled, is checked as a move's is.
 `observe` never sets a re-added copy aside as a set, even when the add brought back no file list or the process has restarted since (`a_re_added_lapsed_set_whose_file_list_came_late_is_not_set_aside`, `a_re_added_lapsed_set_is_not_set_aside_after_a_restart`).
 When the add returns the file list, a record whose files are read has them named as the new account lists them first (ruling 25, `TorrentRecord::name_files_as_listed`).
+The release's stored readings and kept files are named so before the record is written, whether or not its files are read (`Store::name_languages_as_listed`); a failure is logged.
+When it failed, or the add returned no list, `observe` does it for a torrent a move brought over, and the scan does it for any other before it first reads the files of the record (`tasks.md`).
 It is written through `Store::put_torrent_if_absent`, and over the record of a lapsed copy that `acquire` adds again, the only record a fetch adds a hash under.
 A hash recorded by someone else between the second look and the write keeps its record, and the torrent the add returned is left to it.
 The selection picks the file `placing::fetch_target` checks for a film, the largest video unless the torrent holds several of feature length, and every video for a show (`select_ids_for`).
@@ -154,6 +165,8 @@ A file the release's corrections place supplies the episodes its correction name
 The lists are read once a tick, and only while such a torrent with its files read is there; a read that fails leaves those torrents for the next tick.
 A torrent a move brought over has its read files named as the new account lists them as soon as `observe` has its listing, when the add did not have it (ruling 25, `Store::name_files_as_listed`).
 When that write fails, `observe` checks and settles nothing of the torrent in that tick, so it is never settled under the old paths, and the next tick names its files again (`a_failed_renaming_leaves_a_moved_torrent_for_the_next_tick`).
+`observe` names the kept files and the stored readings of such a torrent in the same step, even when the record's files already have the listed names, and waits the same way when the kept files cannot be named (`a_moved_torrent_waits_until_its_kept_file_is_named_as_listed`).
+Readings that cannot be read or written hold no torrent back (rule 11 of the unread-files design).
 When nothing is selected yet, `observe` selects what the add selects (`select_ids_for_record`): the files of a record whose files are read, else the files a fetch selects.
 A record that is only shown (rule 7) is never settled or removed.
 When `fail_and_reacquire` removes a torrent, it blacklists the hash for the title the torrent was checked against, unless it sets a set aside.
@@ -232,6 +245,12 @@ A name that does carry a title is identified by itself, so `Other.Show.S01E05.mk
 A show request identifies through `identification::identify_name_with_show_hint`, so a same-titled film never wins a show's title check; the mirror and movie identification pass no hint.
 The title check also requires the identification's media type to match the request (TMDB's movie and TV ids overlap).
 On pass — marks `Verified`, records `provides` (which episodes the hash supplies; `show_episode_files`: the coded files' episodes from `episode_files`, each listed once, from the first selected file in provider order that carries it, plus the code-less files `codeless_episode_files` maps, so a pack holding an episode twice is slotted on the file `observe` probed) + `quality`, writes `selection` entries (a series pack takes a sibling-episode slot held by another owned release only when `selection::takes_slot_from` allows it: the served rank of each copy's file (resolution, then source tier, then checked before unchecked, an untagged axis the lowest) must be higher, a checked copy giving way to an unchecked one only for a higher resolution, and at equal rank the score decides; with no quality on either side the slot is kept.
+Before that comparison the gate asks what the languages of the two files count as (`languages::takes_slot`), judged with the reading this check has just stored (`observe_pack_slot_gate_asks_the_sound_before_the_quality`).
+A holder with the wrong sound gives the slot up, a picked one too, and a kept file keeps it.
+The pack takes no slot with a file that has the wrong sound, nor with an unread one from a checked copy.
+A slot another copy holds stays with it while the records or what an admin decided cannot be read, and for a day after a language setting changed (`observe_pack_slot_gate_leaves_a_kept_file_and_waits_out_a_changed_setting`).
+A film's slot goes to the copy just checked, except that it stays with a file an admin keeps for the film, and with any other copy while the kept files cannot be read (rule 34, `observe_leaves_a_film_slot_a_kept_file_holds`).
+A kept file whose copy is turned away for the film gives the slot up.
 The old holder's file counts at its own quality, read as the selection repoint reads the file a slot serves (`selection::episode_slot_quality`: a file its record does not place on the show at the copy's quality), so that pass does not move the slot back on the old holder's account.
 The pack's file counts at the quality the settle wrote, its copy's, which a fetch gives every file of its copy; a torrent a move brought over keeps each file's own (rule 45), and where the file it offers differs from its copy the repoint can move the slot once, deleting nothing); on fail — `fail_and_reacquire` deletes the hash under every listing id of it (`observe`'s `ids_by_hash`).
 Only once every delete has succeeded does it blacklist the hash, drop its records (`Store::forget_torrent`) and re-scrape for the next candidate.
@@ -256,6 +275,7 @@ A pass also drops the figure of a copy whose record another job removed, and aft
 A probe that keeps coming back **`Transient`** (CDN momentarily unavailable) is re-probed every tick for the first `MAX_VERIFY_ATTEMPTS`, then on a `VERIFY_BACKOFF` (1h) cadence — it is **never accepted unverified** (so a wrong-language release can't freeze into the library); it is treated as effectively broken and replaced (blacklist + re-acquire) only by a re-probe that still defers once it is past `VERIFY_DEADLINE_SECS` (24h, anchored on the persisted `added_at`) and has itself been deferring for at least `VERIFY_DEADLINE_MIN_DEFER` (2 h; in memory, so a restart starts it over).
 So a download that took longer than a day gets at least one back-off re-probe after the fast burst, and a release is never replaced without a fresh failed probe.
 A Transient probe also drops the provider's cached CDN URL (`invalidate`).
+`Busy` (a 429) and `Refused` (a 403, 404 or 410) count as `Transient` in all of this (`a_fetch_check_defers_on_a_busy_cdn_and_a_refused_address_as_on_a_cut_read`).
 
 `set_fetching_enabled` turns the engine's fetching on or off, and it is on when the engine is built.
 `tasks::scan_tick` sets it right before `observe` on every tick whose listing comes back, from whether first-start setup is finished (`Store::setup_finished_at`).

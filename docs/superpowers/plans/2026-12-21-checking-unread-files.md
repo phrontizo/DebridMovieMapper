@@ -131,7 +131,7 @@ pub fn search_due(searched_at: Option<u64>, changed_at: Option<u64>, now: u64) -
     | `rus`, `eng`, `language_unknown` | `Unchecked(LanguageUnknown)` |
 
   - Review focus 1: `a_silent_title_never_has_the_wrong_sound`: languages `xx`, sound `rus`, subtitles `eng`, and again with no sound track: `Passed { stated: true }` both times.
-  - `may_replace_table`: all 36 pairs of `Passed(true)`, `Passed(false)`, `WrongSound`, `Unchecked`, `Due`, `Kept` against the order above, and `Unjudged` as `Unchecked`.
+  - `may_replace_table`: all 36 pairs of `Passed(true)`, `Passed(false)`, `WrongSound`, `Unchecked`, `Due`, `Kept` against the order above, and `Unjudged`, which counts as today (ruling H): it may make a `Passed` copy redundant, where an `Unchecked` one may not.
   - `the_day_after_a_change_is_settling`: true at 86,399 seconds, false at 86,400, false with no change.
   - `a_search_waits_a_week_or_for_a_changed_setting`.
   - `tests/probe_integration_test.rs`: the *Sintel* read also asserts that `judge` does not answer `Unchecked(Tracks)`. It is run in Task 9 only.

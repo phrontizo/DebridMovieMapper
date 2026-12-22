@@ -46,6 +46,7 @@ It changes the record as it is stored when the save runs, so a caller changes on
 It takes the saves lock (`Connections::lock_saves`), whose hold is owned, then hands the hold to a task of its own (`account_move::in_own_task`).
 In that task it loads the stored record afresh (`stored_settings`), hands it to `change`, and saves the result (`put_settings`).
 `put_settings` builds the new `Config` from the record and `env` and every client whose values changed (`build_settings`, which changes nothing), writes the record (`settings::save`), then puts the new clients in place (`Connections::swap`) and sets the configuration (`put_built`), in that order, so a job the change wakes finds the new clients there.
+When the new record names another sound or subtitle language than the running configuration (`languages::same_languages`, so `en` and `eng` are one), it is written with the time of the change (`settings::save_with_new_languages`), which `Store::languages_changed_at` reads back (`changing_a_language_notes_when`, `a_language_change_the_store_refuses_notes_no_time`).
 A switch to another debrid account or Jellyfin server uses the same parts in a task of its own, with its own store transaction as the write between (`account_move.md`, `jellyfin_move.md`).
 Each of these parts takes a `connections::SavesGuard` as proof that the saves lock is held, and no other guard can be passed for one.
 
