@@ -55,6 +55,7 @@ A stated kind rules a copy out even when its resolution or source is not known.
 
 Dedup, the selection repoint, `observe`'s pack gate, the upgrade engine and the pages ask the functions of this module which of two copies is better.
 A test in `mapper.rs` (`only_points_compares_two_copies`) fails when a `source_tier` is compared, or a quality's `score` read, anywhere else; only `release.rs`, which works the score out, reads it too.
+It also fails when it finds no comparison in `points.rs` itself, since it then reads nothing.
 The test cannot see a comparison of two resolutions, or one of values copied out of a quality first.
 The VFS still weighs two files itself, by the resolution and source their names tag, when both would be shown under one name (`ShownCopy::beats`).
 The languages of a file, a kept file, a pick and a turned-away release come before quality, and the callers ask about them first (`languages.md`, `selection.md`).

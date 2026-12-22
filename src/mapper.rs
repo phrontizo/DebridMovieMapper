@@ -280,18 +280,13 @@ mod tests {
     /// reads the code under `src/` outside that file and the items marked `#[cfg(test)]`, and fails
     /// on a call of a comparison by one of its old names, on a `source_tier` beside a comparison
     /// operator, and on a read of a quality's `score`. `release.rs`, which works the score out, may
-    /// read it, and `line.score` is that of a line of the release list.
+    /// read it, and `line.score` is that of a line of the release list. The scan must find the
+    /// comparisons of `points.rs`, or it reads nothing.
     #[test]
     fn only_points_compares_two_copies() {
-        const COMPARISONS: [&str; 3] = [
-            "quality_rank(",
-            "is_target_improvement(",
-            "effective_score(",
-        ];
-        let is_name = |c: char| c.is_alphanumeric() || c == '_';
         let root = env!("CARGO_MANIFEST_DIR");
         let mut dirs = vec![std::path::Path::new(root).join("src")];
-        let (mut files, mut found) = (0, Vec::new());
+        let (mut files, mut found, mut in_points) = (0, Vec::new(), Vec::new());
         while let Some(dir) = dirs.pop() {
             for entry in std::fs::read_dir(&dir).unwrap() {
                 let path = entry.unwrap().path();
@@ -300,48 +295,87 @@ mod tests {
                     continue;
                 }
                 let file = path.strip_prefix(root).unwrap().display().to_string();
-                if path.extension().is_none_or(|e| e != "rs") || file == "src/points.rs" {
+                if path.extension().is_none_or(|e| e != "rs") {
                     continue;
                 }
                 files += 1;
-                let code = without_test_items(&std::fs::read_to_string(&path).unwrap());
-                let mut offence = |at: usize| {
-                    let line_start = code[..at].rfind('\n').map_or(0, |i| i + 1);
-                    if !code[line_start..at].contains("//") {
-                        let line = code[line_start..].lines().next().unwrap_or_default();
-                        let caller = enclosing_fn(&code[..at]);
-                        found.push(format!("{file}: {caller}: {}", line.trim()));
-                    }
-                };
-                for (at, _) in COMPARISONS.iter().flat_map(|c| code.match_indices(c)) {
-                    if !code[..at].ends_with(is_name) {
-                        offence(at);
-                    }
-                }
-                for (at, name) in code.match_indices(".source_tier") {
-                    let after = &code[at + name.len()..];
-                    if !after.starts_with(is_name) && is_compared(&code[..at], after) {
-                        offence(at);
-                    }
-                }
-                for (at, name) in code.match_indices(".score") {
-                    let after = &code[at + name.len()..];
-                    if file != "src/release.rs"
-                        && !after.starts_with(|c| is_name(c) || c == '(')
-                        && !code[..at].ends_with("line")
-                    {
-                        offence(at);
-                    }
+                let offences = comparisons_in(&file, &std::fs::read_to_string(&path).unwrap());
+                if file == "src/points.rs" {
+                    in_points = offences;
+                } else {
+                    found.extend(offences);
                 }
             }
         }
         assert!(files > 50, "the scan should find the sources: {files}");
+        assert!(
+            !in_points.is_empty(),
+            "the scan should find the comparisons of src/points.rs"
+        );
         assert!(
             found.is_empty(),
             "{} comparisons of two copies belong in points.rs:\n{}",
             found.len(),
             found.join("\n")
         );
+    }
+
+    /// The lines of `src`, the text of `file`, that compare two copies outside its test items, as
+    /// [`only_points_compares_two_copies`] looks for them, each with the function it is in.
+    fn comparisons_in(file: &str, src: &str) -> Vec<String> {
+        const COMPARISONS: [&str; 3] = [
+            "quality_rank(",
+            "is_target_improvement(",
+            "effective_score(",
+        ];
+        let is_name = |c: char| c.is_alphanumeric() || c == '_';
+        let code = without_test_items(src);
+        let calls = COMPARISONS
+            .iter()
+            .flat_map(|name| code.match_indices(name))
+            .filter(|(at, _)| !code[..*at].ends_with(is_name));
+        let tiers = code.match_indices(".source_tier").filter(|(at, name)| {
+            let after = &code[at + name.len()..];
+            !after.starts_with(is_name) && is_compared(&code[..*at], after)
+        });
+        let scores = code.match_indices(".score").filter(|(at, name)| {
+            let of_a_line = code[..*at]
+                .strip_suffix("line")
+                .is_some_and(|before| !before.ends_with(is_name));
+            file != "src/release.rs"
+                && !code[at + name.len()..].starts_with(|c| is_name(c) || c == '(')
+                && !of_a_line
+        });
+        calls
+            .chain(tiers)
+            .chain(scores)
+            .filter_map(|(at, _)| {
+                let line_start = code[..at].rfind('\n').map_or(0, |i| i + 1);
+                let line = code[line_start..].lines().next().unwrap_or_default();
+                let caller = enclosing_fn(&code[..at]);
+                (!code[line_start..at].contains("//"))
+                    .then(|| format!("{file}: {caller}: {}", line.trim()))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn only_a_line_of_the_release_list_may_show_its_score() {
+        let offences = |read: &str| {
+            let src = format!("fn f() -> i64 {{\n    {read}\n}}\n");
+            comparisons_in("src/upgrade.rs", &src).len()
+        };
+        for read in ["line.score", "(line.score)", "self.line.score"] {
+            assert_eq!(offences(read), 0, "{read}");
+        }
+        for read in [
+            "baseline.score",
+            "deadline.score",
+            "base_line.score",
+            "q.score",
+        ] {
+            assert_eq!(offences(read), 1, "{read}");
+        }
     }
 
     /// Whether the field between `before`, which ends with the value it is read from, and `after`
@@ -403,56 +437,169 @@ mod tests {
             .unwrap_or_default()
     }
 
-    /// `src` without the items marked `#[cfg(test)]`: each from its attribute to the `;` or the
-    /// closing brace that ends it. String, raw string and character literals and line comments are
-    /// stepped over, so a brace in one does not count.
+    /// `src` without the items marked `#[cfg(test)]`, each from its mark to its end
+    /// ([`end_of_item`]). A mark that a line comment names marks nothing.
     fn without_test_items(src: &str) -> String {
         const MARK: &str = "#[cfg(test)]";
-        let bytes = src.as_bytes();
         let mut out = String::new();
         let mut rest = 0;
         while let Some(found) = src[rest..].find(MARK) {
             let start = rest + found;
-            out.push_str(&src[rest..start]);
-            let mut i = start + MARK.len();
-            let mut depth = 0;
-            while i < bytes.len() {
-                match bytes[i] {
-                    b'/' if bytes.get(i + 1) == Some(&b'/') => {
-                        i += src[i..].find('\n').unwrap_or(src.len() - i);
-                    }
-                    b'r' if bytes.get(i + 1) == Some(&b'#') && bytes.get(i + 2) == Some(&b'"') => {
-                        i += 3 + src[i + 3..].find("\"#").unwrap() + 1;
-                    }
-                    b'"' => {
-                        i += 1;
-                        while bytes[i] != b'"' {
-                            i += if bytes[i] == b'\\' { 2 } else { 1 };
-                        }
-                    }
-                    b'\'' if bytes.get(i + 1) == Some(&b'\\') => {
-                        i += 2;
-                        while bytes[i] != b'\'' {
-                            i += 1;
-                        }
-                    }
-                    b'\'' if bytes.get(i + 2) == Some(&b'\'') => i += 2,
-                    b';' if depth == 0 => break,
-                    b'{' => depth += 1,
-                    b'}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                i += 1;
+            let after = start + MARK.len();
+            let line_start = src[..start].rfind('\n').map_or(0, |i| i + 1);
+            if src[line_start..start].contains("//") {
+                out.push_str(&src[rest..after]);
+                rest = after;
+            } else {
+                out.push_str(&src[rest..start]);
+                rest = end_of_item(src, after);
             }
-            rest = (i + 1).min(src.len());
         }
         out.push_str(&src[rest..]);
         out
+    }
+
+    /// Where the item that starts at `from` in `src` ends. A field of a struct or of a struct
+    /// literal ends after its `,`, and anything else after its `;` or after the brace that closes
+    /// it. Either ends before a `}` it did not open. What stands inside `(…)`, `[…]`, `{…}`, the
+    /// `<…>` of a field, a literal or a line comment ends nothing.
+    fn end_of_item(src: &str, from: usize) -> usize {
+        let bytes = src.as_bytes();
+        let field = is_field(&src[from..]);
+        let (mut open, mut angles) = (0, 0);
+        let mut i = from;
+        while i < bytes.len() {
+            let (before, next) = (bytes[i - 1], bytes.get(i + 1).copied().unwrap_or(b'\n'));
+            match bytes[i] {
+                b'/' if next == b'/' => {
+                    i += src[i..].find('\n').unwrap_or(src.len() - i);
+                }
+                b'r' if matches!(next, b'"' | b'#')
+                    && !before.is_ascii_alphanumeric()
+                    && before != b'_' =>
+                {
+                    let hashes = src[i + 1..].bytes().take_while(|b| *b == b'#').count();
+                    let text = i + 1 + hashes;
+                    if bytes.get(text) == Some(&b'"') {
+                        let close = format!("\"{}", "#".repeat(hashes));
+                        i = text + 1 + src[text + 1..].find(&close).unwrap() + hashes;
+                    }
+                }
+                b'"' => {
+                    i += 1;
+                    while bytes[i] != b'"' {
+                        i += if bytes[i] == b'\\' { 2 } else { 1 };
+                    }
+                }
+                b'\'' if next == b'\\' => {
+                    i += 3;
+                    while bytes[i] != b'\'' {
+                        i += 1;
+                    }
+                }
+                b'\'' if bytes.get(i + 2) == Some(&b'\'') => i += 2,
+                b',' if field && open == 0 && angles == 0 => return i + 1,
+                b';' if !field && open == 0 => return i + 1,
+                b'(' | b'[' | b'{' => open += 1,
+                b'}' if open == 0 => return i,
+                b')' | b']' | b'}' => {
+                    open -= 1;
+                    if !field && open == 0 && bytes[i] == b'}' {
+                        return i + 1;
+                    }
+                }
+                // An operator has a space after it (`a < b`), and an arrow is no bracket.
+                b'<' if !next.is_ascii_whitespace() && !matches!(next, b'<' | b'=') => angles += 1,
+                b'>' if angles > 0 && !matches!(before, b'-' | b'=') => angles -= 1,
+                _ => {}
+            }
+            i += 1;
+        }
+        src.len()
+    }
+
+    /// Whether `item`, which can start with comments, other attributes and a visibility, is a field
+    /// of a struct or of a struct literal: a name before a `:`, or a name alone.
+    fn is_field(item: &str) -> bool {
+        let mut item = item.trim_start();
+        while item.starts_with("//") || item.starts_with("#[") {
+            item = item
+                .split_once('\n')
+                .map_or("", |(_, rest)| rest.trim_start());
+        }
+        if let Some(rest) = item.strip_prefix("pub") {
+            item = match rest.strip_prefix('(').and_then(|r| r.split_once(')')) {
+                Some((_, rest)) => rest.trim_start(),
+                None if rest.starts_with(' ') => rest.trim_start(),
+                None => item,
+            };
+        }
+        let name = |c: char| c.is_alphanumeric() || c == '_';
+        let after = item.trim_start_matches(name).trim_start();
+        item.starts_with(name)
+            && (after.starts_with([',', '}'])
+                || (after.starts_with(':') && !after.starts_with("::")))
+    }
+
+    /// Each source holds one marked item between code that must stay. What is left of it must be the
+    /// source without the lines from the mark to the end of the item.
+    #[test]
+    fn a_test_item_ends_where_the_code_after_it_begins() {
+        let fields = [
+            "count: usize,",
+            "pub(crate) count: usize,",
+            "/// A comment, with a comma.\n    #[serde(default)]\n    count: usize,",
+            "rows: HashMap<u64, Vec<(u8, u8)>>,",
+            "at: (u32, u32),",
+            "of: [u8; 4],",
+            "call: Box<dyn Fn(u8, u8) -> Result<u8, u8>>,",
+            "count: 0,",
+            "count,",
+            "rows: HashMap::<u64, u8>::new(),",
+            "row: Row { a: 1, b: [2, 3] }.with(4, 5),",
+            "of: vec![1, 2],",
+            "name: \"a, b } c\",",
+            "name: \"a \\\", b\",",
+            "name: r\"\\\",",
+            "name: r#\"a\", b } c\"#,",
+            "name: r##\"a\"#, b\"##,",
+            "sign: ',',",
+            "sign: '}',",
+            "sign: '\\'',",
+            "name: &'static str,",
+            "at: [\n        1, // one, and }\n        2,\n    ],",
+        ];
+        for field in fields {
+            let src = format!("struct S {{\n    a: A,\n    #[cfg(test)]\n    {field}\n    b: B,\n}}\nfn f() {{}}\n");
+            let left = "struct S {\n    a: A,\n    \n    b: B,\n}\nfn f() {}\n";
+            assert_eq!(without_test_items(&src), left, "{field}");
+            // The last field, which may go without its comma.
+            let last = field.strip_suffix(',').unwrap();
+            for last in [field, last] {
+                let src = format!("struct S {{ a: A, #[cfg(test)] {last} }}\nfn f() {{}}\n");
+                let left = without_test_items(&src);
+                assert_eq!(left.replace(' ', ""), "structS{a:A,}\nfnf(){}\n", "{last}");
+            }
+        }
+        for item in [
+            "use a::B;",
+            "const A: [u8; 2] = [1, 2];",
+            "type A = (B, C);",
+            "let f = |a, b| a + b;",
+            "self.a.add(1, B::C);",
+            "fn a<T, U>(t: T, u: U) -> V\nwhere\n    T: A,\n    U: B,\n{\n    c(t, u);\n}",
+            "#[derive(Debug, Clone)]\nstruct A {\n    b: B,\n    c: C,\n}",
+            "mod tests {\n    const A: &str = \"} // {\";\n}",
+        ] {
+            let src = format!("fn f() {{}}\n#[cfg(test)]\n{item}\nfn g() {{}}\n");
+            assert_eq!(
+                without_test_items(&src),
+                "fn f() {}\n\nfn g() {}\n",
+                "{item}"
+            );
+        }
+        let named = "/// Not `#[cfg(test)]`, so it stays.\nfn f() {}\n";
+        assert_eq!(without_test_items(named), named);
     }
 
     /// Whether a logging macro's argument puts a whole info hash in the line: a format string

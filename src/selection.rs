@@ -1544,18 +1544,30 @@ mod tests {
         })
     }
 
-    /// The rank of a copy of that resolution, source tier and check.
-    fn rank(resolution: u16, source_tier: i64, checked: bool) -> points::Rank {
-        let quality = QualitySummary {
-            unverified: !checked,
-            ..q(resolution, source_tier, 1).unwrap()
-        };
-        points::rank(Some(&quality), &prefs())
+    /// What [`served_quality`] reads of a file, whatever rank that gives it.
+    #[derive(Debug, PartialEq)]
+    struct ServedAs {
+        resolution: u16,
+        source_tier: i64,
+        unverified: bool,
     }
 
-    /// The rank a copy of the quality `record` is served at from the file `path`.
-    fn served_rank(record: Option<&QualitySummary>, path: &str) -> points::Rank {
-        points::rank(served_quality(record, path).as_ref(), &prefs())
+    fn read_as(resolution: u16, source_tier: i64, checked: bool) -> ServedAs {
+        ServedAs {
+            resolution,
+            source_tier,
+            unverified: !checked,
+        }
+    }
+
+    /// What a copy of the recorded quality `record` is served as from the file `path`.
+    fn served_as(record: Option<&QualitySummary>, path: &str) -> ServedAs {
+        let served = served_quality(record, path).expect("a recorded quality");
+        ServedAs {
+            resolution: served.resolution,
+            source_tier: served.source_tier,
+            unverified: served.unverified,
+        }
     }
 
     fn rec(
@@ -1707,10 +1719,11 @@ mod tests {
     }
 
     /// The planner's cheap pre-filter (a candidate file whose quality's rank doesn't beat the
-    /// served file's is skipped before its path is parsed) is exact only because a file's served
-    /// rank never exceeds the rank of the quality it is given.
+    /// served file's is skipped before its path is parsed) is exact only because the served quality
+    /// of a file exceeds the quality it is given in nothing: not in resolution, not in source tier,
+    /// and it never counts an unchecked copy as checked.
     #[test]
-    fn served_rank_never_exceeds_the_record_rank() {
+    fn served_quality_never_exceeds_the_recorded_one() {
         let unverified = Some(QualitySummary {
             unverified: true,
             ..q(1080, 6_000, 5).unwrap()
@@ -1739,11 +1752,16 @@ mod tests {
         ];
         for quality in &qualities {
             for file in files {
-                let served = served_rank(quality.as_ref(), file);
-                let record = points::rank(quality.as_ref(), &prefs());
+                let Some(record) = quality else {
+                    assert_eq!(served_quality(None, file), None, "{file}");
+                    continue;
+                };
+                let served = served_as(Some(record), file);
                 assert!(
-                    served <= record,
-                    "{quality:?} {file}: {served:?} > {record:?}"
+                    served.resolution <= record.resolution
+                        && served.source_tier <= record.source_tier
+                        && served.unverified >= record.unverified,
+                    "{file}: {served:?} exceeds {record:?}"
                 );
             }
         }
@@ -3096,45 +3114,45 @@ mod tests {
     /// (still capped by the record), and only then from the record; a tag in the file name itself
     /// wins over any directory, and the container still comes from the file name alone.
     #[test]
-    fn served_rank_reads_an_untagged_axis_from_the_nearest_directory_that_tags_it() {
+    fn served_quality_reads_an_untagged_axis_from_the_nearest_directory_that_tags_it() {
         let bluray = q(1080, 6_000, 9);
         // A DVD source is the lowest tier (see the DVD test below), so the torrent folder's BluRay
         // never reaches a file in the DVDRip season folder.
         assert_eq!(
-            served_rank(bluray.as_ref(), FOLDER_TAGGED_S05E01),
-            rank(480, 0, false)
+            served_as(bluray.as_ref(), FOLDER_TAGGED_S05E01),
+            read_as(480, 0, false)
         );
         // Real-Debrid paths start with a `/`.
         assert_eq!(
-            served_rank(
+            served_as(
                 bluray.as_ref(),
                 "/Show.Complete.1080p.BluRay/Season 5 [480p DVDRip]/Show - S05E01 - Title.mkv"
             ),
-            rank(480, 0, true)
+            read_as(480, 0, true)
         );
         // The nearest tagging directory wins over an outer one.
         assert_eq!(
-            served_rank(
+            served_as(
                 q(2160, 8_000, 9).as_ref(),
                 "Show.2160p.REMUX/Season 1 [720p WEB-DL]/Show - S01E01.mkv"
             ),
-            rank(720, 3_000, true)
+            read_as(720, 3_000, true)
         );
         // A tag in the file name wins over any directory.
         assert_eq!(
-            served_rank(
+            served_as(
                 bluray.as_ref(),
                 "Season 1 [480p HDTV]/Show.S01E01.1080p.WEB.mkv"
             ),
-            rank(1080, 3_000, true)
+            read_as(1080, 3_000, true)
         );
         // A directory never raises an axis above the record's.
         assert_eq!(
-            served_rank(
+            served_as(
                 q(720, 3_000, 9).as_ref(),
                 "Show.S01.2160p.REMUX/Show - S01E01.mkv"
             ),
-            rank(720, 3_000, true)
+            read_as(720, 3_000, true)
         );
         // A show titled with a cam word names no cam source in its folder, though the folder name
         // alone parses as one (control).
@@ -3147,8 +3165,8 @@ mod tests {
         });
         assert_eq!(folder.source, crate::release::Source::Cam);
         assert_eq!(
-            served_rank(bluray.as_ref(), "Body Cam/Season 1/Body Cam - S01E01.mkv"),
-            rank(1080, 6_000, true)
+            served_as(bluray.as_ref(), "Body Cam/Season 1/Body Cam - S01E01.mkv"),
+            read_as(1080, 6_000, true)
         );
         // Likewise a folder titled with the bare word `Web` names no WEB source, though it parses
         // as one (control); a folder that also tags a resolution, or an explicit WEB-DL, does.
@@ -3161,11 +3179,11 @@ mod tests {
         });
         assert_eq!(folder.source, crate::release::Source::Web);
         assert_eq!(
-            served_rank(
+            served_as(
                 bluray.as_ref(),
                 "Web of Lies/Season 1/Web of Lies - S01E01.mkv"
             ),
-            rank(1080, 6_000, true)
+            read_as(1080, 6_000, true)
         );
         for path in [
             "Show.Complete.1080p.WEB/Season 1/Show - S01E01.mkv",
@@ -3173,15 +3191,15 @@ mod tests {
             "Show.Complete.WEB.x264-GRP/Show - S01E01.mkv",
         ] {
             assert_eq!(
-                served_rank(bluray.as_ref(), path),
-                rank(1080, 3_000, true),
+                served_as(bluray.as_ref(), path),
+                read_as(1080, 3_000, true),
                 "{path}"
             );
         }
         // No directory tags anything: the record's axes, as before.
         assert_eq!(
-            served_rank(bluray.as_ref(), "Show/Season 1/Show - S01E01.mkv"),
-            rank(1080, 6_000, true)
+            served_as(bluray.as_ref(), "Show/Season 1/Show - S01E01.mkv"),
+            read_as(1080, 6_000, true)
         );
     }
 
@@ -3213,29 +3231,32 @@ mod tests {
     fn an_sd_source_with_no_resolution_tag_serves_as_standard_definition() {
         let bluray = q(1080, 6_000, 9);
         for (name, expected) in [
-            ("show.s01e01.hdtv.xvid-lol.avi", rank(576, 1_000, false)),
-            ("Show.S01E01.HDTVRip.mkv", rank(576, 1_000, true)),
-            ("show.s01e01.pdtv.xvid.avi", rank(576, 0, false)),
-            ("show.s01e01.dsr.xvid.avi", rank(576, 0, false)),
-            ("Show.S01E01.DSRip.mkv", rank(576, 0, true)),
-            ("Show.S01E01.SDTV.mkv", rank(576, 0, true)),
-            ("Show.S01E01.TVRip.mkv", rank(576, 0, true)),
-            ("Show.S01E01.TV-Rip.mkv", rank(576, 0, true)),
-            ("Show.S01E01.VHSRip.avi", rank(576, 0, false)),
-            ("Show.S01E01.DVDRemux.mkv", rank(576, 0, true)),
-            ("Show.S01E01.DVD.REMUX.mkv", rank(576, 0, true)),
-            ("show.s01e01.xvid-grp.avi", rank(576, 6_000, false)),
-            ("Show.S01E01.DivX.avi", rank(576, 6_000, false)),
+            ("show.s01e01.hdtv.xvid-lol.avi", read_as(576, 1_000, false)),
+            ("Show.S01E01.HDTVRip.mkv", read_as(576, 1_000, true)),
+            ("show.s01e01.pdtv.xvid.avi", read_as(576, 0, false)),
+            ("show.s01e01.dsr.xvid.avi", read_as(576, 0, false)),
+            ("Show.S01E01.DSRip.mkv", read_as(576, 0, true)),
+            ("Show.S01E01.SDTV.mkv", read_as(576, 0, true)),
+            ("Show.S01E01.TVRip.mkv", read_as(576, 0, true)),
+            ("Show.S01E01.TV-Rip.mkv", read_as(576, 0, true)),
+            ("Show.S01E01.VHSRip.avi", read_as(576, 0, false)),
+            ("Show.S01E01.DVDRemux.mkv", read_as(576, 0, true)),
+            ("Show.S01E01.DVD.REMUX.mkv", read_as(576, 0, true)),
+            ("show.s01e01.xvid-grp.avi", read_as(576, 6_000, false)),
+            ("Show.S01E01.DivX.avi", read_as(576, 6_000, false)),
             // An explicit resolution wins.
-            ("show.s01e01.720p.hdtv.x264-grp.mkv", rank(720, 1_000, true)),
-            ("Show.S01E01.720p.XviD.avi", rank(720, 6_000, false)),
+            (
+                "show.s01e01.720p.hdtv.x264-grp.mkv",
+                read_as(720, 1_000, true),
+            ),
+            ("Show.S01E01.720p.XviD.avi", read_as(720, 6_000, false)),
             // A folder's SD tag counts for a file that tags nothing.
             (
                 "Show.S01.HDTV.XviD/Show - S01E01.avi",
-                rank(576, 1_000, false),
+                read_as(576, 1_000, false),
             ),
         ] {
-            assert_eq!(served_rank(bluray.as_ref(), name), expected, "{name}");
+            assert_eq!(served_as(bluray.as_ref(), name), expected, "{name}");
         }
     }
 
@@ -3248,16 +3269,16 @@ mod tests {
     fn a_dvd_source_with_no_resolution_tag_serves_as_standard_definition() {
         let bluray = q(1080, 6_000, 9);
         assert_eq!(
-            served_rank(bluray.as_ref(), SCENE_DVDRIP_S05E01),
-            rank(576, 0, false)
+            served_as(bluray.as_ref(), SCENE_DVDRIP_S05E01),
+            read_as(576, 0, false)
         );
         // A folder's DVD tag counts for a file that tags nothing.
         assert_eq!(
-            served_rank(
+            served_as(
                 bluray.as_ref(),
                 "Show.Complete.1080p.BluRay/Season 5 [DVDRip]/Show - S05E01 - Title.mkv"
             ),
-            rank(576, 0, true)
+            read_as(576, 0, true)
         );
         for name in [
             "Show.S05E01.DVD-Rip.mkv",
@@ -3267,30 +3288,30 @@ mod tests {
             "Show.S05E01.DVDR.mkv",
         ] {
             assert_eq!(
-                served_rank(bluray.as_ref(), name),
-                rank(576, 0, true),
+                served_as(bluray.as_ref(), name),
+                read_as(576, 0, true),
                 "{name}"
             );
         }
         // An explicit resolution wins over the DVD tag (an upscaled DVDRip), in the file name or
         // in a folder.
         assert_eq!(
-            served_rank(bluray.as_ref(), "Show.S05E01.720p.DVDRip.mkv"),
-            rank(720, 0, true)
+            served_as(bluray.as_ref(), "Show.S05E01.720p.DVDRip.mkv"),
+            read_as(720, 0, true)
         );
         assert_eq!(
-            served_rank(bluray.as_ref(), "Season 5 [480p]/Show.S05E01.DVDRip.mkv"),
-            rank(576, 0, true),
+            served_as(bluray.as_ref(), "Season 5 [480p]/Show.S05E01.DVDRip.mkv"),
+            read_as(576, 0, true),
             "the file's own DVD tag is nearer than the folder's resolution"
         );
         // The record still caps, and an unknown record stays unknown.
         assert_eq!(
-            served_rank(q(480, 1_000, 9).as_ref(), SCENE_DVDRIP_S05E01),
-            rank(480, 0, false)
+            served_as(q(480, 1_000, 9).as_ref(), SCENE_DVDRIP_S05E01),
+            read_as(480, 0, false)
         );
         assert_eq!(
-            served_rank(q(0, 0, 9).as_ref(), SCENE_DVDRIP_S05E01),
-            rank(0, 0, false)
+            served_as(q(0, 0, 9).as_ref(), SCENE_DVDRIP_S05E01),
+            read_as(0, 0, false)
         );
         // HD DVD is high definition, and a word merely containing `dvd` tags nothing.
         for name in [
@@ -3300,8 +3321,8 @@ mod tests {
             "Show/MyDVDCollection/Show - S01E01.mkv",
         ] {
             assert_eq!(
-                served_rank(bluray.as_ref(), name),
-                rank(1080, 6_000, true),
+                served_as(bluray.as_ref(), name),
+                read_as(1080, 6_000, true),
                 "{name}"
             );
         }
