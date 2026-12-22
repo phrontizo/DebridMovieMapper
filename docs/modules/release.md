@@ -16,22 +16,23 @@ The first line that applies decides (`a_name_gives_its_codec_and_picture`):
 
 | The name says | Codec |
 |---|---|
-| `x265`, `h265`, `h.265` or `hevc` | `Hevc` |
+| `x265`, `h265`, `h.265`, `h_265` or `hevc`, also inside a word (`DDP5.1H.265`); `h 265` or `h-265` as a token | `Hevc` |
 | `av1` as a token | `Av1` |
-| `x264`, `h264`, `h.264` or `avc` | `H264` |
+| `x264`, `h264`, `h.264`, `h_264` or `avc`, also inside a word; `h 264` or `h-264` as a token | `H264` |
 | `xvid`, `divx`, `mpeg2`, `mpeg-2`, `vc-1` or `vc1` as a token | `Another` |
 
 | The name says | Picture |
 |---|---|
-| Dolby Vision (`dv` as a token, `dovi` or `dolby vision`) and any of the pictures below | `DolbyVisionWithHdr10` |
+| Dolby Vision and any of the pictures below | `DolbyVisionWithHdr10` |
 | Dolby Vision alone, from a BluRay or a Remux, whose discs always carry an HDR10 picture (rule 13 of the points design) | `DolbyVisionWithHdr10` |
 | Dolby Vision alone, from any other source or from none the name gives | `DolbyVisionOnly` |
 | `hdr10+`, `hdr10plus` or `hdr10p` | `Hdr10Plus` |
 | `hlg` as a token | `Hlg` |
-| `hdr`, also glued to another tag (`2160pHDR`) but not in `HDRip` or `HDRezka` | `Hdr10` |
+| `hdr`, also glued to another tag (`2160pHDR`) but not in `HDRip`, `HDRezka`, `HDRemux` or `UHDRemux` | `Hdr10` |
 | `sdr` as a token | `Sdr` |
 
 A token has no letter or digit on either side, so `[DV HDR10]` holds `dv` and `DVDRip` does not.
+A name says Dolby Vision with `dv` as a token, with `dovi` at the start of a word (`DoViHDR10`, but not `Ludovic`), or with `dolby` and `vision` joined by a space, a dot, a hyphen, an underscore or nothing.
 
 `score`/`rank` with quality prefs; hard-filters the resolution ceiling, cam/telesync/screener sources, **and uncached zero-seeder releases** (quality/availability floor), where the bare cam markers (`cam`/`tc`/`scr`/`screener`/`r5`/`ts`) and the bare `WEB` source token count only in a line's tag part (after its first year, SxxEyy or `Season N` token, or the whole line when it has none; the bare `WEB` token also counts only when the text names no other source (`hdtv`/`pdtv`/`sdtv`/`tvrip`/`dvdrip`, `NON_WEB_SOURCE_TAGS`), since a show line's tag part and a pack's file line hold the episode title, so `S01E05.Web.of.Lies.720p.HDTV` stays HDTV; for the bare cam markers on a show line, i.e. one with an episode code, only from the first resolution/source/codec tag after the code, or, when no such tag follows (a pack's file line such as `S02E03 - Hidden Cam.mkv`), only in the token right after the code and only when it is the line's last token bar a container extension (`S01E01.CAM`, `S01E01.CAM.mkv`, but not `S01E05 - Cam Girl.mkv`), so an episode title such as `S02E03.Nanny.Cam.720p` isn't cam-rejected) or inside a bracket group, so a title word (`Cam (2018)`, `Body Cam`, an episode titled `Hidden Cam`, `Charlotte's Web`) doesn't cam-reject every release or make an HDTV release WEB; the unambiguous tags (`HDCAM`, `CAMRip`, `HDTS`, `TELESYNC`, `TELECINE`, `DVDScr`, `WORKPRINT`, …) count anywhere.
 The HEVC bonus asks for the codec `Hevc`, and the HDR bonus for `ReleaseInfo::hdr`, which is every picture but `Sdr`.

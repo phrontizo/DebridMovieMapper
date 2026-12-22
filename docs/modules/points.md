@@ -30,10 +30,12 @@ A camera recording and an untagged source both have tier 0 and are `None`.
 `Points` holds a `Kind` for each of the 20 kinds, which is its points and whether "Never" is ticked, and the step, which is how many more points another copy needs to replace one.
 `Points::default` is the table DMM starts with (rule 1), with a step of 20.
 
-`Points::total` is the sum of the four rows, and `Points::parts` gives each row's kind with the points it counts as:
+`Points::total` is the sum of the four rows, and `Points::parts` gives each row's kind with the points it counts as.
+A codec that nothing says counts as the lowest points of its row, and a picture that nothing says counts as SDR (rule 6).
 
-- A codec that nothing says counts as the lowest points of its row, and a picture that nothing says counts as SDR (rule 6).
-- When the resolution or the source is not known, every row counts as its lowest points, except the one of those two that is known (rule 7). A stated codec or picture then keeps its name in `parts` and loses its own points. A known copy therefore never has fewer points than an unknown one of the same resolution, whatever the points are (`a_known_copy_never_has_fewer_points_than_an_unknown_one_of_its_resolution`).
+When the resolution or the source is not known, every row counts as its lowest points, except the one of those two that is known (rule 7).
+A stated codec or picture then keeps its name in `parts` and loses its own points.
+A known copy therefore never has fewer points than an unknown one of the same resolution, whatever the points are (`a_known_copy_never_has_fewer_points_than_an_unknown_one_of_its_resolution`).
 
 `Points::ruled_out` gives the first stated kind that is "Never", in the order of the rows.
 A kind that nothing says rules nothing out, though it counts as the lowest or as SDR (rule 8).

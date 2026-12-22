@@ -318,15 +318,23 @@ static SDR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bsdr\b").unwrap(
 static AV1_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bav1\b").unwrap());
 static ANOTHER_CODEC_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b(?:xvid|divx|mpeg-?2|vc-?1)\b").unwrap());
+// `H.265` and `H.264` however the letter and the number are joined (`H 265`, `H-265`). `h265` and
+// `h.265` also count inside a word (`DDP5.1H.265`), see `detect_codec`.
+static H265_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bh[ .-]?265\b").unwrap());
+static H264_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bh[ .-]?264\b").unwrap());
+// Dolby Vision written out, however its two words are joined, or as `DoVi` at the start of a word,
+// so that `DoViHDR10` counts and `Ludovic` does not.
+static DOLBY_VISION_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"dolby[ .-]?vision|\bdovi").unwrap());
 
 /// The codec the (lowercased) name/description states.
 fn detect_codec(lower: &str) -> Option<Codec> {
     let states_any = |tags: &[&str]| tags.iter().any(|tag| lower.contains(tag));
-    if states_any(&["x265", "h265", "h.265", "hevc"]) {
+    if states_any(&["x265", "h265", "h.265", "hevc"]) || H265_RE.is_match(lower) {
         Some(Codec::Hevc)
     } else if AV1_RE.is_match(lower) {
         Some(Codec::Av1)
-    } else if states_any(&["x264", "h264", "h.264", "avc"]) {
+    } else if states_any(&["x264", "h264", "h.264", "avc"]) || H264_RE.is_match(lower) {
         Some(Codec::H264)
     } else if ANOTHER_CODEC_RE.is_match(lower) {
         Some(Codec::Another)
@@ -340,10 +348,13 @@ fn detect_codec(lower: &str) -> Option<Codec> {
 /// Dolby Vision with no other picture beside it is "with an HDR10 picture" on a BluRay or Remux,
 /// whose discs always carry one, and "only" for any other source (rule 13 of the points design).
 fn detect_picture(lower: &str, source: Source) -> Option<Picture> {
-    // `hdr` is a substring test, so a glued `2160pHDR` still counts, run with the two common non-HDR
-    // tokens containing it removed first: `HDRip` (a plain HD rip) and `HDRezka` (a Russian
-    // voice-over studio label).
-    let text = lower.replace("hdrip", " ").replace("hdrezka", " ");
+    // `hdr` is a substring test, so a glued `2160pHDR` still counts, run with the common tokens that
+    // contain it and say nothing of HDR removed first: `HDRip` (a plain HD rip), `HDRezka` (a
+    // Russian voice-over studio label) and `HDRemux` (a glued "HD Remux").
+    let text = lower
+        .replace("hdrip", " ")
+        .replace("hdrezka", " ")
+        .replace("hdrem", " ");
     let beside_dolby_vision = if text.contains("hdr10+") || text.contains("hdr10p") {
         // `hdr10p` is also the start of `hdr10plus`.
         Some(Picture::Hdr10Plus)
@@ -356,9 +367,7 @@ fn detect_picture(lower: &str, source: Source) -> Option<Picture> {
     } else {
         None
     };
-    let dolby_vision =
-        text.contains("dolby vision") || text.contains("dovi") || DV_RE.is_match(&text);
-    if !dolby_vision {
+    if !DOLBY_VISION_RE.is_match(&text) && !DV_RE.is_match(&text) {
         return beside_dolby_vision;
     }
     if beside_dolby_vision.is_some() || matches!(source, Source::BluRay | Source::Remux) {
@@ -2908,6 +2917,7 @@ mod tests {
             DolbyVisionOnly, DolbyVisionWithHdr10, Hdr10, Hdr10Plus, Hlg, Sdr,
         };
         use Codec::{Another, Av1, Hevc, H264};
+        let mut misread = Vec::new();
         for (name, codec, picture) in [
             // The codec.
             ("Movie.2020.1080p.WEB-DL.x265-GRP", Some(Hevc), None),
@@ -3013,11 +3023,66 @@ mod tests {
             ("Movie.2020.HDRip.x264", Some(H264), None),
             ("Movie.2020.1080p.WEB-DL.HDRezka.Studio", None, None),
             ("Movie.2020.DVDSCR.x264", Some(H264), None),
+            // Nor does a glued "HD Remux", which leaves an HDR mark of its own standing.
+            ("Movie.2019.1080p.HDRemux.x264", Some(H264), None),
+            ("Movie.2019.2160p.UHDRemux.HEVC", Some(Hevc), None),
+            ("Movie.2019.2160p.HDRemux.HDR.HEVC", Some(Hevc), Some(Hdr10)),
+            (
+                "Movie.2019.2160p.UHDRemux.HDR10.HEVC",
+                Some(Hevc),
+                Some(Hdr10),
+            ),
+            ("Movie.2019.2160p.HDR.Remux.HEVC", Some(Hevc), Some(Hdr10)),
+            // The two words of Dolby Vision, however they are joined.
+            (
+                "Movie 2020 WEB-DL Dolby Vision",
+                None,
+                Some(DolbyVisionOnly),
+            ),
+            (
+                "Movie.2020.WEB-DL.Dolby.Vision",
+                None,
+                Some(DolbyVisionOnly),
+            ),
+            (
+                "Movie.2020.WEB-DL.Dolby-Vision",
+                None,
+                Some(DolbyVisionOnly),
+            ),
+            (
+                "Movie_2020_WEB-DL_Dolby_Vision",
+                None,
+                Some(DolbyVisionOnly),
+            ),
+            ("Movie.2020.WEB-DL.DolbyVision", None, Some(DolbyVisionOnly)),
+            // `dovi` starts a word: glued to the next mark it counts, inside a name it does not.
+            (
+                "Movie.2020.WEB-DL.DoViHDR10",
+                None,
+                Some(DolbyVisionWithHdr10),
+            ),
+            ("Movie.2020.WEB-DL.DoViP5", None, Some(DolbyVisionOnly)),
+            ("Ludovic.2020.1080p.WEB-DL.x264", Some(H264), None),
+            // H.265 and H.264, however they are joined.
+            ("Movie 2020 1080p WEB-DL H 265-GRP", Some(Hevc), None),
+            ("Movie.2020.1080p.WEB-DL.H-265-GRP", Some(Hevc), None),
+            ("Movie_2020_1080p_WEB-DL_H_265-GRP", Some(Hevc), None),
+            ("Movie 2020 1080p WEB-DL H 264-GRP", Some(H264), None),
+            ("Movie.2020.1080p.WEB-DL.H-264-GRP", Some(H264), None),
+            ("Movie_2020_1080p_WEB-DL_H_264-GRP", Some(H264), None),
+            ("Movie.2020.1080p.WEB-DL.DDP5.1H.264-GRP", Some(H264), None),
+            ("Bach 265 2020 1080p WEB-DL", None, None),
+            ("Movie 2020 1080p WEB-DL H 2650", None, None),
         ] {
             let info = parse(&raw("", name, "h", None));
-            assert_eq!(info.codec, codec, "{name}");
-            assert_eq!(info.picture, picture, "{name}");
+            if (info.codec, info.picture) != (codec, picture) {
+                misread.push(format!(
+                    "{name}: {:?} {:?}, not {codec:?} {picture:?}",
+                    info.codec, info.picture
+                ));
+            }
         }
+        assert!(misread.is_empty(), "{}", misread.join("\n"));
     }
 
     #[test]
