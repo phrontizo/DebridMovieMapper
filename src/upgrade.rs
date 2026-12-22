@@ -1967,6 +1967,7 @@ async fn check_staged(
     probe_req: &crate::store::AcquireRequest,
 ) -> Result<(), StagedReject> {
     let Err(fail) = check_file(app, &staged, path, kind, tmdb_id, episode, probe_req).await else {
+        note_answered(app, kind, tmdb_id, staged.hash);
         return Ok(());
     };
     // One accepted only because no language is known for the title is not noted: the languages may
@@ -1980,7 +1981,8 @@ async fn check_staged(
 
 /// Delete the staged candidate `staged` that a check turned down for `fail`, blacklisting it under
 /// `(kind, tmdb_id)` for a wrong title or a probe reject, and say what the staging site does next.
-/// A check that gave no answer is counted for the title ([`note_unanswered`]).
+/// A check that gave no answer is counted for the title ([`note_unanswered`]), and one that gave one
+/// ends the count ([`note_answered`]).
 async fn turn_down(
     app: &UpgradePass<'_>,
     staged: &StagedCandidate<'_>,
@@ -1992,6 +1994,9 @@ async fn turn_down(
         hash, torrent_id, ..
     } = *staged;
     discard_staged(app, hash, torrent_id).await;
+    if !matches!(fail, FileFail::ProbeDeferred | FileFail::TitleUnavailable) {
+        note_answered(app, kind, tmdb_id, hash);
+    }
     let blacklist = |reason: &'static str| async move {
         let _ = app
             .store
@@ -2282,6 +2287,7 @@ async fn check_staged_pack(
         }
         return Err(turn_down(app, &staged, MediaKind::Series, tmdb_id, fail).await);
     }
+    note_answered(app, MediaKind::Series, tmdb_id, staged.hash);
     Ok(())
 }
 
@@ -3769,7 +3775,9 @@ pub(crate) enum PickStaging {
 impl From<UpgradeSkip> for PickStaging {
     fn from(skip: UpgradeSkip) -> Self {
         match skip {
-            UpgradeSkip::NoChange(reason) if reason == NOT_CACHED || reason == NOT_KNOWN_CACHED => {
+            UpgradeSkip::NoChange(reason)
+                if [NOT_CACHED, NOT_KNOWN_CACHED, LISTS_NO_VIDEO].contains(&reason.as_str()) =>
+            {
                 PickStaging::NotReady
             }
             // Only a film's file selection turns a release down for want of a file.
@@ -5350,6 +5358,16 @@ async fn add_staging_candidate(
                 );
                 return Err(UpgradeSkip::NoChange(ADD_REFUSED.into()));
             }
+            // The debrid service answered with trouble of its own. TorBox's `success: false` comes
+            // as a 502 too.
+            if e.status().is_some_and(|status| status.is_server_error()) {
+                debug!(
+                    "upgrade: the add of {} failed at the debrid service ({:?})",
+                    short_hash(hash),
+                    e.status()
+                );
+                return Err(UpgradeSkip::Deferred(ADD_FAILED_THERE.into()));
+            }
             return Err(UpgradeSkip::Deferred(format!("add failed: {e}")));
         }
     };
@@ -5830,16 +5848,18 @@ type Memo<T> = Vec<(std::sync::Weak<crate::acquire::AcquisitionEngine>, T)>;
 /// by.
 type UnansweredKey = (bool, u64, String);
 
-/// On how many passes a release's check gave no answer for a title (a read of its file failed
-/// transiently), as [`UnansweredKey`]s. A check that never answers would end the title's visit on
-/// every pass, so the releases below it would never be tried, and the release would be added and
-/// deleted every day. From [`UNANSWERED_PASSES`] on, the upgrade pass passes it over for the title
-/// until a restart (ruling AL of the unread-files plan). Scoped as [`NOT_SEASON_PACKS`] is. A pick
-/// neither counts nor asks: an admin chose that release.
+/// On how many passes a release gave no answer for a title, as [`UnansweredKey`]s: a read of its file
+/// failed transiently, its add failed at the debrid service, or a passing fault kept it from being
+/// judged ([`stage_for_the_pass`], ruling 61 of the points plan). A check that never answers would
+/// end the title's visit on every pass, so the releases below it would never be tried, and each
+/// such release would use up an add of every pass. An answer ends the count ([`note_answered`]).
+/// From [`UNANSWERED_PASSES`] on, the upgrade pass passes it over for the title until a restart
+/// (ruling AL of the unread-files plan). Scoped as [`NOT_SEASON_PACKS`] is. A pick neither counts
+/// nor asks: an admin chose that release.
 static UNANSWERED: std::sync::Mutex<Memo<std::collections::HashMap<UnansweredKey, u32>>> =
     std::sync::Mutex::new(Vec::new());
 
-/// After how many passes whose check of a release gave no answer [`UNANSWERED`] passes it over.
+/// After how many passes on which a release gave no answer [`UNANSWERED`] passes it over.
 const UNANSWERED_PASSES: u32 = 3;
 
 /// When a release staged for a title turned out to be of no use, and for what ([`NoUse`]): it was
@@ -6037,10 +6057,18 @@ fn note_of_no_use(app: &UpgradePass<'_>, kind: MediaKind, tmdb_id: u64, hash: &s
     }
 }
 
+/// Whether `info` lists files and none of them is a video, so no lookup will show one.
+fn lists_no_video(info: &crate::rd_client::TorrentInfo) -> bool {
+    let is_video = |f: &crate::rd_client::TorrentFile| crate::vfs::is_video_file(&f.path);
+    !info.files.is_empty() && !info.files.iter().any(is_video)
+}
+
 /// [`stage_and_await_cached`] for a release the pass stages for the title `kind` `tmdb_id`: one whose
-/// add was refused, that is not ready or that has no file for the film is noted
+/// add was refused, that is not ready, or that has no video or no file for the film is noted
 /// ([`note_of_no_use`]). One a passing fault kept from being judged, one that lists no files among
-/// them, is noted for the visit alone ([`UpgradePass::faulted`]).
+/// them, is noted for the visit alone ([`UpgradePass::faulted`]) and counted for the title, as is
+/// one whose add failed at the debrid service: one that never gets past it would use up an add of
+/// every pass ([`note_unanswered`], ruling 61 of the points plan).
 async fn stage_for_the_pass(
     app: &UpgradePass<'_>,
     (kind, tmdb_id): (MediaKind, u64),
@@ -6052,25 +6080,43 @@ async fn stage_for_the_pass(
         torrent_id, fresh, ..
     }) = &staged
     {
-        if fresh.files.is_empty() {
+        if fresh.files.is_empty() || lists_no_video(fresh) {
+            let why = if fresh.files.is_empty() {
+                NO_FILES_YET
+            } else {
+                LISTS_NO_VIDEO
+            };
             discard_staged(app, hash, torrent_id).await;
-            staged = Err(UpgradeSkip::NoChange(NO_FILES_YET.into()));
+            staged = Err(UpgradeSkip::NoChange(why.into()));
         }
     }
-    if let Err(UpgradeSkip::NoChange(why)) = &staged {
+    if let Err(UpgradeSkip::NoChange(why) | UpgradeSkip::Deferred(why)) = &staged {
         match why.as_str() {
-            NOT_CACHED | NO_VIDEO_FILE | ADD_REFUSED => {
+            NOT_CACHED | NO_VIDEO_FILE | LISTS_NO_VIDEO | ADD_REFUSED => {
                 note_of_no_use(app, kind, tmdb_id, hash, NoUse::Title);
             }
-            NOT_KNOWN_CACHED | NO_FILES_YET => app.note_fault(hash),
+            NOT_KNOWN_CACHED | NO_FILES_YET => {
+                app.note_fault(hash);
+                note_unanswered(app, kind, tmdb_id, hash);
+            }
+            ADD_FAILED_THERE => note_unanswered(app, kind, tmdb_id, hash),
             _ => {}
         }
     }
     staged
 }
 
-/// Count that the check of `hash` for the title `kind` `tmdb_id` gave no answer in this pass, once
-/// a pass ([`UNANSWERED`]). A pick's pass counts nothing.
+/// End the count of [`UNANSWERED`] for the release `hash` and the title `kind` `tmdb_id`: its check
+/// gave an answer. A pick's pass ends none.
+fn note_answered(app: &UpgradePass<'_>, kind: MediaKind, tmdb_id: u64, hash: &str) {
+    if app.counts_unanswered {
+        let key = unanswered_key(kind, tmdb_id, hash);
+        with_memo(&UNANSWERED, app, |m| m.remove(&key));
+    }
+}
+
+/// Count that the release `hash` gave no answer for the title `kind` `tmdb_id` in this pass, once a
+/// pass ([`UNANSWERED`]). A pick's pass counts nothing.
 fn note_unanswered(app: &UpgradePass<'_>, kind: MediaKind, tmdb_id: u64, hash: &str) {
     let key = unanswered_key(kind, tmdb_id, hash);
     if !app.counts_unanswered {
@@ -6087,7 +6133,7 @@ fn note_unanswered(app: &UpgradePass<'_>, kind: MediaKind, tmdb_id: u64, hash: &
     });
     if passes == UNANSWERED_PASSES {
         info!(
-            "upgrade: {kind:?} tmdb {tmdb_id} the check of {} gave no answer on {passes} passes; the releases below it are tried until a restart",
+            "upgrade: {kind:?} tmdb {tmdb_id} {} gave no answer on {passes} passes; it is passed over and the releases below it are tried until a restart",
             short_hash(hash)
         );
     }
@@ -6134,6 +6180,15 @@ const NO_FILES_YET: &str = "candidate lists no files yet";
 /// Why [`add_staging_candidate`] turned down a candidate whose add the debrid service refused for
 /// the release itself (ruling 57 of the points plan).
 const ADD_REFUSED: &str = "the debrid service refused the release";
+
+/// Why [`add_staging_candidate`] defers a candidate whose add the debrid service answered with
+/// trouble of its own. One it answers so every time is passed over in the end (ruling 61 of the
+/// points plan, [`note_unanswered`]).
+const ADD_FAILED_THERE: &str = "the add failed at the debrid service";
+
+/// Why [`stage_and_await_cached`] turned down a candidate that is not ready and whose files hold no
+/// video. A pick takes it for one that is not ready.
+const LISTS_NO_VIDEO: &str = "candidate lists no video";
 
 /// Why [`stage_and_await_cached`] turned down a candidate with no file for the film.
 const NO_VIDEO_FILE: &str = "no video file";
@@ -6304,6 +6359,11 @@ async fn stage_and_await_cached(
     let fresh = polled.unwrap_or(info);
     if fresh.status != "downloaded" {
         discard_staged(app, hash, &added.id).await;
+        let turned_down = if lists_no_video(&fresh) {
+            LISTS_NO_VIDEO
+        } else {
+            turned_down
+        };
         return Err(UpgradeSkip::NoChange(turned_down.into()));
     }
     Ok(StagedTorrent {
@@ -15786,6 +15846,8 @@ mod tests {
         NoFilesYet,
         /// It counts as ready and lists no files.
         ReadyWithNoFiles,
+        /// The add never reaches the debrid service.
+        NeverSent,
     }
 
     /// `offer`, which `fault` befalls when it is staged.
@@ -16048,6 +16110,7 @@ mod tests {
             }
             let mut refused = std::collections::HashMap::new();
             let mut fail_select_ids = std::collections::HashSet::new();
+            let mut never_sent = std::collections::HashSet::new();
             for (hash, fault) in faults {
                 let info = infos.get_mut(&hash).unwrap();
                 match fault {
@@ -16063,6 +16126,9 @@ mod tests {
                         info.files.clear();
                     }
                     Fault::ReadyWithNoFiles => info.files.clear(),
+                    Fault::NeverSent => {
+                        never_sent.insert(hash);
+                    }
                 }
             }
             let added = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -16078,6 +16144,7 @@ mod tests {
                 deleted: deleted.clone(),
                 get_torrents_calls: listings.clone(),
                 add_magnet_status: refused,
+                fail_add_magnet_hashes: never_sent,
                 fail_select_ids,
                 ..Default::default()
             };
@@ -17779,6 +17846,163 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Finding G3 of the re-review of Task 6 and ruling 61 of the points plan: a release that never
+    /// gets past such a fault, or whose add the debrid service fails every time, is passed over from
+    /// the fourth pass. 61 films without their subtitles, or 61 episodes of one show, have such a
+    /// release each, and the good film behind them is reached.
+    #[tokio::test(start_paused = true)]
+    async fn a_release_that_never_gets_past_a_fault_starves_no_title() {
+        const MANY: u32 = 61;
+        const GOOD: u64 = 500;
+        for fault in [
+            Fault::SelectionFails,
+            Fault::NoFilesYet,
+            Fault::ReadyWithNoFiles,
+            Fault::Refused(502),
+        ] {
+            for of_a_show in [false, true] {
+                let mut copies = Vec::new();
+                let mut offers = vec![offer((GOOD, None), "hgood", "1080p.WEB-DL", english())];
+                for n in 1..=MANY {
+                    let held = format!("h{n:02}");
+                    let wanted = if of_a_show {
+                        let copy = single(&held, (1, n), q720_web(), english());
+                        copies.push((held.clone(), copy.1, copy.2));
+                        episode_wanted((1, n))
+                    } else {
+                        let without = reading(&["eng"], &[]);
+                        copies.push(film_copy_at(&held, n.into(), q720_web(), without));
+                        (n.into(), None)
+                    };
+                    let bad = offer(wanted, &format!("hbad{n}"), "1080p.WEB-DL", english());
+                    offers.push(faulty(bad, fault));
+                }
+                copies.push(film_copy_at("hfilm", GOOD, q720_web(), english()));
+                let shelf = Shelf::with_slots(by_name(&copies), offers).await;
+                checked_in_order(&shelf, GOOD..=GOOD).await;
+                for _ in 1..=8 {
+                    shelf.pass().await;
+                }
+                let case = format!("{fault:?}, of a show: {of_a_show}");
+                assert_eq!(shelf.serves(movie_slot(GOOD)).await, "hgood", "{case}");
+                let added = shelf.added();
+                assert_eq!(added.len(), 3 * MANY as usize + 1, "{case}");
+                let times = |hash: String| added.iter().filter(|h| **h == hash).count();
+                assert!((1..=MANY).all(|n| times(format!("hbad{n}")) == 3), "{case}");
+            }
+        }
+    }
+
+    /// Ruling 61, the other side: an answer about the account or the rate, and an add that never
+    /// reached the debrid service, count nothing against the release, however often they come.
+    #[tokio::test]
+    async fn an_add_that_fails_for_the_account_or_unsent_is_never_counted() {
+        let mut faults = [401, 402, 403, 429].map(Fault::Refused).to_vec();
+        faults.push(Fault::NeverSent);
+        for fault in faults {
+            let bad = offer(FILM_WANTED, "hbad", "1080p.BluRay", english());
+            let offers = vec![
+                faulty(bad, fault),
+                offer(FILM_WANTED, "hnext", "1080p.WEB-DL", english()),
+            ];
+            let shelf = Shelf::film(q720_web(), english(), offers).await;
+            for pass in 1..=5 {
+                shelf.pass().await;
+                assert_eq!(shelf.added(), vec!["hbad"; pass], "{fault:?}");
+            }
+        }
+    }
+
+    /// Ruling 61: a release that lists files but no video is of no use to the title at once, and not
+    /// counted as a fault, whether it counts as ready or goes on waiting for its files to be
+    /// selected: for an episode, and for a pack in place of a pack. The search counts.
+    #[tokio::test(start_paused = true)]
+    async fn a_release_with_no_video_is_not_staged_again_for_a_week() {
+        for fault in [None, Some(Fault::SelectionFails)] {
+            for whole in [false, true] {
+                let archive = ("S.S01.rar".to_string(), E1, None);
+                let bad = if whole {
+                    pack_offer("hbad", "1080p.WEB-DL", &in_english_pack(&[E1, E2]))
+                } else {
+                    offer(episode_wanted(E1), "hbad", "1080p.WEB-DL", english())
+                };
+                let bad = Offer {
+                    pack: vec![archive],
+                    fault,
+                    ..bad
+                };
+                let bluray = |ep: (u32, u32)| (ep, q1080_bluray(), english());
+                let held = vec![Shelf::episodes(&[bluray(E1), bluray(E2)])];
+                let shelf = Shelf::with_slots(held, vec![bad]).await;
+                rule_out(&shelf, |p| p.bluray.never = true).await;
+                let case = format!("{fault:?}, a pack: {whole}");
+                for pass in 1..=3 {
+                    shelf.pass().await;
+                    assert_eq!(shelf.added(), ["hbad"], "{case}, pass {pass}");
+                }
+                let show = (MediaKind::Series, SHOW_TMDB);
+                let noted = was_of_no_use(&shelf.app, show.0, show.1, "hbad", NoUse::Title);
+                assert!(noted, "{case}");
+                let searched = shelf.searched(&Shelf::old_path(E1)).await;
+                assert!(searched.is_some(), "{case}");
+            }
+        }
+    }
+
+    /// Ruling 61: the count of the passes on which a release gave no answer is the title's alone, a
+    /// release that is judged after all starts afresh, and a pick and a fetch do not ask it.
+    #[tokio::test(start_paused = true)]
+    async fn the_count_of_faults_is_the_title_s_and_ends_with_an_answer() {
+        let never = |app: &AppState, film| never_answers(app, MediaKind::Movie, film, "hnew");
+        let count = |app: &AppState| {
+            let key = unanswered_key(MediaKind::Movie, SET_FILM, "hnew");
+            with_memo(&UNANSWERED, app, |m| m.get(&key).copied())
+        };
+        // Its check gives no answer on two passes and passes on the third.
+        let new = offer(FILM_WANTED, "hnew", "1080p.WEB-DL", english());
+        let shelf = Shelf::film(q720_web(), english(), vec![new]).await;
+        let silent = |on: bool| {
+            let mut silent = shelf.prober.silent.lock().unwrap();
+            silent.clear();
+            silent.extend(on.then(|| "https://cdn/hnew".to_string()));
+        };
+        silent(true);
+        shelf.pass().await;
+        shelf.pass().await;
+        assert_eq!(count(&shelf.app), Some(2));
+        silent(false);
+        shelf.pass().await;
+        assert_eq!(shelf.serves(movie_slot(SET_FILM)).await, "hnew");
+        assert_eq!(count(&shelf.app), None, "judged after all");
+
+        let new = faulty(
+            offer(FILM_WANTED, "hnew", "1080p.WEB-DL", english()),
+            Fault::SelectionFails,
+        );
+        let shelf = Shelf::film(q720_web(), english(), vec![new]).await;
+        for _ in 1..=4 {
+            shelf.pass().await;
+        }
+        assert_eq!(shelf.added().len(), 3);
+        assert!(never(&shelf.app, SET_FILM) && !never(&shelf.app, SET_FILM + 1));
+        let request = AcquireRequest {
+            imdb_id: format!("tt{SET_FILM}"),
+            ..movie_req()
+        };
+        let store = &shelf.app.store;
+        pick_request(store, "hnew", crate::picking::PickState::Checking).await;
+        let picks = store.try_pick_requests().await.unwrap();
+        let cand = release::parse(&shelf.offers.found[0].1);
+        let (config, film) = (shelf.app.config.get(), release::Holds::Film);
+        let staged = stage_pick(&shelf.app, &config, &picks[0], &request, &cand, film).await;
+        assert!(matches!(staged, Err(PickStaging::NotReady)));
+        assert_eq!(shelf.added().len(), 4, "a pick stages it");
+        assert_eq!(count(&shelf.app), Some(3), "and counts nothing");
+        store.forget_torrent("hold".into()).await.unwrap();
+        shelf.app.engine.acquire(request).await;
+        assert_eq!(shelf.added().len(), 5, "and so does a fetch");
     }
 
     /// Ruling 57 of the points plan: a release whose add the debrid service refuses for the release

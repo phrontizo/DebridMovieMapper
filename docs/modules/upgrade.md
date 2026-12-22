@@ -310,7 +310,10 @@ At its end a pass says once how many ruled-out copies it found nothing for, amon
 **A release whose check never answers is passed over** (ruling AL of the unread-files plan).
 A check that gives no answer ends a film's visit, and an episode's search, so the releases below it would never be tried and the release would be added and deleted on every pass.
 `turn_down` counts it for the title, once a pass, in `UNANSWERED`; from the third pass on, the film path, the episode searches, rule 26, pack correction and consolidation skip it for the title until a restart, and try the releases below it (`a_release_whose_check_never_answers_is_passed_over_from_the_fourth_pass`).
-A pick neither counts nor asks.
+A passing fault (below) and an add the debrid service answers with a 5xx, which is how TorBox's `success: false` arrives, count in the same way, since a release that never gets past one would use up an add of every pass (ruling 61 of the points plan, `a_release_that_never_gets_past_a_fault_starves_no_title`).
+A 401, a 402, a 403, a 408, a 429 and an add that never reached the service count nothing (`an_add_that_fails_for_the_account_or_unsent_is_never_counted`).
+The count is the title's alone, and a check that gives an answer ends it (`note_answered`, `the_count_of_faults_is_the_title_s_and_ends_with_an_answer`).
+A pick and a fetch neither count nor ask.
 
 **A release that was of no use is not staged again for a week** (rulings 51, 55 and 57 of the points plan).
 A search can call a release ready that the debrid service does not hold or refuses to add, and one that is ready can have tracks the check cannot read, or no file for what was wanted.
@@ -323,9 +326,10 @@ What a release staged as a pack was found to hold stays in `PACKS_FOUND`, `NOT_S
 `rank_changes`, a pack's replacement and consolidation skip it (`passed_over_for_now`, `a_release_that_was_of_no_use_is_not_staged_again_for_a_week`, `a_pack_that_was_not_ready_is_not_staged_again_for_a_week`).
 An add counts as refused for a 4xx by the account move's test (`provider::refused_for_the_release`), and the next release is tried (`a_release_whose_add_is_refused_is_passed_over_for_a_week`).
 A 402 is left out here, though the move takes it for a refusal of the release, since it can be about the account.
-After a 401, a 402, a 403, a 408, a 5xx or no answer the film or episode waits for the next pass with no other release tried, and a 429 ends the pass, with nothing remembered (`an_add_that_fails_for_no_fault_of_the_release_is_not_remembered`).
+After a 401, a 402, a 403, a 408, a 5xx or no answer the film or episode waits for the next pass with no other release tried, and a 429 ends the pass, with nothing remembered for the week (`an_add_that_fails_for_no_fault_of_the_release_is_not_remembered`).
 A fault that passes says nothing of a release: no lookup after the add was answered, its files could not be selected, it is still being looked up, or it lists no files (`UpgradePass::faulted`, `a_release_nobody_answered_for_is_not_remembered_as_of_no_use`).
-Such a release is not staged again in the visit, and the next pass tries it afresh.
+Such a release is not staged again in the visit, and the next pass tries it afresh, until it has met such a fault on three passes (`UNANSWERED`, above).
+A release that lists files and no video among them is no such fault, whatever its status: it is passed over for the title for the week (`a_release_with_no_video_is_not_staged_again_for_a_week`).
 The visit then notes no search as one that found nothing, so no file waits its week for it (`a_fault_that_passes_costs_neither_a_release_nor_a_search_its_week`).
 A fetch and a pick neither note nor ask (`a_pick_and_a_fetch_do_not_ask_what_was_of_no_use`).
 
