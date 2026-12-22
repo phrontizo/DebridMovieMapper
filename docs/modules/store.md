@@ -89,10 +89,13 @@ The `ui_settings` table holds string values keyed by setting name (`ui_setting`,
 In tests, `fail_ui_setting_row_reads(Some(key))` makes every `try_ui_setting_row` of that key fail, and `None` lets the reads through again.
 `put_raw_ui_setting_row` and `raw_ui_setting_row` are its `#[cfg(test)]` helpers, which write and read a row's bytes as they are.
 Another value, under `account_move::MOVE_KEY`, is the state of a move to another debrid account as JSON text (`account_move.md`).
-A third, under `languages_changed_at`, is the unix time a save last changed the sound or subtitle language.
-`save_settings_with_new_languages(settings, at)` writes it with the settings record in one transaction (`app_state.md`).
-It leaves the time out for a database's first record, and while first-start setup is unfinished, since nothing is deleted or replaced before then.
-`languages_changed_at` reads it, and fails on a time that does not read, because "never changed" would let copies be replaced on the day of a change (rule 14 of the design `docs/superpowers/specs/2026-12-21-checking-unread-files-design.md`).
+A third, under `languages_changed_at`, is the unix time a save last changed the sound or subtitle language, and `points_changed_at` is the same for the points, a "Never" or the step.
+`save_settings(settings, changed, at)` writes the settings record, and the time under each key `changed` names, in one transaction (`app_state.md`).
+It leaves the times out for a database's first record, and while first-start setup is unfinished, since nothing is deleted or replaced before then.
+`Store::languages_changed_at` and `Store::points_changed_at` read them, and fail on a time that does not read, because "never changed" would let copies be replaced on the day of a change (rule 14 of the design `docs/superpowers/specs/2026-12-21-checking-unread-files-design.md`, rule 27 of `docs/superpowers/specs/2026-12-21-points-design.md`).
+`Store::settling` says whether the day after either is still running.
+The row `points_kept` is a second copy of the record's points (`settings.md`).
+Every transaction that writes the record writes both rows, through `SettingsRows`.
 
 `begin_account_move(state, settings)` begins such a move in one write transaction (rule 31).
 It stores `state` under `MOVE_KEY` and `settings` as the settings record (its text from `settings::encode`), each encoded as `set_ui_setting` encodes a value (`ui_setting_row`), and empties every table that holds the old account's records alone: `torrents`, `selection`, `staging` (with this process's notes of its intents, dropped once the transaction commits), `removed_hashes`, `torrent_infos`, `fetch_misses` and `stuck_since` (the old account's listings counted its times, and the new account may list the same hashes, so a row left behind could carry an old run on after a restart; `a_move_forgets_the_stuck_times`).

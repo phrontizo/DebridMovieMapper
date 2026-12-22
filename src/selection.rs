@@ -85,6 +85,9 @@ impl Decided<'_> {
     }
 }
 
+/// Why nothing moves or goes while [`DecidedTables::settling`], for a log line or a reason to wait.
+pub(crate) const SETTLING: &str = "a language setting or the points changed less than a day ago";
+
 /// The tables behind a [`Decided`], read once for a pass.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DecidedTables {
@@ -94,10 +97,12 @@ pub(crate) struct DecidedTables {
     pub void_picks: HashSet<String>,
     pub open_picks: HashSet<String>,
     pub judged: Judged,
-    /// The day after a language setting changed is still running, in which no slot moves and no
-    /// copy is removed (rule 14 of the unread-files design).
+    /// The day after a language setting or the points changed is still running, in which no slot
+    /// moves and no copy is removed (rule 14 of the unread-files design, rule 27 of the points
+    /// design; [`Store::settling`]).
     pub settling: bool,
-    /// When a language setting last changed ([`Store::languages_changed_at`]).
+    /// When a language setting last changed ([`Store::languages_changed_at`]). A change of the
+    /// points is none of a language.
     pub languages_changed_at: Option<u64>,
 }
 
@@ -139,14 +144,15 @@ impl DecidedTables {
         let mut picks = store.try_live_slot_picks().await?;
         let keeps = store.try_all_keeps().await?;
         let languages_changed_at = store.languages_changed_at().await?;
-        let settling = crate::languages::settling(languages_changed_at, now);
+        let settling = store.settling(now).await?;
         let judged =
             Judged::of(records, &store.try_all_readings().await?, &keeps, prefs).settled_at(now);
         // A pick does not hold a slot whose file has the wrong sound (rule 22 of the unread-files
         // design), so no reader of the marks sees its mark. In the day after a language setting
-        // changed it still does, since the change may be put back.
+        // changed it still does, since the change may be put back. The points say nothing of a
+        // file's sound, so a change of theirs leaves the mark as void as it was.
         let mut void_picks = HashSet::new();
-        if !picks.is_empty() && !settling {
+        if !picks.is_empty() && !crate::languages::settling(languages_changed_at, now) {
             for (slot, entry) in store.try_all_selection().await? {
                 if picks.contains_key(&slot) && serves_wrong_sound(records, &judged, &slot, &entry)
                 {
@@ -1263,9 +1269,9 @@ pub(crate) fn parse_slot(slot: &str) -> Option<SlotKey> {
 
 /// What [`repoint_to_better_copies`] plans over `records`, `selection` and `present`: the slots
 /// [`plan_missing_episode_slots`] and [`plan_missing_film_slots`] make, and the moves of
-/// [`plan_selection_repoints`]. In the day after a language setting changed no slot moves, and no
-/// film is given one for its languages, so a mistaken setting can be put back (rule 14 of the
-/// unread-files design).
+/// [`plan_selection_repoints`]. In the day after a language setting or the points changed no slot
+/// moves, and no film is given one, so a mistaken setting can be put back (rule 14 of the
+/// unread-files design, rule 27 of the points design).
 pub(crate) fn plan_slots(
     records: &[(String, TorrentRecord)],
     selection: &[(String, SelectionEntry)],
@@ -1324,7 +1330,7 @@ pub(crate) fn episodes_given_the_right_sound(
 /// `observe` wrote, or dedup cleared, since the plan is left alone. Torrents hidden
 /// by repair are not candidates, and a wholesale-empty listing plans nothing. Nothing moves either
 /// while what an admin decided cannot be read ([`DecidedTables::read`]). In the day after a language
-/// setting changed only the missing episode slots are made (rule 14 of the unread-files design).
+/// setting or the points changed only the missing episode slots are made ([`plan_slots`]).
 /// `current` is what the scan tick shows, of which only each torrent's listing is read. Returns how
 /// many slots were created or moved; the VFS shows the change on the next scan tick.
 pub async fn repoint_to_better_copies(
@@ -1373,7 +1379,7 @@ pub async fn repoint_to_better_copies(
     };
     let selection = store.all_selection().await;
     if decided.settling {
-        debug!("selection: a language setting changed less than a day ago; no slot is moved");
+        debug!("selection: {SETTLING}; no slot is moved");
     }
     let (creations, plan) = plan_slots(&records, &selection, &present, rules, prefs, &decided);
     if plan.is_empty() && creations.is_empty() {
@@ -1522,6 +1528,7 @@ mod tests {
             subtitle: crate::config::SubReq::None,
             prefer_hevc: true,
             prefer_hdr: false,
+            points: Default::default(),
         }
     }
 
@@ -4822,6 +4829,58 @@ mod tests {
     /// slot is still made.
     #[tokio::test]
     async fn no_slot_moves_for_a_day_after_a_language_setting_changed() {
+        no_slot_moves_for_a_day_after("languages_changed_at").await;
+    }
+
+    /// Rule 27 of the points design: nor for the day after the points changed.
+    #[tokio::test]
+    async fn for_a_day_after_the_points_changed_nothing_moves_and_nothing_goes() {
+        no_slot_moves_for_a_day_after("points_changed_at").await;
+    }
+
+    /// A change of the points says nothing of a file's sound, so in the day after one the mark of a
+    /// pick with the wrong sound still holds nothing, and no search is due for a language.
+    #[tokio::test]
+    async fn a_change_of_the_points_is_no_change_of_a_language() {
+        let prefs = crate::languages::fixtures::prefs();
+        let (records, listing) = film_held(&[("big", 1080), ("small", 720)]);
+        let slot = movie_slot(FILM);
+        for (key, holds) in [("languages_changed_at", true), ("points_changed_at", false)] {
+            let rows = vec![("big", russian()), ("small", english())];
+            let store = stored(&records, "big", rows).await;
+            store
+                .put_slot_picks(vec![(slot.clone(), mark("big"))])
+                .await
+                .unwrap();
+            store.set_ui_setting(key, "1000".into()).await.unwrap();
+            let read = DecidedTables::read(&store, &records, &prefs, 1001).await;
+            let tables = read.unwrap();
+            assert!(tables.settling, "{key}");
+            assert_eq!(tables.decided().picked(&slot, "big"), holds, "{key}");
+            assert_eq!(tables.languages_changed_at.is_some(), holds, "{key}");
+            // The slot stays all the same.
+            let now = crate::now_unix_secs().to_string();
+            store.set_ui_setting(key, now).await.unwrap();
+            assert_eq!(served_after(&store, &listing, &prefs).await, "big", "{key}");
+        }
+    }
+
+    /// Of a time that does not read, nothing is known, so nothing moves.
+    #[tokio::test]
+    async fn a_time_of_the_points_that_does_not_read_moves_nothing() {
+        let prefs = crate::languages::fixtures::prefs();
+        let (records, listing) = film_held(&[("big", 1080), ("small", 720)]);
+        let rows = vec![("big", russian()), ("small", english())];
+        let store = stored(&records, "big", rows).await;
+        store
+            .set_ui_setting("points_changed_at", "yesterday".into())
+            .await
+            .unwrap();
+        assert_eq!(served_after(&store, &listing, &prefs).await, "big");
+    }
+
+    /// `key` is the `ui_settings` row of the time of the change.
+    async fn no_slot_moves_for_a_day_after(key: &'static str) {
         let prefs = crate::languages::fixtures::prefs();
         let now = crate::now_unix_secs();
         let (records, listing) = film_held(&[("big", 1080), ("small", 720)]);
@@ -4829,7 +4888,7 @@ mod tests {
             let rows = vec![("big", russian()), ("small", english())];
             let store = stored(&records, "big", rows).await;
             store
-                .set_ui_setting("languages_changed_at", (now - ago).to_string())
+                .set_ui_setting(key, (now - ago).to_string())
                 .await
                 .unwrap();
             let tables = DecidedTables::read(&store, &records, &prefs, now)
@@ -4844,10 +4903,7 @@ mod tests {
         for (hash, record) in records {
             store.put_torrent(hash, record).await.unwrap();
         }
-        store
-            .set_ui_setting("languages_changed_at", now.to_string())
-            .await
-            .unwrap();
+        store.set_ui_setting(key, now.to_string()).await.unwrap();
         let meta = show(7, "A Show", "2020").metadata();
         let current = crate::tasks::test_support::shown_as_identified(
             listing.into_iter().map(|i| (i, meta.clone())).collect(),

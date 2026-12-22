@@ -473,7 +473,7 @@ The `trakt_tokens` and `wanted` tables a Trakt setup filled are gone: the step t
 |---|---|
 | `users` | `UserRecord`s by user id |
 | `sessions` | `SessionRecord`s by token |
-| `ui_settings` | the setup draft, the designated user, the webhook secret, the time a language setting last changed and the `stall_timeout_raised` row |
+| `ui_settings` | the setup draft, the designated user, the webhook secret, the times a language setting and the points last changed, the kept copy of the points and the `stall_timeout_raised` row |
 | `watchlist` | `ListEntry`s, keyed by user, media type and TMDB id |
 | `list_left` | a `LeftRecord` for each entry that left, with the entry as it was, keyed the same way; a dropped entry writes none |
 | `leaving` | the time a title's last entry left, while nobody lists it |

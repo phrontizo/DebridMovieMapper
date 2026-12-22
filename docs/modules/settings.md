@@ -13,10 +13,33 @@ A seeded record has neither, and the first scan tick whose connection answers fi
 An id names a person's account or a household's server, so no log line, error or page holds one, and the `Debug` of `Identity` says only whether each is set (`the_identity_is_stored_as_it_is_and_never_shown`).
 Each value is kept in the form its environment variable takes: text for the resolution (`720p`, `1080p` or `2160p`), the languages (`original`, `none` or a code) and the episode naming (`canonical` or `original`), numbers in the variable's unit (`cdn_first_read_mb` is megabytes), and booleans.
 `upgrade_interval_secs` 0 is the engine turned off, and `upgrade_budget_per_tick` `None` is no cap.
-Every struct is `#[serde(default)]`, so a group or a field missing from a stored record reads as its default, and a field this build does not know is ignored: a later setting is a new field with no schema version step.
+`points` holds the points an admin gives each kind of release, each "Never" and the step (`points.md`); the next section says how they are kept.
+Every struct is `#[serde(default)]`, so a group or a field missing from a stored record reads as its default (`points` alone reads as `None`), and a field this build does not know is ignored: a later setting is a new field with no schema version step.
 `Settings::default()` is what an empty environment seeds, so the defaults are the parsers' defaults, with one exception: `dedup_remove_duplicates` defaults to `true` (`DEDUP_REMOVE_DUPLICATES_DEFAULT`), where the variable defaulted to `false`.
 The `Debug` of `DebridSettings`, `TmdbSettings` and `JellyfinSettings` prints the token, the TMDB key, the Jellyfin key, the addon address and the proxy address as `<redacted>` when they are set (the addon address can hold the token, and the proxy address a password), so `Settings`' `Debug` shows no secret (`the_debug_of_settings_shows_no_secret`).
 The record itself is stored as text, so a copy of the database carries every value in it, the five above included: the token, the TMDB key, the Jellyfin key, the addon address and the proxy address.
+
+## The points
+
+The rule numbers here are those of `docs/superpowers/specs/2026-12-21-points-design.md`.
+`Settings::points` is `None` only in a record the build before the points wrote, or in one whose field is no JSON object.
+`load_or_seed` fills it at start-up (`fill_points`) from the row `POINTS_KEPT_KEY` (`"points_kept"`), or, without one that decodes, from the record's two switches (rule 5, `a_record_from_the_build_before_gets_its_points_from_its_switches`).
+The build before compared copies by other rules, so filling the record counts as a change of the points: once setup is finished, its time is written in the same transaction (rule 27, `its_first_start_counts_as_a_change_once_setup_is_finished`).
+A new database is seeded with the points `PREFER_HEVC` and `PREFER_HDR` stand for and has no such time (`a_new_database_is_seeded_and_has_no_change`).
+
+A build that does not know the field drops it when it writes the record.
+Every save therefore writes the points a second time, in the row `points_kept`, in the transaction that writes the record (`every_save_of_the_record_keeps_its_points`).
+When a later start finds a record without points, that row wins over the switches, even where the older build changed a switch in between (`going_back_and_forward_keeps_the_points`, `the_kept_points_win_over_the_switches`).
+A kept row that does not decode is passed over with a warning, and one that cannot be read stops the start as an unreadable record does (`kept_points_that_cannot_be_read_stop_the_start`).
+When the filled record cannot be written, the start stops with "The points of the kinds of release could not be stored, because the database could not be written (cause). The next start tries again; check that the database file can be written and that its disk has space."
+
+The record goes on holding `prefer_hevc` and `prefer_hdr` for a build that goes back.
+They are written as the points stand for them (`Points::switches`): HEVC on when it has more than 0 points, HDR on when any HDR or Dolby Vision kind has (`the_build_before_reads_a_record_with_points`).
+`load` and `to_config` derive them the same way, and read the stored two only when there are no points.
+The Settings page and setup still show the two switches, so `Settings::set_quality`, which both use to store the quality group, makes the points follow a switch that was turned: HEVC gets 15 or 0, and each HDR and Dolby Vision kind 4 or 0 (`a_switch_turned_on_the_page_sets_its_points`).
+Turning one is thus a change of the points, and its time is noted.
+
+A record can be edited by hand or written by another build, so decoding brings every number inside its limits and never stops the start (`points.md`, `a_record_with_odd_points_starts`).
 
 ## The seed
 
@@ -32,14 +55,14 @@ A value that is set is read as the builds before the changed default read it: a 
 ## Start-up
 
 `main` calls `load_or_seed(store, lookup)` once the store is open.
-It returns the stored record when there is one, after the one raise of the stall timeout described below, and the environment is then not read for any moved setting.
+It returns the stored record when there is one, with its points filled in if it had none (above) and after the one raise of the stall timeout described below, and the environment is then not read for any moved setting.
 When the database has none, it seeds one, saves it and logs at info that it did.
 A record that cannot be read stops the start and nothing is written over it: `load` reads it with `Store::try_ui_setting`, which fails on a read error or a row that does not decode where `Store::ui_setting` reads as none, and fails itself on text that does not decode as `Settings`, naming only the line and column where decoding stopped.
 Either failure is an `AppError::SettingsRecord` whose text `main` prints as it is and then exits 1: "The settings record in the database cannot be read (cause). It has been left as it is; restore the database from a copy, or start the build that wrote the record."
 The cause is the store's own (such as "ui_settings row settings does not decode") or "it does not decode as settings at line L, column C", and never the row's contents (`a_record_that_cannot_be_read_is_reported_as_such`).
-`save` writes the record with `Store::set_ui_setting`.
-`save_with_new_languages` writes a record that names another sound or subtitle language than the running configuration, together with the time of the change (`Store::save_settings_with_new_languages`, `store.md`).
-`encode` gives the record's stored form, its JSON text, and is the one place it is built: both saves, `Store::begin_account_move` and `Store::begin_server_move` all store what it gives.
+`save` writes the record and its kept points (`Store::save_settings`, `store.md`).
+`save_changed` writes them together with the time of each change its `Changed` names: another sound or subtitle language than the running configuration's, or other points.
+`encode` gives the stored form, the JSON texts of the record and of its points, and is the one place it is built: both saves, `Store::begin_account_move` and `Store::begin_server_move` all store what it gives.
 When the seed cannot be written, `load_or_seed` stops the start with "The settings could not be written to the database (cause). Nothing was stored, so the next start reads them from the environment again; check that the database file can be written and that its disk has space." (`a_seed_that_cannot_be_written_is_reported_as_such`).
 An environment the seed refuses is the seed's `AppError::Config`, which `main` prints as a `Configuration error`.
 
@@ -97,6 +120,10 @@ A whole number too large for the field's type is refused with "That number is to
 `audio_language_note` and `subtitle_language_note` give the note the page shows beside a language field while it holds a code the start-up warning would be about: `no`, `na` or a 3-letter code the probe does not know.
 The note is "`code` is" followed by the warning's own advice (`config::LangCode::advice`), such as "haw is not a language code this build knows; using it as written. ...", and a keyword, a code taken silently or a value the field refuses has none (`a_language_code_the_service_warns_about_carries_the_warnings_advice`).
 `the_quality_form_takes_what_its_variables_took_and_refuses_the_rest` and the three tests beside it pin, for every field of the four groups, the smallest and the largest value taken, one beyond each, a blank, surrounding spaces and values that are not whole numbers.
+`points_from_form` reads the points: for each kind its number `points_<name>` and its box `never_<name>`, where `<name>` is the kind's name in the record (`points::KIND_FIELDS`), and the step as `points_step`.
+No page sends that form yet.
+A blank number is the one DMM starts with, and a box that is not sent is not ticked (`the_form_takes_what_the_record_holds`).
+Anything but a whole number within the limits is refused beside its own field, with "Type a whole number from -10,000 to 10,000." for a kind and "Type a whole number from 1 to 10,000." for the step (`the_form_refuses_a_fraction_a_word_and_a_number_out_of_range`, `the_step_is_at_least_1`).
 `RESOLUTION_CHOICES` and `EPISODE_NAMES_CHOICES` are the values the record stores for the two fields the page draws as choices.
 
 `DeletingSwitch` names the three switches that delete (rule 9): `UpgradeEngine`, which is on while `upgrade_interval_secs` is not 0, `RemoveDuplicates` and `ResolutionDowngrade`.

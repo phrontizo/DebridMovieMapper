@@ -1818,7 +1818,10 @@ mod tests {
         let old: Arc<dyn DebridProvider> = Arc::new(MockProvider::default());
         let app = app_on(store.clone(), old.clone(), Some(&account)).await;
         let mut record = old_record();
-        record.quality.prefer_hdr = true;
+        record.set_quality(crate::settings::QualitySettings {
+            prefer_hdr: true,
+            ..record.quality.clone()
+        });
         crate::settings::save(&store, &record).await.unwrap();
         listed(&store, MediaKind::Movie, 1).await;
         store

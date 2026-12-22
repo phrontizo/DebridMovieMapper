@@ -1,4 +1,5 @@
 use crate::error::AppError;
+use crate::points::Points;
 use crate::provider::{choose_provider, ProviderKind};
 use tracing::warn;
 
@@ -454,6 +455,9 @@ pub struct QualityPrefs {
     pub subtitle: SubReq,
     pub prefer_hevc: bool,
     pub prefer_hdr: bool,
+    /// What an admin set for each kind and the step. Nothing compares by them yet: the two
+    /// switches above still decide.
+    pub points: Points,
 }
 
 /// The audio languages `AUDIO_LANGUAGE=original` accepts for a title: its TMDB original language
@@ -725,7 +729,9 @@ impl AcquisitionConfig {
 
     /// Pure construction from raw values, each in the form its environment variable takes. The
     /// settings record's seed and `Settings::to_config` both build through it. The addon and
-    /// proxy URLs, the dead timeout and the scraper interval are set by the caller, not here.
+    /// proxy URLs, the dead timeout and the scraper interval are set by the caller, not here. The
+    /// points are those the two switches stand for ([`Points::seeded`]); `to_config` puts the
+    /// record's in their place.
     pub fn from_parts(
         max_resolution: Option<String>,
         audio_language: Option<String>,
@@ -735,6 +741,8 @@ impl AcquisitionConfig {
         stall_timeout_secs: Option<String>,
         max_acquire_attempts: Option<String>,
     ) -> Self {
+        let prefer_hevc = Self::parse_bool(prefer_hevc, "PREFER_HEVC", true);
+        let prefer_hdr = Self::parse_bool(prefer_hdr, "PREFER_HDR", false);
         AcquisitionConfig {
             prefs: QualityPrefs {
                 // A non-empty but unrecognised MAX_RESOLUTION warns (consistent with the other
@@ -755,8 +763,9 @@ impl AcquisitionConfig {
                 },
                 audio: AudioReq::parse(audio_language),
                 subtitle: SubReq::parse(subtitle_language),
-                prefer_hevc: Self::parse_bool(prefer_hevc, "PREFER_HEVC", true),
-                prefer_hdr: Self::parse_bool(prefer_hdr, "PREFER_HDR", false),
+                prefer_hevc,
+                prefer_hdr,
+                points: Points::seeded(prefer_hevc, prefer_hdr),
             },
             // Clamp to a sane floor: a STALL_TIMEOUT_SECS under an hour would replace a copy,
             // settled or added at the debrid service, after a short pause in its arrival, and
@@ -1761,6 +1770,7 @@ mod tests {
             subtitle: SubReq::None,
             prefer_hevc: true,
             prefer_hdr: false,
+            points: Points::default(),
         };
         // A known original language turns the default `Original` into a concrete `Lang(...)` (lowercased),
         // so acquisition ranking down-ranks a wrong-language release exactly as the probe rejects it.
@@ -1805,6 +1815,7 @@ mod tests {
             subtitle: SubReq::None,
             prefer_hevc: true,
             prefer_hdr: false,
+            points: Points::default(),
         };
         let spoken = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         // A `fi`-original film, spoken [en, fi, es] → any of them, original first, de-duplicated.

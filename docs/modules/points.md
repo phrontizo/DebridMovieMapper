@@ -3,7 +3,8 @@
 The kinds a release or a file can be of, the points an admin gives each kind, and their sum.
 The rule numbers are those of the design `docs/superpowers/specs/2026-12-21-points-design.md`.
 The module does no I/O.
-Nothing compares releases or copies by these points yet: `release::score` still ranks them (`release.md`), and no setting holds the points.
+The settings record holds the points an admin set (`settings.md`), and the running configuration carries them as `QualityPrefs::points`.
+Nothing compares releases or copies by them yet: `release::score` still ranks releases (`release.md`), and no page shows the points.
 
 ## The kinds
 
@@ -30,6 +31,14 @@ A camera recording and an untagged source both have tier 0 and are `None`.
 
 `Points` holds a `Kind` for each of the 20 kinds, which is its points and whether "Never" is ticked, and the step, which is how many more points another copy needs to replace one.
 `Points::default` is the table DMM starts with (rule 1), with a step of 20.
+`Points::seeded` is that table for a database whose switches HEVC and HDR stood as given: 0 for HEVC where it was off, and 4 for each HDR and Dolby Vision kind where HDR was on (rule 5).
+`Points::switches` goes the other way and says how the two switches stand for some points, and `turn_switches` sets the points of a switch that is turned (`settings.md`).
+`KIND_FIELDS` names each kind as the record writes it, with its two fields in the Settings page's form.
+
+A kind has from -10,000 to 10,000 points and the step is from 1 to 10,000 (`KIND_LIMITS`, `STEP_LIMITS`).
+`Points` decodes itself and keeps to them: a number outside its limits becomes the nearest one inside, and a fraction loses the part after its point (`stored_points_are_brought_inside_their_limits`).
+A kind that is missing, or whose points are no number, has the points DMM starts with, and a "Never" that is neither true nor false is not ticked.
+Only a value that is no JSON object does not decode.
 
 `Points::total` is the sum of the four rows, and `Points::parts` gives each row's kind with the points it counts as.
 A codec that nothing says counts as the lowest points of its row, and a picture that nothing says counts as SDR (rule 6).

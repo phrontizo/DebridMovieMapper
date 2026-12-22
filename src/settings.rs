@@ -20,10 +20,12 @@ use crate::config::{
     UPGRADE_OFF_WORDS, WATCHLIST_SYNC_INTERVAL_SECS,
 };
 use crate::error::AppError;
+use crate::points::{Points, KIND_FIELDS, KIND_LIMITS, STEP_LIMITS};
 use crate::provider::{choose_provider, ProviderKind};
 use crate::store::Store;
 use crate::vfs::EpisodeNames;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use std::ops::RangeInclusive;
 use tracing::{info, warn};
 
 /// The `ui_settings` key the record is kept under.
@@ -33,6 +35,11 @@ pub const SETTINGS_KEY: &str = "settings";
 /// 24 hours ([`load_or_seed`]), so that a value chosen afterwards stays. Its value says what
 /// happened: `seeded`, `raised` or `kept`.
 const STALL_TIMEOUT_RAISED_KEY: &str = "stall_timeout_raised";
+
+/// The `ui_settings` key of a second copy of the record's points, written with every save of the
+/// record. A build that does not know the points drops them when it writes the record, and
+/// [`load_or_seed`] then takes them from here.
+pub(crate) const POINTS_KEPT_KEY: &str = "points_kept";
 
 /// The environment variables whose values the record holds, in the order of the record's groups.
 /// The environment is read for them only when the database has no record.
@@ -82,6 +89,19 @@ pub struct Settings {
     pub upgrades: UpgradeSettings,
     pub advanced: AdvancedSettings,
     pub identity: Identity,
+    /// `None` only in a record an older build wrote, or one whose points are no JSON object, until
+    /// [`load_or_seed`] fills it. The record goes on holding the switches `prefer_hevc` and
+    /// `prefer_hdr` as these points stand for them, for a build that goes back; this build reads the
+    /// two only where there are no points.
+    #[serde(default, deserialize_with = "points_if_readable")]
+    pub points: Option<Points>,
+}
+
+/// The points of a stored record: `None` where the field is no JSON object, so that it never stops
+/// a start for which the rest of the record reads.
+fn points_if_readable<'de, D: Deserializer<'de>>(stored: D) -> Result<Option<Points>, D::Error> {
+    let stored = serde_json::Value::deserialize(stored)?;
+    Ok(serde_json::from_value(stored).ok())
 }
 
 /// The debrid provider and the release search. `provider` is `"realdebrid"` or `"torbox"`, and
@@ -590,7 +610,33 @@ impl Settings {
                 cdn_first_read_mb: parse_cdn_first_read_mb(lookup("CDN_FIRST_READ_MB")),
             },
             identity: Identity::default(),
+            points: Some(prefs.points.clone()),
         }
+    }
+
+    /// Put the quality group of a form in the record. While the Settings page still shows the
+    /// switches HEVC and HDR, the points follow a switch the form turned, since the record's
+    /// switches are what its points stand for.
+    pub(crate) fn set_quality(&mut self, quality: QualitySettings) {
+        let mut points = self.points_in_force();
+        points.turn_switches(quality.prefer_hevc, quality.prefer_hdr);
+        self.points = Some(points);
+        self.quality = quality;
+    }
+
+    /// The record's points, or where it has none those its two switches stand for (rule 5 of the
+    /// points design).
+    fn points_in_force(&self) -> Points {
+        self.points
+            .clone()
+            .unwrap_or_else(|| Points::seeded(self.quality.prefer_hevc, self.quality.prefer_hdr))
+    }
+
+    /// The record with `points`, and its two switches as they stand for them.
+    fn with_points(mut self, points: Points) -> Settings {
+        (self.quality.prefer_hevc, self.quality.prefer_hdr) = points.switches();
+        self.points = Some(points);
+        self
     }
 
     /// The running configuration this record and the environment-only values give. Each value goes
@@ -606,15 +652,18 @@ impl Settings {
             &self.upgrades,
             &self.advanced,
         );
+        let points = self.points_in_force();
+        let (prefer_hevc, prefer_hdr) = points.switches();
         let mut acquisition = AcquisitionConfig::from_parts(
             text(&q.max_resolution),
             text(&q.audio_language),
             text(&q.subtitle_language),
-            text(q.prefer_hevc),
-            text(q.prefer_hdr),
+            text(prefer_hevc),
+            text(prefer_hdr),
             text(a.stall_timeout_secs),
             text(a.max_acquire_attempts),
         );
+        acquisition.prefs.points = points;
         acquisition.scraper_addon_url = non_blank(d.scraper_addon_url.as_deref());
         acquisition.scraper_proxy_url = non_blank(d.scraper_proxy_url.as_deref());
         acquisition.acquire_dead_timeout_secs =
@@ -681,7 +730,8 @@ fn unwritable(cause: &str) -> AppError {
 
 /// The stored record, or `None` when the database has none. A record that cannot be read, or does
 /// not decode as settings, is an `AppError::SettingsRecord` that says so and names the cause (the
-/// store's, or where decoding stopped), never what the record holds.
+/// store's, or where decoding stopped), never what the record holds. The two switches of a record
+/// with points are as its points stand for them.
 pub async fn load(store: &Store) -> Result<Option<Settings>, AppError> {
     let stored = store
         .try_ui_setting(SETTINGS_KEY)
@@ -690,37 +740,72 @@ pub async fn load(store: &Store) -> Result<Option<Settings>, AppError> {
     let Some(stored) = stored else {
         return Ok(None);
     };
-    serde_json::from_str(&stored).map(Some).map_err(|e| {
+    let stored: Settings = serde_json::from_str(&stored).map_err(|e| {
         unreadable(&format!(
             "it does not decode as settings at line {}, column {}",
             e.line(),
             e.column()
         ))
+    })?;
+    Ok(Some(match stored.points.clone() {
+        Some(points) => stored.with_points(points),
+        None => stored,
+    }))
+}
+
+/// The record's stored form ([`encode`]): the JSON text the store keeps as the `ui_settings` value
+/// under [`SETTINGS_KEY`], and that of its points, kept under [`POINTS_KEPT_KEY`].
+pub(crate) struct Encoded {
+    pub record: String,
+    pub points: String,
+}
+
+/// The stored form of `s`, with its points and, as they stand for them, its two switches.
+/// [`save`], [`save_changed`], `Store::begin_account_move` and `Store::begin_server_move` all store
+/// what this gives. The error names no value.
+pub(crate) fn encode(s: &Settings) -> Result<Encoded, AppError> {
+    let points = s.points_in_force();
+    let text = |encoded: Result<String, serde_json::Error>| {
+        encoded.map_err(|_| AppError::Task("the settings record does not encode".to_string()))
+    };
+    Ok(Encoded {
+        points: text(serde_json::to_string(&points))?,
+        record: text(serde_json::to_string(&s.clone().with_points(points)))?,
     })
 }
 
-/// The record's stored form: its JSON text, which the store keeps as the `ui_settings` value under
-/// [`SETTINGS_KEY`]. [`save`], [`save_with_new_languages`], `Store::begin_account_move` and
-/// `Store::begin_server_move` all store what this gives. The error names no value.
-pub(crate) fn encode(s: &Settings) -> Result<String, AppError> {
-    serde_json::to_string(s)
-        .map_err(|_| AppError::Task("the settings record does not encode".to_string()))
-}
-
-/// Store `s` as the record.
+/// Store `s` as the record, noting no change.
 pub async fn save(store: &Store, s: &Settings) -> Result<(), AppError> {
-    store.set_ui_setting(SETTINGS_KEY, encode(s)?).await
+    save_changed(store, s, Changed::default(), crate::now_unix_secs()).await
 }
 
-/// [`save`] of a record that names another sound or subtitle language than the running
-/// configuration, which stores `at` with it as the time of the change
-/// (`Store::save_settings_with_new_languages`).
-pub(crate) async fn save_with_new_languages(
+/// Which settings a save changes that hold the library still for a day: the sound or the subtitle
+/// language (rule 14 of the unread-files design), and the points, a "Never" or the step (rule 27 of
+/// the points design).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Changed {
+    pub languages: bool,
+    pub points: bool,
+}
+
+/// [`save`], storing `at` with the record as the time of each change in `changed`
+/// (`Store::save_settings`).
+pub(crate) async fn save_changed(
     store: &Store,
     s: &Settings,
+    changed: Changed,
     at: u64,
 ) -> Result<(), AppError> {
-    store.save_settings_with_new_languages(encode(s)?, at).await
+    store.save_settings(encode(s)?, changed, at).await
+}
+
+/// The error for points the store could not write at start-up, saying what the operator can do.
+fn unfilled(cause: &str) -> AppError {
+    AppError::SettingsRecord(format!(
+        "The points of the kinds of release could not be stored, because the database could not \
+         be written ({cause}). The next start tries again; check that the database file can be \
+         written and that its disk has space."
+    ))
 }
 
 /// The error for a raise of the stall timeout the store could not write, saying what the operator
@@ -740,15 +825,16 @@ fn unraised(cause: &str) -> AppError {
 /// `AppError::SettingsRecord` that says nothing was stored; an environment the seed refuses is
 /// the seed's `AppError::Config`.
 ///
-/// A stored record goes through [`raise_stall_timeout_once`] first. A seed writes the
-/// [`STALL_TIMEOUT_RAISED_KEY`] row before the record, so a value the environment seeded is never
-/// raised, and a start that stops between the two writes seeds again.
+/// A stored record goes through [`fill_points`] and [`raise_stall_timeout_once`] first. A seed
+/// writes the [`STALL_TIMEOUT_RAISED_KEY`] row before the record, so a value the environment seeded
+/// is never raised, and a start that stops between the two writes seeds again.
 pub async fn load_or_seed(
     store: &Store,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Settings, AppError> {
     if let Some(stored) = load(store).await? {
-        return raise_stall_timeout_once(store, stored).await;
+        let filled = fill_points(store, stored).await?;
+        return raise_stall_timeout_once(store, filled).await;
     }
     let seeded = Settings::seed(lookup)?;
     store
@@ -760,6 +846,47 @@ pub async fn load_or_seed(
         .map_err(|e| unwritable(&cause(&e)))?;
     info!("The database had no settings; stored the settings the environment gives");
     Ok(seeded)
+}
+
+/// `stored` with points, saved when it had none: those kept beside the record by an earlier start
+/// of this build ([`POINTS_KEPT_KEY`]), else those its two switches stand for (rule 5 of the points
+/// design). The build that wrote it compared copies by other rules, so this counts as a change of
+/// the points, noted in the same transaction once setup is finished (rule 27).
+///
+/// Kept points that do not decode are passed over with a warning. A row that cannot be read stops
+/// the start as a record that cannot be read does, since an admin may have set what it holds, and
+/// a write that fails stops it with [`unfilled`].
+async fn fill_points(store: &Store, stored: Settings) -> Result<Settings, AppError> {
+    if stored.points.is_some() {
+        return Ok(stored);
+    }
+    let kept = store
+        .try_ui_setting_row(POINTS_KEPT_KEY)
+        .await
+        .map_err(|e| unreadable(&cause(&e)))?;
+    let kept = kept.and_then(|row| {
+        let points = serde_json::from_slice::<String>(&row)
+            .and_then(|text| serde_json::from_str::<Points>(&text));
+        if points.is_err() {
+            warn!("ui_settings row {POINTS_KEPT_KEY} does not decode; it is passed over");
+        }
+        points.ok()
+    });
+    let from = match &kept {
+        Some(_) => "the points kept from an earlier start of this version",
+        None => "the points its HEVC and HDR switches stand for",
+    };
+    let points = kept.unwrap_or_else(|| stored.points_in_force());
+    let filled = stored.with_points(points);
+    let changed = Changed {
+        points: true,
+        ..Changed::default()
+    };
+    save_changed(store, &filled, changed, crate::now_unix_secs())
+        .await
+        .map_err(|e| unfilled(&cause(&e)))?;
+    info!("The stored settings had no points for the kinds of release; stored {from}");
+    Ok(filled)
 }
 
 /// `stored` after the one raise of the stall timeout (rule 4 of the fetch-states design). A record
@@ -1144,6 +1271,26 @@ impl<'a> FormFields<'a> {
         }
     }
 
+    /// A kind's points or the step: a whole number within `limits`, or `starting` when blank. The
+    /// limits are written with their thousands grouped, as the page shows them.
+    fn points<T>(&mut self, field: &'static str, limits: RangeInclusive<i64>, starting: T) -> T
+    where
+        T: TryFrom<i64>,
+    {
+        let Some(text) = self.text(field) else {
+            return starting;
+        };
+        let typed = text.parse().ok().filter(|n| limits.contains(n));
+        typed.and_then(|n| T::try_from(n).ok()).unwrap_or_else(|| {
+            let [min, max] = [limits.start(), limits.end()].map(|n| match n.abs() {
+                1_000.. => format!("{},{:03}", n / 1_000, n.abs() % 1_000),
+                _ => n.to_string(),
+            });
+            self.refuse(field, format!("Type a whole number from {min} to {max}."));
+            starting
+        })
+    }
+
     /// A checkbox: off when the form does not send it, else one of the boolean words.
     fn switch(&mut self, field: &'static str) -> bool {
         let Some(value) = (self.get)(field) else {
@@ -1240,6 +1387,21 @@ pub fn quality_from_form(
         prefer_hevc,
         prefer_hdr,
     })
+}
+
+/// The points a form holds: for each kind its number `points_<name>`, blank for the one DMM starts
+/// with, and its box `never_<name>`, and the step as `points_step` (rules 1 and 2 of the points
+/// design). `<name>` is the kind's name in the record.
+pub fn points_from_form(get: &dyn Fn(&str) -> Option<String>) -> Result<Points, Vec<FieldError>> {
+    let mut f = FormFields::new(get);
+    let mut points = Points::default();
+    for field in &KIND_FIELDS {
+        let kind = (field.of)(&mut points);
+        kind.points = f.points(field.points, KIND_LIMITS, kind.points);
+        kind.never = f.switch(field.never);
+    }
+    points.step = f.points("points_step", STEP_LIMITS, points.step);
+    f.finish(points)
 }
 
 /// The library group a form holds: `removal_delay_secs` and `fetch_budget_per_run`
@@ -2297,6 +2459,7 @@ mod tests {
                     prefer_hdr: true,
                     ..QualitySettings::default()
                 },
+                points: None,
                 ..Settings::default()
             }
         );
@@ -2307,7 +2470,10 @@ mod tests {
         assert_eq!(s.advanced.cdn_first_read_mb, 8);
         assert_eq!(
             serde_json::from_str::<Settings>("{}").unwrap(),
-            Settings::default()
+            Settings {
+                points: None,
+                ..Settings::default()
+            }
         );
         let later: Settings = serde_json::from_str(
             r#"{"quality":{"prefer_hdr":true,"later":1},"later_group":{"x":true}}"#,
@@ -2339,6 +2505,7 @@ mod tests {
                     subtitle: SubReq::None,
                     prefer_hevc: true,
                     prefer_hdr: false,
+                    points: Points::default(),
                 },
                 stall_timeout_secs: 86_400,
                 max_acquire_attempts: 5,
@@ -2502,6 +2669,7 @@ mod tests {
                 subtitle: SubReq::Lang("en".into()),
                 prefer_hevc: false,
                 prefer_hdr: true,
+                points: Points::seeded(false, true),
             },
             stall_timeout_secs: 7200,
             max_acquire_attempts: 3,
@@ -2570,6 +2738,7 @@ mod tests {
         let mut want3 = defaults_from_env((TorBox, "tb-token"), "tmdb-key");
         want3.scan_interval_secs = 10;
         want3.acquisition.prefs.prefer_hdr = true;
+        want3.acquisition.prefs.points = Points::seeded(true, true);
         want3.acquisition.stall_timeout_secs = 3600;
         want3.acquisition.max_acquire_attempts = 1;
         want3.acquisition.scraper_min_interval_ms = 100;
@@ -4061,10 +4230,9 @@ mod tests {
                 ("prefer_hdr", hdr.unwrap_or("off")),
             ]))
             .unwrap();
-            let c = read_back(&Settings {
-                quality: q.clone(),
-                ..Settings::default()
-            });
+            let mut s = Settings::default();
+            s.set_quality(q.clone());
+            let c = read_back(&s);
             assert_eq!(
                 (
                     c.acquisition.prefs.prefer_hevc,
@@ -4866,5 +5034,501 @@ mod tests {
             assert!(!shown.contains(secret), "{shown}");
         }
         assert!(shown.contains("<redacted>"), "{shown}");
+    }
+
+    // ── the points ───────────────────────────────────────────────────────────
+    // The rule numbers are those of `docs/superpowers/specs/2026-12-21-points-design.md`.
+
+    /// The quality group as the build before the points has it.
+    #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+    #[serde(default)]
+    struct QualityBefore {
+        max_resolution: String,
+        audio_language: String,
+        subtitle_language: String,
+        prefer_hevc: bool,
+        prefer_hdr: bool,
+    }
+
+    /// The record as the build before the points has it. Its other groups are the same in both.
+    #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+    #[serde(default)]
+    struct SettingsBefore {
+        debrid: DebridSettings,
+        tmdb: TmdbSettings,
+        jellyfin: JellyfinSettings,
+        quality: QualityBefore,
+        library: LibrarySettings,
+        upgrades: UpgradeSettings,
+        advanced: AdvancedSettings,
+        identity: Identity,
+    }
+
+    /// `s` as the build before the points holds it.
+    fn before_the_points(s: &Settings) -> SettingsBefore {
+        let s = s.clone();
+        SettingsBefore {
+            debrid: s.debrid,
+            tmdb: s.tmdb,
+            jellyfin: s.jellyfin,
+            quality: QualityBefore {
+                max_resolution: s.quality.max_resolution,
+                audio_language: s.quality.audio_language,
+                subtitle_language: s.quality.subtitle_language,
+                prefer_hevc: s.quality.prefer_hevc,
+                prefer_hdr: s.quality.prefer_hdr,
+            },
+            library: s.library,
+            upgrades: s.upgrades,
+            advanced: s.advanced,
+            identity: s.identity,
+        }
+    }
+
+    /// Store `record` as the build before the points stores it: the record alone.
+    async fn saved_by_the_build_before(store: &Store, record: &SettingsBefore) {
+        let text = serde_json::to_string(record).unwrap();
+        store.set_ui_setting(SETTINGS_KEY, text).await.unwrap();
+    }
+
+    /// A database the build before the points left, with its two switches as given.
+    async fn left_by_the_build_before(prefer_hevc: bool, prefer_hdr: bool) -> Store {
+        let store = Store::in_memory();
+        let mut record = before_the_points(&seeded(WITH_A_TOKEN));
+        record.quality.prefer_hevc = prefer_hevc;
+        record.quality.prefer_hdr = prefer_hdr;
+        saved_by_the_build_before(&store, &record).await;
+        store
+            .set_ui_setting(RAISED_ROW, "kept".into())
+            .await
+            .unwrap();
+        store
+    }
+
+    /// The points an admin set: other numbers, a "Never" and another step.
+    fn set_by_an_admin() -> Points {
+        let mut points = Points::default();
+        points.p2160.points = -300;
+        points.hevc.points = 35;
+        points.hdr10_plus.points = 7;
+        points.dolby_vision_only.never = true;
+        points.step = 45;
+        points
+    }
+
+    /// Rule 5.
+    #[tokio::test]
+    async fn a_record_from_the_build_before_gets_its_points_from_its_switches() {
+        for (hevc, hdr) in [(true, false), (false, false), (true, true), (false, true)] {
+            let store = left_by_the_build_before(hevc, hdr).await;
+            assert_eq!(load(&store).await.unwrap().unwrap().points, None);
+            let s = load_or_seed(&store, &env(&[])).await.unwrap();
+            let points = s.points.clone().expect("points");
+            let label = format!("HEVC {hevc}, HDR {hdr}");
+            assert_eq!(points.hevc.points, if hevc { 15 } else { 0 }, "{label}");
+            for kind in [
+                points.hdr10,
+                points.hdr10_plus,
+                points.hlg,
+                points.dolby_vision_with_hdr10,
+                points.dolby_vision_only,
+            ] {
+                assert_eq!(kind.points, if hdr { 4 } else { 0 }, "{label}");
+            }
+            assert_eq!(points.sdr.points, 0, "{label}");
+            assert_eq!(points, Points::seeded(hevc, hdr), "{label}");
+            assert_eq!((s.quality.prefer_hevc, s.quality.prefer_hdr), (hevc, hdr));
+            let prefs = s.to_config(&env_only(&[])).acquisition.prefs;
+            assert_eq!(prefs.points, points, "{label}");
+            assert_eq!((prefs.prefer_hevc, prefs.prefer_hdr), (hevc, hdr));
+            // The other settings stay, and the filled record is the stored one.
+            assert_eq!(s.advanced.scan_interval_secs, 120);
+            assert_eq!(load(&store).await.unwrap(), Some(s), "{label}");
+        }
+    }
+
+    /// Rule 27: the build before compared copies by other rules.
+    #[tokio::test]
+    async fn its_first_start_counts_as_a_change_once_setup_is_finished() {
+        let started = crate::now_unix_secs();
+        for setup_finished in [false, true] {
+            let store = left_by_the_build_before(true, false).await;
+            if setup_finished {
+                store.mark_setup_finished(1).await.unwrap();
+            }
+            load_or_seed(&store, &env(&[])).await.unwrap();
+            let changed = store.points_changed_at().await.unwrap();
+            assert_eq!(changed.is_some(), setup_finished);
+            assert!(changed.is_none_or(|at| at >= started));
+            assert_eq!(store.languages_changed_at().await.unwrap(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_start_does_not() {
+        let store = left_by_the_build_before(true, false).await;
+        store.mark_setup_finished(1).await.unwrap();
+        let first = load_or_seed(&store, &env(&[])).await.unwrap();
+        store
+            .set_ui_setting("points_changed_at", "7".into())
+            .await
+            .unwrap();
+        let row = store.raw_ui_setting_row(SETTINGS_KEY);
+        assert_eq!(load_or_seed(&store, &env(&[])).await.unwrap(), first);
+        assert_eq!(store.points_changed_at().await.unwrap(), Some(7));
+        assert_eq!(store.raw_ui_setting_row(SETTINGS_KEY), row);
+    }
+
+    #[tokio::test]
+    async fn a_new_database_is_seeded_and_has_no_change() {
+        let store = Store::in_memory();
+        store.mark_setup_finished(1).await.unwrap();
+        let switches = env(&[("PREFER_HEVC", "no"), ("PREFER_HDR", "yes")]);
+        let s = load_or_seed(&store, &switches).await.unwrap();
+        assert_eq!(s.points, Some(Points::seeded(false, true)));
+        assert_eq!(s.points.unwrap().hdr10.points, 4);
+        assert_eq!(store.points_changed_at().await.unwrap(), None);
+    }
+
+    /// Review focus 5 of the points plan: a build that goes back reads the record this one wrote,
+    /// with its switches as the points stand for them.
+    #[tokio::test]
+    async fn the_build_before_reads_a_record_with_points() {
+        let kind = |points, never| crate::points::Kind { points, never };
+        for (points, switches) in [
+            (Points::default(), (true, false)),
+            (Points::seeded(false, true), (false, true)),
+            (set_by_an_admin(), (true, true)),
+            (
+                Points {
+                    hevc: kind(-5, false),
+                    sdr: kind(90, false),
+                    dolby_vision_only: kind(1, true),
+                    ..Points::default()
+                },
+                (false, true),
+            ),
+        ] {
+            let store = Store::in_memory();
+            let mut s = seeded(WITH_A_TOKEN);
+            s.points = Some(points);
+            save(&store, &s).await.unwrap();
+            let text = store.ui_setting(SETTINGS_KEY).await.unwrap();
+            let read: SettingsBefore = serde_json::from_str(&text).unwrap();
+            let mut want = before_the_points(&s);
+            (want.quality.prefer_hevc, want.quality.prefer_hdr) = switches;
+            assert_eq!(read, want);
+            // This build runs on the switches the points stand for too.
+            let prefs = s.to_config(&env_only(&[])).acquisition.prefs;
+            assert_eq!((prefs.prefer_hevc, prefs.prefer_hdr), switches);
+        }
+    }
+
+    /// Review focus 5: the build before drops the points when it saves, and the next start of this
+    /// one finds them kept, whatever the switches then say. Without the kept row the switches give
+    /// the nearest points.
+    #[tokio::test]
+    async fn going_back_and_forward_keeps_the_points() {
+        for kept in [true, false] {
+            let store = Store::in_memory();
+            store.mark_setup_finished(1).await.unwrap();
+            let mut s = load_or_seed(&store, &env(WITH_A_TOKEN)).await.unwrap();
+            s.points = Some(set_by_an_admin());
+            save(&store, &s).await.unwrap();
+            // The build before reads the record, changes a value of its own, and saves it.
+            let text = store.ui_setting(SETTINGS_KEY).await.unwrap();
+            let mut back: SettingsBefore = serde_json::from_str(&text).unwrap();
+            back.library.removal_delay_secs = 99;
+            saved_by_the_build_before(&store, &back).await;
+            if !kept {
+                store.put_raw_ui_setting_row(POINTS_KEPT_KEY, b"not points");
+            }
+            let forward = load_or_seed(&store, &env(&[])).await.unwrap();
+            let want = if kept {
+                set_by_an_admin()
+            } else {
+                Points::seeded(true, true)
+            };
+            assert_eq!(forward.points, Some(want), "{kept}");
+            assert_eq!(forward.library.removal_delay_secs, 99);
+            assert!(store.points_changed_at().await.unwrap().is_some());
+            assert_eq!(load(&store).await.unwrap(), Some(forward), "{kept}");
+        }
+    }
+
+    /// The kept points win over switches the build before was set to meanwhile, and the switches
+    /// then follow them.
+    #[tokio::test]
+    async fn the_kept_points_win_over_the_switches() {
+        let store = left_by_the_build_before(false, false).await;
+        let kept = serde_json::to_string(&set_by_an_admin()).unwrap();
+        store.set_ui_setting(POINTS_KEPT_KEY, kept).await.unwrap();
+        let s = load_or_seed(&store, &env(&[])).await.unwrap();
+        assert_eq!(s.points, Some(set_by_an_admin()));
+        assert!(s.quality.prefer_hevc && s.quality.prefer_hdr);
+        assert_eq!(load(&store).await.unwrap(), Some(s));
+    }
+
+    /// Kept points that cannot be read may be ones an admin set, so the start stops as it does for
+    /// a record that cannot be read, and writes nothing.
+    #[tokio::test]
+    async fn kept_points_that_cannot_be_read_stop_the_start() {
+        let store = left_by_the_build_before(true, false).await;
+        let before = store.raw_ui_setting_row(SETTINGS_KEY);
+        store.fail_ui_setting_row_reads(Some(POINTS_KEPT_KEY));
+        let e = load_or_seed(&store, &env(&[])).await.unwrap_err();
+        assert!(matches!(e, AppError::SettingsRecord(_)), "{e:?}");
+        assert!(e.to_string().starts_with(UNREADABLE), "{e}");
+        assert_eq!(store.raw_ui_setting_row(SETTINGS_KEY), before);
+        store.fail_ui_setting_row_reads(None);
+        assert!(load_or_seed(&store, &env(&[])).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn points_that_cannot_be_written_stop_the_start_and_are_tried_again() {
+        let (store, switch) = crate::store::fail_writes::fail_after_arm_store();
+        let mut record = before_the_points(&seeded(WITH_A_TOKEN));
+        record.quality.prefer_hdr = true;
+        saved_by_the_build_before(&store, &record).await;
+        store.mark_setup_finished(1).await.unwrap();
+        switch.arm_after(0, 1);
+        let e = load_or_seed(&store, &env(&[])).await.unwrap_err();
+        assert!(matches!(e, AppError::SettingsRecord(_)), "{e:?}");
+        assert_eq!(
+            e.to_string(),
+            "The points of the kinds of release could not be stored, because the database could \
+             not be written (I/O error: write blocked (armed)). The next start tries again; check \
+             that the database file can be written and that its disk has space."
+        );
+        switch.disarm();
+        let reopened = switch.reopen();
+        assert_eq!(load(&reopened).await.unwrap().unwrap().points, None);
+        assert_eq!(reopened.points_changed_at().await.unwrap(), None);
+        assert_eq!(reopened.raw_ui_setting_row(POINTS_KEPT_KEY), None);
+        let s = load_or_seed(&reopened, &env(&[])).await.unwrap();
+        assert_eq!(s.points, Some(Points::seeded(true, true)));
+        assert!(reopened.points_changed_at().await.unwrap().is_some());
+    }
+
+    /// A record edited by hand or written by another build starts, and gives no step of 0 and no
+    /// number beyond the limits.
+    #[tokio::test]
+    async fn a_record_with_odd_points_starts() {
+        let mut whole = serde_json::to_value(seeded(WITH_A_TOKEN)).unwrap();
+        for (odd, points) in [
+            // No points at all: the switches give them.
+            (serde_json::json!(null), Points::seeded(true, false)),
+            (serde_json::json!("many"), Points::seeded(true, false)),
+            (serde_json::json!([1, 2]), Points::seeded(true, false)),
+            // Each value alone.
+            (
+                serde_json::json!({
+                    "p2160": {"points": 99_999_999_999_i64, "never": false},
+                    "p480": {"points": -10_001, "never": true},
+                    "hevc": {"points": "lots"},
+                    "sdr": 5,
+                    "another_day": {"points": 3, "never": true},
+                    "step": 0
+                }),
+                {
+                    let mut points = Points::default();
+                    points.p2160.points = 10_000;
+                    points.p480 = crate::points::Kind {
+                        points: -10_000,
+                        never: true,
+                    };
+                    points.step = 1;
+                    points
+                },
+            ),
+        ] {
+            let store = Store::in_memory();
+            whole["points"] = odd.clone();
+            store
+                .set_ui_setting(SETTINGS_KEY, whole.to_string())
+                .await
+                .unwrap();
+            let s = load_or_seed(&store, &env(&[])).await.unwrap();
+            assert_eq!(s.points, Some(points), "{odd}");
+            assert_eq!(s.advanced.scan_interval_secs, 120, "{odd}");
+        }
+    }
+
+    /// Each path that writes the record writes the kept points in the same transaction.
+    #[tokio::test]
+    async fn every_save_of_the_record_keeps_its_points() {
+        let mut s = seeded(WITH_A_TOKEN);
+        s.points = Some(set_by_an_admin());
+        s.quality.prefer_hdr = true;
+        for path in 0..6 {
+            let store = Store::in_memory();
+            match path {
+                0 => save(&store, &s).await.unwrap(),
+                1 => save_changed(&store, &s, Changed::default(), 5)
+                    .await
+                    .unwrap(),
+                2 => store
+                    .begin_account_move(crate::account_move::MoveState::default(), &s)
+                    .await
+                    .unwrap(),
+                3 => store
+                    .begin_server_move(&s, Vec::new(), "srv".into())
+                    .await
+                    .unwrap(),
+                // The first start of a new database, and the start that fills a record.
+                4 => s = load_or_seed(&store, &env(WITH_A_TOKEN)).await.unwrap(),
+                _ => {
+                    saved_by_the_build_before(&store, &before_the_points(&s)).await;
+                    s = load_or_seed(&store, &env(&[])).await.unwrap();
+                }
+            }
+            let kept = store.ui_setting(POINTS_KEPT_KEY).await;
+            let kept: Points = serde_json::from_str(&kept.expect("a kept row")).unwrap();
+            assert_eq!(Some(&kept), s.points.as_ref(), "path {path}");
+            assert_eq!(load(&store).await.unwrap().as_ref(), Some(&s), "{path}");
+        }
+    }
+
+    /// While the page still shows the two switches, one an admin turns sets the points it stands
+    /// for, and leaves the rest as they are.
+    #[test]
+    fn a_switch_turned_on_the_page_sets_its_points() {
+        let mut s = seeded(&[]);
+        s.points = Some(set_by_an_admin());
+        let quality = |prefer_hevc, prefer_hdr| QualitySettings {
+            prefer_hevc,
+            prefer_hdr,
+            ..QualitySettings::default()
+        };
+        let set = |s: &mut Settings, hevc, hdr| {
+            s.set_quality(quality(hevc, hdr));
+            assert_eq!(s.quality, quality(hevc, hdr));
+            let prefs = s.to_config(&env_only(&[])).acquisition.prefs;
+            assert_eq!((prefs.prefer_hevc, prefs.prefer_hdr), (hevc, hdr));
+            s.points.clone().unwrap()
+        };
+        assert_eq!(set(&mut s, true, true), set_by_an_admin(), "none is turned");
+        let mut want = set_by_an_admin();
+        want.hevc.points = 0;
+        assert_eq!(set(&mut s, false, true), want);
+        want.hdr10_plus.points = 0;
+        assert_eq!(set(&mut s, false, false), want, "Never stays");
+        for kind in [
+            &mut want.hdr10,
+            &mut want.hdr10_plus,
+            &mut want.hlg,
+            &mut want.dolby_vision_with_hdr10,
+            &mut want.dolby_vision_only,
+        ] {
+            kind.points = 4;
+        }
+        want.hevc.points = 15;
+        assert_eq!(set(&mut s, true, true), want);
+    }
+
+    /// The Settings page's form of `points`, as a browser sends it.
+    fn points_form(points: &Points) -> std::collections::HashMap<String, String> {
+        let mut points = points.clone();
+        let mut form = std::collections::HashMap::new();
+        for field in &KIND_FIELDS {
+            let kind = *(field.of)(&mut points);
+            form.insert(format!("points_{}", field.name), kind.points.to_string());
+            if kind.never {
+                form.insert(format!("never_{}", field.name), "on".to_string());
+            }
+        }
+        form.insert("points_step".into(), points.step.to_string());
+        form
+    }
+
+    #[test]
+    fn the_form_takes_what_the_record_holds() {
+        let mut all_never = Points::default();
+        for (i, field) in KIND_FIELDS.iter().enumerate() {
+            *(field.of)(&mut all_never) = crate::points::Kind {
+                points: 10_000 - 1_000 * i as i32,
+                never: true,
+            };
+        }
+        all_never.step = 10_000;
+        for points in [
+            Points::default(),
+            Points::seeded(false, true),
+            set_by_an_admin(),
+            all_never,
+        ] {
+            let form = points_form(&points);
+            assert_eq!(
+                points_from_form(&|name| form.get(name).cloned()),
+                Ok(points)
+            );
+        }
+        // The names in the record are the names in the form.
+        let record = serde_json::to_value(Points::default()).unwrap();
+        for field in &KIND_FIELDS {
+            assert!(record[field.name].is_object(), "{}", field.name);
+        }
+        assert_eq!(record.as_object().unwrap().len(), KIND_FIELDS.len() + 1);
+        // A blank number is the one DMM starts with.
+        assert_eq!(points_from_form(&|_| None), Ok(Points::default()));
+        assert_eq!(
+            points_from_form(&|name| name.starts_with("points_").then(|| "  ".to_string())),
+            Ok(Points::default())
+        );
+        let minus = one("points_sdr", Some(" -10000 "));
+        assert_eq!(points_from_form(&minus).unwrap().sdr.points, -10_000);
+    }
+
+    #[test]
+    fn the_form_refuses_a_fraction_a_word_and_a_number_out_of_range() {
+        for field in &KIND_FIELDS {
+            for typed in ["1.5", "many", "10001", "-10001", "99999999999999999999"] {
+                assert_eq!(
+                    refusal(
+                        points_from_form(&one(field.points, Some(typed))),
+                        &format!("points_{}", field.name)
+                    ),
+                    "Type a whole number from -10,000 to 10,000.",
+                    "{typed}"
+                );
+            }
+            assert_eq!(
+                refusal(
+                    points_from_form(&one(field.never, Some("perhaps"))),
+                    &format!("never_{}", field.name)
+                ),
+                "This box takes on or off."
+            );
+        }
+        let several = |name: &str| match name {
+            "points_web" => Some("0.5".to_string()),
+            "points_hlg" => Some("x".to_string()),
+            "points_step" => Some("0".to_string()),
+            _ => None,
+        };
+        let refused: Vec<_> = points_from_form(&several)
+            .unwrap_err()
+            .iter()
+            .map(|e| e.field)
+            .collect();
+        assert_eq!(refused, ["points_web", "points_hlg", "points_step"]);
+    }
+
+    #[test]
+    fn the_step_is_at_least_1() {
+        for typed in ["0", "-5", "10001", "2.5", "x"] {
+            assert_eq!(
+                refusal(
+                    points_from_form(&one("points_step", Some(typed))),
+                    "points_step"
+                ),
+                "Type a whole number from 1 to 10,000.",
+                "{typed}"
+            );
+        }
+        for (typed, step) in [("1", 1), ("10000", 10_000), (" ", 20)] {
+            let read = points_from_form(&one("points_step", Some(typed)));
+            assert_eq!(read.unwrap().step, step, "{typed}");
+        }
     }
 }

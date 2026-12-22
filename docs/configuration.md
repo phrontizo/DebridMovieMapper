@@ -111,6 +111,8 @@ The first start writes the record whatever it lacks, so after a start that lacke
   A no-language code (`xx`/`zxx`, `probe::is_no_language`) is refused too and falls back to `none` with a warning (`SubReq::parse`).
   For the audio it turns the check off, but the probe's subtitle check has no such exemption, so taken as written it would reject and blacklist every release.
 - `PREFER_HEVC` (default: `true`) / `PREFER_HDR` (default: `false`) — scoring preferences for HEVC and HDR/Dolby-Vision encodes.
+  They also seed the points of a new database: `PREFER_HEVC=false` gives HEVC 0 points where it otherwise has 15, and `PREFER_HDR=true` gives each HDR and Dolby Vision kind 4 where it otherwise has 0 (`Points::seeded`).
+  No comparison uses the points yet, and no variable sets any other of them (`docs/modules/points.md`).
 
 ### Library
 

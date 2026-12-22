@@ -4299,7 +4299,8 @@ pub(crate) fn serving_torrents<'a>(
 /// It plans nothing either when the corrections table cannot be read, since it then cannot tell
 /// which copies the tree serves (below), nor when what an admin decided cannot be read
 /// ([`crate::selection::DecidedTables::read`], decision 11 of the releases plan), nor in the day
-/// after a language setting changed (rule 14 of the unread-files design).
+/// after a language setting or the points changed (rule 14 of the unread-files design, rule 27 of
+/// the points design).
 /// Before it deletes, it asks [`needed_torrents`] once more with every planned removal left out,
 /// and under what an admin decided, and keeps any torrent that still holds a needed copy.
 ///
@@ -4379,11 +4380,12 @@ pub(crate) async fn dedup_owned(
             return;
         }
     };
-    // A mistaken language setting can be put back for a day before it costs a copy (rule 14 of the
-    // unread-files design).
+    // A mistaken language setting, or mistaken points, can be put back for a day before it costs a
+    // copy (rule 14 of the unread-files design, rule 27 of the points design).
     if decided.settling {
         debug!(
-            "dedup: a language setting changed less than a day ago; nothing is planned this pass"
+            "dedup: {}; nothing is planned this pass",
+            crate::selection::SETTLING
         );
         return;
     }
@@ -20129,14 +20131,22 @@ mod dedup_owned_tests {
     /// Rule 14: for the day after a language setting changed, dedup removes nothing.
     #[tokio::test]
     async fn dedup_removes_nothing_for_a_day_after_a_language_setting_changed() {
+        dedup_removes_nothing_for_a_day_after("languages_changed_at").await;
+    }
+
+    /// Rule 27 of the points design: nor for the day after the points changed.
+    #[tokio::test]
+    async fn for_a_day_after_the_points_changed_nothing_moves_and_nothing_goes() {
+        dedup_removes_nothing_for_a_day_after("points_changed_at").await;
+    }
+
+    /// `key` is the `ui_settings` row of the time of the change.
+    async fn dedup_removes_nothing_for_a_day_after(key: &'static str) {
         let now = crate::now_unix_secs();
         for (ago, removes) in [(6 * 3600, false), (2 * 86_400, true)] {
             let (store, deleted, torrents, provider) = fixture().await;
             let changed = (now - ago).to_string();
-            store
-                .set_ui_setting("languages_changed_at", changed)
-                .await
-                .unwrap();
+            store.set_ui_setting(key, changed).await.unwrap();
             let app = build_app(store.clone(), provider, true).await;
             dedup_now(&app, &torrents).await;
             assert_eq!(!deleted.lock().unwrap().is_empty(), removes, "{ago}");

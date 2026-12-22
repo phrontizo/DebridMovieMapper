@@ -204,6 +204,9 @@ const KEPT_FILES_TABLE: BytesTable = TableDefinition::new("kept_files");
 /// `ui_settings` key: unix secs, in decimal, when a save last changed the language settings
 /// ([`Store::languages_changed_at`]).
 const LANGUAGES_CHANGED_KEY: &str = "languages_changed_at";
+/// `ui_settings` key: unix secs, in decimal, when the points last changed
+/// ([`Store::points_changed_at`]).
+const POINTS_CHANGED_KEY: &str = "points_changed_at";
 
 /// The key of a `turned_away` row.
 fn turned_away_key(hash: &str, scope: crate::turned_away::Scope) -> String {
@@ -920,6 +923,32 @@ fn json_err(e: serde_json::Error) -> AppError {
 /// `Store::set_ui_setting` stores it. The error names no value.
 fn ui_setting_row(text: &str) -> Result<Vec<u8>, AppError> {
     serde_json::to_vec(text).map_err(|_| AppError::Task("a ui setting does not encode".into()))
+}
+
+/// The two `ui_settings` rows a save of the settings record writes: the record, and its points
+/// beside it. Every transaction that writes the record writes it through [`SettingsRows::put`].
+struct SettingsRows {
+    record: Vec<u8>,
+    points: Vec<u8>,
+}
+
+impl SettingsRows {
+    fn of(settings: crate::settings::Encoded) -> Result<Self, AppError> {
+        Ok(SettingsRows {
+            record: ui_setting_row(&settings.record)?,
+            points: ui_setting_row(&settings.points)?,
+        })
+    }
+
+    /// Write both rows. Returns whether there was a record before.
+    fn put(
+        &self,
+        ui: &mut redb::Table<&'static str, &'static [u8]>,
+    ) -> Result<bool, redb::StorageError> {
+        ui.insert(crate::settings::POINTS_KEPT_KEY, self.points.as_slice())?;
+        let before = ui.insert(crate::settings::SETTINGS_KEY, self.record.as_slice())?;
+        Ok(before.is_some())
+    }
 }
 
 /// Every watch state row of `user_id` in `table`, by key, with its state, or `None` for a row this
@@ -8119,16 +8148,17 @@ impl Store {
         Self::flatten_join_app(result)
     }
 
-    /// Store `settings`, the text of the settings record, with `at` as the time the language
-    /// settings changed, in one transaction. The time is left out for a database's first record,
-    /// and while first-start setup is unfinished: nothing is deleted or replaced before then, and
-    /// the time would hold the library still for a day after it.
-    pub(crate) async fn save_settings_with_new_languages(
+    /// Store `settings`, the settings record with its kept points, and `at` as the time of each
+    /// change `changed` names, in one transaction. The time is left out for a database's first
+    /// record, and while first-start setup is unfinished: nothing is deleted or replaced before
+    /// then, and the time would hold the library still for a day after it.
+    pub(crate) async fn save_settings(
         &self,
-        settings: String,
+        settings: crate::settings::Encoded,
+        changed: crate::settings::Changed,
         at: u64,
     ) -> Result<(), AppError> {
-        let settings_row = ui_setting_row(&settings)?;
+        let rows = SettingsRows::of(settings)?;
         let at_row = ui_setting_row(&at.to_string())?;
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
@@ -8139,11 +8169,14 @@ impl Store {
                     .get(SETUP_FINISHED_KEY)?
                     .is_some_and(|v| v.value() != 0);
                 let mut ui = txn.open_table(UI_SETTINGS_TABLE)?;
-                let had_record = ui
-                    .insert(crate::settings::SETTINGS_KEY, settings_row.as_slice())?
-                    .is_some();
-                if setup_finished && had_record {
-                    ui.insert(LANGUAGES_CHANGED_KEY, at_row.as_slice())?;
+                let had_record = rows.put(&mut ui)?;
+                for (key, changed) in [
+                    (LANGUAGES_CHANGED_KEY, changed.languages),
+                    (POINTS_CHANGED_KEY, changed.points),
+                ] {
+                    if changed && setup_finished && had_record {
+                        ui.insert(key, at_row.as_slice())?;
+                    }
                 }
             }
             txn.commit()?;
@@ -8158,14 +8191,32 @@ impl Store {
     /// would end the day in which nothing is replaced or deleted for its languages (rule 14 of the
     /// unread-files design).
     pub async fn languages_changed_at(&self) -> Result<Option<u64>, AppError> {
-        self.try_ui_setting(LANGUAGES_CHANGED_KEY)
+        self.changed_at(LANGUAGES_CHANGED_KEY).await
+    }
+
+    /// When a save, or the first start of the build that brought the points, last changed the
+    /// points, a "Never" or the step (rule 27 of the points design), read as
+    /// [`Self::languages_changed_at`] is.
+    pub async fn points_changed_at(&self) -> Result<Option<u64>, AppError> {
+        self.changed_at(POINTS_CHANGED_KEY).await
+    }
+
+    /// Whether the day after the last change of a language setting or of the points is still
+    /// running at `now`, in which no copy in the library is replaced, deleted or moved out of its
+    /// slot (rule 14 of the unread-files design, rule 27 of the points design). A time that cannot
+    /// be read is an error, since the day may be running.
+    pub(crate) async fn settling(&self, now: u64) -> Result<bool, AppError> {
+        let languages = self.languages_changed_at().await?;
+        let points = self.points_changed_at().await?;
+        Ok(crate::languages::settling(languages, now) || crate::languages::settling(points, now))
+    }
+
+    async fn changed_at(&self, key: &'static str) -> Result<Option<u64>, AppError> {
+        self.try_ui_setting(key)
             .await?
             .map(|at| {
-                at.parse().map_err(|_| {
-                    AppError::Task(format!(
-                        "ui_settings row {LANGUAGES_CHANGED_KEY} does not decode"
-                    ))
-                })
+                at.parse()
+                    .map_err(|_| AppError::Task(format!("ui_settings row {key} does not decode")))
             })
             .transpose()
     }
@@ -8602,13 +8653,13 @@ impl Store {
 
     /// Begin a move to another debrid account (rules 31 and 36 of the settings design), in ONE
     /// write transaction: store `state` as the move's state (`account_move::MOVE_KEY`) and
-    /// `settings` as the settings record, each encoded as `set_ui_setting` encodes a value, and
-    /// forget what the store keeps for the old account alone. That is every torrent's record with
-    /// the selection slots, the open staging intents (and this process's notes of them, dropped once
-    /// the transaction commits), the removal marks, the cached listings (`torrent_infos`, keyed by
-    /// the old account's ids), the searches that found nothing and the stuck times its listings
-    /// counted (`stuck_since`). The users and their sessions,
-    /// lists and watch state, the leaving times, the title records, the blacklist, the upgrade
+    /// `settings` as the settings record (`SettingsRows`), each encoded as `set_ui_setting` encodes
+    /// a value, and forget what the store keeps for the old account alone. That is every torrent's
+    /// record with the selection slots, the open staging intents (and this process's notes of them,
+    /// dropped once the transaction commits), the removal marks, the cached listings
+    /// (`torrent_infos`, keyed by the old account's ids), the searches that found nothing and the
+    /// stuck times its listings counted (`stuck_since`). The users and their sessions, lists and
+    /// watch state, the leaving times, the title records, the blacklist, the upgrade
     /// cursor, the corrections, the turned-away releases, the pick requests, the picks' slot marks,
     /// the episode numberings, the readings and the kept files are kept. On `Err` nothing changed.
     pub async fn begin_account_move(
@@ -8619,7 +8670,7 @@ impl Store {
         let state_text = serde_json::to_string(&state)
             .map_err(|_| AppError::Task("the state of the account move does not encode".into()))?;
         let state_row = ui_setting_row(&state_text)?;
-        let settings_row = ui_setting_row(&crate::settings::encode(settings)?)?;
+        let settings_rows = SettingsRows::of(crate::settings::encode(settings)?)?;
         let db = self.db.clone();
         let local = self.local_staging.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
@@ -8627,7 +8678,7 @@ impl Store {
             {
                 let mut ui = txn.open_table(UI_SETTINGS_TABLE)?;
                 ui.insert(crate::account_move::MOVE_KEY, state_row.as_slice())?;
-                ui.insert(crate::settings::SETTINGS_KEY, settings_row.as_slice())?;
+                settings_rows.put(&mut ui)?;
             }
             for table in [
                 TORRENTS_TABLE,
@@ -8651,20 +8702,20 @@ impl Store {
     // ── a move to another Jellyfin server ─────────────────────────────────────
 
     /// Move to another Jellyfin server (rules 37 and 39 of the settings design), in ONE write
-    /// transaction: store `settings` as the settings record, encoded as `set_ui_setting` encodes
-    /// a value; write `users`, the user records with their links made again by name
-    /// (`users::relink_by_name`); and note every stored mark of every user as still to be written
-    /// to the server `server` (`TitleWatch::note_unwritten`), so the new server's first readings
-    /// clear none of them and a user left unlinked has theirs written once linked there. A watch
-    /// state row that does not decode is logged by its key and left as it is. On `Err` nothing
-    /// changed.
+    /// transaction: store `settings` as the settings record (`SettingsRows`), encoded as
+    /// `set_ui_setting` encodes a value; write `users`, the user records with their links made
+    /// again by name (`users::relink_by_name`); and note every stored mark of every user as still
+    /// to be written to the server `server` (`TitleWatch::note_unwritten`), so the new server's
+    /// first readings clear none of them and a user left unlinked has theirs written once linked
+    /// there. A watch state row that does not decode is logged by its key and left as it is. On
+    /// `Err` nothing changed.
     pub async fn begin_server_move(
         &self,
         settings: &crate::settings::Settings,
         users: Vec<UserRecord>,
         server: String,
     ) -> Result<(), AppError> {
-        let settings_row = ui_setting_row(&crate::settings::encode(settings)?)?;
+        let settings_rows = SettingsRows::of(crate::settings::encode(settings)?)?;
         let user_rows = users
             .iter()
             .map(|u| Ok((u.id.clone(), serde_json::to_vec(u).map_err(json_err)?)))
@@ -8672,9 +8723,8 @@ impl Store {
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<(), AppError> {
             let txn = db.begin_write().map_err(db_err)?;
-            txn.open_table(UI_SETTINGS_TABLE)
-                .map_err(db_err)?
-                .insert(crate::settings::SETTINGS_KEY, settings_row.as_slice())
+            settings_rows
+                .put(&mut txn.open_table(UI_SETTINGS_TABLE).map_err(db_err)?)
                 .map_err(db_err)?;
             {
                 let mut table = txn.open_table(USERS_TABLE).map_err(db_err)?;

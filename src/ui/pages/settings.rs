@@ -1147,7 +1147,7 @@ async fn save(ctx: &Ctx, values: Values, form: &Form) -> Response<Body> {
     let result = match values {
         Values::Quality => {
             change_group(app, group, drawn, quality_from_form(&get), |s, quality| {
-                s.quality = quality;
+                s.set_quality(quality);
                 Ok(())
             })
             .await
@@ -1517,11 +1517,13 @@ mod tests {
         stored.jellyfin.url = Some("http://jellyfin.lan:8096".into());
         stored.jellyfin.api_key = Some("jf-key".into());
         stored.jellyfin.rclone_mount_path = Some("/media".into());
-        stored.quality.max_resolution = "720p".into();
-        stored.quality.audio_language = "fra".into();
-        stored.quality.subtitle_language = "en".into();
-        stored.quality.prefer_hevc = false;
-        stored.quality.prefer_hdr = true;
+        stored.set_quality(crate::settings::QualitySettings {
+            max_resolution: "720p".into(),
+            audio_language: "fra".into(),
+            subtitle_language: "en".into(),
+            prefer_hevc: false,
+            prefer_hdr: true,
+        });
         stored.library.removal_delay_secs = 4567;
         stored.library.fetch_budget_per_run = 11;
         stored.library.episode_file_names = "original".into();
@@ -2012,10 +2014,15 @@ mod tests {
         assert_eq!(
             Settings {
                 quality: before.quality.clone(),
+                points: before.points.clone(),
                 ..stored.clone()
             },
             before,
-            "only the quality group changed"
+            "only the quality group changed, and the points its two switches stand for"
+        );
+        assert_eq!(
+            stored.points,
+            Some(crate::points::Points::seeded(false, true))
         );
         let config = f.app.config.get();
         assert_eq!(

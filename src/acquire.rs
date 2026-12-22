@@ -2654,8 +2654,9 @@ impl AcquisitionEngine {
     }
 
     /// What each file of the library counts as under `prefs`, read now for a slot another copy
-    /// serves. `None`, and no such slot is taken, when it cannot be read or a language setting
-    /// changed less than a day ago (rule 14 of the unread-files design).
+    /// serves. `None`, and no such slot is taken, when it cannot be read or a language setting or the
+    /// points changed less than a day ago (rule 14 of the unread-files design, rule 27 of the points
+    /// design).
     async fn judged_for_a_slot(
         &self,
         prefs: &QualityPrefs,
@@ -2673,7 +2674,10 @@ impl AcquisitionEngine {
         };
         match read.await {
             Ok(tables) if tables.settling => {
-                debug!("observe: a language setting changed less than a day ago; no slot moves to the copy just checked");
+                debug!(
+                    "observe: {}; no slot moves to the copy just checked",
+                    crate::selection::SETTLING
+                );
                 None
             }
             Ok(tables) => Some(tables),
@@ -4522,6 +4526,7 @@ mod tests {
             subtitle: SubReq::None,
             prefer_hevc: true,
             prefer_hdr: false,
+            points: Default::default(),
         }
     }
     fn meta() -> MediaMetadata {
@@ -16709,8 +16714,9 @@ mod tests {
         }
     }
 
-    /// The gate leaves the slot of a kept file, moves none in the day after a language setting
-    /// changed, and none while what an admin keeps cannot be read.
+    /// The gate leaves the slot of a kept file, moves none in the day after a language setting or
+    /// the points changed (rule 27 of the points design), and none while what an admin keeps cannot
+    /// be read.
     #[tokio::test]
     async fn observe_pack_slot_gate_leaves_a_kept_file_and_waits_out_a_changed_setting() {
         let (eng, rus): (Option<&[&str]>, Option<&[&str]>) = (Some(&["eng"]), Some(&["rus"]));
@@ -16722,13 +16728,15 @@ mod tests {
         };
         let served = first_episode_served_by((720, rus), (1080, eng), keep).await;
         assert_eq!(served, "hsingle");
-        for (ago, served_by) in [(6 * 3600, "hsingle"), (2 * 86_400, "hpack")] {
-            let changed = async |st: &Store| {
-                let at = (now_secs() - ago).to_string();
-                st.set_ui_setting("languages_changed_at", at).await.unwrap();
-            };
-            let served = first_episode_served_by((720, rus), (1080, eng), changed).await;
-            assert_eq!(served, served_by, "{ago}");
+        for key in ["languages_changed_at", "points_changed_at"] {
+            for (ago, served_by) in [(6 * 3600, "hsingle"), (2 * 86_400, "hpack")] {
+                let changed = async |st: &Store| {
+                    let at = (now_secs() - ago).to_string();
+                    st.set_ui_setting(key, at).await.unwrap();
+                };
+                let served = first_episode_served_by((720, rus), (1080, eng), changed).await;
+                assert_eq!(served, served_by, "{key} {ago}");
+            }
         }
         let unreadable = async |st: &Store| st.make_json_table_unreadable("kept_files");
         let served = first_episode_served_by((720, rus), (1080, eng), unreadable).await;

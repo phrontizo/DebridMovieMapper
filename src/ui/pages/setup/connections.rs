@@ -700,7 +700,7 @@ pub(super) async fn post_settings(ui: &UiService, mut s: Setup, form: &Form) -> 
             if !refused.is_empty() {
                 return Err(GroupRefusal::Fields(refused));
             }
-            record.quality = quality;
+            record.set_quality(quality);
             record.library = library;
             record.upgrades = upgrades;
             record.advanced = advanced;

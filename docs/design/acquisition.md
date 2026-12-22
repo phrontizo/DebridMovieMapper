@@ -232,6 +232,7 @@ A search for a wrong-sound file, or for one read and found unchecked, that finds
 A release whose check gives no answer on three passes is passed over for the title until a restart, and the releases below it are tried.
 
 For a day after a language setting changed, no slot moves for it, dedup plans nothing, the upgrade pass stages nothing and a swap prunes nothing, so a mistaken setting can be put back (rule 14).
+The same holds for a day after an admin's points, a "Never" or the step changed (rule 27 of `docs/superpowers/specs/2026-12-21-points-design.md`).
 
 ## Fetch budget and back-off
 

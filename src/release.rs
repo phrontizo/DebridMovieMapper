@@ -1554,6 +1554,7 @@ mod tests {
             subtitle: SubReq::None,
             prefer_hevc: true,
             prefer_hdr: false,
+            points: Default::default(),
         }
     }
 
@@ -3594,6 +3595,7 @@ mod tests {
                 subtitle: SubReq::None,
                 prefer_hevc: true,
                 prefer_hdr: false,
+                points: Default::default(),
             }
         }
         fn cached(res: u16, tier: i64) -> QualitySummary {
@@ -3776,6 +3778,7 @@ mod tests {
                 subtitle: SubReq::None,
                 prefer_hevc: true,
                 prefer_hdr: false,
+                points: Default::default(),
             }
         }
 
@@ -3858,6 +3861,7 @@ mod tests {
                 subtitle: SubReq::None,
                 prefer_hevc: true,
                 prefer_hdr: false,
+                points: Default::default(),
             }
         }
         fn q(res: u16, tier: i64, score: i64) -> QualitySummary {

@@ -159,7 +159,7 @@ Its slot still moves at once, and a copy DMM fetched is not held back.
 
 ## Waits
 
-`settling` is true for `SETTLE_SECS` (a day) after a language setting changed (rule 14).
+`settling` is true for `SETTLE_SECS` (a day) after the time it is given, that of a change of a language setting (rule 14) or of the points (`Store::settling` asks both).
 `same_languages` says whether two sets of preferences want the same languages, and a save for which it says no stores the time of the change (`app_state.md`).
 It compares the codes `probe::to_iso639_2` gives, so `en` and `eng` are one language while `zh` and `yue` are two, since a file that passes for `zh` can fail for `yue` (`a_change_of_the_code_is_a_change_of_language`).
 `search_due` says whether a file with the wrong sound, or one read and found unchecked, is searched for again (rule 30, ruling AK of the unread-files plan): at once when it never was, `SEARCH_AGAIN_SECS` (a week) after a search that found nothing, or as soon as the day after a change is over.

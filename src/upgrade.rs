@@ -10,6 +10,7 @@ use crate::languages::Standing;
 use crate::now_unix_secs as now_secs;
 use crate::release::{self, QualitySummary};
 use crate::scraper::MediaKind;
+use crate::selection::SETTLING;
 use crate::short_hash;
 use crate::store::{movie_slot, OwnedStatus};
 use crate::tmdb_client::TitleDetails;
@@ -293,7 +294,7 @@ impl std::ops::Deref for UpgradePass<'_> {
 /// (`UPGRADE_BUDGET_PER_TICK` unset) every title is visited, and a budget caps the pass as
 /// [`upgrade_batch`] describes. Until first-start setup is finished the pass returns at once, and
 /// so it does while no provider or no TMDB key is set (`Connections::ready_to_run`) and in the day
-/// after a language setting changed.
+/// after a language setting or the points changed.
 pub async fn run_upgrade_once(app: &AppState) {
     run_upgrade_once_with(
         app,
@@ -412,16 +413,17 @@ where
         debug!("upgrade: start-up grace still running; deferring the pass (cursors unchanged)");
         return;
     }
-    // In the day after a language setting changed nothing is replaced (rule 14 of the unread-files
-    // design), and a release staged then would only be dropped again before its swap.
-    match app.store.languages_changed_at().await {
-        Ok(changed_at) if crate::languages::settling(changed_at, now_secs()) => {
-            debug!("upgrade: {LANGUAGES_SETTLING}; skipping the pass (cursors unchanged)");
+    // In the day after a language setting or the points changed nothing is replaced (rule 14 of the
+    // unread-files design, rule 27 of the points design), and a release staged then would only be
+    // dropped again before its swap.
+    match app.store.settling(now_secs()).await {
+        Ok(true) => {
+            debug!("upgrade: {SETTLING}; skipping the pass (cursors unchanged)");
             return;
         }
-        Ok(_) => {}
+        Ok(false) => {}
         Err(e) => {
-            warn!("upgrade: when a language setting last changed could not be read ({e}); skipping the pass (cursors unchanged)");
+            warn!("upgrade: {SETTLING_UNREAD} ({e}); skipping the pass (cursors unchanged)");
             return;
         }
     }
@@ -739,11 +741,11 @@ where
                 break;
             }
             Err(UpgradeSkip::Busy(reason)) => {
-                // Nor does a pass go on once a language setting has changed ([`may_stage`]).
-                let changed_at = app.store.languages_changed_at().await.ok().flatten();
-                if crate::languages::settling(changed_at, now_secs()) {
+                // Nor does a pass go on once a language setting or the points have changed
+                // ([`may_stage`]).
+                if app.store.settling(now_secs()).await.unwrap_or(false) {
                     info!(
-                        "upgrade: {LANGUAGES_SETTLING}; ending the pass at tmdb {tmdb_id} (cursor unchanged)"
+                        "upgrade: {SETTLING}; ending the pass at tmdb {tmdb_id} (cursor unchanged)"
                     );
                 } else {
                     warn!(
@@ -2427,10 +2429,10 @@ impl PrunePlan {
     /// about to swap in (`staged`), or `None` when dedup would then delete that copy again
     /// ([`undone_by_dedup`]). Nothing is pruned, and the swap goes ahead, while a table dedup judges
     /// by too cannot be read, since dedup then deletes nothing either. An error says why the swap
-    /// must wait: the cached file lists could not be read, or a language setting changed too
-    /// recently to tell. Called inside [`apply_upgrade`]'s hold of `AppState::redundant_removal`,
-    /// so everything it judges on, the records and, for a pack, its slots and the show's other
-    /// copies, is read under the lock.
+    /// must wait: the cached file lists could not be read, or a language setting or the points
+    /// changed too recently to tell. Called inside [`apply_upgrade`]'s hold of
+    /// `AppState::redundant_removal`, so everything it judges on, the records and, for a pack, its
+    /// slots and the show's other copies, is read under the lock.
     async fn resolve(
         &self,
         app: &AppState,
@@ -2457,8 +2459,8 @@ impl PrunePlan {
 /// `listing` fetched for it ([`LibraryNow::prunable`]), or `None` when dedup would then delete
 /// `staged` again ([`undone_by_dedup`]). Nothing is pruned, and the swap goes ahead, while a table
 /// dedup judges by too cannot be read, since dedup then deletes nothing either. An error says why
-/// the swap must wait: the cached file lists could not be read, or a language setting changed too
-/// recently to tell. Called under `AppState::redundant_removal`.
+/// the swap must wait: the cached file lists could not be read, or a language setting or the points
+/// changed too recently to tell. Called under `AppState::redundant_removal`.
 async fn judge_the_swap(
     app: &AppState,
     config: &crate::config::Config,
@@ -2480,7 +2482,7 @@ async fn judge_the_swap(
         return Ok(Some(pruned));
     }
     if library.decided.settling {
-        return Err("a language setting changed less than a day ago".into());
+        return Err(SETTLING.into());
     }
     Ok(None)
 }
@@ -2548,7 +2550,8 @@ struct ReplacedPrune {
 ///   could not place, by ruling 23, a set DMM could not split, or holding a file whose name gives
 ///   only episodes TMDB does not list while placing no episode of its show);
 /// - or an admin keeps a file of it (rule 34 of the unread-files design);
-/// - or a language setting changed less than a day ago (rule 14 of that design);
+/// - or a language setting or the points changed less than a day ago (rule 14 of that design, rule
+///   27 of the points design);
 /// - or, at a swap, it holds a copy of the swapped title whose place no copy left may take
 ///   ([`crate::tasks::irreplaceable_torrents`]). A visit does not know the new copy's languages
 ///   before it stages it, so it does not ask;
@@ -2810,7 +2813,7 @@ impl LibraryNow {
                 } else if decided.judged.holds_a_kept_file(&lc) {
                     Some("an admin keeps a file of it")
                 } else if decided.settling {
-                    Some("a language setting changed less than a day ago")
+                    Some(SETTLING)
                 } else if irreplaceable.contains(&lc) {
                     Some("no copy left may take the place of one of its own")
                 } else if rec.is_some_and(|rec| crate::keeping::protected(rec, corrections.of(&lc)))
@@ -3291,10 +3294,11 @@ async fn apply_upgrade(
 /// this" pressed while the pass ran does; one of them holds a live pick the pass did not read
 /// ([`UpgradePass::decided`]; a pass that read no marks read none); or a live pick passes `staged`
 /// over. A pick counts only as the repoint and dedup honour it ([`live_pick`]), so a mark on a
-/// copy turned away for its slot holds nothing (ruling 15). Nor when a language setting has changed
-/// since, or a file placed on one of the slots is now kept or no longer has the wrong sound the pass
-/// would replace it for (rules 14 and 34 of the unread-files design). All of it is read afresh, by
-/// a caller holding `AppState::redundant_removal`, and a read that fails defers too.
+/// copy turned away for its slot holds nothing (ruling 15). Nor when a language setting or the
+/// points have changed since, or a file placed on one of the slots is now kept or no longer has the
+/// wrong sound the pass would replace it for (rules 14 and 34 of the unread-files design, rule 27
+/// of the points design). All of it is read afresh, by a caller holding
+/// `AppState::redundant_removal`, and a read that fails defers too.
 async fn decided_since_the_pass_read(
     app: &UpgradePass<'_>,
     staged: &str,
@@ -3322,7 +3326,7 @@ async fn decided_since_the_pass_read(
         }
     };
     if now.settling {
-        return Some(format!("{LANGUAGES_SETTLING}; deferring"));
+        return Some(format!("{SETTLING}; deferring"));
     }
     let read = app.decided.get();
     // The files now placed on a slot, with the hash of each one's torrent.
@@ -5645,24 +5649,22 @@ fn move_waits(app: &AppState) -> bool {
     app.run_gate.switch_waiting()
 }
 
-/// Why the pass stages nothing in the day after a language setting changed.
-const LANGUAGES_SETTLING: &str = "a language setting changed less than a day ago";
+/// Why the pass stages nothing while it cannot tell whether [`SETTLING`] holds.
+const SETTLING_UNREAD: &str =
+    "when a language setting or the points last changed could not be read";
 
 /// Asked by every site of the pass right before it stages a release, so that none is added, checked
-/// and deleted only because its swap could not be made. In the day after a language setting changed
-/// (rule 14 of the unread-files design) the pass stops as at a busy provider. While the cached file
-/// lists cannot be read the title is deferred, since a swap is judged by them
-/// ([`undone_by_dedup`]). Once they have been read in a pass they are not read again for this
-/// question: the swap reads them anyway. An admin's pick does not ask ([`stage_pick`]).
+/// and deleted only because its swap could not be made. In the day after a language setting or the
+/// points changed (rule 14 of the unread-files design, rule 27 of the points design) the pass stops
+/// as at a busy provider. While the cached file lists cannot be read the title is deferred, since a
+/// swap is judged by them ([`undone_by_dedup`]). Once they have been read in a pass they are not
+/// read again for this question: the swap reads them anyway. An admin's pick does not ask
+/// ([`stage_pick`]).
 async fn may_stage(app: &UpgradePass<'_>) -> Result<(), UpgradeSkip> {
     use std::sync::atomic::Ordering::Relaxed;
-    let changed_at = app.store.languages_changed_at().await.map_err(|e| {
-        UpgradeSkip::Deferred(format!(
-            "when a language setting last changed could not be read ({e})"
-        ))
-    })?;
-    if crate::languages::settling(changed_at, now_secs()) {
-        return Err(UpgradeSkip::Busy(LANGUAGES_SETTLING.into()));
+    let settling = app.store.settling(now_secs()).await;
+    if settling.map_err(|e| UpgradeSkip::Deferred(format!("{SETTLING_UNREAD} ({e})")))? {
+        return Err(UpgradeSkip::Busy(SETTLING.into()));
     }
     if app.infos_readable.load(Relaxed) {
         return Ok(());
@@ -11199,6 +11201,18 @@ mod tests {
     /// slot and no reading.
     #[tokio::test]
     async fn a_language_changed_and_put_back_within_the_day_changes_nothing() {
+        a_setting_put_back_within_the_day_changes_nothing("languages_changed_at").await;
+    }
+
+    /// Rule 27 of the points design: the day after the points changed holds the library still as
+    /// the day after a language did, whatever would otherwise move or delete a copy in it.
+    #[tokio::test]
+    async fn for_a_day_after_the_points_changed_nothing_moves_and_nothing_goes() {
+        a_setting_put_back_within_the_day_changes_nothing("points_changed_at").await;
+    }
+
+    /// `key` is the `ui_settings` row that says when the setting changed.
+    async fn a_setting_put_back_within_the_day_changes_nothing(key: &'static str) {
         use crate::torrents::fixtures::{added_directly, film};
         let store = mem_store().await;
         let title = in_english(film(27205, "Inception", "2010"));
@@ -11245,10 +11259,7 @@ mod tests {
             let mut config = (*app.config.get()).clone();
             config.acquisition.prefs.audio = sound;
             let at = (now_secs() - ago).to_string();
-            store
-                .set_ui_setting("languages_changed_at", at)
-                .await
-                .unwrap();
+            store.set_ui_setting(key, at).await.unwrap();
             let infos: Vec<TorrentInfo> = copies
                 .iter()
                 .map(|(hash, path, _, _)| TorrentInfo {
@@ -14061,6 +14072,12 @@ mod tests {
             .unwrap();
     }
 
+    /// Say that the points changed `ago` seconds ago.
+    async fn points_changed(store: &Store, ago: u64) {
+        let at = (now_secs() - ago).to_string();
+        store.set_ui_setting("points_changed_at", at).await.unwrap();
+    }
+
     /// A prober that gives the address of each torrent the tracks set for it.
     #[derive(Default)]
     struct SoundAt {
@@ -14079,6 +14096,7 @@ mod tests {
     #[derive(Debug, Clone)]
     enum Meanwhile {
         ALanguageSettingChanges,
+        ThePointsChange,
         TheFileListsCannotBeRead,
         /// An admin keeps this file of this torrent.
         AFileIsKept(&'static str, String),
@@ -14100,6 +14118,7 @@ mod tests {
                 Some((store, Meanwhile::ALanguageSettingChanges)) => {
                     languages_changed(&store, 0).await
                 }
+                Some((store, Meanwhile::ThePointsChange)) => points_changed(&store, 0).await,
                 Some((store, Meanwhile::TheFileListsCannotBeRead)) => {
                     store.make_json_table_unreadable("torrent_infos")
                 }
@@ -14470,6 +14489,25 @@ mod tests {
         languages_changed(&store, 2 * 86_400).await;
         library.visit().await;
         assert_eq!(library.added(), ["hnew", "hnew"]);
+        assert_eq!(library.holds().await, ["hnew"]);
+    }
+
+    /// Rule 27 of the points design: nor in the day after the points changed.
+    #[tokio::test]
+    async fn no_copy_above_the_cap_is_replaced_in_the_day_after_the_points_changed() {
+        let library = Library::new(Holding::Film, 2160, &[("hnew", "eng")]).await;
+        library.replace_above_the_cap(true).await;
+        let store = library.app.store.clone();
+        points_changed(&store, 3600).await;
+        library.visit().await;
+        assert!(library.added().is_empty());
+        points_changed(&store, 2 * 86_400).await;
+        library.prober.meanwhile(&store, Meanwhile::ThePointsChange);
+        library.visit().await;
+        assert_eq!(library.added(), ["hnew"]);
+        assert_eq!(library.holds().await, ["hold"]);
+        points_changed(&store, 2 * 86_400).await;
+        library.visit().await;
         assert_eq!(library.holds().await, ["hnew"]);
     }
 
@@ -15535,6 +15573,11 @@ mod tests {
             languages_changed(&shelf.app.store, 2 * DAY + 3600).await;
             assert_eq!(searches().await, 1, "{wanted:?}: once the change settled");
             assert_eq!(searches().await, 0, "{wanted:?}: the next day");
+            // The points changed then, and no language: the week goes on.
+            shelf.searched_ago(&path, 2 * DAY).await;
+            languages_changed(&shelf.app.store, 30 * DAY).await;
+            points_changed(&shelf.app.store, 2 * DAY + 3600).await;
+            assert_eq!(searches().await, 0, "{wanted:?}: only the points changed");
         }
     }
 
@@ -16083,10 +16126,17 @@ mod tests {
     /// Rule 14: the pass ends before it lists the account.
     #[tokio::test]
     async fn a_pass_in_the_day_after_a_change_searches_for_nothing() {
+        a_pass_in_the_day_after("languages_changed_at").await;
+        a_pass_in_the_day_after("points_changed_at").await;
+    }
+
+    /// `key` is the `ui_settings` row of the time of the change.
+    async fn a_pass_in_the_day_after(key: &'static str) {
         for (changed_ago, runs) in [(3600, false), (DAY + 60, true)] {
             let new = offer(FILM_WANTED, "hnew", "1080p.WEB-DL", english());
             let shelf = Shelf::film(q720_web(), russian(), vec![new]).await;
-            languages_changed(&shelf.app.store, changed_ago).await;
+            let at = (now_secs() - changed_ago).to_string();
+            shelf.app.store.set_ui_setting(key, at).await.unwrap();
             shelf.pass().await;
             assert_eq!(!shelf.asked().is_empty(), runs, "{changed_ago}");
             assert_eq!(shelf.listings.load(Ordering::SeqCst) > 0, runs);
@@ -16096,10 +16146,7 @@ mod tests {
         let new = offer(FILM_WANTED, "hnew", "1080p.WEB-DL", english());
         let shelf = Shelf::film(q720_web(), russian(), vec![new]).await;
         let store = &shelf.app.store;
-        store
-            .set_ui_setting("languages_changed_at", "yesterday".into())
-            .await
-            .unwrap();
+        store.set_ui_setting(key, "yesterday".into()).await.unwrap();
         shelf.pass().await;
         assert_eq!(shelf.listings.load(Ordering::SeqCst), 0);
     }
@@ -16108,11 +16155,19 @@ mod tests {
     /// and the release being checked is dropped. Nothing is counted as searched for.
     #[tokio::test]
     async fn a_pass_in_which_a_language_setting_changes_stages_nothing_more() {
+        a_pass_stages_nothing_more_once(Meanwhile::ALanguageSettingChanges).await;
+    }
+
+    /// Rule 27 of the points design.
+    #[tokio::test]
+    async fn a_pass_in_which_the_points_change_stages_nothing_more() {
+        a_pass_stages_nothing_more_once(Meanwhile::ThePointsChange).await;
+    }
+
+    async fn a_pass_stages_nothing_more_once(changes: Meanwhile) {
         let (films, offers) = russian_films(3);
         let shelf = Shelf::with_slots(by_name(&films), offers).await;
-        shelf
-            .prober
-            .meanwhile(&shelf.app.store, Meanwhile::ALanguageSettingChanges);
+        shelf.prober.meanwhile(&shelf.app.store, changes.clone());
         shelf.pass().await;
         assert_eq!(shelf.added(), ["hnew01"]);
         assert_eq!(shelf.holds().await, ["hold01", "hold02", "hold03"]);
@@ -16130,22 +16185,21 @@ mod tests {
             .map(|(e, hash)| offer(episode_wanted(e), hash, "1080p.WEB-DL", english()))
             .into();
         let shelf = Shelf::with_slots(copies, offers).await;
-        shelf
-            .prober
-            .meanwhile(&shelf.app.store, Meanwhile::ALanguageSettingChanges);
+        shelf.prober.meanwhile(&shelf.app.store, changes);
         shelf.pass().await;
         assert_eq!(shelf.added(), ["hnew1"]);
         assert_eq!(shelf.holds().await, ["hold"]);
         assert_eq!(shelf.searched(&Shelf::old_path(E1)).await, None);
     }
 
-    /// An admin's pick still goes through in the day after a language setting changed.
+    /// An admin's pick still goes through in the day after a language setting or the points changed.
     #[tokio::test]
     async fn a_pick_is_staged_in_the_day_after_a_language_setting_changed() {
         let new = offer(FILM_WANTED, "hnew", "1080p.WEB-DL", english());
         let shelf = Shelf::film(q1080_remux(), russian(), vec![new]).await;
         let store = &shelf.app.store;
         languages_changed(store, 60).await;
+        points_changed(store, 60).await;
         pick_request(store, "hnew", crate::picking::PickState::Checking).await;
         let requests = store.try_pick_requests().await.unwrap();
         let cand = release::parse(&shelf.offers.found[0].1);

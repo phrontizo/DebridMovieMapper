@@ -2,7 +2,9 @@
 //! an admin gives each kind, and their sum. The rule numbers are those of the design
 //! `docs/superpowers/specs/2026-12-21-points-design.md`. No I/O.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+use std::ops::RangeInclusive;
 
 // Each enum lists its kinds in the order of the Settings page, and the derived `Ord` is that
 // order: `P2160` sorts before `P480`, so the higher of two resolutions is their `min`.
@@ -139,16 +141,23 @@ impl Kinds {
     }
 }
 
+/// The points a kind can have (rule 1).
+pub(crate) const KIND_LIMITS: RangeInclusive<i64> = -10_000..=10_000;
+
+/// What the step can be (rule 2).
+pub(crate) const STEP_LIMITS: RangeInclusive<i64> = 1..=10_000;
+
 /// What an admin set for one kind: its points, and whether "Never" is ticked.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
 pub struct Kind {
     pub points: i32,
     pub never: bool,
 }
 
 /// What an admin set for every kind, and the step: how many more points another copy needs to
-/// replace one (rules 1 and 2).
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+/// replace one (rules 1 and 2). Decoding brings each number inside [`KIND_LIMITS`] or
+/// [`STEP_LIMITS`], and fails only on a value that is no JSON object.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize)]
 pub struct Points {
     pub p2160: Kind,
     pub p1440: Kind,
@@ -171,6 +180,81 @@ pub struct Points {
     pub dolby_vision_with_hdr10: Kind,
     pub dolby_vision_only: Kind,
     pub step: u32,
+}
+
+/// One kind of [`Points`]: its name in the stored record, and its two fields in the Settings page's
+/// form.
+pub(crate) struct KindField {
+    pub(crate) name: &'static str,
+    pub(crate) points: &'static str,
+    pub(crate) never: &'static str,
+    pub(crate) of: fn(&mut Points) -> &mut Kind,
+}
+
+macro_rules! kind_fields {
+    ($($kind:ident),* $(,)?) => {
+        [$(KindField {
+            name: stringify!($kind),
+            points: concat!("points_", stringify!($kind)),
+            never: concat!("never_", stringify!($kind)),
+            of: |points| &mut points.$kind,
+        }),*]
+    };
+}
+
+/// Every kind, in the order of the Settings page.
+pub(crate) const KIND_FIELDS: [KindField; 20] = kind_fields![
+    p2160,
+    p1440,
+    p1080,
+    p720,
+    p576,
+    p480,
+    remux,
+    bluray,
+    web,
+    hdtv,
+    hevc,
+    av1,
+    h264,
+    another,
+    sdr,
+    hdr10,
+    hdr10_plus,
+    hlg,
+    dolby_vision_with_hdr10,
+    dolby_vision_only,
+];
+
+impl<'de> Deserialize<'de> for Points {
+    /// A record can be edited by hand or written by another build, so a kind that is missing or
+    /// whose points are no number has the points DMM starts with, a "Never" that is neither true
+    /// nor false is not ticked, and a fraction loses the part after its point.
+    fn deserialize<D: Deserializer<'de>>(stored: D) -> Result<Self, D::Error> {
+        let stored = serde_json::Map::<String, Value>::deserialize(stored)?;
+        let number = |value: Option<&Value>, limits: RangeInclusive<i64>| {
+            let value = value?;
+            let whole = value
+                .as_i64()
+                .or_else(|| value.as_f64().map(|n| n as i64))?;
+            Some(whole.clamp(*limits.start(), *limits.end()))
+        };
+        let mut points = Points::default();
+        for field in &KIND_FIELDS {
+            let Some(set) = stored.get(field.name) else {
+                continue;
+            };
+            let kind = (field.of)(&mut points);
+            if let Some(n) = number(set.get("points"), KIND_LIMITS) {
+                kind.points = n as i32;
+            }
+            kind.never = set.get("never").and_then(Value::as_bool).unwrap_or(false);
+        }
+        if let Some(n) = number(stored.get("step"), STEP_LIMITS) {
+            points.step = n as u32;
+        }
+        Ok(points)
+    }
 }
 
 impl Default for Points {
@@ -207,6 +291,55 @@ impl Default for Points {
 }
 
 impl Points {
+    /// The points of a database whose switches "HEVC" and "HDR" stood as given: 0 for HEVC where it
+    /// was off, and 4 for each HDR and Dolby Vision kind where HDR was on, so that HEVC and HDR
+    /// together stay under the step (rule 5).
+    pub fn seeded(prefer_hevc: bool, prefer_hdr: bool) -> Points {
+        let mut points = Points::default();
+        if !prefer_hevc {
+            points.hevc.points = 0;
+        }
+        if prefer_hdr {
+            for kind in points.hdr_kinds() {
+                kind.points = 4;
+            }
+        }
+        points
+    }
+
+    /// The kinds of picture the switch "HDR" stood for.
+    fn hdr_kinds(&mut self) -> [&mut Kind; 5] {
+        [
+            &mut self.hdr10,
+            &mut self.hdr10_plus,
+            &mut self.hlg,
+            &mut self.dolby_vision_with_hdr10,
+            &mut self.dolby_vision_only,
+        ]
+    }
+
+    /// The two switches these points stand for, HEVC and HDR, in that order: on while HEVC, or any
+    /// HDR or Dolby Vision kind, has more than 0 points. A build without the points reads them.
+    pub(crate) fn switches(&self) -> (bool, bool) {
+        let hdr = self.clone().hdr_kinds().iter().any(|kind| kind.points > 0);
+        (self.hevc.points > 0, hdr)
+    }
+
+    /// Set the points the switches stand for as [`Points::seeded`] does, each only where these
+    /// points stand for its other position. "Never" stays as it is.
+    pub(crate) fn turn_switches(&mut self, prefer_hevc: bool, prefer_hdr: bool) {
+        let (hevc, hdr) = self.switches();
+        let mut seeded = Points::seeded(prefer_hevc, prefer_hdr);
+        if hevc != prefer_hevc {
+            self.hevc.points = seeded.hevc.points;
+        }
+        if hdr != prefer_hdr {
+            for (kind, seeded) in self.hdr_kinds().into_iter().zip(seeded.hdr_kinds()) {
+                kind.points = seeded.points;
+            }
+        }
+    }
+
     /// The sum of the points of the four kinds (rules 3, 6 and 7), as [`Points::parts`] counts them.
     pub fn total(&self, kinds: &Kinds) -> i64 {
         self.parts(kinds).iter().map(|(_, points)| points).sum()
@@ -391,6 +524,76 @@ mod tests {
             assert!(!kind.never, "{name}");
         }
         assert_eq!(p.step, 20);
+    }
+
+    /// Rule 5: HEVC and HDR together stay under the step.
+    #[test]
+    fn the_switches_give_points_that_replace_nothing_by_themselves() {
+        for (hevc, hdr) in [(false, false), (false, true), (true, false), (true, true)] {
+            let p = Points::seeded(hevc, hdr);
+            assert_eq!(p.switches(), (hevc, hdr));
+            for picture in Picture::ALL {
+                let on = hdr && picture != Picture::Sdr;
+                let of = p.of(AKind::Picture(picture));
+                assert_eq!(of.points, if on { 4 } else { 0 }, "{picture:?}");
+                assert!(p.hevc.points + of.points < p.step as i32, "{picture:?}");
+            }
+        }
+        // Points below 0, and those of SDR, turn neither switch on.
+        let p = Points {
+            hevc: kind(-1),
+            hlg: kind(-1),
+            sdr: kind(9),
+            ..Points::default()
+        };
+        assert_eq!(p.switches(), (false, false));
+    }
+
+    /// Decoding never gives a number beyond the limits, whatever wrote it.
+    #[test]
+    fn stored_points_are_brought_inside_their_limits() {
+        for (stored, points) in [
+            ("10000", 10_000),
+            ("-10000", -10_000),
+            ("10001", 10_000),
+            ("-10001", -10_000),
+            ("9223372036854775808", 10_000),
+            ("-1e30", -10_000),
+            ("12.9", 12),
+        ] {
+            let text = format!(r#"{{"web": {{"points": {stored}, "never": true}}}}"#);
+            let read: Points = serde_json::from_str(&text).unwrap();
+            assert_eq!(
+                read.web,
+                Kind {
+                    points,
+                    never: true
+                },
+                "{stored}"
+            );
+            assert_eq!(
+                read.remux,
+                kind(80),
+                "a missing kind has its starting points"
+            );
+        }
+        for (stored, step) in [("0", 1), ("-7", 1), ("0.4", 1), ("1", 1), ("70000", 10_000)] {
+            let read: Points = serde_json::from_str(&format!(r#"{{"step": {stored}}}"#)).unwrap();
+            assert_eq!(read.step, step, "{stored}");
+        }
+        assert_eq!(
+            serde_json::from_str::<Points>(r#"{"step": "x"}"#).unwrap(),
+            Points::default()
+        );
+        assert!(serde_json::from_str::<Points>("7").is_err());
+    }
+
+    #[test]
+    fn stored_points_read_back_as_they_were() {
+        for points in three_sets() {
+            let text = serde_json::to_string(&points).unwrap();
+            assert_eq!(serde_json::from_str::<Points>(&text).unwrap(), points);
+        }
     }
 
     /// Each kind of a copy reads its own number, and no other.

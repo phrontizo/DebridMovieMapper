@@ -18,7 +18,7 @@ A move's state that cannot be read ends the pass there too.
 A show whose `numbering` row has a read not yet in force is left out the same way, as the episode monitor leaves it: its copies are about to be placed by the new numbers (`renumber::Refresher::place_again`), and a release found and read by the numbers in force now would be read otherwise once the new ones came into force (`a_show_whose_new_numbers_are_not_in_force_is_not_visited`).
 The rows are read once per pass, and a read that fails ends the pass; a show visit reads them again and defers when its show has a read waiting since (`a_show_read_since_the_queue_was_made_is_deferred_at_its_visit`).
 Until first-start setup is finished (`Store::setup_finished_at`), `run_upgrade_once` returns at once, before the quality backfill and before it lists the provider, because a swap deletes the copies it replaces.
-In the day after a language setting changed (`languages::settling`), and when the time of that change cannot be read, it also ends before it lists the provider, with every cursor as it was (`a_pass_in_the_day_after_a_change_searches_for_nothing`).
+In the day after a language setting or the points changed (`Store::settling`), and when the time of either change cannot be read, it also ends before it lists the provider, with every cursor as it was (`a_pass_in_the_day_after_a_change_searches_for_nothing`).
 It takes one provider listing per pass, after the quality backfill and before it builds the queue, and on a failed or suspect one (`tasks::listing_is_suspect`) it ends there: it searches for nothing, stages nothing and leaves every cursor as it was.
 From after the setup check to its end the pass holds the run gate (`AppState::run_gate`) for reading, so no switch to another debrid account comes between its listing and its swaps and prunes; while a switch waits for the gate, the pass ends at its next title, logged at info, and the titles it did not reach keep their cursors (`an_upgrade_pass_stops_at_its_next_title_when_a_move_is_waiting`, `account_move.md`).
 Inside a title it stops sooner (`move_waits`): `stage_and_await_cached` adds nothing once a switch waits, so every staging site stops before its next candidate's add, with the candidate before it settled and recorded, and the per-episode and pack-served phases, pack correction and consolidation stop before their next episode's, pack's or season's search.
@@ -71,7 +71,7 @@ A pick made while the pass runs is missing from the pass's read.
 So under `AppState::redundant_removal`, before it writes a slot, `apply_upgrade` and consolidation read the live marks of the slots they write afresh, with the turned-away releases (`decided_since_the_pass_read`).
 They roll the staged copy back and defer when one of those slots holds a mark the pass did not read, or a mark that passes over the staged release, or when the marks or the turned-away releases cannot be read (ruling 14, `a_pick_made_while_the_pass_ran_holds_its_slot_against_the_swap`, `consolidation_defers_for_a_pick_made_while_the_pass_ran`).
 They defer too when the fresh read turns the staged release away for one of those slots, so "Never fetch this" or a mark as bad written while the pass ran stops the swap (ruling 28, `a_release_turned_away_while_the_pass_ran_is_not_swapped_in`).
-And they defer when a language setting has changed, or when a file placed on one of those slots is now kept or no longer has the wrong sound the pass read (`a_file_kept_while_the_pass_ran_is_not_replaced`).
+And they defer when a language setting or the points have changed, or when a file placed on one of those slots is now kept or no longer has the wrong sound the pass read (`a_file_kept_while_the_pass_ran_is_not_replaced`).
 The log line names the staged release by the first eight characters of its hash.
 A mark counts there only as the repoint and dedup honour it (`live_pick`), so a mark on a copy turned away for its slot holds nothing (ruling 15, `a_mark_on_a_turned_away_copy_does_not_hold_back_the_swap`).
 A pick above `MAX_RESOLUTION` is the bar, so every candidate is a corrective downgrade: nothing is staged while `ALLOW_RESOLUTION_DOWNGRADE` is off, and with it on a release within the ceiling is staged unless it was passed over (`a_pick_above_the_ceiling_stays_while_downgrades_are_off`).
@@ -223,7 +223,7 @@ Copies turned away for the film or the episode and the copies of open picks do n
 A file of the new copy that is still unread costs no checked copy (`a_swap_onto_an_unread_pack_deletes_no_checked_one`).
 A copy added by hand whose file was read with the wrong sound less than a day ago stays, and only its slot moves; the next scan's dedup deletes it once the day is over (ruling AJ of the unread-files plan, `a_swap_deletes_a_dub_added_by_hand_only_a_day_after_its_read`).
 A swap onto a pack reads the pack's files first (rule 28, below), so this holds there only for a file a correction placed after the read.
-For a day after a language setting changed a swap prunes nothing (`a_language_changed_and_put_back_within_the_day_changes_nothing`), and a visit counts every replaced torrent as staying when it asks what to stage (below).
+For a day after a language setting or the points changed a swap prunes nothing (`a_language_changed_and_put_back_within_the_day_changes_nothing`, `for_a_day_after_the_points_changed_nothing_moves_and_nothing_goes`), and a visit counts every replaced torrent as staying when it asks what to stage (below).
 
 **Films and episodes with the wrong sound are replaced** by the best ready release within the cap that passes its check (rules 20 to 30 and 34 of the unread-files design).
 A copy is weighed as `languages::Judged::as_judged` marks it (`weighed`), so a file that was read and is unchecked falls under the rule for an unverified copy, and one that passed does not (`a_file_that_was_read_and_passed_is_not_replaced_as_unchecked`).
@@ -327,11 +327,11 @@ When dedup would delete the new copy for one that stays, the release is rolled b
 So a copy above the cap that states its language waits for a release that states one too, with downgrades on and as a stopgap.
 The engine remembers the dropped release for its title until DMM restarts (`AcquisitionEngine::upgrade_was_undone`) and does not blacklist it, since a title with no copy may take it.
 A release that ranks higher than each copy that stays is adopted beside them, and the next visit adds nothing (`a_better_release_with_no_stated_language_is_adopted_beside_the_old_copy`).
-A release dropped because a language setting changed while it was staged is not remembered (`no_copy_above_the_cap_is_replaced_in_the_day_after_a_language_setting_changed`).
+A release dropped because a language setting or the points changed while it was staged is not remembered (`no_copy_above_the_cap_is_replaced_in_the_day_after_a_language_setting_changed`, `no_copy_above_the_cap_is_replaced_in_the_day_after_the_points_changed`).
 While the cached file lists cannot be read the swap waits (`a_swap_waits_while_the_cached_file_lists_cannot_be_read`).
-So every site asks for them, and for the time a language setting last changed, right before it stages a release (`may_stage`), or the pass would add, check and delete the same release every day (`nothing_is_staged_while_the_cached_file_lists_cannot_be_read`).
+So every site asks for them, and for the times a language setting and the points last changed, right before it stages a release (`may_stage`), or the pass would add, check and delete the same release every day (`nothing_is_staged_while_the_cached_file_lists_cannot_be_read`).
 Once the lists have been read in a pass, `may_stage` does not read them again (`UpgradePass::infos_readable`), since the swap reads them anyway.
-When a setting changed meanwhile, the pass ends there (`a_pass_in_which_a_language_setting_changes_stages_nothing_more`).
+When a setting changed meanwhile, the pass ends there (`a_pass_in_which_a_language_setting_changes_stages_nothing_more`, `a_pass_in_which_the_points_change_stages_nothing_more`).
 A pick an admin made asks neither (`a_pick_is_staged_in_the_day_after_a_language_setting_changed`).
 The question is asked whatever `DEDUP_REMOVE_DUPLICATES` says.
 A handler a test drives without a pass reads an empty listing, under which no torrent serves, as pack correction (3) asks its own question.

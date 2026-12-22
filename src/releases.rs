@@ -352,6 +352,7 @@ mod tests {
             subtitle: SubReq::None,
             prefer_hevc: true,
             prefer_hdr: false,
+            points: Default::default(),
         }
     }
 
