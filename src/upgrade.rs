@@ -5358,9 +5358,12 @@ async fn add_staging_candidate(
                 );
                 return Err(UpgradeSkip::NoChange(ADD_REFUSED.into()));
             }
-            // The debrid service answered with trouble of its own. TorBox's `success: false` comes
-            // as a 502 too.
-            if e.status().is_some_and(|status| status.is_server_error()) {
+            // The debrid service answered with trouble of its own, a 408 among it (ruling 62).
+            // TorBox's `success: false` comes as a 502.
+            let its_own_trouble = |status: reqwest::StatusCode| {
+                status.is_server_error() || status == reqwest::StatusCode::REQUEST_TIMEOUT
+            };
+            if e.status().is_some_and(its_own_trouble) {
                 debug!(
                     "upgrade: the add of {} failed at the debrid service ({:?})",
                     short_hash(hash),
@@ -5853,11 +5856,22 @@ type UnansweredKey = (bool, u64, String);
 /// judged ([`stage_for_the_pass`], ruling 61 of the points plan). A check that never answers would
 /// end the title's visit on every pass, so the releases below it would never be tried, and each
 /// such release would use up an add of every pass. An answer ends the count ([`note_answered`]).
-/// From [`UNANSWERED_PASSES`] on, the upgrade pass passes it over for the title until a restart
-/// (ruling AL of the unread-files plan). Scoped as [`NOT_SEASON_PACKS`] is. A pick neither counts
-/// nor asks: an admin chose that release.
-static UNANSWERED: std::sync::Mutex<Memo<std::collections::HashMap<UnansweredKey, u32>>> =
+/// From [`UNANSWERED_PASSES`] on, the upgrade pass passes it over for the title (ruling AL of the
+/// unread-files plan) for a week after the last of them, and the count then starts from nothing, as
+/// one does that never got so far a week after its last pass (ruling 62). Older entries are dropped
+/// at each note. Scoped as [`NOT_SEASON_PACKS`] is. A pick neither counts nor asks: an admin chose
+/// that release.
+static UNANSWERED: std::sync::Mutex<Memo<std::collections::HashMap<UnansweredKey, Unanswered>>> =
     std::sync::Mutex::new(Vec::new());
+
+/// What [`UNANSWERED`] holds of a release.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Unanswered {
+    /// On how many passes it gave no answer.
+    passes: u32,
+    /// When it last gave none.
+    last: u64,
+}
 
 /// After how many passes on which a release gave no answer [`UNANSWERED`] passes it over.
 const UNANSWERED_PASSES: u32 = 3;
@@ -5894,11 +5908,16 @@ enum NoUse {
 static SEARCHED_UNREAD: std::sync::Mutex<Memo<std::collections::HashMap<(String, String), u64>>> =
     std::sync::Mutex::new(Vec::new());
 
+/// Whether what was noted at `at` still holds: for a week ([`OF_NO_USE`], [`SEARCHED_UNREAD`],
+/// [`UNANSWERED`]).
+fn within_the_week(at: u64) -> bool {
+    now_secs() < at.saturating_add(crate::languages::SEARCH_AGAIN_SECS)
+}
+
 /// Put `key` in `map` with the time it is now, and drop the entries of over a week.
 fn note_for_a_week<K: Eq + std::hash::Hash>(map: &mut std::collections::HashMap<K, u64>, key: K) {
-    let now = now_secs();
-    map.retain(|_, at| now < at.saturating_add(crate::languages::SEARCH_AGAIN_SECS));
-    map.insert(key, now);
+    map.retain(|_, at| within_the_week(*at));
+    map.insert(key, now_secs());
 }
 
 /// Run `f` on this `AppState`'s entry of `memo`, dropping the entries of states that are gone.
@@ -6019,7 +6038,8 @@ fn unanswered_key(kind: MediaKind, tmdb_id: u64, hash: &str) -> UnansweredKey {
 fn never_answers(app: &AppState, kind: MediaKind, tmdb_id: u64, hash: &str) -> bool {
     let key = unanswered_key(kind, tmdb_id, hash);
     with_memo(&UNANSWERED, app, |m| {
-        m.get(&key).is_some_and(|n| *n >= UNANSWERED_PASSES)
+        m.get(&key)
+            .is_some_and(|noted| noted.passes >= UNANSWERED_PASSES && within_the_week(noted.last))
     })
 }
 
@@ -6028,7 +6048,7 @@ fn never_answers(app: &AppState, kind: MediaKind, tmdb_id: u64, hash: &str) -> b
 fn was_of_no_use(app: &AppState, kind: MediaKind, tmdb_id: u64, hash: &str, what: NoUse) -> bool {
     let key = (unanswered_key(kind, tmdb_id, hash), what);
     let at = with_memo(&OF_NO_USE, app, |m| m.get(&key).copied());
-    at.is_some_and(|at| now_secs() < at.saturating_add(crate::languages::SEARCH_AGAIN_SECS))
+    at.is_some_and(within_the_week)
 }
 
 /// Whether the pass stages the release `hash` for nothing of the title `kind` `tmdb_id` for now: its
@@ -6127,13 +6147,15 @@ fn note_unanswered(app: &UpgradePass<'_>, kind: MediaKind, tmdb_id: u64, hash: &
         return;
     }
     let passes = with_memo(&UNANSWERED, app, |m| {
-        let passes = m.entry(key).or_default();
-        *passes += 1;
-        *passes
+        m.retain(|_, noted| within_the_week(noted.last));
+        let noted = m.entry(key).or_default();
+        noted.passes += 1;
+        noted.last = now_secs();
+        noted.passes
     });
     if passes == UNANSWERED_PASSES {
         info!(
-            "upgrade: {kind:?} tmdb {tmdb_id} {} gave no answer on {passes} passes; it is passed over and the releases below it are tried until a restart",
+            "upgrade: {kind:?} tmdb {tmdb_id} {} gave no answer on {passes} passes; it is passed over and the releases below it are tried for a week",
             short_hash(hash)
         );
     }
@@ -17861,6 +17883,7 @@ mod tests {
             Fault::NoFilesYet,
             Fault::ReadyWithNoFiles,
             Fault::Refused(502),
+            Fault::Refused(408),
         ] {
             for of_a_show in [false, true] {
                 let mut copies = Vec::new();
@@ -17958,7 +17981,7 @@ mod tests {
         let never = |app: &AppState, film| never_answers(app, MediaKind::Movie, film, "hnew");
         let count = |app: &AppState| {
             let key = unanswered_key(MediaKind::Movie, SET_FILM, "hnew");
-            with_memo(&UNANSWERED, app, |m| m.get(&key).copied())
+            with_memo(&UNANSWERED, app, |m| m.get(&key).map(|noted| noted.passes))
         };
         // Its check gives no answer on two passes and passes on the third.
         let new = offer(FILM_WANTED, "hnew", "1080p.WEB-DL", english());
@@ -18257,6 +18280,57 @@ mod tests {
         }
         with_memo(&OF_NO_USE, app, |m| age(m, days));
         with_memo(&SEARCHED_UNREAD, app, |m| age(m, days));
+        with_memo(&UNANSWERED, app, |m| {
+            m.values_mut().for_each(|noted| noted.last -= days * DAY);
+        });
+    }
+
+    /// Ruling 62 of the points plan: a release passed over because it gave no answer on three passes
+    /// is tried again a week after the third, and its count starts from nothing. A count that never
+    /// got to three goes a week after its last pass, at the next note of any release.
+    #[tokio::test(start_paused = true)]
+    async fn a_release_that_gave_no_answer_is_tried_again_after_a_week() {
+        for fault in [Some(Fault::SelectionFails), Some(Fault::Refused(502)), None] {
+            // Without a fault its check gives no answer.
+            let mute = Offer {
+                tracks: fault.map(|_| english().tracks),
+                fault,
+                ..offer(FILM_WANTED, "hmute", "1080p.WEB-DL", english())
+            };
+            let shelf = Shelf::film(q720_web(), english(), vec![mute]).await;
+            let key = |hash: &str| unanswered_key(MediaKind::Movie, SET_FILM, hash);
+            let other = Unanswered {
+                passes: 2,
+                last: now_secs(),
+            };
+            with_memo(&UNANSWERED, &shelf.app, |m| m.insert(key("hother"), other));
+            let added_after = async |days: u64, passes: usize| {
+                days_pass_in_memory(&shelf.app, days);
+                for _ in 0..passes {
+                    shelf.pass().await;
+                }
+                shelf.added().len()
+            };
+            assert_eq!(added_after(0, 5).await, 3, "{fault:?}");
+            assert_eq!(added_after(6, 1).await, 3, "{fault:?}: six days later");
+            assert_eq!(added_after(1, 5).await, 6, "{fault:?}: a week later");
+            let held = with_memo(&UNANSWERED, &shelf.app, |m| m.clone());
+            assert_eq!(held.len(), 1, "{fault:?}: {held:?}");
+            assert_eq!(held[&key("hmute")].passes, 3, "{fault:?}");
+        }
+    }
+
+    /// Ruling 62: three passes count only when no two of them are a week or more apart.
+    #[tokio::test(start_paused = true)]
+    async fn passes_with_no_answer_a_week_apart_do_not_add_up() {
+        let bad = offer(FILM_WANTED, "hbad", "1080p.WEB-DL", english());
+        let bad = faulty(bad, Fault::SelectionFails);
+        let shelf = Shelf::film(q720_web(), english(), vec![bad]).await;
+        for pass in 1..=5 {
+            shelf.pass().await;
+            assert_eq!(shelf.added().len(), pass);
+            days_pass_in_memory(&shelf.app, 7);
+        }
     }
 
     /// Ruling 51: a release is remembered only when the debrid service says it is not ready. When
@@ -19539,8 +19613,9 @@ mod tests {
     }
 
     /// Ruling AL: a release whose check gives no answer ends the visit on three passes, as before.
-    /// On the fourth it is passed over, until a restart, and the release below it is staged. The
-    /// file is a film's, an episode's held alone and one of a pack.
+    /// On the fourth it is passed over, for a week (ruling 62 of the points plan,
+    /// `a_release_that_gave_no_answer_is_tried_again_after_a_week`), and the release below it is
+    /// staged. The file is a film's, an episode's held alone and one of a pack.
     #[tokio::test]
     async fn a_release_whose_check_never_answers_is_passed_over_from_the_fourth_pass() {
         let offers = |wanted| {

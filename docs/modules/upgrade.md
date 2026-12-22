@@ -309,9 +309,10 @@ At its end a pass says once how many ruled-out copies it found nothing for, amon
 
 **A release whose check never answers is passed over** (ruling AL of the unread-files plan).
 A check that gives no answer ends a film's visit, and an episode's search, so the releases below it would never be tried and the release would be added and deleted on every pass.
-`turn_down` counts it for the title, once a pass, in `UNANSWERED`; from the third pass on, the film path, the episode searches, rule 26, pack correction and consolidation skip it for the title until a restart, and try the releases below it (`a_release_whose_check_never_answers_is_passed_over_from_the_fourth_pass`).
-A passing fault (below) and an add the debrid service answers with a 5xx, which is how TorBox's `success: false` arrives, count in the same way, since a release that never gets past one would use up an add of every pass (ruling 61 of the points plan, `a_release_that_never_gets_past_a_fault_starves_no_title`).
-A 401, a 402, a 403, a 408, a 429 and an add that never reached the service count nothing (`an_add_that_fails_for_the_account_or_unsent_is_never_counted`).
+`turn_down` counts it for the title, once a pass, in `UNANSWERED`; from the third pass on, the film path, the episode searches, rule 26, pack correction and consolidation skip it for the title for a week, and try the releases below it (`a_release_whose_check_never_answers_is_passed_over_from_the_fourth_pass`).
+A week after the third pass it is tried again and its count starts from nothing, and passes a week or more apart do not add up (ruling 62 of the points plan, `a_release_that_gave_no_answer_is_tried_again_after_a_week`, `passes_with_no_answer_a_week_apart_do_not_add_up`).
+A passing fault (below) and an add the debrid service answers with a 408 or a 5xx, which is how TorBox's `success: false` arrives, count in the same way, since a release that never gets past one would use up an add of every pass (ruling 61 of the points plan, `a_release_that_never_gets_past_a_fault_starves_no_title`).
+A 401, a 402, a 403, a 429 and an add that never reached the service count nothing (`an_add_that_fails_for_the_account_or_unsent_is_never_counted`).
 The count is the title's alone, and a check that gives an answer ends it (`note_answered`, `the_count_of_faults_is_the_title_s_and_ends_with_an_answer`).
 A pick and a fetch neither count nor ask.
 
