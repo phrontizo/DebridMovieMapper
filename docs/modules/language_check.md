@@ -27,7 +27,9 @@ The files due for their picture alone follow, the torrent that came last first (
 They are the files read before DMM read the picture, and the single copies DMM fetched that have no reading (`a_mirrored_mkv_is_due_and_a_fetched_single_comes_after_it`).
 A torrent an account move wrote again keeps the time it first came (`TorrentRecord::in_library_since`).
 
-A file with a busy answer or a try with no answer goes behind all the others, those due for their picture too, so a file that never answers does not keep them unread (below).
+Within each group a file with fewer busy answers and tries with no answer comes first (below).
+A file due for its languages with `TRIES_BEFORE_A_WAIT` (3) of them goes behind the files due for their picture, also once it has waited out its day.
+A file that never answers, or is always busy, can therefore end a few runs early and not keep the pictures unread (ruling 16 of the points plan, `a_file_that_is_always_busy_does_not_keep_the_pictures_unread`).
 
 ## A run
 
@@ -77,7 +79,8 @@ Players share that cache, and a timeout or a 5xx says nothing against the addres
 A file in which the probe finds nothing to parse may have no tracks it can read, but one failed request inside the probe, or an error page sent with a 200, looks the same.
 The run stores nothing for it at first, so the file stays due.
 Once three runs in a row have found that, the third stores a reading with no tracks, and the file is not read again (`a_file_that_cannot_be_parsed_is_stored_with_no_tracks_after_three_runs`).
-A file whose languages were read before keeps them, and only its video is stored as unknown (`a_file_that_no_longer_parses_keeps_its_languages`).
+A file whose languages were read before keeps them, is counted by them in the log line, and only its video is stored as unknown (`a_file_that_no_longer_parses_keeps_its_languages`).
+The single copy of a torrent DMM fetched goes on counting as the check of its fetch left it (`a_fetched_single_that_no_longer_parses_still_counts_as_its_fetch_left_it`).
 
 Such a read is an answer, so it is none of the three tries after which a file waits a day.
 The file keeps the place in the order it would have untried, and is read in each of the next runs whatever its earlier tries were (`a_file_whose_last_read_found_nothing_to_parse_keeps_its_place`).
@@ -96,4 +99,5 @@ While TMDB cannot be reached, the title's files wait for a later run, with no tr
 A title TMDB refuses, such as an id it does not know, counts as a try of each of its files, so after three runs it is asked about once a day (`a_title_whose_languages_tmdb_cannot_give_waits`).
 Neither counts as one of the thirty.
 
+A file that has a reading is read for its picture alone, so it waits for none of this, also when TMDB refuses its title (`a_file_due_for_its_picture_alone_does_not_wait_for_its_title_s_languages`).
 Under any other sound setting the title's languages play no part, and the run neither fetches nor waits for them.

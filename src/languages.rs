@@ -105,12 +105,13 @@ pub enum Why {
     LanguageUnknown,
 }
 
-/// The files of `record` that the reading job reads, whether it has read them yet or not (rule 1):
+/// The files of `record` that the reading job reads for their languages, whether it has read them
+/// yet or not (rule 1; [`files_to_see`] gives those it reads for their picture):
 /// each file placed as a film or on an episode whose container the probe can parse, in a `Verified`
 /// record that counts. A torrent DMM fetched that holds a single copy has none, since the check of
 /// its fetch read that copy, unless `stored`, the readings of the torrent, hold a row that does not
 /// decode and none of that copy (rule 11). Once the scan has placed a file, it is never
-/// [`Standing::Due`] unless the job reads it.
+/// [`Standing::Due`] unless the job reads it for its languages.
 pub fn files_to_read<'a>(
     record: &'a TorrentRecord,
     stored: Option<&HashMap<String, Option<Reading>>>,
@@ -253,7 +254,7 @@ struct JudgedTorrent {
 struct JudgedFile {
     /// What it counts as when nobody keeps it.
     standing: Standing,
-    /// `standing` comes from its tracks.
+    /// `standing` comes from its tracks, and not from the check of its fetch or its container.
     read: bool,
     /// When it was read ([`Reading::at`]).
     read_at: Option<u64>,
@@ -666,17 +667,29 @@ fn placed_files(
     placed
         .into_iter()
         .map(|(file, title)| {
+            let fetch_left_it = if single && Container::from_name(&file.path).is_verifiable() {
+                checked_at_its_fetch(rec, file.quality.as_ref())
+            } else {
+                None
+            };
             let unread = if due.contains(file.path.as_str()) {
                 Standing::Due
-            } else if single && Container::from_name(&file.path).is_verifiable() {
-                checked_at_its_fetch(rec, file.quality.as_ref()).unwrap_or(Standing::Unjudged)
             } else {
-                Standing::Unjudged
+                fetch_left_it.unwrap_or(Standing::Unjudged)
             };
-            let judged = JudgedFile {
+            let mut judged = JudgedFile {
                 kinds_due: unseen.contains(file.path.as_str()),
                 ..stored.judged(&file.path, unread, |tracks| judge(tracks, title))
             };
+            // A later read that found no tracks says less than the check of the fetch, which did.
+            let no_tracks = |r: &Reading| r.tracks.is_empty();
+            if let (Some(standing), true) = (
+                fetch_left_it,
+                stored.reading(&file.path).is_some_and(no_tracks),
+            ) {
+                judged.standing = standing;
+                judged.read = false;
+            }
             (file.path.clone(), judged)
         })
         .collect()
@@ -1363,6 +1376,42 @@ mod tests {
         }
     }
 
+    /// A reading with no tracks says nothing of the one copy of a torrent DMM fetched, which then
+    /// counts as the check of its fetch left it. The name of such a file is still asked for a dub,
+    /// since no track states a language. A copy added by hand, or one of a fetched pack, has no such
+    /// check to go by.
+    #[test]
+    fn a_fetched_copy_read_with_no_tracks_counts_as_its_fetch_left_it() {
+        let file = |path: &str, unverified: bool| FileRecord {
+            quality: quality(unverified),
+            ..film_file(path, 1, FILM)
+        };
+        let of = |record: TorrentRecord| {
+            let records = [("a".to_string(), record)];
+            let rows = readings(vec![("a", PATH, reading(&[], &[]))]);
+            let judged = Judged::of(&records, &rows, &Keeps::new(), &prefs());
+            let rec = judged.as_judged("a", &records[0].1);
+            (
+                judged.standing("a", PATH, &movie_slot(FILM)),
+                rec.read_files()[0].quality.as_ref().unwrap().unverified,
+                judged.states_the_language("a", PATH),
+            )
+        };
+        let single = |unverified| {
+            let files = vec![file(PATH, unverified)];
+            fetched(&skyfall(), vec![skyfall()], files)
+        };
+        let passed = Standing::Passed { stated: true };
+        let unchecked = Standing::Unchecked(Why::Tracks);
+        assert_eq!(of(single(false)), (passed, false, false));
+        assert_eq!(of(single(true)), (unchecked, true, false));
+        let by_hand = added_directly(vec![skyfall()], vec![file(PATH, false)]);
+        assert_eq!(of(by_hand), (unchecked, true, false));
+        let two = vec![file(PATH, false), file("Film/Other.mkv", false)];
+        let pack = fetched(&skyfall(), vec![skyfall()], two);
+        assert_eq!(of(pack), (unchecked, true, false));
+    }
+
     /// Ruling T: the one copy of a torrent DMM fetched is due and read again when a reading of the
     /// torrent does not decode and it has no other, also under a path another debrid service
     /// listed it at. An AVI is never read.
@@ -1633,6 +1682,45 @@ mod tests {
         ] {
             let read = as_read(path, named(release, None, None), None);
             assert_eq!(read.picture, Some(picture), "{path} in {release}");
+        }
+    }
+
+    /// Ruling 13 of the points plan: the mention of HDR of its folder or its release is found for a
+    /// file named with Dolby Vision alone, as the source is, in a pack too.
+    #[test]
+    fn dolby_vision_alone_takes_the_mention_of_hdr_of_a_farther_name() {
+        use Picture::{DolbyVisionOnly, DolbyVisionWithHdr10, Hdr10, Hdr10Plus, Hlg, Sdr};
+        let with = DolbyVisionWithHdr10;
+        for (path, release, picture) in [
+            ("Film.DV.mkv", Some(with), with),
+            ("Film.DV.mkv", Some(Hdr10), with),
+            ("Film.DV.mkv", Some(Hdr10Plus), with),
+            ("Film.DV.mkv", Some(Hlg), with),
+            ("Film.WEB-DL.DV.mkv", Some(Hdr10), with),
+            ("Film.WEB-DL.DV.HDR/Film.DV.mkv", None, with),
+            ("Film.HDR10+/Season 1/Film.DV.mkv", None, with),
+            ("Film.WEB-DL.DV/Film.mkv", Some(Hdr10), with),
+            ("Film.DV.mkv", Some(DolbyVisionOnly), DolbyVisionOnly),
+            ("Film.DV.mkv", Some(Sdr), DolbyVisionOnly),
+            ("Film.DV.mkv", None, DolbyVisionOnly),
+            // Any other picture of the nearest name stands.
+            ("Film.HDR.mkv", Some(with), Hdr10),
+        ] {
+            let read = as_read(path, named(WEB, None, release), None);
+            assert_eq!(read.picture, Some(picture), "{path} in {release:?}");
+        }
+
+        let show = in_english(show(7, "A Show", "2020"));
+        let files = [1, 2].map(|e| FileRecord {
+            quality: Some(named(WEB, None, Some(with))),
+            ..episode_file(&format!("Show.S01E0{e}.DV.mkv"), 1, 7, &[(1, e)])
+        });
+        let pack = fetched(&show, vec![show.clone()], files.into());
+        let records = [("a".to_string(), pack)];
+        let judged = Judged::of(&records, &Readings::new(), &Keeps::new(), &prefs());
+        for file in judged.as_judged("a", &records[0].1).read_files() {
+            let quality = file.quality.as_ref().unwrap();
+            assert_eq!(quality.picture, Some(with), "{}", file.path);
         }
     }
 

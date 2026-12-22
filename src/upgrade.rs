@@ -388,13 +388,18 @@ where
         let records = app.store.all_torrents().await;
         let cached = app.store.load_all_infos().await;
         let infos: Vec<&crate::rd_client::TorrentInfo> = cached.values().collect();
-        crate::tasks::backfill_owned_quality(
+        let backfilled = crate::tasks::backfill_owned_quality(
             &app.store,
             &app.config.acquisition.prefs,
             &records,
             &infos,
+            &|| move_waits(app),
         )
         .await;
+        if backfilled.stopped {
+            info!("upgrade: {MOVE_WAITS}; ending the pass here");
+            return;
+        }
     }
 
     // Within the start-up grace every swap would defer (no read history yet), so don't scrape

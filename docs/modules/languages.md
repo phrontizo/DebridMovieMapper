@@ -122,6 +122,7 @@ One without is judged by how it came:
 
 - It is `Due` when `files_to_read` names it (`a_file_is_judged_by_its_tracks_and_is_due_without_a_reading`).
 - The one copy of a torrent DMM fetched passed the check of its fetch, so it is `Passed { stated: true }`, or `Unchecked(Tracks)` when its quality is marked `unverified` (`a_file_the_job_does_not_read_is_judged_by_how_it_came`).
+  A reading with no tracks says nothing against that check, so such a copy counts the same (`a_fetched_copy_read_with_no_tracks_counts_as_its_fetch_left_it`).
 - Any other file is `Unjudged`.
 
 The scan places the files of a new torrent a little after it arrives, and an upgrade's swap comes before that.

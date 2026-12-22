@@ -1174,17 +1174,20 @@ impl NamedKinds {
 
     /// These names, and `farther` for what they leave out.
     ///
-    /// The nearest name that says anything of the picture gives it. Dolby Vision alone from a name
-    /// with no source is asked about by the nearest source there is, since the source is a fact
-    /// about the disc and not about one name: a BluRay or a Remux always carries an HDR10 picture
-    /// (rule 13 of the points design).
+    /// The nearest name that says anything of the picture gives it. Dolby Vision alone is "with an
+    /// HDR10 picture" when a farther name mentions HDR (ruling 13 of the points plan), or when the
+    /// nearest source any name gives is a BluRay or a Remux, which always carries one (rule 13 of
+    /// the points design): both are facts about the release and not about one name.
     pub fn or(self, farther: Self) -> Self {
         use crate::points::Source as Kind;
         let source = self.source.or(farther.source);
+        let on_a_disc = matches!(source, Some(Kind::BluRay | Kind::Remux));
+        let mentions_hdr = !matches!(
+            farther.picture,
+            None | Some(Picture::Sdr | Picture::DolbyVisionOnly)
+        );
         let picture = match self.picture.or(farther.picture) {
-            Some(Picture::DolbyVisionOnly)
-                if matches!(source, Some(Kind::BluRay | Kind::Remux)) =>
-            {
+            Some(Picture::DolbyVisionOnly) if on_a_disc || mentions_hdr => {
                 Some(Picture::DolbyVisionWithHdr10)
             }
             picture => picture,

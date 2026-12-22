@@ -37,6 +37,7 @@ A name says Dolby Vision with `dv` as a token, with `dovi` at the start of a wor
 `NamedKinds` reads the codec and the picture from several names: the file's own, then its folders', the nearest first, then the release's (rule 15).
 Each comes from the nearest name that states it.
 Dolby Vision alone in a name that gives no source is asked about by the nearest source any of the names gives, so a file named only `DV` in a BluRay release is `DolbyVisionWithHdr10` (`dolby_vision_alone_is_what_the_nearest_source_makes_it`).
+A mention of HDR in a farther name, HDR10+ and HLG included, makes it that too, so `Film.DV.mkv` in a WEB release named `DV HDR` is no `DolbyVisionOnly` (ruling 13 of the points plan, `dolby_vision_alone_takes_the_mention_of_hdr_of_a_farther_name`).
 A folder's bare `web` word is a title there, and no source.
 `NamedKinds` also says whether any of the names says HDR10+, which decides what a file that reads as HDR10 is (`languages.md`).
 

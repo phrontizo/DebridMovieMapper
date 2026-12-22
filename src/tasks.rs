@@ -2377,6 +2377,15 @@ fn largest_file_quality(
     Some(mirror_quality(info, file, prefs))
 }
 
+/// What a pass of [`backfill_owned_quality`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Backfilled {
+    /// How many qualities it wrote.
+    pub(crate) written: usize,
+    /// Whether it ended before its last torrent because `stop` said so.
+    pub(crate) stopped: bool,
+}
+
 /// Give each copy of a `Verified` torrent that counts and whose listing is in `infos` the quality
 /// its file names show, where it has none or, for a torrent added directly, where it leaves an
 /// axis untagged that the names now tag (ruling 24). A record whose files are read is read one
@@ -2412,14 +2421,17 @@ fn largest_file_quality(
 /// set keep theirs.
 ///
 /// Run by the scan loop's account-mirror pass (so the dedup pass right after it sees the result)
-/// and at the start of every upgrade tick (from the persisted listings). Returns how many
-/// qualities it wrote.
+/// and at the start of every upgrade tick (from the persisted listings). It asks `stop` before each
+/// torrent, since the first pass after a build that reads more from the names writes nearly every
+/// record: both callers pass whether a switch to another debrid account waits for the run gate. A
+/// caller must rank no copy after a pass that stopped, as some have not had their quality yet.
 pub(crate) async fn backfill_owned_quality(
     store: &Store,
     prefs: &crate::config::QualityPrefs,
     records: &[(String, TorrentRecord)],
     infos: &[&crate::rd_client::TorrentInfo],
-) -> usize {
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Backfilled {
     // The first listing of each hash, as a torrent listed twice is one torrent.
     let mut listed: HashMap<String, &crate::rd_client::TorrentInfo> = HashMap::new();
     for info in infos {
@@ -2428,7 +2440,12 @@ pub(crate) async fn backfill_owned_quality(
             .or_insert(*info);
     }
     let mut filled = 0usize;
+    let mut stopped = false;
     for (hash, rec) in records {
+        if stop() {
+            stopped = true;
+            break;
+        }
         if rec.status != OwnedStatus::Verified || !rec.counts() {
             continue;
         }
@@ -2489,7 +2506,10 @@ pub(crate) async fn backfill_owned_quality(
             filled
         );
     }
-    filled
+    Backfilled {
+        written: filled,
+        stopped,
+    }
 }
 
 /// Whether [`backfill_owned_quality`] reads a copy whose quality is `stored` at all: one with
@@ -2793,9 +2813,10 @@ async fn fill_held_imdb_id(store: &Store, kind: MediaKind, tmdb_id: u64, imdb: S
 /// [`MIRROR_REMOVAL_LAG_SECS`] before it ([`removed_since`]): that listing may predate the delete,
 /// or lag it.
 ///
-/// It asks `stop` before each TMDB lookup. The scan tick passes whether a switch to another debrid
-/// account waits for the run gate, since the first pass over an account that holds hundreds of
-/// titles asks TMDB once for each, at least 100 ms apart. When `stop` says so, the pass records
+/// It asks `stop` before each torrent of the quality backfill and before each TMDB lookup. The scan
+/// tick passes whether a switch to another debrid account waits for the run gate, since the first
+/// pass over an account that holds hundreds of titles asks TMDB once for each, at least 100 ms
+/// apart. When `stop` says so, the pass records
 /// nothing more and says it stopped ([`MirrorPass::stopped`]); what it recorded stays, and the next
 /// pass records the rest.
 ///
@@ -2823,7 +2844,6 @@ pub(crate) async fn record_mirror_owned(
     listing_at: u64,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> MirrorPass {
-    let mut stopped = false;
     let mut new_titles = Vec::new();
     let mut placed_by_old_numbers = Vec::new();
     let now = crate::now_unix_secs();
@@ -2994,9 +3014,13 @@ pub(crate) async fn record_mirror_owned(
     // pass that follows this one in the scan tick ranks them by what they really are.
     let infos: Vec<&crate::rd_client::TorrentInfo> =
         current_data.iter().map(|shown| &shown.info).collect();
-    backfill_owned_quality(store, prefs, &records, &infos).await;
+    let backfilled = backfill_owned_quality(store, prefs, &records, &infos, stop).await;
+    let mut stopped = backfilled.stopped;
     let (mut recorded, mut recorded_shown_only, mut counting) = (0usize, 0usize, 0usize);
     'torrents: for shown in current_data {
+        if stopped {
+            break;
+        }
         let info = &shown.info;
         let hash = info.hash.to_ascii_lowercase();
         if hash.is_empty() {
@@ -7092,6 +7116,13 @@ mod tests {
                 None,
                 Some(DolbyVisionWithHdr10),
             ),
+            // Ruling 13 of the points plan: the torrent's mention of HDR.
+            (
+                "Show S01 WEB-DL 2160p DV HDR",
+                "Show.S01E01.DV.mkv",
+                None,
+                Some(DolbyVisionWithHdr10),
+            ),
             ("Film 2020 2160p", "Film.mkv", None, None),
         ] {
             let info = listing_with("h", torrent, &[(path, 2_000_000_000)]);
@@ -7155,8 +7186,9 @@ mod tests {
         };
         for written in [3, 0] {
             let records = store.all_torrents().await;
-            let n = backfill_owned_quality(&store, &prefs, &records, &infos).await;
-            assert_eq!(n, written);
+            let pass = backfill_owned_quality(&store, &prefs, &records, &infos, &|| false).await;
+            let stopped = false;
+            assert_eq!(pass, Backfilled { written, stopped });
             for (hash, quality) in [
                 ("added", &filled),
                 ("fetched", &filled),
@@ -7172,6 +7204,50 @@ mod tests {
                 assert_eq!(held, Some(quality), "{hash}");
             }
         }
+    }
+
+    /// Once a switch to another account waits, the backfill ends before its next torrent, and the
+    /// mirror pass that ran it records nothing and says it stopped, so the tick ends before dedup
+    /// ranks copies that have not had their quality. The next pass gives the rest theirs.
+    #[tokio::test]
+    async fn the_backfill_stops_before_its_next_torrent_once_a_switch_waits() {
+        let store = mirror_test_store();
+        let prefs = crate::config::AcquisitionConfig::default().prefs;
+        let name = "Film.2019.1080p.BluRay.x265.mkv";
+        let mut current = Vec::new();
+        for (hash, tmdb_id) in [("aaa", 1), ("bbb", 2), ("ccc", 3)] {
+            let record = film_added_directly(tmdb_id, name, Some(qs(1080, 6_000, 1)));
+            store
+                .put_torrent(hash.into(), record.clone())
+                .await
+                .unwrap();
+            let info = listing_with(hash, "Film", &[(name, 2_000_000_000)]);
+            current.push(shown_as_recorded(info, &record));
+        }
+        let new = film_added_directly(4, name, None);
+        let info = listing_with("new", "Film", &[(name, 2_000_000_000)]);
+        current.push(shown_as_recorded(info, &new));
+        let tmdb = TmdbClient::offline().await;
+        let numberings = store.numberings();
+        let pass = async |stop: &(dyn Fn() -> bool + Sync)| {
+            let now = crate::now_unix_secs();
+            let pass =
+                super::record_mirror_owned(&store, &tmdb, &prefs, &current, &numberings, now, stop);
+            let stopped = pass.await.stopped;
+            let mut filled = Vec::new();
+            for hash in ["aaa", "bbb", "ccc"] {
+                let quality = file_quality(&store, hash, name).await.unwrap();
+                filled.push(quality.codec.is_some());
+            }
+            let recorded = store.get_torrent("new".into()).await.is_some();
+            (stopped, filled, recorded)
+        };
+
+        // It waits once the backfill has asked for its first torrent.
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let waits = || asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0;
+        assert_eq!(pass(&waits).await, (true, vec![true, false, false], false));
+        assert_eq!(pass(&|| false).await, (false, vec![true, true, true], true));
     }
 
     /// A settled film `tmdb_id` added directly, whose one file `path` is the film's copy and holds
@@ -7247,7 +7323,9 @@ mod tests {
         let records = store.all_torrents().await;
         let infos: Vec<&crate::rd_client::TorrentInfo> = infos.iter().collect();
         assert_eq!(
-            backfill_owned_quality(&store, &prefs, &records, &infos).await,
+            backfill_owned_quality(&store, &prefs, &records, &infos, &|| false)
+                .await
+                .written,
             3,
             "two healed, and the engine record given its codec"
         );
@@ -7330,8 +7408,8 @@ mod tests {
         let prefs = crate::config::AcquisitionConfig::default().prefs;
         let records = store.all_torrents().await;
         let infos: Vec<&crate::rd_client::TorrentInfo> = infos.iter().collect();
-        let n = backfill_owned_quality(&store, &prefs, &records, &infos).await;
-        assert_eq!(n, 2);
+        let pass = backfill_owned_quality(&store, &prefs, &records, &infos, &|| false).await;
+        assert_eq!(pass.written, 2);
         let q = |h: &str| {
             let store = store.clone();
             let h = h.to_string();
@@ -7748,7 +7826,8 @@ mod tests {
         );
         let records = store.all_torrents().await;
 
-        backfill_owned_quality(&store, &prefs, &records, &[&pack_info, &doc_info]).await;
+        let infos = [&pack_info, &doc_info];
+        backfill_owned_quality(&store, &prefs, &records, &infos, &|| false).await;
 
         let own = |info: &crate::rd_client::TorrentInfo, i: usize| {
             Some(mirror_quality(info, &info.files[i], &prefs))
