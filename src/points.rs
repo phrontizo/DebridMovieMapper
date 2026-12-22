@@ -600,6 +600,12 @@ pub fn is_above(q: &QualitySummary, highest: u16) -> bool {
     of_it.zip(limit).is_some_and(|(of_it, limit)| of_it < limit)
 }
 
+/// Whether a copy of quality `q` is of a ruled-out kind and does not wait to be read, so that any
+/// release [`improvement`] lets through takes its place, whatever the points (rules 19 and 22).
+pub fn is_ruled_out(q: &QualitySummary, prefs: &QualityPrefs) -> bool {
+    !q.kinds_due && prefs.points.ruled_out(&q.kinds()).is_some()
+}
+
 /// Whether the resolution or the source of `q` is not known. Such a copy counts as the lowest in
 /// the other rows (rule 7), and any known release of at least its points replaces it
 /// ([`improvement`]). A copy above `ceiling` (`MAX_RESOLUTION`) never counts as unknown: its
@@ -656,15 +662,14 @@ pub fn improvement(
     if current.kinds_due {
         return Improvement::None;
     }
-    let gains = points.total(&cand) - points.total(&cur);
     let worth_it = if points.ruled_out(&cur).is_some() {
         true
     } else if !cand.known() {
         false
     } else if !cur.known() || current.unverified {
-        gains >= 0
+        points.total(&cand) >= points.total(&cur)
     } else {
-        gains >= i64::from(points.step)
+        gains_the_step(current, candidate, prefs)
     };
     if worth_it {
         Improvement::Upgrade
@@ -714,6 +719,18 @@ pub fn bar<T: Clone>(
         };
         (bar, carried)
     })
+}
+
+/// Whether `candidate` has at least the step more points than `current` (rule 18), whatever else
+/// speaks for or against it ([`improvement`]).
+pub fn gains_the_step(
+    current: &QualitySummary,
+    candidate: &QualitySummary,
+    prefs: &QualityPrefs,
+) -> bool {
+    let points = &prefs.points;
+    let gains = points.total(&candidate.kinds()) - points.total(&current.kinds());
+    gains >= i64::from(points.step)
 }
 
 /// Which of `copies`, those of one film, set no bar for a release (ruling 43 of the points plan):
@@ -801,9 +818,9 @@ pub fn may_gather(pack: &QualitySummary, owned: &QualitySummary, prefs: &Quality
 /// Whether a pack that serves an episode at `served` may give it up for `single` (rule 23): only
 /// for an `Upgrade`, so for the whole step, where gathering the episode again needs a loss of less
 /// than it. One pack and one single therefore never trade an episode in turn. That promise is for
-/// the pair: a third copy can lead back to the first in steps that are each allowed, and a single
-/// that stays beside the pack with more points gets its slot back at the next repoint. Neither
-/// repeats, since consolidation leaves a season that a pack holds alone.
+/// the pair: a third copy can lead back to the first in steps that are each allowed. It does not
+/// repeat, since consolidation leaves a season that a pack holds alone. A single that stays beside
+/// the pack with more points keeps its slot (`upgrade::left_to_better_copies`).
 pub fn may_split(single: &QualitySummary, served: &QualitySummary, prefs: &QualityPrefs) -> bool {
     improvement(served, single, prefs) == Improvement::Upgrade
 }
@@ -1764,6 +1781,22 @@ mod tests {
             improvement(&above, &dolby_vision, &prefs),
             Improvement::None
         );
+    }
+
+    /// Rules 19 and 22: a copy ruled out by its name is taken for one only once its file was read.
+    /// Until then it neither asks for a visit nor counts as a stopgap.
+    #[test]
+    fn a_copy_not_read_yet_is_not_ruled_out_yet() {
+        let mut prefs = with(Points::default());
+        prefs.points.bluray.never = true;
+        let read = at_1080p(Source::BluRay, Codec::H264);
+        assert!(is_ruled_out(&read, &prefs));
+        let due = QualitySummary {
+            kinds_due: true,
+            ..read
+        };
+        assert!(!is_ruled_out(&due, &prefs));
+        assert!(!is_ruled_out(&at_1080p(Source::Web, Codec::H264), &prefs));
     }
 
     /// Rule 15 and ruling 12: the size of the image counts like a name's resolution, the check

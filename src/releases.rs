@@ -27,9 +27,9 @@ pub(crate) struct Line {
     /// Whether the search result shows a release of several films
     /// (`release::search_result_shows_a_set`).
     pub shows_a_set: bool,
-    /// Whether the resolution cap is the only hard filter that drops it
-    /// (`release::dropped_for_the_cap_alone`).
-    pub cap_alone: bool,
+    /// Whether only what an admin set drops it, the resolution cap or a ruled-out kind
+    /// (`release::dropped_by_settings_alone`).
+    pub settings_alone: bool,
 }
 
 /// The most releases a pick may name as passed over (decision 14 of the releases plan): a search
@@ -68,9 +68,13 @@ pub(crate) enum Mark {
 pub(crate) enum Pick {
     /// As any release the list ranks.
     Plain,
-    /// Above the resolution cap, which alone drops it: the copy is a stopgap the upgrade engine
+    /// Above the resolution cap, whatever its kinds: the copy is a stopgap the upgrade engine
     /// replaces once a release within the cap turns up (rules 17 and 20 of the numbering design).
     OverTheCap,
+    /// Of this kind, which an admin ruled out: the upgrade engine replaces the copy once a release
+    /// of no such kind turns up (rules 12 and 32 of the points design). Nothing of it is stored with
+    /// the pick, since whether the kind is ruled out is asked when it matters.
+    RuledOut(AKind),
 }
 
 /// Why a line cannot be picked.
@@ -274,16 +278,16 @@ pub(crate) fn dmms_choice(
 }
 
 /// Whether `line`, with its `marks`, can be picked, and how: not when a hard filter other than the
-/// resolution cap dropped it, it holds several seasons, a correction moved it away, or it is turned
-/// away. A line the cap alone drops is picked [`Pick::OverTheCap`] (rule 17 of the numbering
-/// design). A release that failed one of DMM's checks can be (rule 8).
+/// resolution cap and a ruled-out kind dropped it, it holds several seasons, a correction moved it
+/// away, or it is turned away. A line above the cap is picked [`Pick::OverTheCap`] (rule 17 of the
+/// numbering design), and one of a ruled-out kind [`Pick::RuledOut`] (rule 32 of the points design).
+/// A release that failed one of DMM's checks can be (rule 8).
 pub(crate) fn pickable(line: &Line, marks: &[Mark]) -> Result<Pick, Unpickable> {
-    let pick = if line.parts.is_ok() {
-        Pick::Plain
-    } else if line.cap_alone {
-        Pick::OverTheCap
-    } else {
-        return Err(Unpickable::Filtered);
+    let pick = match line.parts {
+        Ok(_) => Pick::Plain,
+        Err(HardFilter::AboveMaxResolution(_)) if line.settings_alone => Pick::OverTheCap,
+        Err(HardFilter::RuledOut(kind)) if line.settings_alone => Pick::RuledOut(kind),
+        Err(_) => return Err(Unpickable::Filtered),
     };
     if matches!(line.holds, Holds::Seasons(..)) {
         return Err(Unpickable::SeveralSeasons);
@@ -301,7 +305,7 @@ pub(crate) fn pickable(line: &Line, marks: &[Mark]) -> Result<Pick, Unpickable> 
 }
 
 /// The releases a pick of `hash` passes over (rule 10), lowercased, best first: the hashes ranked
-/// above it in `list`, or, for a release `list.ranked` does not hold (one above the cap), every
+/// above it in `list`, or, for a release `list.ranked` does not hold (one picked anyway), every
 /// hash it ranks (rule 20 of the numbering design), cut to the [`MOST_PASSED_OVER`] the pick form
 /// takes.
 pub(crate) fn passed_over(list: &ReleaseList, hash: &str) -> Vec<String> {
@@ -336,7 +340,7 @@ fn line(
             None => Ok(prefs.points.parts(&info.kinds())),
         },
         shows_a_set: release::search_result_shows_a_set(c),
-        cap_alone: release::dropped_for_the_cap_alone(&info, prefs),
+        settings_alone: release::dropped_by_settings_alone(&info, prefs),
         info,
     }
 }
@@ -790,7 +794,7 @@ mod tests {
         const UHD: &str = "Film.2021.2160p.BluRay.x265\n👤 50 💾 30 GB\nRD+";
         let uhd = line_of("hhhh", UHD, &film);
         assert_eq!(uhd.parts, Err(HardFilter::AboveMaxResolution(2160)));
-        assert!(uhd.cap_alone);
+        assert!(uhd.settings_alone);
         assert_eq!(check(&uhd, &film), Ok(Pick::OverTheCap));
         assert_eq!(
             check(&line_of("hhhh", PLAIN, &film), &film),
@@ -798,7 +802,7 @@ mod tests {
         );
 
         let cam = line_of("zzzz", "Film.2021.2160p.HDCAM.x264\n👤 20", &film);
-        assert!(!cam.cap_alone);
+        assert!(!cam.settings_alone);
         assert_eq!(check(&cam, &film), Err(Unpickable::Filtered));
         let dead = line_of("yyyy", "Film.2021.2160p.BluRay.x265\n👤 0 💾 30 GB", &film);
         assert_eq!(
@@ -806,10 +810,10 @@ mod tests {
             Err(HardFilter::AboveMaxResolution(2160)),
             "the cap is the first filter it fails"
         );
-        assert!(!dead.cap_alone);
+        assert!(!dead.settings_alone);
         assert_eq!(check(&dead, &film), Err(Unpickable::Filtered));
         let many = line_of("many", "Show.S01-S04.2160p.BluRay.x265\n👤 20", &ep);
-        assert!(many.cap_alone);
+        assert!(many.settings_alone);
         assert_eq!(check(&many, &ep), Err(Unpickable::SeveralSeasons));
         assert_eq!(
             check(&line_of("eeee", UHD, &film), &film),
@@ -824,6 +828,47 @@ mod tests {
             check(&line_of("dddd", UHD, &film), &film),
             Ok(Pick::OverTheCap)
         );
+    }
+
+    /// Rule 32 of the points design: a release of a ruled-out kind can be picked anyway, as one above
+    /// the cap can, and the answer says the kind. One that is both goes over the cap. A camera
+    /// recording and a release neither ready nor shared cannot, whatever their kinds, and with
+    /// "Never" taken off the release is picked as any other. It passes over every ranked release.
+    #[test]
+    fn a_ruled_out_release_can_be_picked_anyway() {
+        let held = held();
+        let facts = held.facts();
+        let film = film();
+        let mut ruled = prefs();
+        ruled.points.hevc.never = true;
+        let line_under = |prefs: &QualityPrefs, desc: &str| {
+            line(&cand("hhhh", desc), prefs, None, None, &Readings::new())
+        };
+        let check = |line: &Line| pickable(line, &marks(line, &film, &facts, false));
+        let kind = AKind::Codec(crate::points::Codec::Hevc);
+        let hevc = line_under(&ruled, PLAIN);
+        assert_eq!(hevc.parts, Err(HardFilter::RuledOut(kind)));
+        assert_eq!(check(&hevc), Ok(Pick::RuledOut(kind)));
+        assert_eq!(check(&line_under(&prefs(), PLAIN)), Ok(Pick::Plain));
+        for (desc, answer) in [
+            (
+                "Film.2021.2160p.BluRay.x265\n👤 50 💾 30 GB\nRD+",
+                Ok(Pick::OverTheCap),
+            ),
+            (
+                "Film.2021.1080p.HDCAM.x265\n👤 20",
+                Err(Unpickable::Filtered),
+            ),
+            (
+                "Film.2021.1080p.BluRay.x265\n👤 0",
+                Err(Unpickable::Filtered),
+            ),
+        ] {
+            assert_eq!(check(&line_under(&ruled, desc)), answer, "{desc}");
+        }
+        let mut list = list_of(vec![line_of("aaaa", PLAIN, &film)]);
+        list.filtered = vec![hevc];
+        assert_eq!(passed_over(&list, "hhhh"), vec!["aaaa"]);
     }
 
     /// A pick above the cap passes over every release the list ranks, best first: each is within

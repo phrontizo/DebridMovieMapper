@@ -865,16 +865,15 @@ fn not_ready_no_seeders(r: &ReleaseInfo) -> bool {
     !r.cached && r.seeders == Some(0)
 }
 
-/// Whether the resolution cap is the only hard filter that drops `r` under `prefs`: it is no
-/// camera recording, is of no ruled-out kind, and is ready or shared. Such a release is the one an
-/// admin may pick anyway (rule 17 of the numbering design). A release above 2160p, the highest cap,
-/// is dropped by the cap alone under every cap.
-pub(crate) fn dropped_for_the_cap_alone(r: &ReleaseInfo, prefs: &QualityPrefs) -> bool {
+/// Whether only what an admin set drops `r` under `prefs`, the resolution cap, "Never" for one of
+/// its kinds, or both: it is no camera recording, and is ready or shared. Such a release is the one
+/// an admin may pick anyway (rule 17 of the numbering design, rule 32 of the points design). A
+/// release above 2160p, the highest cap, is dropped by the cap under every cap.
+pub(crate) fn dropped_by_settings_alone(r: &ReleaseInfo, prefs: &QualityPrefs) -> bool {
     matches!(
         hard_filter(r, prefs),
-        Some(HardFilter::AboveMaxResolution(_))
-    ) && prefs.points.ruled_out(&r.kinds()).is_none()
-        && !not_ready_no_seeders(r)
+        Some(HardFilter::AboveMaxResolution(_) | HardFilter::RuledOut(_))
+    ) && !not_ready_no_seeders(r)
 }
 
 /// What decides between two releases of equal points and an equally known source (rule 11 of the
@@ -4139,15 +4138,19 @@ mod tests {
         for r in [&cam, &uhd, &dead] {
             assert_eq!(score(r, &p), None);
         }
-        // Of several, the first; the cap is alone only where no other would drop it.
+        // Of several, the first; a release is dropped by the settings alone only where neither of
+        // the others would drop it (rule 32).
         let mut p = p;
-        assert!(dropped_for_the_cap_alone(&uhd, &p));
+        assert!(dropped_by_settings_alone(&uhd, &p));
         p.points.p2160.never = true;
         assert_eq!(hard_filter(&uhd, &p), above);
-        assert!(!dropped_for_the_cap_alone(&uhd, &p));
+        assert!(dropped_by_settings_alone(&uhd, &p));
         p.points.p1080.never = true;
         let kind = AKind::Resolution(Resolution::P1080);
         assert_eq!(hard_filter(&dead, &p), Some(HardFilter::RuledOut(kind)));
+        for r in [&cam, &dead] {
+            assert!(!dropped_by_settings_alone(r, &p));
+        }
     }
 
     #[test]

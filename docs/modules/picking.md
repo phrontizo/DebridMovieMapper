@@ -11,6 +11,7 @@ It holds the `PickScope`, the release's hash in lower case, what the release hol
 `fetch_retakes` is `#[serde(default)]`, so a request stored before it existed reads with none (`a_request_stored_without_a_count_reads_with_none`).
 `check_put_off_at`, also `#[serde(default)]`, is when the request was first put off (below).
 `over_the_cap`, also `#[serde(default)]`, says the admin picked the release above the resolution cap ("Pick anyway", rule 19 of the numbering design, `docs/superpowers/specs/2026-12-16-episode-numbering-design.md`); a request stored before it existed is a plain pick (`a_stored_pick_without_the_field_is_plain`).
+A pick of a release of a ruled-out kind is stored as a plain pick, since whether a kind is ruled out is asked each time it matters.
 A `PickScope` is the title (`torrents::TitleRef`) and, for a show, the episode searched.
 `key` gives its key in `pick_requests`: `m|<id>` for a film, and `s|<id>|<season>|<episode>` for an episode.
 There is one request per key.
@@ -26,7 +27,7 @@ There is one request per key.
 ## A slot's mark
 
 A `SlotPick` is the mark of a pick on one slot it filled (rule 16): the picked release's hash, the releases passed over for that slot, the admin's id, the time, and `over_the_cap` (`#[serde(default)]`), copied from the request.
-A copy whose live mark has `over_the_cap` is a stopgap, which the upgrade engine replaces with a release within the cap (`upgrade.md`); dedup and the repoint keep it in its slot as any pick (rule 21 of the numbering design, `dedup_keeps_a_stopgap_in_its_slot`, `the_repoint_keeps_a_stopgap_in_its_slot`).
+A copy whose live mark has `over_the_cap`, or whose file is of a kind that is ruled out now, is a stopgap, which the upgrade engine replaces with a release within the cap that is of no such kind (`upgrade.md`); dedup and the repoint keep it in its slot as any pick (rule 21 of the numbering design, `dedup_keeps_a_stopgap_in_its_slot`, `the_repoint_keeps_a_stopgap_in_its_slot`).
 `slot_picks` keeps it under the slot's key.
 It is live while the slot's `selection` row names its hash, and the store removes it with any write that puts another hash in the slot or removes the slot, so a pick ends when it is replaced or its copy goes (rule 20).
 
@@ -69,9 +70,10 @@ A read of the lists or the records that fails leaves the request waiting, so an 
 Then the request is searched for again (decision 5), through the scraper's own limiter and outside `FETCH_BUDGET_PER_RUN`.
 The search is built from a copy the library holds of the title, else from TMDB as a fetch builds it, for the episode searched.
 A title TMDB gives no IMDB id cannot be searched, and fails with `NoImdbId` (`a_pick_of_a_title_with_no_imdb_id_says_its_details_are_incomplete`).
-A release the search no longer ranks, or now drops with a hard filter, fails with `NotOffered` (`a_release_the_search_no_longer_offers_fails_the_pick`, `a_plain_pick_never_takes_a_filtered_release`).
-A request made above the cap takes its release from the search's dropped lines too, while the cap alone drops it (`Line::cap_alone`, `the_job_takes_a_release_the_cap_alone_drops`); one dropped for anything else as well fails with `NotOffered` (`the_job_refuses_one_now_dropped_for_something_else`).
-If the search ranks the release now, the request is taken as a plain pick: `Store::take_pick_as_plain` clears its `over_the_cap`, so its marks are no stopgap's, and the job logs it (`a_pick_above_the_cap_the_cap_no_longer_drops_is_taken_as_a_plain_pick`).
+A release the search no longer has, or drops with a hard filter other than a ruled-out kind, fails with `NotOffered` (`a_release_the_search_no_longer_offers_fails_the_pick`, `a_plain_pick_never_takes_a_filtered_release`).
+A kind an admin ruled out drops no pick, whether it was ruled out before the pick or since (`the_job_takes_a_picked_release_of_a_ruled_out_kind`), nor does one the file turns out to be of (planning decision 3 of the points plan, `a_pick_whose_file_turns_out_ruled_out_goes_through`).
+A request made above the cap takes its release while the cap drops it too, alone or with a ruled-out kind (`Line::settings_alone`, `the_job_takes_a_release_the_cap_alone_drops`); one dropped for anything else as well fails with `NotOffered` (`the_job_refuses_one_now_dropped_for_something_else`).
+If the cap no longer drops the release, the request is taken as a plain pick: `Store::take_pick_as_plain` clears its `over_the_cap`, so its marks are no stopgap's, and the job logs it (`a_pick_above_the_cap_the_cap_no_longer_drops_is_taken_as_a_plain_pick`).
 So does one whose search says it holds several seasons (`SeveralSeasons`, `a_release_the_search_says_holds_several_seasons_fails_the_pick`), one turned away for what was searched (`TurnedAway`, `a_pick_turned_away_for_its_title_fails_with_nothing_added`), and one a correction moved away from it (`CorrectedAway`, `a_pick_corrected_away_from_its_title_fails_with_nothing_added`).
 Then the title's blacklist entry for the hash, if any, is removed; another title's entry stays (rule 8, `a_pick_of_a_release_that_failed_a_check_clears_its_entry`).
 

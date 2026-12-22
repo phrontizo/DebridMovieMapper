@@ -107,6 +107,8 @@ pub(crate) struct DecidedTables {
     /// When a language setting last changed ([`Store::languages_changed_at`]). A change of the
     /// points is none of a language.
     pub languages_changed_at: Option<u64>,
+    /// When the points last changed ([`Store::points_changed_at`]).
+    pub points_changed_at: Option<u64>,
 }
 
 impl DecidedTables {
@@ -171,6 +173,7 @@ impl DecidedTables {
             judged,
             settling: changes.settling(now),
             languages_changed_at: changes.languages,
+            points_changed_at: changes.points,
         })
     }
 

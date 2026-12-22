@@ -111,7 +111,8 @@ The first line that applies decides:
 
 An `Upgrade` always has a greater rank than the copy it replaces, since the upgrade engine adopts only a release that passes its check (`every_improvement_ranks_higher`).
 No such swap is therefore undone by another one, by dedup or by a repoint.
-A pack that gathers a season is no `Upgrade`, and a repoint can move an episode of it back (see Packs below).
+A pack that gathers a season is no `Upgrade` (see Packs below).
+`gains_the_step` asks for the step alone, and `is_ruled_out` says that a copy which was read is of a ruled-out kind, which is how the upgrade engine finds the copies any allowed release replaces (`upgrade.md`).
 Each better source replaces a copy of the same codec with the starting points, and HEVC alone replaces nothing (`each_better_source_replaces_a_copy_of_the_same_codec`, `hevc_alone_replaces_nothing`).
 
 `is_unknown_quality` says that the resolution or the source of a copy within the highest resolution is not known.
@@ -131,7 +132,8 @@ The pack's resolution and source must be known, both files must have been read, 
 `may_split` asks whether a pack may give an episode up for a single, which it may only for an `Upgrade`.
 Gathering allows less than the step and splitting asks for all of it, so no episode goes round between one pack and one single (`no_episode_goes_round_between_a_pack_and_a_single`).
 That holds for the pair alone.
-When the single's torrent stays after the gathering, because it holds another title or a file DMM could not place, the next repoint moves the slot back to it if it has more points than the pack, so the episode changes its file twice.
+When the single's torrent stays after the gathering, because it holds another title or a file DMM could not place, and it ranks above the pack, consolidation leaves the episode's slot on it (`upgrade::left_to_better_copies`, ruling 38 of the points plan).
 With three copies, each step can be allowed though the last one ends where the first began.
-What stops both is that consolidation leaves a season alone once a pack holds it, until a new episode airs, so nothing repeats from day to day and no copy is lost.
+Consolidation leaves a season alone once a pack holds it, until a new episode airs, so this does not repeat from day to day and no copy is lost.
+A pack replaces a pack whole when every episode gains the step at its own file or is of a ruled-out kind there (rule 24, `upgrade::a_better_pack`, which asks `improvement`, `is_ruled_out` and `gains_the_step`).
 `keeps_the_source` compares the points of the two sources alone, for a file that is unchecked only for its languages (`upgrade.md`).

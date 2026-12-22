@@ -635,9 +635,10 @@ struct Drawn<'a> {
 impl Drawn<'_> {
     /// The line (rules 3 to 8): its name, what it is, whether it is ready and its points, its
     /// marks, how it scored, and its buttons. A line a hard filter dropped is greyed and names the
-    /// filter, with its marks and no points; it has no button unless the resolution cap alone drops
-    /// it, when it offers "Pick anyway" and "Never fetch this" (rule 17 of the episode numbering
-    /// design). `choice` says whether it is DMM's choice.
+    /// filter, with its marks and no points; it has no button unless only the resolution cap or a
+    /// ruled-out kind drops it, when it offers "Pick anyway" and "Never fetch this" (rule 17 of the
+    /// episode numbering design, rule 32 of the points design). `choice` says whether it is DMM's
+    /// choice.
     fn markup(&self, choice: bool) -> Markup {
         let id = self.name_id.as_str();
         let line = self.line;
@@ -669,7 +670,7 @@ impl Drawn<'_> {
                     Err(filter) => {
                         p.filter { (filter_words(*filter, self.limit)) }
                         (marks_drawn)
-                        @if line.cap_alone {
+                        @if line.settings_alone {
                             @if pickable == Err(Unpickable::SeveralSeasons) {
                                 p.hint { (SEVERAL_SEASONS) }
                             }
@@ -704,7 +705,7 @@ impl Drawn<'_> {
     }
 
     /// The buttons of a line that can be `pickable`: its pick, "Pick this release", or for a
-    /// release above the cap "Pick anyway" with the sentence that says DMM replaces it, when the
+    /// release the settings drop "Pick anyway" with the sentence that says DMM replaces it, when the
     /// title may be picked for; then "Allow again" for a release turned away, or "Never fetch
     /// this" for one a correction did not move away.
     fn actions(&self, pickable: Result<Pick, Unpickable>) -> Markup {
@@ -730,9 +731,12 @@ impl Drawn<'_> {
                                 input type="hidden" name="over" value="1";
                                 button type="submit" aria-describedby=(id) { "Pick anyway" }
                             },
+                            Pick::RuledOut(_) => {
+                                button type="submit" aria-describedby=(id) { "Pick anyway" }
+                            },
                         }
                     }
-                    @if pick == Pick::OverTheCap {
+                    @if pick != Pick::Plain {
                         span.hint { (REPLACED_LATER) }
                     }
                 }

@@ -7582,6 +7582,29 @@ mod tests {
             reads_as_a_page_should(&body);
         }
 
+        /// Rule 32 of the points design: a line of a ruled-out kind names the kind and offers "Pick
+        /// anyway" too. Its form posts no `over`, since the pick is not made above the limit.
+        #[tokio::test]
+        async fn a_line_of_a_ruled_out_kind_offers_pick_anyway() {
+            let results = vec![result(
+                83,
+                "Alpha.2010.1080p.WEB.x265",
+                "👤 50 💾 9 GB\nRD+",
+            )];
+            let (r, _, _, token) = setup(results).await;
+            let mut config = (*r.app.config.get()).clone();
+            config.acquisition.prefs.points.hevc.never = true;
+            r.app.config.set(config);
+            listed(&r.store, &r.sam, FILM, EntryOrigin::Ui, 10).await;
+            let body = page_as(&r, &token, "/ui/title/m/1?releases=1").await;
+            let line = release_lines(&body)[0];
+            assert!(line.starts_with(" filtered\">"), "{line}");
+            assert!(line.contains("Never fetched: "), "{line}");
+            assert_eq!(buttons_of(line), vec!["Pick anyway", "Never fetch this"]);
+            assert!(!line.contains(r#"name="over""#), "{line}");
+            reads_as_a_page_should(&body);
+        }
+
         /// Rule 17: a camera recording above the cap, and a release above it that is not ready and
         /// that no one shares, are dropped for more than the cap, and offer nothing to press.
         #[tokio::test]

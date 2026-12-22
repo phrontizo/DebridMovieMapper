@@ -74,7 +74,7 @@ It still gives an episode that several copies hold its missing slot meanwhile.
 Where the languages, a pick and a turned-away copy decide nothing, the points do, once both files were read for their picture (rules 19 and 20 of the points design).
 Until then the slot stays, and so it does between two copies of equal rank.
 An `Upgrade` always ranks above the copy it replaced, so the repoint never moves its slot back (`points.md`).
-It can move back an episode that consolidation gathered into a pack: the pack may rank lower by less than the step, and where the episode's old torrent stays, its copy takes the slot again at the next scan.
+A pack that gathers a season may rank lower than a single by less than the step, and there consolidation leaves the slot of an episode whose better copy stays in the account, so the repoint has nothing to move back (ruling 38 of the points plan, `upgrade.md`).
 Two exceptions keep the repoint from undoing the upgrade engine: a slot serving a checked copy moves onto an unchecked one only when the unchecked one's resolution has more points or the checked one alone is of a ruled-out kind, and with `ALLOW_RESOLUTION_DOWNGRADE` on no slot moves onto a copy above `MAX_RESOLUTION`.
 Every repoint raises the slot's per-file rank, or moves it off a copy turned away for it, off the wrong sound or onto a kept file, and none goes back, so it converges.
 A slot served by a turned-away copy moves onto an unchecked copy at any resolution; the ceiling rule still holds for it.

@@ -96,6 +96,6 @@ A pack of one of them alone is `Unknown`, and `part_of` gives the TMDB season it
 A pack of a season TMDB lists no episode of is `Unknown` with no `part_of`, whatever season TMDB has under that number (`a_season_tmdb_does_not_list_holds_nothing_known`).
 `ReleaseInfo::name` is the release's name as the release list shows it: the first line of the description, which is Torrentio's name of the release; when the description has none, the name of the file the result plays (`behaviorHints.filename`); and otherwise empty.
 The result's own `name` is the addon's label (`Torrentio\n4k`), which names no release, so it is never used.
-`dropped_for_the_cap_alone` says whether `AboveMaxResolution` is the only hard filter that drops a release: it is of no ruled-out kind, and it is ready or shared, so it would pass with no cap.
+`dropped_by_settings_alone` says whether only what an admin set drops a release, the resolution cap, "Never" for one of its kinds, or both: it is no camera recording, and it is ready or shared.
 Such a release is the one an admin may pick anyway (`releases.md`).
-A release above 2160p, the highest cap, is dropped by the cap alone under every cap.
+A release above 2160p, the highest cap, is dropped by the cap under every cap.

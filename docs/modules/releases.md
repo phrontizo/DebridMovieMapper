@@ -20,7 +20,7 @@ The answer is a `ReleaseList`.
 `filtered` holds the ones a hard filter dropped, in the order the search gave them; each `Line` there carries its `HardFilter` in `parts` in place of its points.
 Nothing is left out for the blacklist, a correction or a turned-away row: those are marks.
 
-A `Line` holds the parsed release (`ReleaseInfo`, with its name, which is empty for a result that names neither its release nor its file, so a page must give such a line words of its own), what it holds (`release::holds_of`), the TMDB season it holds only part of (`release::part_of`), the points of its four kinds (`Points::parts`), whether the search result shows a release of several films (`release::search_result_shows_a_set`), and `cap_alone`, whether the resolution cap is the only hard filter that drops it (`release::dropped_for_the_cap_alone`).
+A `Line` holds the parsed release (`ReleaseInfo`, with its name, which is empty for a result that names neither its release nor its file, so a page must give such a line words of its own), what it holds (`release::holds_of`), the TMDB season it holds only part of (`release::part_of`), the points of its four kinds (`Points::parts`), whether the search result shows a release of several films (`release::search_result_shows_a_set`), and `settings_alone`, whether only the resolution cap or a ruled-out kind drops it (`release::dropped_by_settings_alone`).
 
 ## The marks
 
@@ -38,12 +38,13 @@ A `Line` holds the parsed release (`ReleaseInfo`, with its name, which is empty 
 With only sets left, it is the first of them.
 This is `acquire`'s order without the steps it can take only after an add: the account listing, a file list that showed a set, and a release found to name no file after the film.
 
-`pickable(line, marks)` answers how a line can be picked: `Pick::Plain` for a ranked line, and `Pick::OverTheCap` for a line the resolution cap alone drops (`cap_alone`; rule 17 of the numbering design, `docs/superpowers/specs/2026-12-16-episode-numbering-design.md`).
-It refuses a line another hard filter dropped, a camera recording, a release of a ruled-out kind or one neither ready nor shared (`Filtered`), one of several seasons (`SeveralSeasons`), one corrected away (`CorrectedAway`) and one turned away (`TurnedAway`, decision 8), in that order, above the cap as within it (`only_the_cap_makes_a_release_pickable_anyway`).
+`pickable(line, marks)` answers how a line can be picked: `Pick::Plain` for a ranked line, `Pick::OverTheCap` for a line above the resolution cap (rule 17 of the numbering design, `docs/superpowers/specs/2026-12-16-episode-numbering-design.md`), and `Pick::RuledOut(kind)` for one within it whose `kind` an admin ruled out (rule 32 of the points design, `a_ruled_out_release_can_be_picked_anyway`).
+A line that is both above the cap and of a ruled-out kind is `OverTheCap`.
+It refuses a camera recording and a release neither ready nor shared, whatever else drops them (`Filtered`, by `settings_alone`), one of several seasons (`SeveralSeasons`), one corrected away (`CorrectedAway`) and one turned away (`TurnedAway`, decision 8), in that order, above the cap as within it (`only_the_cap_makes_a_release_pickable_anyway`).
 A line that failed one of DMM's checks can be picked (rule 8).
-The title page offers "Pick this release" on a `Plain` line and "Pick anyway" on an `OverTheCap` line, and no pick on any other.
+The title page offers "Pick this release" on a `Plain` line and "Pick anyway" on an `OverTheCap` or a `RuledOut` line, and no pick on any other.
 
 `passed_over(list, hash)` gives the lowercased hashes ranked above `hash`, best first: the releases a pick of it passes over (rule 10).
-For a hash `ranked` does not hold, a release above the cap, it gives every hash `ranked` holds, so the stopgap is never replaced by one of them (rule 20 of the numbering design, `a_pick_above_the_cap_passes_over_every_ranked_release`).
+For a hash `ranked` does not hold, a release above the cap or of a ruled-out kind, it gives every hash `ranked` holds, so the stopgap is never replaced by one of them (rule 20 of the numbering design, `a_pick_above_the_cap_passes_over_every_ranked_release`).
 Either way it gives at most `MOST_PASSED_OVER` (200), the most the pick form takes.
 So on a list of more than 200 ranked releases, one ranked below the 200th is not passed over, and the upgrade engine may replace a stopgap with it; searches give far fewer.

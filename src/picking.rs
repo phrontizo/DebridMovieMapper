@@ -536,8 +536,9 @@ enum Step {
 /// Take up the waiting pick `req` under `config`: check again that a pick may be made for its
 /// title ([`still_pickable`]), search what it was picked for again (decision 5), then, under the
 /// run gate, find it in the account, stage it when it is ready, or fetch it. The search must still
-/// rank the release, or, for a pick made above the cap, drop it for the cap alone (rule 19 of the
-/// numbering design); such a pick whose release the search now ranks is taken as a plain pick.
+/// rank the release, or drop it for a ruled-out kind (rule 32 of the points design), or, for a pick
+/// made above the cap, for that (rule 19 of the numbering design), and for nothing else; such a pick
+/// whose release the cap no longer drops is taken as a plain pick.
 async fn take_up(app: &AppState, config: &Arc<Config>, req: &PickRequest) -> Step {
     let short = short_hash(&req.hash);
     if !still_pickable(app, req).await {
@@ -576,14 +577,27 @@ async fn take_up(app: &AppState, config: &Arc<Config>, req: &PickRequest) -> Ste
     };
     let crate::releases::ReleaseList { ranked, filtered } = list;
     let is_it = |line: &crate::releases::Line| line.info.info_hash.eq_ignore_ascii_case(&req.hash);
-    // Rule 19 of the numbering design: a pick made above the cap takes its release while the cap
-    // alone drops it. One the cap no longer drops is taken as a plain pick.
-    let (line, req) = match ranked.into_iter().find(is_it) {
-        Some(line) if req.over_the_cap => {
+    // Rule 19 of the numbering design: a pick made above the cap takes its release while only the
+    // settings drop it. One the cap no longer drops is taken as a plain pick. A kind an admin ruled
+    // out drops no pick, whether it was so when the release was picked or only since (rule 32 of
+    // the points design).
+    use crate::release::HardFilter::AboveMaxResolution;
+    let above_the_cap =
+        |line: &crate::releases::Line| matches!(line.parts, Err(AboveMaxResolution(_)));
+    let may_take = |line: &crate::releases::Line| {
+        line.settings_alone && (req.over_the_cap || !above_the_cap(line))
+    };
+    let picked = (ranked.into_iter().find(is_it)).or_else(|| {
+        filtered
+            .into_iter()
+            .find(|line| is_it(line) && may_take(line))
+    });
+    let (line, req) = match picked {
+        Some(line) if req.over_the_cap && !above_the_cap(&line) => {
             match app.store.take_pick_as_plain(req).await {
                 Ok(true) => {
                     info!(
-                        "picking: the pick {short} was made above the cap and the search ranks it now; it is taken as a plain pick, and its copy is no stopgap"
+                        "picking: the pick {short} was made above the cap, which no longer drops it; it is taken as a plain pick, and its copy is no stopgap"
                     );
                     let plain = PickRequest {
                         over_the_cap: false,
@@ -599,16 +613,10 @@ async fn take_up(app: &AppState, config: &Arc<Config>, req: &PickRequest) -> Ste
             }
         }
         Some(line) => (line, std::borrow::Cow::Borrowed(req)),
-        None => match filtered
-            .into_iter()
-            .find(|line| req.over_the_cap && line.cap_alone && is_it(line))
-        {
-            Some(line) => (line, std::borrow::Cow::Borrowed(req)),
-            None => {
-                fail(app, req, NOT_OFFERED).await;
-                return Step::Done;
-            }
-        },
+        None => {
+            fail(app, req, NOT_OFFERED).await;
+            return Step::Done;
+        }
     };
     let req: &PickRequest = &req;
     if matches!(line.holds, crate::release::Holds::Seasons(..)) {
@@ -3791,6 +3799,75 @@ mod job_tests {
                 .any(|line| line.contains("hpick") && line.contains("taken as a plain pick")),
             "{logs}"
         );
+    }
+
+    /// Rule 32 of the points design: a release of a ruled-out kind that an admin picked is taken,
+    /// whether the debrid service holds it ready or not, and its mark says nothing of the kind. So
+    /// is one above the cap too, by a pick made above it; one made above a cap that was raised
+    /// since is a plain pick then.
+    #[tokio::test]
+    async fn the_job_takes_a_picked_release_of_a_ruled_out_kind() {
+        for (release, pick, above) in [
+            (film_release(true), film_pick(), false),
+            (film_release(false), film_pick(), false),
+            (uhd_release(true, 50), over_the_cap_pick(), true),
+            (film_release(true), over_the_cap_pick(), false),
+        ] {
+            let case = format!("{}, {above}", release.description);
+            let (mut app, store, deleted, _) = film_app(release, "downloaded", audio("eng")).await;
+            let mut config = (*app.config.get()).clone();
+            config.acquisition.prefs.points.web.never = true;
+            app.config.set(config);
+            store.put_pick_request(pick).await.unwrap();
+            run_once(&app).await;
+            app.engine
+                .observe(&[listed("told", "hold"), listed("tpick", "hpick")])
+                .await;
+            listing_the_pick(&mut app, &deleted);
+            run_once(&app).await;
+            let serves = served(&store, movie_slot(FILM)).await;
+            assert_eq!(serves.as_deref(), Some("hpick"), "{case}");
+            let marks = store.try_live_slot_picks().await.unwrap();
+            assert_eq!(marks[&movie_slot(FILM)].over_the_cap, above, "{case}");
+        }
+    }
+
+    /// A probe that hears English in a file of this codec.
+    struct InCodec(crate::points::Codec);
+    #[async_trait]
+    impl Prober for InCodec {
+        async fn probe(&self, url: &str) -> Result<Probed, ProbeError> {
+            let mut probed = audio("eng").probe(url).await?;
+            probed.video.codec = Some(self.0);
+            Ok(probed)
+        }
+    }
+
+    /// Planning decision 3 of the points plan: an admin's pick goes through whatever its file turns
+    /// out to be, whether it was ready or had to be fetched.
+    #[tokio::test]
+    async fn a_pick_whose_file_turns_out_ruled_out_goes_through() {
+        for ready in [true, false] {
+            let prober = Arc::new(InCodec(crate::points::Codec::Av1));
+            let (mut app, store, deleted, _) =
+                film_app(film_release(ready), "downloaded", prober).await;
+            let mut config = (*app.config.get()).clone();
+            config.acquisition.prefs.points.av1.never = true;
+            app.config.set(config);
+            store.put_pick_request(film_pick()).await.unwrap();
+            run_once(&app).await;
+            app.engine
+                .observe(&[listed("told", "hold"), listed("tpick", "hpick")])
+                .await;
+            listing_the_pick(&mut app, &deleted);
+            run_once(&app).await;
+            let serves = served(&store, movie_slot(FILM)).await;
+            assert_eq!(serves.as_deref(), Some("hpick"), "ready: {ready}");
+            let read = store.all_readings().await;
+            let mut files = read["hpick"].values();
+            let codec = files.next().and_then(|r| r.video).and_then(|v| v.codec);
+            assert_eq!(codec, Some(crate::points::Codec::Av1), "ready: {ready}");
+        }
     }
 
     /// A copy picked above the cap is recorded at its own resolution, as a copy the library holds
