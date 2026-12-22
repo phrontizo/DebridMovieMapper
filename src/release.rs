@@ -1,5 +1,6 @@
 use crate::config::{AudioReq, QualityPrefs};
 use crate::numbering::{NamedSeasons, Numbering};
+use crate::points::{Codec, Kinds, Picture, Resolution};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -17,13 +18,6 @@ pub struct RawCandidate {
     /// `hash_idx_from_url` tests), NOT dead flow to be wired into selection.
     pub file_idx: Option<usize>,
     pub file_name: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Codec {
-    Hevc,
-    Avc,
-    Other,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,14 +94,33 @@ pub struct ReleaseInfo {
     pub info_hash: String,
     pub file_name: Option<String>,
     pub resolution: Option<u16>,
-    pub codec: Codec,
-    pub hdr: bool,
+    /// `None` when the name states no codec.
+    pub codec: Option<Codec>,
+    /// `None` when the name says nothing of the picture.
+    pub picture: Option<Picture>,
     pub languages: Vec<String>,
     pub size_bytes: Option<u64>,
     pub seeders: Option<u32>,
     pub cached: bool,
     pub container: Container,
     pub source: Source,
+}
+
+impl ReleaseInfo {
+    /// Whether the name states a picture other than SDR, which is what `PREFER_HDR` prefers.
+    pub fn hdr(&self) -> bool {
+        self.picture.is_some_and(|picture| picture != Picture::Sdr)
+    }
+
+    /// The kinds its points are counted from (`points.rs`).
+    pub fn kinds(&self) -> Kinds {
+        Kinds {
+            resolution: self.resolution.and_then(Resolution::of),
+            source: crate::points::Source::of_tier(self.source.tier_score()),
+            codec: self.codec,
+            picture: self.picture,
+        }
+    }
 }
 
 // An optional 2-3 digit framerate suffix (`(?:\d{2,3})?`) is tolerated after the `p` so a
@@ -296,11 +309,64 @@ static SUB_BEFORE_RE: LazyLock<Regex> =
 static SUB_SEP_ONLY_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!("^{SUB_SEP}$")).unwrap());
 
-// A separator-bounded Dolby-Vision `dv` token — matches `Movie.2160p.DV.HEVC` (dot-separated, the
-// common Torrentio form) as well as space-separated ` dv `, without false-positiving on words that
-// merely contain "dv". Bounded like `MULTI_RE`, `\n` included: it runs on the joined text too.
-static DV_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?:^|[ ._\n-])dv(?:[ ._\n-]|$)").unwrap());
+// The tags of a codec or a picture that are short enough to occur inside a word (`DVDRip`, `DAV1D`)
+// count only as a token of their own. `\b` bounds one inside brackets too (`[DV HDR10]`, `[AV1]`).
+// It counts `_` as a word character, so these run on `parse`'s text with `_` mapped to `.`.
+static DV_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bdv\b").unwrap());
+static HLG_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bhlg\b").unwrap());
+static SDR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bsdr\b").unwrap());
+static AV1_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bav1\b").unwrap());
+static ANOTHER_CODEC_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(?:xvid|divx|mpeg-?2|vc-?1)\b").unwrap());
+
+/// The codec the (lowercased) name/description states.
+fn detect_codec(lower: &str) -> Option<Codec> {
+    let states_any = |tags: &[&str]| tags.iter().any(|tag| lower.contains(tag));
+    if states_any(&["x265", "h265", "h.265", "hevc"]) {
+        Some(Codec::Hevc)
+    } else if AV1_RE.is_match(lower) {
+        Some(Codec::Av1)
+    } else if states_any(&["x264", "h264", "h.264", "avc"]) {
+        Some(Codec::H264)
+    } else if ANOTHER_CODEC_RE.is_match(lower) {
+        Some(Codec::Another)
+    } else {
+        None
+    }
+}
+
+/// The picture the (lowercased) name/description of a release from `source` states.
+///
+/// Dolby Vision with no other picture beside it is "with an HDR10 picture" on a BluRay or Remux,
+/// whose discs always carry one, and "only" for any other source (rule 13 of the points design).
+fn detect_picture(lower: &str, source: Source) -> Option<Picture> {
+    // `hdr` is a substring test, so a glued `2160pHDR` still counts, run with the two common non-HDR
+    // tokens containing it removed first: `HDRip` (a plain HD rip) and `HDRezka` (a Russian
+    // voice-over studio label).
+    let text = lower.replace("hdrip", " ").replace("hdrezka", " ");
+    let beside_dolby_vision = if text.contains("hdr10+") || text.contains("hdr10p") {
+        // `hdr10p` is also the start of `hdr10plus`.
+        Some(Picture::Hdr10Plus)
+    } else if HLG_RE.is_match(&text) {
+        Some(Picture::Hlg)
+    } else if text.contains("hdr") {
+        Some(Picture::Hdr10)
+    } else if SDR_RE.is_match(&text) {
+        Some(Picture::Sdr)
+    } else {
+        None
+    };
+    let dolby_vision =
+        text.contains("dolby vision") || text.contains("dovi") || DV_RE.is_match(&text);
+    if !dolby_vision {
+        return beside_dolby_vision;
+    }
+    if beside_dolby_vision.is_some() || matches!(source, Source::BluRay | Source::Remux) {
+        Some(Picture::DolbyVisionWithHdr10)
+    } else {
+        Some(Picture::DolbyVisionOnly)
+    }
+}
 
 /// Classify the release source from its (lowercased) name/description.
 fn detect_source(lower: &str) -> Source {
@@ -397,30 +463,9 @@ pub fn parse(c: &RawCandidate) -> ReleaseInfo {
         digit_res.or(if had_4k { Some(2160) } else { None })
     };
 
-    let codec = if lower.contains("x265")
-        || lower.contains("h265")
-        || lower.contains("h.265")
-        || lower.contains("hevc")
-    {
-        Codec::Hevc
-    } else if lower.contains("x264")
-        || lower.contains("h264")
-        || lower.contains("h.264")
-        || lower.contains("avc")
-    {
-        Codec::Avc
-    } else {
-        Codec::Other
-    };
-
-    // A substring test, so a glued `2160pHDR` still counts, run with the two common non-HDR tokens
-    // containing "hdr" removed first: `HDRip` (a plain HD rip) and `HDRezka` (a Russian voice-over
-    // studio label).
-    let hdr_text = lower.replace("hdrip", " ").replace("hdrezka", " ");
-    let hdr = hdr_text.contains("hdr")
-        || hdr_text.contains("dolby vision")
-        || hdr_text.contains("dovi")
-        || DV_RE.is_match(&hdr_text);
+    let source = detect_source(&lower);
+    let codec = detect_codec(&lower);
+    let picture = detect_picture(&lower, source);
 
     let cached = CACHED_RE.is_match(&text) || text.contains('\u{26a1}');
 
@@ -531,7 +576,6 @@ pub fn parse(c: &RawCandidate) -> ReleaseInfo {
         .as_deref()
         .map(Container::from_name)
         .unwrap_or(Container::Other);
-    let source = detect_source(&lower);
 
     let name = c
         .description
@@ -549,7 +593,7 @@ pub fn parse(c: &RawCandidate) -> ReleaseInfo {
         file_name: c.file_name.clone(),
         resolution,
         codec,
-        hdr,
+        picture,
         languages,
         size_bytes,
         seeders,
@@ -790,10 +834,10 @@ pub fn score(r: &ReleaseInfo, prefs: &QualityPrefs) -> Option<i64> {
     }
     let mut s = coarse_score(r, prefs);
     s += r.source.tier_score();
-    if prefs.prefer_hevc && r.codec == Codec::Hevc {
+    if prefs.prefer_hevc && r.codec == Some(Codec::Hevc) {
         s += 5_000;
     }
-    if prefs.prefer_hdr && r.hdr {
+    if prefs.prefer_hdr && r.hdr() {
         s += 3_000;
     }
     if r.container.is_verifiable() {
@@ -896,10 +940,10 @@ pub(crate) fn score_parts(
     if r.source != Source::Other {
         add(Part::Source(r.source), r.source.tier_score());
     }
-    if prefs.prefer_hevc && r.codec == Codec::Hevc {
+    if prefs.prefer_hevc && r.codec == Some(Codec::Hevc) {
         add(Part::Hevc, 5_000);
     }
-    if prefs.prefer_hdr && r.hdr {
+    if prefs.prefer_hdr && r.hdr() {
         add(Part::Hdr, 3_000);
     }
     if r.container.is_verifiable() {
@@ -1480,8 +1524,8 @@ mod tests {
         );
         let r = parse(&c);
         assert_eq!(r.resolution, Some(1080));
-        assert_eq!(r.codec, Codec::Hevc);
-        assert!(r.hdr);
+        assert_eq!(r.codec, Some(Codec::Hevc));
+        assert!(r.hdr());
         assert_eq!(r.size_bytes, Some((8.4 * 1_000_000_000.0) as u64));
         assert_eq!(r.seeders, Some(42));
         assert!(r.cached);
@@ -1571,8 +1615,8 @@ mod tests {
         );
         let r = parse(&c);
         assert_eq!(r.resolution, Some(2160));
-        assert_eq!(r.codec, Codec::Avc);
-        assert!(!r.hdr);
+        assert_eq!(r.codec, Some(Codec::H264));
+        assert!(!r.hdr());
         assert!(!r.cached);
         assert_eq!(r.container, Container::Mp4);
     }
@@ -2822,54 +2866,206 @@ mod tests {
         // ` dv ` forms must be detected; a `dvdscr` (DVD-screener) token contains "dv" but must NOT
         // be mistaken for Dolby Vision (it's a screener source, filtered separately).
         let dovi = raw("x", "Movie.2020.2160p.WEB-DL.DoVi.HDR10-GRP", "a", None);
-        assert!(parse(&dovi).hdr, "DoVi → hdr");
+        assert!(parse(&dovi).hdr(), "DoVi → hdr");
         let dv = raw("x", "Movie.2020.2160p.WEB-DL dv HEVC-GRP", "b", None);
-        assert!(parse(&dv).hdr, "separator-bounded ' dv ' → hdr");
+        assert!(parse(&dv).hdr(), "separator-bounded ' dv ' → hdr");
         let dv_dot = raw("x", "Movie.2020.2160p.WEB-DL.DV.HEVC-GRP", "e", None);
         assert!(
-            parse(&dv_dot).hdr,
+            parse(&dv_dot).hdr(),
             "dot-separated '.DV.' (the common Torrentio form) → hdr"
         );
         let dolby = raw("x", "Movie 2020 2160p Dolby Vision WEB-DL GRP", "c", None);
-        assert!(parse(&dolby).hdr, "spaced 'dolby vision' → hdr");
+        assert!(parse(&dolby).hdr(), "spaced 'dolby vision' → hdr");
         let screener = raw("x", "Movie.2020.DVDSCR.x264-GRP", "d", None);
         assert!(
-            !parse(&screener).hdr,
+            !parse(&screener).hdr(),
             "DVDSCR contains 'dv' but must NOT be read as Dolby Vision"
         );
         let dvd = raw("x", "Movie.2020.1080p.DVD.x264-GRP", "f", None);
         assert!(
-            !parse(&dvd).hdr,
+            !parse(&dvd).hdr(),
             "'DVD' contains 'dv' but must NOT be read as Dolby Vision"
         );
         // `HDRip` (a plain HD rip) and `HDRezka` (a Russian voice-over studio) contain "hdr" but
         // are not HDR.
         let hdrip = raw("x", "Movie.2019.720p.HDRip.x264", "g", None);
-        assert!(!parse(&hdrip).hdr, "HDRip is not HDR");
+        assert!(!parse(&hdrip).hdr(), "HDRip is not HDR");
         let hdrezka = raw("x", "Movie.2020.1080p.WEB-DL.HDRezka.Studio", "h", None);
-        assert!(!parse(&hdrezka).hdr, "HDRezka is not HDR");
+        assert!(!parse(&hdrezka).hdr(), "HDRezka is not HDR");
         // Real HDR tags, including one glued to the resolution, still are.
         let hdr10 = raw("x", "Movie.2020.2160p.HDR10+.WEB-DL", "i", None);
-        assert!(parse(&hdr10).hdr, "HDR10+ → hdr");
+        assert!(parse(&hdr10).hdr(), "HDR10+ → hdr");
         let glued = raw("x", "Movie.2160pHDR.x265", "j", None);
-        assert!(parse(&glued).hdr, "glued 2160pHDR → hdr");
+        assert!(parse(&glued).hdr(), "glued 2160pHDR → hdr");
         let both = raw("x", "Movie.2020.2160p.HDR.HDRip.x265", "k", None);
-        assert!(parse(&both).hdr, "an HDR tag next to HDRip still counts");
+        assert!(parse(&both).hdr(), "an HDR tag next to HDRip still counts");
+    }
+
+    /// Task 1's table of the points plan (rule 13), a name or more for each of its lines.
+    #[test]
+    fn a_name_gives_its_codec_and_picture() {
+        use crate::points::Picture::{
+            DolbyVisionOnly, DolbyVisionWithHdr10, Hdr10, Hdr10Plus, Hlg, Sdr,
+        };
+        use Codec::{Another, Av1, Hevc, H264};
+        for (name, codec, picture) in [
+            // The codec.
+            ("Movie.2020.1080p.WEB-DL.x265-GRP", Some(Hevc), None),
+            ("Movie.2020.1080p.WEB-DL.h265-GRP", Some(Hevc), None),
+            ("Movie.2020.1080p.WEB-DL.H.265-GRP", Some(Hevc), None),
+            ("Movie.2020.1080p.WEB-DL.HEVC-GRP", Some(Hevc), None),
+            ("Movie.2020.1080p.WEB-DL.AV1-GRP", Some(Av1), None),
+            ("Movie (2020) [1080p][AV1]", Some(Av1), None),
+            ("Movie_2020_1080p_WEB_AV1_Opus", Some(Av1), None),
+            ("Movie.2020.1080p.WEB-DL.x264-GRP", Some(H264), None),
+            ("Movie.2020.1080p.WEB-DL.H264-GRP", Some(H264), None),
+            ("Movie.2020.1080p.WEB-DL.H.264-GRP", Some(H264), None),
+            ("Movie.2020.1080p.BluRay.Remux.AVC-GRP", Some(H264), None),
+            ("Movie.2000.DVDRip.XviD-GRP", Some(Another), None),
+            ("Movie.2000.DVDRip.DivX-GRP", Some(Another), None),
+            ("Movie.2000.1080i.HDTV.MPEG2-GRP", Some(Another), None),
+            ("Movie.2000.1080i.HDTV.MPEG-2-GRP", Some(Another), None),
+            ("Movie.2000.1080p.BluRay.VC-1-GRP", Some(Another), None),
+            ("Movie.2000.1080p.BluRay.VC1-GRP", Some(Another), None),
+            ("Movie.2020.1080p.WEB-DL-GRP", None, None),
+            // The letters inside a longer word are no token.
+            ("DAV1D.2020.1080p.WEB-DL.XviDeo-GRP", None, None),
+            // The picture.
+            (
+                "Movie.2020.2160p.WEB-DL.DV.HDR.x265",
+                Some(Hevc),
+                Some(DolbyVisionWithHdr10),
+            ),
+            (
+                "Movie.2020.2160p.WEB-DL.DoVi.HDR10Plus.x265",
+                Some(Hevc),
+                Some(DolbyVisionWithHdr10),
+            ),
+            (
+                "Movie 2020 2160p WEB-DL Dolby Vision HLG x265",
+                Some(Hevc),
+                Some(DolbyVisionWithHdr10),
+            ),
+            (
+                "Movie (2020) [WEBDL-2160p][DV HDR10][HEVC]-GRP",
+                Some(Hevc),
+                Some(DolbyVisionWithHdr10),
+            ),
+            // Decision 4 of the points plan: any other picture beside Dolby Vision.
+            (
+                "Movie.2020.2160p.WEB-DL.DV.SDR.x265",
+                Some(Hevc),
+                Some(DolbyVisionWithHdr10),
+            ),
+            (
+                "Gattaca 1997 UHD BluRay 1080p DD Atmos 5 1 DoVi HDR10  x265-SM737",
+                Some(Hevc),
+                Some(DolbyVisionWithHdr10),
+            ),
+            (
+                "Movie.2020.UHD.BluRay.2160p.DV.x265",
+                Some(Hevc),
+                Some(DolbyVisionWithHdr10),
+            ),
+            (
+                "Movie.2020.2160p.REMUX.DoVi.HEVC",
+                Some(Hevc),
+                Some(DolbyVisionWithHdr10),
+            ),
+            (
+                "Movie.2020.2160p.WEB-DL.DV.x265",
+                Some(Hevc),
+                Some(DolbyVisionOnly),
+            ),
+            (
+                "Movie 2020 2160p WEB-DL Dolby Vision x265",
+                Some(Hevc),
+                Some(DolbyVisionOnly),
+            ),
+            (
+                "Movie.2020.2160p.HDTV.DoVi.x265",
+                Some(Hevc),
+                Some(DolbyVisionOnly),
+            ),
+            (
+                "Movie.2020.2160p.DV.x265",
+                Some(Hevc),
+                Some(DolbyVisionOnly),
+            ),
+            (
+                "Movie.2020.2160p.WEB-DL.HDR10+.AV1",
+                Some(Av1),
+                Some(Hdr10Plus),
+            ),
+            ("Movie.2020.2160p.WEB-DL.HDR10Plus", None, Some(Hdr10Plus)),
+            ("Movie.2020.2160p.WEB-DL.HDR10P", None, Some(Hdr10Plus)),
+            ("Movie.2020.2160p.HDTV.HLG.x265", Some(Hevc), Some(Hlg)),
+            ("Movie.2020.2160p.HDTV.HLG.HDR.x265", Some(Hevc), Some(Hlg)),
+            ("Movie.2020.2160p.WEB-DL.HDR.x265", Some(Hevc), Some(Hdr10)),
+            (
+                "Movie.2020.2160p.WEB-DL.HDR10.x265",
+                Some(Hevc),
+                Some(Hdr10),
+            ),
+            ("Movie.2160pHDR.x265", Some(Hevc), Some(Hdr10)),
+            ("Movie.2020.2160p.WEB-DL.SDR.x265", Some(Hevc), Some(Sdr)),
+            // HDRip and HDRezka say nothing of the picture.
+            ("Movie.2020.HDRip.x264", Some(H264), None),
+            ("Movie.2020.1080p.WEB-DL.HDRezka.Studio", None, None),
+            ("Movie.2020.DVDSCR.x264", Some(H264), None),
+        ] {
+            let info = parse(&raw("", name, "h", None));
+            assert_eq!(info.codec, codec, "{name}");
+            assert_eq!(info.picture, picture, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_name_gives_the_four_kinds_it_states() {
+        use crate::points::{Kinds, Picture, Resolution, Source as Kind};
+        let kinds = |name: &str| parse(&raw("", name, "h", None)).kinds();
+        assert_eq!(
+            kinds("Movie.2020.1200p.BluRay.x264.SDR"),
+            Kinds {
+                resolution: Some(Resolution::P1080),
+                source: Some(Kind::BluRay),
+                codec: Some(Codec::H264),
+                picture: Some(Picture::Sdr),
+            }
+        );
+        assert_eq!(kinds("Movie 2020"), Kinds::default());
+    }
+
+    /// `PREFER_HDR` counts every picture but SDR, and a name that states none has none.
+    #[test]
+    fn every_picture_but_sdr_is_hdr() {
+        for (tag, hdr) in [
+            ("HDR", true),
+            ("HDR10+", true),
+            ("HLG", true),
+            ("DV", true),
+            ("DV.HDR", true),
+            ("SDR", false),
+            ("DDP5.1", false),
+        ] {
+            let name = format!("Movie.2020.2160p.WEB-DL.{tag}.x265");
+            assert_eq!(parse(&raw("", &name, "h", None)).hdr(), hdr, "{name}");
+        }
     }
 
     #[test]
     fn parse_detects_dotted_h265_and_h264_codecs() {
         // Torrentio names sometimes spell the codec with a dot (H.265 / H.264); these must map to
-        // Hevc/Avc, not Codec::Other — otherwise a HEVC encode silently loses the PREFER_HEVC bonus.
+        // Hevc/H264, not to no codec — otherwise a HEVC encode silently loses the PREFER_HEVC bonus.
         assert_eq!(
             parse(&raw("x", "Movie.2020.1080p.WEB-DL.H.265-GRP", "a", None)).codec,
-            Codec::Hevc,
+            Some(Codec::Hevc),
             "H.265 → Hevc"
         );
         assert_eq!(
             parse(&raw("x", "Movie.2020.1080p.WEB-DL.H.264-GRP", "b", None)).codec,
-            Codec::Avc,
-            "H.264 → Avc"
+            Some(Codec::H264),
+            "H.264 → H264"
         );
     }
 

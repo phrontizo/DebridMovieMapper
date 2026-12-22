@@ -2325,7 +2325,7 @@ fn mirror_quality(
         &info.filename
     };
     if !torrent_name.is_empty() {
-        use crate::release::{Codec, Source};
+        use crate::release::Source;
         let t = crate::release::parse(&crate::release::RawCandidate {
             name: torrent_name.clone(),
             description: String::new(),
@@ -2339,10 +2339,8 @@ fn mirror_quality(
         if r.source == Source::Other && !matches!(t.source, Source::Cam | Source::Other) {
             r.source = t.source;
         }
-        if r.codec == Codec::Other {
-            r.codec = t.codec;
-        }
-        r.hdr |= t.hdr;
+        r.codec = r.codec.or(t.codec);
+        r.picture = r.picture.or(t.picture);
     }
     r.cached = true; // present in the provider listing == available
     let mut summary = crate::release::QualitySummary::of_owned(&r, prefs);
@@ -6975,6 +6973,45 @@ mod tests {
         assert!(
             !neither.unverified,
             "the container still comes from the file"
+        );
+    }
+
+    /// The codec and the picture are filled like the other axes: from the torrent's name where the
+    /// file's states none, and never over one the file's name states.
+    #[test]
+    fn mirror_quality_takes_the_codec_and_the_picture_the_file_states() {
+        let prefs = crate::config::QualityPrefs {
+            prefer_hevc: true,
+            prefer_hdr: true,
+            ..crate::config::AcquisitionConfig::default().prefs
+        };
+        let score = |torrent: &str, path: &str| {
+            let info = crate::rd_client::TorrentInfo {
+                hash: "h".into(),
+                filename: torrent.into(),
+                files: vec![crate::rd_client::TorrentFile {
+                    id: 0,
+                    path: path.into(),
+                    bytes: 2_000_000_000,
+                    selected: 1,
+                }],
+                ..Default::default()
+            };
+            mirror_quality(&info, &info.files[0], &prefs).score
+        };
+        let plain = score("Show S01 1080p WEB-DL", "Show - S01E01.mkv");
+        assert_eq!(
+            score("Show S01 1080p WEB-DL x265 HDR", "Show - S01E01.mkv"),
+            plain + 5_000 + 3_000,
+            "both from the torrent's name"
+        );
+        assert_eq!(
+            score(
+                "Show S01 1080p WEB-DL x265 HDR",
+                "Show - S01E01 XviD SDR.mkv"
+            ),
+            plain,
+            "both from the file's name"
         );
     }
 

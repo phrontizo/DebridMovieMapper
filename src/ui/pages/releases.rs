@@ -12,7 +12,8 @@ use super::copy::{code, size_text};
 use super::{form_error, message, thousands};
 use crate::corrections::Away;
 use crate::picking::{self, NotPickable, PickRequest, PickScope, PickState, Requested};
-use crate::release::{Codec, HardFilter, Holds, Part, ScorePart, Source};
+use crate::points::Codec;
+use crate::release::{HardFilter, Holds, Part, ScorePart, Source};
 use crate::releases::{self, Facts, Line, Mark, Pick, ReleaseList, Unpickable, MOST_PASSED_OVER};
 use crate::scraper::MediaKind;
 use crate::short_hash;
@@ -824,11 +825,11 @@ fn facts_text(line: &Line, show: bool, counts: &HashMap<u32, usize>) -> String {
         parts.push(source.to_string());
     }
     match info.codec {
-        Codec::Hevc => parts.push("HEVC".to_string()),
-        Codec::Avc => parts.push("H.264".to_string()),
-        Codec::Other => {}
+        Some(Codec::Hevc) => parts.push("HEVC".to_string()),
+        Some(Codec::H264) => parts.push("H.264".to_string()),
+        Some(Codec::Av1 | Codec::Another) | None => {}
     }
-    if info.hdr {
+    if info.hdr() {
         parts.push("HDR".to_string());
     }
     if let Some(bytes) = info.size_bytes {

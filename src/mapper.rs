@@ -36,6 +36,7 @@ pub mod languages;
 pub mod numbering;
 pub mod picking;
 pub mod placing;
+pub mod points;
 pub mod probe;
 pub mod provider;
 pub mod ratelimit;

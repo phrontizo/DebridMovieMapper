@@ -1,6 +1,6 @@
 # `release.rs`
 
-`RawCandidate` → `ReleaseInfo` parser (resolution, codec, HDR, size (Torrentio's `💾` size first, else the first bare `<n> MB/GB/TB` token not glued to a preceding word or number nor to a following letter or digit (`DD5.1.TBS` is no 1 TB release; `_`, `.`, `-` and spaces end it on both sides, so `Movie_2020_4.7GB_x264` reads 4.7 GB), never a `TB+` cached marker), seeders, cached flag, source tier).
+`RawCandidate` → `ReleaseInfo` parser (resolution, codec, picture, size (Torrentio's `💾` size first, else the first bare `<n> MB/GB/TB` token not glued to a preceding word or number nor to a following letter or digit (`DD5.1.TBS` is no 1 TB release; `_`, `.`, `-` and spaces end it on both sides, so `Movie_2020_4.7GB_x264` reads 4.7 GB), never a `TB+` cached marker), seeders, cached flag, source tier).
 `search_result_shows_a_set` tells from a search result that its torrent holds several films (rule 35): the result names a file inside the torrent, and that file's name and the torrent's name clean to different titles (`identification::clean_name`).
 Torrentio's description starts with the torrent's name, and only when the file the result plays is a part of the torrent is the next line that file's path, which ends in `behaviorHints.filename`.
 A result without that line names no file inside the torrent and shows no set: a single film's file is often named in another language than its torrent, or shorter, and in Torrentio's answers for two films 88 of the 674 results without the line would otherwise have read as sets.
@@ -9,9 +9,33 @@ A file smaller than a feature (700 MB, `acquire::FEATURE_MIN_BYTES`, by the resu
 A film beside its extras has the line too, and reads as a single film when its name and the torrent's clean alike; one whose torrent is named in two languages (`Назад в будущее 2 / Back to the Future 2`), or numbers the sequel another way (`Part II` against `2`), reads as a set, and is then tried after the other single-film releases.
 The fixtures of its tests are streams from those answers, with only `sources` cut.
 `parse` reads its `\b`-bounded tags (resolution, cam and source tags, language words, `multi`) from the text with `_` mapped to `.` (the regex crate's `\b` counts `_` as a word character), so `Movie_2019_2160p_UHD_BluRay_x265` reads as 2160p BluRay; the size, seeders and cached marker read the original text.
+
+`parse` reads the codec and the picture as the kinds of `points.rs`, and `ReleaseInfo::kinds` gives them with the resolution and the source (`points.md`).
+Each is `None` when the name states none.
+The first line that applies decides (`a_name_gives_its_codec_and_picture`):
+
+| The name says | Codec |
+|---|---|
+| `x265`, `h265`, `h.265` or `hevc` | `Hevc` |
+| `av1` as a token | `Av1` |
+| `x264`, `h264`, `h.264` or `avc` | `H264` |
+| `xvid`, `divx`, `mpeg2`, `mpeg-2`, `vc-1` or `vc1` as a token | `Another` |
+
+| The name says | Picture |
+|---|---|
+| Dolby Vision (`dv` as a token, `dovi` or `dolby vision`) and any of the pictures below | `DolbyVisionWithHdr10` |
+| Dolby Vision alone, from a BluRay or a Remux, whose discs always carry an HDR10 picture (rule 13 of the points design) | `DolbyVisionWithHdr10` |
+| Dolby Vision alone, from any other source or from none the name gives | `DolbyVisionOnly` |
+| `hdr10+`, `hdr10plus` or `hdr10p` | `Hdr10Plus` |
+| `hlg` as a token | `Hlg` |
+| `hdr`, also glued to another tag (`2160pHDR`) but not in `HDRip` or `HDRezka` | `Hdr10` |
+| `sdr` as a token | `Sdr` |
+
+A token has no letter or digit on either side, so `[DV HDR10]` holds `dv` and `DVDRip` does not.
+
 `score`/`rank` with quality prefs; hard-filters the resolution ceiling, cam/telesync/screener sources, **and uncached zero-seeder releases** (quality/availability floor), where the bare cam markers (`cam`/`tc`/`scr`/`screener`/`r5`/`ts`) and the bare `WEB` source token count only in a line's tag part (after its first year, SxxEyy or `Season N` token, or the whole line when it has none; the bare `WEB` token also counts only when the text names no other source (`hdtv`/`pdtv`/`sdtv`/`tvrip`/`dvdrip`, `NON_WEB_SOURCE_TAGS`), since a show line's tag part and a pack's file line hold the episode title, so `S01E05.Web.of.Lies.720p.HDTV` stays HDTV; for the bare cam markers on a show line, i.e. one with an episode code, only from the first resolution/source/codec tag after the code, or, when no such tag follows (a pack's file line such as `S02E03 - Hidden Cam.mkv`), only in the token right after the code and only when it is the line's last token bar a container extension (`S01E01.CAM`, `S01E01.CAM.mkv`, but not `S01E05 - Cam Girl.mkv`), so an episode title such as `S02E03.Nanny.Cam.720p` isn't cam-rejected) or inside a bracket group, so a title word (`Cam (2018)`, `Body Cam`, an episode titled `Hidden Cam`, `Charlotte's Web`) doesn't cam-reject every release or make an HDTV release WEB; the unambiguous tags (`HDCAM`, `CAMRip`, `HDTS`, `TELESYNC`, `TELECINE`, `DVDScr`, `WORKPRINT`, …) count anywhere.
-HDR is a substring test with `HDRip`/`HDRezka` excluded.
-It then ranks by **resolution within the ceiling** (dominant), then source tier (REMUX>BluRay>WEB>HDTV), then bitrate.
+The HEVC bonus asks for the codec `Hevc`, and the HDR bonus for `ReleaseInfo::hdr`, which is every picture but `Sdr`.
+`score` then ranks by **resolution within the ceiling** (dominant), then source tier (REMUX>BluRay>WEB>HDTV), then bitrate.
 `rank` sorts on `score`'s coarse terms first (`coarse_score`: cached, resolution, the wrong-language penalty), then puts a tagged source before an untagged one (`Source::Other`), then the full score (`rank_key`, which the upgrade engine's pack ranker uses too).
 At the same cached state, resolution and language state an untagged release (recorded at source tier 0, which the upgrade pass treats as unknown quality and replaces) therefore never outranks a tagged one on its HEVC or bitrate bonuses.
 **Audio-language tagging** (feeds `score`'s soft wrong-`AUDIO_LANGUAGE` penalty — applied when a release's tags match none of a concrete `Lang`/`AnyOf` requirement, never for a raw `Original`; never an exclusion — the probe is the real gate): separator-bounded full language names **and** 3+-letter scene abbreviations (`eng`/`rus`/`ita`/`ger`/`deu`, the French `fre`/`fra`/`vff`/`vfq`/`vfi`/`truefrench`, `spa`/`esp`/`castellano`/`latino`, `por`/`dublado`, `pol`, `jpn`, `kor`, `hin`, `ukr`, …) in `LANG_WORDS`, plus Torrentio's regional-indicator **flag emoji** (🇷🇺→`rus`, 🇬🇧/🇺🇸→`eng`, 🇮🇳→any of `hin`/`tam`/`tel`/`mal`/`kan` (Torrentio uses it for Hindi, Tamil and Telugu), … via `flag_languages`/`FLAG_LANGS`, ISO 639-2/B).

@@ -50,6 +50,7 @@ Each module has a page under `docs/modules/`, named after it.
 | `read_activity.rs` | `ReadActivity`: the in-memory read tracker behind the idle gates and the start-up grace |
 | `scraper.rs` | `Scraper` trait, `TorrentioScraper`, and `NumberedScraper`, which asks for an episode by the search's number |
 | `release.rs` | Release-name parser, `score` / `rank`, `quality_rank`, `is_target_improvement` |
+| `points.rs` | The kinds a release can be of (resolution, source, codec, picture), the points of each, their sum and "Never"; no I/O |
 | `releases.rs` | The release list of a title: one search for a film or an episode, every release found in `rank`'s order with the hard-filtered ones after, the marks a title's page shows on each, DMM's choice, and whether a release can be picked |
 | `probe.rs` | MKV/MP4 track reader that checks audio and subtitle languages |
 | `languages.rs` | What the tracks read from a file in the library count as against the current language settings (`judge`), which files are to be read (`files_to_read`), and which copy may replace which for it (`may_replace`); no I/O |
