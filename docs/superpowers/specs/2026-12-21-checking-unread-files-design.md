@@ -185,7 +185,7 @@ A ruling named by a letter was made while the plan (`docs/superpowers/plans/2026
     Ordinary upgrades do not count towards it, and a pass that has reached it carries on with them.
     The adds have a cap of their own: a pass stages at most 60 releases for such files, adopted or not, since each candidate that fails is added and deleted (ruling AK).
 30. A wrong-sound file whose search found nothing it could take is searched for again after a week, and as soon as the day in rule 14 is over when a language setting changes (my call; the pass runs daily, and hydra has no upgrade budget).
-    So is a file read and found unchecked (ruling AK).
+    So is a file read and found unchecked when it sets the bar of a film, of an episode held alone, or of an episode a pack serves; consolidation notes none (ruling AK).
     A release whose check gives no answer on three passes is passed over for the title until a restart, and the releases below it are tried; otherwise it would be added and deleted every day (ruling AL).
 31. What protects a torrent today still does: one added by hand that holds a file DMM could not place, and a set DMM could not split, are never deleted by an upgrade or by dedup.
     Their slot moves and the torrent stays.
