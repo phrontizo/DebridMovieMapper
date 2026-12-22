@@ -27,6 +27,8 @@ Stage 2 is four parts, built in this order, each with a design of its own.
 3. The releases behind a title: the list, an admin's pick, a blacklisting by hand and "mark as bad".
 4. The adoption of hand-added copies: their tracks read, their quality recorded and the first wave of upgrades paced.
 
+The owner added a fifth part on 21 December 2026, the points an admin sets (`2026-12-21-points-design.md`).
+
 This part is the largest of the four.
 Every module that reads an owned record changes: the store, the scan and its mirror, identification, the tree, dedup, the list rules, the fetch and upgrade engines, the selection repoint, the account move, setup and the pages.
 
