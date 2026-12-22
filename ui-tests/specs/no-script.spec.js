@@ -5,6 +5,7 @@
 import { test, expect } from '@playwright/test';
 import { at, scenario, signIn, start } from '../lib/scenario.js';
 import { walkSetup } from '../lib/setup.js';
+import { askToChangeThePoints } from '../lib/survey.js';
 
 const s = scenario(test, 'household');
 
@@ -148,6 +149,17 @@ test('the confirmation of a move posts and redirects', async ({ page, context })
   const moved = await answer(page, 'POST', '/ui/settings/confirm', () => page.getByRole('button', { name: 'Move the library' }).click());
   expect(moved.status).toBe(303);
   expect(moved.location).toMatch(/^\/ui\/settings\b/);
+});
+
+test('a change of the points asks, and its confirmation posts and redirects', async ({ page, context }) => {
+  const h = await start('household');
+  await signIn(context, h, 'admin');
+  await page.goto(at(h, '/ui/settings'));
+  await askToChangeThePoints(page);
+  await expect(page.getByRole('main').getByRole('listitem').first()).toHaveText(/^\d+ copies are of a kind you rule out\./);
+  const saved = await answer(page, 'POST', '/ui/settings/points', () => page.getByRole('button', { name: 'Save' }).click());
+  expect(saved).toEqual({ status: 303, location: '/ui/settings?saved=points' });
+  await expect(page.getByRole('textbox', { name: /^1080p/ })).toHaveValue('900');
 });
 
 test("a copy's change and the removal of a correction post and redirect", async ({ page, context }) => {

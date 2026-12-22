@@ -434,17 +434,18 @@ First-start setup shows the same table as its finished titles screen (see "First
 
 ## Settings
 
-`pages/settings.rs` serves the admin's Settings page, which edits every group of the settings record (`settings.md`): first the three connections, the provider with its token and the release search, the TMDB key and Jellyfin, then quality, the library, upgrades and clean-up, and the advanced values.
-The connections' saves, the confirmation of a move and `PendingMoves` are in `pages/settings/connections.rs`, with their tests; the field tables and the drawing of the page stay in `pages/settings.rs`.
+`pages/settings.rs` serves the admin's Settings page, which edits every group of the settings record (`settings.md`): first the three connections, the provider with its token and the release search, the TMDB key and Jellyfin, then quality, the points of the kinds of release, the library, upgrades and clean-up, and the advanced values.
+The connections' saves, the confirmation of a move and `PendingMoves` are in `pages/settings/connections.rs`, and the points with their confirming screen in `pages/settings/points.rs`, each with its tests; the field tables and the drawing of the page stay in `pages/settings.rs`.
 Every route answers 403 ("Admins only") to a signed-in user who is not an admin, judged from the user record read for the request, as the users page does, and without a session a GET is redirected to sign-in and a POST answers 401.
 
 | Route | What it does |
 |---|---|
-| `GET /ui/settings` | The seven groups, each a form with its own Save, showing the stored record and no secret. |
+| `GET /ui/settings` | The eight groups, each a form with its own Save, showing the stored record and no secret. |
 | `POST /ui/settings/debrid` | Tests and saves the provider, its token, the release search address and its proxy, and the time between release searches. |
 | `POST /ui/settings/tmdb` | Tests and saves the TMDB key. |
 | `POST /ui/settings/jellyfin` | Tests and saves Jellyfin's address, key and library folder, or clears the connection. |
-| `POST /ui/settings/quality` | Saves the highest resolution, the audio and subtitle languages, and the two preferences. |
+| `POST /ui/settings/quality` | Saves the highest resolution and the audio and subtitle languages. |
+| `POST /ui/settings/points` | Saves the points of each kind, each "Never" and the step, or answers with the screen that asks first (below). |
 | `POST /ui/settings/library` | Saves the removal delay, the searches per run and the episode file names. |
 | `POST /ui/settings/upgrades` | Saves the upgrade interval, the titles per pass, the idle time and the two removal switches. |
 | `POST /ui/settings/advanced` | Saves the four intervals, the two fetch timeouts, the releases tried per fetch and the size of the first read. |
@@ -459,11 +460,12 @@ The highest resolution and the episode file names are choices among the values t
 The provider is a choice of Real-Debrid and TorBox (`settings::PROVIDER_CHOICES`), labelled "Debrid service" in a group headed "Debrid service and release search", with "Choose a debrid service" chosen while the record names none.
 A number is a text field with `inputmode="numeric"`, the upgrade interval a plain text field, since it also takes `off`, each switch and each clear box a checkbox sent as `on`, and each secret a password field.
 
-A save of one of the four groups that are not connections reads its group with the group's form function (`settings::quality_from_form` and the three beside it), so a field takes what its environment variable took and refuses what that variable's parser would have clamped or replaced (rule 7).
+A save of one of the four groups that are neither a connection nor the points reads its group with the group's form function (`settings::quality_from_form` and the three beside it), so a field takes what its environment variable took and refuses what that variable's parser would have clamped or replaced (rule 7).
 A blank field takes its default, and a checkbox the form does not send is off.
 The save then goes through `AppState::change_settings` (`app_state.md`), which loads the record as it is stored at that moment and assigns this group only, so two admins who save different groups keep each other's changes, and so does a save that follows a scan tick's identity write.
 It runs in a task the request cannot cut short, so a POST the browser drops while the record is written leaves the page and the running service the same (`a_group_save_dropped_during_its_commit_leaves_the_page_and_the_service_the_same`).
 Each of the four groups' forms carries, in a hidden field (`quality_drawn`, `library_drawn`, `upgrades_drawn` or `advanced_drawn`, `drawn_field`), a fingerprint of the group as it was drawn: a hash of the group's stored form (`fingerprint`), which holds no secret.
+The quality group is hashed without the record's two switches for HEVC and HDR, which its form does not show and which follow the points, so a save of the points leaves a quality form good (`the_old_switches_are_gone`).
 Under the saves lock the fingerprint is worked out again from the record as it is then, and a form whose fingerprint differs was drawn before another save of its group, from another tab or by another admin (`drawn_stale`).
 Such a form saves nothing, since it would put back every field of the group the other save changed, the removal delay and the highest resolution among them (rule 10): the page answers 409 with "These settings were changed after this form was drawn, from another tab or by another admin, so nothing was saved. They are shown as they are now: look at them again and save once more." above the group as it is now (`STALE_FORM`, `a_form_drawn_before_another_save_of_its_group_saves_nothing`).
 A form that carries no fingerprint, or an empty one, built by hand or left open from a build before the fingerprint, is refused in the same way, with 409 and nothing saved (`carries_no_fingerprint`).
@@ -480,6 +482,7 @@ A save that goes through redirects to `/ui/settings?saved=<group>`, and the page
 | tmdb | "The TMDB key is saved and in use from now." |
 | jellyfin | "The Jellyfin settings are saved and in use from now." |
 | quality | "The quality settings are saved. They apply from the next run of each job." |
+| points | "The points are saved. They apply to what DMM fetches from now, and to the copies in the library in a day." |
 | library | "The library settings are saved. They apply from the next run of each job, and new episode file names once nothing in the library has been read for the idle time." |
 | upgrades | "The upgrade and clean-up settings are saved. They apply from the next run of each job, and the interval from the next wait." |
 | advanced | "The advanced settings are saved. They apply from the next run of each job, the intervals from the next wait, and the first read's size from the next file opened." |
@@ -516,8 +519,8 @@ A save that leaves a switch on, or turns it off, needs no tick.
 The fields that can bring a removal forward carry a sentence and no tick (rule 10):
 
 - The highest resolution: "A change can bring a deletion forward. When you raise it, the upgrade engine can replace copies with ones of a higher resolution. When you lower it while copies above the highest resolution are replaced (under upgrades and clean-up), the copies above the new limit are replaced. A copy that is replaced is deleted."
-- The audio language: "A change also applies to the copies the library already has, a day after you make it. Until then no copy is replaced or removed as a duplicate, so you can put it back. After that, the upgrade engine replaces the copies whose sound is not in the new language, at most 20 a run. Each copy still being checked is checked against the new language at once, and one that fails is deleted."
-- The subtitle language: "A change also applies to the copies the library already has, a day after you make it. Until then no copy is replaced or removed as a duplicate, so you can put it back. After that, the upgrade engine replaces the copies without subtitles in the new language when it finds one with the same picture or better, at most 20 a run. Each copy still being checked is checked against the new language at once, and one that fails is deleted."
+- The audio language: "A change also applies to the copies the library already has, a day after you make it. Until then no copy is replaced or removed as a duplicate, so you can put it back. After that, the upgrade engine replaces the copies whose sound is not in the new language. It replaces at most 20 copies a run, whatever the reason. Each copy still being checked is checked against the new language at once, and one that fails is deleted."
+- The subtitle language: "A change also applies to the copies the library already has, a day after you make it. Until then no copy is replaced or removed as a duplicate, so you can put it back. After that, the upgrade engine replaces the copies without subtitles in the new language when it finds one with the same picture or better. It replaces at most 20 copies a run, whatever the reason. Each copy still being checked is checked against the new language at once, and one that fails is deleted."
 - The removal delay: "A title on no list leaves the library this long after its last entry came off. Shortening it brings forward the removal of every title already leaving."
 
 Before those sentences, each language field says what it takes, in the words the form function refuses with (`settings::audio_language_takes`, `settings::subtitle_language_takes`): "Type original for the title's languages, or a language code such as en or eng." and "Type none or off for no subtitle check, or a language code such as en or eng."
@@ -541,6 +544,45 @@ That outline gives way to the focus ring when the control has the keyboard's foc
 `.caution` gives a note of caution its colour and size wherever it stands: beside a field, above a group and on setup's connections screen.
 `.settings` draws each group of the Settings page as a box and spaces the list on a confirmation page.
 `sending_each_form_back_as_the_page_drew_it_changes_nothing` reads each form's controls out of the page, sends them back, and finds the stored record unchanged, so the page, the record and the form functions name every field alike; each connection's form then says nothing changed and tests nothing.
+
+### The points
+
+The rule numbers here are those of `docs/superpowers/specs/2026-12-21-points-design.md`, and the code is `pages/settings/points.rs`.
+The group "Points" stands after "Quality" and holds four tables, "Resolution", "Source", "Codec" and "Picture" (`points::tables`), with the step under them as a field like any other.
+A row is a kind, with the points a new database starts with beside its name, its number and its tick "Never" (`the_group_shows_the_stored_points`).
+A kind's number asks for no number pad, since a phone's may have no minus.
+A sentence about a kind, and what is wrong with its number or its tick, stands on a line of its own under the kind's row, and the field's `aria-describedby` names it.
+Setup's settings screen draws no points, so first-start setup leaves them as the environment seeded them.
+
+A change that reaches copies in the library is not saved at once: the page answers with a screen that says what the change does and asks (rule 29).
+Its counts compare what the scan's own planners give under the old points and under the new ones, on the same records, readings, picks and kept files (`affected`, `the_counts_are_the_planners`):
+
+| Count | What it is |
+|---|---|
+| copies ruled out | The files of films and episodes of a kind the new points rule out and the old ones did not. |
+| copies that lose or gain points | The files whose total falls or rises (`points::revalued`). |
+| titles played from another copy | The films and episodes whose slot `selection::plan_slots` moves or makes under the new points and not under the old ones, a film with no slot among them, and those played from a duplicate counted next. |
+| duplicates | The torrents `tasks::plan_dedup` removes under the new points and not under the old ones, less those `tasks::needed_torrents` keeps. It is 0 while the removal of duplicates is off. |
+| files not read yet | The files that wait to be read for their picture (rule 19). |
+
+A file that is not read yet is in the first two rows by its names, and it moves no title and is no duplicate, since the planners leave it where it is until it is read (`a_file_nobody_has_read_is_counted_by_its_name_and_moves_nothing`).
+The screen says so after that count.
+Only settled copies whose files are read count, and the cached listings stand for the debrid account, so the page asks the provider nothing.
+The planners are asked as they will run once the day of hold after this change is over: what an admin decided and what the files count as is read as of a day later, and neither a hold that is running nor a library in use turns a count into 0.
+They run on a thread of their own, since they go through the whole library several times.
+
+A save asks when any count but the last is above 0; the step alone moves no count, so a new step is saved at once (`a_change_that_touches_no_copy_saves_at_once`).
+With the upgrade engine off the screen promises no replacement (`with_the_engine_or_dedup_off_nothing_is_promised`), and when a table cannot be read it says that DMM could not count the copies and still offers "Save" (`a_table_that_cannot_be_read_still_lets_it_save`).
+The screen keeps nothing on the server.
+Its form sends the same fields to the same address, with the fingerprint of the points they change, `confirmed=1`, and `counted_under`, the quality and the upgrades groups as they were when it was drawn.
+So the second save knows what another admin changed meanwhile (`a_save_made_meanwhile_is_neither_undone_nor_hidden`):
+
+- Other points refuse it, with 409 and `STALE_FORM`, as any group's form drawn before another save is refused.
+- Another resolution limit, language or switch has the change counted again under both, on the library as it is then. The screen comes back only when a title or a duplicate is counted now that was not under the settings it was drawn with, or when the upgrade engine was turned on in between. A copy that merely joined the library asks nothing (`a_copy_that_came_meanwhile_does_not_ask_again`).
+- A form with `confirmed=1` and no `counted_under` is asked about like any other.
+
+The save is made under the saves lock, and only over the points and the two groups it was judged by; when one of them changed in between, it is judged again.
+Points that are stored already are not saved a second time: a confirmed form sent twice leads to the same notice, and any other says that nothing was changed (`confirming_saves_what_was_shown`).
 
 ### The connections
 
@@ -1689,6 +1731,7 @@ It answers the details of the titles the library does not hold, and its image ho
 The release search stub finds one 1080p release for any title, so a title's availability box has an answer.
 The stored record names the account the stub says the token belongs to, as setup leaves it.
 One token, `tbmove-another` (`another_account_token` in the scenario's JSON), belongs to another account, so a save of it, with the release search address cleared, asks to confirm a move of the library; only the spec with JavaScript off confirms it, in a household of its own.
+The survey's third confirmation is that of the points (`settings-points`), reached by ruling H.264 out and lowering 1080p, of which the household holds many copies; `settings.spec.js` and the spec with JavaScript off confirm it, each in a household of its own.
 The `household-jellyfin` scenario is the household with a Jellyfin stub on loopback, whose address, key, library folder and server id the stored settings record holds, as a save of the connection leaves them, so the users page draws its Jellyfin column, a link form in each row, the Jellyfin account in the form that adds a user, and the webhook's address, from a stored secret.
 James has a password of his own and is linked to the account whose name, `FamilyLivingRoomTelevision2026`, is thirty characters long, so his row offers "Clear password" and draws that name above his select; Alex and Jo are linked to none.
 The name has no hyphen or space, so a line can break inside it only where the page allows, and its capitals make it wider than the select's greatest width.
@@ -1697,7 +1740,7 @@ The `setup` scenario is a database in which setup has not started: the settings 
 Its Jellyfin stub is the household's stub serving other data (`SETUP_JELLYFIN`): it lists two accounts, `sam` and `robin`, answers at once, and its item listing has `sam` with the first film, Northern Lights, played.
 The walk links the admin to `sam` on the admin step, since Jellyfin is now the only source of watch history at setup and the finished titles screen offers a title only to someone who has watched it.
 Walked with its suggestions, setup shows each of its seven screens, and the finished titles screen offers that one film.
-With Jellyfin there, the admin step's form and the users step's "Add user" read Jellyfin's accounts and say so while they wait, so the survey sees all twenty-one kinds of form that wait but a member's search and season and episode form, since the survey shows only the confirming screen of a member's change.
+With Jellyfin there, the admin step's form and the users step's "Add user" read Jellyfin's accounts and say so while they wait, so the survey sees all twenty-nine kinds of form that wait but a member's search and season and episode form, since the survey shows only the confirming screen of a member's change.
 The `setup-reading` scenario is the same at the library step while the first read of the library runs, 342 of 1,210 checked.
 `browser.rs` also has ordinary tests, which check in-process that the scenarios hold what the specs rely on.
 
@@ -1782,7 +1825,7 @@ Finding 11's fifth spec loads Jo's watchlist, whole and under "Cannot be fetched
 Finding 22: on setup's connections screen the API token's field is at most 20 rem wide, as on the Settings page, and no wider than there on a desktop, a group's fields are no wider than a section of the Settings page, its "Set" badge has a one-pixel frame, the note at the top is in the caution colour, and a field the screen refuses has an edge and a one-pixel outline in the problem colour.
 The users page of the household with Jellyfin is among the pages the survey visits, so its Jellyfin column, its link forms, "Clear password" and the Jellyfin account of the form that adds a user are measured with every other page.
 The `household-moved` scenario is the household after a move of the library to another account has finished, 3 releases brought over and 1 given up, as `account_move::save_state` leaves it, so the Settings page draws the move's line and its "Dismiss", which no other scenario draws; its Settings page is among the pages the survey visits.
-The spec for finding 13 checks that no page, in light or in dark, has more than one filled button, and that sign-in, Search, a title's page the admin does not list, setup's admin step, the two confirmation pages, a copy's search for the right title, a copy's two confirming screens and a member's confirming screen of a change of their own film each have theirs.
+The spec for finding 13 checks that no page, in light or in dark, has more than one filled button, and that sign-in, Search, a title's page the admin does not list, setup's admin step, the three confirmation pages, a copy's search for the right title, a copy's two confirming screens and a member's confirming screen of a change of their own film each have theirs.
 A screenshot spec saves every page of the scenarios in each project, in light and in dark, and on the two desktops the two users pages, the Finished titles page and setup's library step also at 768 and 1024 pixels.
 On `chromium` and `iphone` it also saves My watchlist in the rows view (`watchlist-rows.png`).
 It also saves each page that draws the notice of a change with one, after a change made with one of its own buttons in a household of its own: the library's Leaving filter after an add, whose notice stands under the heading; the library after "Keep forever" on the show under way, in the grid (`library-kept`) and in the rows (`library-rows-kept`), and on the film not found yet on a window of 360 by 560 (`library-short-kept`), My watchlist after "Put back" and the search page after an add, whose notices are in the card; My watchlist after "Remove" (`watchlist-removed`), whose notice stands under the heading; a title's page; and the users page.

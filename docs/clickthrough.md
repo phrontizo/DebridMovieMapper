@@ -15,7 +15,7 @@ Each table is a page and each row a control.
 "Result" says whether the press did what its words promise, by the check the walk makes for it, whether it was refused for a reason the page gives, or whether it failed.
 A link that leaves the pages is listed with where it leads, and not followed.
 
-71 pages, 1259 controls on them, 752 presses.
+72 pages, 1272 controls on them, 756 presses.
 
 ## signin
 
@@ -908,7 +908,7 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 
 ## settings
 
-In the `household` scenario, signed in as the admin: 16 controls, 7 controls pressed here.
+In the `household` scenario, signed in as the admin: 17 controls, 8 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
@@ -916,7 +916,8 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Save debrid service and release search" (Debrid service and release search) | POST /ui/settings/debrid (provider, token, scraper_addon_url, scraper_proxy_url, scraper_min_interval_ms) | 303, 200 | /ui/settings?unchanged=debrid | "Settings"; notice: "Nothing in the debrid service and release search settings was changed, so nothing was saved." | Done: says whether the settings were saved |
 | Button "Save TMDB key" (TMDB) | POST /ui/settings/tmdb (tmdb_api_key) | 303, 200 | /ui/settings?unchanged=tmdb | "Settings"; notice: "Nothing in the TMDB settings was changed, so nothing was saved." | Done: says whether the settings were saved |
 | Button "Save Jellyfin" (Jellyfin) | POST /ui/settings/jellyfin (jellyfin_url, jellyfin_api_key, jellyfin_rclone_mount_path) | 303, 200 | /ui/settings?unchanged=jellyfin | "Settings"; notice: "Nothing in the Jellyfin settings was changed, so nothing was saved." | Done: says whether the settings were saved |
-| Button "Save quality" (Quality) | POST /ui/settings/quality (max_resolution, audio_language, subtitle_language, prefer_hevc, quality_drawn) | 303, 200 | /ui/settings?unchanged=quality | "Settings"; notice: "Nothing in the quality settings was changed, so nothing was saved." | Done: says whether the settings were saved |
+| Button "Save quality" (Quality) | POST /ui/settings/quality (max_resolution, audio_language, subtitle_language, quality_drawn) | 303, 200 | /ui/settings?unchanged=quality | "Settings"; notice: "Nothing in the quality settings was changed, so nothing was saved." | Done: says whether the settings were saved |
+| Button "Save points" (Points) | POST /ui/settings/points (points_p2160, points_p1440, points_p1080, points_p720, points_p576, points_p480, points_remux, points_bluray, points_web, points_hdtv, points_hevc, points_av1, points_h264, points_another, points_sdr, points_hdr10, points_hdr10_plus, points_hlg, points_dolby_vision_with_hdr10, points_dolby_vision_only, points_step, points_drawn) | 303, 200 | /ui/settings?unchanged=points | "Settings"; notice: "Nothing in the points settings was changed, so nothing was saved." | Done: says whether the settings were saved |
 | Button "Save library" (Library) | POST /ui/settings/library (removal_delay_secs, fetch_budget_per_run, episode_file_names, library_drawn) | 303, 200 | /ui/settings?unchanged=library | "Settings"; notice: "Nothing in the library settings was changed, so nothing was saved." | Done: says whether the settings were saved |
 | Button "Save upgrades and clean-up" (Upgrades and clean-up) | POST /ui/settings/upgrades (upgrade_interval_secs, upgrade_budget_per_tick, upgrade_idle_secs, dedup_remove_duplicates, upgrades_drawn) | 303, 200 | /ui/settings?unchanged=upgrades | "Settings"; notice: "Nothing in the upgrade and clean-up settings was changed, so nothing was saved." | Done: says whether the settings were saved |
 | Button "Save advanced" (Advanced) | POST /ui/settings/advanced (scan_interval_secs, watchlist_sync_interval_secs, episode_check_interval_secs, jellyfin_sync_interval_secs, stall_timeout_secs, acquire_dead_timeout_secs, max_acquire_attempts, cdn_first_read_mb, advanced_drawn) | 303, 200 | /ui/settings?unchanged=advanced | "Settings"; notice: "Nothing in the advanced settings was changed, so nothing was saved." | Done: says whether the settings were saved |
@@ -959,6 +960,16 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Move the library" | POST /ui/settings/confirm (move) | 303, 200 | /ui/settings?saved=debrid | "Settings"; notice: "The debrid service and release search settings are saved and in use from now." | Done: says what the move did |
 | Link "Keep the present account" | GET /ui/settings | 200 | /ui/settings | "Settings" | Done: shows the page it names |
 
+## settings-points
+
+In the `household` scenario, signed in as the admin: 11 controls, 2 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
+
+| Control | Sent | Answer | Ended on | The page there | Result |
+|---|---|---|---|---|---|
+| Button "Save" | POST /ui/settings/points (points_step, points_p2160, points_p1440, points_p1080, points_p720, points_p576, points_p480, points_remux, points_bluray, points_web, points_hdtv, points_hevc, points_av1, points_h264, never_h264, points_another, points_sdr, points_hdr10, points_hdr10_plus, points_hlg, points_dolby_vision_with_hdr10, points_dolby_vision_only, points_drawn, counted_under, confirmed) | 303, 200 | /ui/settings?saved=points | "Settings"; notice: "The points are saved. They apply to what DMM fetches from now, and to the copies in the library in a day." | Done: says whether the settings were saved |
+| Link "Back to the settings" | GET /ui/settings | 200 | /ui/settings | "Settings" | Done: shows the page it names |
+
 ## users-jellyfin
 
 In the `household-jellyfin` scenario, signed in as the admin: 24 controls, 24 controls pressed here.
@@ -993,7 +1004,7 @@ Its frame, the navigation with "Sign out" and the footer, is pressed here for ev
 
 ## settings-moved
 
-In the `household-moved` scenario, signed in as the admin: 17 controls, 17 controls pressed here.
+In the `household-moved` scenario, signed in as the admin: 18 controls, 18 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is pressed here for every page of this scenario and person, which draw the same 9 controls.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
@@ -1010,7 +1021,8 @@ Its frame, the navigation with "Sign out" and the footer, is pressed here for ev
 | Button "Save debrid service and release search" (Debrid service and release search) | POST /ui/settings/debrid (provider, token, scraper_addon_url, scraper_proxy_url, scraper_min_interval_ms) | 303, 200 | /ui/settings?unchanged=debrid | "Settings"; notice: "Nothing in the debrid service and release search settings was changed, so nothing was saved." | Done: says whether the settings were saved |
 | Button "Save TMDB key" (TMDB) | POST /ui/settings/tmdb (tmdb_api_key) | 303, 200 | /ui/settings?unchanged=tmdb | "Settings"; notice: "Nothing in the TMDB settings was changed, so nothing was saved." | Done: says whether the settings were saved |
 | Button "Save Jellyfin" (Jellyfin) | POST /ui/settings/jellyfin (jellyfin_url, jellyfin_api_key, jellyfin_rclone_mount_path) | 303, 200 | /ui/settings?unchanged=jellyfin | "Settings"; notice: "Nothing in the Jellyfin settings was changed, so nothing was saved." | Done: says whether the settings were saved |
-| Button "Save quality" (Quality) | POST /ui/settings/quality (max_resolution, audio_language, subtitle_language, prefer_hevc, quality_drawn) | 303, 200 | /ui/settings?unchanged=quality | "Settings"; notice: "Nothing in the quality settings was changed, so nothing was saved." | Done: says whether the settings were saved |
+| Button "Save quality" (Quality) | POST /ui/settings/quality (max_resolution, audio_language, subtitle_language, quality_drawn) | 303, 200 | /ui/settings?unchanged=quality | "Settings"; notice: "Nothing in the quality settings was changed, so nothing was saved." | Done: says whether the settings were saved |
+| Button "Save points" (Points) | POST /ui/settings/points (points_p2160, points_p1440, points_p1080, points_p720, points_p576, points_p480, points_remux, points_bluray, points_web, points_hdtv, points_hevc, points_av1, points_h264, points_another, points_sdr, points_hdr10, points_hdr10_plus, points_hlg, points_dolby_vision_with_hdr10, points_dolby_vision_only, points_step, points_drawn) | 303, 200 | /ui/settings?unchanged=points | "Settings"; notice: "Nothing in the points settings was changed, so nothing was saved." | Done: says whether the settings were saved |
 | Button "Save library" (Library) | POST /ui/settings/library (removal_delay_secs, fetch_budget_per_run, episode_file_names, library_drawn) | 303, 200 | /ui/settings?unchanged=library | "Settings"; notice: "Nothing in the library settings was changed, so nothing was saved." | Done: says whether the settings were saved |
 | Button "Save upgrades and clean-up" (Upgrades and clean-up) | POST /ui/settings/upgrades (upgrade_interval_secs, upgrade_budget_per_tick, upgrade_idle_secs, dedup_remove_duplicates, upgrades_drawn) | 303, 200 | /ui/settings?unchanged=upgrades | "Settings"; notice: "Nothing in the upgrade and clean-up settings was changed, so nothing was saved." | Done: says whether the settings were saved |
 | Button "Save advanced" (Advanced) | POST /ui/settings/advanced (scan_interval_secs, watchlist_sync_interval_secs, episode_check_interval_secs, jellyfin_sync_interval_secs, stall_timeout_secs, acquire_dead_timeout_secs, max_acquire_attempts, cdn_first_read_mb, advanced_drawn) | 303, 200 | /ui/settings?unchanged=advanced | "Settings"; notice: "Nothing in the advanced settings was changed, so nothing was saved." | Done: says whether the settings were saved |
@@ -1306,7 +1318,7 @@ In the `setup` scenario, with nobody signed in: 2 controls, 2 controls pressed h
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
-| Button "Next: confirm" | POST /ui/setup/settings (max_resolution, audio_language, subtitle_language, prefer_hevc, quality_drawn, removal_delay_secs, fetch_budget_per_run, episode_file_names, library_drawn, upgrade_interval_secs, upgrade_budget_per_tick, upgrade_idle_secs, dedup_remove_duplicates, upgrades_drawn, scan_interval_secs, watchlist_sync_interval_secs, episode_check_interval_secs, jellyfin_sync_interval_secs, stall_timeout_secs, acquire_dead_timeout_secs, max_acquire_attempts, cdn_first_read_mb, advanced_drawn) | 303, 200 | /ui/setup | "First-start setup"; step "7 Confirm" | Done: goes on to the step it names |
+| Button "Next: confirm" | POST /ui/setup/settings (max_resolution, audio_language, subtitle_language, quality_drawn, removal_delay_secs, fetch_budget_per_run, episode_file_names, library_drawn, upgrade_interval_secs, upgrade_budget_per_tick, upgrade_idle_secs, dedup_remove_duplicates, upgrades_drawn, scan_interval_secs, watchlist_sync_interval_secs, episode_check_interval_secs, jellyfin_sync_interval_secs, stall_timeout_secs, acquire_dead_timeout_secs, max_acquire_attempts, cdn_first_read_mb, advanced_drawn) | 303, 200 | /ui/setup | "First-start setup"; step "7 Confirm" | Done: goes on to the step it names |
 | Button "Back" | POST /ui/setup/back | 303, 200 | /ui/setup | "First-start setup"; step "4 Existing library" | Done: goes back to the step before |
 
 ## setup-confirm

@@ -1074,6 +1074,54 @@ code {
   outline: 1px solid var(--problem);
 }
 
+/* The sentence under the heading of a group. */
+.settings section > .hint {
+  margin: 0 0 var(--space-4);
+}
+
+.setting-fields > .hint {
+  margin: 0;
+}
+
+/* The points of the kinds: three narrow columns, so the four tables stay tables on a phone, and as
+   wide in each of them, so the numbers stand under one another. The first column takes what is left
+   and its words wrap. */
+table.points {
+  max-width: 28rem;
+  table-layout: fixed;
+}
+
+table.points th:nth-child(2) {
+  width: 6rem;
+}
+
+table.points th:nth-child(3) {
+  width: 3.5rem;
+}
+
+table.points th[scope="row"] {
+  color: var(--text);
+  font-weight: 400;
+}
+
+/* "(default 0)" goes to the next line whole. */
+table.points .dim {
+  white-space: nowrap;
+}
+
+/* A kind's sentence or what is wrong with its number, on a line of its own right under it. */
+table.points tr:has(+ .under) > * {
+  border-bottom: 0;
+}
+
+table.points .under > td {
+  padding-top: 0;
+}
+
+table.points .under p {
+  margin: 0;
+}
+
 /* The library page and the shared title list. */
 
 .toolbar {

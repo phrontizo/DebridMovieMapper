@@ -38,11 +38,11 @@ When the filled record cannot be written, the start stops with "The points of th
 The record goes on holding `prefer_hevc` and `prefer_hdr` for a build that goes back.
 They are written as the points stand for them (`Points::switches`): HEVC on when it has more than 0 points, HDR on when any HDR or Dolby Vision kind has (`the_build_before_reads_a_record_with_points`).
 `load` and `to_config` derive them the same way, and read the stored two only when there are no points.
-The Settings page and setup still show the two switches, so `Settings::set_quality`, which both use to store the quality group, makes the points follow a switch that was turned (`Points::turn_switches`, `a_switch_turned_on_the_page_sets_its_points`).
+No page shows the two switches, so only an older build turns one, and the kept points then follow it when this build starts again (`Points::turn_switches`, `a_switch_turned_in_an_older_build_sets_its_points`).
 HEVC gets 15 or 0.
 HDR turned off takes each HDR and Dolby Vision kind above 0 to 0, and turned on it takes each one at 0 to 4; a number below 0 stays (`a_switch_that_is_turned_leaves_a_negative_number`).
-With all of them below 0 the switch therefore cannot be turned on, and the group goes on saying that it is off (`the_quality_group_says_what_the_points_stand_for`).
-Turning one is thus a change of the points, and its time is noted.
+With all of them below 0 turning it on changes nothing (`a_switch_with_no_number_to_raise_stays_off`).
+A form of the quality group gives a `QualityForm`, which holds the resolution and the two languages, and `QualityForm::put_in` leaves the group's switches as they are (`a_quality_form_leaves_the_switches_the_points_stand_for`).
 
 The fill logs at info where the points came from and, when it noted a time, that no copy is replaced, or deleted as a duplicate, for a day (`a_fill_that_notes_a_time_says_that_nothing_is_replaced_for_a_day`).
 Each start with a stored record also warns once of each time, that of the languages and that of the points, which lies in the future, as one noted by a clock that ran ahead does: the library is held until a day after it (`a_time_in_the_future_is_warned_about_at_start_up`).
@@ -92,6 +92,7 @@ When the raise cannot be written, the start stops with "The stall timeout could 
 A token is the stored one only when it is the stored provider's variable, so the other provider's token always differs.
 A Jellyfin address is compared without its trailing `/`s, as `JellyfinClient::new` reads it.
 `compose.yml` always passes `JELLYFIN_URL` and `JELLYFIN_RCLONE_MOUNT_PATH`, so while the record holds no Jellyfin connection, as after an admin cleared it on the page, neither is named (`env_differing_leaves_out_the_fixed_jellyfin_lines_while_no_jellyfin_is_set`).
+`PREFER_HEVC` and `PREFER_HDR` are never named: they say only which points a new database starts with, and the page has no such switch to make the record agree with them.
 It reads the environment's values with their parsers' warnings silenced (a `NoSubscriber` scope), since those values are not the ones the service uses.
 `warn_env_differing` logs one warning naming those variables, and that the Settings page holds them now, when there is at least one; it names variables only, never a value.
 `main` calls it right after `load_or_seed`, so a record just seeded from the environment never warns.
@@ -130,7 +131,7 @@ A whole number too large for the field's type is refused with "That number is to
 The note is "`code` is" followed by the warning's own advice (`config::LangCode::advice`), such as "haw is not a language code this build knows; using it as written. ...", and a keyword, a code taken silently or a value the field refuses has none (`a_language_code_the_service_warns_about_carries_the_warnings_advice`).
 `the_quality_form_takes_what_its_variables_took_and_refuses_the_rest` and the three tests beside it pin, for every field of the four groups, the smallest and the largest value taken, one beyond each, a blank, surrounding spaces and values that are not whole numbers.
 `points_from_form` reads the points: for each kind its number `points_<name>` and its box `never_<name>`, where `<name>` is the kind's name in the record (`points::KIND_FIELDS`), and the step as `points_step`.
-No page sends that form yet.
+The group "Points" of the Settings page sends that form, and so does the screen that asks before a change is saved (`ui.md`).
 A blank number is the one DMM starts with, and a box that is not sent is not ticked (`the_form_takes_what_the_record_holds`).
 Anything but a whole number within the limits is refused beside its own field, with "Type a whole number from -10,000 to 10,000." for a kind and "Type a whole number from 1 to 10,000." for the step (`the_form_refuses_a_fraction_a_word_and_a_number_out_of_range`, `the_step_is_at_least_1`).
 `RESOLUTION_CHOICES` and `EPISODE_NAMES_CHOICES` are the values the record stores for the two fields the page draws as choices.

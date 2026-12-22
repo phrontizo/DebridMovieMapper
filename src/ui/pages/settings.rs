@@ -1,7 +1,7 @@
 //! The admin's Settings page: every group of the settings record, each a form with its own Save
 //! (rule 6 of the settings design). The three connections come first, the provider with its token
-//! and the release search, the TMDB key and Jellyfin, then quality, the library, upgrades and
-//! clean-up, and the advanced values.
+//! and the release search, the TMDB key and Jellyfin, then quality, the points of the kinds of
+//! release, the library, upgrades and clean-up, and the advanced values.
 //!
 //! Every route needs a session whose user is an admin, judged from the user record read for the
 //! request, and answers 403 to anyone else, as the users page does. The page shows the stored
@@ -20,6 +20,8 @@
 //! or the server the record holds, saved as any other value, or a move to another (rules 14 and
 //! 16). A move saves nothing: the page asks the admin to confirm it, and holds the change in memory
 //! until then ([`PendingMoves`]), never in the page.
+//!
+//! A save of the points that reaches copies in the library is asked about first too ([`points`]).
 
 use super::{form_error, home_link, message, not_found};
 use crate::account_move::{is_shown, MoveState};
@@ -29,8 +31,8 @@ use crate::error::AppError;
 use crate::settings::{
     advanced_from_form, audio_language_note, audio_language_takes, episode_names_text,
     library_from_form, quality_from_form, subtitle_language_note, subtitle_language_takes,
-    unticked, upgrades_from_form, DeletingSwitch, FieldError, Settings, UpgradeSettings,
-    EPISODE_NAMES_CHOICES, PROVIDER_CHOICES, RESOLUTION_CHOICES,
+    unticked, upgrades_from_form, DeletingSwitch, FieldError, QualitySettings, Settings,
+    UpgradeSettings, EPISODE_NAMES_CHOICES, PROVIDER_CHOICES, RESOLUTION_CHOICES,
 };
 use crate::ui::html::{layout, Nav, Notice};
 use crate::ui::http::{page, read_form, redirect, Form, MAX_FORM_BYTES};
@@ -44,6 +46,7 @@ use std::collections::HashMap;
 use tracing::{info, warn};
 
 mod connections;
+mod points;
 
 /// For setup's tests of the sentence above a connection that cannot be used.
 #[cfg(test)]
@@ -53,6 +56,7 @@ pub(crate) use connections::{
     connection_outcome, test_stored, unusable, Outcome, PendingChange, PendingMoves, Saver,
     SETUP_LIBRARY_BUSY, SETUP_SYNC_BUSY,
 };
+use points::{DRAWN, STEP};
 
 /// The page.
 const SETTINGS: &str = "/ui/settings";
@@ -73,15 +77,16 @@ pub(crate) const RESOLUTION_SENTENCE: &str = "A change can bring a deletion forw
 pub(crate) const AUDIO_SENTENCE: &str = "A change also applies to the copies the library \
      already has, a day after you make it. Until then no copy is replaced or removed as a \
      duplicate, so you can put it back. After that, the upgrade engine replaces the copies whose \
-     sound is not in the new language, at most 20 a run. Each copy still being checked is checked \
-     against the new language at once, and one that fails is deleted.";
+     sound is not in the new language. It replaces at most 20 copies a run, whatever the reason. \
+     Each copy still being checked is checked against the new language at once, and one that fails \
+     is deleted.";
 /// Rule 10, beside the subtitle language, with rules 14, 24 and 29 of the unread-files design.
 pub(crate) const SUBTITLE_SENTENCE: &str = "A change also applies to the copies the library \
      already has, a day after you make it. Until then no copy is replaced or removed as a \
      duplicate, so you can put it back. After that, the upgrade engine replaces the copies without \
-     subtitles in the new language when it finds one with the same picture or better, at most 20 \
-     a run. Each copy still being checked is checked against the new language at once, and one \
-     that fails is deleted.";
+     subtitles in the new language when it finds one with the same picture or better. It replaces at \
+     most 20 copies a run, whatever the reason. Each copy still being checked is checked against the \
+     new language at once, and one that fails is deleted.";
 /// Rule 10, beside the removal delay.
 pub(crate) const REMOVAL_DELAY_SENTENCE: &str = "A title on no list leaves the library this long \
      after its last entry came off. Shortening it brings forward the removal of every title \
@@ -323,7 +328,7 @@ const JELLYFIN: [Field; 4] = [
     },
 ];
 
-const QUALITY: [Field; 5] = [
+const QUALITY: [Field; 3] = [
     Field {
         name: "max_resolution",
         label: "Highest resolution",
@@ -351,19 +356,16 @@ const QUALITY: [Field; 5] = [
         },
         hint: &[SUBTITLE_SENTENCE],
     },
-    Field {
-        name: "prefer_hevc",
-        label: "Prefer HEVC (H.265)",
-        kind: Kind::Switch,
-        hint: &[],
-    },
-    Field {
-        name: "prefer_hdr",
-        label: "Prefer HDR",
-        kind: Kind::Switch,
-        hint: &[],
-    },
 ];
+
+/// The one field of the points group that is not a kind's. The kinds stand above it in tables
+/// ([`points::tables`]).
+const POINTS: [Field; 1] = [Field {
+    name: STEP,
+    label: "Replace a copy when another scores at least this much more",
+    kind: Kind::Number,
+    hint: &[],
+}];
 
 const LIBRARY: [Field; 3] = [
     Field {
@@ -497,17 +499,19 @@ pub(crate) enum Group {
     Tmdb,
     Jellyfin,
     Quality,
+    Points,
     Library,
     Upgrades,
     Advanced,
 }
 
 impl Group {
-    pub(crate) const ALL: [Group; 7] = [
+    pub(crate) const ALL: [Group; 8] = [
         Group::Debrid,
         Group::Tmdb,
         Group::Jellyfin,
         Group::Quality,
+        Group::Points,
         Group::Library,
         Group::Upgrades,
         Group::Advanced,
@@ -520,6 +524,7 @@ impl Group {
             Group::Tmdb => "tmdb",
             Group::Jellyfin => "jellyfin",
             Group::Quality => "quality",
+            Group::Points => "points",
             Group::Library => "library",
             Group::Upgrades => "upgrades",
             Group::Advanced => "advanced",
@@ -536,6 +541,7 @@ impl Group {
             Group::Tmdb => "TMDB",
             Group::Jellyfin => "Jellyfin",
             Group::Quality => "Quality",
+            Group::Points => "Points",
             Group::Library => "Library",
             Group::Upgrades => "Upgrades and clean-up",
             Group::Advanced => "Advanced",
@@ -549,6 +555,7 @@ impl Group {
             Group::Tmdb => "TMDB",
             Group::Jellyfin => "Jellyfin",
             Group::Quality => "quality",
+            Group::Points => "points",
             Group::Library => "library",
             Group::Upgrades => "upgrade and clean-up",
             Group::Advanced => "advanced",
@@ -572,14 +579,15 @@ impl Group {
         matches!(self.saves(), Saves::Connection(_)).then_some("Saving…")
     }
 
-    /// What a save of the group is: a connection's, tested before it is saved (rule 12), or a save
-    /// of values.
+    /// What a save of the group is: a connection's, tested before it is saved (rule 12), one of the
+    /// points, which can ask first, or a save of values.
     fn saves(self) -> Saves {
         match self {
             Group::Debrid => Saves::Connection(Connection::Debrid),
             Group::Tmdb => Saves::Connection(Connection::Tmdb),
             Group::Jellyfin => Saves::Connection(Connection::Jellyfin),
             Group::Quality => Saves::Values(Values::Quality),
+            Group::Points => Saves::Points,
             Group::Library => Saves::Values(Values::Library),
             Group::Upgrades => Saves::Values(Values::Upgrades),
             Group::Advanced => Saves::Values(Values::Advanced),
@@ -592,6 +600,7 @@ impl Group {
             Group::Tmdb => &TMDB,
             Group::Jellyfin => &JELLYFIN,
             Group::Quality => &QUALITY,
+            Group::Points => &POINTS,
             Group::Library => &LIBRARY,
             Group::Upgrades => &UPGRADES,
             Group::Advanced => &ADVANCED,
@@ -609,6 +618,10 @@ impl Group {
             Group::Jellyfin => "The Jellyfin settings are saved and in use from now.",
             Group::Quality => {
                 "The quality settings are saved. They apply from the next run of each job."
+            }
+            Group::Points => {
+                "The points are saved. They apply to what DMM fetches from now, and to the copies \
+                 in the library in a day."
             }
             Group::Library => {
                 "The library settings are saved. They apply from the next run of each job, and \
@@ -632,6 +645,8 @@ impl Group {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Saves {
     Connection(Connection),
+    /// The points, which ask first when copies change ([`points::save`]).
+    Points,
     Values(Values),
 }
 
@@ -656,7 +671,7 @@ impl Connection {
     }
 }
 
-/// One of the four groups that are not connections.
+/// One of the four groups that are neither a connection nor the points.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Values {
     Quality,
@@ -713,8 +728,9 @@ fn tick_label(switch: DeletingSwitch) -> &'static str {
 }
 
 /// The value groups, whose forms carry the fingerprint of the group as it was drawn.
-pub(crate) const VALUE_GROUPS: [Group; 4] = [
+pub(crate) const VALUE_GROUPS: [Group; 5] = [
     Group::Quality,
+    Group::Points,
     Group::Library,
     Group::Upgrades,
     Group::Advanced,
@@ -725,6 +741,7 @@ pub(crate) const VALUE_GROUPS: [Group; 4] = [
 pub(crate) fn drawn_field(group: Group) -> Option<&'static str> {
     match group {
         Group::Quality => Some("quality_drawn"),
+        Group::Points => Some(DRAWN),
         Group::Library => Some("library_drawn"),
         Group::Upgrades => Some("upgrades_drawn"),
         Group::Advanced => Some("advanced_drawn"),
@@ -734,12 +751,18 @@ pub(crate) fn drawn_field(group: Group) -> Option<&'static str> {
 
 /// The fingerprint of value group `group` in the record `s`: a hash of the group's stored form,
 /// as 16 hex digits, which a form carries in its [`drawn_field`] so a save can tell whether the
-/// group changed after the form was drawn. No value group holds a secret. `None` for a
-/// connection's group.
+/// group changed after the form was drawn. The quality group is hashed without its two switches,
+/// which its form does not show and which follow the points. No value group holds a secret. `None`
+/// for a connection's group.
 pub(crate) fn fingerprint(group: Group, s: &Settings) -> Option<String> {
     use std::hash::{Hash, Hasher};
     let text = match group {
-        Group::Quality => serde_json::to_string(&s.quality),
+        Group::Quality => serde_json::to_string(&QualitySettings {
+            prefer_hevc: false,
+            prefer_hdr: false,
+            ..s.quality.clone()
+        }),
+        Group::Points => serde_json::to_string(&s.points),
         Group::Library => serde_json::to_string(&s.library),
         Group::Upgrades => serde_json::to_string(&s.upgrades),
         Group::Advanced => serde_json::to_string(&s.advanced),
@@ -826,9 +849,8 @@ pub(crate) fn stored_values(s: &Settings) -> HashMap<&'static str, String> {
     if let Some(budget) = u.upgrade_budget_per_tick {
         values.insert("upgrade_budget_per_tick", budget.to_string());
     }
+    values.extend(points::form_values(&s.points.clone().unwrap_or_default()));
     for (name, on) in [
-        ("prefer_hevc", q.prefer_hevc),
-        ("prefer_hdr", q.prefer_hdr),
         ("dedup_remove_duplicates", u.dedup_remove_duplicates),
         ("allow_resolution_downgrade", u.allow_resolution_downgrade),
     ] {
@@ -896,6 +918,9 @@ pub(crate) fn group_fields(
     // its mark when refused, on the Settings page and on setup's screens alike (finding 22).
     html! {
         div.setting-fields {
+            @if group == Group::Points {
+                (points::tables(values, &error))
+            }
             @for field in group.fields() {
                 @let value = match field.kind {
                     Kind::Secret => None,
@@ -1094,6 +1119,7 @@ where
                 (Ok(form), Saves::Connection(connection)) => {
                     save_connection(&ctx, connection, &form).await
                 }
+                (Ok(form), Saves::Points) => points::save(&ctx, &form).await,
                 (Ok(form), Saves::Values(values)) => save(&ctx, values, &form).await,
                 (Err(e), _) => form_error(e, Some(&ctx.user), SETTINGS, BACK_TO_SETTINGS),
             }
@@ -1147,7 +1173,7 @@ async fn save(ctx: &Ctx, values: Values, form: &Form) -> Response<Body> {
     let result = match values {
         Values::Quality => {
             change_group(app, group, drawn, quality_from_form(&get), |s, quality| {
-                s.set_quality(quality);
+                quality.put_in(&mut s.quality);
                 Ok(())
             })
             .await
@@ -1203,11 +1229,22 @@ async fn save(ctx: &Ctx, values: Values, form: &Form) -> Response<Body> {
         }
     };
     match result {
-        Ok(()) => {
-            info!("User {} saved the {} settings", ctx.user.id, group.slug());
-            redirect(&format!("{SETTINGS}?saved={}", group.slug()))
-        }
-        Err(SettingsNotChanged::Refused(GroupRefusal::Fields(errors))) => {
+        Ok(()) => saved(ctx, group),
+        Err(SettingsNotChanged::Refused(refusal)) => refused(ctx, group, form, refusal).await,
+        Err(SettingsNotChanged::Failed(e)) => not_saved(ctx, group, &e),
+    }
+}
+
+/// The answer to a save of `group` that went through.
+fn saved(ctx: &Ctx, group: Group) -> Response<Body> {
+    info!("User {} saved the {} settings", ctx.user.id, group.slug());
+    redirect(&format!("{SETTINGS}?saved={}", group.slug()))
+}
+
+/// The answer to `form`, sent for value group `group`, that saved nothing for `refusal`.
+async fn refused(ctx: &Ctx, group: Group, form: &Form, refusal: GroupRefusal) -> Response<Body> {
+    match refusal {
+        GroupRefusal::Fields(errors) => {
             let refused = Refused {
                 group,
                 sent: Some(form),
@@ -1216,12 +1253,8 @@ async fn save(ctx: &Ctx, values: Values, form: &Form) -> Response<Body> {
             };
             show(ctx, StatusCode::BAD_REQUEST, None, Some(refused)).await
         }
-        Err(SettingsNotChanged::Refused(GroupRefusal::Unchanged)) => {
-            redirect(&format!("{SETTINGS}?unchanged={}", group.slug()))
-        }
-        Err(SettingsNotChanged::Refused(
-            refusal @ (GroupRefusal::Stale | GroupRefusal::Unmarked),
-        )) => {
+        GroupRefusal::Unchanged => redirect(&format!("{SETTINGS}?unchanged={}", group.slug())),
+        GroupRefusal::Stale | GroupRefusal::Unmarked => {
             let (what, alert) = match refusal {
                 GroupRefusal::Unmarked => ("that carried no fingerprint", UNMARKED_FORM),
                 _ => ("drawn before another save of it", STALE_FORM),
@@ -1239,7 +1272,6 @@ async fn save(ctx: &Ctx, values: Values, form: &Form) -> Response<Body> {
             };
             show(ctx, StatusCode::CONFLICT, None, Some(refused)).await
         }
-        Err(SettingsNotChanged::Failed(e)) => not_saved(ctx, group, &e),
     }
 }
 
@@ -1384,6 +1416,9 @@ async fn show(
                         @let this = refused.as_ref().filter(|r| r.group == group);
                         section aria-labelledby=(heading) {
                             h2 id=(heading) { (group.heading()) }
+                            @if group == Group::Points {
+                                p.hint { (points::LEAD) }
+                            }
                             @for caution in unusable(&ctx.app.connections, group, &stored) {
                                 p.caution { (caution) }
                             }
@@ -1517,13 +1552,13 @@ mod tests {
         stored.jellyfin.url = Some("http://jellyfin.lan:8096".into());
         stored.jellyfin.api_key = Some("jf-key".into());
         stored.jellyfin.rclone_mount_path = Some("/media".into());
-        stored.set_quality(crate::settings::QualitySettings {
-            max_resolution: "720p".into(),
-            audio_language: "fra".into(),
-            subtitle_language: "en".into(),
-            prefer_hevc: false,
-            prefer_hdr: true,
+        stored = stored.with_points(crate::points::Points {
+            step: 45,
+            ..crate::points::Points::seeded(false, true)
         });
+        stored.quality.max_resolution = "720p".into();
+        stored.quality.audio_language = "fra".into();
+        stored.quality.subtitle_language = "en".into();
         stored.library.removal_delay_secs = 4567;
         stored.library.fetch_budget_per_run = 11;
         stored.library.episode_file_names = "original".into();
@@ -1546,6 +1581,7 @@ mod tests {
                 && stored.tmdb != d.tmdb
                 && stored.jellyfin != d.jellyfin
                 && stored.quality != d.quality
+                && stored.points != d.points
                 && stored.library != d.library
                 && stored.upgrades != d.upgrades
                 && stored.advanced != d.advanced
@@ -1556,7 +1592,7 @@ mod tests {
     /// What the form posting to `action` sends as the page drew it, as a browser sends it: each
     /// text field with its value, each choice with its chosen option, and each ticked box with its
     /// value. Read from the page alone, so the names are the page's.
-    fn sent_by(body: &str, action: &str) -> String {
+    pub(super) fn sent_by(body: &str, action: &str) -> String {
         let start = body
             .find(&format!(r#"<form method="post" action="{action}""#))
             .unwrap_or_else(|| panic!("no form for {action}"));
@@ -1564,7 +1600,8 @@ mod tests {
         let attr = |tag: &str, name: &str| {
             let marker = format!(r#" {name}=""#);
             let at = tag.find(&marker)? + marker.len();
-            Some(tag[at..at + tag[at..].find('"')?].to_string())
+            let value = &tag[at..at + tag[at..].find('"')?];
+            Some(value.replace("&quot;", "\"").replace("&amp;", "&"))
         };
         let mut sent = form_urlencoded::Serializer::new(String::new());
         for (at, _) in form.match_indices("<input ") {
@@ -1748,6 +1785,7 @@ mod tests {
         let config = f.app.config.get();
         let posts = [
             ("/ui/settings/quality", "max_resolution=720p"),
+            ("/ui/settings/points", "points_step=5"),
             ("/ui/settings/library", "removal_delay_secs=0"),
             ("/ui/settings/upgrades", "upgrade_interval_secs=0"),
             ("/ui/settings/advanced", "scan_interval_secs=10"),
@@ -1806,11 +1844,18 @@ mod tests {
         let (status, body) = f.get("/ui/settings").await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("<h1>Settings</h1>"), "{body}");
-        for heading in ["Quality", "Library", "Upgrades and clean-up", "Advanced"] {
+        for heading in [
+            "Quality",
+            "Points",
+            "Library",
+            "Upgrades and clean-up",
+            "Advanced",
+        ] {
             assert!(body.contains(&format!(">{heading}</h2>")), "{heading}");
         }
         for (path, save) in [
             ("/ui/settings/quality", "Save quality"),
+            ("/ui/settings/points", "Save points"),
             ("/ui/settings/library", "Save library"),
             ("/ui/settings/upgrades", "Save upgrades and clean-up"),
             ("/ui/settings/advanced", "Save advanced"),
@@ -1829,6 +1874,9 @@ mod tests {
         for (name, value) in [
             ("audio_language", "fra"),
             ("subtitle_language", "en"),
+            ("points_hevc", "0"),
+            ("points_hlg", "4"),
+            ("points_step", "45"),
             ("removal_delay_secs", "4567"),
             ("fetch_budget_per_run", "11"),
             ("upgrade_interval_secs", "0"),
@@ -1851,8 +1899,6 @@ mod tests {
             assert!(!tag.contains("aria-invalid"), "{name}: {tag}");
         }
         for (name, on) in [
-            ("prefer_hevc", false),
-            ("prefer_hdr", true),
             ("dedup_remove_duplicates", false),
             ("allow_resolution_downgrade", true),
         ] {
@@ -1949,7 +1995,7 @@ mod tests {
     #[tokio::test]
     async fn the_settings_pages_notice_stands_under_its_heading_and_its_way_back_names_no_card() {
         let f = fixture().await;
-        let form = "max_resolution=2160p&audio_language=ENG&subtitle_language=en&prefer_hdr=on";
+        let form = "max_resolution=2160p&audio_language=ENG&subtitle_language=en";
         let resp = f.post_as_drawn("/ui/settings/quality", form).await;
         let to = location(&resp).to_string();
         assert_eq!(to, "/ui/settings?saved=quality");
@@ -1966,7 +2012,7 @@ mod tests {
     #[tokio::test]
     async fn a_save_of_values_that_changes_nothing_says_so_and_writes_nothing() {
         let f = fixture().await;
-        let form = "max_resolution=2160p&audio_language=ENG&subtitle_language=en&prefer_hdr=on";
+        let form = "max_resolution=2160p&audio_language=ENG&subtitle_language=en";
         let resp = f.post_as_drawn("/ui/settings/quality", form).await;
         assert_eq!(location(&resp), "/ui/settings?saved=quality");
         let before = f.stored().await;
@@ -1995,7 +2041,7 @@ mod tests {
         let resp = f
             .post_as_drawn(
                 "/ui/settings/quality",
-                "max_resolution=2160p&audio_language=ENG&subtitle_language=en&prefer_hdr=on",
+                "max_resolution=2160p&audio_language=ENG&subtitle_language=en",
             )
             .await;
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
@@ -2007,29 +2053,26 @@ mod tests {
                 max_resolution: "2160p".into(),
                 audio_language: "eng".into(),
                 subtitle_language: "en".into(),
-                prefer_hevc: false,
-                prefer_hdr: true,
+                ..before.quality.clone()
             }
         );
         assert_eq!(
             Settings {
                 quality: before.quality.clone(),
-                points: before.points.clone(),
                 ..stored.clone()
             },
             before,
-            "only the quality group changed, and the points its two switches stand for"
-        );
-        assert_eq!(
-            stored.points,
-            Some(crate::points::Points::seeded(false, true))
+            "only the quality group changed"
         );
         let config = f.app.config.get();
         assert_eq!(
             config.acquisition.prefs.max_resolution,
             MaxResolution::P2160
         );
-        assert_eq!(config.acquisition.prefs.points.switches(), (false, true));
+        assert_eq!(
+            Some(&config.acquisition.prefs.points),
+            before.points.as_ref()
+        );
         assert!(changed.has_changed().unwrap(), "the jobs are woken");
         let (status, body) = f.get(location(&resp)).await;
         assert_eq!(status, StatusCode::OK);
@@ -2270,11 +2313,11 @@ mod tests {
         assert!(Arc::ptr_eq(&f.app.config.get(), &config));
         assert!(!changed.has_changed().unwrap());
 
-        // A refused quality form keeps its boxes as they were sent, and its other values.
+        // A refused quality form keeps its other values.
         let resp = f
             .post_as_drawn(
                 "/ui/settings/quality",
-                "max_resolution=720p&audio_language=english&subtitle_language=en&prefer_hdr=on",
+                "max_resolution=720p&audio_language=english&subtitle_language=en",
             )
             .await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -2282,8 +2325,6 @@ mod tests {
         assert!(block(&body, "audio_language").contains(
             "Type original for the title's languages, or a language code such as en or eng."
         ));
-        assert!(control(&body, "prefer_hdr").contains("checked"));
-        assert!(!control(&body, "prefer_hevc").contains("checked"));
         assert!(options(&body, "max_resolution").contains(r#"<option value="720p" selected>"#));
         assert!(control(&body, "subtitle_language").contains(r#"value="en""#));
         assert_eq!(f.store.raw_ui_setting_row(SETTINGS_KEY), before);
@@ -2475,8 +2516,8 @@ mod tests {
     }
 
     /// Rules 14 and 29 of the unread-files design: each language field says that a change reaches
-    /// the copies the library already has, a day later and at most 20 a run, and what it does to a
-    /// copy still being checked.
+    /// the copies the library already has, a day later, and what it does to a copy still being
+    /// checked. The 20 copies of a run count every replacement (rule 28 of the points design).
     #[tokio::test]
     async fn the_language_fields_say_a_change_reaches_the_copies_the_library_has() {
         let f = fixture().await;
@@ -2487,8 +2528,9 @@ mod tests {
                 "A change also applies to the copies the library already has, a day after you \
                  make it. Until then no copy is replaced or removed as a duplicate, so you can \
                  put it back. After that, the upgrade engine replaces the copies whose sound is \
-                 not in the new language, at most 20 a run. Each copy still being checked is \
-                 checked against the new language at once, and one that fails is deleted.",
+                 not in the new language. It replaces at most 20 copies a run, whatever the \
+                 reason. Each copy still being checked is checked against the new language at \
+                 once, and one that fails is deleted.",
             ),
             (
                 "subtitle_language",
@@ -2496,8 +2538,9 @@ mod tests {
                  make it. Until then no copy is replaced or removed as a duplicate, so you can \
                  put it back. After that, the upgrade engine replaces the copies without \
                  subtitles in the new language when it finds one with the same picture or \
-                 better, at most 20 a run. Each copy still being checked is checked against the \
-                 new language at once, and one that fails is deleted.",
+                 better. It replaces at most 20 copies a run, whatever the reason. Each copy \
+                 still being checked is checked against the new language at once, and one that \
+                 fails is deleted.",
             ),
         ] {
             let field_block = block(&body, field);
@@ -2736,12 +2779,16 @@ mod tests {
             ),
             (
                 Group::Quality,
+                &["max_resolution", "audio_language", "subtitle_language"][..],
+            ),
+            (
+                Group::Points,
                 &[
-                    "max_resolution",
-                    "audio_language",
-                    "subtitle_language",
-                    "prefer_hevc",
-                    "prefer_hdr",
+                    "points_p2160",
+                    "never_p2160",
+                    "points_dolby_vision_only",
+                    "never_dolby_vision_only",
+                    "points_step",
                 ][..],
             ),
             (
@@ -2860,7 +2907,7 @@ mod tests {
     }
 
     /// `form`, a sent form, without the field `name`.
-    fn without(form: &str, name: &str) -> String {
+    pub(super) fn without(form: &str, name: &str) -> String {
         let mut sent = form_urlencoded::Serializer::new(String::new());
         for (n, v) in form_urlencoded::parse(form.as_bytes()).filter(|(n, _)| n != name) {
             sent.append_pair(&n, &v);
@@ -2879,6 +2926,7 @@ mod tests {
         for (group, field, value, fingerprint_sent) in [
             ("library", "removal_delay_secs", "60", None),
             ("quality", "max_resolution", "720p", None),
+            ("points", "points_step", "45", None),
             ("advanced", "scan_interval_secs", "120", Some("")),
         ] {
             let action = format!("/ui/settings/{group}");
@@ -2944,6 +2992,7 @@ mod tests {
         for (group, field, stale_value, other_value) in [
             ("library", "removal_delay_secs", "60", "120"),
             ("quality", "max_resolution", "720p", "2160p"),
+            ("points", "points_step", "45", "50"),
         ] {
             let action = format!("/ui/settings/{group}");
             let saved = format!("/ui/settings?saved={group}");

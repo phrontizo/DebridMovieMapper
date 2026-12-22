@@ -72,7 +72,7 @@ function contrast(a, b) {
 test('finding 35 of the follow-up: a box focused from the keyboard has the 2 pixel ring in the accent, 3 to 1 against the page', async ({ page, context }, testInfo) => {
   await signIn(context, s, 'admin');
   await page.goto(at(s, '/ui/settings'));
-  const box = page.getByLabel('Prefer HDR');
+  const box = page.getByLabel('Clear the release search address');
   const measured = {};
   for (const scheme of ['light', 'dark']) {
     await page.emulateMedia({ colorScheme: scheme });
@@ -123,7 +123,7 @@ test("finding 35 of the follow-up: under forced colours a box is the browser's o
   test.skip(testInfo.project.name !== 'chromium', 'Chromium emulates forced colours');
   await signIn(context, s, 'admin');
   await page.goto(at(s, '/ui/settings'));
-  const box = page.getByLabel('Prefer HDR');
+  const box = page.getByLabel('Clear the release search address');
   const seen = {};
   for (const forcedColors of ['none', 'active']) {
     await page.emulateMedia({ forcedColors });

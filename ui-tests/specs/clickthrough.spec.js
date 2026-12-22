@@ -257,7 +257,7 @@ const LEADS_TO = [
     when: (c) => post('/ui/list/keep')(c) && c.hidden.keep === '0',
     holds: listNotice(/ is no longer kept forever( on .+'s list)?\.$/),
   },
-  { says: 'says whether the settings were saved', when: post(/^\/ui\/settings\/(debrid|tmdb|jellyfin|quality|library|upgrades|advanced)$/), holds: notice },
+  { says: 'says whether the settings were saved', when: post(/^\/ui\/settings\/(debrid|tmdb|jellyfin|quality|points|library|upgrades|advanced)$/), holds: notice },
   { says: 'says what the move did', when: post('/ui/settings/confirm'), holds: notice },
   {
     // "Dismiss" takes the line of a finished move away: no notice of the page is that line.

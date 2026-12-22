@@ -1,7 +1,11 @@
-// A Settings save that the page refuses marks the refused field and says why beside it.
+// A Settings save that the page refuses marks the refused field and says why beside it. A change of
+// the points that reaches copies in the library says what it does and asks before it is saved, and
+// its four tables can be used on a window of 320 pixels.
 import { test, expect } from '@playwright/test';
-import { keep } from '../lib/measure.js';
-import { at, scenario, signIn } from '../lib/scenario.js';
+import { reachableControls, sidewaysScroll } from '../lib/inpage.js';
+import { keep, shotPath } from '../lib/measure.js';
+import { at, scenario, signIn, start } from '../lib/scenario.js';
+import { askToChangeThePoints, theme } from '../lib/survey.js';
 
 const s = scenario(test, 'household');
 
@@ -63,7 +67,7 @@ test("a refused tick's words and its box's edge are in the problem colour, with 
   const tick = page.getByLabel('I have read what replacing copies above the highest resolution deletes.');
   await expect(tick).toHaveAttribute('aria-invalid', 'true');
   const label = page.locator('label.check').filter({ has: tick });
-  const other = page.locator('label.check').filter({ has: page.getByLabel('Prefer HDR') });
+  const other = page.locator('label.check').filter({ has: page.getByLabel('Clear the release search address') });
   const edges = {};
   for (const scheme of ['light', 'dark']) {
     await page.emulateMedia({ colorScheme: scheme });
@@ -86,6 +90,98 @@ test("a refused tick's words and its box's edge are in the problem colour, with 
     expect(await label.evaluate((l) => getComputedStyle(l).color), `${scheme}, focused`).toBe(problem);
   }
   await keep(testInfo, 'followup-35-refused-box', edges);
+});
+
+test('a change of the points says what it does to the library, and is saved once it is confirmed', async ({ page, context }) => {
+  const h = await start('household');
+  await signIn(context, h, 'admin');
+  await page.goto(at(h, '/ui/settings'));
+  await askToChangeThePoints(page);
+  const counts = page.getByRole('main').getByRole('listitem');
+  await expect(counts.first()).toHaveText(
+    /^\d+ copies are of a kind you rule out\. DMM replaces each when it finds a release you allow\.$/,
+  );
+  await expect(counts.nth(1)).toHaveText(/^\d+ copies lose points\.$/);
+  await expect(page.getByText('Nothing in the library changes for a day')).toBeVisible();
+
+  // The way back saves nothing.
+  await page.getByRole('link', { name: 'Back to the settings' }).click();
+  const height = page.getByRole('textbox', { name: /^1080p/ });
+  await expect(height).toHaveValue('1080');
+
+  // From the keyboard alone: the number, its tick, and the two buttons.
+  await height.focus();
+  await page.keyboard.press('ControlOrMeta+a');
+  await page.keyboard.type('900');
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Space');
+  await expect(page.getByRole('checkbox', { name: 'Never: 1080p' })).toBeChecked();
+  await page.keyboard.press('Enter');
+  await page.getByRole('heading', { level: 1, name: 'Change the points?' }).waitFor();
+  const save = page.getByRole('button', { name: 'Save' });
+  await save.focus();
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('status')).toHaveText(/^The points are saved\./);
+  await expect(height).toHaveValue('900');
+  await expect(page.getByRole('checkbox', { name: 'Never: 1080p' })).toBeChecked();
+});
+
+test('the four tables of the points can be used on a window of 320 pixels', async ({ page, context }, testInfo) => {
+  const h = await start('household');
+  await signIn(context, h, 'admin');
+  const size = page.viewportSize();
+  const group = page.getByRole('region', { name: 'Points' });
+  const measured = {};
+  for (const width of [320, size.width]) {
+    await page.setViewportSize({ width, height: size.height });
+    await page.goto(at(h, '/ui/settings'));
+    await page.getByRole('textbox', { name: /^AV1/ }).fill('many');
+    await page.getByRole('button', { name: 'Save points' }).click();
+    const refused = page.getByRole('textbox', { name: /^AV1/ });
+    await expect(refused).toHaveAccessibleDescription(
+      'Many players cannot play it. Type a whole number from -10,000 to 10,000.',
+    );
+    await expect(group.getByRole('table')).toHaveCount(4);
+    const rows = await group.locator('tbody tr:not(.under)').evaluateAll((rows) =>
+      rows.map((row) => {
+        const [kind, number, never] = [...row.cells].map((cell) => cell.getBoundingClientRect());
+        const box = row.querySelector('input[type="text"]').getBoundingClientRect();
+        const tick = row.querySelector('label.cell').getBoundingClientRect();
+        return {
+          words: row.cells[0].textContent.trim(),
+          kind: kind.width,
+          number: box.width,
+          tick: { width: tick.width, height: tick.height },
+          inOrder: kind.right <= number.left + 0.5 && number.right <= never.left + 0.5,
+        };
+      }),
+    );
+    const sideways = await page.evaluate(sidewaysScroll);
+    const unreached = (await page.evaluate(reachableControls)).filter((c) => !c.reached);
+    measured[width] = { rows, sideways, unreached };
+    for (const scheme of ['light', 'dark']) {
+      await theme(page, scheme);
+      await group.screenshot({ path: shotPath(testInfo, scheme, `settings-points-group-${width}`) });
+    }
+    await theme(page, 'light');
+    expect(rows).toHaveLength(20);
+    for (const row of rows) {
+      expect(row.inOrder, JSON.stringify(row)).toBe(true);
+      expect(row.kind, JSON.stringify(row)).toBeGreaterThanOrEqual(80);
+      // "-10000" fits, and the tick has a finger's width.
+      expect(row.number, JSON.stringify(row)).toBeGreaterThanOrEqual(72);
+      expect(row.tick.width, JSON.stringify(row)).toBeGreaterThanOrEqual(44);
+    }
+    expect(sideways.overflow).toBeLessThanOrEqual(0);
+    expect(unreached).toEqual([]);
+  }
+  await page.setViewportSize({ width: 320, height: size.height });
+  await page.goto(at(h, '/ui/settings'));
+  await askToChangeThePoints(page);
+  expect((await page.evaluate(sidewaysScroll)).overflow).toBeLessThanOrEqual(0);
+  await page.screenshot({ path: shotPath(testInfo, 'light', 'settings-points-320'), fullPage: true });
+  await page.setViewportSize(size);
+  await keep(testInfo, 'points-320', measured);
 });
 
 test("a switch's box is level with the first line of its label, on a phone too", async ({ page, context }) => {

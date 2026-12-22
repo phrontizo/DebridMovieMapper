@@ -1,5 +1,5 @@
 // Every page of the scenarios, one after another in one tab: the sign-in page signed out, every
-// page of the household as its admin, the page an unknown address answers, the two confirmation
+// page of the household as its admin, the page an unknown address answers, the three confirmation
 // pages, the users page of the household with Jellyfin, the Settings page after a finished move,
 // the three pages a member sees differently, the member's change of a title on her own list,
 // every setup screen of a fresh setup scenario, and setup's library step while the first read of
@@ -21,6 +21,17 @@ const stop = (name, scenario, who, show) => ({ name, scenario, who, show });
 const go = (path) => (page, s) => page.goto(at(s, typeof path === 'function' ? path(s) : path));
 
 /**
+ * On the Settings page: rule H.264 out and lower 1080p, which nearly every copy of the household is
+ * of, and send the form, which the screen that asks to confirm answers.
+ */
+export async function askToChangeThePoints(page) {
+  await page.getByRole('checkbox', { name: 'Never: H.264' }).check();
+  await page.getByRole('textbox', { name: /^1080p/ }).fill('900');
+  await page.getByRole('button', { name: 'Save points' }).click();
+  await page.getByRole('heading', { level: 1, name: 'Change the points?' }).waitFor();
+}
+
+/**
  * The survey's stops, in the order it visits them. Each is a page: its name, the scenario it is in
  * (`household`, `household-jellyfin`, `household-moved`, `setup` or `setup-reading`), who is
  * signed in there (`admin`, `member`, or `null` for nobody), and `show(page, s, after)`, which
@@ -35,8 +46,9 @@ const go = (path) => (page, s) => page.goto(at(s, typeof path === 'function' ? p
 export const STOPS = [
   stop(signInPage.name, 'household', null, go(signInPage.path)),
   ...[...householdPages, notFoundPage].map((p) => stop(p.name, 'household', 'admin', go(p.path))),
-  // The two pages that ask to confirm, which only a link or a form reaches: removing the member,
-  // and moving the library to another account. Neither changes anything until it is confirmed.
+  // The three pages that ask to confirm, which only a link or a form reaches: removing the member,
+  // moving the library to another account, and changing the points of kinds the library holds. None
+  // changes anything until it is confirmed.
   stop('user-remove', 'household', 'admin', async (page, s) => {
     await page.goto(at(s, '/ui/users'));
     const member = page.locator('tr').filter({ has: page.locator('td', { hasText: new RegExp(`^${s.users.member.name}$`) }) });
@@ -50,6 +62,10 @@ export const STOPS = [
     await page.getByLabel('Clear the release search address').check();
     await page.getByRole('button', { name: 'Save debrid service and release search' }).click();
     await page.getByRole('heading', { level: 1, name: 'Move the library to another account?' }).waitFor();
+  }),
+  stop('settings-points', 'household', 'admin', async (page, s) => {
+    await page.goto(at(s, '/ui/settings'));
+    await askToChangeThePoints(page);
   }),
   // The users page draws its Jellyfin column, its link forms, "Clear password" and the Jellyfin
   // account of a new user only with Jellyfin.

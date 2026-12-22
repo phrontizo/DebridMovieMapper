@@ -259,7 +259,7 @@ test('finding 13: no page has more than one filled button, in light and in dark'
   await keep(testInfo, 'finding-13', { crowded: Object.fromEntries(crowded), filled });
   expect(Object.keys(filled)).toHaveLength(visited.length * 2);
   // The screens whose main action is filled: sign-in, Search, a title the admin does not list,
-  // every setup screen that takes setup forward, the two confirmations, the one that deletes in the
+  // every setup screen that takes setup forward, the three confirmations, the one that deletes in the
   // problem colour, and the search for a copy's right title, the season and episode of a show
   // chosen for a copy's file, a copy's two confirming screens, the form that marks a copy as bad,
   // the screens that keep a copy's file and stop keeping one, and the screen that confirms a
@@ -271,6 +271,8 @@ test('finding 13: no page has more than one filled button, in light and in dark'
     ['setup-admin dark', ['Next: connections']],
     ['user-remove light', [`Remove ${s.users.member.name}`]],
     ['settings-move dark', ['Move the library']],
+    ['settings-points light', ['Save']],
+    ['settings-points dark', ['Save']],
     ['copy-change-search light', ['Search']],
     ['copy-change-episode dark', ['Next']],
     ['copy-change-confirm light', ['Change it']],

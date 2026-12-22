@@ -552,12 +552,11 @@ mod tests {
         .await
     }
 
-    /// Turn the switch HDR on in `s`, as a save of the quality group does.
+    /// Give each HDR and Dolby Vision kind of `s` the points the switch HDR stood for.
     fn turn_hdr_on(s: &mut Settings) {
-        s.set_quality(crate::settings::QualitySettings {
-            prefer_hdr: true,
-            ..s.quality.clone()
-        });
+        *s = s
+            .clone()
+            .with_points(crate::points::Points::seeded(true, true));
     }
 
     /// Rule 18: a save the store refuses changes nothing. The new token, Jellyfin address and

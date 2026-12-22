@@ -5,7 +5,7 @@ The rule numbers are those of the design `docs/superpowers/specs/2026-12-21-poin
 The module does no I/O.
 The settings record holds the points an admin set (`settings.md`), and the running configuration carries them as `QualityPrefs::points`.
 Search results are ranked by them (`release.md`), and so is every copy, by the comparisons below.
-Until a page can set the points, the two switches for HEVC and HDR set them.
+An admin sets them on the Settings page (`ui.md`).
 
 ## The kinds
 
@@ -33,7 +33,7 @@ A camera recording and an untagged source both have tier 0 and are `None`.
 `Points` holds a `Kind` for each of the 20 kinds, which is its points and whether "Never" is ticked, and the step, which is how many more points another copy needs to replace one.
 `Points::default` is the table DMM starts with (rule 1), with a step of 20.
 `Points::seeded` is that table for a database whose switches HEVC and HDR stood as given: 0 for HEVC where it was off, and 4 for each HDR and Dolby Vision kind where HDR was on (rule 5).
-`Points::switches` goes the other way and says how the two switches stand for some points, and `turn_switches` sets the points of a switch that is turned (`settings.md`).
+`Points::switches` goes the other way and says how the two switches stand for some points, and `turn_switches` sets the points of a switch that an older build turned (`settings.md`).
 `KIND_FIELDS` names each kind as the record writes it, with its two fields in the Settings page's form.
 
 A kind has from -10,000 to 10,000 points and the step is from 1 to 10,000 (`KIND_LIMITS`, `STEP_LIMITS`).
@@ -51,6 +51,8 @@ A known copy therefore never has fewer points than an unknown one of the same re
 `Points::ruled_out` gives the first stated kind that is "Never", in the order of the rows.
 A kind that nothing says rules nothing out, though it counts as the lowest or as SDR (rule 8).
 A stated kind rules a copy out even when its resolution or source is not known.
+
+`revalued` says what a change from one set of points to another does to one copy, for the screen that asks before the change is saved (rule 29, `ui.md`): whether the new points alone rule its kind out, and whether its total falls, rises or stays (`a_change_rules_a_copy_out_once_and_moves_its_points_either_way`).
 
 ## Comparing two copies
 

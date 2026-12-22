@@ -113,6 +113,8 @@ The first start writes the record whatever it lacks, so after a start that lacke
 - `PREFER_HEVC` (default: `true`) / `PREFER_HDR` (default: `false`) — whether HEVC and HDR/Dolby-Vision encodes earn points.
   They seed the points of a new database: `PREFER_HEVC=false` gives HEVC 0 points where it otherwise has 15, and `PREFER_HDR=true` gives each HDR and Dolby Vision kind 4 where it otherwise has 0 (`Points::seeded`).
   The points decide which release is fetched and which copy is served, replaced and removed (`docs/modules/points.md`), and no variable sets any other of them.
+  An admin sets them all in the group "Points" of the Settings page, each from -10,000 to 10,000 with a tick "Never", and the step, from 1 to 10,000 (`docs/modules/ui.md`).
+  The start-up warning that names variables the stored settings differ from leaves these two out, since they say only what a new database starts with (`settings::env_differing`).
 
 ### Library
 

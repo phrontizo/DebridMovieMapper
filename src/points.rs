@@ -606,6 +606,26 @@ pub fn is_ruled_out(q: &QualitySummary, prefs: &QualityPrefs) -> bool {
     !q.kinds_due && prefs.points.ruled_out(&q.kinds()).is_some()
 }
 
+/// What a change of the points does to one copy, for the screen that asks before it is saved
+/// (rule 29).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Revalued {
+    /// The new points rule its kind out and the old ones do not.
+    pub ruled_out: bool,
+    /// Its points under the new set against those under the old one: `Less` when it loses some.
+    pub points: std::cmp::Ordering,
+}
+
+/// What a change from `old` to `new` does to a copy of quality `q`. Its kinds are those known now,
+/// from the file or, while that waits to be read, from its names ([`Rank::due`] says which).
+pub fn revalued(q: Option<&QualitySummary>, old: &Points, new: &Points) -> Revalued {
+    let kinds = q.map(QualitySummary::kinds).unwrap_or_default();
+    Revalued {
+        ruled_out: new.ruled_out(&kinds).is_some() && old.ruled_out(&kinds).is_none(),
+        points: new.total(&kinds).cmp(&old.total(&kinds)),
+    }
+}
+
 /// Whether the resolution or the source of `q` is not known. Such a copy counts as the lowest in
 /// the other rows (rule 7), and any known release of at least its points replaces it
 /// ([`improvement`]). A copy above `ceiling` (`MAX_RESOLUTION`) never counts as unknown: its
@@ -1707,6 +1727,30 @@ mod tests {
         assert!(!takes(Some(&better), Some(&due(&worse))));
         assert!(!takes(Some(&better), None));
         assert!(!takes(None, Some(&worse)));
+    }
+
+    /// Rule 29: a kind that was ruled out before is no news, and a copy nothing is known of loses
+    /// points with the lowest of its rows (rule 7).
+    #[test]
+    fn a_change_rules_a_copy_out_once_and_moves_its_points_either_way() {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        let old = Points::default();
+        let mut new = old.clone();
+        new.remux = Kind {
+            points: 90,
+            never: true,
+        };
+        new.hdtv.points = -5;
+        let says = |q: Option<&QualitySummary>, from: &Points, to: &Points| {
+            let change = revalued(q, from, to);
+            (change.ruled_out, change.points)
+        };
+        let remux = q(1080, 8_000);
+        assert_eq!(says(Some(&remux), &old, &new), (true, Greater));
+        assert_eq!(says(Some(&remux), &new, &old), (false, Less));
+        assert_eq!(says(Some(&remux), &new, &new), (false, Equal));
+        assert_eq!(says(Some(&q(1080, 6_000)), &old, &new), (false, Equal));
+        assert_eq!(says(None, &old, &new), (false, Less));
     }
 
     /// Rules 20 and 22: "Never" goes before the points, the check and what is known, and the

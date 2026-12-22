@@ -899,6 +899,8 @@ const WAITS = [
   ['POST', /^\/ui\/list\/add$/, (f) => f.labels.includes('Put back'), 'Putting back…'],
   ['POST', /^\/ui\/settings\/(debrid|tmdb|jellyfin)$/, null, 'Saving…'],
   ['POST', /^\/ui\/settings\/confirm$/, null, 'Moving…'],
+  // The screen that asks before the points are changed, whose save can count the library again.
+  ['POST', /^\/ui\/settings\/points$/, (f) => f.labels.includes('Save'), 'Saving…'],
   ['POST', /^\/ui\/users\/add$/, (f) => f.jellyfin, 'Adding…'],
   ['POST', /^\/ui\/users\/[0-9a-f]{16}\/link$/, null, 'Saving…'],
   ['POST', /^\/ui\/setup\/admin$/, (f) => f.jellyfin, 'Saving…'],
@@ -936,6 +938,7 @@ const WAITS_ON_NOTHING = [
   ['POST', /^\/ui\/signout$/, null, 'removes the session'],
   ['POST', /^\/ui\/list\/(keep|remove)$/, null, 'a change of a list in the store'],
   ['POST', /^\/ui\/settings\/(quality|library|upgrades|advanced)$/, null, 'a save of values, tested by nothing'],
+  ['POST', /^\/ui\/settings\/points$/, (f) => f.labels.includes('Save points'), 'reads the store'],
   ['POST', /^\/ui\/settings\/move-seen$/, null, 'dismisses a line'],
   ['POST', /^\/ui\/users\/add$/, (f) => !f.jellyfin, 'no Jellyfin account to read'],
   ['POST', /^\/ui\/users\/direct-add$/, null, 'a setting in the store'],
@@ -976,7 +979,7 @@ function formKinds() {
 }
 
 /**
- * The twenty-eight kinds of form that wait which the survey draws, by address: every one of [`WAITS`],
+ * The twenty-nine kinds of form that wait which the survey draws, by address: every one of [`WAITS`],
  * setup's two that wait only with Jellyfin included, since the setup scenario has Jellyfin, but a
  * member's search and season and episode forms, since the survey shows only her confirming screen,
  * that of her film, the household's film 120.
@@ -990,6 +993,7 @@ const WAITING_SEEN = [
   'POST /ui/settings/tmdb: Saving…',
   'POST /ui/settings/jellyfin: Saving…',
   'POST /ui/settings/confirm: Moving…',
+  'POST /ui/settings/points: Saving…',
   'POST /ui/users/add: Adding…',
   'POST /ui/users/{id}/link: Saving…',
   'POST /ui/setup/admin: Saving…',

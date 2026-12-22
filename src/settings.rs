@@ -615,17 +615,6 @@ impl Settings {
         }
     }
 
-    /// Put the quality group of a form in the record. While the Settings page still shows the
-    /// switches HEVC and HDR, the points follow a switch the form turned, since the record's
-    /// switches are what its points stand for ([`Points::turn_switches`]).
-    pub(crate) fn set_quality(&mut self, mut quality: QualitySettings) {
-        let mut points = self.points_in_force();
-        points.turn_switches(quality.prefer_hevc, quality.prefer_hdr);
-        (quality.prefer_hevc, quality.prefer_hdr) = points.switches();
-        self.points = Some(points);
-        self.quality = quality;
-    }
-
     /// The record's points, or where it has none those its two switches stand for (rule 5 of the
     /// points design).
     fn points_in_force(&self) -> Points {
@@ -635,7 +624,7 @@ impl Settings {
     }
 
     /// The record with `points`, and its two switches as they stand for them.
-    fn with_points(mut self, points: Points) -> Settings {
+    pub(crate) fn with_points(mut self, points: Points) -> Settings {
         (self.quality.prefer_hevc, self.quality.prefer_hdr) = points.switches();
         self.points = Some(points);
         self
@@ -993,7 +982,8 @@ pub fn env_set(lookup: &dyn Fn(&str) -> Option<String>) -> Vec<&'static str> {
 /// `2160p` and a clamped number is the stored limit. A token counts as the stored one only for
 /// the stored provider, and a Jellyfin address is compared without its trailing `/`s. A variable
 /// that is unset or blank is never named, nor are `JELLYFIN_URL` and `JELLYFIN_RCLONE_MOUNT_PATH`
-/// while the record holds no Jellyfin connection, since compose.yml always passes them. The
+/// while the record holds no Jellyfin connection, since compose.yml always passes them. Nor are
+/// `PREFER_HEVC` and `PREFER_HDR`, which say only what points a new database starts with. The
 /// parsers' warnings are not logged here: the environment's values are not the ones the service
 /// uses.
 pub fn env_differing(s: &Settings, lookup: &dyn Fn(&str) -> Option<String>) -> Vec<&'static str> {
@@ -1053,8 +1043,9 @@ fn holds_the_same(
         "MAX_RESOLUTION" => s.quality.max_resolution == e.quality.max_resolution,
         "AUDIO_LANGUAGE" => s.quality.audio_language == e.quality.audio_language,
         "SUBTITLE_LANGUAGE" => s.quality.subtitle_language == e.quality.subtitle_language,
-        "PREFER_HEVC" => s.quality.prefer_hevc == e.quality.prefer_hevc,
-        "PREFER_HDR" => s.quality.prefer_hdr == e.quality.prefer_hdr,
+        // They say only which points a new database starts with. The Settings page shows the points
+        // and no such switch, so an admin could not make the record agree with them.
+        "PREFER_HEVC" | "PREFER_HDR" => true,
         "REMOVAL_DELAY_SECS" => s.library.removal_delay_secs == e.library.removal_delay_secs,
         "FETCH_BUDGET_PER_RUN" => s.library.fetch_budget_per_run == e.library.fetch_budget_per_run,
         "EPISODE_FILE_NAMES" => s.library.episode_file_names == e.library.episode_file_names,
@@ -1356,15 +1347,32 @@ impl<'a> FormFields<'a> {
     }
 }
 
+/// What a form of the quality group holds ([`quality_from_form`]): the group without its two
+/// switches, which follow the record's points ([`Points::switches`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QualityForm {
+    pub max_resolution: String,
+    pub audio_language: String,
+    pub subtitle_language: String,
+}
+
+impl QualityForm {
+    /// Put the form's values in `quality`, a record's group, whose switches stay as they are.
+    pub fn put_in(self, quality: &mut QualitySettings) {
+        quality.max_resolution = self.max_resolution;
+        quality.audio_language = self.audio_language;
+        quality.subtitle_language = self.subtitle_language;
+    }
+}
+
 /// The quality group a form holds: `max_resolution` (one of `config::MAX_RESOLUTION_WORDS`, stored
-/// as `720p`, `1080p` or `2160p`), `audio_language` (`original` or a language code),
-/// `subtitle_language` (`none`, `off` or a language code, `off` stored as `none`), and the
-/// checkboxes `prefer_hevc` and `prefer_hdr`. A language code is taken as `config::lang_code`
-/// takes it, lowercased; a subtitle code that means no language is refused, as `SubReq::parse`
-/// refuses it.
+/// as `720p`, `1080p` or `2160p`), `audio_language` (`original` or a language code) and
+/// `subtitle_language` (`none`, `off` or a language code, `off` stored as `none`). A language code
+/// is taken as `config::lang_code` takes it, lowercased; a subtitle code that means no language is
+/// refused, as `SubReq::parse` refuses it.
 pub fn quality_from_form(
     get: &dyn Fn(&str) -> Option<String>,
-) -> Result<QualitySettings, Vec<FieldError>> {
+) -> Result<QualityForm, Vec<FieldError>> {
     let mut f = FormFields::new(get);
     let default = QualitySettings::default();
     let max_resolution = match f.text("max_resolution") {
@@ -1423,14 +1431,10 @@ pub fn quality_from_form(
             }
         },
     };
-    let prefer_hevc = f.switch("prefer_hevc");
-    let prefer_hdr = f.switch("prefer_hdr");
-    f.finish(QualitySettings {
+    f.finish(QualityForm {
         max_resolution,
         audio_language,
         subtitle_language,
-        prefer_hevc,
-        prefer_hdr,
     })
 }
 
@@ -2975,7 +2979,10 @@ mod tests {
                 "{name} set to the stored value"
             );
             let differing = env_differing(&stored, &env(&[(name, other)]));
-            assert_eq!(differing, vec![name], "{name} set to another value");
+            // The two say only what points a new database starts with, and the record holds points.
+            let named = !matches!(name, "PREFER_HEVC" | "PREFER_HDR");
+            let want = Vec::from_iter(named.then_some(name));
+            assert_eq!(differing, want, "{name} set to another value");
             assert!(!differing.join(" ").contains("SECRET"));
             assert!(
                 env_differing(&stored, &|_| None).is_empty(),
@@ -3871,7 +3878,6 @@ mod tests {
 
     #[test]
     fn the_quality_form_takes_what_its_variables_took_and_refuses_the_rest() {
-        let read = |get: &dyn Fn(&str) -> Option<String>| quality_from_form(get);
         let stores =
             |field: &'static str, typed: Option<&str>| quality_from_form(&one(field, typed));
 
@@ -3975,8 +3981,33 @@ mod tests {
             );
         }
 
-        switch_field("prefer_hevc", &read, &|q: &QualitySettings| q.prefer_hevc);
-        switch_field("prefer_hdr", &read, &|q: &QualitySettings| q.prefer_hdr);
+        // The points took the place of the two switches (rule 5 of the points design), so a form
+        // left open from before says nothing with them, whatever it sends.
+        for switch in ["prefer_hevc", "prefer_hdr"] {
+            assert_eq!(stores(switch, Some("maybe")), quality_from_form(&|_| None));
+        }
+    }
+
+    /// The group's two switches are what the points stand for, so a form of the group leaves them.
+    #[test]
+    fn a_quality_form_leaves_the_switches_the_points_stand_for() {
+        let mut quality = QualitySettings {
+            prefer_hevc: false,
+            prefer_hdr: true,
+            ..QualitySettings::default()
+        };
+        let form = env(&[("max_resolution", "4k"), ("subtitle_language", "en")]);
+        quality_from_form(&form).unwrap().put_in(&mut quality);
+        assert_eq!(
+            quality,
+            QualitySettings {
+                max_resolution: "2160p".into(),
+                audio_language: "original".into(),
+                subtitle_language: "en".into(),
+                prefer_hevc: false,
+                prefer_hdr: true,
+            }
+        );
     }
 
     #[test]
@@ -4237,46 +4268,36 @@ mod tests {
             );
             config.unwrap()
         };
+        let with_quality = |q: &QualityForm| {
+            let mut s = Settings::default();
+            q.clone().put_in(&mut s.quality);
+            s
+        };
         for typed in ["720", "4k", "1080P", "2160p"] {
             let q = quality_from_form(&one("max_resolution", Some(typed))).unwrap();
-            let c = read_back(&Settings {
-                quality: q.clone(),
-                ..Settings::default()
-            });
+            let c = read_back(&with_quality(&q));
             assert_eq!(c.acquisition.prefs.max_resolution.word(), q.max_resolution);
         }
         for typed in ["ORIGINAL", "En", "eng", "zxx", "haw", "no"] {
             let q = quality_from_form(&one("audio_language", Some(typed))).unwrap();
-            let c = read_back(&Settings {
-                quality: q.clone(),
-                ..Settings::default()
-            });
+            let c = read_back(&with_quality(&q));
             assert_eq!(audio_text(&c.acquisition.prefs.audio), q.audio_language);
         }
         for typed in ["OFF", "None", "En", "fra"] {
             let q = quality_from_form(&one("subtitle_language", Some(typed))).unwrap();
-            let c = read_back(&Settings {
-                quality: q.clone(),
-                ..Settings::default()
-            });
+            let c = read_back(&with_quality(&q));
             assert_eq!(
                 subtitle_text(&c.acquisition.prefs.subtitle),
                 q.subtitle_language
             );
         }
-        for (hevc, hdr) in [(None, Some("on")), (Some("yes"), None)] {
-            let q = quality_from_form(&env(&[
-                ("prefer_hevc", hevc.unwrap_or("off")),
-                ("prefer_hdr", hdr.unwrap_or("off")),
-            ]))
-            .unwrap();
-            let mut s = Settings::default();
-            s.set_quality(q.clone());
-            let c = read_back(&s);
-            assert_eq!(
-                c.acquisition.prefs.points.switches(),
-                (q.prefer_hevc, q.prefer_hdr)
-            );
+        for form in [
+            env(&[("points_hevc", "0"), ("points_hdr10", "4")]),
+            env(&[("points_web", "-10000"), ("never_av1", "yes")]),
+        ] {
+            let points = points_from_form(&form).unwrap();
+            let c = read_back(&Settings::default().with_points(points.clone()));
+            assert_eq!(c.acquisition.prefs.points, points);
         }
 
         for form in [
@@ -5382,10 +5403,10 @@ mod tests {
         assert_eq!(logs.matches("WARN").count(), 1, "{logs}");
     }
 
-    /// With every HDR and Dolby Vision kind below 0 the switch has no number to raise, so the group
-    /// goes on saying that it is off, as the points do.
+    /// With every HDR and Dolby Vision kind below 0 a switch turned in an older build has no number
+    /// to raise, so the points go on standing for it turned off.
     #[test]
-    fn the_quality_group_says_what_the_points_stand_for() {
+    fn a_switch_with_no_number_to_raise_stays_off() {
         let mut points = Points::default();
         for kind in [
             &mut points.hdr10,
@@ -5396,14 +5417,10 @@ mod tests {
         ] {
             kind.points = -5;
         }
-        let mut s = seeded(&[]);
-        s.points = Some(points.clone());
-        s.set_quality(QualitySettings {
-            prefer_hdr: true,
-            ..QualitySettings::default()
-        });
-        assert_eq!(s.points, Some(points));
-        assert!(!s.quality.prefer_hdr);
+        let mut turned = points.clone();
+        turned.turn_switches(true, true);
+        assert_eq!(turned, points);
+        assert!(!seeded(&[]).with_points(turned).quality.prefer_hdr);
     }
 
     /// Kept points that cannot be read may be ones an admin set, so the start stops as it does for
@@ -5527,20 +5544,17 @@ mod tests {
         }
     }
 
-    /// While the page still shows the two switches, one an admin turns sets the points it stands
-    /// for, and leaves the rest as they are.
+    /// A switch turned in an older build, which has no points, sets the points it stands for and
+    /// leaves the rest as they are.
     #[test]
-    fn a_switch_turned_on_the_page_sets_its_points() {
+    fn a_switch_turned_in_an_older_build_sets_its_points() {
         let mut s = seeded(&[]);
         s.points = Some(set_by_an_admin());
-        let quality = |prefer_hevc, prefer_hdr| QualitySettings {
-            prefer_hevc,
-            prefer_hdr,
-            ..QualitySettings::default()
-        };
         let set = |s: &mut Settings, hevc, hdr| {
-            s.set_quality(quality(hevc, hdr));
-            assert_eq!(s.quality, quality(hevc, hdr));
+            let mut points = s.points.clone().unwrap();
+            points.turn_switches(hevc, hdr);
+            *s = s.clone().with_points(points);
+            assert_eq!((s.quality.prefer_hevc, s.quality.prefer_hdr), (hevc, hdr));
             let prefs = s.to_config(&env_only(&[])).acquisition.prefs;
             assert_eq!(prefs.points.switches(), (hevc, hdr));
             s.points.clone().unwrap()
