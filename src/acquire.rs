@@ -2,6 +2,7 @@ use crate::config::QualityPrefs;
 use crate::corrections::Correction;
 use crate::error::AppError;
 use crate::keeping::TitleKey;
+use crate::points::{AKind, Points};
 use crate::probe::{self, ProbeError, Probed, Track, Verify};
 use crate::provider::{DebridProvider, FileLocator};
 use crate::rd_client::TorrentInfo;
@@ -324,8 +325,9 @@ struct Scraped {
     shown_sets: HashSet<String>,
 }
 
-/// Why [`AcquisitionEngine::rank_candidates`] has no candidates to give: the corrections table or
-/// the turned-away releases could not be read, so no search was made, or the search failed. A
+/// Why [`AcquisitionEngine::rank_candidates`] has no candidates to give: the corrections table, the
+/// turned-away releases or the readings could not be read, so no search was made, or the search
+/// failed. A
 /// single row that does not decode fails only its own release, which the ranking leaves out.
 #[derive(Debug, thiserror::Error)]
 pub enum RankError {
@@ -333,6 +335,8 @@ pub enum RankError {
     Corrections(AppError),
     #[error("the turned-away releases could not be read ({0})")]
     TurnedAway(AppError),
+    #[error("what DMM read from the releases before could not be read ({0})")]
+    Readings(AppError),
     #[error("{0}")]
     Search(AppError),
 }
@@ -356,6 +360,10 @@ fn not_ranked(req: &AcquireRequest, e: RankError) -> AcquireOutcome {
         ),
         RankError::TurnedAway(e) => warn!(
             "acquire: tmdb {} — the turned-away releases could not be read ({e}); no title is searched for until they can be",
+            req.tmdb_id
+        ),
+        RankError::Readings(e) => warn!(
+            "acquire: tmdb {} — what was read from the releases before could not be read ({e}); no title is searched for until it can be",
             req.tmdb_id
         ),
         RankError::Search(e) => warn!("scrape failed for {}: {}", req.imdb_id, e),
@@ -417,8 +425,15 @@ pub struct AcquisitionEngine {
     /// The releases an upgrade dropped before its swap because dedup would have deleted them again,
     /// each by its title and lowercased hash ([`Self::upgrade_was_undone`]). In memory, like
     /// `known_sets`, and not on the title's blacklist: nothing is wrong with the release, and a
-    /// title with no copy left may take it.
-    undone_upgrades: std::sync::Mutex<HashSet<(crate::keeping::TitleKey, String)>>,
+    /// title with no copy left may take it. With each the points it was judged by, since a change
+    /// of them may change dedup's answer.
+    undone_upgrades: std::sync::Mutex<HashMap<(TitleKey, String), Points>>,
+    /// The releases fetched for a title and deleted because their file is of a kind an admin ruled
+    /// out ([`Self::ruled_out_as_read`]), each by the title and its lowercased hash. A search ranks
+    /// them by their stored reading from then on, so none should be fetched again; one that is,
+    /// since its reading does not fit what the search says of it, is kept this time. In memory,
+    /// like `known_sets`.
+    dropped_for_their_kind: std::sync::Mutex<HashSet<(TitleKey, String)>>,
     /// Wakes the reconcile job and the episode monitor (`scheduler::periodic_or_nudged`), which
     /// `AppState::reconcile_nudge` shares ([`Self::reconcile_nudge`]).
     reconcile_nudge: tokio::sync::watch::Sender<u64>,
@@ -571,6 +586,16 @@ struct Settling<'a> {
     /// read in it for the check and for the slots alike ([`read_release`]). `None` for a film and
     /// for a show numbered alike.
     numbering: Option<&'a Numbering>,
+}
+
+/// Why `observe` removes a copy.
+#[derive(Clone, Copy)]
+enum Removal<'a> {
+    /// A check failed, or the debrid service gave it up: the hash is blacklisted for this reason.
+    Blacklisted(&'a str),
+    /// Nothing is wrong with the release, so nothing is written on the blacklist: a set, a release
+    /// of a kind an admin ruled out, or a pick turned down. The words say which, for the log.
+    SetAside(&'a str),
 }
 
 /// The slots a pick's copy fills once its checks passed, each with its file's path: the slot of
@@ -1056,7 +1081,8 @@ impl AcquisitionEngine {
             fetching_enabled: std::sync::atomic::AtomicBool::new(true),
             known_sets: std::sync::Mutex::new(HashSet::new()),
             sets_lacking_films: std::sync::Mutex::new(HashSet::new()),
-            undone_upgrades: std::sync::Mutex::new(HashSet::new()),
+            undone_upgrades: std::sync::Mutex::new(HashMap::new()),
+            dropped_for_their_kind: std::sync::Mutex::new(HashSet::new()),
             reconcile_nudge: tokio::sync::watch::channel(0).0,
             pick_nudge: tokio::sync::watch::channel(0).0,
             #[cfg(test)]
@@ -1112,21 +1138,75 @@ impl AcquisitionEngine {
     }
 
     /// Whether an upgrade of `title` dropped the release `hash` before its swap, because dedup
-    /// would have deleted it again for a copy the swap leaves (ruling V of the unread-files plan).
-    pub(crate) fn upgrade_was_undone(&self, title: &crate::keeping::TitleKey, hash: &str) -> bool {
-        self.undone()
-            .contains(&(title.clone(), hash.to_ascii_lowercase()))
+    /// would have deleted it again for a copy the swap leaves (ruling V of the unread-files plan),
+    /// under the points still in force.
+    pub(crate) fn upgrade_was_undone(&self, title: &TitleKey, hash: &str) -> bool {
+        let dropped = (title.clone(), hash.to_ascii_lowercase());
+        (self.undone().get(&dropped))
+            .is_some_and(|points| *points == self.config.get().acquisition.prefs.points)
     }
 
     /// Note that an upgrade of `title` dropped the release `hash` so
     /// ([`Self::upgrade_was_undone`]).
-    pub(crate) fn note_undone_upgrade(&self, title: &crate::keeping::TitleKey, hash: &str) {
+    pub(crate) fn note_undone_upgrade(&self, title: &TitleKey, hash: &str) {
+        let points = self.config.get().acquisition.prefs.points.clone();
         self.undone()
-            .insert((title.clone(), hash.to_ascii_lowercase()));
+            .insert((title.clone(), hash.to_ascii_lowercase()), points);
+    }
+
+    /// The releases fetched and deleted for their kind, for a moment's read or write.
+    fn dropped_for_their_kind(&self) -> std::sync::MutexGuard<'_, HashSet<(TitleKey, String)>> {
+        self.dropped_for_their_kind
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Rule 17 of the points design: the kind an admin ruled out that the copy `hash` turns out to
+    /// be of, now that its check has read its file at `path`, when the copy is to be deleted for
+    /// it and the next release fetched. Only a copy a fetch has just brought in is, which the
+    /// library does not hold yet: neither a pick (planning decision 3 of the points plan) nor one
+    /// `kept_before`, brought over by a move or added back after it had lapsed. Nor is one in the
+    /// day after the points changed that was fetched before the change, since that may be a mistake
+    /// (rule 27); nor one without a stored reading, since the next search would find it as good as
+    /// this one did, or one deleted for this once already. Such a copy settles, and the upgrade
+    /// pass replaces it.
+    async fn ruled_out_as_read(
+        &self,
+        prefs: &QualityPrefs,
+        hash: &str,
+        settling: &Settling<'_>,
+        path: &str,
+        kept_before: bool,
+    ) -> Option<AKind> {
+        let (rec, req) = (settling.rec, &settling.req);
+        if rec.origin != Origin::Fetched || settling.pick.is_some() || kept_before {
+            return None;
+        }
+        let (readings, _) = self.store.try_languages_of(hash).await.ok()?;
+        let reading = readings.get(path)?.as_ref().filter(|r| r.video.is_some())?;
+        let release = rec.quality_of(req.kind, req.tmdb_id)?;
+        let file = crate::languages::file_quality(release, path, Some(reading));
+        let kind = prefs.points.ruled_out(&file.kinds())?;
+        let changed_at = self.store.setting_changes().await.ok()?.points;
+        let before_the_change = changed_at.is_some_and(|at| rec.added_at < at);
+        if before_the_change && crate::languages::settling(changed_at, now_secs()) {
+            return None;
+        }
+        let title = (crate::vfs::MediaType::from(req.kind), req.tmdb_id);
+        let again = (title, hash.to_ascii_lowercase());
+        if self.dropped_for_their_kind().contains(&again) {
+            debug!(
+                "observe: tmdb {} hash {} is of a kind an admin ruled out ({kind:?}) and was fetched again all the same; keeping it",
+                req.tmdb_id,
+                short_hash(hash)
+            );
+            return None;
+        }
+        Some(kind)
     }
 
     /// The upgrades dropped so, for a moment's read or write.
-    fn undone(&self) -> std::sync::MutexGuard<'_, HashSet<(crate::keeping::TitleKey, String)>> {
+    fn undone(&self) -> std::sync::MutexGuard<'_, HashMap<(TitleKey, String), Points>> {
         self.undone_upgrades
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1261,6 +1341,13 @@ impl AcquisitionEngine {
             .corrected_away_from(req.kind, req.tmdb_id)
             .await
             .map_err(RankError::Corrections)?;
+        // Rule 17 of the points design: a release DMM read before is ranked by what its file says.
+        // Without the readings one that was deleted for its kind would be fetched again.
+        let readings = self
+            .store
+            .try_all_readings()
+            .await
+            .map_err(RankError::Readings)?;
         let wanted = wanted_episodes(req);
         let candidates = self
             .scraper
@@ -1285,7 +1372,8 @@ impl AcquisitionEngine {
         let mut turned = 0usize;
         let mut shown_sets = HashSet::new();
         for c in &candidates {
-            let r = release::parse(c);
+            let mut r = release::parse(c);
+            crate::languages::as_read(&mut r, &readings);
             let hash = r.info_hash.to_ascii_lowercase();
             if blacklist.contains(&hash) {
                 blacklisted += 1;
@@ -1717,7 +1805,7 @@ impl AcquisitionEngine {
                         (MediaKind::Series, Some(s), Some(e)) => vec![(s, e)],
                         _ => vec![],
                     };
-                    let quality = release::QualitySummary::of(&cand, &config.acquisition.prefs);
+                    let quality = release::QualitySummary::of(&cand);
                     TorrentRecord::single_title(&TitleCopy {
                         request: req.clone(),
                         origin: Origin::Fetched,
@@ -2378,11 +2466,9 @@ impl AcquisitionEngine {
 
         // One atomic read-modify-write FIRST, so status (+ series `provides`) and the cached-quality
         // refresh commit together, a record removed concurrently is never written back, AND the
-        // slot-overwrite gate below sees this hash's REFRESHED quality. CRITICAL: a torrent reaching
-        // this point is `downloaded` (present on the provider), so it IS cached — refresh the
-        // acquire-time `quality` snapshot (an UNCACHED candidate recorded `cached: false`), else the
-        // upgrade engine's "`!current.cached` → any cached candidate is an upgrade" rule would later
-        // replace this working copy with a LOWER-quality cached release and delete it.
+        // slot-overwrite gate below sees this hash's REFRESHED quality. A torrent reaching this
+        // point is `downloaded` (present on the provider), so it IS cached, whatever the snapshot
+        // taken when it was added says.
         let episodes = eps.iter().map(|(s, e, _)| (*s, *e)).collect();
         // The settle writes the quality of the copy of the record's primary title. A torrent a
         // move brought over may be checked by another title it holds (decision 5): its primary
@@ -2541,15 +2627,15 @@ impl AcquisitionEngine {
                             // A different, still-owned release holds this episode: overwrite only
                             // when this pack is NOT a downgrade, judged as the scan loop's
                             // selection repoint judges a slot (`selection::takes_slot_from`), so
-                            // that pass never moves the slot back: the rank of the file each copy
-                            // serves (resolution, then source tier, then checked before unchecked;
-                            // an untagged axis is the lowest), a checked copy giving way to an
-                            // unchecked one only for a higher resolution; at equal rank the score
-                            // decides. The old holder's file counts at its own quality, read as
-                            // the repoint reads the file a slot serves
+                            // that pass never moves the slot back: by the rank of the file each
+                            // copy serves, and only once both files were read for their picture. At
+                            // equal rank the slot stays. The old holder's file counts at its own
+                            // quality, read as the repoint reads the file a slot serves
                             // (`selection::episode_slot_quality`: a file its record does not place
                             // on the show at the copy's), and this pack's at the quality the settle
-                            // wrote. With no quality on either side nothing is provable → keep.
+                            // wrote with the kinds of its file. The scan has not placed this
+                            // pack's files yet, so a file the check above did not read leaves the
+                            // slot to a later repoint.
                             // A holder turned away for the episode ranks below any copy that is
                             // not (rule 25 of the releases design), so this copy takes the slot
                             // whatever their quality.
@@ -2586,17 +2672,25 @@ impl AcquisitionEngine {
                                     }
                                     by_sound.unwrap_or_else(|| {
                                         let old = tables.judged.as_judged(&existing.hash, &old);
+                                        // A torrent whose files are unplaced gives its file's own
+                                        // kinds, since a slot names the file.
+                                        let of_the_file =
+                                            |hash: &str, path: &str, q: &release::QualitySummary| {
+                                                tables.judged.as_the_file(hash, path, q)
+                                            };
+                                        let old_path = existing.file_path.as_str();
                                         let old_quality = crate::selection::episode_slot_quality(
-                                            &old,
-                                            id,
-                                            &existing.file_path,
-                                        );
-                                        (new_quality.is_some() || old_quality.is_some())
-                                            && crate::selection::takes_slot_from(
-                                                (new_quality.as_ref(), path),
-                                                (old_quality, &existing.file_path),
-                                                prefs,
-                                            )
+                                            &old, id, old_path,
+                                        )
+                                        .map(|q| of_the_file(&existing.hash, old_path, q));
+                                        let new_quality = new_quality
+                                            .as_ref()
+                                            .map(|q| of_the_file(hash, path, q));
+                                        crate::selection::takes_slot_from(
+                                            (new_quality.as_ref(), path),
+                                            (old_quality.as_ref(), old_path),
+                                            prefs,
+                                        )
                                     })
                                 } else {
                                     false
@@ -3290,7 +3384,8 @@ impl AcquisitionEngine {
                             ", none named after this film"
                         }
                     );
-                    self.remove(config, hash, ids, &settling, None, &mut deleted)
+                    let why = Removal::SetAside("holds several films");
+                    self.remove(config, hash, ids, &settling, why, &mut deleted)
                         .await;
                     continue;
                 }
@@ -3620,6 +3715,27 @@ impl AcquisitionEngine {
                     // not be looked up, see `fill_missing_languages`).
                     let unverified = matches!(verdict, VerifyResult::Accept)
                         || self.audio_unchecked(&config.acquisition.prefs, req);
+                    let prefs = &config.acquisition.prefs;
+                    let kept_before = brought_by_a_move || rec.re_added.is_some();
+                    let ruled_out =
+                        self.ruled_out_as_read(prefs, hash, &settling, &selected_path, kept_before);
+                    if let Some(kind) = ruled_out.await {
+                        info!(
+                            "observe: tmdb {} hash {} is {kind:?}, which an admin ruled out; deleting it, not blacklisted, and trying the next release",
+                            req.tmdb_id,
+                            short_hash(hash)
+                        );
+                        // Noted before the title is fetched again, which the removal does.
+                        let title = (crate::vfs::MediaType::from(req.kind), req.tmdb_id);
+                        let dropped = (title, hash.to_ascii_lowercase());
+                        self.dropped_for_their_kind().insert(dropped.clone());
+                        let why = Removal::SetAside("is of a kind an admin ruled out");
+                        let removed = self.remove(config, hash, ids, &settling, why, &mut deleted);
+                        if !removed.await {
+                            self.dropped_for_their_kind().remove(&dropped);
+                        }
+                        continue;
+                    }
                     if self
                         .record_verified(
                             hash,
@@ -3798,40 +3914,38 @@ impl AcquisitionEngine {
         reason: &str,
         deleted: &mut std::collections::HashSet<String>,
     ) -> bool {
-        self.remove(config, hash, torrent_ids, settling, Some(reason), deleted)
+        let why = Removal::Blacklisted(reason);
+        self.remove(config, hash, torrent_ids, settling, why, deleted)
             .await
     }
 
     /// [`Self::fail_and_reacquire`] of `hash`, settled as `settling`, for `observe` under its
-    /// `config`, noting in `deleted` a hash whose listed torrents it deleted. `blacklist` is the
-    /// reason the hash is blacklisted for, or `None` for a set set aside (rule 35). Returns whether
-    /// the removal went through (every delete succeeded). A removed copy has no download progress,
-    /// whether or not the removal went through. Once it went through, while fetching is on, the
-    /// reconcile job and the episode monitor are woken when the removal leaves a title to them:
-    /// every title the torrent held but the one fetched again at once ([`fetched_again_at_once`]),
-    /// and the title it was fetched for when the record no longer holds it. They fetch each listed
-    /// one, and nothing for a title nobody lists (rule 38). The title fetched again at once is not
-    /// left to them, even when it is leaving and nothing is fetched for it.
+    /// `config`, noting in `deleted` a hash whose listed torrents it deleted. `why` says whether the
+    /// hash is blacklisted. Returns whether the removal went through (every delete succeeded). A
+    /// removed copy has no download progress, whether or not the removal went through. Once it went
+    /// through, while fetching is on, the reconcile job and the episode monitor are woken when the
+    /// removal leaves a title to them: every title the torrent held but the one fetched again at
+    /// once ([`fetched_again_at_once`]), and the title it was fetched for when the record no longer
+    /// holds it. They fetch each listed one, and nothing for a title nobody lists (rule 38). The
+    /// title fetched again at once is not left to them, even when it is leaving and nothing is
+    /// fetched for it.
     async fn remove(
         &self,
         config: &crate::config::Config,
         hash: &str,
         torrent_ids: &[&str],
         settling: &Settling<'_>,
-        blacklist: Option<&str>,
+        why: Removal<'_>,
         deleted: &mut std::collections::HashSet<String>,
     ) -> bool {
-        // A pick removed for no check's reason fails with the pick job's generic one.
-        let pick_reason = blacklist.unwrap_or(crate::picking::GONE);
-        self.remove_as(
-            config,
-            hash,
-            torrent_ids,
-            settling,
-            (blacklist, pick_reason),
-            deleted,
-        )
-        .await
+        let pick_reason = match why {
+            Removal::Blacklisted(reason) => reason,
+            // A pick removed for no check's reason fails with the pick job's generic one.
+            Removal::SetAside(_) => crate::picking::GONE,
+        };
+        let why = (why, pick_reason);
+        self.remove_as(config, hash, torrent_ids, settling, why, deleted)
+            .await
     }
 
     /// The pick's copy `hash`, settled as `settling`, removed unblacklisted for `reason` as
@@ -3847,24 +3961,25 @@ impl AcquisitionEngine {
         reason: &str,
         deleted: &mut std::collections::HashSet<String>,
     ) -> bool {
-        self.remove_as(config, hash, torrent_ids, settling, (None, reason), deleted)
+        let why = (Removal::SetAside("was turned down by its checks"), reason);
+        self.remove_as(config, hash, torrent_ids, settling, why, deleted)
             .await
     }
 
-    /// [`Self::remove`] with `(blacklist, pick_reason)`: the reason the hash is blacklisted for,
-    /// if any, and the reason a pick the torrent is the copy of fails for.
+    /// [`Self::remove`] with `(why, pick_reason)`: why the copy goes, and the reason a pick the
+    /// torrent is the copy of fails for.
     async fn remove_as(
         &self,
         config: &crate::config::Config,
         hash: &str,
         torrent_ids: &[&str],
         settling: &Settling<'_>,
-        (blacklist, pick_reason): (Option<&str>, &str),
+        (why, pick_reason): (Removal<'_>, &str),
         deleted: &mut std::collections::HashSet<String>,
     ) -> bool {
         self.forget_downloading(hash);
         let removed = self
-            .fail_and_reacquire(config, hash, torrent_ids, settling, blacklist)
+            .fail_and_reacquire(config, hash, torrent_ids, settling, why)
             .await;
         if removed && !torrent_ids.is_empty() {
             deleted.insert(hash.to_ascii_lowercase());
@@ -3892,8 +4007,8 @@ impl AcquisitionEngine {
 
     /// Remove the torrent `hash` that `observe` settles as `settling`: delete it from the provider
     /// under every listing id in `torrent_ids` (empty = absent from the listing, nothing to
-    /// delete), then blacklist it for the title it was checked against with the reason
-    /// `blacklist` gives (none for a set set aside, rule 35), drop its record and mark the hash
+    /// delete), then blacklist it for the title it was checked against when `why` says so (not a
+    /// set set aside, rule 35, nor a release of a ruled-out kind), drop its record and mark the hash
     /// removed, and fetch that title again under `config`, the configuration `observe` started with
     /// (unless fetching is off, see [`Self::set_fetching_enabled`]). A settled torrent added
     /// directly was fetched for no title, and a record that no longer holds the title it was fetched
@@ -3908,21 +4023,21 @@ impl AcquisitionEngine {
         hash: &str,
         torrent_ids: &[&str],
         settling: &Settling<'_>,
-        blacklist: Option<&str>,
+        why: Removal<'_>,
     ) -> bool {
         let req = &settling.req;
-        match blacklist {
-            Some(reason) => warn!(
+        match why {
+            Removal::Blacklisted(reason) => warn!(
                 "owned torrent {} failed ({}) — blacklist + re-acquire",
                 short_hash(hash),
                 reason
             ),
-            None if settling.pick.is_some() => info!(
-                "observe: the pick {} was turned down by its checks; deleting it, not blacklisted",
+            Removal::SetAside(why) if settling.pick.is_some() => info!(
+                "observe: the pick {} {why}; deleting it, not blacklisted",
                 short_hash(hash)
             ),
-            None => info!(
-                "owned torrent {} holds several films — set aside for tmdb {}, not blacklisted",
+            Removal::SetAside(why) => info!(
+                "owned torrent {} {why} — set aside for tmdb {}, not blacklisted",
                 short_hash(hash),
                 req.tmdb_id
             ),
@@ -3957,7 +4072,7 @@ impl AcquisitionEngine {
         // directly that is given up as stuck, a non-"Dead" entry written before the failed delete
         // would let `record_mirror_owned`'s phantom reaper drop that present copy. A set set aside
         // is not blacklisted: it waits as the last resort (rule 35).
-        if let Some(reason) = blacklist {
+        if let Removal::Blacklisted(reason) = why {
             let _ = self
                 .store
                 .blacklist_add(req.kind, req.tmdb_id, hash.to_string(), reason, now_secs())
@@ -4525,8 +4640,6 @@ mod tests {
             max_resolution: crate::config::MaxResolution::P1080,
             audio: AudioReq::Original,
             subtitle: SubReq::None,
-            prefer_hevc: true,
-            prefer_hdr: false,
             points: Default::default(),
         }
     }
@@ -8049,7 +8162,6 @@ mod tests {
         let pass = crate::tasks::record_mirror_owned(
             &st,
             &tmdb,
-            &prefs(),
             &crate::tasks::test_support::shown_as_identified(vec![(still_listed, part_one)]),
             &st.numberings(),
             now_secs(),
@@ -8185,7 +8297,6 @@ mod tests {
         crate::tasks::record_mirror_owned(
             &st,
             &tmdb,
-            &prefs(),
             &crate::tasks::test_support::shown_as_identified(vec![(info, meta())]),
             &st.numberings(),
             crate::now_unix_secs(),
@@ -9881,7 +9992,6 @@ mod tests {
             cached: false,
             source_tier: 3_000,
             resolution: 1080,
-            score: 111_000, // an uncached score (no CACHED_BONUS)
             unverified: false,
             ..Default::default()
         };
@@ -9918,11 +10028,6 @@ mod tests {
             q.cached,
             "verified (downloaded) record must be marked cached"
         );
-        assert_eq!(
-            q.score,
-            111_000 + crate::release::CACHED_BONUS,
-            "score must gain the cached bonus so the upgrade comparison stays consistent"
-        );
     }
 
     /// The quality `acquire` records for the set fetched for Part II while it is not cached, and
@@ -9932,7 +10037,6 @@ mod tests {
             cached: false,
             source_tier: 6_000,
             resolution: 1080,
-            score: 111_000,
             unverified: false,
             ..Default::default()
         };
@@ -11221,7 +11325,6 @@ mod tests {
                     cached: true,
                     source_tier: 3_000,
                     resolution: 1080,
-                    score: 1_111_000,
                     unverified: false,
                     ..Default::default()
                 }),
@@ -11281,7 +11384,6 @@ mod tests {
         crate::tasks::record_mirror_owned(
             &st,
             &tmdb,
-            &prefs(),
             &[],
             &st.numberings(),
             crate::now_unix_secs(),
@@ -12314,7 +12416,6 @@ mod tests {
                     cached: true,
                     source_tier: 3_000,
                     resolution: 1080,
-                    score: 1_111_000,
                     unverified: false,
                     ..Default::default()
                 }),
@@ -12575,7 +12676,6 @@ mod tests {
                     cached: true,
                     source_tier: 3_000,
                     resolution: 0,
-                    score: 1_003_002,
                     unverified: false,
                     ..Default::default()
                 }),
@@ -13275,7 +13375,6 @@ mod tests {
                 cached: true,
                 source_tier,
                 resolution,
-                score: 1,
                 unverified: false,
                 ..Default::default()
             })
@@ -13476,6 +13575,189 @@ mod tests {
                     "another copy's slot is never written over"
                 ),
             }
+        }
+    }
+
+    /// Reads English sound from each file, and `reads` as their pictures, in turn; the last one
+    /// stands for every read after it.
+    struct PicturesInTurn(std::sync::Mutex<Vec<crate::points::Picture>>);
+
+    #[async_trait]
+    impl Prober for PicturesInTurn {
+        async fn probe(&self, _url: &str) -> Result<Probed, ProbeError> {
+            let mut left = self.0.lock().unwrap();
+            let picture = if left.len() > 1 {
+                left.remove(0)
+            } else {
+                left[0]
+            };
+            Ok(Probed {
+                video: crate::probe::Video {
+                    picture: Some(picture),
+                    ..Default::default()
+                },
+                ..crate::languages::fixtures::mkv(&["eng"], &["eng"]).into()
+            })
+        }
+    }
+
+    /// An engine over `candidates` under points that rule out Dolby Vision without HDR10, which the
+    /// first file it reads has, with its configuration and the ids of the torrents it deleted.
+    fn engine_without_dolby_vision_only(
+        st: &Store,
+        candidates: Vec<RawCandidate>,
+    ) -> (
+        AcquisitionEngine,
+        crate::config::ConfigHandle,
+        Arc<HashAwareProvider>,
+    ) {
+        use crate::points::Picture::{DolbyVisionOnly, Hdr10};
+        let mut prefs = prefs();
+        prefs.points.dolby_vision_only.never = true;
+        let config = config_with(prefs, 5, 1800, 600);
+        let provider = Arc::new(HashAwareProvider::default());
+        let eng = AcquisitionEngine::new(
+            provider.clone(),
+            Arc::new(MockScraper {
+                candidates,
+                ..Default::default()
+            }),
+            Arc::new(OkValidator(true)),
+            Arc::new(PicturesInTurn(vec![DolbyVisionOnly, Hdr10].into())),
+            st.clone(),
+            config.clone(),
+        );
+        (eng, config, provider)
+    }
+
+    async fn status_of(st: &Store, hash: &str) -> Option<OwnedStatus> {
+        st.get_owned(hash.into()).await.map(|rec| rec.status)
+    }
+
+    /// Rule 17 of the points design: a release whose name says nothing of its picture is fetched,
+    /// and its file turns out to be of a kind that is never fetched. It is deleted and not
+    /// blacklisted, and the next release is fetched and kept.
+    #[tokio::test]
+    async fn a_release_whose_file_is_ruled_out_is_deleted_and_the_next_is_fetched() {
+        let st = store();
+        let found = vec![cand("h1", true), cand("h2", true)];
+        let (eng, _, provider) = engine_without_dolby_vision_only(&st, found);
+        assert_eq!(
+            eng.acquire(req()).await,
+            AcquireOutcome::Pending("h1".into())
+        );
+        eng.observe(&[torrent("tid_h1", "h1", "downloaded", 100.0)])
+            .await;
+        assert_eq!(status_of(&st, "h1").await, None, "deleted");
+        assert_eq!(*provider.deleted.lock().unwrap(), ["tid_h1"]);
+        assert!(
+            !st.is_blacklisted(MediaKind::Movie, 27205, "h1".into())
+                .await
+        );
+        assert_eq!(status_of(&st, "h2").await, Some(OwnedStatus::Pending));
+
+        eng.observe(&[torrent("tid_h2", "h2", "downloaded", 100.0)])
+            .await;
+        assert_eq!(status_of(&st, "h2").await, Some(OwnedStatus::Verified));
+        assert_eq!(*provider.deleted.lock().unwrap(), ["tid_h1"]);
+    }
+
+    /// Rule 17 again: once it was read, the release counts by its file, so no search fetches it
+    /// while the kind is ruled out, and one does as soon as "Never" is taken off.
+    #[tokio::test]
+    async fn it_is_not_fetched_again_until_never_is_taken_off() {
+        let st = store();
+        let found = vec![cand("h1", true)];
+        let (eng, config, _) = engine_without_dolby_vision_only(&st, found);
+        eng.acquire(req()).await;
+        eng.observe(&[torrent("tid_h1", "h1", "downloaded", 100.0)])
+            .await;
+        assert_eq!(status_of(&st, "h1").await, None, "deleted, nothing else");
+        assert_eq!(
+            eng.acquire(req()).await,
+            AcquireOutcome::NoAcceptableRelease
+        );
+
+        let mut allowed = (*config.get()).clone();
+        allowed.acquisition.prefs.points.dolby_vision_only.never = false;
+        config.set(allowed);
+        assert_eq!(
+            eng.acquire(req()).await,
+            AcquireOutcome::Pending("h1".into())
+        );
+    }
+
+    /// Planning decision 3 of the points plan: a release an admin picked goes through whatever kind
+    /// its file turns out to be of.
+    #[tokio::test]
+    async fn a_pick_whose_file_is_ruled_out_passes() {
+        let st = store();
+        let (eng, _, provider) = engine_without_dolby_vision_only(&st, vec![cand("h1", true)]);
+        eng.acquire(req()).await;
+        let pick = crate::picking::PickRequest {
+            scope: crate::picking::PickScope {
+                title: crate::torrents::TitleRef {
+                    kind: MediaKind::Movie,
+                    tmdb_id: 27205,
+                },
+                episode: None,
+            },
+            hash: "h1".into(),
+            holds: crate::release::Holds::Film,
+            passed_over: vec![],
+            by: "u1".into(),
+            by_name: "Admin".into(),
+            at: 1,
+            state: crate::picking::PickState::Fetching { since: 1 },
+            fetch_retakes: 0,
+            check_put_off_at: None,
+            over_the_cap: false,
+        };
+        st.put_pick_request(pick).await.unwrap();
+        eng.observe(&[torrent("tid_h1", "h1", "downloaded", 100.0)])
+            .await;
+        assert_eq!(status_of(&st, "h1").await, Some(OwnedStatus::Verified));
+        assert!(provider.deleted.lock().unwrap().is_empty());
+        let state = st.try_pick_requests().await.unwrap().remove(0).state;
+        let passed = matches!(state, crate::picking::PickState::Passed { .. });
+        assert!(passed, "{state:?}");
+    }
+
+    /// What does not delete a fetched copy for its kind: the day after the points changed, for one
+    /// fetched before the change (rule 27), and having deleted the same release for it before,
+    /// which would otherwise be fetched and deleted without end.
+    #[tokio::test]
+    async fn a_ruled_out_copy_is_kept_in_the_day_after_a_change_and_when_it_comes_back() {
+        for (changed_ago, came_back, kept) in [
+            (None, false, false),
+            (None, true, true),
+            (Some(60), false, true),
+            (Some(3 * 86_400), false, false),
+        ] {
+            let st = store();
+            let (eng, ..) = engine_without_dolby_vision_only(&st, vec![cand("h1", true)]);
+            eng.acquire(req()).await;
+            if let Some(ago) = changed_ago {
+                // Fetched an hour before the change.
+                let changed_at = now_secs() - ago;
+                let mut rec = st.get_torrent("h1".into()).await.unwrap();
+                rec.added_at = changed_at - 3_600;
+                st.put_torrent("h1".into(), rec).await.unwrap();
+                st.set_ui_setting("points_changed_at", changed_at.to_string())
+                    .await
+                    .unwrap();
+            }
+            if came_back {
+                eng.dropped_for_their_kind()
+                    .insert(((MediaType::Movie, 27205), "h1".into()));
+            }
+            eng.observe(&[torrent("tid_h1", "h1", "downloaded", 100.0)])
+                .await;
+            assert_eq!(
+                status_of(&st, "h1").await,
+                kept.then_some(OwnedStatus::Verified),
+                "changed {changed_ago:?}, came back {came_back}"
+            );
         }
     }
 
@@ -15575,7 +15857,6 @@ mod tests {
         crate::tasks::record_mirror_owned(
             &st,
             &tmdb,
-            &prefs(),
             &crate::tasks::test_support::shown_as_identified(vec![(set, part_one)]),
             &st.numberings(),
             now_secs(),
@@ -16507,20 +16788,20 @@ mod tests {
         );
     }
 
-    // Shared setup for the pack-selection-gate tests: an E01 single ("hsingle") at `single_score`
-    // and a pending pack ("hpack", E01+E02) at `pack_score`. Runs observe and returns the store.
-    async fn run_pack_gate(single_score: i64, pack_score: i64) -> Store {
-        let q = |score: i64| {
+    // Shared setup for the pack-selection-gate tests: an E01 single ("hsingle") of the source tier
+    // `single` and a pending pack ("hpack", E01+E02) of the tier `pack`. Runs observe and returns
+    // the store.
+    async fn run_pack_gate(single: i64, pack: i64) -> Store {
+        let q = |source_tier: i64| {
             Some(crate::release::QualitySummary {
                 cached: true,
-                source_tier: 8_000,
+                source_tier,
                 resolution: 1080,
-                score,
                 unverified: false,
                 ..Default::default()
             })
         };
-        run_pack_gate_q(q(single_score), q(pack_score)).await
+        run_pack_gate_q(q(single), q(pack)).await
     }
 
     /// [`run_pack_gate`] with explicit (possibly unknown) qualities for the single and the pack. The
@@ -16539,7 +16820,21 @@ mod tests {
         pack_q: Option<crate::release::QualitySummary>,
         checked: bool,
     ) -> Store {
-        run_pack_gate_in(store(), single_q, pack_q, checked).await
+        let st = store();
+        // The files of E01 were read, so the points decide its slot.
+        let english: &[&str] = &["eng"];
+        let pack_sound = if checked { english } else { &[] };
+        read_e01(&st, "hsingle", "E01.single.mkv", english).await;
+        read_e01(&st, "hpack", "Show.S01E01.mkv", pack_sound).await;
+        run_pack_gate_in(st, single_q, pack_q, checked).await
+    }
+
+    /// Store `sound` and English subtitles as what was read from the file `path` of `hash`.
+    async fn read_e01(st: &Store, hash: &str, path: &str, sound: &[&str]) {
+        let read = crate::languages::fixtures::mkv(sound, &["eng"]).into();
+        st.put_reading(hash.into(), path.into(), 1, read, 1)
+            .await
+            .unwrap();
     }
 
     /// [`run_pack_gate_probed`] over the store `st`.
@@ -16668,7 +16963,6 @@ mod tests {
                 cached: true,
                 source_tier: 6_000,
                 resolution,
-                score: 1,
                 unverified: false,
                 ..Default::default()
             })
@@ -16679,11 +16973,9 @@ mod tests {
             ("hpack", "Show.S01E01.mkv", pack_read),
         ];
         for (hash, path, sound) in read {
-            let Some(sound) = sound else { continue };
-            let read = crate::languages::fixtures::mkv(sound, &["eng"]).into();
-            st.put_reading(hash.into(), path.into(), 1, read, 1)
-                .await
-                .unwrap();
+            if let Some(sound) = sound {
+                read_e01(&st, hash, path, sound).await;
+            }
         }
         ready(&st).await;
         let st = run_pack_gate_in(st, q(single), q(pack), true).await;
@@ -16708,7 +17000,8 @@ mod tests {
             ((720, eng), (1080, None), "hsingle"),
             ((720, eng), (1080, eng), "hpack"),
             ((720, eng), (1080, rus), "hsingle"),
-            ((720, None), (1080, None), "hpack"),
+            // Neither read: the slot stays (rule 20 of the points design).
+            ((720, None), (1080, None), "hsingle"),
         ] {
             let served = first_episode_served_by(single, pack, async |_| {}).await;
             assert_eq!(served, served_by, "{single:?} and {pack:?}");
@@ -16744,18 +17037,19 @@ mod tests {
         assert_eq!(served, "hsingle");
     }
 
-    /// The gate ranks like the scan loop's selection repoint (quality first, the score only within
-    /// equal quality), so that pass never moves the slot straight back: a 1080p BluRay x265 pack
-    /// whose HEVC bonus out-scores a 1080p REMUX x264 single, or an unchecked pack of the single's
-    /// quality, never takes the single's slot.
+    /// The gate ranks like the scan loop's selection repoint (rule 20 of the points design), so
+    /// that pass never moves the slot straight back: a 1080p BluRay x265 pack, whose codec earns
+    /// less than the step between the sources, never takes the slot of a 1080p REMUX x264 single,
+    /// and neither does an unchecked pack of the single's resolution with more points.
     #[tokio::test]
-    async fn observe_pack_slot_gate_ranks_quality_before_score() {
-        let q = |tier: i64, score: i64| {
+    async fn observe_pack_slot_gate_ranks_as_the_repoint_does() {
+        use crate::points::Codec::{self, Hevc, H264};
+        let q = |tier: i64, codec: Codec| {
             Some(crate::release::QualitySummary {
                 cached: true,
                 source_tier: tier,
                 resolution: 1080,
-                score,
+                codec: Some(codec),
                 unverified: false,
                 ..Default::default()
             })
@@ -16766,7 +17060,7 @@ mod tests {
                 .unwrap()
                 .hash
         };
-        let st = run_pack_gate_q(q(8_000, 1_000_000), q(6_000, 1_100_000)).await;
+        let st = run_pack_gate_q(q(8_000, H264), q(6_000, Hevc)).await;
         assert_eq!(slot(st.clone()).await, "hsingle");
         assert_eq!(
             st.get_selection(crate::store::episode_slot(27205, 1, 2))
@@ -16776,7 +17070,7 @@ mod tests {
             "hpack",
             "the pack still claims the empty E02 slot"
         );
-        let st = run_pack_gate_probed(q(8_000, 1_000_000), q(8_000, 2_000_000), false).await;
+        let st = run_pack_gate_probed(q(8_000, H264), q(8_000, Hevc), false).await;
         assert_eq!(slot(st.clone()).await, "hsingle", "an unchecked pack");
         // Nothing for the repoint planner to move back.
         let selection = st.all_selection().await;
@@ -16843,7 +17137,7 @@ mod tests {
     async fn observe_pack_does_not_clobber_a_better_existing_episode_selection() {
         // A LOWER-quality season pack must claim the empty E02 slot but NOT steal E01 from a better
         // single — that would serve a worse file and let dedup delete the better copy.
-        let st = run_pack_gate(1_000_000, 100).await;
+        let st = run_pack_gate(8_000, 3_000).await;
         assert_eq!(
             st.get_selection(crate::store::episode_slot(27205, 1, 1))
                 .await
@@ -16871,16 +17165,16 @@ mod tests {
 
     #[tokio::test]
     async fn observe_pack_overwrites_a_worse_existing_episode_selection() {
-        // The symmetric direction: a pack that is NOT a downgrade (>= the single) DOES repoint E01,
-        // so a genuine consolidation/quality improvement still takes effect.
-        let st = run_pack_gate(100, 1_000_000).await;
+        // The symmetric direction: a pack that ranks above the single DOES repoint E01, so a genuine
+        // consolidation/quality improvement still takes effect.
+        let st = run_pack_gate(3_000, 8_000).await;
         assert_eq!(
             st.get_selection(crate::store::episode_slot(27205, 1, 1))
                 .await
                 .unwrap()
                 .hash,
             "hpack",
-            "a better-or-equal pack repoints E01"
+            "a better pack repoints E01"
         );
     }
 
@@ -16919,11 +17213,10 @@ mod tests {
     /// it better than the 1080p WEB single, so it takes the single's E01 slot.
     #[tokio::test]
     async fn the_pack_slot_gate_compares_the_quality_the_settle_wrote() {
-        let q = |resolution: u16, source_tier: i64, score: i64| crate::release::QualitySummary {
+        let q = |resolution: u16, source_tier: i64| crate::release::QualitySummary {
             cached: true,
             source_tier,
             resolution,
-            score,
             unverified: false,
             ..Default::default()
         };
@@ -16944,7 +17237,7 @@ mod tests {
                 added_at: now_secs(),
                 status: OwnedStatus::Verified,
                 provides: vec![(1, 1)],
-                quality: Some(q(1080, 3_000, 1_000_000)),
+                quality: Some(q(1080, 3_000)),
             },
         )
         .await
@@ -16957,7 +17250,7 @@ mod tests {
                 added_at: now_secs(),
                 status: OwnedStatus::Pending,
                 provides: vec![(1, 2)],
-                quality: Some(q(720, 3_000, 100)),
+                quality: Some(q(720, 3_000)),
             },
         )
         .await
@@ -16971,11 +17264,9 @@ mod tests {
         )
         .await
         .unwrap();
-        // The pack's file for the single's episode was read, so quality decides the slot.
-        let read = crate::languages::fixtures::mkv(&["eng"], &["eng"]).into();
-        st.put_reading("hpack".into(), "Show.S01E01.mkv".into(), 1, read, 1)
-            .await
-            .unwrap();
+        // Both files of the single's episode were read, so quality decides the slot.
+        read_e01(&st, "hpack", "Show.S01E01.mkv", &["eng"]).await;
+        read_e01(&st, "hsingle", "E01.single.mkv", &["eng"]).await;
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
             torrent_info: Some(TI {
                 id: "tid_hpack".into(),
@@ -16994,7 +17285,7 @@ mod tests {
         let prober = Arc::new(WritesQualityWhileProbing {
             store: st.clone(),
             hash: "hpack",
-            quality: q(1080, 8_000, 2_000_000),
+            quality: q(1080, 8_000),
         });
         let eng = engine(
             provider,
@@ -17023,7 +17314,6 @@ mod tests {
             cached: true,
             source_tier,
             resolution,
-            score: 1_000,
             unverified: false,
             ..Default::default()
         }
@@ -17064,6 +17354,13 @@ mod tests {
             "the old holder's copy has its largest file's quality"
         );
         st.put_torrent("hold".into(), old).await.unwrap();
+        for (hash, path) in [
+            ("hold", "Old/Show.S01E01.mkv"),
+            ("hold", "Old/Show.S01E02.mkv"),
+            ("hpack", "Show.S01E01.mkv"),
+        ] {
+            read_e01(&st, hash, path, &["eng"]).await;
+        }
         st.put_owned(
             "hpack".into(),
             TitleCopy {
@@ -17218,16 +17515,16 @@ mod tests {
     }
 
     /// Unknown quality is the lowest: a KNOWN pack takes a sibling slot held by an unknown-quality
-    /// single (no recorded quality, or an untagged axis — whatever its score), while an unknown pack
-    /// never steals a slot from a known single.
+    /// single (an untagged axis, or both), while an unknown pack never steals a slot from a known
+    /// single. A single with no recorded quality counts as not read yet, and keeps its slot (rules
+    /// 19 and 20 of the points design).
     #[tokio::test]
     async fn observe_pack_slot_gate_ranks_unknown_quality_lowest() {
-        let q = |res: u16, tier: i64, score: i64| {
+        let q = |res: u16, tier: i64| {
             Some(crate::release::QualitySummary {
                 cached: true,
                 source_tier: tier,
                 resolution: res,
-                score,
                 unverified: false,
                 ..Default::default()
             })
@@ -17238,29 +17535,31 @@ mod tests {
                 .unwrap()
                 .hash
         };
-        for single in [None, q(720, 0, 9_000_000), q(0, 8_000, 9_000_000)] {
-            let st = run_pack_gate_q(single.clone(), q(720, 3_000, 1_075_000)).await;
+        for single in [q(0, 0), q(720, 0), q(0, 8_000)] {
+            let st = run_pack_gate_q(single.clone(), q(720, 3_000)).await;
             assert_eq!(
                 slot(st).await,
                 "hpack",
                 "{single:?}: the known pack takes the slot"
             );
         }
+        let st = run_pack_gate_q(None, q(720, 3_000)).await;
+        assert_eq!(slot(st).await, "hsingle");
         // A known resolution stays a floor: a 720p pack never takes the slot of a 1080p single
         // whose source is untagged.
-        let st = run_pack_gate_q(q(1080, 0, 1), q(720, 3_000, 1_075_000)).await;
+        let st = run_pack_gate_q(q(1080, 0), q(720, 3_000)).await;
         assert_eq!(slot(st).await, "hsingle");
-        for pack in [None, q(720, 0, 9_000_000), q(0, 8_000, 9_000_000)] {
-            let st = run_pack_gate_q(q(720, 3_000, 1_075_000), pack.clone()).await;
+        for pack in [None, q(720, 0), q(0, 8_000)] {
+            let st = run_pack_gate_q(q(720, 3_000), pack.clone()).await;
             assert_eq!(
                 slot(st).await,
                 "hsingle",
                 "{pack:?}: an unknown pack never steals it at the same or a lower resolution"
             );
         }
-        // Resolution comes first, as dedup ranks copies: a 1080p pack whose source is untagged
+        // The points come first, as dedup ranks copies: a 1080p pack whose source is untagged
         // outranks a 720p single.
-        let st = run_pack_gate_q(q(720, 3_000, 1_075_000), q(1080, 0, 1)).await;
+        let st = run_pack_gate_q(q(720, 3_000), q(1080, 0)).await;
         assert_eq!(slot(st).await, "hpack");
     }
 
@@ -17351,7 +17650,7 @@ mod tests {
                 "h1",
                 &["tid_h1"],
                 &settling,
-                Some("Dead")
+                Removal::Blacklisted("Dead")
             )
             .await
         );

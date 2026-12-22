@@ -42,27 +42,40 @@ A folder's bare `web` word is a title there, and no source.
 `NamedKinds` also says whether any of the names says HDR10+, which decides what a file that reads as HDR10 is (`languages.md`).
 
 `QualitySummary` holds the codec and the picture of a copy's names.
-`QualitySummary::of` and `of_owned` take them from the release's name, and `tasks::mirror_quality` from the file's, its folders' and the torrent's, all through `NamedKinds`.
+`QualitySummary::of` takes them from the release's name, and `tasks::mirror_quality` from the file's, its folders' and the torrent's, all through `NamedKinds`.
+`QualitySummary::of_candidate` is the quality a search result is compared at: that of `of`, or of the file when DMM read the release before.
+A record never holds it, so what a record says stays what the names say.
 A quality written before they were read has neither, and the quality backfill fills it (`tasks.md`).
 `image_resolution` and `kinds_due` are set only on the qualities `languages::Judged::as_judged` hands out, and are never stored (`a_stored_quality_may_lack_its_kinds_and_never_holds_what_is_read_for_a_pass`).
 `QualitySummary::kinds` gives the four kinds, with `image_resolution` where no name gives a resolution.
-Nothing compares two copies by any of these yet.
+Points are never stored: a quality is written with `"score": 0`, because the build before the points cannot read a record without a score (`a_quality_the_build_before_can_read_is_written` in `store.rs`), and a score it wrote is not read.
 
-`score`/`rank` with quality prefs; hard-filters the resolution ceiling, cam/telesync/screener sources, **and uncached zero-seeder releases** (quality/availability floor), where the bare cam markers (`cam`/`tc`/`scr`/`screener`/`r5`/`ts`) and the bare `WEB` source token count only in a line's tag part (after its first year, SxxEyy or `Season N` token, or the whole line when it has none; the bare `WEB` token also counts only when the text names no other source (`hdtv`/`pdtv`/`sdtv`/`tvrip`/`dvdrip`, `NON_WEB_SOURCE_TAGS`), since a show line's tag part and a pack's file line hold the episode title, so `S01E05.Web.of.Lies.720p.HDTV` stays HDTV; for the bare cam markers on a show line, i.e. one with an episode code, only from the first resolution/source/codec tag after the code, or, when no such tag follows (a pack's file line such as `S02E03 - Hidden Cam.mkv`), only in the token right after the code and only when it is the line's last token bar a container extension (`S01E01.CAM`, `S01E01.CAM.mkv`, but not `S01E05 - Cam Girl.mkv`), so an episode title such as `S02E03.Nanny.Cam.720p` isn't cam-rejected) or inside a bracket group, so a title word (`Cam (2018)`, `Body Cam`, an episode titled `Hidden Cam`, `Charlotte's Web`) doesn't cam-reject every release or make an HDTV release WEB; the unambiguous tags (`HDCAM`, `CAMRip`, `HDTS`, `TELESYNC`, `TELECINE`, `DVDScr`, `WORKPRINT`, …) count anywhere.
-The HEVC bonus asks for the codec `Hevc`, and the HDR bonus for `ReleaseInfo::hdr`, which is every picture but `Sdr`.
-`score` then ranks by **resolution within the ceiling** (dominant), then source tier (REMUX>BluRay>WEB>HDTV), then bitrate.
-`rank` sorts on `score`'s coarse terms first (`coarse_score`: cached, resolution, the wrong-language penalty), then puts a tagged source before an untagged one (`Source::Other`), then the full score (`rank_key`, which the upgrade engine's pack ranker uses too).
-At the same cached state, resolution and language state an untagged release (recorded at source tier 0, which the upgrade pass treats as unknown quality and replaces) therefore never outranks a tagged one on its HEVC or bitrate bonuses.
-**Audio-language tagging** (feeds `score`'s soft wrong-`AUDIO_LANGUAGE` penalty — applied when a release's tags match none of a concrete `Lang`/`AnyOf` requirement, never for a raw `Original`; never an exclusion — the probe is the real gate): separator-bounded full language names **and** 3+-letter scene abbreviations (`eng`/`rus`/`ita`/`ger`/`deu`, the French `fre`/`fra`/`vff`/`vfq`/`vfi`/`truefrench`, `spa`/`esp`/`castellano`/`latino`, `por`/`dublado`, `pol`, `jpn`, `kor`, `hin`, `ukr`, …) in `LANG_WORDS`, plus Torrentio's regional-indicator **flag emoji** (🇷🇺→`rus`, 🇬🇧/🇺🇸→`eng`, 🇮🇳→any of `hin`/`tam`/`tel`/`mal`/`kan` (Torrentio uses it for Hindi, Tamil and Telugu), … via `flag_languages`/`FLAG_LANGS`, ISO 639-2/B).
+`hard_filter` drops the releases that are never fetched, in this order: a camera recording (`Cam`: cam, telesync and screener sources), one above the highest resolution (`AboveMaxResolution`), one that states a ruled-out kind (`RuledOut`), and one that is neither ready nor shared (`NotReadyNoSeeders`).
+A release that states no resolution, source, codec or picture is not dropped for it (`a_release_of_unknown_kind_is_not`).
+For the first of them, the bare cam markers (`cam`/`tc`/`scr`/`screener`/`r5`/`ts`) and the bare `WEB` source token count only in a line's tag part (after its first year, SxxEyy or `Season N` token, or the whole line when it has none; the bare `WEB` token also counts only when the text names no other source (`hdtv`/`pdtv`/`sdtv`/`tvrip`/`dvdrip`, `NON_WEB_SOURCE_TAGS`), since a show line's tag part and a pack's file line hold the episode title, so `S01E05.Web.of.Lies.720p.HDTV` stays HDTV; for the bare cam markers on a show line, i.e. one with an episode code, only from the first resolution/source/codec tag after the code, or, when no such tag follows (a pack's file line such as `S02E03 - Hidden Cam.mkv`), only in the token right after the code and only when it is the line's last token bar a container extension (`S01E01.CAM`, `S01E01.CAM.mkv`, but not `S01E05 - Cam Girl.mkv`), so an episode title such as `S02E03.Nanny.Cam.720p` isn't cam-rejected) or inside a bracket group, so a title word (`Cam (2018)`, `Body Cam`, an episode titled `Hidden Cam`, `Charlotte's Web`) doesn't cam-reject every release or make an HDTV release WEB; the unambiguous tags (`HDCAM`, `CAMRip`, `HDTS`, `TELESYNC`, `TELECINE`, `DVDScr`, `WORKPRINT`, …) count anywhere.
+
+`rank` orders what is left, best first, by `rank_key`, which is the only order of search results: `acquire`, the upgrade engine, its pack rankers and the release list all use it.
+The key compares five things in this order (rules 9 to 11 of the points design):
+
+1. the release is ready at the debrid service (`a_ready_release_comes_before_one_with_more_points`);
+2. its name does not give only sound in other languages (`another_language_comes_last_among_the_ready`);
+3. its points, by its name, or by its file when DMM read the release before (`languages::as_read`);
+4. its source is known;
+5. a sum for equal points: 2,000 for a file DMM can check, 200 for each GB up to 3,000, and 2 for each of those who share it up to 2,000, with 4,000 taken off a file under 50 MB or over 80 GB (`equal_points_fall_back_to_size_and_seeders`).
+
+Two releases of an equal key keep the order the search gave them.
+The fourth and the fifth never decide a replacement, which `points::improvement` does.
+
+**Audio-language tagging** (feeds `rank_key`'s second place: a release whose tags match none of a concrete `Lang`/`AnyOf` requirement comes after the others, never for a raw `Original`; never an exclusion — the probe is the real gate): separator-bounded full language names **and** 3+-letter scene abbreviations (`eng`/`rus`/`ita`/`ger`/`deu`, the French `fre`/`fra`/`vff`/`vfq`/`vfi`/`truefrench`, `spa`/`esp`/`castellano`/`latino`, `por`/`dublado`, `pol`, `jpn`, `kor`, `hin`, `ukr`, …) in `LANG_WORDS`, plus Torrentio's regional-indicator **flag emoji** (🇷🇺→`rus`, 🇬🇧/🇺🇸→`eng`, 🇮🇳→any of `hin`/`tam`/`tel`/`mal`/`kan` (Torrentio uses it for Hindi, Tamil and Telugu), … via `flag_languages`/`FLAG_LANGS`, ISO 639-2/B).
 Never 2-letter tokens (they collide with ordinary words) and never subtitle-only markers (`vostfr`, `napisy`, `subs`).
 A language word **adjacent to a whole subtitle-marker token** (`sub`/`subs`/`subbed`/`subtitle(s)`/`hardsub`/`softsub`) is a subtitle language and is not tagged: suffix form `[ENG SUB]`/`Eng.Subs`, prefix form `SUB.ITA`/`Subtitles: English` (and the run it starts, `Sub.ITA.ENG`) — unless the marker introduces the next language word (`iTA-ENG.Sub.ITA`: ENG stays audio).
-So a subtitle tag neither invents a penalty (Japanese title + `[ENG SUB]`) nor cancels one (`KOREAN…ENG.SUB`).
+So a subtitle tag neither puts a release last (Japanese title + `[ENG SUB]`) nor saves one from it (`KOREAN…ENG.SUB`).
 The predicate, `wrong_audio_language`, compares with `probe::lang_eq` and never applies when a wanted language is "no language" (TMDB `xx`).
 A separator-bounded `multi` tags the `mul` multi-audio wildcard **except** when directly followed by such a marker (Torrentio's `Multi Subs` = several subtitle languages); a word merely starting with `sub` doesn't count, so `MULTi.SUBFRENCH` still tags `mul`.
 Known limitation: a title containing a language word (`The Italian Job`, `The Danish Girl`) tags it on every release of that title.
 A flag can name a subtitle language (a VOSTFR release shows 🇫🇷), so a mis-tagged release takes a ranking hit but stays acquirable.
 Two copies are compared in `points.rs`, by what their `QualitySummary` records (`points.md`, "Comparing two copies").
-`QualitySummary::of_owned` snapshots an owned file's quality bypassing `score`'s hard filters (an over-ceiling file keeps its resolution, scored as if uncapped)
+`QualitySummary::of` asks no hard filter, so the quality of a file above the highest resolution keeps its resolution.
 `QualitySummary::label` gives the short text the UI shows: a resolution (`4K` from 2160, `1080p`, `720p`, otherwise `SD`) followed by a source tier (`Remux` from 8000, `BluRay` from 6000, `WEB` from 3000, `HDTV` from 1000), such as `1080p BluRay`.
 A part that is not known is left out, and a summary with neither is `Unknown quality`.
 `Holds` says what a release holds of the title it was searched for, for the release list and a pick (`picking.md`): `Film`, `ThisEpisode`, `Season(n)`, `Seasons(first, last)`, which cannot be picked, or `Unknown`.
@@ -74,11 +87,6 @@ A pack of one of them alone is `Unknown`, and `part_of` gives the TMDB season it
 A pack of a season TMDB lists no episode of is `Unknown` with no `part_of`, whatever season TMDB has under that number (`a_season_tmdb_does_not_list_holds_nothing_known`).
 `ReleaseInfo::name` is the release's name as the release list shows it: the first line of the description, which is Torrentio's name of the release; when the description has none, the name of the file the result plays (`behaviorHints.filename`); and otherwise empty.
 The result's own `name` is the addon's label (`Torrentio\n4k`), which names no release, so it is never used.
-`score_parts` takes `score` apart for the release list's "How it scored" (`releases.md`).
-It gives the terms that apply, in the order `score` adds them, each with its points: `Ready`, `Resolution`, `WrongAudio`, `Source` (a tagged source), `Hevc` and `Hdr` (when the preferences ask for them), `Container` (one the probe can read), `Seeders` and `Size` (when the result gives them; the size's points are negative for a sample or an absurd size).
-The points sum to `score` for every release and preference (`the_parts_add_up_to_the_score`).
-A release `score` drops gives its `HardFilter` in place of the parts: `Cam`, `AboveMaxResolution(height)` or `NotReadyNoSeeders`, checked in `score`'s order.
-`dropped_for_the_cap_alone` says whether `AboveMaxResolution` is the only one of them that drops a release: `score_parts` drops it for the cap, and it is ready or shared, so it would pass with no cap.
+`dropped_for_the_cap_alone` says whether `AboveMaxResolution` is the only hard filter that drops a release: it is of no ruled-out kind, and it is ready or shared, so it would pass with no cap.
 Such a release is the one an admin may pick anyway (`releases.md`).
-A release above 2160p, the highest cap, is dropped by the cap alone under every cap, and `QualitySummary::of_owned` records it with the lowest score.
-`score` itself is unchanged.
+A release above 2160p, the highest cap, is dropped by the cap alone under every cap.

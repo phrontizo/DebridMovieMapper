@@ -49,7 +49,7 @@ Each module has a page under `docs/modules/`, named after it.
 | `reacquire.rs` | `materialise`, for the instant repair only |
 | `read_activity.rs` | `ReadActivity`: the in-memory read tracker behind the idle gates and the start-up grace |
 | `scraper.rs` | `Scraper` trait, `TorrentioScraper`, and `NumberedScraper`, which asks for an episode by the search's number |
-| `release.rs` | Release-name parser, `score` / `rank`, and the quality recorded for a copy (`QualitySummary`) |
+| `release.rs` | Release-name parser, the hard filters and the one order of search results (`rank`), and the quality recorded for a copy (`QualitySummary`) |
 | `points.rs` | The kinds a release can be of (resolution, source, codec, picture), the points of each, their sum and "Never", and every comparison of two copies' quality (`rank`, `improvement`); no I/O |
 | `releases.rs` | The release list of a title: one search for a film or an episode, every release found in `rank`'s order with the hard-filtered ones after, the marks a title's page shows on each, DMM's choice, and whether a release can be picked |
 | `probe.rs` | MKV/MP4 reader that checks audio and subtitle languages, and gives the codec, the picture and the size of the image |

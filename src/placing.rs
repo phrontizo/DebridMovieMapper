@@ -926,7 +926,6 @@ mod tests {
             cached: true,
             source_tier: 6000,
             resolution: 1080,
-            score: 120,
             unverified: false,
             ..Default::default()
         }

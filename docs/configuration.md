@@ -110,9 +110,9 @@ The first start writes the record whatever it lacks, so after a start that lacke
   Any other value goes through the same validation as `AUDIO_LANGUAGE`, and a rejected one falls back to `none`.
   A no-language code (`xx`/`zxx`, `probe::is_no_language`) is refused too and falls back to `none` with a warning (`SubReq::parse`).
   For the audio it turns the check off, but the probe's subtitle check has no such exemption, so taken as written it would reject and blacklist every release.
-- `PREFER_HEVC` (default: `true`) / `PREFER_HDR` (default: `false`) — scoring preferences for HEVC and HDR/Dolby-Vision encodes.
-  They also seed the points of a new database: `PREFER_HEVC=false` gives HEVC 0 points where it otherwise has 15, and `PREFER_HDR=true` gives each HDR and Dolby Vision kind 4 where it otherwise has 0 (`Points::seeded`).
-  No comparison uses the points yet, and no variable sets any other of them (`docs/modules/points.md`).
+- `PREFER_HEVC` (default: `true`) / `PREFER_HDR` (default: `false`) — whether HEVC and HDR/Dolby-Vision encodes earn points.
+  They seed the points of a new database: `PREFER_HEVC=false` gives HEVC 0 points where it otherwise has 15, and `PREFER_HDR=true` gives each HDR and Dolby Vision kind 4 where it otherwise has 0 (`Points::seeded`).
+  The points decide which release is fetched and which copy is served, replaced and removed (`docs/modules/points.md`), and no variable sets any other of them.
 
 ### Library
 
@@ -158,7 +158,8 @@ The first start writes the record whatever it lacks, so after a start that lacke
   The default was `false` until the settings moved into the database; the record of an environment that leaves the variable unset or blank now holds `true`, and one that sets it keeps the value set (`settings::Settings::seed`).
   A value that is set and is no boolean word seeds `false`, the dry run the builds before fell back to, with a warning that says so; for this variable alone the fallback is not the default.
   Removal is additionally idle-gated (`UPGRADE_IDLE_SECS`, incl. its start-up grace) so it never interrupts an active stream.
-  A torrent is removed whole, and only when every film or episode of a kept title that it holds is also served by another torrent at the **same or better quality** (quality first: resolution, then source tier, then checked before unchecked, an untagged axis counting as the lowest; see `docs/modules/tasks.md`).
+  A torrent is removed whole, and only when every film or episode of a kept title that it holds is also served by another torrent at the **same or better quality** (as many points or more, then a known resolution and source before an unknown one, then checked before unchecked; see `docs/modules/tasks.md`).
+  A file that DMM still has to read for its codec and picture costs no other copy and is not removed for its quality.
   The languages read from the files come before quality: a copy with the wrong sound, or one nobody has read, makes no other redundant, and for a day after a language setting or the points changed nothing is removed (`docs/modules/languages.md`, `docs/modules/settings.md`).
   A copy added directly gets no protection, unless its torrent holds a file DMM could not place (rule 31 of the torrent-holds-files design) or is a set DMM could not split (ruling 23 of its plan).
   Only settled (`Verified`) copies whose files DMM has read take part (rule 25): a `Pending` acquisition, or a torrent whose files are unread, is neither removed nor allowed to displace one.

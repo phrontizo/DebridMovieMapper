@@ -1132,7 +1132,6 @@ fn hd() -> QualitySummary {
         cached: true,
         source_tier: 6_000,
         resolution: 1080,
-        score: 0,
         unverified: false,
         ..Default::default()
     }

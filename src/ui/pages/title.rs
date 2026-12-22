@@ -317,7 +317,7 @@ async fn check(
     match app.engine.rank_candidates_under(config, &req).await {
         Ok(ranked) => match ranked.first() {
             Some(best) => Availability::Available {
-                best: QualitySummary::of(best, &config.acquisition.prefs).label(),
+                best: QualitySummary::of_candidate(best).label(),
             },
             None => Availability::Nothing,
         },
@@ -327,6 +327,10 @@ async fn check(
         }
         Err(crate::acquire::RankError::TurnedAway(e)) => {
             debug!("The check of {media_type:?} {tmdb_id} could not read the turned-away releases: {e}");
+            Availability::Unknown
+        }
+        Err(crate::acquire::RankError::Readings(e)) => {
+            debug!("The check of {media_type:?} {tmdb_id} could not read what the releases' files hold: {e}");
             Availability::Unknown
         }
         Err(crate::acquire::RankError::Search(e)) => {
@@ -6870,8 +6874,7 @@ mod tests {
             let r = rig(scraper.clone()).await;
             let mut config = (*r.app.config.get()).clone();
             config.acquisition.prefs.max_resolution = MaxResolution::P1080;
-            config.acquisition.prefs.prefer_hevc = true;
-            config.acquisition.prefs.prefer_hdr = true;
+            config.acquisition.prefs.points = crate::points::Points::seeded(true, true);
             r.app.config.set(config);
             known(&r.store, MediaType::Movie, 1, "Alpha", Some("tt0000001")).await;
             known(&r.store, MediaType::Show, 2, "Bravo", Some("tt0000002")).await;
@@ -7143,10 +7146,9 @@ mod tests {
 
         /// Rules 2 to 5: `releases=1` searches once and draws every release, in rank order, then
         /// those a hard filter drops, greyed, each with its filter, and with no button unless the
-        /// cap alone drops it. A line gives
-        /// the release's name, its resolution, source, codec and HDR, its size, its audio
-        /// languages, whether it is ready, its score, and how it scored in `release::score`'s
-        /// order. The page names no hash and keeps to the pages' words.
+        /// cap alone drops it. A line gives the release's name, its resolution, source, codec and
+        /// HDR, its size, its audio languages, whether it is ready, its points, and what each kind
+        /// of it earns. The page names no hash and keeps to the pages' words.
         #[tokio::test]
         async fn the_list_is_searched_once_and_drawn_best_first() {
             let (r, scraper, _, token) = setup(film_results()).await;
@@ -7173,19 +7175,15 @@ mod tests {
                 best.contains("1080p · BluRay · HEVC · HDR · 12 GB · Audio: several languages"),
                 "{best}"
             );
-            assert!(best.contains("Ready now · Score 1,126,460"), "{best}");
+            assert!(best.contains("Ready now · Points 1,159"), "{best}");
             assert_eq!(
                 parts_of(lines[0]),
                 vec![
-                    "Ready now +1,000,000",
-                    "1080p +108,000",
-                    "Source: BluRay +6,000",
-                    "HEVC +5,000",
-                    "HDR +3,000",
-                    "A container DMM can check +2,000",
-                    "Shared by 30 +60",
-                    "Size: 12 GB +2,400",
-                    "Score 1,126,460",
+                    "1080p +1,080",
+                    "BluRay +60",
+                    "HEVC +15",
+                    "HDR10 +4",
+                    "Points 1,159",
                 ]
             );
             assert!(
@@ -7198,13 +7196,14 @@ mod tests {
                 russian.contains("720p · WEB · H.264 · 4 GB · Audio: Russian"),
                 "{russian}"
             );
-            assert!(
-                parts_of(lines[1]).contains(&"Audio in another language −50,000".to_string()),
+            assert_eq!(
+                parts_of(lines[1]).last().map(String::as_str),
+                Some("Points 750"),
                 "{russian}"
             );
             let not_ready = text(lines[2]);
             assert!(
-                not_ready.contains("Not ready: 14 sources · Score 123,028"),
+                not_ready.contains("Not ready: 14 sources · Points 1,155"),
                 "{not_ready}"
             );
             for line in &lines[..3] {
@@ -7232,7 +7231,7 @@ mod tests {
                 );
                 assert_eq!(buttons_of(line), buttons, "{line}");
                 assert!(!line.contains("<details"), "{line}");
-                assert!(!line.contains("Score"), "{line}");
+                assert!(!line.contains("Points"), "{line}");
             }
             // No hash is read on the page, and its words are the pages' own.
             for n in 51..=55 {

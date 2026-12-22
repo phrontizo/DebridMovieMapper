@@ -695,12 +695,17 @@ mod tests {
         }
     }
 
-    /// The fields of a version 9 row the per-title view gives back.
+    /// The fields of a version 9 row the per-title view gives back, with the score 0, which is
+    /// what every quality is written with now (rule 30 of the points design).
     fn view_fields_of_row(row: &Value) -> Value {
+        let mut quality = row["quality"].clone();
+        if quality.is_object() {
+            quality["score"] = json!(0);
+        }
         json!({
             "request": row["request"],
             "provides": row["provides"],
-            "quality": row["quality"],
+            "quality": quality,
             "status": row["status"],
             "added_at": row["added_at"],
         })
@@ -1318,7 +1323,6 @@ mod tests {
                     cached: true,
                     source_tier: 5000,
                     resolution: 1080,
-                    score: 95,
                     unverified: false,
                     ..Default::default()
                 }),

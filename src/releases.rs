@@ -5,8 +5,10 @@
 use crate::config::QualityPrefs;
 use crate::corrections::Away;
 use crate::error::AppError;
+use crate::languages::Readings;
 use crate::numbering::Numbering;
-use crate::release::{self, HardFilter, Holds, RawCandidate, ReleaseInfo, ScorePart};
+use crate::points::AKind;
+use crate::release::{self, HardFilter, Holds, RawCandidate, ReleaseInfo};
 use crate::scraper::Scraper;
 use crate::store::AcquireRequest;
 use crate::turned_away::{Reason, TurnedAway};
@@ -20,10 +22,8 @@ pub(crate) struct Line {
     /// The TMDB season it holds only part of, as its name gives it (`release::part_of`); `holds`
     /// is then `Unknown`.
     pub part_of: Option<u32>,
-    /// How it scored, or the hard filter that dropped it.
-    pub parts: Result<Vec<ScorePart>, HardFilter>,
-    /// `release::score`; `None` for a line a hard filter dropped.
-    pub score: Option<i64>,
+    /// The points of its four kinds (`Points::parts`), or the hard filter that dropped it.
+    pub parts: Result<[(Option<AKind>, i64); 4], HardFilter>,
     /// Whether the search result shows a release of several films
     /// (`release::search_result_shows_a_set`).
     pub shows_a_set: bool,
@@ -98,7 +98,8 @@ pub(crate) struct Facts<'a> {
 ///
 /// The one search goes through `scraper`, whose limiter every search shares. A hash the search
 /// gives twice is listed once, as its first result. `prefs` is resolved against the title's
-/// languages, as `acquire` resolves it before it ranks. Nothing is left out for the blacklist, a
+/// languages, as `acquire` resolves it before it ranks, and a release DMM read before is ranked by
+/// its file as `readings` hold it. Nothing is left out for the blacklist, a
 /// correction or a turned-away row: [`marks`] shows those. A show request that names no episode
 /// is refused with [`AppError::NoEpisode`] and searches nothing: the search would answer for the
 /// first episode, and every line would read as a film. `req` names the episode by TMDB's number;
@@ -109,6 +110,7 @@ pub(crate) async fn search(
     prefs: &QualityPrefs,
     req: &AcquireRequest,
     numbering: Option<&Numbering>,
+    readings: &Readings,
 ) -> Result<ReleaseList, AppError> {
     if crate::acquire::requests_no_episode(req) {
         return Err(AppError::NoEpisode);
@@ -130,8 +132,8 @@ pub(crate) async fn search(
         if !seen.insert(hash.clone()) {
             continue;
         }
-        let line = line(c, &prefs, searched, numbering);
-        if line.score.is_some() {
+        let line = line(c, &prefs, searched, numbering, readings);
+        if line.parts.is_ok() {
             infos.push(line.info.clone());
             scored.insert(hash, line);
         } else {
@@ -276,7 +278,7 @@ pub(crate) fn dmms_choice(
 /// away. A line the cap alone drops is picked [`Pick::OverTheCap`] (rule 17 of the numbering
 /// design). A release that failed one of DMM's checks can be (rule 8).
 pub(crate) fn pickable(line: &Line, marks: &[Mark]) -> Result<Pick, Unpickable> {
-    let pick = if line.parts.is_ok() && line.score.is_some() {
+    let pick = if line.parts.is_ok() {
         Pick::Plain
     } else if line.cap_alone {
         Pick::OverTheCap
@@ -315,20 +317,24 @@ pub(crate) fn passed_over(list: &ReleaseList, hash: &str) -> Vec<String> {
         .collect()
 }
 
-/// The line of the search result `c`, scored under `prefs`, for the episode `searched` (none for a
-/// film) of a show translated by `numbering`.
+/// The line of the search result `c`, judged under `prefs` and by its file where `readings` hold
+/// it, for the episode `searched` (none for a film) of a show translated by `numbering`.
 fn line(
     c: &RawCandidate,
     prefs: &QualityPrefs,
     searched: Option<(u32, u32)>,
     numbering: Option<&Numbering>,
+    readings: &Readings,
 ) -> Line {
-    let info = release::parse(c);
+    let mut info = release::parse(c);
+    crate::languages::as_read(&mut info, readings);
     Line {
         holds: release::holds_of(c, searched, numbering),
         part_of: release::part_of(c, searched, numbering),
-        parts: release::score_parts(&info, prefs),
-        score: release::score(&info, prefs),
+        parts: match release::hard_filter(&info, prefs) {
+            Some(filter) => Err(filter),
+            None => Ok(prefs.points.parts(&info.kinds())),
+        },
         shows_a_set: release::search_result_shows_a_set(c),
         cap_alone: release::dropped_for_the_cap_alone(&info, prefs),
         info,
@@ -350,8 +356,6 @@ mod tests {
             max_resolution: MaxResolution::P1080,
             audio: AudioReq::Original,
             subtitle: SubReq::None,
-            prefer_hevc: true,
-            prefer_hdr: false,
             points: Default::default(),
         }
     }
@@ -421,7 +425,9 @@ mod tests {
     #[tokio::test]
     async fn the_list_is_ranked_as_rank_ranks_and_the_filtered_come_last() {
         let req = film();
-        let list = search(&mock(five()), &prefs(), &req, None).await.unwrap();
+        let list = search(&mock(five()), &prefs(), &req, None, &Readings::new())
+            .await
+            .unwrap();
         let resolved = prefs().with_resolved_audio(Some("en"), &[]);
         let expected: Vec<String> =
             release::rank(five().iter().map(release::parse).collect(), &resolved)
@@ -430,17 +436,13 @@ mod tests {
                 .collect();
         assert_eq!(expected, vec!["aaaa", "eeee", "cccc"]);
         assert_eq!(hashes(&list.ranked), expected);
-        assert!(list
-            .ranked
-            .iter()
-            .all(|l| l.score.is_some() && l.parts.is_ok()));
+        assert!(list.ranked.iter().all(|l| l.parts.is_ok()));
         assert_eq!(hashes(&list.filtered), vec!["bbbb", "dddd"]);
         assert_eq!(
             list.filtered[0].parts,
             Err(HardFilter::AboveMaxResolution(2160))
         );
         assert_eq!(list.filtered[1].parts, Err(HardFilter::Cam));
-        assert!(list.filtered.iter().all(|l| l.score.is_none()));
         assert_eq!(list.ranked[0].info.name, "Film.2021.1080p.BluRay.x265");
         assert_eq!(list.ranked[0].holds, Holds::Film);
         assert_eq!(list.ranked[0].info.source, Source::BluRay);
@@ -452,7 +454,7 @@ mod tests {
             cand("ABCD", "First.1080p.BluRay.x265\n👤 5 💾 4 GB"),
             cand("abcd", "Second.720p.WEB.x264\n👤 9 💾 2 GB"),
         ];
-        let list = search(&mock(results), &prefs(), &film(), None)
+        let list = search(&mock(results), &prefs(), &film(), None, &Readings::new())
             .await
             .unwrap();
         assert_eq!(list.ranked.len() + list.filtered.len(), 1);
@@ -502,13 +504,17 @@ mod tests {
             ..Default::default()
         };
         let req = request(MediaKind::Series, Some((1, 2)));
-        search(&scraper, &prefs(), &req, None).await.unwrap();
+        search(&scraper, &prefs(), &req, None, &Readings::new())
+            .await
+            .unwrap();
         assert_eq!(
             scraper.finds(),
             vec![("tt0000009".to_string(), MediaKind::Series, Some(1), Some(2))]
         );
         let scraper = Recording::default();
-        search(&scraper, &prefs(), &film(), None).await.unwrap();
+        search(&scraper, &prefs(), &film(), None, &Readings::new())
+            .await
+            .unwrap();
         assert_eq!(
             scraper.finds(),
             vec![("tt0000009".to_string(), MediaKind::Movie, None, None)]
@@ -527,7 +533,7 @@ mod tests {
                 episode,
                 ..request(MediaKind::Series, None)
             };
-            let answer = search(&scraper, &prefs(), &req, None).await;
+            let answer = search(&scraper, &prefs(), &req, None, &Readings::new()).await;
             assert!(
                 matches!(answer, Err(AppError::NoEpisode)),
                 "{season:?} {episode:?}: {answer:?}"
@@ -538,7 +544,13 @@ mod tests {
 
     fn line_of(hash: &str, desc: &str, req: &AcquireRequest) -> Line {
         let searched = req.season.zip(req.episode);
-        line(&cand(hash, desc), &prefs(), searched, None)
+        line(
+            &cand(hash, desc),
+            &prefs(),
+            searched,
+            None,
+            &Readings::new(),
+        )
     }
 
     /// The search's seasons 3 and 4 are Money Heist's TMDB season 2. A pack of both is that
@@ -551,7 +563,8 @@ mod tests {
         ];
         let req = request(MediaKind::Series, Some((2, 1)));
         let numbering = crate::numbering::fixtures::money_heist();
-        let list = search(&mock(results), &prefs(), &req, Some(&numbering))
+        let (prefs, scraper, unread) = (prefs(), mock(results), Readings::new());
+        let list = search(&scraper, &prefs, &req, Some(&numbering), &unread)
             .await
             .unwrap();
         let held: Vec<_> = list.ranked.iter().map(|l| (l.holds, l.part_of)).collect();

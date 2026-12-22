@@ -554,6 +554,7 @@ impl Settings {
         let episode_file_names = parse_episode_file_names(lookup("EPISODE_FILE_NAMES"));
         let acquire_dead_timeout = lookup("ACQUIRE_DEAD_TIMEOUT_SECS");
         let prefs = &acquisition.prefs;
+        let (prefer_hevc, prefer_hdr) = prefs.points.switches();
         Settings {
             debrid: DebridSettings {
                 provider: provider
@@ -578,8 +579,8 @@ impl Settings {
                 max_resolution: prefs.max_resolution.word().to_string(),
                 audio_language: audio_text(&prefs.audio),
                 subtitle_language: subtitle_text(&prefs.subtitle),
-                prefer_hevc: prefs.prefer_hevc,
-                prefer_hdr: prefs.prefer_hdr,
+                prefer_hevc,
+                prefer_hdr,
             },
             library: LibrarySettings {
                 removal_delay_secs: watchlist.removal_delay_secs,
@@ -2547,8 +2548,6 @@ mod tests {
                     max_resolution: MaxResolution::P1080,
                     audio: AudioReq::Original,
                     subtitle: SubReq::None,
-                    prefer_hevc: true,
-                    prefer_hdr: false,
                     points: Points::default(),
                 },
                 stall_timeout_secs: 86_400,
@@ -2711,8 +2710,6 @@ mod tests {
                 max_resolution: MaxResolution::P2160,
                 audio: AudioReq::Lang("eng".into()),
                 subtitle: SubReq::Lang("en".into()),
-                prefer_hevc: false,
-                prefer_hdr: true,
                 points: Points::seeded(false, true),
             },
             stall_timeout_secs: 7200,
@@ -2781,7 +2778,6 @@ mod tests {
         ];
         let mut want3 = defaults_from_env((TorBox, "tb-token"), "tmdb-key");
         want3.scan_interval_secs = 10;
-        want3.acquisition.prefs.prefer_hdr = true;
         want3.acquisition.prefs.points = Points::seeded(true, true);
         want3.acquisition.stall_timeout_secs = 3600;
         want3.acquisition.max_acquire_attempts = 1;
@@ -4278,10 +4274,7 @@ mod tests {
             s.set_quality(q.clone());
             let c = read_back(&s);
             assert_eq!(
-                (
-                    c.acquisition.prefs.prefer_hevc,
-                    c.acquisition.prefs.prefer_hdr
-                ),
+                c.acquisition.prefs.points.switches(),
                 (q.prefer_hevc, q.prefer_hdr)
             );
         }
@@ -5184,7 +5177,7 @@ mod tests {
             assert_eq!((s.quality.prefer_hevc, s.quality.prefer_hdr), (hevc, hdr));
             let prefs = s.to_config(&env_only(&[])).acquisition.prefs;
             assert_eq!(prefs.points, points, "{label}");
-            assert_eq!((prefs.prefer_hevc, prefs.prefer_hdr), (hevc, hdr));
+            assert_eq!(prefs.points.switches(), (hevc, hdr));
             // The other settings stay, and the filled record is the stored one.
             assert_eq!(s.advanced.scan_interval_secs, 120);
             assert_eq!(load(&store).await.unwrap(), Some(s), "{label}");
@@ -5264,7 +5257,7 @@ mod tests {
             assert_eq!(read, want);
             // This build runs on the switches the points stand for too.
             let prefs = s.to_config(&env_only(&[])).acquisition.prefs;
-            assert_eq!((prefs.prefer_hevc, prefs.prefer_hdr), switches);
+            assert_eq!(prefs.points.switches(), switches);
         }
     }
 
@@ -5549,7 +5542,7 @@ mod tests {
             s.set_quality(quality(hevc, hdr));
             assert_eq!(s.quality, quality(hevc, hdr));
             let prefs = s.to_config(&env_only(&[])).acquisition.prefs;
-            assert_eq!((prefs.prefer_hevc, prefs.prefer_hdr), (hevc, hdr));
+            assert_eq!(prefs.points.switches(), (hevc, hdr));
             s.points.clone().unwrap()
         };
         assert_eq!(set(&mut s, true, true), set_by_an_admin(), "none is turned");

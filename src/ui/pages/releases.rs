@@ -12,8 +12,8 @@ use super::copy::{code, size_text};
 use super::{form_error, message, thousands};
 use crate::corrections::Away;
 use crate::picking::{self, NotPickable, PickRequest, PickScope, PickState, Requested};
-use crate::points::Codec;
-use crate::release::{HardFilter, Holds, Part, ScorePart, Source};
+use crate::points::{kind_words, AKind, Codec};
+use crate::release::{HardFilter, Holds, Source};
 use crate::releases::{self, Facts, Line, Mark, Pick, ReleaseList, Unpickable, MOST_PASSED_OVER};
 use crate::scraper::MediaKind;
 use crate::short_hash;
@@ -462,11 +462,17 @@ async fn list(ctx: &Ctx, held: &Held<'_>, episode: Option<(u32, u32)>) -> Markup
         .zip(numbering)
         .map(|(e, numbering)| numbering.asked_as(e))
         .filter(|asked| Some(*asked) != episode);
+    // Without them each release is shown by what its name says.
+    let readings = store.try_all_readings().await.unwrap_or_else(|e| {
+        warn!("A title's release list could not read what its files hold: {e}");
+        Default::default()
+    });
     let found = match releases::search(
         &*ctx.app.scraper,
         &ctx.config.acquisition.prefs,
         &req,
         numbering,
+        &readings,
     )
     .await
     {
@@ -627,10 +633,10 @@ struct Drawn<'a> {
 }
 
 impl Drawn<'_> {
-    /// The line (rules 3 to 8): its name, what it is, whether it is ready and its score, its marks,
-    /// how it scored, and its buttons. A line a hard filter dropped is greyed and names the filter,
-    /// with its marks and no score; it has no button unless the resolution cap alone drops it,
-    /// when it offers "Pick anyway" and "Never fetch this" (rule 17 of the episode numbering
+    /// The line (rules 3 to 8): its name, what it is, whether it is ready and its points, its
+    /// marks, how it scored, and its buttons. A line a hard filter dropped is greyed and names the
+    /// filter, with its marks and no points; it has no button unless the resolution cap alone drops
+    /// it, when it offers "Pick anyway" and "Never fetch this" (rule 17 of the episode numbering
     /// design). `choice` says whether it is DMM's choice.
     fn markup(&self, choice: bool) -> Markup {
         let id = self.name_id.as_str();
@@ -673,7 +679,7 @@ impl Drawn<'_> {
                     Ok(parts) => {
                         p.ready {
                             (ready_text(info.cached, info.seeders))
-                            " · Score " (signed(line.score.unwrap_or_default(), false))
+                            " · Points " (signed(total(parts), false))
                         }
                         (marks_drawn)
                         @if pickable == Err(Unpickable::SeveralSeasons) {
@@ -682,12 +688,12 @@ impl Drawn<'_> {
                         details.scored {
                             summary { "How it scored" }
                             dl {
-                                @for part in parts {
-                                    dt { (part_words(part)) }
-                                    dd { (signed(part.points, true)) }
+                                @for ((kind, points), unstated) in parts.iter().zip(UNSTATED) {
+                                    dt { (kind.map_or(unstated, kind_words)) }
+                                    dd { (signed(*points, true)) }
                                 }
-                                dt { "Score" }
-                                dd { (signed(line.score.unwrap_or_default(), false)) }
+                                dt { "Points" }
+                                dd { (signed(total(parts), false)) }
                             }
                         }
                         (self.actions(pickable))
@@ -994,31 +1000,26 @@ fn filter_words(filter: HardFilter, limit: u16) -> String {
         HardFilter::AboveMaxResolution(res) => {
             format!("{res}p, above the {limit}p limit set in Settings")
         }
+        HardFilter::RuledOut(kind) => format!("Never fetched: {}", kind_words(kind)),
         HardFilter::NotReadyNoSeeders => "Not ready and no one shares it".to_string(),
     }
 }
 
-/// A row of "How it scored" (decision 17).
-fn part_words(part: &ScorePart) -> String {
-    match part.part {
-        Part::Ready => "Ready now".to_string(),
-        Part::Resolution(res) => format!("{res}p"),
-        Part::WrongAudio => "Audio in another language".to_string(),
-        Part::Source(source) => match source_words(source) {
-            Some(words) => format!("Source: {words}"),
-            None => "Source: another".to_string(),
-        },
-        Part::Hevc => "HEVC".to_string(),
-        Part::Hdr => "HDR".to_string(),
-        Part::Container => "A container DMM can check".to_string(),
-        // "Shared by 30", so that "source" in this list means only where the release came from.
-        Part::Seeders(n) => format!("Shared by {}", thousands(n)),
-        Part::Size(bytes) => format!("Size: {}", size_text(bytes)),
-    }
+/// What "How it scored" calls each of the four kinds a release does not state, in their order.
+const UNSTATED: [&str; 4] = [
+    "Resolution not stated",
+    "Source not stated",
+    "Codec not stated",
+    "SDR (not stated)",
+];
+
+/// The points of a release: the sum of its four kinds'.
+fn total(parts: &[(Option<AKind>, i64); 4]) -> i64 {
+    parts.iter().map(|(_, points)| points).sum()
 }
 
-/// Points with their thousands grouped and a minus sign for a penalty, and, with `plus`, a plus
-/// sign for the rest: "+108,000", "−50,000".
+/// Points with their thousands grouped and a minus sign below 0, and, with `plus`, a plus sign for
+/// the rest: "+1,080", "−50".
 fn signed(points: i64, plus: bool) -> String {
     let digits = thousands(points.unsigned_abs());
     match points {

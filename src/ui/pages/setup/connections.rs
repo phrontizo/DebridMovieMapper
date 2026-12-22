@@ -2200,7 +2200,6 @@ mod tests {
                 cached: true,
                 source_tier: 6_000,
                 resolution,
-                score: 1,
                 unverified: false,
                 ..Default::default()
             });

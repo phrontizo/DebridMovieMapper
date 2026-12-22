@@ -11,8 +11,9 @@
 //! up serving the best present copy, judged by the file it would serve (a mixed-quality pack is not
 //! ranked by its best file). Before quality it asks what the languages of the two files count as
 //! ([`crate::languages::takes_slot`]), and a film without a slot gets one when the copy the VFS
-//! would show has the wrong sound. The copies are read from the torrents' records, file by file, so a
-//! movie slot moves onto a film's copy inside a set of several films, and off one, like any other.
+//! would show has the wrong sound or is of a kind an admin ruled out. The copies are read from the
+//! torrents' records, file by file, so a movie slot moves onto a film's copy inside a set of
+//! several films, and off one, like any other.
 
 use crate::languages::{Judged, Standing};
 use crate::points;
@@ -232,20 +233,21 @@ pub struct SlotRepoint {
 /// names that file, never the torrent's largest, which in a set can be another film's. Either file
 /// must be one the listing shows (`vfs::emittable_video_files`). Both are ranked per served file
 /// ([`served_quality`]): that file's own quality (rule 4, as dedup ranks it, `tasks::plan_dedup`)
-/// as [`points::rank`] reads it (resolution, then source tier, then checked before
-/// unverified; score ignored, so equal-quality copies never churn a slot), capped by the
-/// resolution and source tier the file's own name tags, else its nearest directory that tags one,
-/// and counted checked only for an MKV/MP4 file, so a pack whose files all carry the quality it was
-/// fetched at never takes a slot with a worse file, whether the file's name or its season folder
-/// shows that. A movie slot is ranked by the film's
+/// by the points of its kinds ([`points::rank`]), its resolution and source capped by what the
+/// file's own name tags, else its nearest directory that tags one, and counted checked only for an
+/// MKV/MP4 file, so a pack whose files all carry the quality it was fetched at never takes a slot
+/// with a worse file, whether the file's name or its season folder shows that. A slot stays while
+/// either file still has to be read for its picture (rule 19 of the points design), and between
+/// copies of equal rank, so equal copies never churn it. A movie slot is ranked by the film's
 /// copy in the slot's torrent, which the VFS serves whatever file the slot names, and an episode
-/// slot by the file it names. Among several better copies the highest rank wins, then score, then
-/// the smallest hash. A slot whose served copy is absent, unsettled, unowned or unread is left
-/// alone (the VFS already falls back for a stale slot), and this planner creates no slot
+/// slot by the file it names. Among several better copies the highest rank wins, then the smallest
+/// hash. A slot whose served copy is absent, unsettled, unowned or unread is left alone (the VFS
+/// already falls back for a stale slot), and this planner creates no slot
 /// ([`plan_missing_episode_slots`] does).
 /// Two exceptions keep the planner from undoing the upgrade engine (`rules`): a slot serving a
-/// checked copy moves onto an unchecked one only for a strictly higher resolution, and with
-/// `ALLOW_RESOLUTION_DOWNGRADE` no slot moves onto a copy above `MAX_RESOLUTION`. And a copy
+/// checked copy moves onto an unchecked one only when its resolution has more points
+/// ([`points::takes_slot`]), and with `ALLOW_RESOLUTION_DOWNGRADE` no slot moves onto a copy above
+/// `MAX_RESOLUTION`. And a copy
 /// tagged only with other audio languages never takes a slot:
 /// `release::wrong_audio_language` on the copy's torrent name, file name and the directories above
 /// the file (a pack may tag a season's language on its folder only), under `prefs` with
@@ -334,7 +336,7 @@ pub(crate) fn plan_selection_repoints(
                 episode_slot_quality(cur.record, tmdb, &entry.file_path),
             )
         };
-        let cur_rank = points::rank(served_quality(recorded, served).as_ref(), prefs);
+        let cur_quality = served_quality(recorded, served);
         let cur_standing = decided.judged.standing(&current, served, slot);
         // The title's audio requirement, resolved as acquisition resolves it: from the served
         // copy's languages, else from any copy of the title that has them.
@@ -371,15 +373,15 @@ pub(crate) fn plan_selection_repoints(
             })
             .filter_map(|(c, file)| {
                 let takes = taking(c, file);
-                // The rank of the recorded quality is exact and cheap, so it is asked before the
-                // parse: `served_quality` only ever lowers a quality's axes, so a file whose own
-                // quality does not outrank the served file can't serve better.
-                if !takes.unwrap_or_else(|| points::rank(file.quality.as_ref(), prefs) > cur_rank) {
+                if takes == Some(false) {
                     return None;
                 }
                 let candidate = Candidate::of(c, file, slot, prefs);
                 takes
-                    .unwrap_or_else(|| points::takes_slot(candidate.rank, cur_rank))
+                    .unwrap_or_else(|| {
+                        let new = candidate.quality.as_ref();
+                        points::takes_slot(new, cur_quality.as_ref(), prefs)
+                    })
                     .then_some(candidate)
             })
             .filter(|c| c.may_serve(rules, &audio))
@@ -400,8 +402,8 @@ pub(crate) fn plan_selection_repoints(
 struct Candidate<'c, 'a> {
     copy: &'c ServableCopy<'a>,
     file: &'a FileRecord,
-    /// The resolution of the [`served_quality`] of `file`, 0 when nothing tells it.
-    resolution: u16,
+    /// The [`served_quality`] of `file`.
+    quality: Option<QualitySummary>,
     /// The rank of that quality.
     rank: points::Rank,
     /// What `file` counts as for the slot.
@@ -419,8 +421,8 @@ impl<'c, 'a> Candidate<'c, 'a> {
         Candidate {
             copy,
             file,
-            resolution: quality.as_ref().map_or(0, |q| q.resolution),
             rank: points::rank(quality.as_ref(), prefs),
+            quality,
             standing: copy.judged.standing(&copy.hash, &file.path, slot),
         }
     }
@@ -431,8 +433,9 @@ impl<'c, 'a> Candidate<'c, 'a> {
     /// whose tracks state a wanted language, nor of one known to have the wrong sound, which only
     /// serves a slot nothing better can. A kept file may take any slot.
     fn may_serve(&self, rules: RepointRules, audio: &crate::config::QualityPrefs) -> bool {
-        let above_the_cap =
-            rules.allow_resolution_downgrade && self.resolution > rules.max_resolution;
+        let above_the_cap = rules.allow_resolution_downgrade
+            && (self.quality.as_ref())
+                .is_some_and(|quality| points::is_above(quality, rules.max_resolution));
         match self.standing {
             Standing::Kept => true,
             Standing::WrongSound => !above_the_cap,
@@ -467,7 +470,7 @@ impl<'c, 'a> Candidate<'c, 'a> {
 }
 
 /// The candidate that takes the slot: the one of the highest class ([`Candidate::class`]), then the
-/// highest rank, then [`points::tie_break`]; on a full tie the SMALLER hash. A file nobody has read
+/// highest rank, and the SMALLER hash between equal ones. A file nobody has read for its languages
 /// gives way to any that passed (rule 16 of the unread-files design).
 fn best_of<'c, 'a>(mut candidates: Vec<Candidate<'c, 'a>>) -> Option<Candidate<'c, 'a>> {
     let passed = |c: &Candidate| matches!(c.standing, Standing::Passed { .. });
@@ -475,8 +478,8 @@ fn best_of<'c, 'a>(mut candidates: Vec<Candidate<'c, 'a>>) -> Option<Candidate<'
         candidates.retain(|c| c.standing != Standing::Due);
     }
     candidates.into_iter().max_by(|a, b| {
-        (a.class(), a.rank, a.copy.tie_break())
-            .cmp(&(b.class(), b.rank, b.copy.tie_break()))
+        (a.class(), a.rank)
+            .cmp(&(b.class(), b.rank))
             .then_with(|| b.copy.hash.cmp(&a.copy.hash))
     })
 }
@@ -487,8 +490,7 @@ struct ServableCopy<'a> {
     hash: String,
     /// The title, as `(is_movie, tmdb_id)`.
     title: (bool, u64),
-    /// The copy as [`TorrentRecord::copy_of`] gives it: the title's request, the status and the
-    /// copy's quality.
+    /// The copy as [`TorrentRecord::copy_of`] gives it, for the title's request and the episodes.
     copy: TitleCopy,
     record: &'a TorrentRecord,
     judged: &'a Judged,
@@ -503,12 +505,6 @@ impl<'a> ServableCopy<'a> {
     fn files(&self) -> &FileIndex<'a> {
         self.files
             .get_or_init(|| FileIndex::of(self.record, self.torrent, self.title, self.judged))
-    }
-
-    /// What orders it among copies whose files have one rank: the [`points::tie_break`] of the
-    /// copy's quality, which can be another than the file's.
-    fn tie_break(&self) -> i64 {
-        points::tie_break(self.copy.quality.as_ref())
     }
 }
 
@@ -592,7 +588,8 @@ type Supplier<'s, 'a> = (&'s ServableCopy<'a>, &'a FileRecord);
 /// file placed on the show's own episode counts, so in a torrent that holds two shows the other
 /// show's file with the same episode code supplies nothing. Plan a slot on the copy that serves it
 /// best, ranked and filtered as [`plan_selection_repoints`] ranks candidates: the rank of the
-/// [`served_quality`] of the file it would serve, then score, then the smallest hash;
+/// [`served_quality`] of the file it would serve, then the smallest hash. A file not read for its
+/// picture yet is ranked by its names, since the episode has to be served by one of them;
 /// never a copy tagged only with other audio languages ([`copy_tags_wrong_audio`]), nor, with
 /// `ALLOW_RESOLUTION_DOWNGRADE` on, one above `MAX_RESOLUTION`. When only one supplier qualifies it
 /// still gets the slot, which hides the other copy's file. A slot that exists, even one serving an
@@ -779,12 +776,13 @@ fn best_supplier<'s, 'a>(
 /// PURE planner for the films no `selection` slot covers. The VFS then serves a film from the
 /// torrent that holds the most bytes of it, whatever its file counts as. Plan a slot on the best
 /// other copy when that file has the wrong sound and another has not (rule 23 of the unread-files
-/// design), and on a kept file when that torrent's is another (rule 34). The copies are those
-/// [`plan_selection_repoints`] moves a slot between, ranked as it ranks them, and none turned away
-/// for the film, of an open pick, or that may not serve a slot under `rules` and the title's sound
-/// (`Candidate::may_serve`: above the cap with `ALLOW_RESOLUTION_DOWNGRADE` on, or tagged only with
-/// other audio languages) gets the slot. A film whose largest file is fine gets none, and nor does
-/// one with a slot, even one on an absent copy.
+/// design), when that file is of a kind an admin ruled out and the other is not (rule 22 of the
+/// points design, [`points::gives_way`]), and on a kept file when that torrent's is another (rule
+/// 34 of the unread-files design). The copies are those [`plan_selection_repoints`] moves a slot
+/// between, ranked as it ranks them, and none turned away for the film, of an open pick, or that may
+/// not serve a slot under `rules` and the title's sound (`Candidate::may_serve`: above the cap with
+/// `ALLOW_RESOLUTION_DOWNGRADE` on, or tagged only with other audio languages) gets the slot. A film
+/// whose largest file is fine gets none, and nor does one with a slot, even one on an absent copy.
 pub(crate) fn plan_missing_film_slots(
     records: &[(String, TorrentRecord)],
     selection: &[(String, SelectionEntry)],
@@ -820,6 +818,11 @@ pub(crate) fn plan_missing_film_slots(
             continue;
         }
         let shown_standing = decided.judged.standing(&shown, shown_file, &slot);
+        let shown_quality = holders
+            .iter()
+            .find(|(hash, ..)| *hash == shown)
+            .and_then(|(_, rec, _)| rec.film_copy(tmdb))
+            .and_then(|copy| served_quality(copy.quality.as_ref(), &copy.path));
         let audio = title_audio_prefs(
             prefs,
             &copies[0].copy.request,
@@ -834,8 +837,9 @@ pub(crate) fn plan_missing_film_slots(
             .filter(|c| c.may_serve(rules, &audio))
             .filter(|c| match c.standing {
                 Standing::Kept => shown_standing != Standing::Kept,
-                Standing::WrongSound => false,
-                _ => shown_standing == Standing::WrongSound,
+                new => crate::languages::takes_slot(new, shown_standing).unwrap_or_else(|| {
+                    points::gives_way(shown_quality.as_ref(), c.quality.as_ref(), prefs)
+                }),
             })
             .collect();
         if let Some(best) = best_of(candidates) {
@@ -1096,9 +1100,10 @@ impl<'a> FileIndex<'a> {
 /// far likelier a title word (`Body Cam/Season 1/`).
 ///
 /// The file counts as checked only when the record is and the file is MKV/MP4 (the containers the
-/// probe reads). The rest, the score among it, stays the record's. Applied alike to the served copy
-/// and to every candidate, so a repoint still strictly raises the slot's rank and repeated passes
-/// converge. It never exceeds the record on any axis, so its rank never exceeds the record's.
+/// probe reads). The rest, the codec and the picture among it, stays the record's. Applied alike to
+/// the served copy and to every candidate, so a repoint still strictly raises the slot's rank and
+/// repeated passes converge. Neither its resolution nor its source is ever above the record's, but
+/// its rank can be, where an admin gave the lower one more points.
 pub(crate) fn served_quality(
     record: Option<&QualitySummary>,
     file_path: &str,
@@ -1197,23 +1202,18 @@ fn sd_hints(name: &str) -> SdHints {
 }
 
 /// Whether a copy may take an episode slot from the copy serving it, each given as a quality and
-/// the file it would serve: [`points::takes_slot`] says so of the two files at their
-/// [`served_quality`], or the two have one rank and [`points::tie_break`] does not put the new one
-/// below. `observe`'s gate for a newly verified pack meeting a slot another owned release serves.
-/// [`plan_selection_repoints`] asks [`points::takes_slot`] alone, so it never moves a slot back from
-/// what this gate chose. Both ask it only where [`crate::languages::takes_slot`] leaves the answer
-/// to quality.
+/// the file it would serve: [`points::takes_slot`] of the two files at their [`served_quality`], so
+/// a copy of equal rank leaves the slot where it is. `observe`'s gate for a newly verified pack
+/// meeting a slot another owned release serves. [`plan_selection_repoints`] asks the same, so it
+/// never moves a slot back from what this gate chose. Both ask it only where
+/// [`crate::languages::takes_slot`] leaves the answer to quality.
 pub(crate) fn takes_slot_from(
     new: (Option<&QualitySummary>, &str),
     cur: (Option<&QualitySummary>, &str),
     prefs: &crate::config::QualityPrefs,
 ) -> bool {
-    let rank = |(q, path): (Option<&QualitySummary>, &str)| {
-        points::rank(served_quality(q, path).as_ref(), prefs)
-    };
-    let (new_rank, cur_rank) = (rank(new), rank(cur));
-    points::takes_slot(new_rank, cur_rank)
-        || (new_rank == cur_rank && points::tie_break(new.0) >= points::tie_break(cur.0))
+    let served = |(q, path): (Option<&QualitySummary>, &str)| served_quality(q, path);
+    points::takes_slot(served(new).as_ref(), served(cur).as_ref(), prefs)
 }
 
 /// The quality an episode slot of the show `tmdb` that names the file `path` is ranked at, in
@@ -1527,18 +1527,15 @@ mod tests {
             max_resolution: crate::config::MaxResolution::P1080,
             audio: crate::config::AudioReq::Original,
             subtitle: crate::config::SubReq::None,
-            prefer_hevc: true,
-            prefer_hdr: false,
             points: Default::default(),
         }
     }
 
-    fn q(resolution: u16, source_tier: i64, score: i64) -> Option<QualitySummary> {
+    fn q(resolution: u16, source_tier: i64) -> Option<QualitySummary> {
         Some(QualitySummary {
             cached: true,
             source_tier,
             resolution,
-            score,
             unverified: false,
             ..Default::default()
         })
@@ -1726,14 +1723,14 @@ mod tests {
     fn served_quality_never_exceeds_the_recorded_one() {
         let unverified = Some(QualitySummary {
             unverified: true,
-            ..q(1080, 6_000, 5).unwrap()
+            ..q(1080, 6_000).unwrap()
         });
         let qualities = [
             None,
-            q(1080, 6_000, 5),
-            q(720, 0, 5),
-            q(0, 8_000, 5),
-            q(2160, 8_000, 5), // over a 1080p ceiling
+            q(1080, 6_000),
+            q(720, 0),
+            q(0, 8_000),
+            q(2160, 8_000), // over a 1080p ceiling
             unverified,
         ];
         let files = [
@@ -1767,13 +1764,20 @@ mod tests {
         }
     }
 
-    /// `observe`'s pack gate ranks like the planner: a higher-scoring pack of a lower source tier
-    /// (the HEVC bonus outweighs a tier step) or an unchecked one never takes a better single's
-    /// slot, so the planner never has to move the slot back.
+    /// `observe`'s pack gate ranks like the planner (rule 20 of the points design): an HEVC pack of
+    /// a worse source, whose codec earns less than the source loses, or an unchecked one of the
+    /// same resolution never takes a better single's slot, so the planner never has to move the
+    /// slot back.
     #[test]
-    fn takes_slot_from_ranks_by_quality_before_score() {
-        let single = q(1080, 8_000, 1_000_000); // a REMUX x264 single
-        let bluray_hevc_pack = q(1080, 6_000, 1_100_000);
+    fn takes_slot_from_ranks_by_the_points() {
+        let hevc = |quality: Option<QualitySummary>| {
+            Some(QualitySummary {
+                codec: Some(crate::points::Codec::Hevc),
+                ..quality.unwrap()
+            })
+        };
+        let single = q(1080, 8_000); // a REMUX x264 single
+        let bluray_hevc_pack = hevc(q(1080, 6_000));
         assert!(!takes_slot_from(
             (
                 bluray_hevc_pack.as_ref(),
@@ -1784,33 +1788,30 @@ mod tests {
         ));
         let unchecked_pack = Some(QualitySummary {
             unverified: true,
-            ..q(1080, 8_000, 2_000_000).unwrap()
+            ..hevc(q(1080, 8_000)).unwrap()
         });
         assert!(!takes_slot_from(
             (unchecked_pack.as_ref(), "P/Show.S01E01.mkv"),
             (single.as_ref(), "Show.S01E01.mkv"),
             &prefs(),
         ));
-        // A higher rank takes it; at equal rank the score decides (ties go to the newcomer).
-        assert!(takes_slot_from(
-            (q(2160, 3_000, 1).as_ref(), "P/Show.S01E01.mkv"),
-            (single.as_ref(), "Show.S01E01.mkv"),
-            &prefs(),
-        ));
-        assert!(takes_slot_from(
-            (q(1080, 8_000, 1_000_000).as_ref(), "P/Show.S01E01.mkv"),
-            (single.as_ref(), "Show.S01E01.mkv"),
-            &prefs(),
-        ));
+        // A higher rank takes it, and at an equal one the slot stays.
+        for higher in [q(2160, 3_000), hevc(q(1080, 8_000))] {
+            assert!(takes_slot_from(
+                (higher.as_ref(), "P/Show.S01E01.mkv"),
+                (single.as_ref(), "Show.S01E01.mkv"),
+                &prefs(),
+            ));
+        }
         assert!(!takes_slot_from(
-            (q(1080, 8_000, 999_999).as_ref(), "P/Show.S01E01.mkv"),
+            (q(1080, 8_000).as_ref(), "P/Show.S01E01.mkv"),
             (single.as_ref(), "Show.S01E01.mkv"),
             &prefs(),
         ));
         // The file the pack would serve counts, not its best one.
         assert!(!takes_slot_from(
             (
-                q(1080, 8_000, 2_000_000).as_ref(),
+                hevc(q(1080, 8_000)).as_ref(),
                 "P/Show.S01E01.480p.DVDRip.XviD.avi"
             ),
             (single.as_ref(), "Show.S01E01.mkv"),
@@ -1828,11 +1829,11 @@ mod tests {
         let owned = vec![
             (
                 "pack".to_string(),
-                rec(MediaKind::Series, 7, pack_eps, q(1080, 6_000, 1_100_000)),
+                rec(MediaKind::Series, 7, pack_eps, q(1080, 6_000)),
             ),
             (
                 "remux".to_string(),
-                rec(MediaKind::Series, 7, eps(1, 2), q(1080, 8_000, 1_090_000)),
+                rec(MediaKind::Series, 7, eps(1, 2), q(1080, 8_000)),
             ),
         ];
         let pack = info(
@@ -1894,20 +1895,20 @@ mod tests {
         assert!(repoints(&owned, &after, &[&pack, &remux], OFF, &prefs()).is_empty());
     }
 
-    /// Only a STRICTLY better rank moves a slot: an equal-quality copy (even one with a higher
-    /// score) and a worse one leave it alone.
+    /// Only a STRICTLY better rank moves a slot: a copy of the same rank and a worse one leave it
+    /// alone.
     #[test]
     fn equal_or_worse_copies_never_move_a_slot() {
         for other in [
-            q(1080, 6_000, 9_999_999), // same rank, higher score
-            q(720, 8_000, 9_999_999),  // lower resolution
-            q(1080, 0, 9_999_999),     // same resolution, untagged source
-            None,                      // no recorded quality
+            q(1080, 6_000), // same rank
+            q(720, 8_000),  // lower resolution
+            q(1080, 0),     // same resolution, untagged source
+            None,           // no recorded quality
         ] {
             let owned = vec![
                 (
                     "cur".to_string(),
-                    rec(MediaKind::Series, 7, eps(1, 1), q(1080, 6_000, 1)),
+                    rec(MediaKind::Series, 7, eps(1, 1), q(1080, 6_000)),
                 ),
                 (
                     "other".to_string(),
@@ -1927,7 +1928,7 @@ mod tests {
     /// A checked copy beats an unverified one of the same resolution and tier (the rank's last axis).
     #[test]
     fn a_checked_copy_takes_a_slot_from_an_unverified_one_of_equal_quality() {
-        let mut unchecked = q(1080, 3_000, 5);
+        let mut unchecked = q(1080, 3_000);
         unchecked.as_mut().unwrap().unverified = true;
         let owned = vec![
             (
@@ -1936,7 +1937,7 @@ mod tests {
             ),
             (
                 "mkv".to_string(),
-                rec(MediaKind::Series, 7, eps(1, 1), q(1080, 3_000, 1)),
+                rec(MediaKind::Series, 7, eps(1, 1), q(1080, 3_000)),
             ),
         ];
         let avi = info("avi", &[("Show.S01E01.avi", 1)]);
@@ -1947,25 +1948,25 @@ mod tests {
         assert_eq!(plan[0].to, sel("mkv", "Show.S01E01.mkv"));
     }
 
-    /// The best of several better copies wins: highest rank, then score, then the smallest hash.
+    /// The best of several better copies wins: highest rank, then the smallest hash.
     #[test]
     fn the_best_better_copy_wins() {
         let owned = vec![
             (
                 "cur".to_string(),
-                rec(MediaKind::Series, 7, eps(1, 1), q(1080, 3_000, 1)),
+                rec(MediaKind::Series, 7, eps(1, 1), q(1080, 3_000)),
             ),
             (
                 "bluray".to_string(),
-                rec(MediaKind::Series, 7, eps(1, 1), q(1080, 6_000, 9)),
+                rec(MediaKind::Series, 7, eps(1, 1), q(1080, 6_000)),
             ),
             (
                 "zremux".to_string(),
-                rec(MediaKind::Series, 7, eps(1, 1), q(1080, 8_000, 1)),
+                rec(MediaKind::Series, 7, eps(1, 1), q(1080, 8_000)),
             ),
             (
                 "aremux".to_string(),
-                rec(MediaKind::Series, 7, eps(1, 1), q(1080, 8_000, 1)),
+                rec(MediaKind::Series, 7, eps(1, 1), q(1080, 8_000)),
             ),
         ];
         let infos: Vec<TorrentInfo> = ["cur", "bluray", "zremux", "aremux"]
@@ -1988,11 +1989,11 @@ mod tests {
             vec![
                 (
                     "cur".to_string(),
-                    rec(MediaKind::Series, 7, eps(1, 2), q(720, 3_000, 1)),
+                    rec(MediaKind::Series, 7, eps(1, 2), q(720, 3_000)),
                 ),
                 (
                     "better".to_string(),
-                    rec(MediaKind::Series, 7, eps(1, 2), q(1080, 8_000, 1)),
+                    rec(MediaKind::Series, 7, eps(1, 2), q(1080, 8_000)),
                 ),
             ]
         };
@@ -2135,11 +2136,11 @@ mod tests {
         let owned = vec![
             (
                 "avi".to_string(),
-                rec(MediaKind::Series, 7, avi_eps, q(0, 0, 1_000_022)),
+                rec(MediaKind::Series, 7, avi_eps, q(0, 0)),
             ),
             (
                 "web".to_string(),
-                rec(MediaKind::Series, 7, eps(1, 3), q(0, 3_000, 1_005_000)),
+                rec(MediaKind::Series, 7, eps(1, 3), q(0, 3_000)),
             ),
         ];
         let avi = info(
@@ -2198,11 +2199,11 @@ mod tests {
         let owned = vec![
             (
                 "good".to_string(),
-                rec(MediaKind::Series, 7, eps(1, 2), q(1080, 6_000, 1)),
+                rec(MediaKind::Series, 7, eps(1, 2), q(1080, 6_000)),
             ),
             (
                 "poor".to_string(),
-                rec(MediaKind::Series, 7, eps(1, 2), q(480, 3_000, 1)),
+                rec(MediaKind::Series, 7, eps(1, 2), q(480, 3_000)),
             ),
         ];
         let good = info("good", &[("G/Show.S01E01E02.1080p.BluRay.mkv", 2)]);
@@ -2236,8 +2237,8 @@ mod tests {
             "two",
             vec![show(7, "Seven", "2010"), show(8, "Eight", "2012")],
             vec![
-                rated(episode_file(seven, 2_000, 7, &[(1, 1)]), q(1080, 6_000, 1)),
-                rated(episode_file(eight, 9_000, 8, &[(1, 1)]), q(2160, 8_000, 1)),
+                rated(episode_file(seven, 2_000, 7, &[(1, 1)]), q(1080, 6_000)),
+                rated(episode_file(eight, 9_000, 8, &[(1, 1)]), q(2160, 8_000)),
             ],
         );
         let (web_record, web) = read_torrent(
@@ -2245,7 +2246,7 @@ mod tests {
             vec![show(7, "Seven", "2010")],
             vec![rated(
                 episode_file(web_path, 3_000, 7, &[(1, 1)]),
-                q(720, 3_000, 1),
+                q(720, 3_000),
             )],
         );
         let records = vec![two_record, web_record];
@@ -2279,7 +2280,7 @@ mod tests {
             "pack",
             vec![show(7, "Seven", "2010")],
             vec![
-                rated(episode_file(pilot, 2_000, 7, &[(1, 1)]), q(1080, 6_000, 1)),
+                rated(episode_file(pilot, 2_000, 7, &[(1, 1)]), q(1080, 6_000)),
                 rated(
                     episode_file(
                         "Pack/Season 01/E02 - Two.1080p.BluRay.mkv",
@@ -2287,7 +2288,7 @@ mod tests {
                         7,
                         &[(1, 2)],
                     ),
-                    q(1080, 6_000, 1),
+                    q(1080, 6_000),
                 ),
             ],
         );
@@ -2297,7 +2298,7 @@ mod tests {
             vec![show(7, "Seven", "2010")],
             vec![rated(
                 episode_file(web_path, 3_000, 7, &[(1, 1)]),
-                q(720, 3_000, 1),
+                q(720, 3_000),
             )],
         );
         let records = vec![pack_record, web_record];
@@ -2335,7 +2336,7 @@ mod tests {
         let show = |h: &str, tier: i64| {
             (
                 h.to_string(),
-                rec(MediaKind::Series, 7, eps(1, 1), q(1080, tier, 1)),
+                rec(MediaKind::Series, 7, eps(1, 1), q(1080, tier)),
             )
         };
         let a = info("a", &[("A/Show.S01E01.1080p.WEB.mkv", 2)]);
@@ -2355,7 +2356,7 @@ mod tests {
         let film = |h: &str| {
             (
                 h.to_string(),
-                rec(MediaKind::Movie, 9, vec![], q(1080, 3_000, 1)),
+                rec(MediaKind::Movie, 9, vec![], q(1080, 3_000)),
             )
         };
         let fa = info("fa", &[("Film.2020.1080p.WEB.mkv", 2)]);
@@ -2390,11 +2391,11 @@ mod tests {
         let owned = vec![
             (
                 "web".to_string(),
-                english(rec(MediaKind::Series, 7, eps(1, 1), q(1080, 3_000, 9))),
+                english(rec(MediaKind::Series, 7, eps(1, 1), q(1080, 3_000))),
             ),
             (
                 "rus".to_string(),
-                rec(MediaKind::Series, 7, eps(1, 1), q(1080, 6_000, 9)),
+                rec(MediaKind::Series, 7, eps(1, 1), q(1080, 6_000)),
             ),
         ];
         let web = info("web", &[("W/Show.S01E01.1080p.WEB.mkv", 4)]);
@@ -2414,11 +2415,11 @@ mod tests {
         let owned = vec![
             (
                 "hd".to_string(),
-                rec(MediaKind::Series, 7, eps(1, 1), q(1080, 3_000, 1)),
+                rec(MediaKind::Series, 7, eps(1, 1), q(1080, 3_000)),
             ),
             (
                 "uhd".to_string(),
-                rec(MediaKind::Series, 7, eps(1, 1), q(2160, 6_000, 1)),
+                rec(MediaKind::Series, 7, eps(1, 1), q(2160, 6_000)),
             ),
         ];
         let hd = info("hd", &[("H/Show.S01E01.1080p.WEB.mkv", 4)]);
@@ -2489,7 +2490,7 @@ mod tests {
             .put_torrent(
                 "pack".into(),
                 placed(
-                    &rec(MediaKind::Series, 7, eps(1, 1), q(1080, 6_000, 1)),
+                    &rec(MediaKind::Series, 7, eps(1, 1), q(1080, 6_000)),
                     Some(&pack),
                 ),
             )
@@ -2499,7 +2500,7 @@ mod tests {
             .put_torrent(
                 "remux".into(),
                 placed(
-                    &rec(MediaKind::Series, 7, eps(1, 1), q(1080, 8_000, 1)),
+                    &rec(MediaKind::Series, 7, eps(1, 1), q(1080, 8_000)),
                     Some(&remux),
                 ),
             )
@@ -2509,6 +2510,7 @@ mod tests {
             .put_selection(episode_slot(7, 1, 1), sel("pack", "Show.S01E01.BluRay.mkv"))
             .await
             .unwrap();
+        crate::languages::fixtures::read_every_file(&store).await;
         (
             store,
             crate::tasks::test_support::shown_as_identified(vec![
@@ -2614,12 +2616,13 @@ mod tests {
             .put_torrent(
                 "other".into(),
                 placed(
-                    &rec(MediaKind::Series, 7, eps(1, 1), q(1080, 8_000, 1)),
+                    &rec(MediaKind::Series, 7, eps(1, 1), q(1080, 8_000)),
                     Some(&other),
                 ),
             )
             .await
             .unwrap();
+        crate::languages::fixtures::read_every_file(&store).await;
         current.extend(crate::tasks::test_support::shown_as_identified(vec![(
             other, meta,
         )]));
@@ -2678,11 +2681,11 @@ mod tests {
         let owned = vec![
             (
                 "web".to_string(),
-                rec(MediaKind::Movie, 5, vec![], q(1080, 3_000, 1)),
+                rec(MediaKind::Movie, 5, vec![], q(1080, 3_000)),
             ),
             (
                 "bluray".to_string(),
-                rec(MediaKind::Movie, 5, vec![], q(1080, 6_000, 1)),
+                rec(MediaKind::Movie, 5, vec![], q(1080, 6_000)),
             ),
         ];
         let web = info("web", &[("Film.1080p.WEB.mkv", 3)]);
@@ -2712,19 +2715,19 @@ mod tests {
         let owned = vec![
             (
                 "cur".to_string(),
-                rec(MediaKind::Series, 7, eps(1, 4), q(720, 3_000, 1)),
+                rec(MediaKind::Series, 7, eps(1, 4), q(720, 3_000)),
             ),
             (
                 "pack".to_string(),
-                rec(MediaKind::Series, 7, eps(1, 4), q(1080, 8_000, 1)),
+                rec(MediaKind::Series, 7, eps(1, 4), q(1080, 8_000)),
             ),
             (
                 "web".to_string(),
-                rec(MediaKind::Movie, 5, vec![], q(720, 3_000, 1)),
+                rec(MediaKind::Movie, 5, vec![], q(720, 3_000)),
             ),
             (
                 "bluray".to_string(),
-                rec(MediaKind::Movie, 5, vec![], q(1080, 6_000, 1)),
+                rec(MediaKind::Movie, 5, vec![], q(1080, 6_000)),
             ),
         ];
         let cur = info(
@@ -2789,11 +2792,11 @@ mod tests {
     #[test]
     fn a_checked_slot_is_not_moved_onto_an_unchecked_copy_at_the_same_resolution() {
         let unchecked_pack = |resolution: u16| {
-            let mut quality = q(resolution, 6_000, 9);
+            let mut quality = q(resolution, 6_000);
             quality.as_mut().unwrap().unverified = true;
             rec(MediaKind::Series, 7, eps(1, 2), quality)
         };
-        let single = rec(MediaKind::Series, 7, eps(1, 1), q(1080, 3_000, 9));
+        let single = rec(MediaKind::Series, 7, eps(1, 1), q(1080, 3_000));
         let pack = info(
             "pack",
             &[("P/Show.S01E01.avi", 5), ("P/Show.S01E02.avi", 5)],
@@ -2830,11 +2833,11 @@ mod tests {
         let owned = vec![
             (
                 "uhd".to_string(),
-                rec(MediaKind::Series, 7, eps(1, 2), q(2160, 6_000, 9)),
+                rec(MediaKind::Series, 7, eps(1, 2), q(2160, 6_000)),
             ),
             (
                 "hd".to_string(),
-                rec(MediaKind::Series, 7, eps(1, 1), q(1080, 6_000, 9)),
+                rec(MediaKind::Series, 7, eps(1, 1), q(1080, 6_000)),
             ),
         ];
         let uhd = info(
@@ -2880,7 +2883,7 @@ mod tests {
             r.request.original_language = Some("en".into());
             r
         };
-        let served = english(rec(MediaKind::Series, 7, eps(1, 1), q(1080, 3_000, 9)));
+        let served = english(rec(MediaKind::Series, 7, eps(1, 1), q(1080, 3_000)));
         let selection = vec![(
             episode_slot(7, 1, 1),
             sel("web", "W/Show.S01E01.1080p.WEB.mkv"),
@@ -2898,7 +2901,7 @@ mod tests {
                 ("web".to_string(), served),
                 (
                     "bluray".to_string(),
-                    rec(MediaKind::Series, 7, eps(1, 1), q(1080, 6_000, 9)),
+                    rec(MediaKind::Series, 7, eps(1, 1), q(1080, 6_000)),
                 ),
             ]
         };
@@ -2930,17 +2933,17 @@ mod tests {
         }
 
         // No language recorded anywhere for the title: inert, as for acquisition.
-        let unknown = rec(MediaKind::Series, 7, eps(1, 1), q(1080, 3_000, 9));
+        let unknown = rec(MediaKind::Series, 7, eps(1, 1), q(1080, 3_000));
         assert_eq!(
             repoints(&owned(unknown), &selection, &[&web, &rus], OFF, &prefs()).len(),
             1
         );
 
         // The served record lacks a language but another record of the title has one.
-        let mut group = owned(rec(MediaKind::Series, 7, eps(1, 1), q(1080, 3_000, 9)));
+        let mut group = owned(rec(MediaKind::Series, 7, eps(1, 1), q(1080, 3_000)));
         group.push((
             "other".to_string(),
-            english(rec(MediaKind::Series, 7, vec![(1, 2)], q(1080, 3_000, 9))),
+            english(rec(MediaKind::Series, 7, vec![(1, 2)], q(1080, 3_000))),
         ));
         assert!(
             repoints(&group, &selection, &[&web, &rus], OFF, &prefs()).is_empty(),
@@ -2953,18 +2956,13 @@ mod tests {
     /// subtitle language on a folder is no audio language.
     #[test]
     fn a_language_tagged_on_a_folder_counts_for_the_files_under_it() {
-        let mut served = rec(MediaKind::Series, 7, vec![(2, 1)], q(1080, 3_000, 9));
+        let mut served = rec(MediaKind::Series, 7, vec![(2, 1)], q(1080, 3_000));
         served.request.original_language = Some("en".into());
         let owned = vec![
             ("web".to_string(), served),
             (
                 "pack".to_string(),
-                rec(
-                    MediaKind::Series,
-                    7,
-                    vec![(1, 1), (2, 1)],
-                    q(1080, 6_000, 9),
-                ),
+                rec(MediaKind::Series, 7, vec![(1, 1), (2, 1)], q(1080, 6_000)),
             ),
         ];
         let web = info("web", &[("Show.S02E01.1080p.WEB.mkv", 4)]);
@@ -3005,11 +3003,11 @@ mod tests {
         let owned = vec![
             (
                 "web".to_string(),
-                rec(MediaKind::Series, 7, eps(1, 1), q(1080, 3_000, 9)),
+                rec(MediaKind::Series, 7, eps(1, 1), q(1080, 3_000)),
             ),
             (
                 "bluray".to_string(),
-                rec(MediaKind::Series, 7, eps(1, 1), q(1080, 6_000, 9)),
+                rec(MediaKind::Series, 7, eps(1, 1), q(1080, 6_000)),
             ),
         ];
         let web = info("web", &[("W/Show.S01E01.1080p.WEB.mkv", 4)]);
@@ -3052,16 +3050,11 @@ mod tests {
         let owned = vec![
             (
                 "single".to_string(),
-                rec(MediaKind::Series, 7, eps(1, 1), q(1080, 3_000, 9)),
+                rec(MediaKind::Series, 7, eps(1, 1), q(1080, 3_000)),
             ),
             (
                 "pack".to_string(),
-                rec(
-                    MediaKind::Series,
-                    7,
-                    vec![(1, 1), (5, 10)],
-                    q(1080, 6_000, 9),
-                ),
+                rec(MediaKind::Series, 7, vec![(1, 1), (5, 10)], q(1080, 6_000)),
             ),
         ];
         let single = info("single", &[("Show.S01E01.1080p.WEB-DL.mkv", 4)]);
@@ -3115,7 +3108,7 @@ mod tests {
     /// wins over any directory, and the container still comes from the file name alone.
     #[test]
     fn served_quality_reads_an_untagged_axis_from_the_nearest_directory_that_tags_it() {
-        let bluray = q(1080, 6_000, 9);
+        let bluray = q(1080, 6_000);
         // A DVD source is the lowest tier (see the DVD test below), so the torrent folder's BluRay
         // never reaches a file in the DVDRip season folder.
         assert_eq!(
@@ -3133,7 +3126,7 @@ mod tests {
         // The nearest tagging directory wins over an outer one.
         assert_eq!(
             served_as(
-                q(2160, 8_000, 9).as_ref(),
+                q(2160, 8_000).as_ref(),
                 "Show.2160p.REMUX/Season 1 [720p WEB-DL]/Show - S01E01.mkv"
             ),
             read_as(720, 3_000, true)
@@ -3149,7 +3142,7 @@ mod tests {
         // A directory never raises an axis above the record's.
         assert_eq!(
             served_as(
-                q(720, 3_000, 9).as_ref(),
+                q(720, 3_000).as_ref(),
                 "Show.S01.2160p.REMUX/Show - S01E01.mkv"
             ),
             read_as(720, 3_000, true)
@@ -3229,7 +3222,7 @@ mod tests {
     /// record still caps.
     #[test]
     fn an_sd_source_with_no_resolution_tag_serves_as_standard_definition() {
-        let bluray = q(1080, 6_000, 9);
+        let bluray = q(1080, 6_000);
         for (name, expected) in [
             ("show.s01e01.hdtv.xvid-lol.avi", read_as(576, 1_000, false)),
             ("Show.S01E01.HDTVRip.mkv", read_as(576, 1_000, true)),
@@ -3267,7 +3260,7 @@ mod tests {
     /// the record. `HD-DVD` is high definition and no DVD.
     #[test]
     fn a_dvd_source_with_no_resolution_tag_serves_as_standard_definition() {
-        let bluray = q(1080, 6_000, 9);
+        let bluray = q(1080, 6_000);
         assert_eq!(
             served_as(bluray.as_ref(), SCENE_DVDRIP_S05E01),
             read_as(576, 0, false)
@@ -3306,11 +3299,11 @@ mod tests {
         );
         // The record still caps, and an unknown record stays unknown.
         assert_eq!(
-            served_as(q(480, 1_000, 9).as_ref(), SCENE_DVDRIP_S05E01),
+            served_as(q(480, 1_000).as_ref(), SCENE_DVDRIP_S05E01),
             read_as(480, 0, false)
         );
         assert_eq!(
-            served_as(q(0, 0, 9).as_ref(), SCENE_DVDRIP_S05E01),
+            served_as(q(0, 0).as_ref(), SCENE_DVDRIP_S05E01),
             read_as(0, 0, false)
         );
         // HD DVD is high definition, and a word merely containing `dvd` tags nothing.
@@ -3348,16 +3341,11 @@ mod tests {
         let owned = vec![
             (
                 "single".to_string(),
-                rec(MediaKind::Series, 7, vec![(5, 1)], q(720, 3_000, 9)),
+                rec(MediaKind::Series, 7, vec![(5, 1)], q(720, 3_000)),
             ),
             (
                 "pack".to_string(),
-                rec(
-                    MediaKind::Series,
-                    7,
-                    vec![(1, 1), (5, 1)],
-                    q(1080, 6_000, 9),
-                ),
+                rec(MediaKind::Series, 7, vec![(1, 1), (5, 1)], q(1080, 6_000)),
             ),
         ];
         let pack = info("pack", &[(FOLDER_TAGGED_S01E01, 9), (s05e01, 2)]);
@@ -3381,8 +3369,8 @@ mod tests {
         );
         // `observe`'s pack gate ranks the same way.
         assert!(!takes_slot_from(
-            (q(1080, 6_000, 2_000_000).as_ref(), s05e01),
-            (q(720, 3_000, 1).as_ref(), "Show.S05E01.720p.WEB.mkv"),
+            (q(1080, 6_000).as_ref(), s05e01),
+            (q(720, 3_000).as_ref(), "Show.S05E01.720p.WEB.mkv"),
             &prefs(),
         ));
     }
@@ -3406,16 +3394,11 @@ mod tests {
         let owned = [
             (
                 "single".to_string(),
-                rec(MediaKind::Series, 7, vec![(5, 1)], q(720, 3_000, 1)),
+                rec(MediaKind::Series, 7, vec![(5, 1)], q(720, 3_000)),
             ),
             (
                 "pack".to_string(),
-                rec(
-                    MediaKind::Series,
-                    7,
-                    vec![(1, 1), (5, 1)],
-                    q(1080, 6_000, 9),
-                ),
+                rec(MediaKind::Series, 7, vec![(1, 1), (5, 1)], q(1080, 6_000)),
             ),
         ];
         let pack = info(
@@ -3481,7 +3464,7 @@ mod tests {
             vec![show_7.clone()],
             vec![rated(
                 episode_file("Show.S01E02.mkv", 3_000, 7, &[(1, 2)]),
-                q(1080, 3_000, 1),
+                q(1080, 3_000),
             )],
         );
         let pack = |e02| {
@@ -3491,7 +3474,7 @@ mod tests {
                 vec![
                     rated(
                         episode_file("Pack/Show.S01E01.mkv", 4_000, 7, &[(1, 1)]),
-                        q(1080, 6_000, 1),
+                        q(1080, 6_000),
                     ),
                     rated(
                         episode_file("Pack/Show.S01E02.mkv", 2_000, 7, &[(1, 2)]),
@@ -3501,7 +3484,7 @@ mod tests {
             )
         };
         let selection = vec![(episode_slot(7, 1, 2), sel("single", "Show.S01E02.mkv"))];
-        for (e02, moves) in [(q(720, 3_000, 1), false), (q(1080, 6_000, 1), true)] {
+        for (e02, moves) in [(q(720, 3_000), false), (q(1080, 6_000), true)] {
             let (single_record, single_info) = single.clone();
             let (pack_record, pack_info) = pack(e02);
             let records = vec![single_record, pack_record];
@@ -3556,7 +3539,7 @@ mod tests {
             vec![show_7.clone()],
             vec![rated(
                 episode_file("Show.S01E02.mkv", 3_000, 7, &[(1, 2)]),
-                q(1080, 3_000, 1),
+                q(1080, 3_000),
             )],
         );
         let pack = read_torrent(
@@ -3565,17 +3548,17 @@ mod tests {
             vec![
                 rated(
                     episode_file("Pack/Show.S01E01.mkv", 4_000, 7, &[(1, 1)]),
-                    q(1080, 6_000, 1),
+                    q(1080, 6_000),
                 ),
                 rated(
                     episode_file("Pack/Show.S01E02.mkv", 2_000, 7, &[(1, 2)]),
-                    q(720, 3_000, 1),
+                    q(720, 3_000),
                 ),
             ],
         );
         assert_eq!(
             pack.0 .1.quality_of(MediaKind::Series, 7),
-            q(1080, 6_000, 1).as_ref()
+            q(1080, 6_000).as_ref()
         );
         [single, pack]
     }
@@ -3652,11 +3635,8 @@ mod tests {
             "bond",
             bond_films(),
             vec![
-                rated(
-                    film_file(SET_SKYFALL, FEATURE + 1, SKYFALL),
-                    q(1080, 6_000, 1),
-                ),
-                rated(film_file(SET_QUANTUM, FEATURE, QUANTUM), q(1080, 6_000, 1)),
+                rated(film_file(SET_SKYFALL, FEATURE + 1, SKYFALL), q(1080, 6_000)),
+                rated(film_file(SET_QUANTUM, FEATURE, QUANTUM), q(1080, 6_000)),
             ],
         )
     }
@@ -3680,7 +3660,7 @@ mod tests {
     fn a_films_slot_moves_onto_a_better_copy_inside_a_set() {
         let web_path = "Quantum.of.Solace.2008.1080p.WEB.mkv";
         let (set_record, set) = bond_set();
-        let (web_record, web) = quantum("web", web_path, q(1080, 3_000, 1));
+        let (web_record, web) = quantum("web", web_path, q(1080, 3_000));
         let records = vec![set_record, web_record];
         let on_web = vec![(movie_slot(QUANTUM), sel("web", web_path))];
         let plan =
@@ -3711,7 +3691,7 @@ mod tests {
     fn off_a_set_onto_a_better_single_copy() {
         let remux_path = "Quantum.of.Solace.2008.1080p.REMUX.mkv";
         let (set_record, set) = bond_set();
-        let (remux_record, remux) = quantum("remux", remux_path, q(1080, 8_000, 1));
+        let (remux_record, remux) = quantum("remux", remux_path, q(1080, 8_000));
         let records = vec![set_record, remux_record];
         let on_set = vec![
             (movie_slot(QUANTUM), sel("bond", SET_QUANTUM)),
@@ -3757,14 +3737,14 @@ mod tests {
                 "bond",
                 bond_films(),
                 vec![
-                    rated(film_file(SET_SKYFALL, 9_000, SKYFALL), q(1080, 6_000, 1)),
-                    rated(film_file(SET_QUANTUM, 7_000, QUANTUM), q(1080, 6_000, 1)),
+                    rated(film_file(SET_SKYFALL, 9_000, SKYFALL), q(1080, 6_000)),
+                    rated(film_file(SET_QUANTUM, 7_000, QUANTUM), q(1080, 6_000)),
                 ],
             );
             set.files[1].selected = selected;
             (record, set)
         };
-        let (web_record, web) = quantum("web", web_path, q(1080, 3_000, 1));
+        let (web_record, web) = quantum("web", web_path, q(1080, 3_000));
         let on_web = vec![(movie_slot(QUANTUM), sel("web", web_path))];
 
         let (set_record, set) = set_listing_quantum(1);
@@ -3800,7 +3780,7 @@ mod tests {
         let uhd_quantum = "Bond/Quantum.of.Solace.2008.2160p.REMUX.mkv";
         let web_skyfall = "Bond/Skyfall.2012.720p.WEB.mkv";
         let bluray_path = "Quantum.of.Solace.2008.1080p.BluRay.mkv";
-        let (bluray_record, bluray) = quantum("bluray", bluray_path, q(1080, 6_000, 1));
+        let (bluray_record, bluray) = quantum("bluray", bluray_path, q(1080, 6_000));
         let on_bluray = vec![(movie_slot(QUANTUM), sel("bluray", bluray_path))];
 
         // Skyfall's larger file is a 720p WEB copy, Quantum of Solace's a 2160p REMUX.
@@ -3808,8 +3788,8 @@ mod tests {
             "bond",
             bond_films(),
             vec![
-                rated(film_file(web_skyfall, 9_000, SKYFALL), q(720, 3_000, 1)),
-                rated(film_file(uhd_quantum, 7_000, QUANTUM), q(2160, 8_000, 1)),
+                rated(film_file(web_skyfall, 9_000, SKYFALL), q(720, 3_000)),
+                rated(film_file(uhd_quantum, 7_000, QUANTUM), q(2160, 8_000)),
             ],
         );
         let records = vec![set_record, bluray_record.clone()];
@@ -3846,11 +3826,11 @@ mod tests {
             vec![
                 rated(
                     film_file("Bond/Skyfall.2012.2160p.REMUX.mkv", 9_000, SKYFALL),
-                    q(2160, 8_000, 1),
+                    q(2160, 8_000),
                 ),
                 rated(
                     film_file("Bond/Quantum.of.Solace.2008.720p.WEB.mkv", 7_000, QUANTUM),
-                    q(720, 3_000, 1),
+                    q(720, 3_000),
                 ),
             ],
         );
@@ -3890,11 +3870,11 @@ mod tests {
         let owned = vec![
             (
                 "low".to_string(),
-                rec(MediaKind::Movie, 5, vec![], q(720, 3_000, 1)),
+                rec(MediaKind::Movie, 5, vec![], q(720, 3_000)),
             ),
             (
                 "uhd".to_string(),
-                rec(MediaKind::Movie, 5, vec![], q(2160, 8_000, 1)),
+                rec(MediaKind::Movie, 5, vec![], q(2160, 8_000)),
             ),
         ];
         let low = info("low", &[("Film.720p.WEB.mkv", 3)]);
@@ -3954,11 +3934,11 @@ mod tests {
         let owned = vec![
             (
                 "web".to_string(),
-                rec(MediaKind::Series, 7, eps(1, 2), q(720, 3_000, 1)),
+                rec(MediaKind::Series, 7, eps(1, 2), q(720, 3_000)),
             ),
             (
                 "uhd".to_string(),
-                rec(MediaKind::Series, 7, eps(1, 2), q(2160, 8_000, 1)),
+                rec(MediaKind::Series, 7, eps(1, 2), q(2160, 8_000)),
             ),
         ];
         let web = info(
@@ -4027,11 +4007,11 @@ mod tests {
         let owned = vec![
             (
                 "pack".to_string(),
-                rec(MediaKind::Series, 7, eps(1, 2), q(2160, 8_000, 1)),
+                rec(MediaKind::Series, 7, eps(1, 2), q(2160, 8_000)),
             ),
             (
                 "single".to_string(),
-                rec(MediaKind::Series, 7, eps(1, 1), q(720, 3_000, 1)),
+                rec(MediaKind::Series, 7, eps(1, 1), q(720, 3_000)),
             ),
         ];
         let pack = info(
@@ -4077,7 +4057,7 @@ mod tests {
     fn a_slot_a_turned_away_copy_alone_can_serve_stays() {
         let owned = vec![(
             "uhd".to_string(),
-            rec(MediaKind::Movie, 5, vec![], q(2160, 8_000, 1)),
+            rec(MediaKind::Movie, 5, vec![], q(2160, 8_000)),
         )];
         let uhd = info("uhd", &[("Film.2160p.REMUX.mkv", 9)]);
         let selection = vec![(movie_slot(5), sel("uhd", "Film.2160p.REMUX.mkv"))];
@@ -4217,7 +4197,7 @@ mod tests {
     ) -> ((String, TorrentRecord), TorrentInfo) {
         let title = in_english(film(FILM, "Skyfall", "2012"));
         let bytes = u64::from(resolution);
-        let file = rated(film_file(path, bytes, FILM), q(resolution, 6_000, 1));
+        let file = rated(film_file(path, bytes, FILM), q(resolution, 6_000));
         let (record, torrent) = read_torrent(hash, vec![title], vec![file]);
         (record, TorrentInfo { bytes, ..torrent })
     }
@@ -4365,7 +4345,7 @@ mod tests {
     fn single_and_pack() -> (Vec<(String, TorrentRecord)>, Vec<TorrentInfo>) {
         let title = in_english(show(7, "A Show", "2020"));
         let episode = |path: &str, e: u32, resolution: u16| {
-            rated(episode_file(path, 1, 7, &[(1, e)]), q(resolution, 6_000, 1))
+            rated(episode_file(path, 1, 7, &[(1, e)]), q(resolution, 6_000))
         };
         let (single, single_info) = read_torrent(
             "single",
@@ -4405,8 +4385,8 @@ mod tests {
         assert!(moved(vec![single.clone()]).is_empty());
         let read = vec![single, ("pack", "P/S01E01.mkv", english())];
         assert_eq!(moved(read), ["pack"]);
-        // Neither read: by rank, as before.
-        assert_eq!(moved(vec![]), ["pack"]);
+        // Neither read: the slot stays (rule 20 of the points design).
+        assert!(moved(vec![]).is_empty());
     }
 
     /// Planning decision 10: a file whose tracks state the wanted language is no dub, whatever its
@@ -4479,6 +4459,102 @@ mod tests {
         let rows = vec![("big", russian()), ("mid", russian()), ("low", russian())];
         let on = film_slot_on(&copies, rows, &none, DecidedTables::default());
         assert_eq!(on, None);
+    }
+
+    /// Rule 22 of the points design: a copy of a kind an admin ruled out serves only when no other
+    /// can, one with the wrong sound apart. It gives its slot to a copy with fewer points and takes
+    /// none, and a film without a slot gets one on the best other copy.
+    #[test]
+    fn a_ruled_out_copy_serves_only_when_no_other_can() {
+        let copies = [("big", 1080), ("mid", 720), ("low", 480)];
+        let passed = || vec![("big", english()), ("mid", english()), ("low", english())];
+        let the_rest_russian = vec![("big", english()), ("mid", russian()), ("low", russian())];
+        type Never = fn(&mut crate::points::Points);
+        let big: Never = |points| points.p1080.never = true;
+        let every: Never = |points| {
+            for kind in [&mut points.p1080, &mut points.p720, &mut points.p480] {
+                kind.never = true;
+            }
+        };
+        let none: Never = |_| {};
+        for (never, rows, on, to) in [
+            (none, passed(), "big", None),
+            (big, passed(), "big", Some("mid")),
+            (big, passed(), "mid", None),
+            (big, passed(), "low", Some("mid")),
+            (big, the_rest_russian, "big", None),
+            (every, passed(), "big", None),
+        ] {
+            let mut prefs = crate::languages::fixtures::prefs();
+            never(&mut prefs.points);
+            let (records, listing) = film_held(&copies);
+            let present: Vec<&TorrentInfo> = listing.iter().collect();
+            let readings = film_readings(rows);
+            let judged = Judged::of(&records, &readings, &Keeps::new(), &prefs);
+            let tables = DecidedTables {
+                judged,
+                ..Default::default()
+            };
+            let decided = tables.decided();
+            let selection = [(movie_slot(FILM), sel(on, &path_of(on)))];
+            let plan =
+                plan_selection_repoints(&records, &selection, &present, OFF, &prefs, decided);
+            let moved: Vec<&str> = plan.iter().map(|r| r.to.hash.as_str()).collect();
+            assert_eq!(moved, Vec::from_iter(to), "from {on}");
+            // The tree shows the copy with the most bytes, `big`, without a slot.
+            if on == "big" {
+                let plan = plan_missing_film_slots(&records, &[], &present, OFF, &prefs, decided);
+                let made: Vec<&str> = plan.iter().map(|c| c.to.hash.as_str()).collect();
+                assert_eq!(made, Vec::from_iter(to), "without a slot");
+            }
+        }
+    }
+
+    /// With 1080p worth more than 2160p, a slot on a 2160p copy moves onto a 1080p file of a pack
+    /// recorded at 2160p, whose name shows less than the pack's own quality. No comparison of the
+    /// recorded qualities may leave such a pack out, since the recorded one ranks below its file.
+    #[test]
+    fn a_file_that_shows_less_than_its_pack_takes_a_slot_when_the_points_say_so() {
+        let title = in_english(show(7, "A Show", "2020"));
+        let episode = |path: &str| rated(episode_file(path, 1, 7, &[(1, 1)]), q(2160, 6_000));
+        let (single_path, pack_path) = ("S01E01.2160p.mkv", "P/S01E01.1080p.mkv");
+        let (single, single_info) =
+            read_torrent("single", vec![title.clone()], vec![episode(single_path)]);
+        let (pack, pack_info) = read_torrent("pack", vec![title], vec![episode(pack_path)]);
+        let records = vec![single, pack];
+        let rules = RepointRules {
+            max_resolution: 2160,
+            allow_resolution_downgrade: false,
+        };
+        let rows = vec![
+            ("single", single_path, english()),
+            ("pack", pack_path, english()),
+        ];
+        let readings = readings(rows);
+        for (p1080, on, path, to) in [
+            (1_080, "single", single_path, None),
+            (1_080, "pack", pack_path, Some("single")),
+            (3_000, "single", single_path, Some("pack")),
+            (3_000, "pack", pack_path, None),
+        ] {
+            let mut prefs = crate::languages::fixtures::prefs();
+            prefs.max_resolution = crate::config::MaxResolution::P2160;
+            prefs.points.p1080.points = p1080;
+            let tables = DecidedTables {
+                judged: Judged::of(&records, &readings, &Keeps::new(), &prefs),
+                ..Default::default()
+            };
+            let plan = plan_selection_repoints(
+                &records,
+                &[(episode_slot(7, 1, 1), sel(on, path))],
+                &[&single_info, &pack_info],
+                rules,
+                &prefs,
+                tables.decided(),
+            );
+            let moved: Vec<&str> = plan.iter().map(|r| r.to.hash.as_str()).collect();
+            assert_eq!(moved, Vec::from_iter(to), "1080p at {p1080}, on {on}");
+        }
     }
 
     #[test]
@@ -4583,7 +4659,7 @@ mod tests {
             .iter()
             .map(|(hash, path, episodes, resolution)| {
                 let file = episode_file(path, 1, 7, episodes);
-                let file = rated(file, q(*resolution, 6_000, 1));
+                let file = rated(file, q(*resolution, 6_000));
                 read_torrent(hash, vec![title.clone()], vec![file])
             })
             .unzip();
@@ -4620,7 +4696,7 @@ mod tests {
     ) {
         let title = in_english(show(7, "A Show", "2020"));
         let file = |path: &str, episodes: &[(u32, u32)], resolution: u16| {
-            rated(episode_file(path, 1, 7, episodes), q(resolution, 6_000, 1))
+            rated(episode_file(path, 1, 7, episodes), q(resolution, 6_000))
         };
         let (pack, pack_info) = read_torrent(
             "pack",

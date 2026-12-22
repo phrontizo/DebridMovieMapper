@@ -1245,7 +1245,6 @@ mod tests {
             cached: true,
             source_tier,
             resolution,
-            score: 100,
             unverified: false,
             ..Default::default()
         }
@@ -3541,7 +3540,6 @@ mod tests {
         crate::tasks::record_mirror_owned(
             &store,
             &app.tmdb_client,
-            &app.config.get().acquisition.prefs,
             std::slice::from_ref(&shown),
             &store.numberings(),
             crate::now_unix_secs(),
@@ -3625,7 +3623,6 @@ mod tests {
             crate::tasks::record_mirror_owned(
                 &store,
                 &app.tmdb_client,
-                &app.config.get().acquisition.prefs,
                 std::slice::from_ref(&shown),
                 &store.numberings(),
                 crate::now_unix_secs(),
@@ -3687,7 +3684,6 @@ mod tests {
         let pass = crate::tasks::record_mirror_owned(
             &store,
             &app.tmdb_client,
-            &app.config.get().acquisition.prefs,
             &crate::tasks::test_support::shown_as_identified(vec![
                 (
                     film_info("held"),

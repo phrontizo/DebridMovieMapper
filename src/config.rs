@@ -447,16 +447,14 @@ impl SubReq {
     }
 }
 
-/// Quality preferences used by scoring (`release.rs`) and verification (`probe.rs`).
+/// The preferences releases and copies are compared by (`points.rs`, `release.rs`) and files are
+/// checked by (`probe.rs`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QualityPrefs {
     pub max_resolution: MaxResolution,
     pub audio: AudioReq,
     pub subtitle: SubReq,
-    pub prefer_hevc: bool,
-    pub prefer_hdr: bool,
-    /// What an admin set for each kind and the step. Nothing compares by them yet: the two
-    /// switches above still decide.
+    /// What an admin set for each kind and the step.
     pub points: Points,
 }
 
@@ -488,10 +486,10 @@ impl QualityPrefs {
     /// Return a copy whose `audio` requirement is resolved against a title's TMDB original + spoken
     /// languages ([`original_audio_languages`]), turning the default `AudioReq::Original` into a
     /// concrete `AudioReq::Lang(..)` (one language) or `AudioReq::AnyOf(..)` (several, original
-    /// first). `release::score` only penalises a wrong-language release for a concrete requirement (it
-    /// has no per-title context of its own), so ranking with the raw prefs would leave `Original`
-    /// un-penalised and let a wrong-language release rank #1, get optimistically added, download, and
-    /// only then be rejected at probe time — burning an acquire cycle. Resolving here makes
+    /// first). `release::rank_key` only puts a wrong-language release last for a concrete requirement
+    /// (it has no per-title context of its own), so ranking with the raw prefs would let one rank #1,
+    /// get optimistically added, download, and only then be rejected at probe time, which burns an
+    /// acquire cycle. Resolving here makes
     /// acquisition ranking down-rank it up front, exactly as `probe::verify` rejects it (which
     /// resolves `Original` the same way). Accepting the spoken languages too means a title whose TMDB
     /// original language isn't its main audio (e.g. a `fi`-original film whose dialogue is mostly
@@ -763,8 +761,6 @@ impl AcquisitionConfig {
                 },
                 audio: AudioReq::parse(audio_language),
                 subtitle: SubReq::parse(subtitle_language),
-                prefer_hevc,
-                prefer_hdr,
                 points: Points::seeded(prefer_hevc, prefer_hdr),
             },
             // Clamp to a sane floor: a STALL_TIMEOUT_SECS under an hour would replace a copy,
@@ -1608,8 +1604,7 @@ mod tests {
         assert_eq!(a.prefs.max_resolution, MaxResolution::P1080);
         assert_eq!(a.prefs.audio, AudioReq::Original);
         assert_eq!(a.prefs.subtitle, SubReq::None);
-        assert!(a.prefs.prefer_hevc);
-        assert!(!a.prefs.prefer_hdr);
+        assert_eq!(a.prefs.points, Points::seeded(true, false));
         assert_eq!(a.stall_timeout_secs, 86_400);
         assert_eq!(a.max_acquire_attempts, 5);
         assert_eq!(a.scraper_addon_url, None);
@@ -1630,8 +1625,7 @@ mod tests {
         assert_eq!(a.prefs.max_resolution, MaxResolution::P2160);
         assert_eq!(a.prefs.audio, AudioReq::Lang("eng".into()));
         assert_eq!(a.prefs.subtitle, SubReq::Lang("eng".into()));
-        assert!(!a.prefs.prefer_hevc);
-        assert!(a.prefs.prefer_hdr);
+        assert_eq!(a.prefs.points, Points::seeded(false, true));
         assert_eq!(a.stall_timeout_secs, 7200);
         assert_eq!(a.max_acquire_attempts, 3);
     }
@@ -1768,8 +1762,6 @@ mod tests {
             max_resolution: MaxResolution::P1080,
             audio: AudioReq::Original,
             subtitle: SubReq::None,
-            prefer_hevc: true,
-            prefer_hdr: false,
             points: Points::default(),
         };
         // A known original language turns the default `Original` into a concrete `Lang(...)` (lowercased),
@@ -1803,8 +1795,7 @@ mod tests {
         // Non-audio fields are preserved.
         let r = base.with_resolved_audio(Some("de"), &[]);
         assert_eq!(r.max_resolution, base.max_resolution);
-        assert!(r.prefer_hevc);
-        assert!(!r.prefer_hdr);
+        assert_eq!(r.points, base.points);
     }
 
     #[test]
@@ -1813,8 +1804,6 @@ mod tests {
             max_resolution: MaxResolution::P1080,
             audio: AudioReq::Original,
             subtitle: SubReq::None,
-            prefer_hevc: true,
-            prefer_hdr: false,
             points: Points::default(),
         };
         let spoken = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();

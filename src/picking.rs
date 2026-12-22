@@ -552,11 +552,19 @@ async fn take_up(app: &AppState, config: &Arc<Config>, req: &PickRequest) -> Ste
     // The search goes through the scraper's own limiter, outside the run gate and outside
     // `FETCH_BUDGET_PER_RUN`.
     let numberings = app.store.numberings();
+    let readings = match app.store.try_all_readings().await {
+        Ok(readings) => readings,
+        Err(e) => {
+            warn!("picking: what was read from the releases before could not be read ({e}); the pick {short} waits for the next run");
+            return Step::Done;
+        }
+    };
     let list = match crate::releases::search(
         app.scraper.as_ref(),
         &config.acquisition.prefs,
         &areq,
         numberings.by_imdb(&areq.imdb_id),
+        &readings,
     )
     .await
     {
@@ -673,7 +681,7 @@ async fn take_up(app: &AppState, config: &Arc<Config>, req: &PickRequest) -> Ste
             }
             Err(crate::upgrade::PickStaging::NotReady) => {
                 // Decision 6: staging deleted it again; it is fetched at once as a fetch is.
-                fetch(app, config, &checking, &areq, &line.info).await
+                fetch(app, &checking, &areq, &line.info).await
             }
             Err(crate::upgrade::PickStaging::Failed(reason)) => {
                 fail(app, &checking, &reason).await;
@@ -691,7 +699,7 @@ async fn take_up(app: &AppState, config: &Arc<Config>, req: &PickRequest) -> Ste
             }
         }
     } else {
-        fetch(app, config, req, &areq, &line.info).await
+        fetch(app, req, &areq, &line.info).await
     }
 }
 
@@ -830,10 +838,9 @@ async fn in_the_account(
 /// Fetch the release `info` of the pick `req` (state `Waiting` or `Checking`) for `areq`, as a fetch
 /// adds a release that is not ready: recorded `Pending` and fetched for the title, for `observe` to
 /// check and settle. The request is `Fetching` before the add, so `observe` never settles the copy
-/// as a plain fetch. Called under the run gate and `config`, after a listing that does not hold it.
+/// as a plain fetch. Called under the run gate, after a listing that does not hold it.
 async fn fetch(
     app: &AppState,
-    config: &Arc<Config>,
     req: &PickRequest,
     areq: &AcquireRequest,
     info: &crate::release::ReleaseInfo,
@@ -848,10 +855,7 @@ async fn fetch(
         status: OwnedStatus::Pending,
         provides: req.scope.episode.into_iter().collect(),
         // A release picked above the cap keeps its resolution (rule 20 of the numbering design).
-        quality: Some(crate::release::QualitySummary::of_owned(
-            info,
-            &config.acquisition.prefs,
-        )),
+        quality: Some(crate::release::QualitySummary::of(info)),
     });
     match app.engine.add_release(areq, &req.hash, record).await {
         Added::Pending => {
@@ -1185,7 +1189,6 @@ mod job_tests {
             cached: true,
             source_tier: 3_000,
             resolution: 1080,
-            score: 10,
             unverified: false,
             ..Default::default()
         }
@@ -3710,11 +3713,8 @@ mod job_tests {
     }
 
     /// The quality a copy of `release` is recorded with: its own resolution, above the cap too.
-    fn owned_quality(app: &AppState, release: &RawCandidate) -> crate::release::QualitySummary {
-        crate::release::QualitySummary::of_owned(
-            &crate::release::parse(release),
-            &app.config.get().acquisition.prefs,
-        )
+    fn owned_quality(release: &RawCandidate) -> crate::release::QualitySummary {
+        crate::release::QualitySummary::of(&crate::release::parse(release))
     }
 
     fn failed_not_offered(req: &PickRequest) -> bool {
@@ -3793,8 +3793,8 @@ mod job_tests {
         );
     }
 
-    /// A copy picked above the cap is recorded at its own resolution and score, as a copy the
-    /// library holds is ([`crate::release::QualitySummary::of_owned`]), whether the debrid service
+    /// A copy picked above the cap is recorded at its own resolution, as a copy the library holds
+    /// is ([`crate::release::QualitySummary::of`]), whether the debrid service
     /// held it ready or fetched it and `observe` settled it. Neither rejects it for its resolution.
     #[tokio::test]
     async fn a_picked_copy_above_the_cap_keeps_its_resolution() {
@@ -3804,7 +3804,7 @@ mod job_tests {
         run_once(&app).await;
         let rec = store.get_torrent("hpick".into()).await.expect("recorded");
         let quality = rec.quality_of(MediaKind::Movie, FILM).cloned().unwrap();
-        assert_eq!(quality, owned_quality(&app, &ready));
+        assert_eq!(quality, owned_quality(&ready));
         assert_eq!(quality.resolution, 2160);
 
         let fetched = uhd_release(false, 50);
@@ -3816,14 +3816,14 @@ mod job_tests {
         assert_eq!(rec.status, OwnedStatus::Pending);
         assert_eq!(
             rec.quality_of(MediaKind::Movie, FILM).cloned(),
-            Some(owned_quality(&app, &fetched))
+            Some(owned_quality(&fetched))
         );
         app.engine
             .observe(&[listed("told", "hold"), listed("tpick", "hpick")])
             .await;
         let rec = store.get_torrent("hpick".into()).await.expect("settled");
         assert_eq!(rec.status, OwnedStatus::Verified);
-        let mut settled = owned_quality(&app, &fetched);
+        let mut settled = owned_quality(&fetched);
         settled.mark_cached();
         assert_eq!(
             rec.quality_of(MediaKind::Movie, FILM).cloned(),

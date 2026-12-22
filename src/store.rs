@@ -11932,7 +11932,6 @@ mod tests {
                 cached: true,
                 source_tier: 3_000,
                 resolution: 1080,
-                score: 1_111_000,
                 unverified: false,
                 ..Default::default()
             })
@@ -12021,7 +12020,7 @@ mod tests {
         let a = store.get_owned("a".into()).await.unwrap();
         assert_eq!(a.status, OwnedStatus::Verified);
         assert_eq!(a.origin, Origin::Fetched);
-        assert_eq!(a.quality.unwrap().score, 1_111_000);
+        assert_eq!(a.quality.unwrap().source_tier, 3_000);
         assert_eq!(
             store.get_selection("e|5150|1|4".into()).await.unwrap().hash,
             "a"
@@ -12126,7 +12125,6 @@ mod tests {
             cached: true,
             source_tier,
             resolution,
-            score: 10,
             unverified: false,
             ..Default::default()
         }
@@ -12687,6 +12685,68 @@ mod tests {
         .into_iter()
         .map(|t| raw_rows(path, t))
         .collect()
+    }
+
+    /// Review focus 5 of the points plan: a record this build writes is read by the build before
+    /// it, whose qualities hold a score and give no other field but `unverified`, `codec` and
+    /// `picture` a default. This build reads what that one wrote, and drops its score.
+    #[tokio::test]
+    async fn a_quality_the_build_before_can_read_is_written() {
+        #[derive(serde::Deserialize, Debug, PartialEq)]
+        struct Before {
+            cached: bool,
+            source_tier: i64,
+            resolution: u16,
+            score: i64,
+            #[serde(default)]
+            unverified: bool,
+        }
+        let tmp = TempDb::new("quality_before");
+        let quality = crate::release::QualitySummary {
+            cached: true,
+            source_tier: 3_000,
+            resolution: 1080,
+            codec: Some(crate::points::Codec::Hevc),
+            kinds_due: true,
+            image_resolution: Some(crate::points::Resolution::P720),
+            unverified: true,
+            ..Default::default()
+        };
+        let film = crate::torrents::fixtures::film(37724, "Skyfall", "2012");
+        let file = crate::torrents::FileRecord {
+            quality: Some(quality.clone()),
+            ..crate::torrents::fixtures::film_file("Skyfall.mkv", GB, 37724)
+        };
+        let record = crate::torrents::fixtures::added_directly(vec![film], vec![file]);
+        let store = Store::open(&tmp.path).unwrap();
+        store.put_torrent("film".into(), record).await.unwrap();
+        drop(store);
+
+        let (_, row) = raw_rows(&tmp.path, "torrents").pop().unwrap();
+        let mut row: serde_json::Value = serde_json::from_slice(&row).unwrap();
+        let stored = &mut row["files"]["Read"][0]["quality"];
+        let before: Before = serde_json::from_value(stored.clone()).unwrap();
+        let want = Before {
+            cached: true,
+            source_tier: 3_000,
+            resolution: 1080,
+            score: 0,
+            unverified: true,
+        };
+        assert_eq!(before, want);
+
+        stored["score"] = serde_json::json!(1_118_328);
+        let store = Store::open(&tmp.path).unwrap();
+        let bytes = serde_json::to_vec(&row).unwrap();
+        store.put_raw_row("torrents", "film", &bytes);
+        let rec = store.get_torrent("film".into()).await.expect("it reads");
+        let read = rec.read_files()[0].quality.clone().unwrap();
+        let what_a_record_holds = crate::release::QualitySummary {
+            kinds_due: false,
+            image_resolution: None,
+            ..quality
+        };
+        assert_eq!(read, what_a_record_holds);
     }
 
     /// `Store::open` of `path` with the step cut short at `at` by `error`, and what it logged.
@@ -16711,7 +16771,6 @@ mod tests {
             cached: true,
             source_tier,
             resolution,
-            score: 1,
             unverified: false,
             ..Default::default()
         };
@@ -16945,7 +17004,6 @@ mod tests {
                 cached: false,
                 source_tier: 6_000,
                 resolution: 1080,
-                score: 42,
                 unverified: false,
                 ..Default::default()
             }),

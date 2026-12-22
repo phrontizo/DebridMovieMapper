@@ -679,7 +679,7 @@ mod tests {
         assert_eq!(stored.advanced.scan_interval_secs, 120);
         let config = app.config.get();
         assert_eq!(config.watchlist.removal_delay_secs, 1);
-        assert!(config.acquisition.prefs.prefer_hdr);
+        assert!(config.acquisition.prefs.points.switches().1);
         assert_eq!(config.scan_interval_secs, 120);
         let after = clients(&app);
         assert!(Arc::ptr_eq(&after.0, &before.0), "the same provider client");
@@ -1019,7 +1019,7 @@ mod tests {
         assert!(stored.quality.prefer_hdr, "the first save's change is kept");
         assert_eq!(stored.advanced.scan_interval_secs, 120);
         assert!(runs_on(&app, &stored, &provider, "tok1"));
-        assert!(app.config.get().acquisition.prefs.prefer_hdr);
+        assert!(app.config.get().acquisition.prefs.points.switches().1);
     }
 
     /// R3 of the residual review: `record_identity` is one unit that outlives its caller and holds
@@ -1274,6 +1274,7 @@ mod tests {
             )
             .await
             .unwrap();
+        crate::languages::fixtures::read_every_file(&store).await;
         let ui = crate::ui::UiService::new(app.clone());
         let ada = person(&store, "Ada", crate::users::Role::Admin).await;
         let token = session(&store, &ada).await;

@@ -2029,7 +2029,7 @@ mod tests {
             config.acquisition.prefs.max_resolution,
             MaxResolution::P2160
         );
-        assert!(config.acquisition.prefs.prefer_hdr && !config.acquisition.prefs.prefer_hevc);
+        assert_eq!(config.acquisition.prefs.points.switches(), (false, true));
         assert!(changed.has_changed().unwrap(), "the jobs are woken");
         let (status, body) = f.get(location(&resp)).await;
         assert_eq!(status, StatusCode::OK);

@@ -146,8 +146,14 @@ It also puts the kinds of `points.md` on each file's quality, a kept file's too 
 - `codec` and `picture` are what was read from the file, and where the file says nothing what its own name, its folders' and the release's say, in that order (`the_file_wins_over_its_name`).
   A file that reads as HDR10 is HDR10+ when one of those names says so (`hdr10_is_hdr10_plus_when_the_name_says_so`).
 - `image_resolution` is the resolution the size of the image stands for, only where the quality has none from a name.
-  `QualitySummary::kinds` counts it, and `resolution` stays 0, since dedup, the selection repoint and the upgrade pass still compare that field and no copy is to move by a size yet (`the_size_of_the_picture_counts_only_where_no_name_gives_a_resolution`).
-- `kinds_due` is true for a file of `files_to_see`, and for a copy whose files are unread.
+  `QualitySummary::kinds` counts it, and so every comparison does, while `resolution` stays 0, which is what a name gave (`the_size_of_the_picture_counts_only_where_no_name_gives_a_resolution`).
+- `kinds_due` is true for a file DMM still has to read for its picture (rule 19): one of `files_to_see`, one of a `Pending` record, one placed since the standings were read, and a copy whose files are unread.
+  A file in a container DMM cannot read, and one it read and found nothing in, are not due.
+  A file with no recorded quality keeps none while it is due, which counts as not read too (`points::Rank::due`), and gets one of unknown kinds once it is not, so it waits for nothing.
+
+`as_the_file` gives the quality of one file of a torrent the scan has not placed yet, so that `observe` can weigh the file its check has just read (`acquire.md`).
+`file_quality` gives that of a file of a release from its reading alone, for a staged release (`upgrade.md`).
+`as_read` gives a release a search found the kinds of its file, when DMM has read the release before: of the file the search result names, or of all its files that were read when they are of the same kinds (planning decision 9 of the points plan, `a_release_found_again_counts_by_the_file_that_was_read`).
 
 `states_the_language` is true for a file whose tracks state a wanted language, and the test of a file's name for a dub is then not made (rule 21).
 

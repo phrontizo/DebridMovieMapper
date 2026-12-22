@@ -278,10 +278,10 @@ mod tests {
 
     /// Two copies are compared in `points.rs` alone, so that every pass orders them alike. The scan
     /// reads the code under `src/` outside that file and the items marked `#[cfg(test)]`, and fails
-    /// on a call of a comparison by one of its old names, on a `source_tier` beside a comparison
-    /// operator, and on a read of a quality's `score`. `release.rs`, which works the score out, may
-    /// read it, and `line.score` is that of a line of the release list. The scan must find the
-    /// comparisons of `points.rs`, or it reads nothing.
+    /// on a call of a comparison by one of its old names, on a `source_tier` or a `resolution`
+    /// beside a comparison operator, and on a total of points. `release.rs` ranks search results by
+    /// their totals, and a resolution may be held against 0, which says no name gives it. The scan
+    /// must find the comparisons of `points.rs`, or it reads nothing.
     #[test]
     fn only_points_compares_two_copies() {
         let root = env!("CARGO_MANIFEST_DIR");
@@ -334,21 +334,23 @@ mod tests {
             .iter()
             .flat_map(|name| code.match_indices(name))
             .filter(|(at, _)| !code[..*at].ends_with(is_name));
-        let tiers = code.match_indices(".source_tier").filter(|(at, name)| {
-            let after = &code[at + name.len()..];
-            !after.starts_with(is_name) && is_compared(&code[..*at], after)
-        });
-        let scores = code.match_indices(".score").filter(|(at, name)| {
-            let of_a_line = code[..*at]
-                .strip_suffix("line")
-                .is_some_and(|before| !before.ends_with(is_name));
-            file != "src/release.rs"
-                && !code[at + name.len()..].starts_with(|c| is_name(c) || c == '(')
-                && !of_a_line
-        });
+        let fields = [".source_tier", ".resolution"]
+            .iter()
+            .flat_map(|name| code.match_indices(name))
+            .filter(|(at, name)| {
+                let after = &code[at + name.len()..];
+                let against_none = [" == 0", " != 0"]
+                    .iter()
+                    .filter_map(|zero| after.strip_prefix(zero))
+                    .any(|rest| !rest.starts_with(is_name));
+                !after.starts_with(is_name) && !against_none && is_compared(&code[..*at], after)
+            });
+        let totals = code
+            .match_indices(".total(")
+            .filter(|_| file != "src/release.rs");
         calls
-            .chain(tiers)
-            .chain(scores)
+            .chain(fields)
+            .chain(totals)
             .filter_map(|(at, _)| {
                 let line_start = code[..at].rfind('\n').map_or(0, |i| i + 1);
                 let line = code[line_start..].lines().next().unwrap_or_default();
@@ -360,22 +362,31 @@ mod tests {
     }
 
     #[test]
-    fn only_a_line_of_the_release_list_may_show_its_score() {
-        let offences = |read: &str| {
-            let src = format!("fn f() -> i64 {{\n    {read}\n}}\n");
-            comparisons_in("src/upgrade.rs", &src).len()
+    fn a_comparison_of_two_copies_is_found_by_its_fields_or_its_points() {
+        let offences = |file: &str, read: &str| {
+            let src = format!("fn f() {{\n    {read}\n}}\n");
+            comparisons_in(file, &src).len()
         };
-        for read in ["line.score", "(line.score)", "self.line.score"] {
-            assert_eq!(offences(read), 0, "{read}");
+        for read in [
+            "a.resolution > b.resolution",
+            "a.resolution.cmp(&b.resolution)",
+            "a.source_tier == 10",
+            "points.total(&a.kinds())",
+            "effective_score(&a)",
+        ] {
+            assert_ne!(offences("src/upgrade.rs", read), 0, "{read}");
         }
         for read in [
-            "baseline.score",
-            "deadline.score",
-            "base_line.score",
-            "q.score",
+            "a.resolution == 0",
+            "a.resolution != 0 && known",
+            "a.resolution = b.resolution;",
+            "// a.resolution > b.resolution",
+            "points.parts(&a.kinds())",
         ] {
-            assert_eq!(offences(read), 1, "{read}");
+            assert_eq!(offences("src/upgrade.rs", read), 0, "{read}");
         }
+        let total = "points.total(&a.kinds())";
+        assert_eq!(offences("src/release.rs", total), 0, "the search's order");
     }
 
     /// Whether the field between `before`, which ends with the value it is read from, and `after`
@@ -522,10 +533,15 @@ mod tests {
     /// of a struct or of a struct literal: a name before a `:`, or a name alone.
     fn is_field(item: &str) -> bool {
         let mut item = item.trim_start();
-        while item.starts_with("//") || item.starts_with("#[") {
-            item = item
-                .split_once('\n')
-                .map_or("", |(_, rest)| rest.trim_start());
+        loop {
+            item = if item.starts_with("//") {
+                item.split_once('\n').map_or("", |(_, rest)| rest)
+            } else if item.starts_with("#[") {
+                after_attribute(item)
+            } else {
+                break;
+            }
+            .trim_start();
         }
         if let Some(rest) = item.strip_prefix("pub") {
             item = match rest.strip_prefix('(').and_then(|r| r.split_once(')')) {
@@ -539,6 +555,28 @@ mod tests {
         item.starts_with(name)
             && (after.starts_with([',', '}'])
                 || (after.starts_with(':') && !after.starts_with("::")))
+    }
+
+    /// What follows the attribute that `item` starts with, which ends at the `]` that closes it. A
+    /// bracket inside a string closes nothing.
+    fn after_attribute(item: &str) -> &str {
+        let (mut open, mut quoted, mut escaped) = (0, false, false);
+        for (at, c) in item.char_indices() {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' if quoted => escaped = true,
+                '"' => quoted = !quoted,
+                '[' if !quoted => open += 1,
+                ']' if !quoted => {
+                    open -= 1;
+                    if open == 0 {
+                        return &item[at + 1..];
+                    }
+                }
+                _ => {}
+            }
+        }
+        ""
     }
 
     /// Each source holds one marked item between code that must stay. What is left of it must be the
@@ -590,6 +628,8 @@ mod tests {
             "fn a<T, U>(t: T, u: U) -> V\nwhere\n    T: A,\n    U: B,\n{\n    c(t, u);\n}",
             "#[derive(Debug, Clone)]\nstruct A {\n    b: B,\n    c: C,\n}",
             "mod tests {\n    const A: &str = \"} // {\";\n}",
+            "#[derive(\n    Debug,\n    Clone,\n)]\nstruct A {\n    b: B,\n    c: C,\n}",
+            "#[case(\"a]\", [1, 2],\n    3)]\nfn a() {\n    b(c, d);\n}",
         ] {
             let src = format!("fn f() {{}}\n#[cfg(test)]\n{item}\nfn g() {{}}\n");
             assert_eq!(

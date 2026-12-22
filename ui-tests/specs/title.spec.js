@@ -321,7 +321,7 @@ test("an admin's page lists a film's releases on asking, with their marks, the f
   await expect(turned.locator('.mark')).toHaveText([/^Never fetched since .+: Poor picture$/]);
   await expect(turned.getByRole('button')).toHaveText(['Allow again']);
   await expect(line('Zwart.Hall.2015.1080p.WEB-DL.x265').getByRole('button')).toHaveText(['Pick this release', 'Never fetch this']);
-  // The filtered lines come last, greyed, each naming its filter, with no score; only the one the
+  // The filtered lines come last, greyed, each naming its filter, with no points; only the one the
   // limit alone drops has buttons.
   const filtered = page.locator('li.release.filtered');
   await expect(filtered.locator('p.filter')).toHaveText(['A camera recording', '2160p, above the 1080p limit set in Settings']);
@@ -330,11 +330,12 @@ test("an admin's page lists a film's releases on asking, with their marks, the f
   await expect(above.getByRole('button')).toHaveText(['Pick anyway', 'Never fetch this']);
   await expect(above.locator('.actions .hint')).toHaveText('DMM replaces it when a release within the limit turns up.');
   await expect(lines.last()).toHaveClass(/filtered/);
-  // How a line scored opens under it, its rows ending with the score.
+  // How a line scored opens under it: the four kinds with their points, and the total.
   const held = line('Zwart.Hall.2015.1080p.BluRay.x264');
   await held.getByText('How it scored').click();
-  await expect(held.locator('dl dt').first()).toHaveText('Ready now');
-  await expect(held.locator('dl dt').last()).toHaveText('Score');
+  await expect(held.locator('dl dt').first()).toBeVisible();
+  await expect(held.locator('dl dt')).toHaveText(['1080p', 'BluRay', 'H.264', 'SDR (not stated)', 'Points']);
+  await expect(held.locator('dl dd')).toHaveText(['+1,080', '+60', '+0', '+0', '1,140']);
   // The releases DMM never fetches for the film, under the list.
   const never = page.locator('section.turned-away');
   await expect(never.getByRole('heading')).toHaveText('Releases DMM never fetches for this title');

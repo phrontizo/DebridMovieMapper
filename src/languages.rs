@@ -13,7 +13,7 @@ use crate::probe::{
     is_known_language_code, lang_eq, to_iso639_2, verify, wanted_sound, LangReq, Track, TrackKind,
     Verify, Video,
 };
-use crate::release::{Container, NamedKinds, QualitySummary};
+use crate::release::{Container, NamedKinds, QualitySummary, ReleaseInfo};
 use crate::scraper::MediaKind;
 use crate::store::{episode_slot, movie_slot, AcquireRequest, OwnedStatus, SelectionEntry};
 use crate::torrents::{FileRecord, Files, Origin, Placement, TitleRef, TorrentRecord};
@@ -268,24 +268,93 @@ struct JudgedFile {
     named: NamedKinds,
     /// What was read of its picture, all of it `None` when it was not read for that.
     video: Video,
-    /// The job still has to read it for its picture ([`files_to_see`]).
+    /// It still has to be read for its picture ([`is_due_for_its_picture`]): by the reading job
+    /// ([`files_to_see`]), or by the check of a copy that has not settled.
     kinds_due: bool,
 }
 
-impl JudgedFile {
-    /// Put the file's kinds on `quality`, its own: for the codec and the picture what was read from
-    /// it, then what its names say, the release's last (rules 14 and 15 of the points design).
-    fn set_kinds(&self, quality: &mut QualitySummary) {
-        let named = self.named.or(NamedKinds::of_quality(quality));
-        quality.codec = self.video.codec.or(named.codec);
-        quality.picture = match self.video.picture {
-            // The probe does not reach the part of a file that tells the two apart.
-            Some(Picture::Hdr10) if named.hdr10_plus => Some(Picture::Hdr10Plus),
-            read => read.or(named.picture),
-        };
-        if quality.resolution == 0 {
-            quality.image_resolution = self.video.resolution();
+/// Put the kinds of a file on `quality`, the file's own or its release's: for the codec and the
+/// picture what was read from it, `video`, then what its path says, `named`, and the release's last
+/// (rules 14 and 15 of the points design).
+fn put_kinds(quality: &mut QualitySummary, named: NamedKinds, video: Video) {
+    let named = named.or(NamedKinds::of_quality(quality));
+    quality.codec = video.codec.or(named.codec);
+    quality.picture = match video.picture {
+        // The probe does not reach the part of a file that tells the two apart.
+        Some(Picture::Hdr10) if named.hdr10_plus => Some(Picture::Hdr10Plus),
+        read => read.or(named.picture),
+    };
+    if quality.resolution == 0 {
+        quality.image_resolution = video.resolution();
+    }
+}
+
+/// Whether the file at `path`, of which `video` was read, still has to be read for its picture: a
+/// container DMM cannot read never is, and nor is a file found unreadable, whose video says
+/// nothing (rule 19 of the points design).
+fn is_due_for_its_picture(path: &str, video: Option<Video>) -> bool {
+    video.is_none() && Container::from_name(path).is_verifiable()
+}
+
+/// What the file at `path` of a release of quality `release` counts as in the library, given its
+/// stored `reading`: its kinds as [`Judged::as_judged`] puts them on a record, at the quality it is
+/// served at ([`crate::selection::served_quality`]).
+pub(crate) fn file_quality(
+    release: &QualitySummary,
+    path: &str,
+    reading: Option<&Reading>,
+) -> QualitySummary {
+    let video = reading.and_then(|r| r.video);
+    let mut quality = release.clone();
+    put_kinds(
+        &mut quality,
+        NamedKinds::of_path(path),
+        video.unwrap_or_default(),
+    );
+    quality.kinds_due = is_due_for_its_picture(path, video);
+    crate::selection::served_quality(Some(&quality), path).unwrap_or(quality)
+}
+
+/// Give `info`, a release a search found, the kinds of its file as the library would count them,
+/// when DMM has read the release before (rule 17 of the points design): of the file the search
+/// result names, or of any when all of its files that were read are of the same kinds. Otherwise
+/// it keeps the kinds of its name. Whether something of them now comes from the file itself.
+pub(crate) fn as_read(info: &mut ReleaseInfo, readings: &Readings) -> bool {
+    let Some(files) = readings.get(&info.info_hash.to_ascii_lowercase()) else {
+        return false;
+    };
+    let release = QualitySummary::of(info);
+    let mut read: Vec<(&str, Video, QualitySummary)> = files
+        .iter()
+        .filter_map(|(path, reading)| {
+            let reading = reading.as_ref()?;
+            let quality = file_quality(&release, path, Some(reading));
+            Some((path.as_str(), reading.video?, quality))
+        })
+        .collect();
+    let base = |path: &str| path.rsplit('/').next().unwrap_or_default().to_string();
+    if let Some(named) = info.file_name.as_deref().map(base) {
+        if read.iter().any(|(path, ..)| base(path) == named) {
+            read.retain(|(path, ..)| base(path) == named);
         }
+    }
+    let Some((_, video, quality)) = read.first() else {
+        return false;
+    };
+    if read.iter().any(|(.., q)| q.kinds() != quality.kinds()) {
+        return false;
+    }
+    let kinds = quality.kinds();
+    info.read = Some(kinds);
+    let from_the_image = quality.resolution == 0 && kinds.resolution.is_some();
+    from_the_image || video.codec.is_some() || video.picture.is_some()
+}
+
+impl JudgedFile {
+    /// Put the file's kinds on `quality`, its own ([`put_kinds`]), and whether it is due a read for
+    /// its picture.
+    fn set_kinds(&self, quality: &mut QualitySummary) {
+        put_kinds(quality, self.named, self.video);
         quality.kinds_due = self.kinds_due;
     }
 
@@ -325,6 +394,7 @@ impl Stored<'_> {
         judge: impl Fn(&[Track]) -> Standing,
     ) -> JudgedFile {
         let reading = self.reading(path);
+        let video = reading.and_then(|r| r.video);
         JudgedFile {
             standing: reading.map_or(unread, |r| judge(&r.tracks)),
             read: reading.is_some(),
@@ -333,8 +403,8 @@ impl Stored<'_> {
             kept_but_for: self.kept_but_for(path),
             newly_wrong: false,
             named: NamedKinds::of_path(path),
-            video: reading.and_then(|r| r.video).unwrap_or_default(),
-            kinds_due: false,
+            video: video.unwrap_or_default(),
+            kinds_due: is_due_for_its_picture(path, video),
         }
     }
 
@@ -567,7 +637,10 @@ impl Judged {
     /// unchecked. A kept file keeps its own, and so does one with any other standing. Each file's
     /// quality, a kept one's too, also takes its kinds ([`JudgedFile::set_kinds`]). While the
     /// files are unread nothing says which of them the copy is, so its kinds are its release's and
-    /// count as due. Never written back.
+    /// count as due ([`Self::as_the_file`] tells them for one file). So do those of a file the
+    /// record places that these standings do not know, which was placed since they were read. A
+    /// file with no quality gets one of unknown kinds once it is not due any more, so that a
+    /// container DMM cannot read waits for nothing. Never written back.
     pub(crate) fn as_judged(&self, hash: &str, rec: &TorrentRecord) -> TorrentRecord {
         let mut rec = rec.clone();
         let Some(torrent) = self.torrents.get(&hash.to_ascii_lowercase()) else {
@@ -583,8 +656,20 @@ impl Judged {
             }
         };
         for file in files {
-            let (Some(judged), Some(quality)) = (torrent.files.get(&file.path), &mut file.quality)
-            else {
+            let readable = Container::from_name(&file.path).is_verifiable();
+            let Some(judged) = torrent.files.get(&file.path) else {
+                if let Some(quality) = &mut file.quality {
+                    quality.kinds_due = readable && file.placement.title().is_some();
+                }
+                continue;
+            };
+            if file.quality.is_none() && !judged.kinds_due {
+                file.quality = Some(QualitySummary {
+                    unverified: !readable,
+                    ..QualitySummary::unknown()
+                });
+            }
+            let Some(quality) = &mut file.quality else {
                 continue;
             };
             judged.set_kinds(quality);
@@ -598,6 +683,30 @@ impl Judged {
             }
         }
         rec
+    }
+
+    /// `quality`, that of a copy in the torrent `hash`, as the quality of the torrent's file at
+    /// `path`, for a torrent whose files the scan has not placed: with the kinds of that file, and
+    /// due unless the file was read for its picture or never will be. So the one file the check of
+    /// a fetch has read can take its slot before the scan has placed it.
+    pub(crate) fn as_the_file(
+        &self,
+        hash: &str,
+        path: &str,
+        quality: &QualitySummary,
+    ) -> QualitySummary {
+        let mut quality = quality.clone();
+        let torrent = self.torrents.get(&hash.to_ascii_lowercase());
+        match torrent.and_then(|t| t.files.get(path)) {
+            Some(file) => file.set_kinds(&mut quality),
+            None => quality.kinds_due = Container::from_name(path).is_verifiable(),
+        }
+        quality
+    }
+
+    /// Whether the torrent `hash` was among the records these standings were judged from.
+    pub(crate) fn knows(&self, hash: &str) -> bool {
+        self.torrents.contains_key(&hash.to_ascii_lowercase())
     }
 
     /// `records`, each [as judged](Self::as_judged), for a planner that ranks their files.
@@ -658,7 +767,6 @@ fn placed_files(
         files.into_iter().map(|f| f.path.as_str()).collect()
     }
     let due = paths(files_to_read(rec, stored.readings));
-    let unseen = paths(files_to_see(rec, stored.readings));
     let placed: Vec<(&FileRecord, TitleRef)> = files
         .iter()
         .filter_map(|f| Some((f, f.placement.title()?)))
@@ -677,10 +785,7 @@ fn placed_files(
             } else {
                 fetch_left_it.unwrap_or(Standing::Unjudged)
             };
-            let mut judged = JudgedFile {
-                kinds_due: unseen.contains(file.path.as_str()),
-                ..stored.judged(&file.path, unread, |tracks| judge(tracks, title))
-            };
+            let mut judged = stored.judged(&file.path, unread, |tracks| judge(tracks, title));
             // A later read that found no tracks says less than the check of the fetch, which did.
             let no_tracks = |r: &Reading| r.tracks.is_empty();
             if let (Some(standing), true) = (
@@ -1059,11 +1164,12 @@ pub(crate) mod fixtures {
     }
 
     /// Store English sound and subtitles as the reading of every file of the library that has none
-    /// and that the reading job reads, as a library stands once the job has been through it.
+    /// and that the reading job reads, for its languages or for its picture, as a library stands once
+    /// the job has been through it.
     pub(crate) async fn read_every_file(store: &crate::store::Store) {
         let read = store.all_readings().await;
         for (hash, rec) in store.all_torrents().await {
-            for file in files_to_read(&rec, None) {
+            for file in files_to_see(&rec, None) {
                 if read.get(&hash).is_some_and(|r| r.contains_key(&file.path)) {
                     continue;
                 }
@@ -1307,7 +1413,6 @@ mod tests {
             cached: true,
             source_tier: 6_000,
             resolution: 1080,
-            score: 1,
             unverified,
             ..Default::default()
         })
@@ -1752,8 +1857,8 @@ mod tests {
         }
     }
 
-    /// The kinds count the size of the image where no name gives a resolution, and the resolution
-    /// today's comparisons read stays as it is stored, so no copy moves by a size.
+    /// The kinds, and so the comparisons, count the size of the image where no name gives a
+    /// resolution, and the stored resolution stays as it is.
     #[test]
     fn the_size_of_the_picture_counts_only_where_no_name_gives_a_resolution() {
         let video = Some(Video {
@@ -1774,10 +1879,9 @@ mod tests {
             assert_eq!(read.kinds().resolution, counts_as, "{stored:?}");
             assert_eq!(read.resolution, stored.resolution);
             let prefs = crate::config::AcquisitionConfig::default().prefs;
-            assert_eq!(
-                crate::points::rank(Some(&read), &prefs),
-                crate::points::rank(Some(&stored), &prefs)
-            );
+            let rank = |quality| crate::points::rank(Some(quality), &prefs);
+            assert_eq!(rank(&read) > rank(&stored), stored.resolution == 0);
+            assert!(rank(&read) >= rank(&stored));
         }
         let unknown = QualitySummary {
             resolution: 0,
@@ -1809,6 +1913,110 @@ mod tests {
             assert_eq!(standing_of(&records, &before), counts_as);
             assert!(files_to_read(&records[0].1, before.get("a")).len() == 1);
         }
+    }
+
+    /// Planning decision 9 of the points plan: a release found again counts by what was read of the
+    /// file its search result names, or of all its files when they are of the same kinds. What a
+    /// record of it would hold stays what its name says.
+    #[test]
+    fn a_release_found_again_counts_by_the_file_that_was_read() {
+        use crate::points::Source;
+        let found = |file_name: Option<&str>| {
+            crate::release::parse(&crate::release::RawCandidate {
+                name: "Torrentio\n1080p".into(),
+                description: "Film.2020.1080p.BluRay.x265\nRD+".into(),
+                info_hash: "ABC".into(),
+                file_idx: None,
+                file_name: file_name.map(str::to_string),
+            })
+        };
+        let of = |codec: Option<Codec>| Reading {
+            video: Some(Video {
+                codec,
+                ..Video::default()
+            }),
+            ..reading(&["eng"], &["eng"])
+        };
+        let (h264, hevc) = (Some(Codec::H264), Some(Codec::Hevc));
+        let before = Reading {
+            video: None,
+            ..reading(&["eng"], &["eng"])
+        };
+        type Rows = Vec<(&'static str, &'static str, Reading)>;
+        // The case, the file the search names, what is stored, and whether something of the kinds
+        // comes from the file, and the codec it counts by.
+        type Case = (
+            &'static str,
+            Option<&'static str>,
+            Rows,
+            bool,
+            Option<Codec>,
+        );
+        let cases: Vec<Case> = vec![
+            ("another release", None, vec![], false, hevc),
+            (
+                "read before its picture",
+                None,
+                vec![("abc", "a.mkv", before)],
+                false,
+                hevc,
+            ),
+            (
+                "its one file",
+                None,
+                vec![("abc", "a.mkv", of(h264))],
+                true,
+                h264,
+            ),
+            (
+                "a file that states nothing",
+                None,
+                vec![("abc", "a.mkv", of(None))],
+                false,
+                hevc,
+            ),
+            (
+                "files that differ",
+                None,
+                vec![("abc", "a.mkv", of(h264)), ("abc", "b.mkv", of(hevc))],
+                false,
+                hevc,
+            ),
+            (
+                "the file it names",
+                Some("a.mkv"),
+                vec![("abc", "P/a.mkv", of(h264)), ("abc", "P/b.mkv", of(hevc))],
+                true,
+                h264,
+            ),
+            (
+                "files alike, none of them named",
+                Some("c.mkv"),
+                vec![("abc", "a.mkv", of(h264)), ("abc", "b.mkv", of(h264))],
+                true,
+                h264,
+            ),
+        ];
+        for (case, file_name, rows, from_the_file, codec) in cases {
+            let mut info = found(file_name);
+            let recorded = QualitySummary::of(&info);
+            assert_eq!(
+                super::as_read(&mut info, &readings(rows)),
+                from_the_file,
+                "{case}"
+            );
+            assert_eq!(info.kinds().codec, codec, "{case}");
+            assert_eq!(info.kinds().source, Some(Source::BluRay), "{case}");
+            let after = QualitySummary::of(&info);
+            assert_eq!(after, recorded, "{case}: a record holds what its name says");
+        }
+        // A file whose name says less than its release's counts by its own.
+        let mut info = found(None);
+        let rows = readings(vec![("abc", "Film.720p.WEB.mkv", of(None))]);
+        super::as_read(&mut info, &rows);
+        let kinds = info.kinds();
+        assert_eq!(kinds.resolution, Some(Resolution::P720));
+        assert_eq!(kinds.source, Some(Source::Web));
     }
 
     /// Rule 16, and what `kinds_due` says of each file (rule 19).
@@ -1882,9 +2090,11 @@ mod tests {
             let records = [("a".to_string(), record)];
             let stored = Readings::from([("a".to_string(), rows)]);
             let judged = Judged::of(&records, &stored, &Keeps::new(), &prefs());
+            // The reading job reads no pending copy, but its file is not read yet either.
+            let waits = records[0].1.status == OwnedStatus::Pending;
             for file in judged.as_judged("a", &records[0].1).read_files() {
                 let quality = file.quality.as_ref().unwrap();
-                let is_due = due.contains(&file.path.as_str());
+                let is_due = waits || due.contains(&file.path.as_str());
                 assert_eq!(quality.kinds_due, is_due, "{case}: {}", file.path);
             }
         }
