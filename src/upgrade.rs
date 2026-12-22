@@ -1944,7 +1944,7 @@ async fn check_staged(
     // come.
     let prefs = &app.config.acquisition.prefs;
     if fail == FileFail::Unverifiable && !app.engine.audio_unchecked(prefs, probe_req) {
-        note_of_no_use(app, kind, tmdb_id, staged.hash);
+        note_of_no_use(app, kind, tmdb_id, staged.hash, NoUse::Title);
     }
     Err(turn_down(app, &staged, kind, tmdb_id, fail).await)
 }
@@ -4501,8 +4501,10 @@ async fn rank_changes(
         if app.engine.upgrade_was_undone(&title, &hash) {
             continue;
         }
-        // Nor one whose check never answers, or that was of no use within the last week.
-        if passed_over_for_now(app, media, tmdb_id, &hash) {
+        // Nor one whose check never answers, or that was of no use within the last week, for the
+        // title or as the single of the episode `req` names.
+        let no_single = |episode: &(u32, u32)| was_no_single_of(app, tmdb_id, &hash, *episode);
+        if passed_over_for_now(app, media, tmdb_id, &hash) || wanted.iter().any(no_single) {
             continue;
         }
         // Rule 33: a film is never upgraded to a release of several films, whose search result
@@ -5793,14 +5795,29 @@ static UNANSWERED: std::sync::Mutex<Memo<std::collections::HashMap<UnansweredKey
 /// After how many passes whose check of a release gave no answer [`UNANSWERED`] passes it over.
 const UNANSWERED_PASSES: u32 = 3;
 
-/// When a release staged for a title turned out not to be ready, or to have tracks that cannot be
-/// read, as [`UnansweredKey`]s. The pass deletes such a release without blacklisting it, and it
-/// would stage it again the next time: 60 of them would use up the adds of every pass
-/// ([`ADDS_PER_PASS`]), and the titles behind them would never be reached. So the pass passes it
-/// over for the title for a week (ruling 51 of the points plan). Older entries are dropped at each
-/// note. Scoped as [`NOT_SEASON_PACKS`] is. A fetch and a pick neither note nor ask.
-static OF_NO_USE: std::sync::Mutex<Memo<std::collections::HashMap<UnansweredKey, u64>>> =
+/// When a release staged for a title turned out to be of no use, and for what ([`NoUse`]): it was
+/// not ready, its tracks cannot be read, or it has no file for what was wanted. The pass deletes
+/// such a release without blacklisting it, and it would stage it again the next time: 60 of them
+/// would use up the adds of every pass ([`ADDS_PER_PASS`]), and the titles behind them would never
+/// be reached. So the pass passes it over for that use of the title for a week (rulings 51 and 55
+/// of the points plan). Older entries are dropped at each note. Scoped as [`NOT_SEASON_PACKS`] is.
+/// A fetch and a pick neither note nor ask. What a release staged as a pack was found to hold is
+/// kept elsewhere ([`PACKS_FOUND`], [`NOT_SEASON_PACKS`], [`LESSER_PACKS`]).
+static OF_NO_USE: std::sync::Mutex<Memo<std::collections::HashMap<(UnansweredKey, NoUse), u64>>> =
     std::sync::Mutex::new(Vec::new());
+
+/// What a release in [`OF_NO_USE`] is of no use for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum NoUse {
+    /// For the title at all: it was not ready, its tracks cannot be read, or it has no file for the
+    /// film.
+    Title,
+    /// As the single of any episode of the show: it holds several, or none. It may be a good pack.
+    Single,
+    /// As the single of this episode, of which it has no file: it holds another one, whose single it
+    /// may be.
+    Episode((u32, u32)),
+}
 
 /// When a search last found nothing for a file that has no reading to note it on, such as an AVI,
 /// by the torrent's lowercased hash and the file's path (ruling 52 of the points plan,
@@ -5939,10 +5956,10 @@ fn never_answers(app: &AppState, kind: MediaKind, tmdb_id: u64, hash: &str) -> b
     })
 }
 
-/// Whether the release `hash` was of no use to the title `kind` `tmdb_id` within the last week
-/// ([`OF_NO_USE`]).
-fn was_of_no_use(app: &AppState, kind: MediaKind, tmdb_id: u64, hash: &str) -> bool {
-    let key = unanswered_key(kind, tmdb_id, hash);
+/// Whether the release `hash` was of no use to the title `kind` `tmdb_id` for `what` within the last
+/// week ([`OF_NO_USE`]).
+fn was_of_no_use(app: &AppState, kind: MediaKind, tmdb_id: u64, hash: &str, what: NoUse) -> bool {
+    let key = (unanswered_key(kind, tmdb_id, hash), what);
     let at = with_memo(&OF_NO_USE, app, |m| m.get(&key).copied());
     at.is_some_and(|at| now_secs() < at.saturating_add(crate::languages::SEARCH_AGAIN_SECS))
 }
@@ -5951,20 +5968,27 @@ fn was_of_no_use(app: &AppState, kind: MediaKind, tmdb_id: u64, hash: &str) -> b
 /// check never answers ([`never_answers`]), or it was of no use lately ([`was_of_no_use`]). Asked
 /// by [`rank_changes`] for films and episodes, and by each site that stages a pack.
 fn passed_over_for_now(app: &AppState, kind: MediaKind, tmdb_id: u64, hash: &str) -> bool {
-    never_answers(app, kind, tmdb_id, hash) || was_of_no_use(app, kind, tmdb_id, hash)
+    never_answers(app, kind, tmdb_id, hash) || was_of_no_use(app, kind, tmdb_id, hash, NoUse::Title)
 }
 
-/// Note that the release `hash`, staged for the title `kind` `tmdb_id`, was not ready or has tracks
-/// that cannot be read ([`OF_NO_USE`]). A pick's pass notes nothing.
-fn note_of_no_use(app: &UpgradePass<'_>, kind: MediaKind, tmdb_id: u64, hash: &str) {
+/// Whether the release `hash` turned out within the last week to be no single of the show `tmdb_id`,
+/// or none of `episode` ([`OF_NO_USE`]).
+fn was_no_single_of(app: &AppState, tmdb_id: u64, hash: &str, episode: (u32, u32)) -> bool {
+    let was = |what| was_of_no_use(app, MediaKind::Series, tmdb_id, hash, what);
+    was(NoUse::Single) || was(NoUse::Episode(episode))
+}
+
+/// Note that the release `hash`, staged for the title `kind` `tmdb_id`, was of no use for `what`
+/// ([`OF_NO_USE`]). A pick's pass notes nothing.
+fn note_of_no_use(app: &UpgradePass<'_>, kind: MediaKind, tmdb_id: u64, hash: &str, what: NoUse) {
     if app.counts_unanswered {
-        let key = unanswered_key(kind, tmdb_id, hash);
+        let key = (unanswered_key(kind, tmdb_id, hash), what);
         with_memo(&OF_NO_USE, app, |m| note_for_a_week(m, key));
     }
 }
 
 /// [`stage_and_await_cached`] for a release the pass stages for the title `kind` `tmdb_id`: one that
-/// is not ready is noted ([`note_of_no_use`]).
+/// is not ready, or has no file for the film, is noted ([`note_of_no_use`]).
 async fn stage_for_the_pass(
     app: &UpgradePass<'_>,
     (kind, tmdb_id): (MediaKind, u64),
@@ -5972,8 +5996,9 @@ async fn stage_for_the_pass(
     selection: FileSelection<'_>,
 ) -> Result<StagedTorrent, UpgradeSkip> {
     let staged = stage_and_await_cached(app, hash, selection).await;
-    if matches!(&staged, Err(UpgradeSkip::NoChange(why)) if why == NOT_CACHED) {
-        note_of_no_use(app, kind, tmdb_id, hash);
+    let of_no_use = |why: &String| why == NOT_CACHED || why == NO_VIDEO_FILE;
+    if matches!(&staged, Err(UpgradeSkip::NoChange(why)) if of_no_use(why)) {
+        note_of_no_use(app, kind, tmdb_id, hash, NoUse::Title);
     }
     staged
 }
@@ -6256,14 +6281,18 @@ async fn stage_episode_candidate(
     // is exactly the season-pack churn the `provides` mechanism exists to prevent. The per-episode
     // caller falls through to the next-best candidate on this NoChange (in-tick fall-through).
     if eps.iter().any(|(s, e, _)| *s != season || *e != episode) {
-        // Two or more distinct episodes → rejected for ANY target episode, so remember it. (A
-        // single-episode torrent for a DIFFERENT episode is not remembered: it is that episode's
-        // valid singleton.)
+        // Two or more distinct episodes → rejected for ANY target episode, so remember it, for the
+        // tick and for a week. (A single-episode torrent for a DIFFERENT episode is remembered for
+        // the target alone: it is that episode's valid singleton.)
         let distinct: std::collections::HashSet<(u32, u32)> =
             eps.iter().map(|(s, e, _)| (*s, *e)).collect();
-        if distinct.len() > 1 {
+        let of_no_use_as = if distinct.len() > 1 {
             not_singles.insert(hash.to_ascii_lowercase());
-        }
+            NoUse::Single
+        } else {
+            NoUse::Episode((season, episode))
+        };
+        note_of_no_use(app, MediaKind::Series, tmdb_id, &hash, of_no_use_as);
         discard_staged(app, &hash, &torrent_id).await;
         return Err(UpgradeSkip::NoChange(
             "multi-episode/season pack; not a per-episode candidate".into(),
@@ -6273,6 +6302,7 @@ async fn stage_episode_candidate(
         // Reached only with no mapped episode at all (every mapped one would be the target, by the
         // check above): such a torrent lacks every target episode, so remember it too.
         not_singles.insert(hash.to_ascii_lowercase());
+        note_of_no_use(app, MediaKind::Series, tmdb_id, &hash, NoUse::Single);
         discard_staged(app, &hash, &torrent_id).await;
         return Err(UpgradeSkip::NoChange(
             "candidate lacks the target episode".into(),
@@ -17576,6 +17606,134 @@ mod tests {
         }
     }
 
+    /// Ruling 55 of the points plan: nor is a release staged again within the week that turned out
+    /// to be no single where one was wanted, or to have no file for the film or the episode it was
+    /// staged for. Each of 61 films or episodes has such a release, and a film behind them a good
+    /// one.
+    #[tokio::test(start_paused = true)]
+    async fn a_release_with_no_file_for_what_was_wanted_is_not_staged_again_for_a_week() {
+        const MANY: u32 = 61;
+        const GOOD: u64 = 500;
+        for case in [
+            "no film",
+            "several episodes",
+            "another episode",
+            "no episode",
+        ] {
+            let of_a_film = case == "no film";
+            let mut copies = Vec::new();
+            let mut offers = vec![offer((GOOD, None), "hgood", "1080p.WEB-DL", english())];
+            for n in 1..=MANY {
+                let (hash, held) = (format!("hbad{n}"), format!("h{n:02}"));
+                let wanted = if of_a_film {
+                    copies.push(film_copy_at(&held, n.into(), q720_web(), english()));
+                    (n.into(), None)
+                } else {
+                    let copy = single(&held, (1, n), q720_web(), english());
+                    copies.push((held.clone(), copy.1, copy.2));
+                    episode_wanted((1, n))
+                };
+                let file = |path: &str, ep| (path.to_string(), ep, Some(english().tracks));
+                let first = file("S.S01E90.1080p.WEB-DL.mkv", (1, 90));
+                let second = file("S.S01E91.1080p.WEB-DL.mkv", (1, 91));
+                let mut bad = offer(wanted, &hash, "1080p.WEB-DL", english());
+                bad.pack = match case {
+                    "no film" => vec![file("M.2020.txt", (1, 90))],
+                    "several episodes" => vec![first, second],
+                    "another episode" => vec![first],
+                    _ => vec![file("S.Extras.mkv", (1, 90))],
+                };
+                offers.push(bad);
+            }
+            copies.push(film_copy_at("hfilm", GOOD, q720_web(), english()));
+            let shelf = Shelf::with_slots(by_name(&copies), offers).await;
+            if of_a_film {
+                checked_in_order(&shelf, 1..=u64::from(MANY)).await;
+            }
+            checked_in_order(&shelf, GOOD..=GOOD).await;
+            for _ in 1..=3 {
+                shelf.pass().await;
+            }
+            let mut added = shelf.added();
+            added.sort();
+            let each_once = MANY as usize + 1;
+            assert_eq!(added.len(), each_once, "{case}: {added:?}");
+            added.dedup();
+            assert_eq!(added.len(), each_once, "{case}: each once");
+            assert_eq!(shelf.serves(movie_slot(GOOD)).await, "hgood", "{case}");
+            days_pass_in_memory(&shelf.app, 7);
+            shelf.pass().await;
+            assert!(shelf.added().len() > each_once, "{case}: a week later");
+        }
+    }
+
+    /// Ruling 55: only the use that failed is remembered. A release that was no single where one was
+    /// wanted is still taken as a pack: one that gathers a season, and one in place of a pack.
+    #[tokio::test]
+    async fn a_pack_that_was_no_single_is_still_taken_as_a_pack() {
+        for gathers in [true, false] {
+            let copies = if gathers {
+                vec![
+                    single("h1", E1, q720_web(), english()),
+                    single("h2", E2, q720_web(), english()),
+                ]
+            } else {
+                // It holds a file DMM could not place, so no pack replaces it whole for now.
+                let mut held =
+                    Shelf::episodes(&[(E1, q720_web(), english()), (E2, q720_web(), english())]);
+                if let Files::Read(files) = &mut held.1.files {
+                    files.push(crate::torrents::fixtures::unplaced("extras.mkv", 1_000));
+                }
+                vec![held]
+            };
+            let mut pack = pack_offer("hpack", "1080p.WEB-DL", &in_english_pack(&[E1, E2]));
+            pack.candidate.description = "S.2019.Complete.1080p.WEB-DL.x265\nRD+".into();
+            let shelf = Shelf::with_slots(copies, vec![pack]).await;
+            for pass in 1..=3 {
+                shelf.pass().await;
+                assert_eq!(shelf.added(), ["hpack"], "gathers: {gathers}, pass {pass}");
+            }
+            if gathers {
+                shelf.airs(&[E1, E2]);
+            } else {
+                let without = |rec: &mut TorrentRecord| {
+                    if let Files::Read(files) = &mut rec.files {
+                        files.pop();
+                    }
+                    true
+                };
+                let store = &shelf.app.store;
+                store.update_torrent("hold".into(), without).await.unwrap();
+            }
+            shelf.pass().await;
+            assert_eq!(shelf.added(), ["hpack", "hpack"], "gathers: {gathers}");
+            assert_eq!(shelf.holds().await, ["hpack"], "gathers: {gathers}");
+        }
+    }
+
+    /// Ruling 55: a release that holds another episode than the one it was staged for is that
+    /// episode's single, and is still taken for it.
+    #[tokio::test]
+    async fn a_single_of_another_episode_is_still_taken_for_that_one() {
+        let copies = vec![
+            single("h1", E1, q720_web(), english()),
+            single("h2", E2, q720_web(), english()),
+        ];
+        let of_the_second = || offer(episode_wanted(E2), "hnew", "1080p.WEB-DL", english());
+        let misfiled = Offer {
+            wanted: episode_wanted(E1),
+            ..of_the_second()
+        };
+        // Listed last: its file is the one the torrent has.
+        let shelf = Shelf::with_slots(copies, vec![misfiled, of_the_second()]).await;
+        shelf.pass().await;
+        assert_eq!(shelf.added(), ["hnew", "hnew"]);
+        assert_eq!(shelf.serves(slot_of(E1)).await, "h1");
+        assert_eq!(shelf.serves(slot_of(E2)).await, "hnew");
+        shelf.pass().await;
+        assert_eq!(shelf.added(), ["hnew", "hnew"], "the next pass");
+    }
+
     /// Everything the pass remembers with its time was noted `days` days earlier.
     fn days_pass_in_memory(app: &AppState, days: u64) {
         fn age<K>(map: &mut std::collections::HashMap<K, u64>, days: u64) {
@@ -17608,7 +17766,7 @@ mod tests {
             let all = FileSelection::AllVideos;
             let staged = stage_for_the_pass(&UpgradePass::new(&app), film, "hnew", all).await;
             assert!(matches!(staged, Err(UpgradeSkip::NoChange(_))));
-            let noted = was_of_no_use(&app, film.0, film.1, "hnew");
+            let noted = was_of_no_use(&app, film.0, film.1, "hnew", NoUse::Title);
             assert_eq!(noted, remembered, "answered: {answered:?}");
         }
     }
@@ -17626,7 +17784,8 @@ mod tests {
             ))]
         };
         let shelf = Shelf::film(q720_web(), english(), new()).await;
-        let remembered = |app: &AppState| was_of_no_use(app, MediaKind::Movie, SET_FILM, "hnew");
+        let remembered =
+            |app: &AppState| was_of_no_use(app, MediaKind::Movie, SET_FILM, "hnew", NoUse::Title);
         let staged_by_a_pick = async || {
             let store = &shelf.app.store;
             pick_request(store, "hnew", crate::picking::PickState::Checking).await;

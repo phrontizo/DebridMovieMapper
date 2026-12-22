@@ -311,10 +311,14 @@ A check that gives no answer ends a film's visit, and an episode's search, so th
 `turn_down` counts it for the title, once a pass, in `UNANSWERED`; from the third pass on, the film path, the episode searches, rule 26, pack correction and consolidation skip it for the title until a restart, and try the releases below it (`a_release_whose_check_never_answers_is_passed_over_from_the_fourth_pass`).
 A pick neither counts nor asks.
 
-**A release that was of no use is not staged again for a week** (ruling 51 of the points plan).
-A search can call a release ready that the debrid service does not hold, and one that is ready can have tracks the check cannot read.
-Both are deleted and not blacklisted, so every pass would stage them again, and 60 of them would use up its adds before the titles behind them were reached.
-`OF_NO_USE` keeps the time of each for its title, in memory, and drops those older than a week.
+**A release that was of no use is not staged again for a week** (rulings 51 and 55 of the points plan).
+A search can call a release ready that the debrid service does not hold, and one that is ready can have tracks the check cannot read, or no file for what was wanted.
+Such a release is deleted and not blacklisted, so every pass would stage it again, and 60 of them would use up its adds before the titles behind them were reached.
+`OF_NO_USE` keeps the time of each for its title and for the use that failed (`NoUse`), in memory, and drops those older than a week.
+A release with no file for a film is passed over for that film (`a_release_with_no_file_for_what_was_wanted_is_not_staged_again_for_a_week`).
+One that holds several episodes, or none, is passed over as a single of the show, and a pack's replacement and consolidation may still take it as a pack (`a_pack_that_was_no_single_is_still_taken_as_a_pack`).
+One that holds another episode than the one it was staged for is passed over for that one alone (`a_single_of_another_episode_is_still_taken_for_that_one`).
+What a release staged as a pack was found to hold stays in `PACKS_FOUND`, `NOT_SEASON_PACKS` and `LESSER_PACKS`.
 `rank_changes`, a pack's replacement and consolidation skip it (`passed_over_for_now`, `a_release_that_was_of_no_use_is_not_staged_again_for_a_week`, `a_pack_that_was_not_ready_is_not_staged_again_for_a_week`).
 A release for which no lookup after the add was answered is not remembered, since that says nothing of it (`a_release_nobody_answered_for_is_not_remembered_as_of_no_use`).
 A fetch and a pick neither note nor ask (`a_pick_and_a_fetch_do_not_ask_what_was_of_no_use`).
@@ -468,7 +472,7 @@ The sample does not stand for a file that ranks higher but gives way for less, a
 The files of a ruled-out kind are searched for beside those, whatever the results promise.
 Any other pack the sample's results improve nowhere costs exactly one scrape a visit, including when that scrape fails (`a_pack_of_mixed_files_that_the_samples_results_improve_nowhere_costs_one_search`, `pack_sample_first_skips_remaining_episodes_when_nothing_better`); one whose sample's results promise an improvement costs one scrape more for each episode they promise it to, and the others are skipped (`only_the_files_the_samples_results_would_improve_are_searched`).
 Each visit ranks the sample's results afresh, so while they stay the same, an episode they would not improve is never searched, even if its own query would find something better.
-A candidate that stages as no single anyway (a multi-episode torrent whose name doesn't say so, such as `Show Complete Series`, or one with no file that maps to an episode, such as a multi-file pack of absolute-numbered `Show - 05.mkv` files with no explicit season; per-episode staging reads episodes as acquisition does, `vfs::show_episode_files`, so a single-file absolute-numbered release is a single and is adopted) is staged at most once per show tick (`EpisodeTick::not_singles`, shared with (1): Torrentio lists the same season pack under every episode query and the per-episode path never adopts one), not once per served episode.
+A candidate that stages as no single anyway (a multi-episode torrent whose name doesn't say so, such as `Show Complete Series`, or one with no file that maps to an episode, such as a multi-file pack of absolute-numbered `Show - 05.mkv` files with no explicit season; per-episode staging reads episodes as acquisition does, `vfs::show_episode_files`, so a single-file absolute-numbered release is a single and is adopted) is staged at most once per show tick (`EpisodeTick::not_singles`, shared with (1): Torrentio lists the same season pack under every episode query and the per-episode path never adopts one), not once per served episode, and then not again for a week (`OF_NO_USE`, above).
 Nor is one staged again for an episode once it was staged to replace the pack whole and found to hold several (`found_to_be_packs`, `a_pack_that_does_not_say_so_is_staged_once_for_the_pack_and_its_episodes`).
 From then on it counts as no improving candidate, so a pack whose sample episode improves only on such torrents is skipped the same way: one scrape and at most one staging.
 A hash adopted earlier the tick is never re-staged either.

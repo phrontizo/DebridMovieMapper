@@ -249,7 +249,7 @@ An episode is not searched for when the selection repoint would move its slot to
 One pass adopts at most 20 releases, whatever for, a pack or a gathered season counting as one, and stages at most 60, whether it adopts them or not.
 A search for a wrong-sound file, for one of a ruled-out kind, or for one read and found unchecked, that finds nothing is made again after a week.
 A release whose check gives no answer on three passes is passed over for the title until a restart, and the releases below it are tried.
-One that turned out not to be ready, or whose tracks cannot be read, is passed over for the title for a week, or the same ones would use up the 60 adds of every pass.
+One that turned out not to be ready, whose tracks cannot be read, or that has no file for the film or the episode wanted, is passed over for a week for what it was staged for, or the same ones would use up the 60 adds of every pass.
 
 For a day after a language setting changed, no slot moves for it, dedup plans nothing, the upgrade pass stages nothing and a swap prunes nothing, so a mistaken setting can be put back (rule 14).
 The same holds for a day after an admin's points, a "Never" or the step changed (rule 27 of `docs/superpowers/specs/2026-12-21-points-design.md`).
