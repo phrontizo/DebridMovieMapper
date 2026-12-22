@@ -200,10 +200,12 @@ where
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     if ctx.user.role != Role::Admin {
-        // A mark as bad, or a keep, changes nothing about what a copy is, so its address says so.
+        // A mark as bad, or a keep, changes nothing about what a copy is, so its address says what
+        // it would have done.
         let why = match route(req.uri().path()) {
-            Some((_, Step::Bad | Step::Keep | Step::Unkeep)) => {
-                "Only an admin can change a copy or mark it as bad. "
+            Some((_, Step::Bad)) => "Only an admin can change a copy or mark it as bad. ",
+            Some((_, Step::Keep | Step::Unkeep)) => {
+                "Only an admin can keep a file whatever its languages, or stop keeping it. "
             }
             _ => "Only an admin can change what a copy is. ",
         };
@@ -669,26 +671,38 @@ impl FileLanguages {
                 offer: Offer::Nothing,
             };
         };
+        // A decision to keep the file that does not decode holds nothing (ruling AG of the
+        // unread-files plan): what DMM makes of the file is not known, as for a reading that cannot
+        // be read, and only its end is offered, which deletes the row.
+        if matches!(self.keeps.get(&file.path), Some(None)) {
+            return LanguageLines {
+                read: None,
+                said: Some(KEEP_UNREADABLE.to_string()),
+                offer: Offer::Stop,
+            };
+        }
         let reading = self.readings.get(&file.path).and_then(Option::as_ref);
         let read = reading.map(languages_line);
         if standing == Standing::Kept {
-            let said = match self.keeps.get(&file.path) {
-                Some(Some(keep)) => {
-                    let though = match self.judged.standing_unkept(hash, &file.path) {
-                        Standing::WrongSound => ", though its sound is not in the language set.",
-                        Standing::Unchecked(Why::Subtitles) => {
-                            ", though it has no subtitles in the language set."
-                        }
-                        _ => ".",
-                    };
-                    format!(
-                        "Kept by {} on {}{though}",
-                        keep.by_name,
-                        short_date(keep.at)
-                    )
-                }
-                _ => KEPT_UNREADABLE.to_string(),
+            let Some(Some(keep)) = self.keeps.get(&file.path) else {
+                return LanguageLines {
+                    read,
+                    said: None,
+                    offer: Offer::Stop,
+                };
             };
+            let though = match self.judged.standing_unkept(hash, &file.path) {
+                Standing::WrongSound => ", though its sound is not in the language set.",
+                Standing::Unchecked(Why::Subtitles) => {
+                    ", though it has no subtitles in the language set."
+                }
+                _ => ".",
+            };
+            let said = format!(
+                "Kept by {} on {}{though}",
+                keep.by_name,
+                short_date(keep.at)
+            );
             return LanguageLines {
                 read,
                 said: Some(said),
@@ -708,9 +722,18 @@ impl FileLanguages {
     }
 }
 
-/// What a copy's page says of a file whose decision to keep it does not decode (ruling E of the
-/// unread-files plan): it counts as kept.
-const KEPT_UNREADABLE: &str = "DMM keeps this file: who chose that could not be read.";
+/// What a copy's page says of a file whose decision to keep it does not decode (ruling AG of the
+/// unread-files plan, as rule 11 says of a reading): the decision holds nothing.
+const KEEP_UNREADABLE: &str = "The languages of this file could not be read.";
+
+/// What a link under a file names it by, after its words, for a screen reader: the episodes it is
+/// placed on, as "S01E03", or its name.
+fn link_name(file: &FileRecord) -> String {
+    match &file.placement {
+        Placement::Episodes { episodes, .. } if !episodes.is_empty() => codes(episodes),
+        _ => file_name(&file.path).to_string(),
+    }
+}
 
 /// What one file or several are shown as, after "shown": "as the film Skyfall (2012)", "as 7
 /// episodes of Breaking Bad (2008)", "beside Skyfall (2012)", "as or beside Skyfall (2012)" or
@@ -1500,6 +1523,9 @@ async fn copy_page_with(
     let unkeep = format!("{}/unkeep", copy_path(&copy.hash));
     let whole_mark = marks.whole();
     // "Keep this copy anyway" is offered while two of its files or more may be kept.
+    // A copy the debrid service no longer lists is kept by nothing (ruling AI), so it offers no
+    // keep.
+    let listed = copy.listing.is_some();
     let keep_the_copy = languages
         .as_ref()
         .is_some_and(|l| keepable_files(copy, l, &marks).len() >= 2);
@@ -1580,7 +1606,7 @@ async fn copy_page_with(
                                     }
                                     @if let Some((index, file)) = row.file {
                                         (shown_line(file, beside, &name))
-                                        @let lines = languages.as_ref().map(|l| l.lines(&copy.hash, file, marks.keepable(file)));
+                                        @let lines = languages.as_ref().map(|l| l.lines(&copy.hash, file, listed && marks.keepable(file)));
                                         @if let Some(lines) = &lines {
                                             @if let Some(read) = &lines.read {
                                                 p.languages { (read) }
@@ -1589,8 +1615,8 @@ async fn copy_page_with(
                                                 p.languages { (said) }
                                             }
                                             @match lines.offer {
-                                                Offer::Keep => div.actions { a href=(format!("{keep}?file={index}")) { "Keep this file anyway" } },
-                                                Offer::Stop => div.actions { a href=(format!("{unkeep}?file={index}")) { "Stop keeping it" } },
+                                                Offer::Keep => div.actions { a href=(format!("{keep}?file={index}")) aria-label=(format!("Keep this file anyway: {}", link_name(file))) { "Keep this file anyway" } },
+                                                Offer::Stop => div.actions { a href=(format!("{unkeep}?file={index}")) aria-label=(format!("Stop keeping it: {}", link_name(file))) { "Stop keeping it" } },
                                                 Offer::Nothing => {},
                                             }
                                         }
@@ -1622,7 +1648,7 @@ async fn copy_page_with(
                                                     }
                                                 }
                                                 @if markable {
-                                                    a href=(format!("{bad}?file={index}")) { "Mark this episode as bad" }
+                                                    a href=(format!("{bad}?file={index}")) aria-label=(format!("Mark this episode as bad: {}", link_name(file))) { "Mark this episode as bad" }
                                                 }
                                             }
                                         }
@@ -2190,18 +2216,25 @@ async fn mark_bad(ctx: &Ctx, copy: &Held, form: &Form) -> Response<Body> {
             .collect(),
     };
     // A mark ends the decision to keep what it marks (rule 37): every file of the copy, or the one
-    // file, before the mark is written, so no mark stands beside a keep it should have ended.
-    let unkept = match &marked {
-        Marked::Whole => None,
-        Marked::Episodes { index, .. } => {
-            copy.record.read_files().get(*index).map(|f| f.path.clone())
-        }
-    };
-    let ended = ctx.app.store.stop_keeping(copy.hash.clone(), unkept).await;
+    // file, in the transaction that writes the mark, so a mark that cannot be written ends no keep.
     // A mark sent again, from a stale form or a second tab, keeps the first one.
-    let saved = match ended {
-        Ok(_) => ctx.app.store.turn_away_unless_there(rows).await,
-        Err(e) => Err(e),
+    let store = &ctx.app.store;
+    let saved = match &marked {
+        Marked::Whole => {
+            let every = crate::store::StopKeeping::Every;
+            store
+                .mark_and_stop_keeping(rows, copy.hash.clone(), every)
+                .await
+        }
+        Marked::Episodes { index, .. } => match copy.record.read_files().get(*index) {
+            Some(file) => {
+                let one = crate::store::StopKeeping::File(file.path.clone());
+                store
+                    .mark_and_stop_keeping(rows, copy.hash.clone(), one)
+                    .await
+            }
+            None => store.turn_away_unless_there(rows).await,
+        },
     };
     if let Err(e) = saved {
         warn!(
@@ -2255,19 +2288,34 @@ const STOP_SAID: &str =
     "DMM judges it by its languages again, and replaces it when it finds a better release.";
 const STOP_SAID_SHORT: &str = "DMM judges it by its languages again.";
 
-/// What a keep sent for a file that no longer fails, or is gone, answers on the copy's page.
+/// What a keep sent for a file that no longer fails, is gone, or of a copy the debrid service no
+/// longer lists, answers on the copy's page.
 const NO_LONGER_FAILS: &str = "Nothing was changed: the file is no longer one DMM would replace.";
 /// The screen of such a file.
 const NO_LONGER_FAILS_UNSENT: &str = "The file is no longer one DMM would replace.";
+/// What the end of a keep sent for a file that is no longer the one its screen named answers on
+/// the copy's page, and that screen's own sentence.
+const FILES_CHANGED: &str = "Nothing was changed: the copy's files have changed.";
+const FILES_CHANGED_UNSENT: &str = "The copy's files have changed.";
+
+/// What a keep screen, or its post, says while the marks of the copy cannot be read.
+const MARKS_UNREAD: &str = "Whether this copy is marked as bad could not be read.";
+
+/// What the screens say of a file kept already, and of one nobody keeps, as plain notices.
+const KEPT: &str = "Kept.";
+const NO_LONGER_KEPT: &str = "No longer kept.";
 
 /// The files of `copy` an admin may keep now (rule 33): those that fail the language check as the
-/// page shows them, and that the copy is not turned away for. With their index among the record's
-/// files.
+/// page shows them, and that the copy is not turned away for, of a copy the debrid service lists
+/// (ruling AI). With their index among the record's files.
 fn keepable_files<'a>(
     copy: &'a Held,
     languages: &FileLanguages,
     marks: &Marks,
 ) -> Vec<(usize, &'a FileRecord)> {
+    if copy.listing.is_none() {
+        return Vec::new();
+    }
     copy.record
         .read_files()
         .iter()
@@ -2276,15 +2324,41 @@ fn keepable_files<'a>(
         .collect()
 }
 
+/// Why a keep, or its end, names no file of the record it can act on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NotAsked {
+    /// `file` is not an index.
+    Malformed,
+    /// No file of the record has the index, or the one that has it is not at the `path` the form
+    /// carries: the record's files changed after the screen was drawn.
+    Gone,
+}
+
 /// What a keep, or its end, is asked of: the file at an index among the record's files, or with
-/// `None` the whole copy. `Err` for a `file` that names no file of the record.
-fn keep_asked<'a>(copy: &'a Held, form: &Form) -> Result<Option<(usize, &'a FileRecord)>, ()> {
+/// `None` the whole copy. A form sent from a screen carries the file's `path` too, which must name
+/// the file at the index; the link that leads to the screen carries only the index.
+fn keep_asked<'a>(
+    copy: &'a Held,
+    form: &Form,
+) -> Result<Option<(usize, &'a FileRecord)>, NotAsked> {
     let Some(index) = form.get("file") else {
         return Ok(None);
     };
-    let index: usize = index.parse().map_err(|_| ())?;
-    let file = copy.record.read_files().get(index).ok_or(())?;
-    Ok(Some((index, file)))
+    let index: usize = index.parse().map_err(|_| NotAsked::Malformed)?;
+    let file = copy.record.read_files().get(index).ok_or(NotAsked::Gone)?;
+    match form.get("path") {
+        Some(path) if path != file.path => Err(NotAsked::Gone),
+        _ => Ok(Some((index, file))),
+    }
+}
+
+/// [`keep_asked`] for a post, whose form must carry the file's path with its index.
+fn keep_sent<'a>(copy: &'a Held, form: &Form) -> Result<Option<(usize, &'a FileRecord)>, NotAsked> {
+    let asked = keep_asked(copy, form)?;
+    if asked.is_some() && form.get("path").is_none() {
+        return Err(NotAsked::Gone);
+    }
+    Ok(asked)
 }
 
 /// The address of the copy's page after a keep, or its end, of `asked`.
@@ -2308,38 +2382,63 @@ fn keep_notice(copy: &Held, form: &Form, languages: &FileLanguages) -> Option<No
                 Some((_, file)) => languages.kept(&copy.hash, file),
                 None => files.iter().any(|f| languages.kept(&copy.hash, f)),
             };
-            kept.then(|| Notice::worked("Kept."))
+            kept.then(|| Notice::worked(KEPT))
         }
         DID_UNKEPT => {
             let none = match asked {
                 Some((_, file)) => !languages.keeps.contains_key(&file.path),
                 None => languages.keeps.is_empty(),
             };
-            none.then(|| Notice::worked("No longer kept."))
+            none.then(|| Notice::worked(NO_LONGER_KEPT))
         }
         _ => None,
     }
 }
 
+/// The screen that says what a keep screen, or its post, needs could not be read: `sentence`,
+/// with 503.
+fn keep_unread(ctx: &Ctx, copy: &Held, sentence: &str) -> Box<Response<Body>> {
+    Box::new(message(
+        StatusCode::SERVICE_UNAVAILABLE,
+        Some(&ctx.user),
+        "Not read",
+        html! {
+            (sentence) " Try again. "
+            a href=(copy_path(&copy.hash)) { "Back to the copy." }
+        },
+    ))
+}
+
+/// The languages of a copy's files, or the screen that says they could not be read.
+async fn keep_languages(ctx: &Ctx, copy: &Held) -> Result<FileLanguages, Box<Response<Body>>> {
+    FileLanguages::read(ctx, copy)
+        .await
+        .ok_or_else(|| keep_unread(ctx, copy, LANGUAGES_UNREAD))
+}
+
 /// What a copy's keep screens need: the languages of its files and its marks, or the screen that
-/// says they could not be read.
+/// says they could not be read. Marks that cannot be read, or a row of them that does not decode,
+/// are a read fault, not a file that no longer fails.
 async fn keep_state(ctx: &Ctx, copy: &Held) -> Result<(FileLanguages, Marks), Box<Response<Body>>> {
-    let Some(languages) = FileLanguages::read(ctx, copy).await else {
-        return Err(Box::new(message(
-            StatusCode::SERVICE_UNAVAILABLE,
-            Some(&ctx.user),
-            "Not read",
-            html! {
-                (LANGUAGES_UNREAD) " Try again. "
-                a href=(copy_path(&copy.hash)) { "Back to the copy." }
-            },
-        )));
-    };
+    let languages = keep_languages(ctx, copy).await?;
     let marks = Marks::read(&ctx.app.store, &copy.hash).await;
+    if marks.rows.is_none() || marks.unreadable {
+        return Err(keep_unread(ctx, copy, MARKS_UNREAD));
+    }
     Ok((languages, marks))
 }
 
-/// The screens of a keep, or of its end, of `asked`, headed `heading`.
+/// The copy's page with nothing changed and `sentence` as its notice, answering 409.
+async fn nothing_changed(ctx: &Ctx, copy: &Held, sentence: &str) -> Response<Body> {
+    let Ok(plain) = Form::parse(b"") else {
+        return not_found(Some(&ctx.user));
+    };
+    let answer = (StatusCode::CONFLICT, Notice::plain(sentence));
+    copy_page_with(ctx, copy, &plain, Some(answer)).await
+}
+
+/// The screens of a keep, or of its end, of `asked`, headed `heading`. Their form carries the
+/// file's index and its path.
 fn keep_steps<'a>(
     ctx: &'a Ctx,
     copy: &Held,
@@ -2363,7 +2462,7 @@ fn keep_steps<'a>(
                 }
                 (shown_line(file, beside, &name))
             },
-            vec![("file", index.to_string())],
+            vec![("file", index.to_string()), ("path", file.path.clone())],
         ),
     };
     Steps {
@@ -2393,21 +2492,37 @@ fn keep_confirm(
     }
 }
 
+/// `names` joined as a sentence lists them, with `and` (or `or`) before the last: "Skyfall
+/// (2012)", "Skyfall (2012) and S01E02", "A (2001), B (2002) or C (2003)".
+fn joined(names: &[String], and: &str) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} {and} {last}", rest.join(", ")),
+    }
+}
+
 /// `GET …/keep`: the screen that keeps a failing file, or with no `file` every failing file of
 /// the copy, whatever its languages (rules 33 and 34). It says what keeping does: DMM no longer
 /// judges the file by its languages, and no upgrade replaces it; the library plays it for its film
 /// or episodes when another copy is played now and the keep would take the slot; and it still goes
 /// with its title, unless it is a set DMM could not split, which never goes. A file that does not
-/// fail, or one kept already, gets its sentence and no button.
+/// fail, or is gone, gets its sentence and no button, and one kept already says "Kept." as a plain
+/// notice.
 async fn keep_screen(ctx: &Ctx, copy: &Held, form: &Form) -> Response<Body> {
-    let Ok(asked) = keep_asked(copy, form) else {
-        return not_found(Some(&ctx.user));
+    let names = names_of(&ctx.app.store, copy).await;
+    let asked = match keep_asked(copy, form) {
+        Ok(asked) => asked,
+        Err(NotAsked::Malformed) => return not_found(Some(&ctx.user)),
+        Err(NotAsked::Gone) => {
+            let steps = keep_steps(ctx, copy, None, "Keep this file anyway", &names);
+            return steps.stopped(StatusCode::CONFLICT, NO_LONGER_FAILS_UNSENT);
+        }
     };
     let (languages, marks) = match keep_state(ctx, copy).await {
         Ok(state) => state,
         Err(screen) => return *screen,
     };
-    let names = names_of(&ctx.app.store, copy).await;
     let heading = match asked {
         Some(_) => "Keep this file anyway",
         None => "Keep this copy anyway",
@@ -2431,12 +2546,10 @@ async fn keep_screen(ctx: &Ctx, copy: &Held, form: &Form) -> Response<Body> {
                 .iter()
                 .any(|f| languages.kept(&copy.hash, f)),
         };
-        let sentence = if kept {
-            "Kept."
-        } else {
-            NO_LONGER_FAILS_UNSENT
-        };
-        return steps.stopped(StatusCode::CONFLICT, sentence);
+        if kept {
+            return steps.done_already(KEPT);
+        }
+        return steps.stopped(StatusCode::CONFLICT, NO_LONGER_FAILS_UNSENT);
     }
     let paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
     let mut said = Vec::new();
@@ -2446,7 +2559,7 @@ async fn keep_screen(ctx: &Ctx, copy: &Held, form: &Form) -> Response<Body> {
         .any(|title| languages.replaces(title));
     said.push(if replaced { KEEP_SAID } else { KEEP_SAID_SHORT }.to_string());
     // The film or episodes the keep takes from another copy, as the library plays them now.
-    let taken = crate::languages::slots_to_take(&ctx.app.store, &copy.hash, &copy.record, &paths)
+    let taken = crate::languages::slots_to_take(&ctx.app, &copy.hash, &copy.record, &paths)
         .await
         .unwrap_or_else(|e| {
             warn!(
@@ -2463,8 +2576,8 @@ async fn keep_screen(ctx: &Ctx, copy: &Held, form: &Form) -> Response<Body> {
                 .is_some_and(|now| !now.hash.eq_ignore_ascii_case(&copy.hash))
         })
         .collect();
+    let name = |title: TitleRef| names.of(title, &|_| None);
     if !from_another.is_empty() {
-        let name = |title: TitleRef| names.of(title, &|_| None);
         let mut films = Vec::new();
         let mut episodes = Vec::new();
         for t in &from_another {
@@ -2476,7 +2589,10 @@ async fn keep_screen(ctx: &Ctx, copy: &Held, form: &Form) -> Response<Body> {
                         .find(|f| f.path == t.path)
                         .and_then(|f| f.placement.title());
                     if let Some(film) = film {
-                        films.push(name(film));
+                        let named = name(film);
+                        if !films.contains(&named) {
+                            films.push(named);
+                        }
                     }
                 }
             }
@@ -2487,30 +2603,32 @@ async fn keep_screen(ctx: &Ctx, copy: &Held, form: &Form) -> Response<Body> {
         }
         said.push(format!(
             "The library plays it for {}, in place of the copy it plays now.",
-            films.join(" and ")
+            joined(&films, "and")
         ));
     }
-    let corrections = ctx
-        .app
-        .store
-        .corrections_of(copy.hash.clone())
-        .await
-        .unwrap_or_default();
-    if !crate::keeping::is_unsplit_set(&copy.record, &corrections) {
-        let name = |title: TitleRef| names.of(title, &|_| None);
-        let mut titles: Vec<String> = Vec::new();
-        for title in files.iter().filter_map(|f| f.placement.title()) {
-            let named = name(title);
-            if !titles.contains(&named) {
-                titles.push(named);
+    // A set DMM could not split never goes; without its corrections that cannot be told, so the
+    // sentence is left out rather than said of one that never goes.
+    match ctx.app.store.corrections_of(copy.hash.clone()).await {
+        Ok(corrections) if !crate::keeping::is_unsplit_set(&copy.record, &corrections) => {
+            let mut titles: Vec<String> = Vec::new();
+            for title in files.iter().filter_map(|f| f.placement.title()) {
+                let named = name(title);
+                if !titles.contains(&named) {
+                    titles.push(named);
+                }
+            }
+            if !titles.is_empty() {
+                said.push(format!(
+                    "It still goes when nobody lists {}.",
+                    joined(&titles, "or")
+                ));
             }
         }
-        if !titles.is_empty() {
-            said.push(format!(
-                "It still goes when nobody lists {}.",
-                titles.join(" or ")
-            ));
-        }
+        Ok(_) => {}
+        Err(e) => warn!(
+            "A copy's keep screen could not read the corrections of {}: {e}",
+            short_hash(&copy.hash)
+        ),
     }
     let confirm = keep_confirm(&steps, "keep", "Keep it", KEEPING);
     steps.confirms(StatusCode::OK, None, &said, &confirm)
@@ -2519,10 +2637,16 @@ async fn keep_screen(ctx: &Ctx, copy: &Held, form: &Form) -> Response<Body> {
 /// `POST …/keep` (rules 33, 34 and 36): keep the file, or every failing file of the copy, under the
 /// admin's name and now, give each the slots of its film or episodes, and lead back to the copy,
 /// which says "Kept.". Sent again for a file kept already, it leads back with nothing changed. A
-/// file that no longer fails, or is gone, changes nothing, and the copy's page says so.
+/// file that no longer fails, one that is gone or is no longer the file the screen named, and a
+/// copy the debrid service no longer lists (ruling AI) change nothing, and the copy's page says so.
+/// It holds the run gate for reading, as the runs that write the store do, so a move to another
+/// account does not rename the kept files while the keep is written.
 async fn keep_files(ctx: &Ctx, copy: &Held, form: &Form) -> Response<Body> {
-    let Ok(asked) = keep_asked(copy, form) else {
-        return not_found(Some(&ctx.user));
+    let _run = ctx.app.run_gate.run().await;
+    let asked = match keep_sent(copy, form) {
+        Ok(asked) => asked,
+        Err(NotAsked::Malformed) => return not_found(Some(&ctx.user)),
+        Err(NotAsked::Gone) => return nothing_changed(ctx, copy, NO_LONGER_FAILS).await,
     };
     let (languages, marks) = match keep_state(ctx, copy).await {
         Ok(state) => state,
@@ -2547,43 +2671,47 @@ async fn keep_files(ctx: &Ctx, copy: &Held, form: &Form) -> Response<Body> {
         if kept {
             return redirect(&back);
         }
-        let notice = Notice::plain(NO_LONGER_FAILS);
-        let Ok(plain) = Form::parse(b"") else {
-            return not_found(Some(&ctx.user));
-        };
-        return copy_page_with(ctx, copy, &plain, Some((StatusCode::CONFLICT, notice))).await;
+        return nothing_changed(ctx, copy, NO_LONGER_FAILS).await;
     }
-    if let Err(e) = crate::languages::keep(&ctx.app, &copy.hash, &paths, &ctx.user, ctx.now).await {
-        warn!(
-            "The keep of {} could not be saved: {e}",
-            short_hash(&copy.hash)
-        );
-        return message(
-            StatusCode::SERVICE_UNAVAILABLE,
-            Some(&ctx.user),
-            "Not kept",
-            html! {
-                "The decision could not be saved, so nothing was changed. Try again. "
-                a href=(copy_path(&copy.hash)) { "Back to the copy." }
-            },
-        );
+    match crate::languages::keep(&ctx.app, &copy.hash, &paths, &ctx.user, ctx.now).await {
+        Ok(true) => redirect(&back),
+        Ok(false) => nothing_changed(ctx, copy, NO_LONGER_FAILS).await,
+        Err(e) => {
+            warn!(
+                "The keep of {} could not be saved: {e}",
+                short_hash(&copy.hash)
+            );
+            message(
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some(&ctx.user),
+                "Not kept",
+                html! {
+                    "The decision could not be saved, so nothing was changed. Try again. "
+                    a href=(copy_path(&copy.hash)) { "Back to the copy." }
+                },
+            )
+        }
     }
-    redirect(&back)
 }
 
 /// `GET …/unkeep`: the screen that ends the decision to keep the file, or with no `file` every
 /// decision to keep a file of the copy (rule 37). The file is judged again by what was read of it,
 /// and replaced when DMM finds a better release, where the upgrade pass would replace it. A file
-/// nobody keeps gets "No longer kept." and no button.
+/// nobody keeps says "No longer kept." as a plain notice, and a file that is gone says so.
 async fn unkeep_screen(ctx: &Ctx, copy: &Held, form: &Form) -> Response<Body> {
-    let Ok(asked) = keep_asked(copy, form) else {
-        return not_found(Some(&ctx.user));
+    let names = names_of(&ctx.app.store, copy).await;
+    let asked = match keep_asked(copy, form) {
+        Ok(asked) => asked,
+        Err(NotAsked::Malformed) => return not_found(Some(&ctx.user)),
+        Err(NotAsked::Gone) => {
+            let steps = keep_steps(ctx, copy, None, "Stop keeping it", &names);
+            return steps.stopped(StatusCode::CONFLICT, FILES_CHANGED_UNSENT);
+        }
     };
-    let (languages, _) = match keep_state(ctx, copy).await {
-        Ok(state) => state,
+    let languages = match keep_languages(ctx, copy).await {
+        Ok(languages) => languages,
         Err(screen) => return *screen,
     };
-    let names = names_of(&ctx.app.store, copy).await;
     let steps = keep_steps(ctx, copy, asked, "Stop keeping it", &names);
     let files: Vec<&FileRecord> = copy
         .record
@@ -2593,7 +2721,7 @@ async fn unkeep_screen(ctx: &Ctx, copy: &Held, form: &Form) -> Response<Body> {
         .filter(|f| asked.is_none_or(|(_, file)| file.path == f.path))
         .collect();
     if files.is_empty() && (asked.is_some() || languages.keeps.is_empty()) {
-        return steps.stopped(StatusCode::CONFLICT, "No longer kept.");
+        return steps.done_already(NO_LONGER_KEPT);
     }
     // Judged again, a file that fails is replaced only where the upgrade pass would replace it.
     let replaced = files.iter().any(|f| {
@@ -2610,10 +2738,15 @@ async fn unkeep_screen(ctx: &Ctx, copy: &Held, form: &Form) -> Response<Body> {
 
 /// `POST …/unkeep` (rule 37): delete the decision to keep the file, or every decision to keep a
 /// file of the copy, and lead back to the copy, which says "No longer kept.". Nothing is read
-/// again: the file is judged by what was read of it. Sent again, it changes nothing.
+/// again: the file is judged by what was read of it. Sent again, it changes nothing. A file that is
+/// no longer the one the screen named changes nothing, and the copy's page says so. It holds the
+/// run gate for reading, as [`keep_files`] does.
 async fn unkeep_files(ctx: &Ctx, copy: &Held, form: &Form) -> Response<Body> {
-    let Ok(asked) = keep_asked(copy, form) else {
-        return not_found(Some(&ctx.user));
+    let _run = ctx.app.run_gate.run().await;
+    let asked = match keep_sent(copy, form) {
+        Ok(asked) => asked,
+        Err(NotAsked::Malformed) => return not_found(Some(&ctx.user)),
+        Err(NotAsked::Gone) => return nothing_changed(ctx, copy, FILES_CHANGED).await,
     };
     let path = asked.map(|(_, file)| file.path.clone());
     if let Err(e) = ctx.app.store.stop_keeping(copy.hash.clone(), path).await {
@@ -3682,6 +3815,10 @@ mod tests {
             files.push(beside(MAKING_OF, GB, MediaKind::Series, 1396));
             let titles = vec![in_english(show(1396, "Breaking Bad", "2008"))];
             hold(store, PACK, added_directly(titles, files), None).await;
+            // The debrid service lists it, as the last scan stored it.
+            let mut paths: Vec<String> = (1..=4).map(pack_file).collect();
+            paths.push(MAKING_OF.to_string());
+            list(store, PACK, &paths).await;
             let read: [(String, &[&str], &[&str]); 4] = [
                 (pack_file(1), &["eng"], &["eng"]),
                 (pack_file(2), &["rus"], &["eng"]),
@@ -4427,9 +4564,6 @@ mod tests {
         async fn other_plays_s01e02(store: &Store) {
             use crate::languages::fixtures::{in_english, mkv};
             pack_held(store).await;
-            let mut paths: Vec<String> = (1..=4).map(pack_file).collect();
-            paths.push(MAKING_OF.to_string());
-            list(store, PACK, &paths).await;
             let title = in_english(show(1396, "Breaking Bad", "2008"));
             let other = added_directly(
                 vec![title],
@@ -4468,11 +4602,64 @@ mod tests {
 
         /// The links of a copy's page that keep a file or stop keeping one, as `(href, words)`.
         fn keep_links(body: &str) -> Vec<(String, String)> {
-            let link =
-                regex::Regex::new(r#"<a href="([^"]*/(?:un)?keep[^"]*)">([^<]*)</a>"#).unwrap();
-            link.captures_iter(main_of(body))
-                .map(|c| (c[1].replace("&amp;", "&"), c[2].to_string()))
+            keep_links_named(body)
+                .into_iter()
+                .map(|(href, words, _)| (href, words))
                 .collect()
+        }
+
+        /// [`keep_links`], each with the name a screen reader gives it, its words when it has no
+        /// `aria-label`.
+        fn keep_links_named(body: &str) -> Vec<(String, String, String)> {
+            let link = regex::Regex::new(
+                r#"<a href="([^"]*/(?:un)?keep[^"]*)"(?: aria-label="([^"]*)")?>([^<]*)</a>"#,
+            )
+            .unwrap();
+            link.captures_iter(main_of(body))
+                .map(|c| {
+                    let words = c[3].to_string();
+                    let name = c.get(2).map_or(words.clone(), |m| m.as_str().to_string());
+                    (c[1].replace("&amp;", "&"), words, name)
+                })
+                .collect()
+        }
+
+        /// The form a keep's or its end's screen sends for the file at `index` of the pack, the
+        /// file of `episode`.
+        fn sent(index: usize, episode: u32) -> String {
+            format!("file={index}&path={}", pack_file(episode))
+        }
+
+        /// A prober that counts the files it is asked to read and reads none.
+        struct CountingProber(Arc<AtomicUsize>);
+
+        #[async_trait::async_trait]
+        impl crate::acquire::Prober for CountingProber {
+            async fn probe(&self, _: &str) -> Result<Vec<Track>, crate::probe::ProbeError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            }
+        }
+
+        /// Give the rig's engine a debrid service that gives an address for every file and a
+        /// prober that counts into `probes`, so a test can tell that nothing was read.
+        fn counting_probes(r: &mut Rig, probes: Arc<AtomicUsize>) {
+            let app = &mut r.app;
+            let provider = crate::provider::MockProvider {
+                resolved_url: Some("http://cdn.invalid/file".into()),
+                ..Default::default()
+            };
+            app.engine = Arc::new(crate::acquire::AcquisitionEngine::new(
+                Arc::new(provider),
+                app.scraper.clone(),
+                Arc::new(crate::acquire::TmdbTitleValidator {
+                    tmdb: app.tmdb_client.clone(),
+                }),
+                Arc::new(CountingProber(probes)),
+                r.store.clone(),
+                app.config.clone(),
+            ));
+            r.ui = UiService::new(r.app.clone()).with_tmdb_wait(Duration::from_secs(5));
         }
 
         fn now() -> u64 {
@@ -4503,7 +4690,7 @@ mod tests {
                 .post_as(
                     &r.admin_token,
                     &format!("/ui/copy/{PACK_ID}/keep"),
-                    "file=1",
+                    &sent(1, 2),
                 )
                 .await;
             let after = now();
@@ -4545,7 +4732,7 @@ mod tests {
                 .post_as(
                     &r.admin_token,
                     &format!("/ui/copy/{PACK_ID}/keep"),
-                    "file=1",
+                    &sent(1, 2),
                 )
                 .await;
             assert_eq!(location(&resp), back);
@@ -4610,6 +4797,13 @@ mod tests {
             let body = copy_page_of(&r, PACK_ID).await;
             let offered: Vec<String> = keep_links(&body).into_iter().map(|(h, _)| h).collect();
             let keep = |file: usize| format!("/ui/copy/{PACK_ID}/keep?file={file}");
+            let paths = [
+                pack_file(1),
+                String::new(),
+                String::new(),
+                pack_file(4),
+                MAKING_OF.into(),
+            ];
             for file in [0, 3, 4] {
                 assert!(!offered.contains(&keep(file)), "{file}: {offered:?}");
                 let (_, screen) = r.page(&keep(file)).await;
@@ -4622,7 +4816,7 @@ mod tests {
                     .post_as(
                         &r.admin_token,
                         &format!("/ui/copy/{PACK_ID}/keep"),
-                        &format!("file={file}"),
+                        &format!("file={file}&path={}", paths[file]),
                     )
                     .await;
                 assert_eq!(resp.status(), StatusCode::CONFLICT, "{file}");
@@ -4649,7 +4843,9 @@ mod tests {
             assert!(pack_keeps(&r).await.is_empty());
         }
 
-        /// Rule 33: a member is refused both screens and both posts, as every address of the copy.
+        /// Rule 33: a member is refused both screens and both posts, as every address of the copy,
+        /// in words that say what was refused, and who is signed out is sent to sign in, or
+        /// answered 401 for a post. Nothing is written.
         #[tokio::test]
         async fn a_member_is_given_neither_screen() {
             let r = rig().await;
@@ -4664,11 +4860,21 @@ mod tests {
                     let (status, body) = r.get_as(&r.member_token, &path).await;
                     assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
                     assert!(body.contains("Admins only"), "{body}");
+                    assert!(
+                        body.contains(
+                            "Only an admin can keep a file whatever its languages, or stop keeping it."
+                        ),
+                        "{body}"
+                    );
+                    let resp = r.ui.handle(get(&path)).await;
+                    assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{path}");
                 }
                 for form in ["", "file=1", "file=2"] {
                     let path = format!("/ui/copy/{PACK_ID}/{step}");
                     let resp = r.post_as(&r.member_token, &path, form).await;
                     assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{path} {form}");
+                    let resp = r.ui.handle(post(&path, form)).await;
+                    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{path} {form}");
                 }
             }
             assert_eq!(pack_keeps(&r).await, keeps);
@@ -4701,6 +4907,13 @@ mod tests {
                 );
                 assert!(
                     body.contains(&format!(
+                        r#"<input type="hidden" name="path" value="{}">"#,
+                        pack_file(2)
+                    )),
+                    "{body}"
+                );
+                assert!(
+                    body.contains(&format!(
                         r#"<a href="/ui/copy/{PACK_ID}">Back to the copy</a>"#
                     )),
                     "{body}"
@@ -4726,11 +4939,22 @@ mod tests {
                 .put_selection(slot.clone(), entry(OTHER, OTHER_E02))
                 .await
                 .unwrap();
+            // A copy the debrid service no longer lists is kept by nothing (ruling AI).
             r.store
                 .remove_infos(vec![format!("id-{PACK}")])
                 .await
                 .unwrap();
-            assert!(!screen(&r.page(&path).await.1), "not listed");
+            let (status, body) = r.page(&path).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert!(readable(&body).contains(NO_LONGER_FAILS_UNSENT), "{body}");
+            assert!(filled_buttons(&body).is_empty(), "{body}");
+            let body = copy_page_of(&r, PACK_ID).await;
+            assert!(
+                !keep_links(&body)
+                    .iter()
+                    .any(|(href, _)| href.contains("/keep")),
+                "{body}"
+            );
         }
 
         /// Rule 37: "Stop keeping it" ends the decision, and the file is judged again from what was
@@ -4738,13 +4962,15 @@ mod tests {
         /// sound again. Sent again, it changes nothing.
         #[tokio::test]
         async fn stopping_judges_it_by_its_stored_languages_with_no_new_read() {
-            let r = rig().await;
+            let mut r = rig().await;
+            let probes = Arc::new(AtomicUsize::new(0));
+            counting_probes(&mut r, probes.clone());
             set_languages(&r, true);
             other_plays_s01e02(&r.store).await;
             r.post_as(
                 &r.admin_token,
                 &format!("/ui/copy/{PACK_ID}/keep"),
-                "file=1",
+                &sent(1, 2),
             )
             .await;
             assert_eq!(pack_keeps(&r).await.len(), 1);
@@ -4765,12 +4991,13 @@ mod tests {
             assert_wording(&screen);
 
             for _ in 1..=2 {
-                let resp = r.post_as(&r.admin_token, &unkeep, "file=1").await;
+                let resp = r.post_as(&r.admin_token, &unkeep, &sent(1, 2)).await;
                 assert_eq!(resp.status(), StatusCode::SEE_OTHER);
                 let back = location(&resp).to_string();
                 assert_eq!(back, format!("/ui/copy/{PACK_ID}?did=unkept&file=1"));
                 assert!(pack_keeps(&r).await.is_empty());
                 assert_eq!(r.store.all_readings().await[PACK], read);
+                assert_eq!(probes.load(Ordering::SeqCst), 0, "nothing was read");
                 let (_, body) = r.page(&back).await;
                 assert!(
                     body.contains(r#"<p class="notice good" role="status">No longer kept.</p>"#),
@@ -4785,6 +5012,16 @@ mod tests {
                     "Keep this file anyway".into()
                 )));
             }
+            // The count is of every read: one made now is counted.
+            let file = crate::provider::FileLocator {
+                hash: PACK.into(),
+                torrent_id: format!("id-{PACK}"),
+                file_id: 4,
+                file_path: pack_file(4),
+                link: None,
+            };
+            r.app.engine.read_tracks(&file, GB).await;
+            assert_eq!(probes.load(Ordering::SeqCst), 1);
         }
 
         /// Rule 37: marking a file as bad ends the decision to keep that file, and marking the
@@ -4819,7 +5056,7 @@ mod tests {
             r.post_as(
                 &r.admin_token,
                 &format!("/ui/copy/{PACK_ID}/keep"),
-                "file=1",
+                &sent(1, 2),
             )
             .await;
             let keeps = pack_keeps(&r).await;
@@ -4838,10 +5075,303 @@ mod tests {
             assert!(block.contains(&said), "{block}");
         }
 
-        /// Ruling E: a decision to keep a file that cannot be read says so and still offers its
-        /// end; a file kept that would pass now says only who keeps it.
+        /// Finding 6 of the review: a form whose path is not the file at its index, or that names
+        /// an index and no path, changes nothing and says so on the copy's page; a link to a file
+        /// no longer there leads to a screen that says so, with no button.
         #[tokio::test]
-        async fn a_kept_file_that_cannot_be_read_or_now_passes_says_who_keeps_it() {
+        async fn a_form_for_a_file_no_longer_at_its_index_changes_nothing() {
+            let r = rig().await;
+            set_languages(&r, true);
+            pack_held(&r.store).await;
+            let keep = format!("/ui/copy/{PACK_ID}/keep");
+            for form in [
+                sent(1, 3),
+                "file=1".to_string(),
+                format!("file=9&path={}", pack_file(2)),
+            ] {
+                let resp = r.post_as(&r.admin_token, &keep, &form).await;
+                assert_eq!(resp.status(), StatusCode::CONFLICT, "{form}");
+                let body = body_text(resp).await;
+                assert!(body.contains("<h2>Files</h2>"), "{body}");
+                assert!(readable(&body).contains(NO_LONGER_FAILS), "{form}: {body}");
+                assert!(pack_keeps(&r).await.is_empty(), "{form}");
+            }
+            let (status, screen) = r.page(&format!("{keep}?file=9")).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert!(
+                readable(&screen).contains(NO_LONGER_FAILS_UNSENT),
+                "{screen}"
+            );
+            assert!(filled_buttons(&screen).is_empty(), "{screen}");
+
+            let row = (pack_file(2), crate::languages::fixtures::keep(&[]));
+            r.store.keep_files(PACK.into(), vec![row]).await.unwrap();
+            let kept = pack_keeps(&r).await;
+            let unkeep = format!("/ui/copy/{PACK_ID}/unkeep");
+            for form in [
+                sent(1, 3),
+                "file=1".to_string(),
+                format!("file=9&path={}", pack_file(2)),
+            ] {
+                let resp = r.post_as(&r.admin_token, &unkeep, &form).await;
+                assert_eq!(resp.status(), StatusCode::CONFLICT, "{form}");
+                let body = body_text(resp).await;
+                assert!(
+                    readable(&body).contains("Nothing was changed: the copy's files have changed."),
+                    "{form}: {body}"
+                );
+                assert_eq!(pack_keeps(&r).await, kept, "{form}");
+            }
+            let (status, screen) = r.page(&format!("{unkeep}?file=9")).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert!(
+                readable(&screen).contains("The copy's files have changed."),
+                "{screen}"
+            );
+            assert!(filled_buttons(&screen).is_empty(), "{screen}");
+        }
+
+        /// Ruling AI: a keep sent for a copy the debrid service no longer lists changes nothing
+        /// and says so on the copy's page.
+        #[tokio::test]
+        async fn a_keep_of_a_copy_no_longer_listed_changes_nothing() {
+            let r = rig().await;
+            set_languages(&r, true);
+            pack_held(&r.store).await;
+            r.store
+                .remove_infos(vec![format!("id-{PACK}")])
+                .await
+                .unwrap();
+            let keep = format!("/ui/copy/{PACK_ID}/keep");
+            for form in [sent(1, 2), String::new()] {
+                let resp = r.post_as(&r.admin_token, &keep, &form).await;
+                assert_eq!(resp.status(), StatusCode::CONFLICT, "{form}");
+                let body = body_text(resp).await;
+                assert!(readable(&body).contains(NO_LONGER_FAILS), "{form}: {body}");
+                assert!(pack_keeps(&r).await.is_empty(), "{form}");
+            }
+        }
+
+        /// Finding 7 of the review: while the copy's marks or the decisions to keep its files
+        /// cannot be read, the screens and the keep answer 503 and say what could not be read, and
+        /// nothing is written.
+        #[tokio::test]
+        async fn marks_or_keeps_that_cannot_be_read_answer_503() {
+            let cases = [
+                (
+                    "turned_away",
+                    "Whether this copy is marked as bad could not be read.",
+                ),
+                ("kept_files", LANGUAGES_UNREAD),
+            ];
+            for (table, said) in cases {
+                let r = rig().await;
+                set_languages(&r, true);
+                pack_held(&r.store).await;
+                r.store.make_json_table_unreadable(table);
+                let keep = format!("/ui/copy/{PACK_ID}/keep");
+                for path in [format!("{keep}?file=1"), keep.clone()] {
+                    let (status, body) = r.page(&path).await;
+                    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{table} {path}");
+                    assert!(readable(&body).contains(said), "{table}: {body}");
+                    assert!(filled_buttons(&body).is_empty(), "{body}");
+                }
+                let resp = r.post_as(&r.admin_token, &keep, &sent(1, 2)).await;
+                assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{table}");
+                assert!(readable(&body_text(resp).await).contains(said), "{table}");
+                r.store.make_json_table_readable(table);
+                assert!(pack_keeps(&r).await.is_empty(), "{table}");
+            }
+        }
+
+        /// Finding 1 of the review: a mark that cannot be written ends no keep.
+        #[tokio::test]
+        async fn a_mark_that_cannot_be_written_ends_no_keep() {
+            let r = rig().await;
+            set_languages(&r, true);
+            pack_held(&r.store).await;
+            let keep = crate::languages::fixtures::keep(&[]);
+            let rows = vec![(pack_file(2), keep.clone()), (pack_file(3), keep)];
+            r.store.keep_files(PACK.into(), rows).await.unwrap();
+            let kept = pack_keeps(&r).await;
+            r.store.make_json_table_unreadable("turned_away");
+            let bad = format!("/ui/copy/{PACK_ID}/bad");
+            for form in ["file=2&reason=wrong-language", "reason=poor-sound"] {
+                let resp = r.post_as(&r.admin_token, &bad, form).await;
+                assert_ne!(resp.status(), StatusCode::SEE_OTHER, "{form}");
+                assert_eq!(pack_keeps(&r).await, kept, "{form}");
+            }
+        }
+
+        /// Ruling AD: where DMM would not replace the file anyway, here with the upgrade engine
+        /// off, the screens say only what the keep, or its end, does to the language check.
+        #[tokio::test]
+        async fn the_screens_promise_no_upgrade_where_none_would_replace_it() {
+            let r = rig().await;
+            set_languages(&r, false);
+            pack_held(&r.store).await;
+            let (_, screen) = r.page(&format!("/ui/copy/{PACK_ID}/keep?file=1")).await;
+            let text = readable(&screen);
+            assert!(
+                text.contains("DMM no longer judges it by its languages."),
+                "{text}"
+            );
+            assert!(!text.contains(KEEP_SAID), "{text}");
+            let row = (pack_file(2), crate::languages::fixtures::keep(&[]));
+            r.store.keep_files(PACK.into(), vec![row]).await.unwrap();
+            let (_, screen) = r.page(&format!("/ui/copy/{PACK_ID}/unkeep?file=1")).await;
+            let text = readable(&screen);
+            assert!(
+                text.contains("DMM judges it by its languages again."),
+                "{text}"
+            );
+            assert!(!text.contains(STOP_SAID), "{text}");
+        }
+
+        /// Rule 34: the keep screen of a set DMM could not split does not say it goes with its
+        /// title, because it never goes.
+        #[tokio::test]
+        async fn a_set_dmm_could_not_split_does_not_say_it_goes() {
+            use crate::languages::fixtures::{in_english, mkv};
+            use crate::torrents::fixtures::unplaced;
+            const SET: &str = "dddddddddddddddd0123456789abcdef01234567";
+            const FILM: &str = "Heat.Set/Heat.1995.mkv";
+            let r = rig().await;
+            set_languages(&r, true);
+            let record = added_directly(
+                vec![in_english(film(949, "Heat", "1995"))],
+                vec![
+                    film_file(FILM, 9 * GB, 949),
+                    unplaced("Heat.Set/Untitled.mkv", 9 * GB),
+                ],
+            );
+            assert!(crate::keeping::is_unsplit_set(&record, &[]));
+            hold(&r.store, SET, record, None).await;
+            list(
+                &r.store,
+                SET,
+                &[FILM.into(), "Heat.Set/Untitled.mkv".into()],
+            )
+            .await;
+            r.store
+                .put_reading(SET.into(), FILM.into(), GB, mkv(&["rus"], &["eng"]), 1)
+                .await
+                .unwrap();
+            let (status, screen) = r.page("/ui/copy/dddddddddddddddd/keep?file=0").await;
+            assert_eq!(status, StatusCode::OK, "{screen}");
+            assert_eq!(filled_buttons(&screen), ["Keep it"]);
+            assert!(!readable(&screen).contains("It still goes"), "{screen}");
+        }
+
+        /// The joins of the keep screen's sentences: one name alone, two with "and" or "or", and
+        /// more with commas before the last.
+        #[test]
+        fn names_are_joined_as_a_sentence_lists_them() {
+            let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            assert_eq!(joined(&names(&[]), "and"), "");
+            assert_eq!(joined(&names(&["Heat (1995)"]), "and"), "Heat (1995)");
+            assert_eq!(
+                joined(&names(&["Heat (1995)", "S01E02"]), "and"),
+                "Heat (1995) and S01E02"
+            );
+            assert_eq!(
+                joined(&names(&["A (2001)", "B (2002)", "C (2003)"]), "or"),
+                "A (2001), B (2002) or C (2003)"
+            );
+        }
+
+        /// The notice a keep, or its end, leads back to is drawn only while the store agrees with
+        /// it, and a screen for a file kept already, or nobody keeps, says so as a plain notice,
+        /// with no button.
+        #[tokio::test]
+        async fn the_notices_follow_the_store() {
+            let r = rig().await;
+            set_languages(&r, true);
+            pack_held(&r.store).await;
+            let kept_page = format!("/ui/copy/{PACK_ID}?did=kept&file=1");
+            let unkept_page = format!("/ui/copy/{PACK_ID}?did=unkept&file=1");
+            assert!(!r.page(&kept_page).await.1.contains(">Kept.</p>"));
+            let (status, screen) = r.page(&format!("/ui/copy/{PACK_ID}/unkeep?file=1")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(
+                screen.contains(r#"<p class="notice" role="status">No longer kept.</p>"#),
+                "{screen}"
+            );
+            assert!(filled_buttons(&screen).is_empty(), "{screen}");
+
+            let row = (pack_file(2), crate::languages::fixtures::keep(&[]));
+            r.store.keep_files(PACK.into(), vec![row]).await.unwrap();
+            assert!(!r
+                .page(&unkept_page)
+                .await
+                .1
+                .contains(">No longer kept.</p>"));
+            let (status, screen) = r.page(&format!("/ui/copy/{PACK_ID}/keep?file=1")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(
+                screen.contains(r#"<p class="notice" role="status">Kept.</p>"#),
+                "{screen}"
+            );
+            assert!(!screen.contains(r#"class="problem""#), "{screen}");
+            assert!(filled_buttons(&screen).is_empty(), "{screen}");
+        }
+
+        /// Finding 16 of the review: a keep and its end wait while a move to another account holds
+        /// the run gate, and go through once it lets go.
+        #[tokio::test]
+        async fn a_keep_waits_for_a_move_to_another_account() {
+            let r = rig().await;
+            set_languages(&r, true);
+            pack_held(&r.store).await;
+            let keep = format!("/ui/copy/{PACK_ID}/keep");
+            let unkeep = format!("/ui/copy/{PACK_ID}/unkeep");
+            let wait = Duration::from_millis(300);
+            for (path, kept) in [(&keep, true), (&unkeep, false)] {
+                let switch = r.app.run_gate.switch(Duration::from_secs(5)).await.unwrap();
+                let form = sent(1, 2);
+                let held = tokio::time::timeout(wait, r.post_as(&r.admin_token, path, &form));
+                assert!(held.await.is_err(), "{path} waits for the gate");
+                assert_eq!(pack_keeps(&r).await.is_empty(), kept, "{path}");
+                drop(switch);
+                let resp = r.post_as(&r.admin_token, path, &sent(1, 2)).await;
+                assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{path}");
+                assert_eq!(pack_keeps(&r).await.is_empty(), !kept, "{path}");
+            }
+        }
+
+        /// Finding 17 of the review: each link under a file is named by its episodes, or by its
+        /// name, so a screen reader tells one from another.
+        #[tokio::test]
+        async fn each_link_under_a_file_has_a_name_of_its_own() {
+            let r = rig().await;
+            set_languages(&r, true);
+            pack_held(&r.store).await;
+            let row = (pack_file(3), crate::languages::fixtures::keep(&[]));
+            r.store.keep_files(PACK.into(), vec![row]).await.unwrap();
+            let body = copy_page_of(&r, PACK_ID).await;
+            let names: Vec<String> = keep_links_named(&body)
+                .into_iter()
+                .map(|(_, _, n)| n)
+                .collect();
+            assert!(
+                names.contains(&"Keep this file anyway: S01E02".to_string()),
+                "{names:?}"
+            );
+            assert!(
+                names.contains(&"Stop keeping it: S01E03".to_string()),
+                "{names:?}"
+            );
+            for e in 1..=4 {
+                let name = format!(r#"aria-label="Mark this episode as bad: S01E0{e}""#);
+                assert!(body.contains(&name), "{e}: {body}");
+            }
+        }
+
+        /// Ruling AG: a decision to keep a file that cannot be read holds nothing, and the page says
+        /// the file's languages could not be read and offers only the end of the decision, which
+        /// deletes it. A file kept that would pass now says only who keeps it.
+        #[tokio::test]
+        async fn a_kept_file_that_cannot_be_read_or_now_passes_says_so() {
             let r = rig().await;
             set_languages(&r, true);
             pack_held(&r.store).await;
@@ -4852,13 +5382,18 @@ mod tests {
             let body = copy_page_of(&r, PACK_ID).await;
             let block = file_block(&body, &pack_file(2));
             assert!(
-                block.contains("DMM keeps this file: who chose that could not be read."),
+                block.contains("The languages of this file could not be read."),
                 "{block}"
             );
-            assert!(keep_links(&body).contains(&(
+            assert!(!block.contains("Sound:"), "{block}");
+            assert!(!block.contains("Kept by"), "{block}");
+            assert!(!block.contains(WRONG_SOUND), "{block}");
+            let links = keep_links(&body);
+            assert!(links.contains(&(
                 format!("/ui/copy/{PACK_ID}/unkeep?file=1"),
                 "Stop keeping it".into()
             )));
+            assert!(!links.iter().any(|(href, _)| href.ends_with("/keep?file=1")));
             let block = file_block(&body, &pack_file(1));
             let said = format!("Kept by Ada on {}.", short_date(1));
             assert!(block.contains(&said), "{block}");
@@ -6443,7 +6978,9 @@ mod tests {
 
     /// The links of the page to the form that marks something as bad, as `(href, words)`.
     fn mark_links(body: &str) -> Vec<(String, String)> {
-        let link = regex::Regex::new(r#"<a href="([^"]*/bad[^"]*)">([^<]*)</a>"#).unwrap();
+        let link =
+            regex::Regex::new(r#"<a href="([^"]*/bad[^"]*)"(?: aria-label="[^"]*")?>([^<]*)</a>"#)
+                .unwrap();
         link.captures_iter(main_of(body))
             .map(|c| (c[1].replace("&amp;", "&"), c[2].to_string()))
             .collect()

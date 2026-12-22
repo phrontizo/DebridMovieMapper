@@ -231,6 +231,49 @@ fn file_key(hash: &str, path: &str) -> String {
     format!("{}|{path}", hash.to_ascii_lowercase())
 }
 
+/// Which of a release's decisions to keep a file a write ends (rule 37 of the unread-files design).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopKeeping {
+    /// Every file of the release.
+    Every,
+    /// The file at this path.
+    File(String),
+}
+
+/// An end of an admin's decision to keep the file `path` of the release `hash` for the slot `slot`
+/// alone, which a pick's swap writes with its slots ([`Store::swap_in_pick_slots`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeepEnd {
+    pub hash: String,
+    pub path: String,
+    pub slot: String,
+}
+
+/// Delete, in `txn`, the decisions to keep `which` files of the release `hash`, rows that do not
+/// decode included. Answers whether there was one.
+fn stop_keeping_in(
+    txn: &redb::WriteTransaction,
+    hash: &str,
+    which: &StopKeeping,
+) -> Result<bool, AppError> {
+    let mut table = txn.open_table(KEPT_FILES_TABLE).map_err(db_err)?;
+    let paths = match which {
+        StopKeeping::File(path) => vec![path.clone()],
+        StopKeeping::Every => rows_of_release(&table, hash)?
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect(),
+    };
+    let mut removed = false;
+    for path in &paths {
+        removed |= table
+            .remove(file_key(hash, path).as_str())
+            .map_err(db_err)?
+            .is_some();
+    }
+    Ok(removed)
+}
+
 /// Every row of `def`, a table keyed by [`file_key`], by hash, then path. A row that does not
 /// decode is `None`, and `means` says in its error line what that makes of the file. A read that
 /// fails as a whole fails the call.
@@ -7292,7 +7335,7 @@ impl Store {
         &self,
         rows: Vec<crate::turned_away::TurnedAwayRow>,
     ) -> Result<(), AppError> {
-        self.write_turned_away(rows, true).await
+        self.write_turned_away(rows, true, None).await
     }
 
     /// [`Store::turn_away`], except that a row of the same release and scope already there, read
@@ -7301,15 +7344,41 @@ impl Store {
         &self,
         rows: Vec<crate::turned_away::TurnedAwayRow>,
     ) -> Result<(), AppError> {
-        self.write_turned_away(rows, false).await
+        self.write_turned_away(rows, false, None).await
+    }
+
+    /// [`Store::turn_away`] for "Never fetch this", which ends every decision to keep a file of the
+    /// release `hash` in the same transaction (rule 37 of the unread-files design): nothing of it is
+    /// written unless all of it is.
+    pub async fn turn_away_and_stop_keeping(
+        &self,
+        rows: Vec<crate::turned_away::TurnedAwayRow>,
+        hash: String,
+    ) -> Result<(), AppError> {
+        self.write_turned_away(rows, true, Some((hash, StopKeeping::Every)))
+            .await
+    }
+
+    /// [`Store::turn_away_unless_there`] for a mark as bad, which ends the decisions to keep `which`
+    /// files of the release `hash` in the same transaction (rule 37 of the unread-files design), so
+    /// a mark that cannot be written ends no keep.
+    pub async fn mark_and_stop_keeping(
+        &self,
+        rows: Vec<crate::turned_away::TurnedAwayRow>,
+        hash: String,
+        which: StopKeeping,
+    ) -> Result<(), AppError> {
+        self.write_turned_away(rows, false, Some((hash, which)))
+            .await
     }
 
     /// Write `rows` in one transaction, each in place of a row of the same key when `replace`, or
-    /// only where there is none.
+    /// only where there is none, and end the decisions to keep a file that `unkeep` names in it.
     async fn write_turned_away(
         &self,
         rows: Vec<crate::turned_away::TurnedAwayRow>,
         replace: bool,
+        unkeep: Option<(String, StopKeeping)>,
     ) -> Result<(), AppError> {
         let rows = rows
             .into_iter()
@@ -7322,21 +7391,26 @@ impl Store {
             })
             .collect::<Result<Vec<_>, AppError>>()?;
         let db = self.db.clone();
-        let result = tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
-            let txn = db.begin_write()?;
+        let result = tokio::task::spawn_blocking(move || -> Result<(), AppError> {
+            let txn = db.begin_write().map_err(db_err)?;
+            if let Some((hash, which)) = &unkeep {
+                stop_keeping_in(&txn, hash, which)?;
+            }
             {
-                let mut table = txn.open_table(TURNED_AWAY_TABLE)?;
+                let mut table = txn.open_table(TURNED_AWAY_TABLE).map_err(db_err)?;
                 for (key, bytes) in &rows {
-                    if replace || table.get(key.as_str())?.is_none() {
-                        table.insert(key.as_str(), bytes.as_slice())?;
+                    if replace || table.get(key.as_str()).map_err(db_err)?.is_none() {
+                        table
+                            .insert(key.as_str(), bytes.as_slice())
+                            .map_err(db_err)?;
                     }
                 }
             }
-            txn.commit()?;
+            txn.commit().map_err(db_err)?;
             Ok(())
         })
         .await;
-        Self::flatten_join(result)
+        Self::flatten_join_app(result)
     }
 
     /// "Allow again" (rule 31): delete the row of the release `hash` for `scope`, and, for
@@ -7639,8 +7713,15 @@ impl Store {
     /// transaction: each slot of `writes` takes its `new` entry and its mark, only while every slot
     /// still holds the entry it is `expected` to (`None`: no entry). When any slot changed since the
     /// caller read it, nothing is written and the answer is `false`, so a repoint that does not land
-    /// leaves no mark behind. The marks' hashes are stored in lower case.
-    pub async fn swap_in_pick_slots(&self, writes: Vec<PickSlotWrite>) -> Result<bool, AppError> {
+    /// leaves no mark behind. The marks' hashes are stored in lower case. With the slots, each of
+    /// `ends` whose slot is written ends an admin's decision to keep a file for that slot (rule 37
+    /// of the unread-files design), so a pick that is not swapped in costs no keep. A file with no
+    /// decision, or one that does not decode and so holds nothing, is passed over.
+    pub async fn swap_in_pick_slots(
+        &self,
+        writes: Vec<PickSlotWrite>,
+        ends: Vec<KeepEnd>,
+    ) -> Result<bool, AppError> {
         let rows = writes
             .into_iter()
             .map(|w| {
@@ -7675,6 +7756,25 @@ impl Store {
                     for (slot, _, entry, mark) in &rows {
                         selection.insert(slot.as_str(), entry.as_slice())?;
                         marks.insert(slot.as_str(), mark.as_slice())?;
+                    }
+                    let mut kept = txn.open_table(KEPT_FILES_TABLE)?;
+                    let written = |slot: &str| rows.iter().any(|(s, ..)| s == slot);
+                    for end in ends.iter().filter(|end| written(&end.slot)) {
+                        let key = file_key(&end.hash, &end.path);
+                        let row = kept.get(key.as_str())?.map(|v| v.value().to_vec());
+                        let Some(mut keep) =
+                            row.and_then(|raw| serde_json::from_slice::<Keep>(&raw).ok())
+                        else {
+                            continue;
+                        };
+                        if keep.ended_for.contains(&end.slot) {
+                            continue;
+                        }
+                        keep.ended_for.push(end.slot.clone());
+                        let Ok(bytes) = serde_json::to_vec(&keep) else {
+                            continue;
+                        };
+                        kept.insert(key.as_str(), bytes.as_slice())?;
                     }
                 }
                 unchanged
@@ -7890,27 +7990,11 @@ impl Store {
     /// `path` of the release `hash`, or, with no path, every file of it, a row that does not decode
     /// included. Answers whether there was one.
     pub async fn stop_keeping(&self, hash: String, path: Option<String>) -> Result<bool, AppError> {
+        let which = path.map_or(StopKeeping::Every, StopKeeping::File);
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<bool, AppError> {
             let txn = db.begin_write().map_err(db_err)?;
-            let removed = {
-                let mut table = txn.open_table(KEPT_FILES_TABLE).map_err(db_err)?;
-                let paths = match path {
-                    Some(path) => vec![path],
-                    None => rows_of_release(&table, &hash)?
-                        .into_iter()
-                        .map(|(path, _)| path)
-                        .collect(),
-                };
-                let mut removed = false;
-                for path in &paths {
-                    removed |= table
-                        .remove(file_key(&hash, path).as_str())
-                        .map_err(db_err)?
-                        .is_some();
-                }
-                removed
-            };
+            let removed = stop_keeping_in(&txn, &hash, &which)?;
             txn.commit().map_err(db_err)?;
             Ok(removed)
         })
@@ -7945,13 +8029,14 @@ impl Store {
         Self::flatten_join_app(result)
     }
 
-    /// Every decision to keep a file. A row that does not decode is logged and given as `None`: its
-    /// file counts as kept. A read that fails as a whole fails the call, and nothing may then be
-    /// replaced or deleted for its languages (rule 36 of the unread-files design).
+    /// Every decision to keep a file. A row that does not decode is logged and given as `None`: it
+    /// holds nothing, and its file is judged by its languages (ruling AG of the unread-files plan).
+    /// A read that fails as a whole fails the call, and nothing may then be replaced or deleted for
+    /// its languages (rule 36 of the unread-files design).
     pub async fn try_all_keeps(&self) -> Result<Keeps, AppError> {
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || {
-            file_rows::<Keep>(&db, KEPT_FILES_TABLE, "its file counts as kept")
+            file_rows::<Keep>(&db, KEPT_FILES_TABLE, "it holds nothing")
         })
         .await;
         Self::flatten_join_app(result)
@@ -18332,8 +18417,10 @@ mod tests {
         );
     }
 
+    /// A row that does not decode is read as `None` (ruling AG of the unread-files plan: it holds
+    /// nothing).
     #[tokio::test]
-    async fn a_kept_row_that_does_not_decode_still_keeps_its_file() {
+    async fn a_kept_row_that_does_not_decode_is_read_as_none() {
         let st = Store::in_memory();
         st.keep_files("AAAA".into(), vec![("a|b.mkv".into(), keep(1))])
             .await
@@ -18465,6 +18552,32 @@ mod tests {
             );
             assert_eq!(keeps["aaaa"]["Show.S01/E01.mkv"], Some(keep(100)));
         }
+    }
+
+    /// A move renames a decision to keep a file whole: who keeps it, and the slots a pick ended it
+    /// for, go with it, so a move does not undo a pick.
+    #[tokio::test]
+    async fn a_move_keeps_the_slots_a_keep_ended_for() {
+        let st = Store::in_memory();
+        let ended = Keep {
+            by: "a2".into(),
+            by_name: "Ada".into(),
+            ended_for: vec!["s|7|1|5".into()],
+            ..keep(100)
+        };
+        st.keep_files(
+            "aaaa".into(),
+            vec![("Show/E05E06.mkv".into(), ended.clone())],
+        )
+        .await
+        .unwrap();
+        let listed = listed_as(&[("Show.S01/E05E06.mkv", 100)]);
+        st.name_languages_as_listed("aaaa".into(), listed)
+            .await
+            .unwrap();
+        let keeps = st.try_all_keeps().await.unwrap();
+        assert_eq!(paths(&keeps["aaaa"]), ["Show.S01/E05E06.mkv"]);
+        assert_eq!(keeps["aaaa"]["Show.S01/E05E06.mkv"], Some(ended));
     }
 
     /// The edges of the renaming: which row takes which listed file, and which row stays where two
@@ -18689,7 +18802,7 @@ mod tests {
             pick_write("s|1|1|2", Some("old"), "pick"),
             pick_write("s|1|1|3", None, "pick"),
         ];
-        assert!(!st.swap_in_pick_slots(writes.clone()).await.unwrap());
+        assert!(!st.swap_in_pick_slots(writes.clone(), vec![]).await.unwrap());
         assert_eq!(
             st.get_selection("s|1|1|1".into()).await.unwrap().hash,
             "old"
@@ -18701,7 +18814,7 @@ mod tests {
         st.put_selection("s|1|1|2".into(), serving("old"))
             .await
             .unwrap();
-        assert!(st.swap_in_pick_slots(writes).await.unwrap());
+        assert!(st.swap_in_pick_slots(writes, vec![]).await.unwrap());
         for slot in ["s|1|1|1", "s|1|1|2", "s|1|1|3"] {
             assert_eq!(st.get_selection(slot.into()).await.unwrap().hash, "pick");
         }
@@ -18709,6 +18822,89 @@ mod tests {
         assert_eq!(live.len(), 3, "{live:?}");
         assert_eq!(live["s|1|1|1"].hash, "pick", "stored in lower case");
         assert_eq!(live["s|1|1|1"].passed_over, vec!["best".to_string()]);
+    }
+
+    /// Rule 37 of the unread-files design and ruling AE of its plan: a pick's swap ends a keep for
+    /// the slots it writes, in the transaction that writes them. A swap that does not land ends
+    /// none, an end for a slot the swap does not write is passed over, and a row that does not
+    /// decode is left as it is.
+    #[tokio::test]
+    async fn a_pick_ends_keeps_only_with_the_slots_it_writes() {
+        let st = Store::in_memory();
+        st.put_selection("s|1|1|1".into(), serving("moved"))
+            .await
+            .unwrap();
+        st.keep_files("kept".into(), vec![("E01E02.mkv".into(), keep(1))])
+            .await
+            .unwrap();
+        st.put_raw_row("kept_files", "dead|E01.mkv", b"not a decision");
+        let end = |hash: &str, path: &str, slot: &str| KeepEnd {
+            hash: hash.into(),
+            path: path.into(),
+            slot: slot.into(),
+        };
+        let ends = vec![
+            end("kept", "E01E02.mkv", "s|1|1|1"),
+            end("kept", "E01E02.mkv", "s|1|1|2"),
+            end("dead", "E01.mkv", "s|1|1|1"),
+            end("none", "E01.mkv", "s|1|1|1"),
+        ];
+        let writes = vec![pick_write("s|1|1|1", Some("old"), "pick")];
+        let ended_for = |keeps: &Keeps| keeps["kept"]["E01E02.mkv"].clone().unwrap().ended_for;
+
+        // The slot no longer holds what the swap read: no keep ends.
+        assert!(!st
+            .swap_in_pick_slots(writes.clone(), ends.clone())
+            .await
+            .unwrap());
+        assert!(ended_for(&st.try_all_keeps().await.unwrap()).is_empty());
+
+        // The swap lands: the keep ends for its slot alone.
+        st.put_selection("s|1|1|1".into(), serving("old"))
+            .await
+            .unwrap();
+        assert!(st.swap_in_pick_slots(writes, ends).await.unwrap());
+        let keeps = st.try_all_keeps().await.unwrap();
+        assert_eq!(ended_for(&keeps), ["s|1|1|1"]);
+        assert_eq!(keeps["dead"]["E01.mkv"], None);
+        assert!(!keeps.contains_key("none"));
+    }
+
+    /// Rule 37 of the unread-files design: a mark, or "Never fetch this", and the end of the keeps it
+    /// ends are written in one transaction, so a mark that cannot be written ends no keep.
+    #[tokio::test]
+    async fn a_turn_away_that_cannot_be_written_ends_no_keep() {
+        use crate::turned_away::fixtures::row;
+        use crate::turned_away::Scope;
+        let st = Store::in_memory();
+        let files = vec![("E01.mkv".into(), keep(1)), ("E02.mkv".into(), keep(2))];
+        st.keep_files("aaaa".into(), files).await.unwrap();
+        let mark = || vec![row("aaaa", Scope::Everything, vec![], 1)];
+        let one = StopKeeping::File("E01.mkv".into());
+
+        st.make_json_table_unreadable("turned_away");
+        let marked = st.mark_and_stop_keeping(mark(), "aaaa".into(), one.clone());
+        assert!(marked.await.is_err());
+        let never = st.turn_away_and_stop_keeping(mark(), "aaaa".into());
+        assert!(never.await.is_err());
+        assert_eq!(
+            paths(&st.try_all_keeps().await.unwrap()["aaaa"]),
+            ["E01.mkv", "E02.mkv"]
+        );
+
+        st.make_json_table_readable("turned_away");
+        st.mark_and_stop_keeping(mark(), "aaaa".into(), one)
+            .await
+            .unwrap();
+        assert_eq!(
+            paths(&st.try_all_keeps().await.unwrap()["aaaa"]),
+            ["E02.mkv"]
+        );
+        st.turn_away_and_stop_keeping(mark(), "aaaa".into())
+            .await
+            .unwrap();
+        assert!(!st.try_all_keeps().await.unwrap().contains_key("aaaa"));
+        assert_eq!(st.try_turned_away().await.unwrap().rows["aaaa"].len(), 1);
     }
 
     /// Carried item 4 of the releases plan: a guarded slot write gives way to a live pick of

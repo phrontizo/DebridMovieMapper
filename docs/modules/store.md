@@ -196,6 +196,7 @@ None of them expires.
 `turned_away` maps `<hash>` (a release turned away for everything) or `<hash>|<show>|<season>|<episode>` (one episode) to a JSON `turned_away::TurnedAwayRow`, the hash in lower case (`turned_away.md`).
 `turn_away(rows)` writes rows in one transaction, each in place of a row of the same release and scope.
 `turn_away_unless_there(rows)` writes them the same way but leaves a row of the same release and scope that is already there, read or not, so a mark as bad sent twice keeps the first one's reason, admin and date.
+`turn_away_and_stop_keeping(rows, hash)`, for "Never fetch this", and `mark_and_stop_keeping(rows, hash, which)`, for a mark as bad, also end the decisions to keep every file of the release, or the one file `StopKeeping::File` names, in the same transaction, so a row that cannot be written ends no keep (`a_turn_away_that_cannot_be_written_ends_no_keep`).
 `allow_again(hash, scope)` deletes the row of that scope alone and answers whether there was one.
 For the scope of everything it also deletes each row of the release that does not decode, since such a row refuses the release for everything; another release's rows stay (`allowing_a_release_again_for_everything_deletes_its_rows_that_do_not_decode`).
 `try_turned_away` reads every row into a `turned_away::TurnedAway`; a row that does not decode puts its hash among the unreadable, which are refused for everything, and the other rows read (`a_turned_away_row_that_does_not_decode_is_unreadable_and_the_others_read`).
@@ -221,7 +222,8 @@ A write of the mark's own hash keeps it.
 So a pick ends when its slot is given another release or its copy goes, and the mark does not come back with the hash (`a_slot_written_with_another_hash_drops_its_mark`).
 `put_selection_unless_picked(slot, entry, unless)` and `repoint_selection_unless_picked(slot, expected, new, unless)` are the guarded writes: in the write's own transaction they give way to a live mark on the slot of a release other than the one written, unless that release is `unless`, and answer whether they wrote (`a_guarded_slot_write_gives_way_to_a_live_pick`).
 `observe` and the selection repoint write through them, so neither puts `put_selection`'s silent drop of a mark on a pick.
-`swap_in_pick_slots(writes)` is the pick job's swap: one transaction that writes every `PickSlotWrite` (a slot, the entry it held when read, the new entry and the mark), and writes nothing, answering `false`, when any slot no longer holds what was read, so a swap that does not land leaves no mark behind (`a_pick_is_swapped_into_its_slots_with_its_marks_or_not_at_all`).
+`swap_in_pick_slots(writes, ends)` is the pick job's swap: one transaction that writes every `PickSlotWrite` (a slot, the entry it held when read, the new entry and the mark), and writes nothing, answering `false`, when any slot no longer holds what was read, so a swap that does not land leaves no mark behind (`a_pick_is_swapped_into_its_slots_with_its_marks_or_not_at_all`).
+When it writes, each `KeepEnd` whose slot it writes names that slot in the decision's `ended_for`; one whose slot it does not write, and one whose row is gone or does not decode, changes nothing (`a_pick_ends_keeps_only_with_the_slots_it_writes`).
 `stored_slot_picks` and `make_json_table_unreadable` are `#[cfg(test)]` helpers; `make_corrections_table_unreadable` and `make_selection_table_unreadable` call the second.
 The `file_languages` and `kept_files` tables hold what was read from each file and which files an admin keeps whatever their languages are (`languages.md`).
 `ensure_schema` creates them with no schema bump (`opening_a_v10_database_adds_the_two_tables`).
@@ -238,12 +240,12 @@ A table that cannot be read fails `try_all_readings`, and nothing may then be re
 `keep_files(hash, files)` writes several decisions for one release in one transaction.
 `stop_keeping(hash, path)` deletes the decision for one file, or for every file of the release when it is given no path, and answers whether there was one (`stop_keeping_with_no_path_ends_every_file_of_the_copy`).
 `end_keep_for(hash, path, slot)` ends a decision for one slot: the row stays and names the slot in `ended_for` (`ending_a_keep_for_its_only_slot_keeps_the_row_and_names_the_slot`).
-`try_all_keeps` reads the table by hash, then path, and gives `None` for a row that does not decode, whose file still counts as kept (`a_kept_row_that_does_not_decode_still_keeps_its_file`).
+`try_all_keeps` reads the table by hash, then path, and gives `None` for a row that does not decode, which holds nothing (ruling AG of the unread-files plan, `a_kept_row_that_does_not_decode_is_read_as_none`).
 `stop_keeping` deletes such a row, and `end_keep_for` fails on it.
 A table that cannot be read fails `try_all_keeps`, and nothing may then be replaced or deleted for its languages (rule 36).
 `try_languages_of(hash)` reads one release's rows of both tables in one transaction, by prefix, for a copy's page. It gives `None` for a row that does not decode without logging it, and fails when either table cannot be read (`the_languages_of_one_release_are_read_alone`).
 `name_languages_as_listed(hash, info)` names a release's files in both tables as a debrid account's listing names them, matching each by its path, else by its name and size (`torrents::pair_with_listing`).
-It needs no record of the release (`a_move_renames_readings_and_kept_files_by_name_and_size`).
+It needs no record of the release (`a_move_renames_readings_and_kept_files_by_name_and_size`), and moves a decision whole, with its keeper and its `ended_for` (`a_move_keeps_the_slots_a_keep_ended_for`).
 When rows at two paths name one listed file, the one with the newer `at` stays, at the listed path, and the other is deleted (`the_edges_of_a_renaming`).
 A row whose file is not in the listing stays as it is, and so does a row that does not decode, which has no size to match by.
 Each table is renamed in a transaction of its own, `kept_files` first, and with nothing to rename neither opens one to write.

@@ -3863,10 +3863,18 @@ mod tests {
         assert!(page.contains("S01E02 marked as bad by Alex on "), "{page}");
         for href in [
             format!(r#"<a href="{pack}/bad">Mark as bad</a>"#),
-            format!(r#"<a href="{pack}/bad?file=0">Mark this episode as bad</a>"#),
-            format!(r#"<a href="{pack}/bad?file=2">Mark this episode as bad</a>"#),
-            format!(r#"<a href="{pack}/bad?file=3">Mark this episode as bad</a>"#),
-            format!(r#"<a href="{pack}/bad?file=4">Mark this episode as bad</a>"#),
+            format!(
+                r#"<a href="{pack}/bad?file=0" aria-label="Mark this episode as bad: S01E01">Mark this episode as bad</a>"#
+            ),
+            format!(
+                r#"<a href="{pack}/bad?file=2" aria-label="Mark this episode as bad: S01E03">Mark this episode as bad</a>"#
+            ),
+            format!(
+                r#"<a href="{pack}/bad?file=3" aria-label="Mark this episode as bad: S01E04">Mark this episode as bad</a>"#
+            ),
+            format!(
+                r#"<a href="{pack}/bad?file=4" aria-label="Mark this episode as bad: S01E05">Mark this episode as bad</a>"#
+            ),
         ] {
             assert!(page.contains(&href), "{href}: {page}");
         }
@@ -3875,8 +3883,12 @@ mod tests {
         // The stops of a keep: S01E03 lacks the wanted subtitles and is offered one, and S01E05,
         // which Alex keeps, is offered its end. S01E02, marked as bad, is offered none.
         for href in [
-            format!(r#"<a href="{pack}/keep?file=2">Keep this file anyway</a>"#),
-            format!(r#"<a href="{pack}/unkeep?file=4">Stop keeping it</a>"#),
+            format!(
+                r#"<a href="{pack}/keep?file=2" aria-label="Keep this file anyway: S01E03">Keep this file anyway</a>"#
+            ),
+            format!(
+                r#"<a href="{pack}/unkeep?file=4" aria-label="Stop keeping it: S01E05">Stop keeping it</a>"#
+            ),
         ] {
             assert_eq!(page.matches(&href).count(), 1, "{href}: {page}");
         }

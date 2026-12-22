@@ -9,7 +9,7 @@ use super::not_found;
 use crate::correcting::{Plan, Refused, Target};
 use crate::scraper::MediaKind;
 use crate::torrents::TitleRef;
-use crate::ui::html::{layout, Nav};
+use crate::ui::html::{layout, Nav, Notice};
 use crate::ui::http::{page, Form};
 use crate::ui::title_search::{
     find_by_imdb, imdb_number, query_of, read_searches, results_region, results_said, searches_of,
@@ -113,6 +113,18 @@ impl Steps<'_> {
             status,
             html! {
                 p.problem role="alert" { (sentence) }
+                p.alone { (self.back()) }
+            },
+        )
+    }
+
+    /// The screen with `sentence` as a plain notice and the way back, and no button: a step that
+    /// was done already, which is no problem.
+    pub(super) fn done_already(&self, sentence: &str) -> Response<Body> {
+        self.screen(
+            StatusCode::OK,
+            html! {
+                (Notice::plain(sentence))
                 p.alone { (self.back()) }
             },
         )

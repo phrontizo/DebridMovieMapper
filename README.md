@@ -598,7 +598,8 @@ DMM then no longer judges the file by its languages, no upgrade replaces it, and
 The copy still leaves the library when nobody lists its title, as any copy does.
 The decision outlives the copy: a copy removed and added back is still kept.
 "Stop keeping it" ends the decision, and DMM judges the file again by what it already read of it.
-Marking the copy as bad ends every decision to keep a file of it, marking an episode ends the one for that file, and picking another release for an episode ends it for that episode alone.
+Marking the copy as bad, or "Never fetch this" on its release, ends every decision to keep a file of it, marking an episode ends the one for that file, and picking another release for an episode ends it for that episode alone.
+A copy the debrid service no longer lists cannot be kept until it is back.
 Members do not see any of this.
 
 ### Linking Jellyfin

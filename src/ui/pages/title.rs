@@ -8467,6 +8467,74 @@ mod tests {
             }
         }
 
+        /// Ruling AF of the unread-files plan: "Never fetch this" ends every decision to keep a file
+        /// of the release it turns away, from a film's page and from an episode of a show, and
+        /// leaves another release's alone.
+        #[tokio::test]
+        async fn never_fetch_this_ends_the_keeps_of_the_release() {
+            use crate::torrents::fixtures::{episode_file, fetched, film, film_file, show};
+            let (r, _, _, token) = setup(film_results()).await;
+            let keep = |path: &str| {
+                let keep = crate::languages::Keep {
+                    by: "a1".into(),
+                    by_name: "Ada".into(),
+                    at: 1,
+                    bytes: 1,
+                    ended_for: vec![],
+                };
+                (path.to_string(), keep)
+            };
+            let alpha = fetched(
+                &film(1, "Alpha", "2010"),
+                vec![film(1, "Alpha", "2010")],
+                vec![film_file("Alpha.mkv", 8_000_000_000, 1)],
+            );
+            crate::ui::model::test_support::hold_torrent(&r.store, &hash(52), alpha).await;
+            let a_show = show(7, "Seven", "2019");
+            let files = vec![
+                episode_file("S01E01.mkv", 1, 7, &[(1, 1)]),
+                episode_file("S01E02.mkv", 1, 7, &[(1, 2)]),
+            ];
+            let pack = fetched(&a_show, vec![a_show.clone()], files);
+            crate::ui::model::test_support::hold_torrent(&r.store, &hash(53), pack).await;
+            r.store
+                .keep_files(hash(52), vec![keep("Alpha.mkv")])
+                .await
+                .unwrap();
+            r.store
+                .keep_files(hash(53), vec![keep("S01E01.mkv"), keep("S01E02.mkv")])
+                .await
+                .unwrap();
+            r.store
+                .keep_files(hash(54), vec![keep("Other.mkv")])
+                .await
+                .unwrap();
+            let kept = || async {
+                let mut hashes: Vec<String> =
+                    r.store.try_all_keeps().await.unwrap().into_keys().collect();
+                hashes.sort_unstable();
+                hashes
+            };
+
+            let resp = r
+                .send(&token, "/ui/title/m/1/never", &format!("hash={}", hash(52)))
+                .await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+            assert_eq!(kept().await, [hash(53), hash(54)]);
+
+            let form = format!("hash={}&season=1&episode=2", hash(53));
+            let resp = r.send(&token, "/ui/title/s/7/never", &form).await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+            assert_eq!(kept().await, [hash(54)]);
+            assert!(!r
+                .store
+                .try_turned_away()
+                .await
+                .unwrap()
+                .of(&hash(53))
+                .is_empty());
+        }
+
         /// Rule 32 and ruling 25: a title that is leaving, that only came along inside a set, or
         /// that nobody lists and the library does not hold as its own offers no pick and refuses
         /// one. A title the library holds as its own, on no list, still offers one.

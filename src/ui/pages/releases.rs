@@ -1368,8 +1368,8 @@ pub(super) async fn pick(ctx: &Ctx, title: (MediaType, u64), form: &Form) -> Res
 
 /// `POST /ui/title/{m|s}/{id}/never` (rule 27, decision 10): turn the release `hash` away for
 /// everything it holds, as "Turned away", listed under this title and each title its record holds,
-/// with the name the form sends, and lead back to the title. Nothing is fetched or removed here:
-/// the jobs that read the table do the rest.
+/// with the name the form sends, and lead back to the title. It ends every decision to keep a file
+/// of the release. Nothing is fetched or removed here: the jobs that read the table do the rest.
 pub(super) async fn never(ctx: &Ctx, title: (MediaType, u64), form: &Form) -> Response<Body> {
     if let Some(refused) = refuse_member(ctx) {
         return refused;
@@ -1411,7 +1411,14 @@ pub(super) async fn never(ctx: &Ctx, title: (MediaType, u64), form: &Form) -> Re
         by_name: ctx.user.name.clone(),
         at: ctx.now,
     };
-    match ctx.app.store.turn_away(vec![row]).await {
+    // The newer decision of an admin wins: turning the release away ends every decision to keep a
+    // file of it, in the same transaction (rule 37 of the unread-files design, ruling AF), so no
+    // kept file holds a slot on a release an admin has refused.
+    let saved = ctx
+        .app
+        .store
+        .turn_away_and_stop_keeping(vec![row], hash.clone());
+    match saved.await {
         Ok(()) => {
             info!(
                 "{} turned the release {} away from the page of {:?} {}",

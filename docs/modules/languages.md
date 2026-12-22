@@ -27,17 +27,23 @@ The copies are counted before the container is looked at, so in a fetched pack o
 
 A `Keep` is an admin's decision to keep one file whatever its languages are (rules 33 to 37): the admin's id and name, when they decided, the file's size, and the slots the decision has ended for (`ended_for`).
 The store keeps them in its `kept_files` table, and `Keeps` is all of them, by lowercased hash, then path.
-A row that does not decode is `None` there, and its file counts as kept.
+A row that does not decode is `None` there, and holds nothing: its file is judged as if nobody kept it, it holds back no pick and takes no slot, and a copy's page says its languages could not be read (ruling AG of the unread-files plan).
+Only the end of the decision deletes such a row.
 
 `keep` is the one place that makes such a decision, from a copy's page.
+It answers whether it kept anything: a copy the debrid service no longer lists, as the last scan cached its listing, and one with no record are kept by nothing, and nothing is written (ruling AI).
+It holds `AppState::redundant_removal` from its reads to its last write, as dedup and the prunes after a swap hold it from their read of the keeps to their last delete, so no keep is written between such a read and its delete (`a_keep_waits_for_a_dedup_pass_that_is_deleting`).
+A keep that waited for a pass which deleted the copy then finds no record and keeps nothing; otherwise the next pass reads the keep.
 It writes a row for each file, with the admin's name, the time and the file's size, and then gives each file the slots of its film or episodes (rule 34).
 The rows come first, so a failure between the two is put right by the next selection repoint, which gives a kept file its slots too.
 `slots_to_take` says which slots a keep takes, and the confirming screen draws from it too.
-It takes none of a copy the library cannot serve from: the record must be `Verified` and counting, and the debrid service must list the torrent.
+It takes none of a copy the library cannot serve from, by the selection repoint's own test: the record must be `Verified` with its files read (`selection::gives_servable_copies`), and the cached listing must hold the torrent, not hidden by repair and with a corrections row that decodes (`selection::servable_torrents`); a corrections table that cannot be read fails the call (`a_keep_takes_no_slot_it_cannot_serve_from`).
+Nor does it take a slot of a title the record holds no copy of.
 Nor does it take a slot the copy is turned away for, or one that names the copy already; for a film, a slot naming any file of the copy counts as the copy's.
 `keep` writes an empty slot with `create_selection_if_absent` and moves a taken one with `repoint_selection_if`, so a slot that changed since it was read is left alone.
 A slot whose copy was read within the idle window is left to the repoint, which waits for an idle library.
 Only a row that cannot be written fails the call; a slot that cannot be read or written is logged at warn.
+The slots move in the day after a language setting changed too, when no other slot moves, as a pick's do: a keep is an admin's decision, and not a judgement of languages.
 
 `Judged::standing_unkept` is what a file counts as with no decision to keep it, which a page says beside a kept file and which it is judged by again once the decision ends (rule 37).
 

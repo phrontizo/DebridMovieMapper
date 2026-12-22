@@ -14,7 +14,7 @@ use crate::probe::{
 };
 use crate::release::{Container, QualitySummary};
 use crate::scraper::MediaKind;
-use crate::store::{episode_slot, movie_slot, AcquireRequest, OwnedStatus, SelectionEntry, Store};
+use crate::store::{episode_slot, movie_slot, AcquireRequest, OwnedStatus, SelectionEntry};
 use crate::torrents::{FileRecord, Files, Origin, Placement, TitleRef, TorrentRecord};
 use crate::users::UserRecord;
 use serde::{Deserialize, Serialize};
@@ -253,10 +253,10 @@ impl Stored<'_> {
     }
 
     /// The slots the decision to keep the file has ended for, or `None` when nobody keeps it. A row
-    /// that does not decode has ended for none.
+    /// that does not decode holds nothing (ruling AG of the unread-files plan).
     fn kept_but_for(&self, path: &str) -> Option<Vec<String>> {
-        let keep = self.keeps?.get(path)?;
-        Some(keep.as_ref().map_or(Vec::new(), |k| k.ended_for.clone()))
+        let keep = self.keeps?.get(path)?.as_ref()?;
+        Some(keep.ended_for.clone())
     }
 
     /// The file at `path`, its tracks judged by `judge` when it was read, else counting as
@@ -281,7 +281,9 @@ impl Stored<'_> {
     /// until it has ended for each of its slots, and any other until it has ended for one.
     fn keep_one_of(&self, rec: &TorrentRecord) -> bool {
         self.keeps.into_iter().flat_map(|k| k.keys()).any(|path| {
-            let ended = self.kept_but_for(path).unwrap_or_default();
+            let Some(ended) = self.kept_but_for(path) else {
+                return false;
+            };
             let placed = rec.read_files().iter().find(|f| f.path == *path);
             let slots = placed.map_or(Vec::new(), |f| slots_of(&f.placement));
             if slots.is_empty() {
@@ -589,7 +591,11 @@ fn unplaced_files(
         tmdb_id: held.tmdb_id,
     };
     let read = stored.readings.into_iter().flat_map(|r| r.keys());
-    let kept = stored.keeps.into_iter().flat_map(|k| k.keys());
+    let kept = stored
+        .keeps
+        .into_iter()
+        .flat_map(|k| k.iter())
+        .filter_map(|(path, keep)| keep.as_ref().map(|_| path));
     read.chain(kept)
         .map(|path| {
             let judged = stored.judged(path, unread, |tracks| judge(tracks, title));
@@ -654,26 +660,29 @@ pub(crate) struct Taken {
 
 /// The slots a decision to keep the files `paths` of the copy `hash`, whose record is `rec`, takes
 /// (rule 34): the film's or the episodes' each file is placed on, but only of a copy the library
-/// can serve from, a `Verified` record whose torrent the debrid service lists. None is taken that
-/// the copy is turned away for, nor one that already names the copy's file: for a film, any file
-/// of the copy, which the library plays whatever file the slot names. A read that fails takes
-/// none.
+/// can serve a slot from, as the selection repoint asks it ([`crate::selection::servable_torrents`]
+/// over the cached listing and [`crate::selection::gives_servable_copies`]), and only for a title
+/// it counts for. None is taken that the copy is turned away for, nor one that already names the
+/// copy's file: for a film, any file of the copy, which the library plays whatever file the slot
+/// names. A read that fails takes none.
 pub(crate) async fn slots_to_take(
-    store: &Store,
+    app: &AppState,
     hash: &str,
     rec: &TorrentRecord,
     paths: &[String],
 ) -> Result<Vec<Taken>, AppError> {
+    let store = &app.store;
     let hash = hash.to_ascii_lowercase();
-    if rec.status != OwnedStatus::Verified || !rec.counts() {
+    if !crate::selection::gives_servable_copies(rec) {
         return Ok(Vec::new());
     }
-    let listed = store
-        .load_all_infos()
-        .await
+    let infos = store.load_all_infos().await;
+    let hidden = app.repair_manager.hidden_torrent_ids().await;
+    let corrections = store.try_all_corrections().await?;
+    let listed = infos
         .values()
-        .any(|info| info.hash.eq_ignore_ascii_case(&hash));
-    if !listed {
+        .filter(|info| info.hash.eq_ignore_ascii_case(&hash));
+    if crate::selection::servable_torrents(listed, &hidden, &corrections.unreadable).is_empty() {
         return Ok(Vec::new());
     }
     let turned_away = store.try_turned_away().await?;
@@ -691,6 +700,9 @@ pub(crate) async fn slots_to_take(
             }
             Placement::Nothing { .. } => continue,
         };
+        if rec.copy_of(kind, tmdb_id).is_none() {
+            continue;
+        }
         let film = kind == MediaKind::Movie;
         for episode in episodes {
             let slot = match episode {
@@ -718,25 +730,47 @@ pub(crate) async fn slots_to_take(
 }
 
 /// Keep `paths` of the copy `hash`, and give each the slots of its film or episodes (rule 34).
+/// Answers whether it kept them: a copy the debrid service no longer lists, as the last scan cached
+/// its listing, is kept by nothing (ruling AI of the unread-files plan), nor is one with no record,
+/// such as one a dedup pass deleted while the keep waited for it.
 ///
 /// The decisions are written first, each with `by`'s name and `now`, and the slots after them
 /// ([`slots_to_take`]), so a failure between the two is put right by the next selection repoint,
 /// which gives a kept file its slots too. A slot whose copy is being played is left to that
 /// repoint, which waits for an idle library. Only a decision that cannot be written fails the
-/// call; a slot that cannot be written is logged.
+/// call; a slot that cannot be written is logged. The slots move in the day after a language
+/// setting changed too, as a pick's do: the keep is an admin's decision, not a judgement of
+/// languages.
+///
+/// It holds `AppState::redundant_removal` from its reads to its last write: dedup and the prunes
+/// after a swap read the keeps once, under that lock, and delete under it, so no keep is written
+/// between their read and their delete. A keep waits for a pass under way, and then finds the copy
+/// gone or the next pass sees the keep.
 pub(crate) async fn keep(
     app: &AppState,
     hash: &str,
     paths: &[String],
     by: &UserRecord,
     now: u64,
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     let hash = hash.to_ascii_lowercase();
     let store = &app.store;
-    let rec = store.try_get_torrent(hash.clone()).await?;
+    let _judging = app.redundant_removal.lock().await;
+    let listed = store
+        .load_all_infos()
+        .await
+        .values()
+        .any(|info| info.hash.eq_ignore_ascii_case(&hash));
+    let Some(rec) = store.try_get_torrent(hash.clone()).await? else {
+        return Ok(false);
+    };
+    if !listed {
+        return Ok(false);
+    }
     let bytes = |path: &str| {
-        rec.as_ref()
-            .and_then(|rec| rec.read_files().iter().find(|f| f.path == path))
+        rec.read_files()
+            .iter()
+            .find(|f| f.path == path)
             .map_or(0, |f| f.bytes)
     };
     let rows = paths
@@ -759,17 +793,14 @@ pub(crate) async fn keep(
         paths.len(),
         crate::short_hash(&hash)
     );
-    let Some(rec) = rec else {
-        return Ok(());
-    };
-    let taken = match slots_to_take(store, &hash, &rec, paths).await {
+    let taken = match slots_to_take(app, &hash, &rec, paths).await {
         Ok(taken) => taken,
         Err(e) => {
             tracing::warn!(
                 "languages: the slots of the kept files of {} were not read, so the repoint gives them: {e}",
                 crate::short_hash(&hash)
             );
-            return Ok(());
+            return Ok(true);
         }
     };
     let idle_window = std::time::Duration::from_secs(app.config.get().upgrade.idle_secs);
@@ -799,7 +830,7 @@ pub(crate) async fn keep(
             );
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Tracks and readings the tests of every module share.
@@ -908,6 +939,7 @@ pub(crate) mod fixtures {
 mod tests {
     use super::fixtures::{in_english, keep, kept, mkv, prefs, reading, readings};
     use super::*;
+    use crate::store::Store;
     use crate::torrents::fixtures::{added_directly, episode_file, fetched, film, film_file, show};
     use crate::torrents::HeldTitle;
 
@@ -1261,7 +1293,7 @@ mod tests {
     }
 
     /// Rule 34: a kept file is not judged, and once its keep has ended for a slot it is judged
-    /// there as any other. A keep that does not decode has ended for none.
+    /// there as any other. A keep that does not decode holds nothing (ruling AG).
     #[test]
     fn a_kept_file_is_kept_for_the_slots_its_keep_has_not_ended_for() {
         let show = in_english(show(7, "A Show", "2020"));
@@ -1283,7 +1315,7 @@ mod tests {
             under(Some(keep(&[&slots[0], &slots[1]]))),
             (false, [wrong, wrong])
         );
-        assert_eq!(under(None), (true, [kept, kept]));
+        assert_eq!(under(None), (false, [wrong, wrong]));
     }
 
     /// Planning decision 3: a torrent is still being read while one of its files is due a read and
@@ -1564,18 +1596,32 @@ mod tests {
         assert_eq!(slot, Some(slot_entry("kept", "kept.mkv")));
     }
 
-    /// Rule 34: a keep takes no slot of a copy the library cannot serve from (one still being
-    /// checked, one the debrid service does not list), nor one it is turned away for, and leaves a
-    /// slot whose copy is being played to the repoint. The decision is stored all the same.
+    /// Rule 34: a keep takes no slot of a copy the library cannot serve from, as the repoint asks it
+    /// (one still being checked, one the instant repair hides, one whose corrections row does not
+    /// decode), nor one it is turned away for, and leaves a slot whose copy is being played to the
+    /// repoint. The decision is stored all the same. A copy the debrid service no longer lists is
+    /// kept by nothing (ruling AI).
     #[tokio::test]
     async fn a_keep_takes_no_slot_it_cannot_serve_from() {
-        for case in ["pending", "not listed", "turned away", "being played"] {
+        for case in [
+            "pending",
+            "hidden by repair",
+            "corrections unreadable",
+            "not listed",
+            "turned away",
+            "being played",
+        ] {
             let (app, admin) = two_copies_of_a_film().await;
             match case {
                 "pending" => {
                     let mut rec = app.store.get_torrent("kept".into()).await.unwrap();
                     rec.status = OwnedStatus::Pending;
                     app.store.put_torrent("kept".into(), rec).await.unwrap();
+                }
+                "hidden by repair" => app.repair_manager.mark_broken("id-kept").await,
+                "corrections unreadable" => {
+                    app.store
+                        .put_raw_row("corrections", "kept", b"not a correction");
                 }
                 "not listed" => app
                     .store
@@ -1600,14 +1646,54 @@ mod tests {
                 }
                 _ => app.read_activity.touch("other").await,
             }
-            super::keep(&app, "kept", &["kept.mkv".to_string()], &admin, 42)
+            let kept = super::keep(&app, "kept", &["kept.mkv".to_string()], &admin, 42)
                 .await
                 .unwrap();
+            assert_eq!(kept, case != "not listed", "{case}");
             let keeps = app.store.try_all_keeps().await.unwrap();
-            assert!(keeps["kept"].contains_key("kept.mkv"), "{case}");
+            let stored = keeps
+                .get("kept")
+                .is_some_and(|k| k.contains_key("kept.mkv"));
+            assert_eq!(stored, case != "not listed", "{case}");
             let slot = app.store.get_selection(movie_slot(7)).await;
             assert_eq!(slot, Some(slot_entry("other", "other.mkv")), "{case}");
         }
+    }
+
+    /// A keep holds `AppState::redundant_removal` from its first write to its last, so it waits for
+    /// a dedup pass or a prune that is deleting, which judged the keeps before it began, and the
+    /// next pass sees it.
+    #[tokio::test]
+    async fn a_keep_waits_for_a_dedup_pass_that_is_deleting() {
+        let (app, admin) = two_copies_of_a_film().await;
+        let dedup = app.redundant_removal.clone().lock_owned().await;
+        let keeping = {
+            let app = app.clone();
+            tokio::spawn(async move {
+                super::keep(&app, "kept", &["kept.mkv".to_string()], &admin, 42).await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!keeping.is_finished());
+        assert!(app.store.try_all_keeps().await.unwrap().is_empty());
+        drop(dedup);
+        assert!(keeping.await.unwrap().unwrap());
+        assert!(app.store.try_all_keeps().await.unwrap()["kept"].contains_key("kept.mkv"));
+
+        // A pass that deletes the copy while the keep waits leaves nothing to keep.
+        let (app, admin) = two_copies_of_a_film().await;
+        let dedup = app.redundant_removal.clone().lock_owned().await;
+        let keeping = {
+            let app = app.clone();
+            tokio::spawn(async move {
+                super::keep(&app, "kept", &["kept.mkv".to_string()], &admin, 42).await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        app.store.forget_torrent("kept".into()).await.unwrap();
+        drop(dedup);
+        assert!(!keeping.await.unwrap().unwrap());
+        assert!(app.store.try_all_keeps().await.unwrap().is_empty());
     }
 
     /// The screen of a keep is drawn from what a keep would take: the slots another copy holds.
@@ -1616,9 +1702,7 @@ mod tests {
         let (app, _) = two_copies_of_a_film().await;
         let rec = app.store.get_torrent("kept".into()).await.unwrap();
         let paths = ["kept.mkv".to_string()];
-        let taken = slots_to_take(&app.store, "kept", &rec, &paths)
-            .await
-            .unwrap();
+        let taken = slots_to_take(&app, "kept", &rec, &paths).await.unwrap();
         assert_eq!(
             taken,
             [Taken {
@@ -1632,9 +1716,7 @@ mod tests {
             .put_selection(movie_slot(7), slot_entry("kept", "elsewhere.mkv"))
             .await
             .unwrap();
-        let taken = slots_to_take(&app.store, "kept", &rec, &paths)
-            .await
-            .unwrap();
+        let taken = slots_to_take(&app, "kept", &rec, &paths).await.unwrap();
         assert!(taken.is_empty(), "{taken:?}");
     }
 }

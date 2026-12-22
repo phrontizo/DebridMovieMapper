@@ -500,6 +500,30 @@ impl<'a> ServableCopy<'a> {
     }
 }
 
+/// The torrents of `listed` a slot may be served from, in their order: those the instant repair
+/// does not hide (`hidden_ids`, by torrent id), of a release whose corrections row decodes
+/// (`unreadable` holds the lowercased hashes whose row does not). What [`repoint_to_better_copies`]
+/// moves slots onto, and what a keep may take a slot for (`languages::slots_to_take`).
+pub(crate) fn servable_torrents<'a>(
+    listed: impl IntoIterator<Item = &'a TorrentInfo>,
+    hidden_ids: &HashSet<String>,
+    unreadable: &HashSet<String>,
+) -> Vec<&'a TorrentInfo> {
+    listed
+        .into_iter()
+        .filter(|info| !hidden_ids.contains(&info.id))
+        .filter(|info| !unreadable.contains(&info.hash.to_ascii_lowercase()))
+        .collect()
+}
+
+/// Whether `record`, once its torrent is servable ([`servable_torrents`]), gives copies a slot can
+/// name: settled (`Verified`) and with its files read, so it has a file a slot could name. Each
+/// title it holds gives a copy only where [`TorrentRecord::copy_of`] does, so a record that does
+/// not count gives none.
+pub(crate) fn gives_servable_copies(record: &TorrentRecord) -> bool {
+    record.status == OwnedStatus::Verified && record.files_read()
+}
+
 /// Per title (`(is_movie, tmdb_id)`), the copies of it that can serve a slot, in the order of
 /// `records`: the copies a record gives ([`TorrentRecord::copy_of`]) when it is settled
 /// (`Verified`), its files are read and its torrent is in the listing (`present_by_hash`, by
@@ -517,7 +541,7 @@ fn servable_copies<'a>(
         let Some(&torrent) = present_by_hash.get(&hash) else {
             continue;
         };
-        if record.status != OwnedStatus::Verified || !record.files_read() {
+        if !gives_servable_copies(record) {
             continue;
         }
         for held in &record.titles {
@@ -1307,11 +1331,12 @@ pub async fn repoint_to_better_copies(
     rules: RepointRules,
     prefs: &crate::config::QualityPrefs,
 ) -> usize {
-    let present: Vec<&TorrentInfo> = current
-        .iter()
-        .map(|shown| &shown.info)
-        .filter(|info| !hidden_ids.contains(&info.id))
-        .collect();
+    let no_corrections = HashSet::new();
+    let present = servable_torrents(
+        current.iter().map(|shown| &shown.info),
+        hidden_ids,
+        &no_corrections,
+    );
     if present.is_empty() {
         return 0;
     }
@@ -1325,14 +1350,7 @@ pub async fn repoint_to_better_copies(
             return 0;
         }
     };
-    let present: Vec<&TorrentInfo> = present
-        .into_iter()
-        .filter(|info| {
-            !corrections
-                .unreadable
-                .contains(&info.hash.to_ascii_lowercase())
-        })
-        .collect();
+    let present = servable_torrents(present, hidden_ids, &corrections.unreadable);
     if present.is_empty() {
         return 0;
     }
