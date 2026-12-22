@@ -99,7 +99,7 @@ pub(crate) struct DecidedTables {
     pub judged: Judged,
     /// The day after a language setting or the points changed is still running, in which no slot
     /// moves and no copy is removed (rule 14 of the unread-files design, rule 27 of the points
-    /// design; [`Store::settling`]).
+    /// design; [`crate::store::SettingChanges::settling`]).
     pub settling: bool,
     /// When a language setting last changed ([`Store::languages_changed_at`]). A change of the
     /// points is none of a language.
@@ -143,8 +143,7 @@ impl DecidedTables {
         let turned_away = store.try_turned_away().await?;
         let mut picks = store.try_live_slot_picks().await?;
         let keeps = store.try_all_keeps().await?;
-        let languages_changed_at = store.languages_changed_at().await?;
-        let settling = store.settling(now).await?;
+        let changes = store.setting_changes().await?;
         let judged =
             Judged::of(records, &store.try_all_readings().await?, &keeps, prefs).settled_at(now);
         // A pick does not hold a slot whose file has the wrong sound (rule 22 of the unread-files
@@ -152,7 +151,7 @@ impl DecidedTables {
         // changed it still does, since the change may be put back. The points say nothing of a
         // file's sound, so a change of theirs leaves the mark as void as it was.
         let mut void_picks = HashSet::new();
-        if !picks.is_empty() && !crate::languages::settling(languages_changed_at, now) {
+        if !picks.is_empty() && !crate::languages::settling(changes.languages, now) {
             for (slot, entry) in store.try_all_selection().await? {
                 if picks.contains_key(&slot) && serves_wrong_sound(records, &judged, &slot, &entry)
                 {
@@ -167,8 +166,8 @@ impl DecidedTables {
             void_picks,
             open_picks: HashSet::new(),
             judged,
-            settling,
-            languages_changed_at,
+            settling: changes.settling(now),
+            languages_changed_at: changes.languages,
         })
     }
 

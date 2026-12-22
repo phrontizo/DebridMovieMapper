@@ -1997,6 +1997,9 @@ mod tests {
         assert!(settling(Some(changed), changed));
         assert!(settling(Some(changed), changed + 86_399));
         assert!(!settling(Some(changed), changed + 86_400));
+        // A time in the future was noted by a clock that ran ahead: the day has not passed.
+        assert!(settling(Some(changed), changed - 1));
+        assert!(settling(Some(changed), 0));
         assert!(!settling(None, changed));
     }
 

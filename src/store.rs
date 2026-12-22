@@ -925,6 +925,24 @@ fn ui_setting_row(text: &str) -> Result<Vec<u8>, AppError> {
     serde_json::to_vec(text).map_err(|_| AppError::Task("a ui setting does not encode".into()))
 }
 
+/// When a language setting and the points last changed ([`Store::setting_changes`]); `None` for no
+/// change since setup finished.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SettingChanges {
+    pub(crate) languages: Option<u64>,
+    pub(crate) points: Option<u64>,
+}
+
+impl SettingChanges {
+    /// Whether the day after the last change of a language setting or of the points is still
+    /// running at `now`, in which no copy in the library is replaced, deleted or moved out of its
+    /// slot (rule 14 of the unread-files design, rule 27 of the points design).
+    pub(crate) fn settling(&self, now: u64) -> bool {
+        crate::languages::settling(self.languages, now)
+            || crate::languages::settling(self.points, now)
+    }
+}
+
 /// The two `ui_settings` rows a save of the settings record writes: the record, and its points
 /// beside it. Every transaction that writes the record writes it through [`SettingsRows::put`].
 struct SettingsRows {
@@ -8151,18 +8169,20 @@ impl Store {
     /// Store `settings`, the settings record with its kept points, and `at` as the time of each
     /// change `changed` names, in one transaction. The time is left out for a database's first
     /// record, and while first-start setup is unfinished: nothing is deleted or replaced before
-    /// then, and the time would hold the library still for a day after it.
+    /// then, and the time would hold the library still for a day after it. Returns whether a time was
+    /// stored.
     pub(crate) async fn save_settings(
         &self,
         settings: crate::settings::Encoded,
         changed: crate::settings::Changed,
         at: u64,
-    ) -> Result<(), AppError> {
+    ) -> Result<bool, AppError> {
         let rows = SettingsRows::of(settings)?;
         let at_row = ui_setting_row(&at.to_string())?;
         let db = self.db.clone();
-        let result = tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
+        let result = tokio::task::spawn_blocking(move || -> Result<bool, redb::Error> {
             let txn = db.begin_write()?;
+            let mut noted = false;
             {
                 let setup_finished = txn
                     .open_table(META_TABLE)?
@@ -8176,11 +8196,12 @@ impl Store {
                 ] {
                     if changed && setup_finished && had_record {
                         ui.insert(key, at_row.as_slice())?;
+                        noted = true;
                     }
                 }
             }
             txn.commit()?;
-            Ok(())
+            Ok(noted)
         })
         .await;
         Self::flatten_join(result)
@@ -8191,34 +8212,46 @@ impl Store {
     /// would end the day in which nothing is replaced or deleted for its languages (rule 14 of the
     /// unread-files design).
     pub async fn languages_changed_at(&self) -> Result<Option<u64>, AppError> {
-        self.changed_at(LANGUAGES_CHANGED_KEY).await
+        Ok(self.setting_changes().await?.languages)
     }
 
     /// When a save, or the first start of the build that brought the points, last changed the
     /// points, a "Never" or the step (rule 27 of the points design), read as
     /// [`Self::languages_changed_at`] is.
     pub async fn points_changed_at(&self) -> Result<Option<u64>, AppError> {
-        self.changed_at(POINTS_CHANGED_KEY).await
+        Ok(self.setting_changes().await?.points)
     }
 
-    /// Whether the day after the last change of a language setting or of the points is still
-    /// running at `now`, in which no copy in the library is replaced, deleted or moved out of its
-    /// slot (rule 14 of the unread-files design, rule 27 of the points design). A time that cannot
-    /// be read is an error, since the day may be running.
+    /// Whether [`SettingChanges::settling`] at `now`. A time that cannot be read is an error, since
+    /// the day may be running.
     pub(crate) async fn settling(&self, now: u64) -> Result<bool, AppError> {
-        let languages = self.languages_changed_at().await?;
-        let points = self.points_changed_at().await?;
-        Ok(crate::languages::settling(languages, now) || crate::languages::settling(points, now))
+        Ok(self.setting_changes().await?.settling(now))
     }
 
-    async fn changed_at(&self, key: &'static str) -> Result<Option<u64>, AppError> {
-        self.try_ui_setting(key)
-            .await?
-            .map(|at| {
-                at.parse()
-                    .map_err(|_| AppError::Task(format!("ui_settings row {key} does not decode")))
+    /// When a language setting and the points last changed, both read in one transaction, so that a
+    /// save made meanwhile is in both or in neither. Either time that cannot be read fails the call.
+    pub(crate) async fn setting_changes(&self) -> Result<SettingChanges, AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<_, AppError> {
+            let txn = db.begin_read().map_err(db_err)?;
+            let table = txn.open_table(UI_SETTINGS_TABLE).map_err(db_err)?;
+            let at = |key: &str| {
+                let Some(row) = table.get(key).map_err(db_err)? else {
+                    return Ok(None);
+                };
+                serde_json::from_slice::<String>(row.value())
+                    .ok()
+                    .and_then(|at| at.parse().ok())
+                    .map(Some)
+                    .ok_or_else(|| AppError::Task(format!("ui_settings row {key} does not decode")))
+            };
+            Ok(SettingChanges {
+                languages: at(LANGUAGES_CHANGED_KEY)?,
+                points: at(POINTS_CHANGED_KEY)?,
             })
-            .transpose()
+        })
+        .await;
+        Self::flatten_join_app(result)
     }
 
     /// Test-only: production removes a slot only with the record its entry names
@@ -16033,6 +16066,46 @@ mod tests {
         assert!(st.get_session("new".into()).await.is_some());
         st.remove_session("new".into()).await.unwrap();
         assert!(st.get_session("new".into()).await.is_none());
+    }
+
+    /// Both times come from one read, and one that does not read fails it, whichever it is.
+    #[tokio::test]
+    async fn the_times_of_the_settings_changes_are_read_together() {
+        let store = Store::in_memory();
+        let none = SettingChanges {
+            languages: None,
+            points: None,
+        };
+        assert_eq!(store.setting_changes().await.unwrap(), none);
+        assert!(!store.settling(1_000).await.unwrap());
+        for (key, other, changes) in [
+            (
+                "languages_changed_at",
+                "points_changed_at",
+                SettingChanges {
+                    languages: Some(1_000),
+                    points: Some(5),
+                },
+            ),
+            (
+                "points_changed_at",
+                "languages_changed_at",
+                SettingChanges {
+                    languages: Some(5),
+                    points: Some(1_000),
+                },
+            ),
+        ] {
+            store.set_ui_setting(key, "1000".into()).await.unwrap();
+            store.set_ui_setting(other, "5".into()).await.unwrap();
+            assert_eq!(store.setting_changes().await.unwrap(), changes);
+            assert!(store.settling(5 + 86_400).await.unwrap(), "{key}");
+            assert!(!store.settling(1_000 + 86_400).await.unwrap(), "{key}");
+            store.set_ui_setting(key, "soon".into()).await.unwrap();
+            let e = store.setting_changes().await.unwrap_err().to_string();
+            assert!(e.contains(key), "{e}");
+            assert!(store.settling(5 + 86_400).await.is_err(), "{key}");
+        }
     }
 
     #[tokio::test]

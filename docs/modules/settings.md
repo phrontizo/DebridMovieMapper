@@ -29,15 +29,24 @@ A new database is seeded with the points `PREFER_HEVC` and `PREFER_HDR` stand fo
 
 A build that does not know the field drops it when it writes the record.
 Every save therefore writes the points a second time, in the row `points_kept`, in the transaction that writes the record (`every_save_of_the_record_keeps_its_points`).
-When a later start finds a record without points, that row wins over the switches, even where the older build changed a switch in between (`going_back_and_forward_keeps_the_points`, `the_kept_points_win_over_the_switches`).
+When a later start finds a record without points, it takes them from that row (`going_back_and_forward_keeps_the_points`).
+A switch in the record that differs from what the kept points stand for was turned in the older build, so it is turned in them too, and every other kind, each "Never" and the step stay as kept (`the_kept_points_win_over_the_switches`).
+An older build that saved nothing leaves no mark, so coming forward again notes no change and gives no day of hold.
 A kept row that does not decode is passed over with a warning, and one that cannot be read stops the start as an unreadable record does (`kept_points_that_cannot_be_read_stop_the_start`).
 When the filled record cannot be written, the start stops with "The points of the kinds of release could not be stored, because the database could not be written (cause). The next start tries again; check that the database file can be written and that its disk has space."
 
 The record goes on holding `prefer_hevc` and `prefer_hdr` for a build that goes back.
 They are written as the points stand for them (`Points::switches`): HEVC on when it has more than 0 points, HDR on when any HDR or Dolby Vision kind has (`the_build_before_reads_a_record_with_points`).
 `load` and `to_config` derive them the same way, and read the stored two only when there are no points.
-The Settings page and setup still show the two switches, so `Settings::set_quality`, which both use to store the quality group, makes the points follow a switch that was turned: HEVC gets 15 or 0, and each HDR and Dolby Vision kind 4 or 0 (`a_switch_turned_on_the_page_sets_its_points`).
+The Settings page and setup still show the two switches, so `Settings::set_quality`, which both use to store the quality group, makes the points follow a switch that was turned (`Points::turn_switches`, `a_switch_turned_on_the_page_sets_its_points`).
+HEVC gets 15 or 0.
+HDR turned off takes each HDR and Dolby Vision kind above 0 to 0, and turned on it takes each one at 0 to 4; a number below 0 stays (`a_switch_that_is_turned_leaves_a_negative_number`).
+With all of them below 0 the switch therefore cannot be turned on, and the group goes on saying that it is off (`the_quality_group_says_what_the_points_stand_for`).
 Turning one is thus a change of the points, and its time is noted.
+
+The fill logs at info where the points came from and, when it noted a time, that no copy is replaced, or deleted as a duplicate, for a day (`a_fill_that_notes_a_time_says_that_nothing_is_replaced_for_a_day`).
+Each start with a stored record also warns once of each time, that of the languages and that of the points, which lies in the future, as one noted by a clock that ran ahead does: the library is held until a day after it (`a_time_in_the_future_is_warned_about_at_start_up`).
+Times that cannot be read are warned about there too, and stop no start.
 
 A record can be edited by hand or written by another build, so decoding brings every number inside its limits and never stops the start (`points.md`, `a_record_with_odd_points_starts`).
 

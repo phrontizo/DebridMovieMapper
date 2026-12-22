@@ -616,10 +616,11 @@ impl Settings {
 
     /// Put the quality group of a form in the record. While the Settings page still shows the
     /// switches HEVC and HDR, the points follow a switch the form turned, since the record's
-    /// switches are what its points stand for.
-    pub(crate) fn set_quality(&mut self, quality: QualitySettings) {
+    /// switches are what its points stand for ([`Points::turn_switches`]).
+    pub(crate) fn set_quality(&mut self, mut quality: QualitySettings) {
         let mut points = self.points_in_force();
         points.turn_switches(quality.prefer_hevc, quality.prefer_hdr);
+        (quality.prefer_hevc, quality.prefer_hdr) = points.switches();
         self.points = Some(points);
         self.quality = quality;
     }
@@ -776,7 +777,8 @@ pub(crate) fn encode(s: &Settings) -> Result<Encoded, AppError> {
 
 /// Store `s` as the record, noting no change.
 pub async fn save(store: &Store, s: &Settings) -> Result<(), AppError> {
-    save_changed(store, s, Changed::default(), crate::now_unix_secs()).await
+    save_changed(store, s, Changed::default(), crate::now_unix_secs()).await?;
+    Ok(())
 }
 
 /// Which settings a save changes that hold the library still for a day: the sound or the subtitle
@@ -789,13 +791,13 @@ pub(crate) struct Changed {
 }
 
 /// [`save`], storing `at` with the record as the time of each change in `changed`
-/// (`Store::save_settings`).
+/// (`Store::save_settings`, which says when it is left out). Returns whether a time was stored.
 pub(crate) async fn save_changed(
     store: &Store,
     s: &Settings,
     changed: Changed,
     at: u64,
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     store.save_settings(encode(s)?, changed, at).await
 }
 
@@ -827,13 +829,16 @@ fn unraised(cause: &str) -> AppError {
 ///
 /// A stored record goes through [`fill_points`] and [`raise_stall_timeout_once`] first. A seed
 /// writes the [`STALL_TIMEOUT_RAISED_KEY`] row before the record, so a value the environment seeded
-/// is never raised, and a start that stops between the two writes seeds again.
+/// is never raised, and a start that stops between the two writes seeds again. The start of a
+/// stored record also warns of a time of change that lies in the future
+/// ([`warn_of_times_in_the_future`]).
 pub async fn load_or_seed(
     store: &Store,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Settings, AppError> {
     if let Some(stored) = load(store).await? {
         let filled = fill_points(store, stored).await?;
+        warn_of_times_in_the_future(store).await;
         return raise_stall_timeout_once(store, filled).await;
     }
     let seeded = Settings::seed(lookup)?;
@@ -850,8 +855,10 @@ pub async fn load_or_seed(
 
 /// `stored` with points, saved when it had none: those kept beside the record by an earlier start
 /// of this build ([`POINTS_KEPT_KEY`]), else those its two switches stand for (rule 5 of the points
-/// design). The build that wrote it compared copies by other rules, so this counts as a change of
-/// the points, noted in the same transaction once setup is finished (rule 27).
+/// design). A switch that differs from what the kept points stand for was turned in the build
+/// before, so they follow it ([`Points::turn_switches`]). The build that wrote the record compared
+/// copies by other rules, so this counts as a change of the points, noted in the same transaction
+/// once setup is finished (rule 27).
 ///
 /// Kept points that do not decode are passed over with a warning. A row that cannot be read stops
 /// the start as a record that cannot be read does, since an admin may have set what it holds, and
@@ -870,7 +877,9 @@ async fn fill_points(store: &Store, stored: Settings) -> Result<Settings, AppErr
         if points.is_err() {
             warn!("ui_settings row {POINTS_KEPT_KEY} does not decode; it is passed over");
         }
-        points.ok()
+        let mut points = points.ok()?;
+        points.turn_switches(stored.quality.prefer_hevc, stored.quality.prefer_hdr);
+        Some(points)
     });
     let from = match &kept {
         Some(_) => "the points kept from an earlier start of this version",
@@ -882,11 +891,46 @@ async fn fill_points(store: &Store, stored: Settings) -> Result<Settings, AppErr
         points: true,
         ..Changed::default()
     };
-    save_changed(store, &filled, changed, crate::now_unix_secs())
+    let noted = save_changed(store, &filled, changed, crate::now_unix_secs())
         .await
         .map_err(|e| unfilled(&cause(&e)))?;
-    info!("The stored settings had no points for the kinds of release; stored {from}");
+    let held = if noted {
+        ". No copy in the library is replaced, or deleted as a duplicate, for a day"
+    } else {
+        ""
+    };
+    info!("The stored settings had no points for the kinds of release; stored {from}{held}");
     Ok(filled)
+}
+
+/// Warn of each time a language setting or the points last changed that lies in the future, as one
+/// noted while the clock ran ahead does: the library is held still until a day after it. Times that
+/// cannot be read hold it still too, and are said here. Neither stops the start.
+async fn warn_of_times_in_the_future(store: &Store) {
+    let changes = match store.setting_changes().await {
+        Ok(changes) => changes,
+        Err(e) => {
+            warn!(
+                "When a language setting or the points last changed could not be read ({e}). \
+                 No copy in the library is replaced, or deleted as a duplicate, until it can be."
+            );
+            return;
+        }
+    };
+    let now = crate::now_unix_secs();
+    for (what, at) in [
+        ("a language setting", changes.languages),
+        ("the points of the kinds of release", changes.points),
+    ] {
+        if let Some(ahead) = at.and_then(|at| at.checked_sub(now)).filter(|n| *n > 0) {
+            warn!(
+                "The time {what} last changed lies in the future, {ahead} seconds from now, so \
+                 the clock is wrong now or was wrong then. No copy in the library is replaced, or \
+                 deleted as a duplicate, until a day after that time. Once the clock is right, \
+                 saving another change of {what} ends the wait a day later."
+            );
+        }
+    }
 }
 
 /// `stored` after the one raise of the stall timeout (rule 4 of the fetch-states design). A record
@@ -5256,17 +5300,117 @@ mod tests {
         }
     }
 
-    /// The kept points win over switches the build before was set to meanwhile, and the switches
-    /// then follow them.
+    /// The kept points come back as they were, but for a switch turned in the build before, which
+    /// changes the kinds it stands for (rulings 19 and 22 of the points plan).
     #[tokio::test]
     async fn the_kept_points_win_over_the_switches() {
-        let store = left_by_the_build_before(false, false).await;
-        let kept = serde_json::to_string(&set_by_an_admin()).unwrap();
-        store.set_ui_setting(POINTS_KEPT_KEY, kept).await.unwrap();
-        let s = load_or_seed(&store, &env(&[])).await.unwrap();
-        assert_eq!(s.points, Some(set_by_an_admin()));
-        assert!(s.quality.prefer_hevc && s.quality.prefer_hdr);
-        assert_eq!(load(&store).await.unwrap(), Some(s));
+        let mut kept = set_by_an_admin();
+        kept.dolby_vision_with_hdr10.points = -500;
+        assert_eq!(kept.switches(), (true, true));
+        let hevc_off = |points: &mut Points| points.hevc.points = 0;
+        let hdr_off = |points: &mut Points| points.hdr10_plus.points = 0;
+        for (hevc, hdr) in [(true, true), (false, true), (true, false), (false, false)] {
+            let mut want = kept.clone();
+            if !hevc {
+                hevc_off(&mut want);
+            }
+            if !hdr {
+                hdr_off(&mut want);
+            }
+            let store = left_by_the_build_before(hevc, hdr).await;
+            let row = serde_json::to_string(&kept).unwrap();
+            store.set_ui_setting(POINTS_KEPT_KEY, row).await.unwrap();
+            let s = load_or_seed(&store, &env(&[])).await.unwrap();
+            assert_eq!(s.points, Some(want), "HEVC {hevc}, HDR {hdr}");
+            assert_eq!((s.quality.prefer_hevc, s.quality.prefer_hdr), (hevc, hdr));
+            assert_eq!(load(&store).await.unwrap(), Some(s));
+        }
+    }
+
+    /// The first start of this build holds the library for a day, and says so only when it does.
+    #[tokio::test]
+    async fn a_fill_that_notes_a_time_says_that_nothing_is_replaced_for_a_day() {
+        for setup_finished in [true, false] {
+            let store = left_by_the_build_before(true, false).await;
+            if setup_finished {
+                store.mark_setup_finished(1).await.unwrap();
+            }
+            let (s, logs) = crate::test_log::capture_async(
+                tracing::Level::INFO,
+                load_or_seed(&store, &env(&[])),
+            )
+            .await;
+            s.unwrap();
+            assert!(logs.contains("had no points"), "{logs}");
+            assert_eq!(
+                logs.contains(
+                    "No copy in the library is replaced, or deleted as a duplicate, for a day"
+                ),
+                setup_finished,
+                "{logs}"
+            );
+        }
+    }
+
+    /// A time noted while the clock ran ahead holds the library until a day after it, so each start
+    /// says so once, for the languages and for the points.
+    #[tokio::test]
+    async fn a_time_in_the_future_is_warned_about_at_start_up() {
+        let now = crate::now_unix_secs();
+        for (key, names) in [
+            ("languages_changed_at", "language setting"),
+            ("points_changed_at", "points"),
+        ] {
+            for (at, warned) in [(now + 3 * 86_400, 1), (now - 60, 0)] {
+                let store = Store::in_memory();
+                load_or_seed(&store, &env(&[])).await.unwrap();
+                store.set_ui_setting(key, at.to_string()).await.unwrap();
+                let (s, logs) = crate::test_log::capture_async(
+                    tracing::Level::WARN,
+                    load_or_seed(&store, &env(&[])),
+                )
+                .await;
+                assert!(s.is_ok());
+                assert_eq!(logs.matches("lies in the future").count(), warned, "{logs}");
+                assert_eq!(logs.contains(names), warned == 1, "{logs}");
+            }
+        }
+        // A time that does not read is said too, and stops no start.
+        let store = Store::in_memory();
+        load_or_seed(&store, &env(&[])).await.unwrap();
+        store
+            .set_ui_setting("points_changed_at", "yesterday".into())
+            .await
+            .unwrap();
+        let (s, logs) =
+            crate::test_log::capture_async(tracing::Level::WARN, load_or_seed(&store, &env(&[])))
+                .await;
+        assert!(s.is_ok());
+        assert_eq!(logs.matches("WARN").count(), 1, "{logs}");
+    }
+
+    /// With every HDR and Dolby Vision kind below 0 the switch has no number to raise, so the group
+    /// goes on saying that it is off, as the points do.
+    #[test]
+    fn the_quality_group_says_what_the_points_stand_for() {
+        let mut points = Points::default();
+        for kind in [
+            &mut points.hdr10,
+            &mut points.hdr10_plus,
+            &mut points.hlg,
+            &mut points.dolby_vision_with_hdr10,
+            &mut points.dolby_vision_only,
+        ] {
+            kind.points = -5;
+        }
+        let mut s = seeded(&[]);
+        s.points = Some(points.clone());
+        s.set_quality(QualitySettings {
+            prefer_hdr: true,
+            ..QualitySettings::default()
+        });
+        assert_eq!(s.points, Some(points));
+        assert!(!s.quality.prefer_hdr);
     }
 
     /// Kept points that cannot be read may be ones an admin set, so the start stops as it does for
@@ -5364,9 +5508,10 @@ mod tests {
             let store = Store::in_memory();
             match path {
                 0 => save(&store, &s).await.unwrap(),
-                1 => save_changed(&store, &s, Changed::default(), 5)
-                    .await
-                    .unwrap(),
+                1 => {
+                    let noted = save_changed(&store, &s, Changed::default(), 5).await;
+                    assert!(!noted.unwrap());
+                }
                 2 => store
                     .begin_account_move(crate::account_move::MoveState::default(), &s)
                     .await

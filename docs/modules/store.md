@@ -91,9 +91,10 @@ In tests, `fail_ui_setting_row_reads(Some(key))` makes every `try_ui_setting_row
 Another value, under `account_move::MOVE_KEY`, is the state of a move to another debrid account as JSON text (`account_move.md`).
 A third, under `languages_changed_at`, is the unix time a save last changed the sound or subtitle language, and `points_changed_at` is the same for the points, a "Never" or the step.
 `save_settings(settings, changed, at)` writes the settings record, and the time under each key `changed` names, in one transaction (`app_state.md`).
-It leaves the times out for a database's first record, and while first-start setup is unfinished, since nothing is deleted or replaced before then.
+It leaves the times out for a database's first record, and while first-start setup is unfinished, since nothing is deleted or replaced before then, and returns whether it stored one.
 `Store::languages_changed_at` and `Store::points_changed_at` read them, and fail on a time that does not read, because "never changed" would let copies be replaced on the day of a change (rule 14 of the design `docs/superpowers/specs/2026-12-21-checking-unread-files-design.md`, rule 27 of `docs/superpowers/specs/2026-12-21-points-design.md`).
-`Store::settling` says whether the day after either is still running.
+All of these go through `setting_changes`, which reads both times in one transaction (`the_times_of_the_settings_changes_are_read_together`).
+`SettingChanges::settling` says whether the day after either is still running, and `Store::settling` reads the times and asks it.
 The row `points_kept` is a second copy of the record's points (`settings.md`).
 Every transaction that writes the record writes both rows, through `SettingsRows`.
 

@@ -147,6 +147,9 @@ pub(crate) const KIND_LIMITS: RangeInclusive<i64> = -10_000..=10_000;
 /// What the step can be (rule 2).
 pub(crate) const STEP_LIMITS: RangeInclusive<i64> = 1..=10_000;
 
+/// The points of each HDR and Dolby Vision kind where the switch "HDR" was on (rule 5).
+const HDR_ON: i32 = 4;
+
 /// What an admin set for one kind: its points, and whether "Never" is ticked.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
 pub struct Kind {
@@ -301,7 +304,7 @@ impl Points {
         }
         if prefer_hdr {
             for kind in points.hdr_kinds() {
-                kind.points = 4;
+                kind.points = HDR_ON;
             }
         }
         points
@@ -325,17 +328,22 @@ impl Points {
         (self.hevc.points > 0, hdr)
     }
 
-    /// Set the points the switches stand for as [`Points::seeded`] does, each only where these
-    /// points stand for its other position. "Never" stays as it is.
+    /// Turn each switch these points stand for the other position of. HEVC gets the points
+    /// [`Points::seeded`] gives it. HDR turned off takes every HDR and Dolby Vision kind above 0 to
+    /// 0, and turned on every one at 0 to 4: a number below 0 is one an admin gave to avoid a kind,
+    /// and stays, even where that leaves no kind for the switch to turn on. "Never" stays too.
     pub(crate) fn turn_switches(&mut self, prefer_hevc: bool, prefer_hdr: bool) {
         let (hevc, hdr) = self.switches();
-        let mut seeded = Points::seeded(prefer_hevc, prefer_hdr);
         if hevc != prefer_hevc {
-            self.hevc.points = seeded.hevc.points;
+            self.hevc.points = Points::seeded(prefer_hevc, prefer_hdr).hevc.points;
         }
         if hdr != prefer_hdr {
-            for (kind, seeded) in self.hdr_kinds().into_iter().zip(seeded.hdr_kinds()) {
-                kind.points = seeded.points;
+            for kind in self.hdr_kinds() {
+                kind.points = match kind.points {
+                    0 if prefer_hdr => HDR_ON,
+                    1.. if !prefer_hdr => 0,
+                    points => points,
+                };
             }
         }
     }
@@ -547,6 +555,52 @@ mod tests {
             ..Points::default()
         };
         assert_eq!(p.switches(), (false, false));
+    }
+
+    /// Ruling 22 of the points plan: a number below 0 is one an admin gave to avoid a kind, and no
+    /// switch raises it.
+    #[test]
+    fn a_switch_that_is_turned_leaves_a_negative_number() {
+        let was = Points {
+            hdr10: kind(4),
+            hlg: kind(9),
+            dolby_vision_only: kind(-500),
+            sdr: kind(3),
+            ..Points::default()
+        };
+        let mut p = was.clone();
+        p.turn_switches(true, true);
+        assert_eq!(p, was, "neither is turned");
+        p.turn_switches(true, false);
+        let off = Points {
+            hdr10: kind(0),
+            hlg: kind(0),
+            ..was.clone()
+        };
+        assert_eq!(p, off);
+        p.turn_switches(true, true);
+        let on = Points {
+            hdr10: kind(4),
+            hdr10_plus: kind(4),
+            hlg: kind(4),
+            dolby_vision_with_hdr10: kind(4),
+            ..was.clone()
+        };
+        assert_eq!(p, on);
+        // HEVC is one kind, whatever its number was.
+        for (points, on, becomes) in [
+            (35, false, 0),
+            (-7, true, 15),
+            (-7, false, -7),
+            (35, true, 35),
+        ] {
+            let mut p = Points {
+                hevc: kind(points),
+                ..Points::default()
+            };
+            p.turn_switches(on, false);
+            assert_eq!(p.hevc.points, becomes, "{points} {on}");
+        }
     }
 
     /// Decoding never gives a number beyond the limits, whatever wrote it.
