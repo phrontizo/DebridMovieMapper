@@ -733,12 +733,13 @@ pub fn gains_the_step(
     gains >= i64::from(points.step)
 }
 
-/// Which of `copies`, those of one film, set no bar for a release (ruling 43 of the points plan):
-/// those that rank above the best checked copy within the highest resolution, though a slot would
-/// not leave that one for them ([`Weight::may_displace`]), such as an AVI of the same resolution.
-/// Such a copy neither serves the film nor costs the checked one its place, so it must not hold back
-/// the replacement of the copy that serves. One that still has to be read is not among them: it
-/// holds back every swap ([`bar`]).
+/// Which of `copies`, those of one film, set no bar for a release while they do not serve the film
+/// (rulings 43 and 50 of the points plan): those that rank above the best checked copy within the
+/// highest resolution, though a slot would not leave that one for them ([`Weight::may_displace`]),
+/// such as an AVI of the same resolution. Beside a checked copy that serves, such a copy gets no
+/// slot and costs that one nothing, so it must not hold back its replacement. Whether it is the
+/// copy that serves is the caller's to ask, and that one always sets the bar. One that still has to
+/// be read is not among them: it holds back every swap ([`bar`]).
 pub fn set_no_bar(prefs: &QualityPrefs, copies: &[Option<QualitySummary>]) -> Vec<bool> {
     let highest = prefs.max_resolution.height();
     // The weight of each copy within the highest resolution. One above it sets no bar beside them.

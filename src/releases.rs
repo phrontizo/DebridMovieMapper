@@ -782,7 +782,7 @@ mod tests {
     /// camera recording, a release neither ready nor shared, one of several seasons, and one turned
     /// away or corrected away are refused, above the cap as within it.
     #[test]
-    fn only_the_cap_makes_a_release_pickable_anyway() {
+    fn a_release_above_the_cap_is_pickable_anyway() {
         let held = held();
         let facts = held.facts();
         let film = film();

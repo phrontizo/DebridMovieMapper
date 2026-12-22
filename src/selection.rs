@@ -911,6 +911,22 @@ fn largest_holder<'a>(holders: &[FilmHolder<'a>], tmdb: u64) -> Option<(String, 
         .map(|(_, hash, path)| (hash.clone(), path))
 }
 
+/// The torrent the VFS serves the film `tmdb` from while no slot names one, by lowercased hash, of
+/// the `records` in the torrents `present` ([`largest_holder`]).
+pub(crate) fn film_shown_without_a_slot(
+    records: &[(String, TorrentRecord)],
+    present: &[&TorrentInfo],
+    tmdb: u64,
+) -> Option<String> {
+    let present_by_hash: HashMap<String, &TorrentInfo> = present
+        .iter()
+        .map(|t| (t.hash.to_ascii_lowercase(), *t))
+        .collect();
+    let holders = film_holders(records, &present_by_hash);
+    let (hash, _) = largest_holder(holders.get(&tmdb)?, tmdb)?;
+    Some(hash)
+}
+
 /// Per title (`(is_movie, tmdb_id)`), the request of the first owned record (present or not) that
 /// records the title's languages (an `original_language`): a mirror record lacks them until the
 /// upgrade pass backfills them, so the title's other records stand in for it.

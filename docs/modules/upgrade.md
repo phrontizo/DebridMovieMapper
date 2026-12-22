@@ -160,7 +160,10 @@ A pack is treated the same way (`read_of_pack`).
 Both the **movie** and **per-episode** paths try the ranked candidates in order until one stages successfully (in-tick fall-through — the same pattern the pack-correction and consolidation loops already use — so a structurally-unusable top candidate, e.g. a pack missing the target episode, no longer blocks the slot; a gated-off downgrade still stops the whole list, since it is direction-homogeneous), then `apply_upgrade` stages the winning CACHED release, idle-gated swaps the `selection` slot(s), and prunes the superseded torrent(s).
 For a movie that is every within-ceiling copy of the film (`supersede_hashes`; an over-ceiling copy too only with `ALLOW_RESOLUTION_DOWNGRADE` on, when the film's slot holds it as a stopgap, or when it has the wrong sound, so one of a ruled-out kind stays under that setting), less the torrents rule 40 keeps (see "A film in a set" below), so an adopted movie upgrade leaves one copy of the film besides those, whatever `DEDUP_REMOVE_DUPLICATES` says.
 A copy that ranks above the best checked one but could not take the slot from it, such as an AVI of the same resolution, sets no bar for the film, and the swap replaces it only when the new copy makes it redundant (`points::set_no_bar`, ruling 43 of the points plan, `a_copy_that_can_neither_serve_nor_delete_sets_no_bar_for_a_film`).
-Otherwise the release would have to beat a file that neither serves nor goes, and the film would stay on the lesser checked copy.
+Otherwise the release would have to beat a file that the checked copy in the slot keeps from serving, and the film would stay on that lesser copy.
+The copy that serves the film always sets the bar, whatever it counts as (`serves_the_film`, ruling 50 of the points plan): the one the slot names, or the one the VFS shows when no slot names a copy in the account.
+So a film that plays an AVI Remux beside a checked 1080p WEB copy is not moved to a BluRay release (`the_copy_that_serves_a_film_sets_the_bar_though_nothing_checked_it`).
+When it cannot be told which copy is shown, each of them sets the bar.
 Both swap paths, `apply_upgrade` (movie, per-episode, pack-served and over-ceiling pack correction) and full-season consolidation, prune through `prune_behind_staged`, which prunes the superseded copies only while the staged copy's record still stands (`staged_copy_stands`): if dedup removes the just-staged copy after its fresh-title skip (`UPGRADE_IDLE_SECS`) has run out, or the scan places its files without the title it was staged for, the old copy is kept and the swap defers (`the_swap_prunes_nothing_behind_a_staged_record_that_no_longer_stands`).
 A staged copy the scan placed as a set that holds the title still stands.
 
@@ -283,11 +286,14 @@ A film or an episode with a kept file is left alone (`a_kept_film_and_a_kept_epi
 A search for a file with the wrong sound that finds nothing it can take is noted on its reading, and made again after a week or once a changed setting has settled (`Store::note_searched`, `languages::search_due`, rule 30, `a_search_that_found_nothing_is_not_repeated_for_a_week`).
 A release dropped because dedup would remove it counts as nothing found (`a_file_whose_only_release_was_dropped_for_dedup_has_had_its_search`).
 A search that failed, or a swap that was put off, is not noted (`a_deferred_search_is_tried_again_the_next_day`).
-A file of two episodes is noted once each has had its search and one of them found nothing (`a_file_with_two_episodes_is_not_searched_out_while_one_search_was_deferred`).
+A file of two episodes is noted once each has had its search and one of them found nothing, whatever the search is for (`a_file_with_two_episodes_is_not_searched_out_while_one_search_was_deferred`, `PackSearches`, `a_file_of_two_episodes_waits_only_once_both_were_searched_for`).
 A file read and found unchecked waits the same way when it sets the bar of a film, of an episode held alone, or of an episode a pack serves (ruling AK of the unread-files plan, `a_pass_adds_at_most_60_releases`, `an_unchecked_episode_whose_search_found_nothing_waits_a_week`).
 So does a file of a ruled-out kind (ruling 3 of the points plan), whose wait a change of the points ends too, once its day is over (`due_a_search`, `a_ruled_out_file_whose_search_found_nothing_waits_a_week_or_for_other_points`).
 When a pack's sample promises nothing for the pack's other files, the search counts for each of them that would wait, so the whole pack waits its week and is not searched for on every pass with another file as its sample (ruling 2 of the points plan, `a_pack_of_unchecked_files_that_finds_nothing_waits_a_week`).
-A file that was never read, such as an AVI, has no reading to note the search on, and is searched for on every pass.
+Before that the sample's results are judged against each of those files, also when the sample's own candidates all turned out to be packs (`a_file_a_result_of_the_sample_would_improve_is_not_noted_as_searched_for`).
+A file nothing can read, such as an AVI, has no reading to note the search on.
+The time of its search is kept in memory, by hash and path, and it waits its week too, whether it is unchecked or of a ruled-out kind (`SEARCHED_UNREAD`, `stays_unchecked`, ruling 52 of the points plan, `an_avi_whose_search_found_nothing_waits_a_week_too`).
+A restart costs such a file one search more.
 
 **A copy of a ruled-out kind is replaced by any release that is of none** (rules 22 to 25 and 28 of the points design), whatever their points, when the release is ready, within the cap and passes its check (`points::improvement`, `a_ruled_out_copy_is_replaced_by_a_release_with_fewer_points`).
 A release of a ruled-out kind replaces nothing, so with every codec ruled out nothing is fetched and nothing goes (`with_every_codec_ruled_out_nothing_is_fetched_and_nothing_goes`).
@@ -305,6 +311,14 @@ A check that gives no answer ends a film's visit, and an episode's search, so th
 `turn_down` counts it for the title, once a pass, in `UNANSWERED`; from the third pass on, the film path, the episode searches, rule 26, pack correction and consolidation skip it for the title until a restart, and try the releases below it (`a_release_whose_check_never_answers_is_passed_over_from_the_fourth_pass`).
 A pick neither counts nor asks.
 
+**A release that was of no use is not staged again for a week** (ruling 51 of the points plan).
+A search can call a release ready that the debrid service does not hold, and one that is ready can have tracks the check cannot read.
+Both are deleted and not blacklisted, so every pass would stage them again, and 60 of them would use up its adds before the titles behind them were reached.
+`OF_NO_USE` keeps the time of each for its title, in memory, and drops those older than a week.
+`rank_changes`, a pack's replacement and consolidation skip it (`passed_over_for_now`, `a_release_that_was_of_no_use_is_not_staged_again_for_a_week`, `a_pack_that_was_not_ready_is_not_staged_again_for_a_week`).
+A release for which no lookup after the add was answered is not remembered, since that says nothing of it (`a_release_nobody_answered_for_is_not_remembered_as_of_no_use`).
+A fetch and a pick neither note nor ask (`a_pick_and_a_fetch_do_not_ask_what_was_of_no_use`).
+
 **A pack whose every copy has the wrong sound is replaced by one pack** before phase (1) (`replace_wrong_sound_packs`, rule 26).
 It takes a pack that is `Verified`, holds one season and could be deleted by the swap (`may_replace_whole`), whose every episode it serves, by its slot or with no slot as in rule 27, has a file with the wrong sound, one of them due a search.
 Files of a ruled-out kind may stand beside those with the wrong sound, since neither is worth keeping (`a_pack_of_wrong_sound_and_ruled_out_files_is_replaced_by_one_pack`).
@@ -319,7 +333,9 @@ So does a pack of two seasons, and one the swap could not delete, from the start
 Every episode the old pack serves has to gain at least the step at its own file, or be of a ruled-out kind there (`a_better_pack`, `a_pack_is_replaced_by_a_pack_when_every_episode_gains`, `a_better_pack_gains_the_step_for_every_episode`).
 When one does not, the episodes go one at a time (`a_pack_with_one_better_file_goes_one_episode_at_a_time`).
 Phase (2) asks this with what its search for the sample found, so it costs no search of its own.
-It asks only for a pack that serves every episode it holds, each file of which was read, is kept by nobody and is due a search, and that the swap could delete (`may_replace_whole`).
+It asks only when the swap could delete the pack (`may_replace_whole`) and every file the pack serves was read, is kept by nobody and is due a search.
+An episode whose slot names another copy in the account does not hold the pack back and keeps its slot (`serves_the_rest_elsewhere`, ruling 53 of the points plan, `a_pack_beside_a_better_single_is_replaced_whole`).
+One the pack does not serve for any other reason does (`an_episode_left_out_for_another_reason_keeps_the_pack`).
 A pack on offer is judged against each episode's file (`ServedFile::goes_for_a_pack`) by its release before it is staged, then by its files' names, then by what its check read.
 It gives up no source for a file unchecked only for its languages (`a_pack_gives_up_no_source_for_a_pack_s_subtitles`).
 Unchecked files alone, at as many points, still go one at a time.
@@ -328,6 +344,7 @@ A pack above the ceiling is judged at each file as well: phase (2) offers its fi
 **A pack still being read waits** (planning decision 3 of the unread-files plan, `languages::Judged::still_being_read`).
 While one of a pack's files is due a read and its newest reading is under a day old, neither rule 26 nor phase (2) replaces any of its files for their sound or for a ruled-out kind, and pack correction leaves it alone too.
 Once the rest is read and has the wrong sound, one pack replaces it; when the rest is still unread a day later, phase (2) replaces the files read (`a_pack_half_read_waits_a_day_for_the_rest`, `a_ruled_out_file_of_a_pack_half_read_waits_a_day_for_the_rest`, and for pack correction `a_pack_above_the_cap_half_read_waits_a_day_for_the_rest`).
+For a file of a ruled-out kind, those due for their picture alone count as well, so a pack read before DMM read pictures waits up to a day for the rest (`still_being_read_for_its_kinds`, ruling 54 of the points plan, `a_ruled_out_file_waits_a_day_for_the_pictures_of_its_pack`).
 A file an admin keeps is not waited for.
 
 **A pack is read before its swap** (rule 28 and ruling Z of the unread-files plan).
@@ -437,6 +454,7 @@ One whose files were read before and are all of the same kinds is not even stage
 Consolidation leaves an episode's slot alone when a copy that stays in the account ranks above the pack's file of it, since the next repoint would only move the slot back (`left_to_better_copies`, ruling 38 of the points plan, `a_pack_leaves_the_slot_of_a_better_copy_that_stays`).
 It counts those copies before it stages a pack and again as it learns what the pack's files are.
 A copy that keeps a slot so is not pruned, though the pack turns out to hold every episode of it (`a_copy_left_its_slot_is_not_deleted_for_an_episode_that_has_not_aired`).
+Which copies those are is read once consolidation holds `AppState::redundant_removal`, since the scan can move a slot while it waits (`a_copy_given_a_slot_while_consolidation_waits_is_not_deleted`).
 When fewer than two of the show's copies then supply an episode the pack would take, there is nothing to gather and the pack is not staged, or is dropped and remembered.
 A torrent whose files all sit beside the show, with no episode read (rule 42), is a copy with no `provides`, so no phase replaces or prunes it as the show's copy; when another title it holds is upgraded, it stays while the show is kept (`a_torrent_whose_files_sit_beside_the_show_is_never_upgraded_or_pruned`).
 Every show swap prunes through `prunable_after_swap`, as a film's does: phases (1) and (2) move the slot and keep the old singleton or pack while another kept title needs it or rule 31 protects it, and consolidation keeps such a superseded copy while every slot still moves to the new pack.

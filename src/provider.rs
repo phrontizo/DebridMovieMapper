@@ -337,6 +337,9 @@ pub struct MockProvider {
     /// Torrent ids whose `get_torrent_info` returns a `reqwest::Error` (a transient failure), so a
     /// test can drive `stage_and_verify`'s `Deferred` classification for one specific staged candidate.
     pub fail_info_ids: std::collections::HashSet<String>,
+    /// When `Some(n)`, the first `n` `get_torrent_info` calls are answered and every later one
+    /// fails (as with `fail_info_ids`), so a test can take the provider down after an add's lookup.
+    pub fail_info_after: Option<usize>,
     /// Infohashes whose `add_magnet` returns a `reqwest::Error`, so a test can drive the acquisition
     /// engine's "add failed → try the next candidate" fall-through for one specific candidate.
     pub fail_add_magnet_hashes: std::collections::HashSet<String>,
@@ -397,8 +400,15 @@ impl DebridProvider for MockProvider {
         Ok(self.torrents.clone())
     }
     async fn get_torrent_info(&self, id: &str) -> Result<TorrentInfo, reqwest::Error> {
-        self.info_calls.lock().unwrap().push(id.to_string());
-        if self.fail_info_ids.contains(id) {
+        let calls = {
+            let mut calls = self.info_calls.lock().unwrap();
+            calls.push(id.to_string());
+            calls.len()
+        };
+        let down = self
+            .fail_info_after
+            .is_some_and(|answered| calls > answered);
+        if down || self.fail_info_ids.contains(id) {
             // Drive an immediate URL-parse failure to produce a reqwest::Error without any I/O
             // (mirrors the fail_get_torrents path), so stage_and_verify classifies it as Deferred.
             return reqwest::Client::new()

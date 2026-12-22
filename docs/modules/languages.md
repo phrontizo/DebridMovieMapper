@@ -174,5 +174,7 @@ It compares the codes `probe::to_iso639_2` gives, so `en` and `eng` are one lang
 A change counts only when its day was still running at the last search, or began after it: a later search already used the new setting.
 `Judged::still_being_read` says whether the reading job is still going through a torrent: one of its files that nobody keeps is due a read, and its newest reading is less than `HALF_READ_WAIT_SECS` (a day) old.
 The upgrade pass then replaces none of its files for its sound, so a pack in the wrong language throughout is replaced by one pack (planning decision 3 of the unread-files plan, `a_torrent_is_still_being_read_for_a_day_after_its_newest_reading`).
+`still_being_read_for_its_kinds` counts a file due for its picture alone too, and the pass asks it for a file of a ruled-out kind (ruling 54 of the points plan, `upgrade.md`).
+`was_read` says whether a file has a reading at all.
 
 `languages::fixtures`, for tests only, builds the tracks and the readings the tests of other modules share.

@@ -40,7 +40,7 @@ This is `acquire`'s order without the steps it can take only after an add: the a
 
 `pickable(line, marks)` answers how a line can be picked: `Pick::Plain` for a ranked line, `Pick::OverTheCap` for a line above the resolution cap (rule 17 of the numbering design, `docs/superpowers/specs/2026-12-16-episode-numbering-design.md`), and `Pick::RuledOut(kind)` for one within it whose `kind` an admin ruled out (rule 32 of the points design, `a_ruled_out_release_can_be_picked_anyway`).
 A line that is both above the cap and of a ruled-out kind is `OverTheCap`.
-It refuses a camera recording and a release neither ready nor shared, whatever else drops them (`Filtered`, by `settings_alone`), one of several seasons (`SeveralSeasons`), one corrected away (`CorrectedAway`) and one turned away (`TurnedAway`, decision 8), in that order, above the cap as within it (`only_the_cap_makes_a_release_pickable_anyway`).
+It refuses a camera recording and a release neither ready nor shared, whatever else drops them (`Filtered`, by `settings_alone`), one of several seasons (`SeveralSeasons`), one corrected away (`CorrectedAway`) and one turned away (`TurnedAway`, decision 8), in that order, above the cap as within it (`a_release_above_the_cap_is_pickable_anyway`).
 A line that failed one of DMM's checks can be picked (rule 8).
 The title page offers "Pick this release" on a `Plain` line and "Pick anyway" on an `OverTheCap` or a `RuledOut` line, and no pick on any other.
 

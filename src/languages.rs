@@ -573,6 +573,14 @@ impl Judged {
         torrent.files.get(path)?.searched_at
     }
 
+    /// Whether the file has a reading to judge it by. An AVI never has one.
+    pub(crate) fn was_read(&self, hash: &str, path: &str) -> bool {
+        self.torrents
+            .get(&hash.to_ascii_lowercase())
+            .and_then(|torrent| torrent.files.get(path))
+            .is_some_and(|file| file.read)
+    }
+
     /// Whether the tracks of the file state a wanted language, so it is no dub whatever its name
     /// says.
     pub(crate) fn states_the_language(&self, hash: &str, path: &str) -> bool {
@@ -588,13 +596,27 @@ impl Judged {
     /// throughout is replaced by one pack and not file by file (planning decision 3 of the
     /// unread-files plan).
     pub(crate) fn still_being_read(&self, hash: &str, now: u64) -> bool {
+        self.half_read(hash, now, |file| file.standing == Standing::Due)
+    }
+
+    /// The same for a file of a ruled-out kind, which waits for the files due a read for their
+    /// picture alone as well (ruling 54 of the points plan).
+    pub(crate) fn still_being_read_for_its_kinds(&self, hash: &str, now: u64) -> bool {
+        self.half_read(hash, now, |file| {
+            file.standing == Standing::Due || file.kinds_due
+        })
+    }
+
+    /// Whether one of the files of the torrent `hash` that nobody keeps is `due` and its newest
+    /// reading is under [`HALF_READ_WAIT_SECS`] old at `now`.
+    fn half_read(&self, hash: &str, now: u64, due: impl Fn(&JudgedFile) -> bool) -> bool {
         let Some(torrent) = self.torrents.get(&hash.to_ascii_lowercase()) else {
             return false;
         };
         let files = || torrent.files.values();
-        let due = files().any(|f| f.standing == Standing::Due && f.kept_but_for.is_none());
+        let one_is_due = files().any(|f| due(f) && f.kept_but_for.is_none());
         let newest = files().filter_map(|f| f.read_at).max();
-        due && newest.is_some_and(|at| now < at.saturating_add(HALF_READ_WAIT_SECS))
+        one_is_due && newest.is_some_and(|at| now < at.saturating_add(HALF_READ_WAIT_SECS))
     }
 
     /// Whether an admin keeps a file of the torrent, whose torrent is then never removed for
