@@ -1,6 +1,6 @@
 # Collections: design
 
-Status: waiting for the owner's approval.
+Status: approved by the owner on 22 December 2026.
 
 The owner asked on 22 December 2026: "In the tmdb results, can there be the option of viewing movie collections? E.g. 1220566 is part of the Cairo Trilogy."
 TMDB groups films into collections, and film 1220566, Eagles of the Republic (2025), is in "The Cairo Trilogy" with The Nile Hilton Incident (2017) and Cairo Conspiracy (2022).
