@@ -73,7 +73,8 @@ services:
       - AUDIO_LANGUAGE=${AUDIO_LANGUAGE:-}
       # Required subtitle language: 2- or 3-letter ISO code, or "none" = skip the subtitle check (default none).
       - SUBTITLE_LANGUAGE=${SUBTITLE_LANGUAGE:-}
-      # Prefer HEVC/x265 (default true) / HDR (default false).
+      # Whether HEVC (default true) and HDR or Dolby Vision (default false) earn points in a new
+      # database. The Settings page sets the points afterwards.
       - PREFER_HEVC=${PREFER_HEVC:-}
       - PREFER_HDR=${PREFER_HDR:-}
       # How long (secs) a copy may go with nothing of it arriving before it is replaced (default 86400, min 3600).

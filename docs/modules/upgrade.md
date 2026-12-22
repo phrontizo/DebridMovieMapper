@@ -277,7 +277,7 @@ When TMDB gives no languages for a title under the sound setting `original`, non
 A file unchecked only for its subtitles or for an assumed language also keeps a source of as many points, whatever the resolution of the new release, for a film, an episode alone, an episode of a pack and an episode a consolidation gathers (`keeps_the_tier`, `points::keeps_the_source`, `a_film_without_its_subtitles_is_not_replaced_by_a_lower_tier_or_resolution`, `consolidation_gives_up_no_source_for_a_file_s_subtitles`).
 The source is that of the copy that sets the bar: `points::bar` gives its quality with what that copy's file counts as, so two copies of equal quality are never mistaken for each other.
 
-A copy with the wrong sound sets no bar and no resolution floor (`a_wrong_sound_copy_sets_no_floor_for_a_corrective_downgrade`).
+A copy with the wrong sound sets no bar and no floor (`a_wrong_sound_copy_sets_no_floor_for_a_corrective_downgrade`).
 With a live pick, the film swap replaces every copy with the wrong sound, one better than the pick too (`a_swap_past_a_pick_replaces_a_better_copy_with_the_wrong_sound`).
 A pack above the cap whose files phase (2) replaced for their sound is no longer owned when phase (3) looks for packs to correct, and phase (3) does not search again for a pack rule 26 searched for in the same visit (`a_pack_replaced_for_its_sound_is_not_corrected_for_its_size`, `a_pack_searched_for_its_sound_is_not_searched_for_again_for_its_size`).
 A swap waits when a file it would replace no longer has the wrong sound, or is kept, since the pass read it (`a_file_read_again_in_the_wanted_sound_while_the_pass_ran_is_not_replaced`, `a_file_kept_while_the_pass_ran_is_not_replaced`).

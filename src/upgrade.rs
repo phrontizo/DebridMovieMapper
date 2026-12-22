@@ -5035,8 +5035,8 @@ async fn try_upgrade_movie(
         ..owned_rec.request.clone()
     };
     // 2. Scrape fresh candidates for this title, then rank the cached target-improvements not
-    //    already owned/blacklisted (best-score-first). A scrape failure is transient → Deferred
-    //    (retry next tick).
+    //    already owned/blacklisted (best first by `release::rank_key`). A scrape failure is
+    //    transient → Deferred (retry next tick).
     let raws = app
         .scraper
         .find(&req.imdb_id, MediaKind::Movie, None, None)
@@ -5840,10 +5840,10 @@ fn season_owned_quality(
 /// Pure: is `season` worth consolidating? Only when ≥2 owned records supply episodes of it (genuine
 /// scatter to merge). With a single owned record (e.g. a one-aired-episode season held as a
 /// singleton), adopting an equal-quality single-episode "pack" is a lateral move, not a
-/// consolidation — and because the no-regression gate is `>=` (not a strict gain), two equal cached
-/// releases would swap A→B→A every daily tick (add + 4 MB probe + delete + selection churn →
-/// spurious Jellyfin re-notify). Once episodes accumulate into ≥2 records the season consolidates; a
-/// single record is left for the acquisition path to fill.
+/// consolidation — and because a pack may gather an episode for a loss of less than the step
+/// (`points::may_gather`), two equal cached releases would swap A→B→A every daily tick (add + 4 MB
+/// probe + delete + selection churn → spurious Jellyfin re-notify). Once episodes accumulate into ≥2
+/// records the season consolidates; a single record is left for the acquisition path to fill.
 fn season_has_scatter(owned: &[(String, TitleCopy)], season: u32) -> bool {
     owned
         .iter()
@@ -9508,10 +9508,11 @@ async fn consolidate_show_seasons(
         // Consolidation only makes sense when there are ≥2 owned records to MERGE for this season.
         // With a single owned record (e.g. a one-aired-episode season held as a singleton), adopting
         // an equal-quality single-episode "pack" is a lateral move, not a consolidation — and because
-        // the no-regression gate is `>=` (not a strict gain), two equal cached releases would swap
-        // A→B→A every daily tick (add + 4 MB probe + delete + selection churn → spurious Jellyfin
-        // re-notify). Require genuine scatter to merge. (Once episodes accumulate into ≥2 records the
-        // season is consolidated; a single record is left for the acquisition path to fill.)
+        // a pack may gather an episode for a loss of less than the step (`points::may_gather`), two
+        // equal cached releases would swap A→B→A every daily tick (add + 4 MB probe + delete +
+        // selection churn → spurious Jellyfin re-notify). Require genuine scatter to merge. (Once
+        // episodes accumulate into ≥2 records the season is consolidated; a single record is left for
+        // the acquisition path to fill.)
         if !season_has_scatter(owned, season) {
             continue;
         }

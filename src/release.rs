@@ -46,7 +46,7 @@ impl Container {
 }
 
 /// Source/release tier. `Cam` covers cam/telesync/telecine/screener/R5/workprint/pre-DVD — these
-/// are hard-rejected (the quality floor). The rest rank by tier (REMUX > BluRay > WEB > HDTV).
+/// are hard-rejected (the quality floor). The points say how the rest rank.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
     Cam,
@@ -58,7 +58,8 @@ pub enum Source {
 }
 
 impl Source {
-    /// Ranking bonus by tier. `Cam` is rejected before this is consulted.
+    /// The number a stored quality records the source as (`points::Source::of_tier` reads it back).
+    /// `Cam` and `Other` have 0.
     pub fn tier_score(self) -> i64 {
         match self {
             Source::Remux => 8_000,
@@ -110,11 +111,6 @@ pub struct ReleaseInfo {
 }
 
 impl ReleaseInfo {
-    /// Whether the name states a picture other than SDR, which the release list shows as "HDR".
-    pub fn hdr(&self) -> bool {
-        self.picture.is_some_and(|picture| picture != Picture::Sdr)
-    }
-
     /// The kinds its points are counted from (`points.rs`): its file's where DMM read it, else
     /// those its names state.
     pub fn kinds(&self) -> Kinds {
@@ -285,7 +281,7 @@ static TS_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:^|[ .\-_])ts[ .
 // explicit `web-dl`/`webrip`/etc. checks miss. Separator-bounded (start/end, space, `.`, `-` or `_`
 // on both sides; it only ever sees one line, so no `\n`) so it matches `WEB` as a standalone token
 // but not a substring of another word (`webrip` is handled explicitly; `spiderweb` won't match).
-// Without this, a bare-`WEB` release falls to `Source::Other` (tier 0) — scoring BELOW HDTV and
+// Without this, a bare-`WEB` release falls to `Source::Other`, counting as a source nobody knows and
 // blocking a legitimate HDTV→WEB upgrade. Like the bare cam words it is matched only in a line's
 // `tag_part`, so the title word in
 // `Charlotte's.Web.2006.720p.HDTV` doesn't make an HDTV release WEB. A show line's tag part still
@@ -1431,7 +1427,7 @@ mod tests {
         let r = parse(&c);
         assert_eq!(r.resolution, Some(1080));
         assert_eq!(r.codec, Some(Codec::Hevc));
-        assert!(r.hdr());
+        assert_eq!(r.picture, Some(Picture::Hdr10));
         assert_eq!(r.size_bytes, Some((8.4 * 1_000_000_000.0) as u64));
         assert_eq!(r.seeders, Some(42));
         assert!(r.cached);
@@ -1522,7 +1518,7 @@ mod tests {
         let r = parse(&c);
         assert_eq!(r.resolution, Some(2160));
         assert_eq!(r.codec, Some(Codec::H264));
-        assert!(!r.hdr());
+        assert_eq!(r.picture, None);
         assert!(!r.cached);
         assert_eq!(r.container, Container::Mp4);
     }
@@ -2765,40 +2761,66 @@ mod tests {
         // HDR / Dolby-Vision tags say which kind of picture a release has. The `dovi` and
         // separator-bounded ` dv ` forms must be detected; a `dvdscr` (DVD-screener) token contains "dv" but must NOT
         // be mistaken for Dolby Vision (it's a screener source, filtered separately).
-        let dovi = raw("x", "Movie.2020.2160p.WEB-DL.DoVi.HDR10-GRP", "a", None);
-        assert!(parse(&dovi).hdr(), "DoVi → hdr");
-        let dv = raw("x", "Movie.2020.2160p.WEB-DL dv HEVC-GRP", "b", None);
-        assert!(parse(&dv).hdr(), "separator-bounded ' dv ' → hdr");
-        let dv_dot = raw("x", "Movie.2020.2160p.WEB-DL.DV.HEVC-GRP", "e", None);
-        assert!(
-            parse(&dv_dot).hdr(),
-            "dot-separated '.DV.' (the common Torrentio form) → hdr"
+        use Picture::{DolbyVisionOnly, DolbyVisionWithHdr10, Hdr10, Hdr10Plus};
+        let picture = |name: &str| parse(&raw("x", name, "a", None)).picture;
+        assert_eq!(
+            picture("Movie.2020.2160p.WEB-DL.DoVi.HDR10-GRP"),
+            Some(DolbyVisionWithHdr10),
+            "DoVi"
         );
-        let dolby = raw("x", "Movie 2020 2160p Dolby Vision WEB-DL GRP", "c", None);
-        assert!(parse(&dolby).hdr(), "spaced 'dolby vision' → hdr");
-        let screener = raw("x", "Movie.2020.DVDSCR.x264-GRP", "d", None);
-        assert!(
-            !parse(&screener).hdr(),
+        assert_eq!(
+            picture("Movie.2020.2160p.WEB-DL dv HEVC-GRP"),
+            Some(DolbyVisionOnly),
+            "separator-bounded ' dv '"
+        );
+        assert_eq!(
+            picture("Movie.2020.2160p.WEB-DL.DV.HEVC-GRP"),
+            Some(DolbyVisionOnly),
+            "dot-separated '.DV.' (the common Torrentio form)"
+        );
+        assert_eq!(
+            picture("Movie 2020 2160p Dolby Vision WEB-DL GRP"),
+            Some(DolbyVisionOnly),
+            "spaced 'dolby vision'"
+        );
+        assert_eq!(
+            picture("Movie.2020.DVDSCR.x264-GRP"),
+            None,
             "DVDSCR contains 'dv' but must NOT be read as Dolby Vision"
         );
-        let dvd = raw("x", "Movie.2020.1080p.DVD.x264-GRP", "f", None);
-        assert!(
-            !parse(&dvd).hdr(),
+        assert_eq!(
+            picture("Movie.2020.1080p.DVD.x264-GRP"),
+            None,
             "'DVD' contains 'dv' but must NOT be read as Dolby Vision"
         );
         // `HDRip` (a plain HD rip) and `HDRezka` (a Russian voice-over studio) contain "hdr" but
         // are not HDR.
-        let hdrip = raw("x", "Movie.2019.720p.HDRip.x264", "g", None);
-        assert!(!parse(&hdrip).hdr(), "HDRip is not HDR");
-        let hdrezka = raw("x", "Movie.2020.1080p.WEB-DL.HDRezka.Studio", "h", None);
-        assert!(!parse(&hdrezka).hdr(), "HDRezka is not HDR");
+        assert_eq!(
+            picture("Movie.2019.720p.HDRip.x264"),
+            None,
+            "HDRip is not HDR"
+        );
+        assert_eq!(
+            picture("Movie.2020.1080p.WEB-DL.HDRezka.Studio"),
+            None,
+            "HDRezka is not HDR"
+        );
         // Real HDR tags, including one glued to the resolution, still are.
-        let hdr10 = raw("x", "Movie.2020.2160p.HDR10+.WEB-DL", "i", None);
-        assert!(parse(&hdr10).hdr(), "HDR10+ → hdr");
-        let glued = raw("x", "Movie.2160pHDR.x265", "j", None);
-        assert!(parse(&glued).hdr(), "glued 2160pHDR → hdr");
-        let both = raw("x", "Movie.2020.2160p.HDR.HDRip.x265", "k", None);
-        assert!(parse(&both).hdr(), "an HDR tag next to HDRip still counts");
+        assert_eq!(
+            picture("Movie.2020.2160p.HDR10+.WEB-DL"),
+            Some(Hdr10Plus),
+            "HDR10+"
+        );
+        assert_eq!(
+            picture("Movie.2160pHDR.x265"),
+            Some(Hdr10),
+            "glued 2160pHDR"
+        );
+        assert_eq!(
+            picture("Movie.2020.2160p.HDR.HDRip.x265"),
+            Some(Hdr10),
+            "an HDR tag next to HDRip still counts"
+        );
     }
 
     /// Task 1's table of the points plan (rule 13), a name or more for each of its lines.
@@ -3053,20 +3075,21 @@ mod tests {
         );
     }
 
-    /// The release list calls every picture but SDR "HDR", and a name that states none has none.
+    /// Each picture a name states is told apart, SDR among them, and a name that states none has none.
     #[test]
-    fn every_picture_but_sdr_is_hdr() {
-        for (tag, hdr) in [
-            ("HDR", true),
-            ("HDR10+", true),
-            ("HLG", true),
-            ("DV", true),
-            ("DV.HDR", true),
-            ("SDR", false),
-            ("DDP5.1", false),
+    fn every_picture_a_name_states_is_its_own() {
+        for (tag, picture) in [
+            ("HDR", Some(Picture::Hdr10)),
+            ("HDR10+", Some(Picture::Hdr10Plus)),
+            ("HLG", Some(Picture::Hlg)),
+            ("DV", Some(Picture::DolbyVisionOnly)),
+            ("DV.HDR", Some(Picture::DolbyVisionWithHdr10)),
+            ("SDR", Some(Picture::Sdr)),
+            ("DDP5.1", None),
         ] {
             let name = format!("Movie.2020.2160p.WEB-DL.{tag}.x265");
-            assert_eq!(parse(&raw("", &name, "h", None)).hdr(), hdr, "{name}");
+            let parsed = parse(&raw("", &name, "h", None));
+            assert_eq!(parsed.picture, picture, "{name}");
         }
     }
 

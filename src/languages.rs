@@ -320,11 +320,11 @@ pub(crate) fn file_quality(
 /// result names that is all four, and a result whose file was not read keeps the kinds of its names:
 /// what another file of the release is says nothing of this one. A result that names no file takes
 /// the codec and the picture of the files that were read when those are all alike, while its
-/// resolution and its source stay its own (rule 15, ruling 31 of the points plan). Whether something
-/// of the kinds now comes from a file itself.
-pub(crate) fn as_read(info: &mut ReleaseInfo, readings: &Readings) -> bool {
+/// resolution and its source stay its own (rule 15, ruling 31 of the points plan). Answers where the
+/// kinds come from now.
+pub(crate) fn as_read(info: &mut ReleaseInfo, readings: &Readings) -> KindsFrom {
     let Some(files) = readings.get(&info.info_hash.to_ascii_lowercase()) else {
-        return false;
+        return KindsFrom::TheName;
     };
     let release = QualitySummary::of(info);
     let base = |path: &str| path.rsplit('/').next().unwrap_or_default().to_string();
@@ -343,23 +343,55 @@ pub(crate) fn as_read(info: &mut ReleaseInfo, readings: &Readings) -> bool {
         }
         Some((video, quality))
     });
-    let Some((video, quality)) = read.next() else {
-        return false;
+    let Some((mut video, quality)) = read.next() else {
+        return KindsFrom::TheName;
     };
     let kinds = quality.kinds();
-    if read.any(|(_, other)| other.kinds() != kinds) {
-        return false;
+    for (other, of_it) in read {
+        if of_it.kinds() != kinds {
+            return KindsFrom::TheName;
+        }
+        // Of several files alike, what one leaves out is known of that one by its name only.
+        video.codec = video.codec.and(other.codec);
+        video.picture = video.picture.and(other.picture);
     }
     info.read = Some(kinds);
-    comes_from_the_file(&quality, video)
+    KindsFrom::of(&quality, video)
 }
 
-/// Whether something of the kinds of `quality`, the quality of a file of which `video` was read,
-/// comes from the file itself: its codec, its picture, or, where no name gives a resolution, the
-/// size of its image.
-fn comes_from_the_file(quality: &QualitySummary, video: Video) -> bool {
-    let from_the_image = quality.resolution == 0 && quality.image_resolution.is_some();
-    from_the_image || video.codec.is_some() || video.picture.is_some()
+/// Where the codec and the picture that a file or a release counts as come from: what a page says
+/// of them (rule 33 of the points design). A kind neither the file nor a name states is neither's.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum KindsFrom {
+    /// Both from the file itself.
+    TheFile,
+    /// From the file, but its codec from its names.
+    ButTheCodec,
+    /// From the file, but its picture from its names.
+    ButThePicture,
+    /// The size of its image from the file, its codec and its picture from its names.
+    ButBoth,
+    /// All from its names: the file was not read for them, or states nothing.
+    TheName,
+}
+
+impl KindsFrom {
+    /// Where the kinds of `quality` come from, the quality of a file of which `video` was read. The
+    /// size of the image counts as read where no name gives a resolution.
+    fn of(quality: &QualitySummary, video: Video) -> KindsFrom {
+        let from_the_image = quality.resolution == 0 && quality.image_resolution.is_some();
+        if !from_the_image && video.codec.is_none() && video.picture.is_none() {
+            return KindsFrom::TheName;
+        }
+        let codec_by_name = quality.codec.is_some() && video.codec.is_none();
+        let picture_by_name = quality.picture.is_some() && video.picture.is_none();
+        match (codec_by_name, picture_by_name) {
+            (false, false) => KindsFrom::TheFile,
+            (true, false) => KindsFrom::ButTheCodec,
+            (false, true) => KindsFrom::ButThePicture,
+            (true, true) => KindsFrom::ButBoth,
+        }
+    }
 }
 
 impl JudgedFile {
@@ -752,14 +784,15 @@ impl Judged {
         quality
     }
 
-    /// Whether something of the kinds [`Self::as_judged`] puts on `quality`, that of the file `path`
-    /// of the torrent `hash`, comes from the file itself. When nothing does, they are what its names
-    /// say (rule 33 of the points design).
-    pub(crate) fn knows_its_kinds(&self, hash: &str, path: &str, quality: &QualitySummary) -> bool {
+    /// Where the kinds [`Self::as_judged`] puts on `quality`, that of the file `path` of the torrent
+    /// `hash`, come from.
+    pub(crate) fn kinds_from(&self, hash: &str, path: &str, quality: &QualitySummary) -> KindsFrom {
         self.torrents
             .get(&hash.to_ascii_lowercase())
             .and_then(|torrent| torrent.files.get(path))
-            .is_some_and(|file| comes_from_the_file(quality, file.video))
+            .map_or(KindsFrom::TheName, |file| {
+                KindsFrom::of(quality, file.video)
+            })
     }
 
     /// Whether the torrent `hash` was among the records these standings were judged from.
@@ -2008,94 +2041,108 @@ mod tests {
             ..reading(&["eng"], &["eng"])
         };
         type Rows = Vec<(&'static str, &'static str, Reading)>;
-        // The case, the file the search names, what is stored, and whether something of the kinds
-        // comes from the file, and the codec it counts by.
+        // The case, the file the search names, what is stored, where its codec and picture come from,
+        // and the codec it counts by.
         type Case = (
             &'static str,
             Option<&'static str>,
             Rows,
-            bool,
+            KindsFrom,
             Option<Codec>,
         );
         let cases: Vec<Case> = vec![
-            ("another release", None, vec![], false, hevc),
+            ("another release", None, vec![], KindsFrom::TheName, hevc),
             (
                 "read before its picture",
                 None,
                 vec![("abc", "a.mkv", before())],
-                false,
+                KindsFrom::TheName,
                 hevc,
             ),
             (
                 "its one file",
                 None,
                 vec![("abc", "a.mkv", of(h264))],
-                true,
+                KindsFrom::TheFile,
+                h264,
+            ),
+            (
+                "a file whose name alone gives its picture",
+                None,
+                vec![("abc", "a.HDR.mkv", of(h264))],
+                KindsFrom::ButThePicture,
                 h264,
             ),
             (
                 "a file that states nothing",
                 None,
                 vec![("abc", "a.mkv", of(None))],
-                false,
+                KindsFrom::TheName,
                 hevc,
             ),
             (
                 "files that differ",
                 None,
                 vec![("abc", "a.mkv", of(h264)), ("abc", "b.mkv", of(hevc))],
-                false,
+                KindsFrom::TheName,
                 hevc,
             ),
             (
                 "the file it names",
                 Some("a.mkv"),
                 vec![("abc", "P/a.mkv", of(h264)), ("abc", "P/b.mkv", of(hevc))],
-                true,
+                KindsFrom::TheFile,
                 h264,
             ),
             (
                 "files alike, none of them named",
                 Some("c.mkv"),
                 vec![("abc", "a.mkv", of(h264)), ("abc", "b.mkv", of(h264))],
-                false,
+                KindsFrom::TheName,
                 hevc,
             ),
             (
                 "files alike, and no file named",
                 None,
                 vec![("abc", "a.mkv", of(h264)), ("abc", "b.mkv", of(h264))],
-                true,
+                KindsFrom::TheFile,
                 h264,
+            ),
+            (
+                "files alike, one of them by its name",
+                None,
+                vec![("abc", "a.mkv", of(hevc)), ("abc", "b.mkv", of(None))],
+                KindsFrom::TheName,
+                hevc,
             ),
             (
                 "the named file read before its picture",
                 Some("a.mkv"),
                 vec![("abc", "a.mkv", before()), ("abc", "b.mkv", of(h264))],
-                false,
+                KindsFrom::TheName,
                 hevc,
             ),
             (
                 "two files of the name, unlike each other",
                 Some("a.mkv"),
                 vec![("abc", "1/a.mkv", of(h264)), ("abc", "2/a.mkv", of(hevc))],
-                false,
+                KindsFrom::TheName,
                 hevc,
             ),
             (
                 "another release",
                 Some("a.mkv"),
                 vec![("abd", "a.mkv", of(h264))],
-                false,
+                KindsFrom::TheName,
                 hevc,
             ),
         ];
-        for (case, file_name, rows, from_the_file, codec) in cases {
+        for (case, file_name, rows, kinds_from, codec) in cases {
             let mut info = found(file_name);
             let recorded = QualitySummary::of(&info);
             assert_eq!(
                 super::as_read(&mut info, &readings(rows)),
-                from_the_file,
+                kinds_from,
                 "{case}"
             );
             assert_eq!(info.kinds().codec, codec, "{case}");

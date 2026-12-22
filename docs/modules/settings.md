@@ -32,6 +32,12 @@ Every save therefore writes the points a second time, in the row `points_kept`, 
 When a later start finds a record without points, it takes them from that row (`going_back_and_forward_keeps_the_points`).
 A switch in the record that differs from what the kept points stand for was turned in the older build, so it is turned in them too, and every other kind, each "Never" and the step stay as kept (`the_kept_points_win_over_the_switches`).
 An older build that saved nothing leaves no mark, so coming forward again notes no change and gives no day of hold.
+
+Before going back to the build before the points, turn off "Remove duplicates" and the upgrade engine on the Settings page (ruling 70 of the points plan).
+That build reads both switches from the record.
+It compares copies by resolution and source first, whatever points an admin set, and knows no hold for the points, so it starts deleting and moving slots by its own order as soon as the library is idle.
+Coming forward again brings no deleted copy back.
+
 A kept row that does not decode is passed over with a warning, and one that cannot be read stops the start as an unreadable record does (`kept_points_that_cannot_be_read_stop_the_start`).
 When the filled record cannot be written, the start stops with "The points of the kinds of release could not be stored, because the database could not be written (cause). The next start tries again; check that the database file can be written and that its disk has space."
 

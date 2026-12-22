@@ -1321,13 +1321,19 @@ async fn read_library(
             }
         }
     }
-    let order = crate::selection::CopyOrder::read(
-        store,
-        &torrents,
-        infos.values(),
-        &config.acquisition.prefs,
-    )
-    .await;
+    // A file a person placed does not make a set DMM could not split, as the list rule reads it;
+    // a read that fails leaves every such set as DMM read it, as the list rule does then.
+    let corrections = store.try_all_corrections().await.unwrap_or_else(|e| {
+        warn!("The library could not read the corrections: {e}");
+        crate::corrections::AllCorrections::default()
+    });
+    // The torrents the tree serves: a card must not name a copy the library does not play.
+    let hidden = app.repair_manager.hidden_torrent_ids().await;
+    let served =
+        crate::selection::servable_torrents(infos.values(), &hidden, &corrections.unreadable);
+    let order =
+        crate::selection::CopyOrder::read(store, &torrents, served, &config.acquisition.prefs)
+            .await;
     let by_hash: HashMap<String, &TorrentRecord> = torrents
         .iter()
         .map(|(hash, rec)| (hash.to_ascii_lowercase(), rec))
@@ -1337,12 +1343,6 @@ async fn read_library(
     let (on_a_list, leaving) = keeping::listed_and_leaving(&lists);
     let delay = config.watchlist.removal_delay_secs;
     let kept = keeping::kept_until(&torrents, &on_a_list, &leaving, now, delay);
-    // A file a person placed does not make a set DMM could not split, as the list rule reads it;
-    // a read that fails leaves every such set as DMM read it, as the list rule does then.
-    let corrections = store.try_all_corrections().await.unwrap_or_else(|e| {
-        warn!("The library could not read the corrections: {e}");
-        crate::corrections::AllCorrections::default()
-    });
     let sets = keeping::TorrentsByTitle::new(&torrents, &present, &corrections);
     let mut listed: BTreeMap<(MediaType, u64), Vec<(String, bool)>> = BTreeMap::new();
     let mut viewer_listed_at: HashMap<(MediaType, u64), u64> = HashMap::new();
@@ -1896,10 +1896,21 @@ pub(crate) mod test_support {
         LargestIsTheOther,
         /// As [`Case::WrongSound`], but nothing DMM read can be read back.
         Unreadable,
+        /// As [`Case::Unreadable`], and the BluRay copy is turned away.
+        UnreadableAndTurnedAway,
+        /// The film's slot names the BluRay copy, whose corrections row does not decode, so the
+        /// library serves none of its files.
+        SlotOnUnservable,
+        /// As [`Case::LargestIsTheOther`], and the film's slot names a torrent that holds only
+        /// another film.
+        SlotOnAnotherFilm,
+        /// As [`Case::LargestIsTheOther`], but the library plays a third torrent, larger still, that
+        /// is only shown.
+        LargestIsOnlyShown,
     }
 
     impl Case {
-        pub(crate) const ALL: [Case; 8] = [
+        pub(crate) const ALL: [Case; 12] = [
             Case::NothingRead,
             Case::RuledOutOnceRead,
             Case::WrongSound,
@@ -1908,13 +1919,38 @@ pub(crate) mod test_support {
             Case::SlotOnNone,
             Case::LargestIsTheOther,
             Case::Unreadable,
+            Case::UnreadableAndTurnedAway,
+            Case::SlotOnUnservable,
+            Case::SlotOnAnotherFilm,
+            Case::LargestIsOnlyShown,
         ];
 
-        /// Whether the library plays the copy named BluRay, which has more points by its name.
+        /// Whether the copy named BluRay, which has more points by its name, comes first: the
+        /// library plays it, or neither of the two.
         pub(crate) fn plays_the_bluray(self) -> bool {
             matches!(
                 self,
-                Case::NothingRead | Case::SlotOnNone | Case::Unreadable
+                Case::NothingRead | Case::SlotOnNone | Case::Unreadable | Case::LargestIsOnlyShown
+            )
+        }
+
+        fn is_unreadable(self) -> bool {
+            matches!(self, Case::Unreadable | Case::UnreadableAndTurnedAway)
+        }
+
+        fn is_turned_away(self) -> bool {
+            matches!(self, Case::TurnedAway | Case::UnreadableAndTurnedAway)
+        }
+
+        /// Whether the listings give the two torrents their sizes, the WEB copy the larger, so that
+        /// the library plays that one where no slot says otherwise.
+        fn web_is_larger(self) -> bool {
+            matches!(
+                self,
+                Case::LargestIsTheOther
+                    | Case::SlotOnUnservable
+                    | Case::SlotOnAnotherFilm
+                    | Case::LargestIsOnlyShown
             )
         }
     }
@@ -1930,6 +1966,21 @@ pub(crate) mod test_support {
         const GB: u64 = 1_000_000_000;
         let path =
             |source: &str| format!("Alpha.2010.1080p.{source}/Alpha.2010.1080p.{source}.mkv");
+        // The debrid service's listing of the copy `n`, which says how large it is.
+        let listed = async |n: u64, path: String, bytes: u64| {
+            let listed = crate::rd_client::TorrentInfo {
+                bytes,
+                files: vec![crate::rd_client::TorrentFile {
+                    id: 1,
+                    path,
+                    bytes,
+                    selected: 1,
+                }],
+                ..info(&hash(n), "Alpha")
+            };
+            let row = vec![(listed.id.clone(), listed)];
+            store.put_infos(row).await.unwrap();
+        };
         for (n, source, source_tier) in [(1, "BluRay", 6_000), (2, "WEB", 3_000)] {
             let quality = QualitySummary {
                 cached: true,
@@ -1937,7 +1988,7 @@ pub(crate) mod test_support {
                 source_tier,
                 ..Default::default()
             };
-            let larger = case == Case::LargestIsTheOther && n == 2;
+            let larger = case.web_is_larger() && n == 2;
             let bytes = if larger { 9 * GB } else { 8 * GB };
             let file = crate::torrents::FileRecord {
                 quality: Some(quality),
@@ -1945,22 +1996,25 @@ pub(crate) mod test_support {
             };
             let alpha = crate::languages::fixtures::in_english(film(1, "Alpha", "2010"));
             hold_torrent(store, &hash(n), added_directly(vec![alpha], vec![file])).await;
-            if case == Case::LargestIsTheOther {
-                let listed = crate::rd_client::TorrentInfo {
-                    bytes,
-                    files: vec![crate::rd_client::TorrentFile {
-                        id: 1,
-                        path: path(source),
-                        bytes,
-                        selected: 1,
-                    }],
-                    ..info(&hash(n), "Alpha")
-                };
-                store
-                    .put_infos(vec![(listed.id.clone(), listed)])
-                    .await
-                    .unwrap();
+            if case.web_is_larger() {
+                listed(n, path(source), bytes).await;
             }
+        }
+        if matches!(case, Case::SlotOnAnotherFilm | Case::LargestIsOnlyShown) {
+            let shown_only = case == Case::LargestIsOnlyShown;
+            let (id, name) = if shown_only {
+                (1, "Alpha")
+            } else {
+                (9, "Hotel")
+            };
+            let title = crate::languages::fixtures::in_english(film(id, name, "2010"));
+            let file = film_file("Third.mkv", 10 * GB, id);
+            let third = crate::torrents::TorrentRecord {
+                shown_only,
+                ..added_directly(vec![title], vec![file])
+            };
+            hold_torrent(store, &hash(3), third).await;
+            listed(3, "Third.mkv".into(), 10 * GB).await;
         }
         let read = |sound: &str, picture| crate::probe::Probed {
             tracks: crate::languages::fixtures::mkv(&[sound], &["eng"]),
@@ -1971,7 +2025,8 @@ pub(crate) mod test_support {
         };
         let bluray = match case {
             Case::RuledOutOnceRead => Some(read("eng", Some(Picture::DolbyVisionOnly))),
-            Case::WrongSound | Case::Unreadable => Some(read("rus", None)),
+            Case::WrongSound => Some(read("rus", None)),
+            _ if case.is_unreadable() => Some(read("rus", None)),
             _ => None,
         };
         if let Some(bluray) = bluray {
@@ -1983,18 +2038,23 @@ pub(crate) mod test_support {
             }
         }
         let slot_on = match case {
-            Case::SlotOnTheOther => Some(2),
-            Case::SlotOnNone => Some(3),
+            Case::SlotOnTheOther => Some((2, path("WEB"))),
+            Case::SlotOnNone => Some((3, path("WEB"))),
+            Case::SlotOnUnservable => Some((1, path("BluRay"))),
+            Case::SlotOnAnotherFilm => Some((3, "Third.mkv".to_string())),
             _ => None,
         };
-        if let Some(n) = slot_on {
+        if let Some((n, file_path)) = slot_on {
             let entry = SelectionEntry {
                 hash: hash(n),
-                file_path: path("WEB"),
+                file_path,
             };
             store.put_selection(movie_slot(1), entry).await.unwrap();
         }
-        if case == Case::TurnedAway {
+        if case == Case::SlotOnUnservable {
+            store.put_raw_row("corrections", &hash(1), b"not a correction");
+        }
+        if case.is_turned_away() {
             let row = TurnedAwayRow {
                 hash: hash(1),
                 name: None,
@@ -2007,7 +2067,7 @@ pub(crate) mod test_support {
             };
             store.turn_away(vec![row]).await.unwrap();
         }
-        if case == Case::Unreadable {
+        if case.is_unreadable() {
             store.make_json_table_unreadable("file_languages");
         }
     }
@@ -4787,6 +4847,34 @@ mod tests {
                 "1080p WEB"
             };
             assert_eq!(by_id(&cards, 1).detail.as_deref(), Some(plays), "{case:?}");
+        }
+    }
+
+    /// A film whose slot names a copy the instant repair hides plays from the other one, so its
+    /// card names that. With both hidden the library plays neither, and the points decide.
+    #[tokio::test]
+    async fn a_card_names_no_copy_the_repair_hides() {
+        use crate::store::{movie_slot, SelectionEntry};
+        for (hidden, plays) in [
+            (&[][..], "1080p BluRay"),
+            (&[1][..], "1080p WEB"),
+            (&[1, 2][..], "1080p BluRay"),
+        ] {
+            let l = lib().await;
+            let sam = person(&l.store, "Sam").await;
+            two_copies_of_a_film(&l.store, Case::LargestIsTheOther).await;
+            let bluray = SelectionEntry {
+                hash: hash(1),
+                file_path: "Alpha.2010.1080p.BluRay/Alpha.2010.1080p.BluRay.mkv".into(),
+            };
+            l.store.put_selection(movie_slot(1), bluray).await.unwrap();
+            for n in hidden {
+                let id = format!("id-{}", hash(*n));
+                l.app.repair_manager.mark_broken(&id).await;
+            }
+            let cards = library_for(&l, &sam).await.cards();
+            let detail = by_id(&cards, 1).detail.clone();
+            assert_eq!(detail.as_deref(), Some(plays), "{hidden:?}");
         }
     }
 

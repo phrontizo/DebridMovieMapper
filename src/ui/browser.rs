@@ -3983,8 +3983,8 @@ mod tests {
             "Sound: Russian. Subtitles: English.",
             "Its sound is not in the language set. DMM replaces it when it finds a better release.",
             "Sound: English. No subtitles.",
-            "It has no subtitles in the language set. DMM replaces it when it finds one with the \
-             same picture or better.",
+            "It has no subtitles in the language set. DMM replaces it when it finds one that has \
+             them, with as many points and no worse a source.",
             "DMM has not checked its languages yet.",
             "Sound: French. Subtitles: English.",
         ] {
@@ -4012,7 +4012,8 @@ mod tests {
         let pack = s.json["copies"]["pack"].as_str().unwrap();
         let page = page_of(&s, "admin", pack).await;
         for line in [
-            "1080p, BluRay, HEVC, Dolby Vision only: 1,155 points. You ruled out this kind.",
+            "1080p, BluRay, HEVC, Dolby Vision only: 1,155 points. You ruled out this kind: Dolby \
+             Vision only.",
             "1080p, BluRay, H.264, SDR: 1,140 points.",
             "1080p, BluRay, HEVC, Dolby Vision with an HDR10 picture: 1,155 points.",
             "1080p, BluRay, H.264, SDR (not stated): 1,140 points. By its name only.",

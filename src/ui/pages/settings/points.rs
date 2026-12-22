@@ -23,7 +23,7 @@ use crate::release::QualitySummary;
 use crate::scraper::MediaKind;
 use crate::selection::{plan_slots, served_quality, DecidedTables, RepointRules};
 use crate::settings::{points_from_form, QualitySettings, Settings, UpgradeSettings};
-use crate::store::{movie_slot, OwnedStatus, SelectionEntry};
+use crate::store::{episode_of_slot, movie_slot, OwnedStatus, SelectionEntry};
 use crate::tasks::{episode_copy_files, needed_torrents, plan_dedup, serving_torrents};
 use crate::torrents::{FileRecord, TorrentRecord};
 use crate::ui::html::{layout, Nav};
@@ -53,9 +53,10 @@ const COUNTED_UNDER: &str = "counted_under";
 /// Under the group's heading.
 pub(super) const LEAD: &str =
     "DMM adds up the points of a release's resolution, source, codec and \
-     picture, and takes the one with the most. A copy in the library is replaced when a release \
-     that is ready scores enough more. The highest resolution, the languages and what an admin \
-     chose for a title come first.";
+     picture. It takes a release that is ready before one that is not, and then the one with the \
+     most points. The upgrade engine replaces a copy in the library when a ready release scores \
+     enough more. The highest resolution, the languages and what an admin chose for a title come \
+     first.";
 /// Above the tables, for the ticks (rule 34).
 const NEVER_HINT: &str = "Never fetch this kind. A title that has no other release keeps the copy \
      it has, or stays without one until another release appears.";
@@ -265,8 +266,13 @@ impl Preview {
 /// What the scan's passes would do to the library as it is.
 #[derive(Clone)]
 struct Planned {
-    /// Each slot the repoint writes, with the hash and the file it would name.
+    /// Each slot the repoint writes that changes what a title is played from, with the hash and the
+    /// file it would name: one it moves, and one it makes for a film, which is always on another
+    /// copy than the one played.
     slots: BTreeSet<(String, String, String)>,
+    /// The slots it makes for episodes, each with its hash. An episode with no slot is listed once
+    /// for each of its copies, so it is played from no other copy for having one.
+    first_slots: Vec<(String, String)>,
     /// The hashes of the torrents that are duplicates, whether or not dedup removes them.
     redundant: BTreeSet<String>,
 }
@@ -376,9 +382,14 @@ impl Library {
             allow_resolution_downgrade: self.allow_resolution_downgrade,
         };
         let (made, moved) = plan_slots(records, &self.selection, &present, rules, prefs, tables);
-        let slots = (made.into_iter().map(|c| (c.slot, c.to)))
+        let (of_episodes, of_films): (Vec<_>, Vec<_>) =
+            (made.into_iter()).partition(|made| episode_of_slot(&made.slot).is_some());
+        let slots = (of_films.into_iter().map(|c| (c.slot, c.to)))
             .chain(moved.into_iter().map(|r| (r.slot, r.to)))
             .map(|(slot, to)| (slot, to.hash, to.file_path))
+            .collect();
+        let first_slots = (of_episodes.into_iter())
+            .map(|made| (made.slot, made.to.hash))
             .collect();
 
         // The scan caches the listing of a downloaded torrent alone.
@@ -413,6 +424,7 @@ impl Library {
         redundant.retain(|hash| !needed.contains(hash));
         Planned {
             slots,
+            first_slots,
             redundant: redundant.into_iter().collect(),
         }
     }
@@ -422,6 +434,7 @@ impl Library {
         (self.selection.iter())
             .map(|(slot, entry)| (slot.clone(), entry.hash.clone()))
             .chain((planned.slots.iter()).map(|(slot, hash, _)| (slot.clone(), hash.clone())))
+            .chain(planned.first_slots.iter().cloned())
             .collect()
     }
 
@@ -773,7 +786,8 @@ fn counts_said(p: &Preview, engine_on: bool) -> Vec<String> {
             )
         };
         let mut line = format!(
-            "{files} Nothing in the library is replaced or deleted for {whose} points until then."
+            "{files} Until DMM reads {them}, nothing in the library is replaced or deleted for \
+             {whose} points."
         );
         let (titles, duplicates) = (p.more_titles, p.more_duplicates);
         let played = format!(
@@ -1127,10 +1141,11 @@ mod tests {
         assert!(quality < at && at < page.find(">Library</h2>").unwrap());
         let group = &page[at..page.find(">Library</h2>").unwrap()];
         for sentence in [
-            "DMM adds up the points of a release's resolution, source, codec and picture, and takes \
-             the one with the most. A copy in the library is replaced when a release that is ready \
-             scores enough more. The highest resolution, the languages and what an admin chose for \
-             a title come first.",
+            "DMM adds up the points of a release's resolution, source, codec and picture. It takes \
+             a release that is ready before one that is not, and then the one with the most \
+             points. The upgrade engine replaces a copy in the library when a ready release scores \
+             enough more. The highest resolution, the languages and what an admin chose for a title \
+             come first.",
             ">Never fetch this kind. A title that has no other release keeps the copy it has, or stays without one until \
              another release appears.",
             "Many players cannot play it.",
@@ -1488,9 +1503,9 @@ mod tests {
             (HEVC.read, ONE_DUPLICATE),
             (
                 None,
-                "1 file has not been read yet, so it is counted by its name. Nothing in the \
-                 library is replaced or deleted for its points until then. Once DMM has read it, \
-                 up to 1 more duplicate can be deleted.",
+                "1 file has not been read yet, so it is counted by its name. Until DMM reads it, \
+                 nothing in the library is replaced or deleted for its points. Once DMM has read \
+                 it, up to 1 more duplicate can be deleted.",
             ),
         ] {
             let f = two_copies(&record(), Held { read, ..HEVC }).await;
@@ -1511,8 +1526,8 @@ mod tests {
         let unread = Held { read: None, ..HEVC };
         let sentence = |ending: &str| {
             format!(
-                "1 file has not been read yet, so it is counted by its name. Nothing in the \
-                 library is replaced or deleted for its points until then.{ending}"
+                "1 file has not been read yet, so it is counted by its name. Until DMM reads it, \
+                 nothing in the library is replaced or deleted for its points.{ending}"
             )
         };
         let f = two_copies(&record(), unread).await;
@@ -1835,6 +1850,41 @@ mod tests {
         assert_eq!(moved, counted.served_from_another);
     }
 
+    /// An episode two copies hold and no slot names is listed once for each, and the scan's next pass
+    /// gives it a slot on the better one. Nothing it is played from changes by that, so it is not
+    /// counted, and a change that does no more is saved at once in a day of hold too. A slot that
+    /// moves is counted.
+    #[tokio::test]
+    async fn an_episode_that_gets_its_first_slot_is_not_played_from_another() {
+        let mut keeps_duplicates = record();
+        keeps_duplicates.upgrades.dedup_remove_duplicates = false;
+        let f = fixture_with(&keeps_duplicates).await;
+        for held in [COPY, HEVC] {
+            put(&f, held, show(4, "A Show", "2002"), |path, bytes| {
+                episode_file(path, bytes, 4, &[(1, 1)])
+            })
+            .await;
+        }
+        assert_eq!(preview_of(&f, |_| {}).await, Preview::default());
+        let counted = preview_of(&f, |p| p.hevc.points = 100).await;
+        assert_eq!((counted.gain, counted.served_from_another), (1, 0));
+        let now = crate::now_unix_secs().to_string();
+        f.store
+            .set_ui_setting("points_changed_at", now)
+            .await
+            .unwrap();
+        assert_eq!(asked(&f, &[("points_hdtv", "9")]).await, None);
+
+        let entry = SelectionEntry {
+            hash: COPY.hash.into(),
+            file_path: format!("/{}/{}", COPY.hash, COPY.name),
+        };
+        let slot = crate::store::episode_slot(4, 1, 1);
+        f.store.put_selection(slot, entry).await.unwrap();
+        let counted = preview_of(&f, |p| p.hevc.points = 100).await;
+        assert_eq!(counted.served_from_another, 1);
+    }
+
     /// A copy that was ruled out already is not counted again, and outside a day of hold a change
     /// that adds nothing to what the stored points do is saved at once. The titles and duplicates
     /// are all that the new points do (ruling 63).
@@ -1921,9 +1971,9 @@ mod tests {
                 RELEASES,
                 "1 title will be played from another copy the library has.",
                 "1 duplicate will be deleted.",
-                "1 file has not been read yet, so it is counted by its name. Nothing in the \
-                 library is replaced or deleted for its points until then. Once DMM has read it, \
-                 up to 1 more title can be played from another copy and up to 1 more duplicate \
+                "1 file has not been read yet, so it is counted by its name. Until DMM reads it, \
+                 nothing in the library is replaced or deleted for its points. Once DMM has read \
+                 it, up to 1 more title can be played from another copy and up to 1 more duplicate \
                  deleted.",
             ]
         );
@@ -1948,14 +1998,19 @@ mod tests {
                 "41 copies lose points and 12 gain.",
                 "5 titles will be played from another copy the library has.",
                 "4 duplicates will be deleted.",
-                "210 files have not been read yet, so they are counted by their names. Nothing in \
-                 the library is replaced or deleted for their points until then. Once DMM has \
-                 read them, up to 12 more titles can be played from another copy and up to 40 \
-                 more duplicates deleted.",
+                "210 files have not been read yet, so they are counted by their names. Until DMM \
+                 reads them, nothing in the library is replaced or deleted for their points. Once \
+                 DMM has read them, up to 12 more titles can be played from another copy and up to \
+                 40 more duplicates deleted.",
             ]
         );
         for (more_titles, more_duplicates, ending) in [
-            (0, 0, "until then."),
+            (
+                0,
+                0,
+                "Until DMM reads them, nothing in the library is replaced or deleted for their \
+                 points.",
+            ),
             (
                 12,
                 0,

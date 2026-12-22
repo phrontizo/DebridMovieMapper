@@ -2608,7 +2608,7 @@ mod tests {
 
     /// "What the library holds" lists the copy the library plays first, as the film's card names it,
     /// and a show's copies as the planners rank them: a season in Russian that is larger and has
-    /// more points comes after one in English.
+    /// more points comes after one in English, and so does one DMM has not read for its languages.
     #[tokio::test]
     async fn the_copies_stand_in_the_order_dmm_ranks_them() {
         use crate::torrents::fixtures::{added_directly, episode_file, show};
@@ -2634,40 +2634,44 @@ mod tests {
             assert_eq!(items(&body, "holds"), order, "{case:?}");
         }
 
-        let r = rig(Arc::new(MockScraper::default())).await;
-        known(&r.store, MediaType::Show, 2, "Bravo", Some("tt0000002")).await;
-        for (n, resolution, sound) in [(41, 1080, "rus"), (42, 720, "eng")] {
-            let path = format!("Bravo.S01.{resolution}p/Bravo.S01E01.mkv");
-            let file = crate::torrents::FileRecord {
-                quality: Some(QualitySummary {
-                    cached: true,
-                    resolution,
-                    source_tier: 6_000,
-                    ..Default::default()
-                }),
-                ..episode_file(&path, 1_000 * u64::from(resolution), 2, &[(1, 1)])
-            };
-            let bravo = crate::languages::fixtures::in_english(show(2, "Bravo", "2011"));
-            hold_torrent(
-                &r.store,
-                &hash(n),
-                added_directly(vec![bravo], vec![file.clone()]),
-            )
-            .await;
-            let read = crate::languages::fixtures::mkv(&[sound], &["eng"]).into();
-            r.store
-                .put_reading(hash(n), path, file.bytes, read, 1)
-                .await
-                .unwrap();
+        for of_the_larger in [Some("rus"), None] {
+            let r = rig(Arc::new(MockScraper::default())).await;
+            known(&r.store, MediaType::Show, 2, "Bravo", Some("tt0000002")).await;
+            for (n, resolution, sound) in [(41, 1080, of_the_larger), (42, 720, Some("eng"))] {
+                let path = format!("Bravo.S01.{resolution}p/Bravo.S01E01.mkv");
+                let file = crate::torrents::FileRecord {
+                    quality: Some(QualitySummary {
+                        cached: true,
+                        resolution,
+                        source_tier: 6_000,
+                        ..Default::default()
+                    }),
+                    ..episode_file(&path, 1_000 * u64::from(resolution), 2, &[(1, 1)])
+                };
+                let bravo = crate::languages::fixtures::in_english(show(2, "Bravo", "2011"));
+                hold_torrent(
+                    &r.store,
+                    &hash(n),
+                    added_directly(vec![bravo], vec![file.clone()]),
+                )
+                .await;
+                let Some(sound) = sound else { continue };
+                let read = crate::languages::fixtures::mkv(&[sound], &["eng"]).into();
+                r.store
+                    .put_reading(hash(n), path, file.bytes, read, 1)
+                    .await
+                    .unwrap();
+            }
+            let (_, body) = r.page("/ui/title/s/2").await;
+            assert_eq!(
+                items(&body, "holds"),
+                [
+                    "1 episode, season 1 · 720p BluRay · added directly",
+                    "1 episode, season 1 · 1080p BluRay · added directly",
+                ],
+                "{of_the_larger:?}"
+            );
         }
-        let (_, body) = r.page("/ui/title/s/2").await;
-        assert_eq!(
-            items(&body, "holds"),
-            [
-                "1 episode, season 1 · 720p BluRay · added directly",
-                "1 episode, season 1 · 1080p BluRay · added directly",
-            ]
-        );
     }
 
     /// Rule 32 of the re-match design: an admin reaches each copy's page from its line of "What the
@@ -7210,7 +7214,7 @@ mod tests {
         /// Rules 2 to 5: `releases=1` searches once and draws every release, in rank order, then
         /// those a hard filter drops, greyed, each with its filter, and with no button unless the
         /// cap alone drops it. A line gives the release's name, its resolution, source, codec and
-        /// HDR, its size, its audio languages, whether it is ready, its points, and what each kind
+        /// picture, its size, its audio languages, whether it is ready, its points, and what each kind
         /// of it earns. The page names no hash and keeps to the pages' words.
         #[tokio::test]
         async fn the_list_is_searched_once_and_drawn_best_first() {
@@ -7235,7 +7239,7 @@ mod tests {
             );
             let best = text(lines[0]);
             assert!(
-                best.contains("1080p · BluRay · HEVC · HDR · 12 GB · Audio: several languages"),
+                best.contains("1080p · BluRay · HEVC · HDR10 · 12 GB · Audio: several languages"),
                 "{best}"
             );
             assert!(best.contains("Ready now · Points 1,159"), "{best}");
@@ -7249,11 +7253,14 @@ mod tests {
                     "Points 1,159",
                 ]
             );
-            assert!(
-                lines[0].contains("<summary>How it scored</summary>"),
-                "{}",
-                lines[0]
-            );
+            // A screen reader tells the summaries apart by the release each is about.
+            for (i, line) in lines[..3].iter().enumerate() {
+                let id = format!("release-{}", i + 1);
+                assert!(line.contains(&format!(r#"<p class="name" id="{id}">"#)));
+                let summary =
+                    format!(r#"<summary aria-describedby="{id}">How it scored</summary>"#);
+                assert!(line.contains(&summary), "{line}");
+            }
             let russian = text(lines[1]);
             assert!(
                 russian.contains("720p · WEB · H.264 · 4 GB · Audio: Russian"),
@@ -7682,6 +7689,15 @@ mod tests {
                 .collect()
         }
 
+        /// What a line says the release is, under its name.
+        fn facts_of(line: &str) -> &str {
+            let facts = line
+                .split(r#"<p class="facts">"#)
+                .nth(1)
+                .expect("the facts");
+            facts.split("</p>").next().unwrap()
+        }
+
         /// The sentence beside the button of a line.
         fn hint_of(line: &str) -> Option<&str> {
             let hint = line.split(r#"<span class="hint">"#).nth(1)?;
@@ -7792,12 +7808,33 @@ mod tests {
                 assert_eq!(parts_of(line), parts, "{name}");
                 assert_eq!(notes_of(line), notes, "{name}");
             }
+            // The line above the points names the codec and the picture as the rows do, and leaves
+            // out a codec of no name and a picture that is SDR.
+            for (name, facts) in [
+                (
+                    "Alpha.2010.1080p.BluRay.DV.HDR10.x265",
+                    "1080p · BluRay · HEVC · Dolby Vision with an HDR10 picture · 12 GB",
+                ),
+                ("Alpha.2010.720p.WEB.SDR.x264", "720p · WEB · H.264 · 3 GB"),
+                (
+                    "Alpha.2010.1080p.WEB.SDR.AV1.RUS",
+                    "1080p · WEB · AV1 · 4 GB · Audio: Russian",
+                ),
+                (
+                    "Alpha.2010.1080p.REMUX.HLG.VC-1",
+                    "1080p · Remux · HLG · 20 MB",
+                ),
+            ] {
+                assert_eq!(facts_of(line_of(&body, name)), facts, "{name}");
+            }
         }
 
-        /// Rules 6 and 7 of the points design: a kind the name does not give is "not stated". A
-        /// picture nobody states counts as SDR, and says so. Without a source or a resolution the
-        /// codec and the picture count as the lowest of their row, so a picture not stated is no
-        /// SDR then, and a sentence says why HEVC earns less than its points.
+        /// Rules 6 and 7 of the points design: a codec or a picture the name does not give is "not
+        /// stated", and a resolution or a source DMM does not know from it is "not known": a DVD rip
+        /// states a source that is none of the four. A picture nobody states counts as SDR, and says
+        /// so. Without a source or a resolution the codec and the picture count as the lowest of
+        /// their row, so a picture not stated is no SDR then, and a sentence says why HEVC earns
+        /// less than its points.
         #[tokio::test]
         async fn a_kind_the_name_does_not_give_says_so() {
             let results = vec![
@@ -7805,6 +7842,7 @@ mod tests {
                 result(92, "Alpha.2010.1080p.x265", "👤 30 💾 12 GB"),
                 result(93, "Alpha.2010.BluRay.x265", "👤 30 💾 12 GB"),
                 result(94, "Alpha.2010", "👤 30 💾 12 GB"),
+                result(95, "Alpha.2010.576p.DVDRip.x264", "👤 30 💾 2 GB"),
             ];
             let (_, _, body) = film_list(results, |points| points.hlg.points = -7).await;
             for (name, parts, notes) in [
@@ -7823,34 +7861,45 @@ mod tests {
                     "Alpha.2010.1080p.x265",
                     [
                         "1080p +1,080",
-                        "Source not stated +10",
+                        "Source not known +10",
                         "HEVC +0",
                         "Picture not stated −7",
                         "Points 1,083",
                     ],
-                    vec!["Its source is not stated, so its codec and picture get the fewest points any codec or picture has."],
+                    vec!["Its source is not known, so its codec and picture get the fewest points any codec or picture has."],
+                ),
+                (
+                    "Alpha.2010.576p.DVDRip.x264",
+                    [
+                        "576p +576",
+                        "Source not known +10",
+                        "H.264 +0",
+                        "Picture not stated −7",
+                        "Points 579",
+                    ],
+                    vec!["Its source is not known, so its codec and picture get the fewest points any codec or picture has."],
                 ),
                 (
                     "Alpha.2010.BluRay.x265",
                     [
-                        "Resolution not stated +480",
+                        "Resolution not known +480",
                         "BluRay +60",
                         "HEVC +0",
                         "Picture not stated −7",
                         "Points 533",
                     ],
-                    vec!["Its resolution is not stated, so its codec and picture get the fewest points any codec or picture has."],
+                    vec!["Its resolution is not known, so its codec and picture get the fewest points any codec or picture has."],
                 ),
                 (
                     "Alpha.2010",
                     [
-                        "Resolution not stated +480",
-                        "Source not stated +10",
+                        "Resolution not known +480",
+                        "Source not known +10",
                         "Codec not stated +0",
                         "Picture not stated −7",
                         "Points 483",
                     ],
-                    vec!["Its resolution and source are not stated, so its codec and picture get the fewest points any codec or picture has."],
+                    vec!["Its resolution and source are not known, so its codec and picture get the fewest points any codec or picture has."],
                 ),
             ] {
                 let line = line_of(&body, name);
@@ -7873,7 +7922,9 @@ mod tests {
 
         /// Rules 17 and 31 of the points design: a release DMM read before is scored by its file,
         /// and says so, whether it can be fetched or its file turned out to be of a kind marked
-        /// "Never". One whose file says nothing of its codec or picture is scored by its name.
+        /// "Never". One whose file says nothing of its codec or picture is scored by its name, and
+        /// one whose file leaves out one of them says which its name alone gives, since that can be
+        /// the kind that rules it out. The line above the points says what they are counted from.
         #[tokio::test]
         async fn a_release_read_before_says_its_kinds_are_the_files() {
             use crate::points::{Codec, Picture};
@@ -7883,6 +7934,9 @@ mod tests {
                 "Alpha.2010.1080p.BluRay.HDR.x265",
                 "Alpha.2010.720p.WEB.x264",
                 "Alpha.2010.720p.HDTV.x264",
+                "Alpha.2010.1080p.WEB.DV.x264",
+                "Alpha.2010.720p.BluRay.SDR.x265",
+                "Alpha.2010.WEB.HDR.x264",
             ];
             let results = (91..)
                 .zip(names)
@@ -7910,11 +7964,23 @@ mod tests {
             )
             .await;
             read_before(&r.store, 93, names[2], Video::default()).await;
+            read_before(&r.store, 95, names[4], video(Codec::Hevc, None)).await;
+            let no_codec = Video {
+                codec: None,
+                ..video(Codec::Hevc, Some(Picture::Hdr10))
+            };
+            read_before(&r.store, 96, names[5], no_codec).await;
+            let the_size_alone = Video {
+                picture: None,
+                ..no_codec
+            };
+            read_before(&r.store, 97, names[6], the_size_alone).await;
             let body = page_as(&r, &token, "/ui/title/m/1?releases=1").await;
             const FROM_THE_FILE: &str = "From the file itself.";
-            for (name, parts, notes) in [
+            for (name, facts, parts, notes) in [
                 (
                     names[0],
+                    "1080p · WEB · HEVC · HDR10 · 12 GB",
                     [
                         "1080p +1,080",
                         "WEB +30",
@@ -7925,7 +7991,53 @@ mod tests {
                     vec![FROM_THE_FILE, "Ready now"],
                 ),
                 (
+                    names[4],
+                    "1080p · WEB · HEVC · Dolby Vision only · 12 GB",
+                    [
+                        "1080p +1,080",
+                        "WEB +30",
+                        "HEVC +15",
+                        "Dolby Vision only (never) +0",
+                        "Points 1,125",
+                    ],
+                    vec![
+                        "From the file itself, but its picture from its name only.",
+                        "Ready now",
+                    ],
+                ),
+                (
+                    names[5],
+                    "720p · BluRay · HEVC · HDR10 · 12 GB",
+                    [
+                        "720p +720",
+                        "BluRay +60",
+                        "HEVC +15",
+                        "HDR10 +0",
+                        "Points 795",
+                    ],
+                    vec![
+                        "From the file itself, but its codec from its name only.",
+                        "Ready now",
+                    ],
+                ),
+                (
+                    names[6],
+                    "WEB · H.264 · HDR10 · 12 GB",
+                    [
+                        "1080p +1,080",
+                        "WEB +30",
+                        "H.264 +0",
+                        "HDR10 +0",
+                        "Points 1,110",
+                    ],
+                    vec![
+                        "From the file itself, but its codec and picture from its name only.",
+                        "Ready now",
+                    ],
+                ),
+                (
                     names[1],
+                    "1080p · BluRay · HEVC · Dolby Vision only · 12 GB",
                     [
                         "1080p +1,080",
                         "BluRay +60",
@@ -7937,6 +8049,7 @@ mod tests {
                 ),
                 (
                     names[2],
+                    "720p · WEB · H.264 · 12 GB",
                     [
                         "720p +720",
                         "WEB +30",
@@ -7948,6 +8061,7 @@ mod tests {
                 ),
                 (
                     names[3],
+                    "720p · HDTV · H.264 · 12 GB",
                     [
                         "720p +720",
                         "HDTV +10",
@@ -7961,17 +8075,21 @@ mod tests {
                 let line = line_of(&body, name);
                 assert_eq!(parts_of(line), parts, "{name}");
                 assert_eq!(notes_of(line), notes, "{name}");
+                assert_eq!(facts_of(line), facts, "{name}");
             }
-            assert_eq!(
-                marks_of(line_of(&body, names[1])),
-                ["Never fetched: Dolby Vision only"]
-            );
+            for name in [names[1], names[4]] {
+                assert_eq!(
+                    marks_of(line_of(&body, name)),
+                    ["Never fetched: Dolby Vision only"]
+                );
+            }
         }
 
         /// Rules 31 and 32 of the points design: a release of a ruled-out kind comes last and
         /// greyed, says the kind among its marks and in "How it scored", and offers "Pick anyway"
         /// beside what DMM does with the copy later (ruling 69 of the points plan). One above the
-        /// limit too names both; the sentence of one that is only above it is as before.
+        /// limit too names both; the sentence of one that is only above it is as before. With the
+        /// upgrade engine off nothing replaces any of them, and each says that.
         #[tokio::test]
         async fn a_ruled_out_release_says_which_kind_and_can_be_picked_anyway() {
             let results = vec![
@@ -7982,7 +8100,7 @@ mod tests {
                 result(95, "Alpha.2010.720p.WEB.DV.x265", "👤 0 💾 9 GB"),
                 result(96, "Alpha.2010.1080p.HDCAM.DV.x265", "👤 5 💾 9 GB"),
             ];
-            let (_, _, body) = film_list(results, |p| p.dolby_vision_only.never = true).await;
+            let (r, token, body) = film_list(results, |p| p.dolby_vision_only.never = true).await;
             const NEVER: &str = "Never fetched: Dolby Vision only";
             const ABOVE: &str =
                 r#"<p class="filter">2160p, above the 1080p limit set in Settings</p>"#;
@@ -8038,6 +8156,28 @@ mod tests {
                 lines[1..].iter().all(|l| l.starts_with(" filtered")),
                 "{body}"
             );
+
+            let mut config = (*r.app.config.get()).clone();
+            config.upgrade.interval_secs = 0;
+            r.app.config.set(config);
+            let body = page_as(&r, &token, "/ui/title/m/1?releases=1").await;
+            for name in [
+                "Alpha.2010.1080p.WEB.DV.x265",
+                "Alpha.2010.2160p.WEB.DV.x265",
+                "Alpha.2010.2160p.WEB.HDR.x265",
+            ] {
+                assert_eq!(
+                    hint_of(line_of(&body, name)),
+                    Some("The upgrade engine is off, so DMM does not replace it."),
+                    "{name}"
+                );
+            }
+            assert_eq!(
+                hint_of(line_of(&body, "Alpha.2010.720p.WEB.x264")),
+                None,
+                "{body}"
+            );
+            reads_as_a_page_should(&body);
         }
 
         /// Rules 9 to 11 and 17 of the points design: the list stands in the order DMM fetches in,
@@ -8589,7 +8729,8 @@ mod tests {
         }
 
         /// Each button of a line, and of a row of the releases turned away, is described by the
-        /// release's name, so a screen reader that moves from button to button names the release.
+        /// release's name, and so is "How it scored", so a screen reader that moves from one to the
+        /// next names the release.
         #[tokio::test]
         async fn each_button_is_described_by_its_releases_name() {
             let (r, _, _, token) = setup(film_results()).await;
@@ -8614,9 +8755,9 @@ mod tests {
             for line in lines {
                 let id = name_id(line);
                 assert!(ids.insert(id.clone()), "{id} twice: {body}");
-                let buttons = line.matches("<button").count();
+                let opened = line.matches("<button").count() + line.matches("<summary").count();
                 let described = line.matches(&format!(r#"aria-describedby="{id}""#)).count();
-                assert_eq!(buttons, described, "{line}");
+                assert_eq!(opened, described, "{line}");
             }
             reads_as_a_page_should(&body);
         }

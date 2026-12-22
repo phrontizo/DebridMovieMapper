@@ -60,9 +60,10 @@ Agreed so far for the later stages:
   The Trakt tables, their stored types, setup's import step and the `Trakt` origin of an entry go, and so do the `InProgress` kind of provenance and the user name a `Watchlist` entry records, which nothing reads.
   A release the service fetched to replace a hand-added copy is shown as "added directly" on the title's page; the record of how a copy arrived is corrected with the rest.
 - Stage 2 is built in parts, each with a design of its own, which `2026-12-08-torrent-holds-files-design.md` lists under "The parts of stage 2".
-  Parts 1 to 4 are built.
+  Parts 1 to 5 are built.
   Part 4 (`2026-12-21-checking-unread-files-design.md`) reads the tracks of every film and episode file DMM can read, the packs DMM fetched included, as the owner widened it on 21 December 2026, and replaces the files with the wrong sound.
-  Part 5, the points an admin sets (`2026-12-21-points-design.md`), was added by the owner on 21 December 2026, and is designed and planned (`docs/superpowers/plans/2026-12-21-points.md`) but not built.
+  Part 5, the points an admin sets (`2026-12-21-points-design.md`), was added by the owner on 21 December 2026 (`docs/superpowers/plans/2026-12-21-points.md`).
+  It lets an admin give points to each resolution, source, codec and kind of picture, and those points decide what DMM fetches, serves, replaces and removes.
 - A release picked above `MAX_RESOLUTION` stays while `ALLOW_RESOLUTION_DOWNGRADE` is off, which remains the default.
   It takes part in upgrades again when the limit is raised to cover it, or when downgrades are allowed.
 - Stage 3 uses Kodi's built-in JSON-RPC interface, with no add-on.

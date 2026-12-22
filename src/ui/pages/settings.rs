@@ -84,9 +84,9 @@ pub(crate) const AUDIO_SENTENCE: &str = "A change also applies to the copies the
 pub(crate) const SUBTITLE_SENTENCE: &str = "A change also applies to the copies the library \
      already has, a day after you make it. Until then no copy is replaced or removed as a \
      duplicate, so you can put it back. After that, the upgrade engine replaces the copies without \
-     subtitles in the new language when it finds one with the same picture or better. It replaces at \
-     most 20 copies a run, whatever the reason. Each copy still being checked is checked against the \
-     new language at once, and one that fails is deleted.";
+     subtitles in the new language when it finds a release that has them, with as many points and no \
+     worse a source. It replaces at most 20 copies a run, whatever the reason. Each copy still being \
+     checked is checked against the new language at once, and one that fails is deleted.";
 /// Rule 10, beside the removal delay.
 pub(crate) const REMOVAL_DELAY_SENTENCE: &str = "A title on no list leaves the library this long \
      after its last entry came off. Shortening it brings forward the removal of every title \
@@ -116,8 +116,10 @@ pub(crate) const DEDUP_SENTENCE: &str = "When the library holds a title more tha
      same release is deleted either way.";
 /// Rule 9, beside the replacing of copies above the resolution limit.
 pub(crate) const DOWNGRADE_SENTENCE: &str = "When a copy in the library is above the highest \
-     resolution, the upgrade engine replaces it with one within the limit and deletes it. A copy \
-     with nothing to replace it is kept. Off, a copy above the limit stays as it is.";
+     resolution, the upgrade engine replaces it with one within the limit and deletes it. When the \
+     library already has a good copy within the limit, that copy plays, and the one above it stays \
+     until a better release turns up. A copy with nothing to replace it is kept. Off, a copy above \
+     the limit stays as it is.";
 
 /// What a save that turns on a switch that deletes, without its tick, says beside the tick.
 pub(crate) const TICK_NEEDED: &str = "Tick the box to say you have read what this deletes.";
@@ -2537,10 +2539,10 @@ mod tests {
                 "A change also applies to the copies the library already has, a day after you \
                  make it. Until then no copy is replaced or removed as a duplicate, so you can \
                  put it back. After that, the upgrade engine replaces the copies without \
-                 subtitles in the new language when it finds one with the same picture or \
-                 better. It replaces at most 20 copies a run, whatever the reason. Each copy \
-                 still being checked is checked against the new language at once, and one that \
-                 fails is deleted.",
+                 subtitles in the new language when it finds a release that has them, with as many \
+                 points and no worse a source. It replaces at most 20 copies a run, whatever the \
+                 reason. Each copy still being checked is checked against the new language at \
+                 once, and one that fails is deleted.",
             ),
         ] {
             let field_block = block(&body, field);

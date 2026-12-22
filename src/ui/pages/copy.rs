@@ -28,7 +28,7 @@ use super::{form_error, home_link, message, not_found};
 use crate::correcting::{self, Plan, Refused, Subject, Target};
 use crate::corrections::{by_listed_path, Correction};
 use crate::fetch_pacing::FetchMiss;
-use crate::languages::{slots_of, Judged, Keep, Reading, Standing, Why};
+use crate::languages::{slots_of, Judged, Keep, KindsFrom, Reading, Standing, Why};
 use crate::numbering::FileNumbering;
 use crate::points::{self, AKind, Codec, Points};
 use crate::probe::{to_iso639_2, Track, TrackKind};
@@ -506,8 +506,8 @@ fn standing_line(standing: Standing, would_be_replaced: bool) -> Option<&'static
         }
         (Standing::WrongSound, false) => "Its sound is not in the language set.",
         (Standing::Unchecked(Why::Subtitles), true) => {
-            "It has no subtitles in the language set. DMM replaces it when it finds one with the \
-             same picture or better."
+            "It has no subtitles in the language set. DMM replaces it when it finds one that has \
+             them, with as many points and no worse a source."
         }
         (Standing::Unchecked(Why::Subtitles), false) => "It has no subtitles in the language set.",
         (Standing::Due, _) => "DMM has not checked its languages yet.",
@@ -672,7 +672,7 @@ impl FileLanguages {
     }
 
     /// What `file` of the copy `hash` scores (rule 33 of the points design): "1080p, BluRay, HEVC,
-    /// SDR: 1,155 points.", then that only its names say so, and that one of the kinds is marked
+    /// SDR: 1,155 points.", then what of it only its names say, and which of the kinds is marked
     /// "Never". None for a file placed on no film or episode, and for one with no quality on
     /// record, which has not been judged by its name yet.
     fn kinds_line(&self, hash: &str, file: &FileRecord) -> Option<String> {
@@ -684,7 +684,8 @@ impl FileLanguages {
             .into_iter()
             .enumerate()
             .map(|(i, words)| {
-                if i > 0 && (words.ends_with(" not stated") || words == another) {
+                let unnamed = words.ends_with(" not stated") || words.ends_with(" not known");
+                if i > 0 && (unnamed || words == another) {
                     words.to_lowercase()
                 } else {
                     words.to_string()
@@ -698,11 +699,15 @@ impl FileLanguages {
             kinds.join(", "),
             super::releases::signed(total, false)
         );
-        if !self.judged.knows_its_kinds(hash, &file.path, quality) {
-            line.push_str(" By its name only.");
-        }
-        if ruled_out {
-            line.push_str(" You ruled out this kind.");
+        line.push_str(match self.judged.kinds_from(hash, &file.path, quality) {
+            KindsFrom::TheFile => "",
+            KindsFrom::ButTheCodec => " Its codec by its name only.",
+            KindsFrom::ButThePicture => " Its picture by its name only.",
+            KindsFrom::ButBoth => " Its codec and picture by its name only.",
+            KindsFrom::TheName => " By its name only.",
+        });
+        if let Some(kind) = ruled_out {
+            line += &format!(" You ruled out this kind: {}.", points::kind_words(kind));
         }
         Some(line)
     }
@@ -2366,17 +2371,20 @@ const STOP_SAID: &str =
     "DMM judges it by its languages again, and replaces it when it finds a better release.";
 const STOP_SAID_SHORT: &str = "DMM judges it by its languages again.";
 
-/// What a keep sent for a file that no longer fails, is gone, or of a copy the debrid service no
-/// longer lists, answers on the copy's page.
-const NO_LONGER_FAILS: &str = "Nothing was changed: the file is no longer one DMM would replace.";
-/// The screen of such a file.
-const NO_LONGER_FAILS_UNSENT: &str = "The file is no longer one DMM would replace.";
-/// What the end of a keep sent for a file that is no longer the one its screen named answers on
-/// the copy's page, and that screen's own sentence.
+/// What a keep sent for a file that passes the language check by now answers on the copy's page, and
+/// the sentence of the screen of such a file. DMM can still replace the file, for its kind or its
+/// points.
+const NO_LONGER_FAILS: &str = "Nothing was changed: the file no longer fails the language check.";
+const NO_LONGER_FAILS_UNSENT: &str = "The file no longer fails the language check.";
+/// The same of a copy the debrid service no longer lists (ruling AI).
+const NO_LONGER_LISTED: &str = "Nothing was changed: the debrid service no longer lists this copy.";
+const NO_LONGER_LISTED_UNSENT: &str = "The debrid service no longer lists this copy.";
+/// The same of a keep, or its end, of a file that is no longer the one its screen named.
 const FILES_CHANGED: &str = "Nothing was changed: the copy's files have changed.";
-/// A keep refused because a mark as bad was written while it waited (rule 37).
-const MARKED_MEANWHILE: &str = "Nothing was changed: the file is marked as bad.";
 const FILES_CHANGED_UNSENT: &str = "The copy's files have changed.";
+/// The same of a file marked as bad, before the keep or while it waited (rule 37).
+const MARKED_MEANWHILE: &str = "Nothing was changed: the file is marked as bad.";
+const MARKED_UNSENT: &str = "The file is marked as bad.";
 
 /// What a keep screen, or its post, says while the marks of the copy cannot be read.
 const MARKS_UNREAD: &str = "Whether this copy is marked as bad could not be read.";
@@ -2402,6 +2410,29 @@ fn keepable_files<'a>(
         .enumerate()
         .filter(|(_, f)| marks.keepable(f) && languages.fails(&copy.hash, f))
         .collect()
+}
+
+/// Why a keep of `asked`, a file of `copy` or with `None` the whole of it, finds nothing to keep
+/// ([`keepable_files`]), where nothing is kept already: the sentence of its screen, and that of the
+/// keep sent.
+fn nothing_to_keep(
+    copy: &Held,
+    asked: Option<(usize, &FileRecord)>,
+    languages: &FileLanguages,
+) -> [&'static str; 2] {
+    if copy.listing.is_none() {
+        return [NO_LONGER_LISTED_UNSENT, NO_LONGER_LISTED];
+    }
+    let still_fails = match asked {
+        Some((_, file)) => languages.fails(&copy.hash, file),
+        None => (copy.record.read_files().iter()).any(|f| languages.fails(&copy.hash, f)),
+    };
+    // Of a copy that is listed, only a mark as bad leaves out a file that fails.
+    if still_fails {
+        [MARKED_UNSENT, MARKED_MEANWHILE]
+    } else {
+        [NO_LONGER_FAILS_UNSENT, NO_LONGER_FAILS]
+    }
 }
 
 /// Why a keep, or its end, names no file of the record it can act on.
@@ -2596,7 +2627,7 @@ async fn keep_screen(ctx: &Ctx, copy: &Held, form: &Form) -> Response<Body> {
         Err(NotAsked::Malformed) => return not_found(Some(&ctx.user)),
         Err(NotAsked::Gone) => {
             let steps = keep_steps(ctx, copy, None, "Keep this file anyway", &names);
-            return steps.stopped(StatusCode::CONFLICT, NO_LONGER_FAILS_UNSENT);
+            return steps.stopped(StatusCode::CONFLICT, FILES_CHANGED_UNSENT);
         }
     };
     let (languages, marks) = match keep_state(ctx, copy).await {
@@ -2629,7 +2660,8 @@ async fn keep_screen(ctx: &Ctx, copy: &Held, form: &Form) -> Response<Body> {
         if kept {
             return steps.done_already(KEPT);
         }
-        return steps.stopped(StatusCode::CONFLICT, NO_LONGER_FAILS_UNSENT);
+        let [unsent, _] = nothing_to_keep(copy, asked, &languages);
+        return steps.stopped(StatusCode::CONFLICT, unsent);
     }
     let paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
     let mut said = Vec::new();
@@ -2726,7 +2758,7 @@ async fn keep_files(ctx: &Ctx, copy: &Held, form: &Form) -> Response<Body> {
     let asked = match keep_sent(copy, form) {
         Ok(asked) => asked,
         Err(NotAsked::Malformed) => return not_found(Some(&ctx.user)),
-        Err(NotAsked::Gone) => return nothing_changed(ctx, copy, NO_LONGER_FAILS).await,
+        Err(NotAsked::Gone) => return nothing_changed(ctx, copy, FILES_CHANGED).await,
     };
     let (languages, marks) = match keep_state(ctx, copy).await {
         Ok(state) => state,
@@ -2751,12 +2783,13 @@ async fn keep_files(ctx: &Ctx, copy: &Held, form: &Form) -> Response<Body> {
         if kept {
             return redirect(&back);
         }
-        return nothing_changed(ctx, copy, NO_LONGER_FAILS).await;
+        let [_, sent] = nothing_to_keep(copy, asked, &languages);
+        return nothing_changed(ctx, copy, sent).await;
     }
     match crate::languages::keep(&ctx.app, &copy.hash, &paths, &ctx.user, ctx.now).await {
         Ok(crate::languages::KeepAnswer::Kept) => redirect(&back),
         Ok(crate::languages::KeepAnswer::NotHeld) => {
-            nothing_changed(ctx, copy, NO_LONGER_FAILS).await
+            nothing_changed(ctx, copy, NO_LONGER_LISTED).await
         }
         Ok(crate::languages::KeepAnswer::Marked) => {
             nothing_changed(ctx, copy, MARKED_MEANWHILE).await
@@ -3941,7 +3974,7 @@ mod tests {
         const WRONG_SOUND: &str =
             "Its sound is not in the language set. DMM replaces it when it finds a better release.";
         const NO_SUBTITLES: &str = "It has no subtitles in the language set. DMM replaces it \
-            when it finds one with the same picture or better.";
+            when it finds one that has them, with as many points and no worse a source.";
         const NOT_CHECKED: &str = "DMM has not checked its languages yet.";
 
         /// Rule 39: the languages each sound and subtitle track states, each once and in the order
@@ -4369,7 +4402,7 @@ mod tests {
                 ),
                 (
                     "Pack/Three.S01E03.mkv",
-                    "1080p, source not stated, another codec, picture not stated: \u{2212}949 points.",
+                    "1080p, source not known, another codec, picture not stated: \u{2212}949 points.",
                 ),
                 (
                     "Pack/Four.S01E04.mkv",
@@ -4386,14 +4419,33 @@ mod tests {
         }
 
         /// Rule 33: a file whose kinds nothing but its names gave says so: one DMM has not read for
-        /// its picture yet, one in a container it cannot read, and one that states neither.
+        /// its picture yet, one in a container it cannot read, and one that states neither. One that
+        /// states its codec or its picture says which of them its name alone gives, and nothing where
+        /// its name gives none either.
         #[tokio::test]
         async fn a_file_not_read_yet_says_its_name_is_all() {
-            use crate::points::Codec;
+            use crate::points::{Codec, Picture};
             use crate::probe::Video;
             let states_its_codec = Video {
                 codec: Some(Codec::H264),
                 ..Default::default()
+            };
+            let states_its_picture = Video {
+                picture: Some(Picture::Sdr),
+                ..Default::default()
+            };
+            let states_its_size = Video {
+                width: 1920,
+                height: 1080,
+                ..Default::default()
+            };
+            let named_dolby_vision = crate::release::QualitySummary {
+                picture: Some(Picture::DolbyVisionWithHdr10),
+                ..bluray()
+            };
+            let with_no_resolution = crate::release::QualitySummary {
+                resolution: 0,
+                ..named_dolby_vision.clone()
             };
             let body = scored_pack(
                 &[
@@ -4401,6 +4453,17 @@ mod tests {
                     ("Pack/Two.S01E02.avi", bluray(), None),
                     ("Pack/Three.S01E03.mkv", bluray(), Some(Video::default())),
                     ("Pack/Four.S01E04.mkv", bluray(), Some(states_its_codec)),
+                    (
+                        "Pack/Five.S01E05.mkv",
+                        named_dolby_vision,
+                        Some(states_its_codec),
+                    ),
+                    ("Pack/Six.S01E06.mkv", bluray(), Some(states_its_picture)),
+                    (
+                        "Pack/Seven.S01E07.mkv",
+                        with_no_resolution,
+                        Some(states_its_size),
+                    ),
                 ],
                 |_| {},
             )
@@ -4414,10 +4477,26 @@ mod tests {
                 let by_name = format!("{SAID} By its name only.");
                 assert_eq!(kinds_of(&body, path), Some(by_name), "{path}");
             }
-            assert_eq!(
-                kinds_of(&body, "Pack/Four.S01E04.mkv").as_deref(),
-                Some(SAID)
-            );
+            const DOLBY_VISION: &str =
+                "1080p, BluRay, H.264, Dolby Vision with an HDR10 picture: 1,140 points.";
+            for (path, said) in [
+                ("Pack/Four.S01E04.mkv", SAID.to_string()),
+                (
+                    "Pack/Five.S01E05.mkv",
+                    format!("{DOLBY_VISION} Its picture by its name only."),
+                ),
+                (
+                    "Pack/Six.S01E06.mkv",
+                    "1080p, BluRay, H.264, SDR: 1,140 points. Its codec by its name only."
+                        .to_string(),
+                ),
+                (
+                    "Pack/Seven.S01E07.mkv",
+                    format!("{DOLBY_VISION} Its codec and picture by its name only."),
+                ),
+            ] {
+                assert_eq!(kinds_of(&body, path), Some(said), "{path}");
+            }
         }
 
         /// Rule 33: a file of a kind marked "Never" says so, and keeps the points its kinds have.
@@ -4450,11 +4529,11 @@ mod tests {
             for (path, said) in [
                 (
                     "Pack/One.S01E01.mkv",
-                    "1080p, BluRay, HEVC, Dolby Vision only: 1,155 points. You ruled out this kind.",
+                    "1080p, BluRay, HEVC, Dolby Vision only: 1,155 points. You ruled out this kind: Dolby Vision only.",
                 ),
                 (
                     "Pack/Two.S01E02.mkv",
-                    "1080p, WEB, H.264, Dolby Vision only: 1,110 points. By its name only. You ruled out this kind.",
+                    "1080p, WEB, H.264, Dolby Vision only: 1,110 points. By its name only. You ruled out this kind: Dolby Vision only.",
                 ),
                 (
                     "Pack/Three.S01E03.mkv",
@@ -4853,7 +4932,7 @@ mod tests {
         const STOP_SAID: &str = "DMM judges it by its languages again, and replaces it when it \
             finds a better release.";
         const NO_LONGER_FAILS: &str =
-            "Nothing was changed: the file is no longer one DMM would replace.";
+            "Nothing was changed: the file no longer fails the language check.";
 
         /// The debrid service's listing of the files `paths` of the release `hash`, as the last
         /// scan stored it.
@@ -5133,7 +5212,7 @@ mod tests {
                 assert!(!offered.contains(&keep(file)), "{file}: {offered:?}");
                 let (_, screen) = r.page(&keep(file)).await;
                 assert!(
-                    readable(&screen).contains("The file is no longer one DMM would replace."),
+                    readable(&screen).contains("The file no longer fails the language check."),
                     "{file}: {screen}"
                 );
                 assert!(filled_buttons(&screen).is_empty(), "{screen}");
@@ -5271,7 +5350,11 @@ mod tests {
                 .unwrap();
             let (status, body) = r.page(&path).await;
             assert_eq!(status, StatusCode::CONFLICT);
-            assert!(readable(&body).contains(NO_LONGER_FAILS_UNSENT), "{body}");
+            assert!(
+                readable(&body).contains("The debrid service no longer lists this copy."),
+                "{body}"
+            );
+            assert!(!readable(&body).contains("Nothing was changed"), "{body}");
             assert!(filled_buttons(&body).is_empty(), "{body}");
             let body = copy_page_of(&r, PACK_ID).await;
             assert!(
@@ -5418,15 +5501,12 @@ mod tests {
                 assert_eq!(resp.status(), StatusCode::CONFLICT, "{form}");
                 let body = body_text(resp).await;
                 assert!(body.contains("<h2>Files</h2>"), "{body}");
-                assert!(readable(&body).contains(NO_LONGER_FAILS), "{form}: {body}");
+                assert!(readable(&body).contains(FILES_CHANGED), "{form}: {body}");
                 assert!(pack_keeps(&r).await.is_empty(), "{form}");
             }
             let (status, screen) = r.page(&format!("{keep}?file=9")).await;
             assert_eq!(status, StatusCode::CONFLICT);
-            assert!(
-                readable(&screen).contains(NO_LONGER_FAILS_UNSENT),
-                "{screen}"
-            );
+            assert!(readable(&screen).contains(FILES_CHANGED_UNSENT), "{screen}");
             assert!(filled_buttons(&screen).is_empty(), "{screen}");
 
             let row = (pack_file(2), crate::languages::fixtures::keep(&[]));
@@ -5457,7 +5537,7 @@ mod tests {
         }
 
         /// Ruling AI: a keep sent for a copy the debrid service no longer lists changes nothing
-        /// and says so on the copy's page.
+        /// and says so on the copy's page, and not that the file passes, since it may not.
         #[tokio::test]
         async fn a_keep_of_a_copy_no_longer_listed_changes_nothing() {
             let r = rig().await;
@@ -5472,7 +5552,10 @@ mod tests {
                 let resp = r.post_as(&r.admin_token, &keep, &form).await;
                 assert_eq!(resp.status(), StatusCode::CONFLICT, "{form}");
                 let body = body_text(resp).await;
-                assert!(readable(&body).contains(NO_LONGER_FAILS), "{form}: {body}");
+                let said = "Nothing was changed: the debrid service no longer lists this copy.";
+                assert!(readable(&body).contains(said), "{form}: {body}");
+                assert!(!readable(&body).contains(NO_LONGER_FAILS), "{form}: {body}");
+                assert_wording(&body);
                 assert!(pack_keeps(&r).await.is_empty(), "{form}");
             }
         }
@@ -5572,6 +5655,29 @@ mod tests {
             assert!(text.contains(MARKED_MEANWHILE), "{text}");
             assert!(!text.contains(NO_LONGER_FAILS), "{text}");
             assert!(r.store.try_all_keeps().await.unwrap().is_empty());
+        }
+
+        /// A keep of a file the copy is already marked as bad for, by an old link or an old form,
+        /// says that, since the file still fails the language check.
+        #[tokio::test]
+        async fn a_keep_of_a_file_marked_before_says_it_is_marked() {
+            use crate::turned_away::fixtures::row;
+            let r = rig().await;
+            set_languages(&r, true);
+            pack_held(&r.store).await;
+            let mark = row(PACK, crate::turned_away::Scope::Everything, vec![], 1);
+            r.store.turn_away_unless_there(vec![mark]).await.unwrap();
+            let keep = format!("/ui/copy/{PACK_ID}/keep");
+            let (status, screen) = r.page(&format!("{keep}?file=1")).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            let said = readable(&screen);
+            assert!(said.contains("The file is marked as bad."), "{said}");
+            assert!(filled_buttons(&screen).is_empty(), "{screen}");
+            let resp = r.post_as(&r.admin_token, &keep, &sent(1, 2)).await;
+            assert_eq!(resp.status(), StatusCode::CONFLICT);
+            let body = body_text(resp).await;
+            assert!(readable(&body).contains(MARKED_MEANWHILE), "{body}");
+            assert!(pack_keeps(&r).await.is_empty());
         }
 
         /// Ruling AD: where DMM would not replace the file anyway, here with the upgrade engine

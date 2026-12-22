@@ -11,8 +11,9 @@
 use super::copy::{code, size_text};
 use super::{form_error, message, thousands};
 use crate::corrections::Away;
+use crate::languages::KindsFrom;
 use crate::picking::{self, NotPickable, PickRequest, PickScope, PickState, Requested};
-use crate::points::{kind_words, part_words, AKind, Codec, Points};
+use crate::points::{kind_words, part_words, AKind, Codec, Picture, Points};
 use crate::release::{HardFilter, Holds, Source};
 use crate::releases::{self, Facts, Line, Mark, Pick, ReleaseList, Unpickable, MOST_PASSED_OVER};
 use crate::scraper::MediaKind;
@@ -60,6 +61,8 @@ const WITHIN_THE_LIMIT: &str = "DMM replaces it when a release within the limit 
 const OF_AN_ALLOWED_KIND: &str = "DMM replaces it when a release of a kind you allow turns up.";
 const WITHIN_THE_LIMIT_AND_ALLOWED: &str =
     "DMM replaces it when a release within the limit and of a kind you allow turns up.";
+/// In place of each of them while the upgrade engine is off.
+const NOT_REPLACED: &str = "The upgrade engine is off, so DMM does not replace it.";
 
 /// The `did` of the page a change here leads back to, which says what it did.
 const DID_PICKED: &str = "picked";
@@ -530,6 +533,7 @@ async fn list(ctx: &Ctx, held: &Held<'_>, episode: Option<(u32, u32)>) -> Markup
         turned,
         limit: ctx.config.acquisition.prefs.max_resolution.height(),
         points: &ctx.config.acquisition.prefs.points,
+        engine_on: ctx.config.upgrade.enabled(),
         line,
         name_id: format!("release-{number}"),
     };
@@ -633,9 +637,11 @@ struct Drawn<'a> {
     limit: u16,
     /// The points an admin set, for the kinds that are marked "Never".
     points: &'a Points,
+    /// The upgrade engine is on, so a pick of a release the settings drop is replaced later.
+    engine_on: bool,
     line: &'a Line,
-    /// The id of the line's name, which describes each of its buttons, so that a screen reader
-    /// moving from button to button names the release.
+    /// The id of the line's name, which describes "How it scored" and each of its buttons, so that
+    /// a screen reader moving from one to the next names the release.
     name_id: String,
 }
 
@@ -709,7 +715,7 @@ impl Drawn<'_> {
         let parts = &self.line.parts;
         html! {
             details.scored {
-                summary { "How it scored" }
+                summary aria-describedby=(self.name_id) { "How it scored" }
                 dl {
                     @for ((kind, points), words) in parts.iter().zip(part_words(parts)) {
                         dt {
@@ -760,7 +766,8 @@ impl Drawn<'_> {
                             },
                         }
                     }
-                    @if let Some(when) = replaced_when(pick, self.line.ruled_out.is_some()) {
+                    @let ruled_out = self.line.ruled_out.is_some();
+                    @if let Some(when) = replaced_when(pick, ruled_out, self.engine_on) {
                         span.hint { (when) }
                     }
                 }
@@ -842,7 +849,8 @@ fn scope_value(
 }
 
 /// What a line holds and is: for a show, what the release holds; then its resolution, its source,
-/// its codec, "HDR", its size and its sound's languages, each that it has.
+/// its codec, its picture unless that is SDR, its size and its sound's languages, each that it has.
+/// The codec and the picture are those its points are counted from, in the same words.
 fn facts_text(line: &Line, show: bool, counts: &HashMap<u32, usize>) -> String {
     let info = &line.info;
     let mut parts = Vec::new();
@@ -858,14 +866,14 @@ fn facts_text(line: &Line, show: bool, counts: &HashMap<u32, usize>) -> String {
     if let Some(source) = source_words(info.source) {
         parts.push(source.to_string());
     }
-    match info.codec {
-        Some(Codec::Hevc) => parts.push("HEVC".to_string()),
-        Some(Codec::H264) => parts.push("H.264".to_string()),
-        Some(Codec::Av1 | Codec::Another) | None => {}
-    }
-    if info.hdr() {
-        parts.push("HDR".to_string());
-    }
+    let kinds = info.kinds();
+    let codec = kinds.codec.filter(|codec| *codec != Codec::Another);
+    let picture = kinds.picture.filter(|picture| *picture != Picture::Sdr);
+    let named = codec
+        .map(AKind::Codec)
+        .into_iter()
+        .chain(picture.map(AKind::Picture));
+    parts.extend(named.map(|kind| kind_words(kind).to_string()));
     if let Some(bytes) = info.size_bytes {
         parts.push(size_text(bytes));
     }
@@ -893,7 +901,7 @@ fn holds_words(holds: Holds, counts: &HashMap<u32, usize>) -> String {
 /// A source as a line names it; none for a source the name does not say.
 fn source_words(source: Source) -> Option<&'static str> {
     match source {
-        Source::Remux => Some("REMUX"),
+        Source::Remux => Some("Remux"),
         Source::BluRay => Some("BluRay"),
         Source::Web => Some("WEB"),
         Source::Hdtv => Some("HDTV"),
@@ -1035,10 +1043,12 @@ fn filter_words(filter: HardFilter, limit: u16) -> Option<String> {
 }
 
 /// What the page says beside a line's `pick` of what becomes of the copy, `ruled_out` when a kind of
-/// the release is marked "Never"; none for a release that is ranked.
-fn replaced_when(pick: Pick, ruled_out: bool) -> Option<&'static str> {
+/// the release is marked "Never"; none for a release that is ranked. With the upgrade engine off
+/// (`engine_on`) nothing replaces the copy.
+fn replaced_when(pick: Pick, ruled_out: bool, engine_on: bool) -> Option<&'static str> {
     match pick {
         Pick::Plain => None,
+        _ if !engine_on => Some(NOT_REPLACED),
         Pick::OverTheCap if ruled_out => Some(WITHIN_THE_LIMIT_AND_ALLOWED),
         Pick::OverTheCap => Some(WITHIN_THE_LIMIT),
         Pick::RuledOut(_) => Some(OF_AN_ALLOWED_KIND),
@@ -1046,9 +1056,10 @@ fn replaced_when(pick: Pick, ruled_out: bool) -> Option<&'static str> {
 }
 
 /// The sentences under a line's points (rule 31 of the points design). First, of the points: that
-/// its kinds come from its file, and that a name without a source or a resolution costs the codec
-/// and the picture their points (rule 7). Then of what DMM asks before the points: that it is ready,
-/// and why it comes after every other release as ready (`release::comes_last`).
+/// its kinds come from its file, with what of them only its name says (rule 33), and that a name
+/// without a source or a resolution costs the codec and the picture their points (rule 7). Then of
+/// what DMM asks before the points: that it is ready, and why it comes after every other release as
+/// ready (`release::comes_last`).
 fn notes(line: &Line) -> Vec<String> {
     let [(resolution, _), (source, _), ..] = line.parts;
     let missing = match (resolution, source) {
@@ -1058,11 +1069,22 @@ fn notes(line: &Line) -> Vec<String> {
         (None, None) => Some("resolution and source are"),
     };
     let said = |when: bool, words: &str| when.then(|| words.to_string());
+    let from_the_file = match line.kinds_from {
+        KindsFrom::TheFile => Some("From the file itself."),
+        KindsFrom::ButTheCodec => Some("From the file itself, but its codec from its name only."),
+        KindsFrom::ButThePicture => {
+            Some("From the file itself, but its picture from its name only.")
+        }
+        KindsFrom::ButBoth => {
+            Some("From the file itself, but its codec and picture from its name only.")
+        }
+        KindsFrom::TheName => None,
+    };
     [
-        said(line.from_the_file, "From the file itself."),
+        from_the_file.map(str::to_string),
         missing.map(|missing| {
             format!(
-                "Its {missing} not stated, so its codec and picture get the fewest points any \
+                "Its {missing} not known, so its codec and picture get the fewest points any \
                  codec or picture has."
             )
         }),

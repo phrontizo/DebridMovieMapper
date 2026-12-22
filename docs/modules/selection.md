@@ -90,11 +90,13 @@ A candidate's files are indexed once per plan, on its first lookup (`FileIndex`:
 The ranks are compared by `points::takes_slot` (`points.md`), which holds the first of the two exceptions above.
 `observe`'s gate asks that alone, so a new pack can wait one scan for a slot on a copy above the ceiling.
 `CopyOrder` puts the copies of a title in order for the pages, and moves nothing: the card names the first one's quality and the title's page lists them all (`ui.md`).
-A film's first copy is the one the library plays: the one its slot names, or, with no slot or a slot on a copy no longer there, the largest one, as the VFS chooses it.
+A film's first copy is the one the library plays: the one its slot names, or, with no slot or a slot on a torrent no longer there or that does not hold the film any more, the largest one, as the VFS chooses it.
+It is told from the torrents the tree serves (`servable_torrents`), so a copy the instant repair hides, or whose corrections row does not decode, is never named as the one that plays (`a_card_names_no_copy_the_repair_hides`).
+A torrent that is only shown can be the largest one: no page lists it as a copy, and then none of the listed ones counts as played (`a_card_names_the_copy_the_library_plays`).
 So the page and the player agree while a slot waits, as in the day after a change of the points.
-After that come the copies that can serve a slot, those not turned away before those that are, a kept file first and the wrong sound last, then by `points::rank` of the file as judged and as served.
+After that come the copies that can serve a slot, those not turned away before those that are, a kept file first and the wrong sound last, a file nobody has read for its languages after the others of its class, then by `points::rank` of the file as judged and as served.
 A show's copy is ordered by its largest episode file, and counts as turned away only when each of its episodes is.
-Only the torrents that hold a title another one holds too are read for it, and a read that fails leaves the order to what the records say.
+Only the torrents that hold a title another one holds too are read for it, and a read that fails leaves out what it would have said and no more: with the readings unreadable a copy turned away still comes last.
 `served_quality` and `takes_slot_from` are `pub(crate)`: dedup and the upgrade engine use `served_quality`, and `observe`'s pack gate `takes_slot_from`, which asks the repoint's own question of the two files, so the repoint never moves back a slot `observe` wrote.
 So is `episode_slot_quality`, the quality an episode slot's file is ranked at (its own, else the copy's when the record does not place it on the show), which the repoint reads for the file a slot serves and `observe`'s pack gate for the slot's holder, so the two cannot read that side differently.
 So are `title_language_requests`, `title_audio_prefs` and `copy_tags_wrong_audio`, which dedup shares for its audio-language test.

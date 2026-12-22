@@ -160,9 +160,10 @@ pub(crate) fn kind_words(kind: AKind) -> &'static str {
 }
 
 /// What a page calls the four rows of [`Points::parts`]: each kind in its own words
-/// ([`kind_words`]), and one nothing says as "not stated". A picture nothing says counts as SDR, and
-/// is called so, but not where the resolution or the source is not known: every picture then counts
-/// as the lowest of its row (rules 6 and 7).
+/// ([`kind_words`]), a resolution or a source DMM does not know as "not known", since a name can
+/// state a source that is none of the four, and a codec or a picture nothing says as "not stated".
+/// A picture nothing says counts as SDR, and is called so, but not where the resolution or the
+/// source is not known: every picture then counts as the lowest of its row (rules 6 and 7).
 pub(crate) fn part_words(parts: &[(Option<AKind>, i64); 4]) -> [&'static str; 4] {
     let [resolution, source, codec, picture] = parts.map(|(kind, _)| kind);
     let no_picture = if resolution.is_some() && source.is_some() {
@@ -171,8 +172,8 @@ pub(crate) fn part_words(parts: &[(Option<AKind>, i64); 4]) -> [&'static str; 4]
         "Picture not stated"
     };
     [
-        resolution.map_or("Resolution not stated", kind_words),
-        source.map_or("Source not stated", kind_words),
+        resolution.map_or("Resolution not known", kind_words),
+        source.map_or("Source not known", kind_words),
         codec.map_or("Codec not stated", kind_words),
         picture.map_or(no_picture, kind_words),
     ]
@@ -648,14 +649,14 @@ pub fn is_ruled_out(q: &QualitySummary, prefs: &QualityPrefs) -> bool {
     !q.kinds_due && prefs.points.ruled_out(&q.kinds()).is_some()
 }
 
-/// The kinds a copy of quality `q` counts as with their points ([`Points::parts`]), and whether one
-/// of them is ruled out, for its page (rule 33). Comparing two copies is for the functions above.
+/// The kinds a copy of quality `q` counts as with their points ([`Points::parts`]), and the one of
+/// them that is ruled out, for its page (rule 33). Comparing two copies is for the functions above.
 pub(crate) fn shown_parts(
     q: &QualitySummary,
     points: &Points,
-) -> ([(Option<AKind>, i64); 4], bool) {
+) -> ([(Option<AKind>, i64); 4], Option<AKind>) {
     let kinds = q.kinds();
-    (points.parts(&kinds), points.ruled_out(&kinds).is_some())
+    (points.parts(&kinds), points.ruled_out(&kinds))
 }
 
 /// What a change of the points does to one copy, for the screen that asks before it is saved
@@ -1304,7 +1305,7 @@ mod tests {
     }
 
     /// Rule 31: each of the 20 kinds has words of its own on the pages, and a row nothing says is
-    /// "not stated". A picture nothing says is SDR only where it counts as SDR.
+    /// "not known" or "not stated". A picture nothing says is SDR only where it counts as SDR.
     #[test]
     fn every_kind_has_words() {
         let every = Resolution::ALL
@@ -1356,13 +1357,13 @@ mod tests {
                 picture: Some(Picture::Hlg),
                 ..known
             }),
-            ["720p", "Source not stated", "Codec not stated", "HLG"]
+            ["720p", "Source not known", "Codec not stated", "HLG"]
         );
         assert_eq!(
             said(Kinds::default()),
             [
-                "Resolution not stated",
-                "Source not stated",
+                "Resolution not known",
+                "Source not known",
                 "Codec not stated",
                 "Picture not stated",
             ]

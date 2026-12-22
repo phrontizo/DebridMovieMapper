@@ -5,7 +5,7 @@
 use crate::config::QualityPrefs;
 use crate::corrections::Away;
 use crate::error::AppError;
-use crate::languages::Readings;
+use crate::languages::{KindsFrom, Readings};
 use crate::numbering::Numbering;
 use crate::points::AKind;
 use crate::release::{self, HardFilter, Holds, RawCandidate, ReleaseInfo};
@@ -28,8 +28,9 @@ pub(crate) struct Line {
     pub parts: [(Option<AKind>, i64); 4],
     /// The first of its kinds that is "Never" (`Points::ruled_out`), whatever dropped it.
     pub ruled_out: Option<AKind>,
-    /// Whether its kinds come from its file, which DMM read before (`languages::as_read`).
-    pub from_the_file: bool,
+    /// Whether its codec and picture come from its file, which DMM may have read before
+    /// (`languages::as_read`).
+    pub kinds_from: KindsFrom,
     /// Whether its name gives only sound in other languages than the title's
     /// (`release::wrong_audio_language`), which puts it after every other as ready.
     pub another_language: bool,
@@ -342,7 +343,7 @@ fn line(
     readings: &Readings,
 ) -> Line {
     let mut info = release::parse(c);
-    let from_the_file = crate::languages::as_read(&mut info, readings);
+    let kinds_from = crate::languages::as_read(&mut info, readings);
     let kinds = info.kinds();
     Line {
         holds: release::holds_of(c, searched, numbering),
@@ -350,7 +351,7 @@ fn line(
         filter: release::hard_filter(&info, prefs),
         parts: prefs.points.parts(&kinds),
         ruled_out: prefs.points.ruled_out(&kinds),
-        from_the_file,
+        kinds_from,
         another_language: release::wrong_audio_language(&info, prefs),
         too_small: release::is_too_small(&info),
         shows_a_set: release::search_result_shows_a_set(c),

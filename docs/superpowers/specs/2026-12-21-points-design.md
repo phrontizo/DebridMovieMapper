@@ -109,7 +109,7 @@ Where a rule below says "my call", the owner has not decided it.
     Resolution and source are found as today, from the release and the file's own name, whichever is lower. The size of the image is used only when no name gives a resolution (my call).
 16. A file read before this build has no picture stored.
     It is read once more, and so is a fetched torrent with a single copy, both after every file that was never read (my call).
-    On hydra that takes about a day and a half in the background.
+    That takes as many days in the background as the files due divided by 2,880: three to four for a library with season packs.
     The languages stored for such a file stay valid meanwhile, so part 4 goes on as before.
 17. A stored reading belongs to the release, so it is used wherever that release turns up again, in a search too.
     A release that is fetched or staged, read, and found to be of a ruled-out kind or not worth the step is dropped.
@@ -122,7 +122,7 @@ Where a rule below says "my call", the owner has not decided it.
     With the points DMM starts with, a lower resolution never wins: a step down costs at least 96 points, and the other kinds together give at most 85, or 89 where HDR was on.
 19. No copy is replaced, deleted or moved out of its slot for its points before its own file and the other one have been read for their picture, or have been found unreadable (my call).
     A file in a container DMM cannot read, such as AVI, is judged by its name.
-    So for the first day and a half after this build, few copies are replaced and few duplicates go.
+    So for the first three to four days after this build, few copies are replaced and few duplicates go.
     A copy with the wrong sound does not wait for this.
 20. A slot is served from the copy with the most points, and removing duplicates keeps that copy.
     At equal points a known copy comes before an unknown one, and then a checked one before an unchecked one.

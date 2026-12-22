@@ -538,21 +538,23 @@ pub(crate) struct CopyOrder {
 }
 
 /// A copy's place in a [`CopyOrder`], the greater first: the film plays from it, it can serve a slot
-/// ([`gives_servable_copies`]), it was not turned away, the class of its file's languages, and its
-/// rank.
+/// ([`gives_servable_copies`]), it was not turned away, the class of its file's languages, its file
+/// is not still to be read for them (as in [`best_of`]), and its rank.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(crate) struct CopyPlace {
     plays: bool,
     servable: bool,
     not_turned_away: bool,
     class: u8,
+    read: bool,
     rank: points::Rank,
 }
 
 impl CopyOrder {
-    /// The order of the copies in `records` under `prefs`, with `infos` as the stored listings. A
-    /// title that one torrent holds needs none, so nothing is read for it. A read that fails is
-    /// logged, and the copies are then ranked without what it would have said.
+    /// The order of the copies in `records` under `prefs`, with `infos` as the stored listings of the
+    /// torrents the VFS serves ([`servable_torrents`]). A title that one torrent holds needs none, so
+    /// nothing is read for it. A read that fails is logged, and the copies are then ranked without
+    /// what it would have said.
     pub(crate) async fn read<'a>(
         store: &Store,
         records: &[(String, TorrentRecord)],
@@ -584,16 +586,15 @@ impl CopyOrder {
         let read = async {
             let readings = store.try_readings_of(hashes).await?;
             let keeps = store.try_all_keeps().await?;
-            let judged = Judged::of(&compared, &readings, &keeps, prefs);
-            let turned_away = store.try_turned_away().await?;
-            Ok::<_, crate::error::AppError>((judged, turned_away))
+            Ok::<_, crate::error::AppError>(Judged::of(&compared, &readings, &keeps, prefs))
         };
         match read.await {
-            Ok((judged, turned_away)) => {
-                order.judged = judged;
-                order.turned_away = turned_away;
-            }
+            Ok(judged) => order.judged = judged,
             Err(e) => warn!("A page ranks copies by what their records say alone: {e}"),
+        }
+        match store.try_turned_away().await {
+            Ok(turned_away) => order.turned_away = turned_away,
+            Err(e) => warn!("A page ranks copies as if none was turned away: {e}"),
         }
         let selection = store.try_all_selection().await.unwrap_or_else(|e| {
             warn!("A page could not read which copies the library plays: {e}");
@@ -607,19 +608,25 @@ impl CopyOrder {
             })
             .map(|((_, tmdb), _)| *tmdb)
             .collect();
-        order.plays = films_shown_without_a_slot(&compared, &present, &films);
-        // A slot that names a copy no longer there leaves the film to the largest one, as in the
-        // VFS.
-        let there: HashSet<String> = present
+        // A torrent that is only shown is no copy the page lists, but the VFS can play the film from
+        // it, and then from none of those.
+        order.plays = films_shown_without_a_slot(records, &present, &films);
+        // A slot that names a torrent no longer there, or one that does not hold the film any more,
+        // leaves the film to the largest one, as in the VFS.
+        let there: HashMap<String, &TorrentInfo> = present
             .iter()
-            .map(|info| info.hash.to_ascii_lowercase())
+            .map(|info| (info.hash.to_ascii_lowercase(), *info))
             .collect();
+        let of_each_film = film_holders(records, &there);
         for (slot, entry) in selection {
             let hash = entry.hash.to_ascii_lowercase();
-            if let Some(key) = parse_slot(&slot).filter(|key| key.is_movie) {
-                if films.contains(&key.tmdb) && there.contains(&hash) {
-                    order.plays.insert(key.tmdb, hash);
-                }
+            let Some(film) = parse_slot(&slot).filter(|key| key.is_movie) else {
+                continue;
+            };
+            let holds_it = (of_each_film.get(&film.tmdb))
+                .is_some_and(|held| held.iter().any(|(of_it, ..)| *of_it == hash));
+            if films.contains(&film.tmdb) && holds_it {
+                order.plays.insert(film.tmdb, hash);
             }
         }
         order.records = order.judged.all_as_judged(&compared).into_iter().collect();
@@ -671,6 +678,7 @@ impl CopyOrder {
             servable: gives_servable_copies(rec),
             not_turned_away: !turned_away,
             class: class_of(standing),
+            read: standing != Standing::Due,
             rank: points::rank(quality.as_ref(), &self.prefs),
         }
     }
