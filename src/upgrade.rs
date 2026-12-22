@@ -3918,12 +3918,12 @@ pub(crate) async fn swap_in_pick(
 
 /// The ends of an admin's decisions to keep a file of another copy than the pick `hash` that the
 /// swap writes with the slots of `writes` (rule 37 of the unread-files design), so the repoint does
-/// not give a slot back to the kept file. A decision of a copy with a record ends for each slot of
-/// `writes` its file is placed on, whether or not the copy is in the account (ruling AH of the
-/// unread-files plan), and stands for the file's other slots. One of a copy with no record places
-/// its file on no slot, so the pick touches it not at all, and one already ended for a slot is not
-/// ended again. A row that does not decode holds nothing and is passed over (ruling AG). Keeps that
-/// cannot be read hold the pick back, since a kept file would take the slot back from it.
+/// not give a slot back to the kept file. A decision ends for each slot of `writes` its file is
+/// placed on, whether or not the kept copy is in the account (ruling AH of the unread-files plan),
+/// and stands for the file's other slots: by the copy's record, or with no record by the slots the
+/// decision stored when it was made. One already ended for a slot is not ended again. A row that
+/// does not decode holds nothing and is passed over (ruling AG). Keeps that cannot be read hold the
+/// pick back, since a kept file would take the slot back from it.
 async fn keeps_a_pick_ends(
     app: &AppState,
     hash: &str,
@@ -3940,20 +3940,21 @@ async fn keeps_a_pick_ends(
         if kept_hash.eq_ignore_ascii_case(hash) {
             continue;
         }
-        let Some((_, rec)) = records
+        let rec = records
             .iter()
             .find(|(h, _)| h.eq_ignore_ascii_case(kept_hash))
-        else {
-            continue;
-        };
+            .map(|(_, rec)| rec);
         for (path, row) in rows {
             let Some(keep) = row else {
                 continue;
             };
-            let Some(file) = rec.read_files().iter().find(|f| &f.path == path) else {
-                continue;
+            let slots = match rec {
+                Some(rec) => match rec.read_files().iter().find(|f| &f.path == path) {
+                    Some(file) => crate::languages::slots_of(&file.placement),
+                    None => continue,
+                },
+                None => keep.slots.clone(),
             };
-            let slots = crate::languages::slots_of(&file.placement);
             for write in writes.iter().filter(|w| slots.contains(&w.slot)) {
                 if keep.ended_for.contains(&write.slot) {
                     continue;
@@ -10648,7 +10649,7 @@ mod tests {
     /// Rule 37: a pick swapped into a slot ends an admin's decision to keep another copy's file
     /// for that slot alone. The kept file of two episodes keeps the other one. A decision that does
     /// not decode holds nothing and does not hold the pick back (ruling AG), and one of a copy with
-    /// no record places its file on no slot, so the pick leaves it as it is.
+    /// no record ends by the slots it stored when it was made (ruling AH).
     #[tokio::test]
     async fn picking_another_release_ends_it_for_that_episode_only() {
         use crate::torrents::fixtures::{added_directly, episode_file, fetched, show};
@@ -10689,7 +10690,11 @@ mod tests {
             if case == Case::DoesNotDecode {
                 store.put_raw_row("kept_files", &format!("hold|{DOUBLE}"), b"not a decision");
             } else {
-                let row = (DOUBLE.to_string(), keep(&[]));
+                let kept = crate::languages::Keep {
+                    slots: vec![e5.clone(), e6.clone()],
+                    ..keep(&[])
+                };
+                let row = (DOUBLE.to_string(), kept);
                 store.keep_files("hold".into(), vec![row]).await.unwrap();
             }
             let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
@@ -10716,8 +10721,11 @@ mod tests {
             let row = keeps["hold"][DOUBLE].clone();
             match case {
                 Case::DoesNotDecode => assert_eq!(row, None),
-                Case::NoRecord => assert_eq!(row, Some(keep(&[]))),
-                Case::Decodes => assert_eq!(row.unwrap().ended_for, std::slice::from_ref(&e5)),
+                _ => assert_eq!(
+                    row.unwrap().ended_for,
+                    std::slice::from_ref(&e5),
+                    "{case:?}"
+                ),
             }
         }
     }
@@ -10770,8 +10778,8 @@ mod tests {
     }
 
     /// Finding N1 of the second review: a pick touches only the keeps of files placed on the slots
-    /// it takes. Three picks of another show leave a keep of a copy with no record, and one of a
-    /// copy of the first show, as they were.
+    /// it takes. Three picks of another show leave a keep of a copy with no record, whose stored
+    /// slots are of the first show, and one of a copy of the first show, as they were.
     #[tokio::test]
     async fn picks_of_other_titles_leave_a_keep_as_it_is() {
         use crate::torrents::fixtures::{added_directly, episode_file, fetched, show};
@@ -10784,8 +10792,12 @@ mod tests {
             .keep_files("hold".into(), vec![("old/S01E05.mkv".into(), keep(&[]))])
             .await
             .unwrap();
+        let gone = crate::languages::Keep {
+            slots: vec![crate::store::episode_slot(7, 1, 1)],
+            ..keep(&[])
+        };
         store
-            .keep_files("gone".into(), vec![("Gone.S01E01.mkv".into(), keep(&[]))])
+            .keep_files("gone".into(), vec![("Gone.S01E01.mkv".into(), gone)])
             .await
             .unwrap();
         let before = store.try_all_keeps().await.unwrap();
@@ -15508,7 +15520,7 @@ mod tests {
         let admin = crate::ui::test_support::person(store, "Ada", crate::users::Role::Admin).await;
         let paths = [OLD_FILM.to_string()];
         let kept = crate::languages::keep(&shelf.app, "hold", &paths, &admin, 1).await;
-        assert!(kept.unwrap());
+        assert_eq!(kept.unwrap(), crate::languages::KeepAnswer::Kept);
         let slot = movie_slot(SET_FILM);
         assert_eq!(shelf.serves(slot.clone()).await, "hold");
 
@@ -15570,7 +15582,7 @@ mod tests {
         let admin = crate::ui::test_support::person(store, "Ada", crate::users::Role::Admin).await;
         let paths = [OLD_FILM.to_string()];
         let kept = crate::languages::keep(&shelf.app, "hold", &paths, &admin, 1).await;
-        assert!(kept.unwrap());
+        assert_eq!(kept.unwrap(), crate::languages::KeepAnswer::Kept);
         assert_eq!(shelf.serves(slot.clone()).await, "hold");
 
         shelf.pass().await;
@@ -15581,6 +15593,81 @@ mod tests {
         assert!(shelf.deleted.lock().unwrap().is_empty());
         assert_eq!(shelf.serves(slot).await, "hold");
         assert_eq!(shelf.holds().await, ["hold", "hother"]);
+    }
+
+    /// Ruling AH: a keep of a copy whose record is gone ends, when another release is picked for
+    /// one of its episodes, by the slots it stored, so the copy, once back, does not take that slot
+    /// from the pick, and the keep still holds its file's other episode.
+    #[tokio::test]
+    async fn a_kept_copy_with_no_record_does_not_take_back_a_slot_picked_meanwhile() {
+        const DOUBLE: &str = "old/S01E01E02.mkv";
+        let (e1, e2) = (
+            crate::store::episode_slot(SHOW_TMDB, 1, 1),
+            crate::store::episode_slot(SHOW_TMDB, 1, 2),
+        );
+        let hold = crate::torrents::fixtures::added_directly(
+            vec![the_show()],
+            vec![crate::torrents::fixtures::episode_file(
+                DOUBLE,
+                8_000_000_000,
+                SHOW_TMDB,
+                &[(1, 1), (1, 2)],
+            )],
+        );
+        let pick = crate::torrents::fixtures::fetched(
+            &the_show(),
+            vec![the_show()],
+            vec![crate::torrents::fixtures::episode_file(
+                "new/S01E01.mkv",
+                8_000_000_000,
+                SHOW_TMDB,
+                &[(1, 1)],
+            )],
+        );
+        let shelf = Shelf::with_slots(
+            vec![
+                ("hold", hold, vec![russian()]),
+                ("hpick", pick, vec![english()]),
+            ],
+            vec![],
+        )
+        .await;
+        let store = &shelf.app.store;
+        let admin = crate::ui::test_support::person(store, "Ada", crate::users::Role::Admin).await;
+        let paths = [DOUBLE.to_string()];
+        let kept = crate::languages::keep(&shelf.app, "hold", &paths, &admin, 1).await;
+        assert_eq!(kept.unwrap(), crate::languages::KeepAnswer::Kept);
+        assert_eq!(shelf.serves(e1.clone()).await, "hold");
+
+        // The copy's record goes, and another release is picked for its first episode.
+        let record = store.get_torrent("hold".into()).await.unwrap();
+        store.forget_torrent("hold".into()).await.unwrap();
+        let swapped = swap_in_pick(
+            &shelf.app,
+            &shelf.app.config.get(),
+            (MediaType::Show, SHOW_TMDB),
+            "hpick",
+            &[(e1.clone(), "new/S01E01.mkv".to_string())],
+            vec![(e1.clone(), crate::selection::fixtures::mark("hpick"))],
+            true,
+        )
+        .await;
+        assert!(swapped.is_ok(), "{:?}", swapped.err());
+        let keeps = store.try_all_keeps().await.unwrap();
+        let row = keeps["hold"][DOUBLE].clone().unwrap();
+        assert_eq!(row.ended_for, std::slice::from_ref(&e1));
+
+        // The copy comes back, and serves its second episode.
+        store.put_torrent("hold".into(), record).await.unwrap();
+        let entry = SelectionEntry {
+            hash: "hold".into(),
+            file_path: DOUBLE.into(),
+        };
+        store.put_selection(e2.clone(), entry).await.unwrap();
+        shelf.scan().await;
+        assert_eq!(shelf.serves(e1).await, "hpick");
+        assert_eq!(shelf.serves(e2).await, "hold");
+        assert!(shelf.deleted.lock().unwrap().is_empty());
     }
 
     /// Rule 14: the pass ends before it lists the account.

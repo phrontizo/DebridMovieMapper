@@ -1275,6 +1275,7 @@ A file that no longer fails, one that is gone and one of a copy the debrid servi
 `POST …/keep` keeps the file, or every failing file of the copy, through `languages::keep`, under the admin's name and the request's time, and answers 303 to `?did=kept&file={index}` or `?did=kept`, whose page says "Kept." in the good colour while the store agrees (`keeping_a_file_stores_who_and_when_and_takes_its_slot`).
 Sent again for a file kept already, it leads to the same address and changes nothing.
 Sent for a file that no longer fails, for an index that names no file of the record, for a path that is not the file at the index, with an index and no path, or for a copy the debrid service no longer lists, it changes nothing and answers 409 with the copy's page and "Nothing was changed: the file is no longer one DMM would replace." (`a_form_for_a_file_no_longer_at_its_index_changes_nothing`, `a_keep_of_a_copy_no_longer_listed_changes_nothing`); an index that is not a number answers 404.
+A keep refused because a mark as bad written while it waited covers the file changes nothing and answers 409 with the copy's page, whose mark line names the mark, and "Nothing was changed: the file is marked as bad." (`a_keep_refused_for_a_mark_written_meanwhile_says_it_is_marked`).
 
 `GET …/unkeep` is the same screen, headed "Stop keeping it", saying "DMM judges it by its languages again, and replaces it when it finds a better release.", or the first clause alone where the file would pass or the upgrade pass would not replace it, with one filled button, "Stop keeping it", which waits as "Stopping…"; a file nobody keeps gets "No longer kept." as a plain notice, with 200 and no button, and a file no longer there "The copy's files have changed." with 409.
 `POST …/unkeep` deletes the decision (`Store::stop_keeping`) and answers 303 to `?did=unkept&file={index}` or `?did=unkept`, whose page says "No longer kept." while no decision is left; nothing is read again, so the file is judged by its stored reading (`stopping_judges_it_by_its_stored_languages_with_no_new_read`).
@@ -1484,7 +1485,7 @@ These forms carry them:
 | A copy's season and episode form (`GET /ui/copy/{id}/change`) | TMDB, for the show's details and the season's episodes | "Checking…" |
 | A copy's "Change it" (`POST /ui/copy/{id}/change`) | TMDB, and the library's records | "Changing…" |
 | A copy's "Remove the correction" (`POST /ui/copy/{id}/undo`) | The library's records | "Removing…" |
-| A copy's "Mark as bad" (`POST /ui/copy/{id}/bad`) | The lists and the library's records, to say what DMM does next | "Marking…" |
+| A copy's "Mark as bad" (`POST /ui/copy/{id}/bad`) | A keep, a dedup pass or a prune under way, which can last as long as the pass's deletes; then the lists and the library's records, to say what DMM does next | "Marking…" |
 | A copy's "Keep it" (`POST /ui/copy/{id}/keep`) | The languages, the marks and the slots, before it writes the decision and the slots | "Keeping…" |
 | A copy's "Stop keeping it" (`POST /ui/copy/{id}/unkeep`) | The store, which deletes the decision | "Stopping…" |
 | The search for what a title on one's own list really is (`GET /ui/title/{m|s}/{id}/change`) | TMDB | "Searching…" |

@@ -8481,6 +8481,7 @@ mod tests {
                     at: 1,
                     bytes: 1,
                     ended_for: vec![],
+                    slots: Vec::new(),
                 };
                 (path.to_string(), keep)
             };

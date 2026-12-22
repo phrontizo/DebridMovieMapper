@@ -53,6 +53,12 @@ pub struct Keep {
     /// The slots of the film or episodes the decision has ended for (rule 37).
     #[serde(default)]
     pub ended_for: Vec<String>,
+    /// The slots of the film or episodes the file was placed on when it was kept, empty for none.
+    /// A pick ends the decision by these when the copy has no record to place the file by (ruling
+    /// AH of the unread-files plan), so a copy that returns does not take back a slot a later pick
+    /// took.
+    #[serde(default)]
+    pub slots: Vec<String>,
 }
 
 /// Every stored decision to keep a file: by lowercased hash, then path. `None` is a row that does
@@ -746,9 +752,20 @@ fn marked(
     }
 }
 
+/// What [`keep`] did.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum KeepAnswer {
+    /// It kept the files, or those of them no mark as bad covers.
+    Kept,
+    /// It kept nothing: the copy is not listed, or has no record.
+    NotHeld,
+    /// It kept nothing: a mark as bad written meanwhile covers every file asked for.
+    Marked,
+}
+
 /// Keep `paths` of the copy `hash`, and give each the slots of its film or episodes (rule 34).
-/// Answers whether it kept them: a copy the debrid service no longer lists, as the last scan cached
-/// its listing, is kept by nothing (ruling AI of the unread-files plan), nor is one with no record,
+/// Answers what it did: a copy the debrid service no longer lists, as the last scan cached its
+/// listing, is kept by nothing (ruling AI of the unread-files plan), nor is one with no record,
 /// such as one a dedup pass deleted while the keep waited for it, nor a file a mark as bad written
 /// meanwhile marks.
 ///
@@ -770,7 +787,7 @@ pub(crate) async fn keep(
     paths: &[String],
     by: &UserRecord,
     now: u64,
-) -> Result<bool, AppError> {
+) -> Result<KeepAnswer, AppError> {
     let hash = hash.to_ascii_lowercase();
     let store = &app.store;
     let _judging = app.redundant_removal.lock().await;
@@ -780,10 +797,10 @@ pub(crate) async fn keep(
         .values()
         .any(|info| info.hash.eq_ignore_ascii_case(&hash));
     let Some(rec) = store.try_get_torrent(hash.clone()).await? else {
-        return Ok(false);
+        return Ok(KeepAnswer::NotHeld);
     };
     if !listed {
-        return Ok(false);
+        return Ok(KeepAnswer::NotHeld);
     }
     // A mark as bad ends a decision to keep what it marks (rule 37), and is written under this
     // lock too, so one written since the page read the marks is seen here: no file it marks is
@@ -795,15 +812,12 @@ pub(crate) async fn keep(
         .cloned()
         .collect();
     if paths.is_empty() {
-        return Ok(false);
+        return Ok(KeepAnswer::Marked);
     }
     let paths = paths.as_slice();
-    let bytes = |path: &str| {
-        rec.read_files()
-            .iter()
-            .find(|f| f.path == path)
-            .map_or(0, |f| f.bytes)
-    };
+    let file = |path: &str| rec.read_files().iter().find(|f| f.path == path);
+    let bytes = |path: &str| file(path).map_or(0, |f| f.bytes);
+    let slots = |path: &str| file(path).map_or_else(Vec::new, |f| slots_of(&f.placement));
     let rows = paths
         .iter()
         .map(|path| {
@@ -813,6 +827,7 @@ pub(crate) async fn keep(
                 at: now,
                 bytes: bytes(path),
                 ended_for: Vec::new(),
+                slots: slots(path),
             };
             (path.clone(), keep)
         })
@@ -831,7 +846,7 @@ pub(crate) async fn keep(
                 "languages: the slots of the kept files of {} were not read, so the repoint gives them: {e}",
                 crate::short_hash(&hash)
             );
-            return Ok(true);
+            return Ok(KeepAnswer::Kept);
         }
     };
     let idle_window = std::time::Duration::from_secs(app.config.get().upgrade.idle_secs);
@@ -861,7 +876,7 @@ pub(crate) async fn keep(
             );
         }
     }
-    Ok(true)
+    Ok(KeepAnswer::Kept)
 }
 
 /// Tracks and readings the tests of every module share.
@@ -952,6 +967,7 @@ pub(crate) mod fixtures {
             at: 1,
             bytes: 1,
             ended_for: ended_for.iter().map(|s| s.to_string()).collect(),
+            slots: Vec::new(),
         }
     }
 
@@ -1600,9 +1616,8 @@ mod tests {
     #[tokio::test]
     async fn a_keep_stores_the_decision_and_takes_the_films_slot() {
         let (app, admin) = two_copies_of_a_film().await;
-        super::keep(&app, "KEPT", &["kept.mkv".to_string()], &admin, 42)
-            .await
-            .unwrap();
+        let kept = super::keep(&app, "KEPT", &["kept.mkv".to_string()], &admin, 42).await;
+        assert_eq!(kept.unwrap(), super::KeepAnswer::Kept);
         let keeps = app.store.try_all_keeps().await.unwrap();
         let row = keeps["kept"]["kept.mkv"].clone().unwrap();
         assert_eq!(
@@ -1613,6 +1628,7 @@ mod tests {
                 at: 42,
                 bytes: 5,
                 ended_for: Vec::new(),
+                slots: vec![movie_slot(7)],
             }
         );
         let slot = app.store.get_selection(movie_slot(7)).await;
@@ -1681,7 +1697,12 @@ mod tests {
                 .await
                 .unwrap();
             let keeps_it = !matches!(case, "not listed" | "turned away");
-            assert_eq!(kept, keeps_it, "{case}");
+            let answer = match case {
+                "not listed" => super::KeepAnswer::NotHeld,
+                "turned away" => super::KeepAnswer::Marked,
+                _ => super::KeepAnswer::Kept,
+            };
+            assert_eq!(kept, answer, "{case}");
             let keeps = app.store.try_all_keeps().await.unwrap();
             let stored = keeps
                 .get("kept")
@@ -1709,7 +1730,7 @@ mod tests {
         assert!(!keeping.is_finished());
         assert!(app.store.try_all_keeps().await.unwrap().is_empty());
         drop(dedup);
-        assert!(keeping.await.unwrap().unwrap());
+        assert_eq!(keeping.await.unwrap().unwrap(), super::KeepAnswer::Kept);
         assert!(app.store.try_all_keeps().await.unwrap()["kept"].contains_key("kept.mkv"));
 
         // A pass that deletes the copy while the keep waits leaves nothing to keep.
@@ -1724,7 +1745,7 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         app.store.forget_torrent("kept".into()).await.unwrap();
         drop(dedup);
-        assert!(!keeping.await.unwrap().unwrap());
+        assert_eq!(keeping.await.unwrap().unwrap(), super::KeepAnswer::NotHeld);
         assert!(app.store.try_all_keeps().await.unwrap().is_empty());
     }
 
@@ -1747,7 +1768,7 @@ mod tests {
         let mark = row("kept", crate::turned_away::Scope::Everything, vec![], 41);
         app.store.turn_away_unless_there(vec![mark]).await.unwrap();
         drop(held);
-        assert!(!keeping.await.unwrap().unwrap());
+        assert_eq!(keeping.await.unwrap().unwrap(), super::KeepAnswer::Marked);
         assert!(app.store.try_all_keeps().await.unwrap().is_empty());
         let slot = app.store.get_selection(movie_slot(7)).await;
         assert_eq!(slot, Some(slot_entry("other", "other.mkv")));

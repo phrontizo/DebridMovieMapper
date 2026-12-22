@@ -4072,6 +4072,7 @@ mod tests {
                 at: 1,
                 bytes,
                 ended_for: vec![],
+                slots: Vec::new(),
             };
             store
                 .keep_files("set".into(), vec![(path.into(), keep)])

@@ -7915,6 +7915,7 @@ mod tests {
             at: 1,
             bytes: 100,
             ended_for: vec![],
+            slots: Vec::new(),
         };
         vec![(path.into(), keep)]
     }
@@ -22855,6 +22856,7 @@ mod scan_tick_tests {
             at: 1,
             bytes: 2 * GB,
             ended_for: vec![],
+            slots: Vec::new(),
         };
         // Readings that cannot be read hold nothing back (rule 11).
         store.make_json_table_unreadable("file_languages");

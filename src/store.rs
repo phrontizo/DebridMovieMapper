@@ -18228,6 +18228,7 @@ mod tests {
             at: 10,
             bytes,
             ended_for: vec![],
+            slots: Vec::new(),
         }
     }
 
@@ -18337,6 +18338,7 @@ mod tests {
             at: 5,
             bytes: 1,
             ended_for: Vec::new(),
+            slots: Vec::new(),
         };
         st.keep_files("aaaa".into(), vec![("E01.mkv".into(), keep.clone())])
             .await
@@ -19576,6 +19578,7 @@ mod account_move_tests {
             at: 6,
             bytes: 1,
             ended_for: vec![],
+            slots: Vec::new(),
         };
         store
             .keep_files("aaaa".into(), vec![("Film.mkv".into(), kept.clone())])

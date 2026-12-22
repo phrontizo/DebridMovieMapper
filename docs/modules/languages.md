@@ -25,17 +25,18 @@ The copies are counted before the container is looked at, so in a fetched pack o
 
 ## A decision to keep a file
 
-A `Keep` is an admin's decision to keep one file whatever its languages are (rules 33 to 37): the admin's id and name, when they decided, the file's size, and the slots the decision has ended for (`ended_for`).
+A `Keep` is an admin's decision to keep one file whatever its languages are (rules 33 to 37): the admin's id and name, when they decided, the file's size, the slots the decision has ended for (`ended_for`), and the slots its file was placed on when it was kept (`slots`, empty for none).
+A pick ends a decision of a copy with no record by `slots`, since no record places the file (ruling AH, `upgrade.md`).
 The store keeps them in its `kept_files` table, and `Keeps` is all of them, by lowercased hash, then path.
 A row that does not decode is `None` there, and holds nothing: its file is judged as if nobody kept it, it holds back no pick and takes no slot, and a copy's page draws the file as one nobody keeps and says that whether it is kept could not be read (ruling AG of the unread-files plan, as refined).
 Only the end of the decision deletes such a row.
 
 `keep` is the one place that makes such a decision, from a copy's page.
-It answers whether it kept anything: a copy the debrid service no longer lists, as the last scan cached its listing, and one with no record are kept by nothing, and nothing is written (ruling AI).
+It answers what it did (`KeepAnswer`): a copy the debrid service no longer lists, as the last scan cached its listing, and one with no record are kept by nothing, and nothing is written (`NotHeld`, ruling AI).
 It holds `AppState::redundant_removal` from its reads to its last write, as dedup and the prunes after a swap hold it from their read of the keeps to their last delete, so no keep is written between such a read and its delete (`a_keep_waits_for_a_dedup_pass_that_is_deleting`).
 A keep that waited for a pass which deleted the copy then finds no record and keeps nothing; otherwise the next pass reads the keep.
-A mark as bad is written under the same lock, so under it `keep` reads the turned-away releases again and keeps no file the copy is now turned away for, as a whole or for every episode the file is placed on (rule 37, `a_keep_that_waited_keeps_no_file_marked_meanwhile`); with no file left it keeps nothing.
-It writes a row for each file, with the admin's name, the time and the file's size, and then gives each file the slots of its film or episodes (rule 34).
+A mark as bad is written under the same lock, so under it `keep` reads the turned-away releases again and keeps no file the copy is now turned away for, as a whole or for every episode the file is placed on (rule 37, `a_keep_that_waited_keeps_no_file_marked_meanwhile`); with no file left it keeps nothing and answers `Marked`.
+It writes a row for each file, with the admin's name, the time, the file's size and the slots it is placed on, and then gives each file the slots of its film or episodes (rule 34).
 The rows come first, so a failure between the two is put right by the next selection repoint, which gives a kept file its slots too.
 `slots_to_take` says which slots a keep takes, and the confirming screen draws from it too.
 It takes none of a copy the library cannot serve from, by the selection repoint's own test: the record must be `Verified` with its files read (`selection::gives_servable_copies`), and the cached listing must hold the torrent, not hidden by repair and with a corrections row that decodes (`selection::servable_torrents`); a corrections table that cannot be read fails the call (`a_keep_takes_no_slot_it_cannot_serve_from`).

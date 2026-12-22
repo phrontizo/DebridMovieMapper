@@ -14093,6 +14093,7 @@ mod tests {
             at: 1,
             bytes: 28_000_000_000,
             ended_for: vec![],
+            slots: Vec::new(),
         };
         // As the other debrid service listed the set: under the torrent's own folder.
         st.keep_files(

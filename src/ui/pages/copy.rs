@@ -2315,6 +2315,8 @@ const NO_LONGER_FAILS_UNSENT: &str = "The file is no longer one DMM would replac
 /// What the end of a keep sent for a file that is no longer the one its screen named answers on
 /// the copy's page, and that screen's own sentence.
 const FILES_CHANGED: &str = "Nothing was changed: the copy's files have changed.";
+/// A keep refused because a mark as bad was written while it waited (rule 37).
+const MARKED_MEANWHILE: &str = "Nothing was changed: the file is marked as bad.";
 const FILES_CHANGED_UNSENT: &str = "The copy's files have changed.";
 
 /// What a keep screen, or its post, says while the marks of the copy cannot be read.
@@ -2693,8 +2695,13 @@ async fn keep_files(ctx: &Ctx, copy: &Held, form: &Form) -> Response<Body> {
         return nothing_changed(ctx, copy, NO_LONGER_FAILS).await;
     }
     match crate::languages::keep(&ctx.app, &copy.hash, &paths, &ctx.user, ctx.now).await {
-        Ok(true) => redirect(&back),
-        Ok(false) => nothing_changed(ctx, copy, NO_LONGER_FAILS).await,
+        Ok(crate::languages::KeepAnswer::Kept) => redirect(&back),
+        Ok(crate::languages::KeepAnswer::NotHeld) => {
+            nothing_changed(ctx, copy, NO_LONGER_FAILS).await
+        }
+        Ok(crate::languages::KeepAnswer::Marked) => {
+            nothing_changed(ctx, copy, MARKED_MEANWHILE).await
+        }
         Err(e) => {
             warn!(
                 "The keep of {} could not be saved: {e}",
@@ -4510,6 +4517,7 @@ mod tests {
                     ended_for: ended
                         .map(|e| vec![episode_slot(1396, 1, e)])
                         .unwrap_or_default(),
+                    slots: Vec::new(),
                 };
                 r.store
                     .keep_files(PACK.into(), vec![(DOUBLE.into(), keep)])
@@ -5240,6 +5248,32 @@ mod tests {
             let resp = r.post_as(&r.admin_token, &bad, form).await;
             assert_eq!(resp.status(), StatusCode::SEE_OTHER);
             assert!(!r.store.try_turned_away().await.unwrap().rows.is_empty());
+        }
+
+        /// Finding R2 of the third review: a keep refused because a mark as bad was written while
+        /// it waited says the file is marked as bad, and keeps nothing.
+        #[tokio::test]
+        async fn a_keep_refused_for_a_mark_written_meanwhile_says_it_is_marked() {
+            use crate::turned_away::fixtures::row;
+            let r = rig().await;
+            set_languages(&r, true);
+            pack_held(&r.store).await;
+            let keep = format!("/ui/copy/{PACK_ID}/keep");
+            let form = sent(1, 2);
+            let held = r.app.redundant_removal.clone().lock_owned().await;
+            let keeping = r.post_as(&r.admin_token, &keep, &form);
+            tokio::pin!(keeping);
+            let wait = Duration::from_millis(300);
+            assert!(tokio::time::timeout(wait, &mut keeping).await.is_err());
+            let mark = row(PACK, crate::turned_away::Scope::Everything, vec![], 1);
+            r.store.turn_away_unless_there(vec![mark]).await.unwrap();
+            drop(held);
+            let resp = keeping.await;
+            assert_eq!(resp.status(), StatusCode::CONFLICT);
+            let text = body_text(resp).await;
+            assert!(text.contains(MARKED_MEANWHILE), "{text}");
+            assert!(!text.contains(NO_LONGER_FAILS), "{text}");
+            assert!(r.store.try_all_keeps().await.unwrap().is_empty());
         }
 
         /// Ruling AD: where DMM would not replace the file anyway, here with the upgrade engine

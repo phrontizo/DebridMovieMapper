@@ -113,7 +113,9 @@ What it prunes: for a film, the film's other copies that count, through `superse
 A read of a copy the swap changes within the idle window of `config` puts it off with nothing changed, and so does a pick whose record no longer stands (`Verified`, counting, holding the title).
 Then every slot and its mark are written in one transaction (`Store::swap_in_pick_slots`), only while each slot still holds what the swap read.
 In that transaction an admin's decision to keep a file of another copy ends for each slot written that the file is placed on, and for no other (`keeps_a_pick_ends`, rule 37 and ruling AE of the unread-files plan), so a swap that is put off or fails costs no keep (`a_pick_that_is_not_swapped_in_ends_no_keep`, `a_pick_ends_keeps_only_with_the_slots_it_writes`).
-That holds for a copy with a record whether or not the account lists it (ruling AH). A decision of a copy with no record places its file on no slot and is left as it is, as is one already ended for the slot and one that does not decode, which holds nothing (ruling AG; `picks_of_other_titles_leave_a_keep_as_it_is`).
+That holds whether or not the kept copy is in the account (ruling AH).
+A decision of a copy with no record ends by the slots it stored when it was made (`Keep::slots`), so the copy does not take back a slot the pick took when it returns, and the decision still holds the file's other slots (`a_kept_copy_with_no_record_does_not_take_back_a_slot_picked_meanwhile`).
+One already ended for the slot is left as it is, and one that does not decode is passed over, since it holds nothing (ruling AG; `picks_of_other_titles_leave_a_keep_as_it_is`).
 Each decision the swap ended is logged at info once the slots are written.
 The prune goes through rule 40 (`prunable_after_swap`) and a claim right before each delete (`prune_claimed`, which `prune_behind_staged` also uses).
 `apply_upgrade` defers, slots untouched, when the staged copy's record no longer stands as `record_staged` wrote it before it repoints them (`staged_copy_stands`: fetched, `Verified`, counting, and holding the title `fetched_for` names).

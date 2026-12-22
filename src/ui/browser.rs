@@ -1981,6 +1981,7 @@ async fn hold_marked_bad(app: &AppState, alex: &UserRecord, james: &UserRecord, 
         at: ago(3),
         bytes: 1_500_000_000,
         ended_for: Vec::new(),
+        slots: Vec::new(),
     };
     store
         .keep_files(pack_hash.clone(), vec![(pack_file(5), kept)])
