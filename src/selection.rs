@@ -775,11 +775,12 @@ fn best_supplier<'s, 'a>(
 
 /// PURE planner for the films no `selection` slot covers. The VFS then serves a film from the
 /// torrent that holds the most bytes of it, whatever its file counts as. Plan a slot on the best
-/// other copy that a slot on that file would move to: when that file has the wrong sound and
-/// another has not (rule 23 of the unread-files design), when another is worth more by its points
-/// ([`points::takes_slot`], ruling 39 of the points plan), and on a kept file when that torrent's is
-/// another (rule 34 of the unread-files design). So the next repoint leaves the new slot where it
-/// is. The copies are those [`plan_selection_repoints`] moves a slot
+/// other copy that a slot on that file would move to: whatever that copy is when an admin turned
+/// that torrent away for the film (ruling 45 of the points plan), when that file has the wrong sound
+/// and another has not (rule 23 of the unread-files design), when another is worth more by its
+/// points ([`points::takes_slot`], ruling 39 of the points plan), and on a kept file when that
+/// torrent's is another (rule 34 of the unread-files design). So the next repoint leaves the new
+/// slot where it is. The copies are those [`plan_selection_repoints`] moves a slot
 /// between, ranked as it ranks them, and none turned away for the film, of an open pick, or that may
 /// not serve a slot under `rules` and the title's sound (`Candidate::may_serve`: above the cap with
 /// `ALLOW_RESOLUTION_DOWNGRADE` on, or tagged only with other audio languages) gets the slot. A film
@@ -819,6 +820,9 @@ pub(crate) fn plan_missing_film_slots(
         if decided.open(&shown) {
             continue;
         }
+        // A copy turned away ranks below any other (ruling 45 of the points plan), as where a slot
+        // names it.
+        let shown_refused = decided.refuses(&shown, tmdb, None);
         let shown_standing = decided.judged.standing(&shown, shown_file, &slot);
         let shown_quality = holders
             .iter()
@@ -838,6 +842,7 @@ pub(crate) fn plan_missing_film_slots(
             .filter_map(|c| Some(Candidate::of(c, c.files().file_for(None)?, &slot, prefs)))
             .filter(|c| c.may_serve(rules, &audio))
             .filter(|c| match c.standing {
+                _ if shown_refused => true,
                 Standing::Kept => shown_standing != Standing::Kept,
                 new => crate::languages::takes_slot(new, shown_standing).unwrap_or_else(|| {
                     points::takes_slot(c.quality.as_ref(), shown_quality.as_ref(), prefs)
@@ -4459,6 +4464,28 @@ mod tests {
         let rows = vec![("big", russian()), ("mid", russian()), ("low", russian())];
         let on = film_slot_on(&copies, rows, &none, DecidedTables::default());
         assert_eq!(on, None);
+    }
+
+    /// Ruling 45 of the points plan: a copy an admin turned away ranks below any other, so a film
+    /// that would show one gets a slot on the best of the others, with the wrong sound too when none
+    /// has another, and none while an open pick holds the film.
+    #[test]
+    fn a_film_with_no_slot_gets_one_off_its_largest_copy_when_that_was_turned_away() {
+        let copies = [("big", 1080), ("mid", 720), ("low", 480)];
+        let rows =
+            |sound: fn() -> Reading| vec![("big", english()), ("mid", sound()), ("low", sound())];
+        for (turned, open, sound, to) in [
+            (vec![], vec![], english as fn() -> Reading, None),
+            (vec!["big"], vec![], english, Some("mid")),
+            (vec!["big", "mid"], vec![], english, Some("low")),
+            (vec!["big"], vec![], russian, Some("mid")),
+            (vec!["big", "mid", "low"], vec![], english, None),
+            (vec!["big"], vec!["big"], english, None),
+        ] {
+            let tables = decided(turned.iter().map(|h| whole(h)).collect(), vec![], &open);
+            let on = film_slot_on(&copies, rows(sound), &Keeps::new(), tables);
+            assert_eq!(on.as_deref(), to, "{turned:?} {open:?}");
+        }
     }
 
     /// Rule 22 of the points design: a copy of a kind an admin ruled out serves only when no other

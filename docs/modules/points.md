@@ -121,6 +121,7 @@ A copy above it is never unknown.
 `bar` picks the copy a release has to improve on when a swap deletes several (`the_bar_is_the_best_copy_a_swap_would_delete`).
 It is the one of the greatest rank within the highest resolution, the first of equal ones, and with none within it the one that is above it by most.
 It counts as not read while any of the copies does, since the swap would delete that one too (`one_unread_copy_of_a_film_holds_back_the_swap_that_would_delete_it`).
+`set_no_bar` says which copies of a film are left out before `bar` is asked: those that rank above the best checked copy but may not displace it (`a_copy_that_could_not_take_the_slot_from_a_checked_one_sets_no_bar`, `upgrade.md`).
 `best_within` is the best copy within the highest resolution that is of no ruled-out kind, and `drop_downgrades_below` drops the corrective downgrades that rank below it (`a_downgrade_goes_below_no_copy_the_points_put_above_it`).
 
 ### Packs

@@ -716,6 +716,32 @@ pub fn bar<T: Clone>(
     })
 }
 
+/// Which of `copies`, those of one film, set no bar for a release (ruling 43 of the points plan):
+/// those that rank above the best checked copy within the highest resolution, though a slot would
+/// not leave that one for them ([`Weight::may_displace`]), such as an AVI of the same resolution.
+/// Such a copy neither serves the film nor costs the checked one its place, so it must not hold back
+/// the replacement of the copy that serves. One that still has to be read is not among them: it
+/// holds back every swap ([`bar`]).
+pub fn set_no_bar(prefs: &QualityPrefs, copies: &[Option<QualitySummary>]) -> Vec<bool> {
+    let highest = prefs.max_resolution.height();
+    // The weight of each copy within the highest resolution. One above it sets no bar beside them.
+    let weights: Vec<Option<Weight>> = copies
+        .iter()
+        .map(|q| {
+            let within = q.as_ref().is_some_and(|q| !is_above(q, highest));
+            within.then(|| Weight::of(q.as_ref(), prefs))
+        })
+        .collect();
+    let checked = weights.iter().flatten().filter(|w| w.rank.checked);
+    let best_checked = checked.max_by_key(|w| w.rank);
+    let sets_none = |copy: &Option<Weight>| {
+        copy.zip(best_checked.copied()).is_some_and(|(copy, best)| {
+            !copy.due && !best.due && copy.rank > best.rank && !copy.may_displace(&best)
+        })
+    };
+    weights.iter().map(sets_none).collect()
+}
+
 /// The copy of the greatest [`Rank`] among `copies` within the highest resolution whose kinds are
 /// not ruled out: what a corrective downgrade must not go below ([`drop_downgrades_below`]). `None`
 /// when there is none; a copy with no quality is passed over.
@@ -1771,6 +1797,55 @@ mod tests {
                 .1,
             1
         );
+    }
+
+    /// Ruling 43 of the points plan: a copy sets no bar where it ranks above the best checked copy
+    /// and could not take the slot from it. A copy of more points for its resolution, one beside no
+    /// checked copy, a lesser one, one still to be read and one above the highest resolution are
+    /// judged as before.
+    #[test]
+    fn a_copy_that_could_not_take_the_slot_from_a_checked_one_sets_no_bar() {
+        let (hdtv, web, remux) = (q(1080, 1_000), q(1080, 3_000), q(1080, 8_000));
+        let unread = |q| QualitySummary {
+            kinds_due: true,
+            ..q
+        };
+        for (case, copies, expected) in [
+            (
+                "an AVI",
+                vec![hdtv.clone(), unchecked(remux.clone())],
+                [false, true],
+            ),
+            (
+                "a lesser AVI",
+                vec![web, unchecked(hdtv.clone())],
+                [false, false],
+            ),
+            (
+                "one of a higher resolution",
+                vec![q(720, 8_000), unchecked(remux.clone())],
+                [false, false],
+            ),
+            (
+                "no checked copy",
+                vec![unchecked(hdtv.clone()), unchecked(remux.clone())],
+                [false, false],
+            ),
+            (
+                "one still to be read",
+                vec![hdtv.clone(), unread(unchecked(remux.clone()))],
+                [false, false],
+            ),
+            (
+                "one above the highest resolution",
+                vec![hdtv, unchecked(q(2160, 8_000))],
+                [false, false],
+            ),
+        ] {
+            let copies: Vec<_> = copies.into_iter().map(Some).collect();
+            assert_eq!(set_no_bar(&prefs(), &copies), expected, "{case}");
+        }
+        assert_eq!(set_no_bar(&prefs(), &[None, Some(remux)]), [false, false]);
     }
 
     #[test]

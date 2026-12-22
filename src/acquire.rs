@@ -2,7 +2,7 @@ use crate::config::QualityPrefs;
 use crate::corrections::Correction;
 use crate::error::AppError;
 use crate::keeping::TitleKey;
-use crate::points::{AKind, Points};
+use crate::points::{AKind, Kinds, Points};
 use crate::probe::{self, ProbeError, Probed, Track, Verify};
 use crate::provider::{DebridProvider, FileLocator};
 use crate::rd_client::TorrentInfo;
@@ -423,11 +423,15 @@ pub struct AcquisitionEngine {
     /// nothing in the account mirror, and the set may well be added by hand for its other films.
     sets_lacking_films: std::sync::Mutex<HashSet<(String, u64)>>,
     /// The releases an upgrade dropped before its swap because dedup would have deleted them again,
-    /// or because their file is worth less than the search says of it, each by its title and
-    /// lowercased hash ([`Self::upgrade_was_undone`]). In memory, like `known_sets`, and not on the
-    /// title's blacklist: nothing is wrong with the release, and a title with no copy left may take
-    /// it. With each the points it was judged by, since a change of them may change the answer.
+    /// each by its title and lowercased hash ([`Self::upgrade_was_undone`]). In memory, like
+    /// `known_sets`, and not on the title's blacklist: nothing is wrong with the release, and a
+    /// title with no copy left may take it. With each the points it was judged by, since a change
+    /// of them may change the answer.
     undone_upgrades: std::sync::Mutex<HashMap<(TitleKey, String), Points>>,
+    /// What the file of each release is that an upgrade dropped because it was not worth the swap,
+    /// by the title and the release's lowercased hash ([`Self::found_to_be`]). In memory, like
+    /// `known_sets`.
+    found_to_be: std::sync::Mutex<HashMap<(TitleKey, String), Kinds>>,
     /// The releases fetched for a title and deleted because their file is of a kind an admin ruled
     /// out ([`Self::ruled_out_as_read`]), each by the title and its lowercased hash. A search ranks
     /// them by their stored reading from then on, so none should be fetched again; one that is,
@@ -1082,6 +1086,7 @@ impl AcquisitionEngine {
             known_sets: std::sync::Mutex::new(HashSet::new()),
             sets_lacking_films: std::sync::Mutex::new(HashSet::new()),
             undone_upgrades: std::sync::Mutex::new(HashMap::new()),
+            found_to_be: std::sync::Mutex::new(HashMap::new()),
             dropped_for_their_kind: std::sync::Mutex::new(HashSet::new()),
             reconcile_nudge: tokio::sync::watch::channel(0).0,
             pick_nudge: tokio::sync::watch::channel(0).0,
@@ -1138,9 +1143,8 @@ impl AcquisitionEngine {
     }
 
     /// Whether an upgrade of `title` dropped the release `hash` before its swap, under the points
-    /// still in force, and would do so again: dedup would have deleted it for a copy the swap leaves
-    /// (ruling V of the unread-files plan), or its file was worth less than its name said and a
-    /// search does not show that (`upgrade::worth_the_swap`).
+    /// still in force, because dedup would have deleted it for a copy the swap leaves (ruling V of
+    /// the unread-files plan).
     pub(crate) fn upgrade_was_undone(&self, title: &TitleKey, hash: &str) -> bool {
         let dropped = (title.clone(), hash.to_ascii_lowercase());
         (self.undone().get(&dropped))
@@ -1153,6 +1157,29 @@ impl AcquisitionEngine {
         let points = self.config.get().acquisition.prefs.points.clone();
         self.undone()
             .insert((title.clone(), hash.to_ascii_lowercase()), points);
+    }
+
+    /// What the file of the release `hash` is that would serve `title`, when an upgrade of the title
+    /// read it and dropped the release for it (`upgrade::worth_the_swap`). A search ranks the release
+    /// by that, whatever the result names, so it is judged afresh for each bar, by the settings of
+    /// that moment (ruling 44 of the points plan).
+    pub(crate) fn found_to_be(&self, title: &TitleKey, hash: &str) -> Option<Kinds> {
+        let found = self
+            .found_to_be
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        found
+            .get(&(title.clone(), hash.to_ascii_lowercase()))
+            .copied()
+    }
+
+    /// Note that the file of the release `hash` that would serve `title` is of `kinds`
+    /// ([`Self::found_to_be`]).
+    pub(crate) fn note_found_to_be(&self, title: &TitleKey, hash: &str, kinds: Kinds) {
+        self.found_to_be
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert((title.clone(), hash.to_ascii_lowercase()), kinds);
     }
 
     /// The releases fetched and deleted for their kind, for a moment's read or write.

@@ -387,11 +387,17 @@ where
         else {
             continue;
         };
-        // Only the title's own sound needs the title's languages, and only a file that is read for
-        // its own: any other is read for its picture alone, also when TMDB refuses its title.
+        // Only the title's own sound needs the title's languages, and only a file with no reading,
+        // which is judged by them from now on. One due for its picture alone is read without them
+        // when TMDB refuses its title (ruling 42 of the points plan).
         let known = reading_of(&readings, &file.hash, &file.path);
-        let request = if prefs.audio == AudioReq::Original && file.for_languages {
-            titles.request(file).await
+        let request = if prefs.audio == AudioReq::Original && known.is_none() {
+            match titles.request(file).await {
+                Err(NoLanguages::Refused) if !file.for_languages => {
+                    titles.recorded(file).ok_or(NoLanguages::NotNow)
+                }
+                answer => answer,
+            }
         } else {
             titles.recorded(file).ok_or(NoLanguages::NotNow)
         };
@@ -462,14 +468,15 @@ where
     read
 }
 
-/// Why a title's files are not read in a run: under the title's own sound, a file due for its
-/// languages is read only once the languages to judge it by are known (rule 12).
+/// Why a title's files are not read in a run: under the title's own sound, a file with no reading is
+/// read only once the languages to judge it by are known (rule 12).
 #[derive(Clone, Copy)]
 enum NoLanguages {
     /// TMDB could not be reached.
     NotNow,
-    /// TMDB refuses the title, as it does an id it does not know. It counts as a try of each file,
-    /// so after a few runs the title is asked about once a day and not at every run.
+    /// TMDB refuses the title, as it does an id it does not know. It counts as a try of each file
+    /// due for its languages, so after a few runs the title is asked about once a day and not at
+    /// every run. A file due for its picture alone is read all the same.
     Refused,
 }
 
@@ -541,7 +548,7 @@ mod tests {
     use crate::acquire::{AcquisitionEngine, Prober, TmdbTitleValidator};
     use crate::config::SubReq;
     use crate::languages::fixtures::{mkv, reading};
-    use crate::languages::Judged;
+    use crate::languages::{Judged, Keeps};
     use crate::points::{Codec, Picture};
     use crate::probe::{ProbeError, Probed, Track, Video};
     use crate::provider::{synthetic_status_error, MockProvider};
@@ -1359,10 +1366,12 @@ mod tests {
         assert_eq!(reader.read()[3..5], ["Film.2.mkv", "Film.3.mkv"]);
     }
 
-    /// A file that has a reading is due for its picture alone, and so is a fetched single with none.
-    /// The languages of their titles play no part in that, so both are read while TMDB is down and
+    /// A file that has a reading is due for its picture alone, so it is read while TMDB is down and
+    /// when TMDB refuses its title. The single copy of a fetched torrent that has none is judged for
+    /// its languages from then on, so it waits while TMDB is down, and is read without them only
     /// when TMDB refuses the title: else a single of a title TMDB does not know would wait for ever
-    /// and hold back every comparison with it. A file due for its languages waits for them.
+    /// and hold back every comparison with it (ruling 42 of the points plan). A file due for its
+    /// languages waits for them.
     #[tokio::test]
     async fn a_file_due_for_its_picture_alone_does_not_wait_for_its_title_s_languages() {
         let unfetched = |mut rec: TorrentRecord| {
@@ -1371,7 +1380,10 @@ mod tests {
             }
             rec
         };
-        for status in [503, 404] {
+        for (status, files, titles) in [
+            (503, vec!["Film.1.mkv"], vec![2]),
+            (404, vec!["Film.1.mkv", "Film.3.mkv"], vec![2, 3]),
+        ] {
             let library = vec![
                 ("h001".to_string(), unfetched(by_hand(1))),
                 ("h002".to_string(), unfetched(by_hand(2))),
@@ -1387,10 +1399,48 @@ mod tests {
                 std::future::ready(Err(synthetic_status_error(status, b"no languages")))
             };
             let read = run_once_with(&app, &Tries::default(), failing).await;
-            assert_eq!(read, 2, "{status}");
-            assert_eq!(reader.read(), ["Film.1.mkv", "Film.3.mkv"], "{status}");
-            assert_eq!(*asked.lock().unwrap(), HashSet::from([2]), "{status}");
+            assert_eq!(read, files.len(), "{status}");
+            assert_eq!(reader.read(), files, "{status}");
+            let asked = asked.into_inner().unwrap();
+            assert_eq!(asked, titles.into_iter().collect(), "{status}");
         }
+    }
+
+    /// Ruling 42 of the points plan: a fetched single in English of a Finnish film whose spoken
+    /// languages were never fetched is judged by those once it is read, so it stays a checked copy.
+    #[tokio::test]
+    async fn a_fetched_single_stays_checked_once_it_is_read() {
+        let mut single = fetched_single(1);
+        single.titles[0].original_language = Some("fi".into());
+        single.titles[0].spoken_languages = None;
+        let library = vec![("h001".to_string(), single)];
+        let (app, _) = app_with(library, unchanged, Arc::new(Reader::default())).await;
+        let standing = async || {
+            let store = &app.store;
+            let records = store.all_torrents().await;
+            let readings = store.all_readings().await;
+            let readings = readings
+                .into_iter()
+                .map(|(hash, files)| {
+                    let files = files.into_iter().map(|(path, r)| (path, Some(r)));
+                    (hash, files.collect())
+                })
+                .collect();
+            let prefs = &app.config.get().acquisition.prefs;
+            let judged = Judged::of(&records, &readings, &Keeps::new(), prefs);
+            judged.standing("h001", "Film.1.mkv", &crate::store::movie_slot(1))
+        };
+        assert_eq!(standing().await, Standing::Passed { stated: true });
+        let known = |_, _| {
+            std::future::ready(Ok(TitleDetails {
+                title: "Film".into(),
+                year: None,
+                original_language: Some("fi".into()),
+                spoken_languages: vec!["en".into()],
+            }))
+        };
+        assert_eq!(run_once_with(&app, &Tries::default(), known).await, 1);
+        assert_eq!(standing().await, Standing::Passed { stated: true });
     }
 
     /// Rule 16 of the points design and decision 1 of its plan: the one copy of a torrent DMM
