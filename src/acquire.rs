@@ -2595,6 +2595,7 @@ impl AcquisitionEngine {
                                             && crate::selection::takes_slot_from(
                                                 (new_quality.as_ref(), path),
                                                 (old_quality, &existing.file_path),
+                                                prefs,
                                             )
                                     })
                                 } else {

@@ -12,7 +12,8 @@ use crate::app_state::AppState;
 use crate::config::Config;
 use crate::correcting::{self, Refused, Subject};
 use crate::keeping::{self, TitleKey};
-use crate::release::{quality_rank, QualitySummary};
+use crate::points;
+use crate::release::QualitySummary;
 use crate::scraper::MediaKind;
 use crate::store::ListSnapshot;
 use crate::tasks::{build_acquire_request, group_owned, stored_imdb_id, RecordCoverage};
@@ -1190,6 +1191,7 @@ fn arrival(
 fn holds_lines(
     records: &[(String, TorrentRecord)],
     title: &TitleKey,
+    prefs: &crate::config::QualityPrefs,
     unfinished: impl Fn(&str) -> bool,
     in_details: impl Fn(&str) -> bool,
     progress: impl Fn(&str) -> Option<f64>,
@@ -1209,8 +1211,8 @@ fn holds_lines(
         .filter_map(|c| by_hash.get(&c.hash).map(|rec| (c, *rec)))
         .collect();
     copies.sort_by(|(a, a_rec), (b, b_rec)| {
-        quality_rank(b_rec.quality_of(kind, title.1))
-            .cmp(&quality_rank(a_rec.quality_of(kind, title.1)))
+        points::rank(b_rec.quality_of(kind, title.1), prefs)
+            .cmp(&points::rank(a_rec.quality_of(kind, title.1), prefs))
             .then_with(|| a.episodes.iter().min().cmp(&b.episodes.iter().min()))
             .then_with(|| a.hash.cmp(&b.hash))
     });
@@ -1382,6 +1384,7 @@ async fn show(
     let holds = holds_lines(
         &records,
         &title,
+        &ctx.config.acquisition.prefs,
         |hash| ctx.app.engine.unfinished().is_unfinished(hash),
         |hash| library.in_details(hash),
         |hash| ctx.app.engine.download_progress(hash),

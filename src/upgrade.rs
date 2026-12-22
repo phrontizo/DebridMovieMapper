@@ -8,9 +8,10 @@ use crate::acquire::TitleCheck;
 use crate::app_state::AppState;
 use crate::languages::Standing;
 use crate::now_unix_secs as now_secs;
+use crate::points;
 use crate::release::{self, QualitySummary};
 use crate::scraper::MediaKind;
-use crate::selection::SETTLING;
+use crate::selection::{served_quality, SETTLING};
 use crate::short_hash;
 use crate::store::{movie_slot, OwnedStatus};
 use crate::tmdb_client::TitleDetails;
@@ -1007,10 +1008,12 @@ fn keeps_the_tier(
     cand: &release::ReleaseInfo,
     current: &QualitySummary,
     standing: Standing,
+    prefs: &crate::config::QualityPrefs,
 ) -> bool {
     use crate::languages::Why::{AssumedSound, Subtitles};
     let for_languages = matches!(standing, Standing::Unchecked(Subtitles | AssumedSound));
-    !(for_languages && current.unverified) || cand.source.tier_score() >= current.source_tier
+    !(for_languages && current.unverified)
+        || points::keeps_the_source(&QualitySummary::of(cand, prefs), current, prefs)
 }
 
 /// Whether an admin keeps a file of the episode `episode` of the show `tmdb_id` in one of
@@ -1221,22 +1224,6 @@ async fn held_copy(app: &AppState, hash: &str, kind: MediaKind, tmdb_id: u64) ->
         .copy_of(kind, tmdb_id)
 }
 
-/// The quality a copy is served at from the file `path`: its recorded quality (`record`) with the
-/// resolution, the source tier and whether it counts as checked lowered to what the file's name, or
-/// failing that its folders, tag. Its [`release::quality_rank`] is the file's
-/// [`crate::selection::served_rank`], the rank dedup and the selection repoint give it. The score
-/// stays the record's. `None` when nothing is recorded.
-fn served_quality(record: Option<&QualitySummary>, path: &str) -> Option<QualitySummary> {
-    let recorded = record?;
-    let rank = crate::selection::served_rank(Some(recorded), path);
-    Some(QualitySummary {
-        resolution: rank.resolution,
-        source_tier: rank.source_tier,
-        unverified: !rank.checked,
-        ..recorded.clone()
-    })
-}
-
 /// The quality of the copy of `episode` of the show `tmdb_id` that `record` holds, as dedup judges
 /// an episode (rule 4): the file dedup serves it from ([`crate::tasks::episode_copy_files`]) at the
 /// quality that file is served at ([`served_quality`]). With no file placed on it (the record's
@@ -1410,7 +1397,7 @@ async fn show_copies(app: &UpgradePass<'_>, tmdb_id: u64, hashes: &[String]) -> 
 }
 
 /// Whether a title holds a settled (`Verified`) copy the upgrade pass should look at first: one with
-/// no recorded quality, an unknown quality ([`release::is_unknown_quality`]: an untagged resolution
+/// no recorded quality, an unknown quality ([`points::is_unknown_quality`]: an untagged resolution
 /// or source tier within the ceiling), or tracks that could not be checked (`unverified`). These are
 /// the copies the pass replaces with any known, checked release, so waiting a full rotation of the
 /// library for them leaves a bad copy in place for no reason. A `Pending` copy is `observe`'s.
@@ -1420,7 +1407,7 @@ fn needs_attention<'a>(records: impl IntoIterator<Item = &'a TitleCopy>, ceiling
         .filter(|r| r.status == OwnedStatus::Verified)
         .any(|r| match &r.quality {
             None => true,
-            Some(q) => q.unverified || release::is_unknown_quality(q, ceiling),
+            Some(q) => q.unverified || points::is_unknown_quality(q, ceiling),
         })
 }
 
@@ -2113,7 +2100,7 @@ async fn persist_title_languages(
 /// (the upgrade baseline; the pass passes a title's copies still in the provider account), each the
 /// title's own copy in its torrent ([`title_copy`]: for a film, its own file's quality, never
 /// another title's a set holds), or `None` when no copy is left (all pruned concurrently; a
-/// dangling hash is skipped, not fatal). Ranked by [`best_quality`].
+/// dangling hash is skipped, not fatal). Chosen by [`points::bar`].
 /// It gives the torrent of the copy that has it too.
 async fn best_owned_quality<'h>(
     app: &UpgradePass<'_>,
@@ -2130,66 +2117,10 @@ async fn best_owned_quality<'h>(
             copies.push((rec.quality, h));
         }
     }
-    best_quality(&app.config.acquisition.prefs, copies)
+    points::bar(&app.config.acquisition.prefs, copies)
 }
 
-/// The best of the qualities of some copies (`None`: a copy with no recorded quality, which
-/// baselines as [`QualitySummary::unknown`]), or `None` when there is no copy. Known quality beats
-/// unknown ([`release::is_unknown_quality`]: no recorded quality, or an untagged resolution /
-/// source tier — the LOWEST quality); among copies on the same side, the highest `effective_score`
-/// wins. Used as the upgrade baseline so a swap that prunes every copy can only
-/// proceed against the BEST one it would delete — never downgrading by comparing against a worse
-/// duplicate — while a title owned only as unknown copies baselines as unknown, so any known cached
-/// within-ceiling candidate at or above its resolution (adopted only on a probe `Pass`) improves on
-/// it. A known resolution stays a floor: an unknown within-ceiling copy at a higher resolution than
-/// the best known one is the baseline instead, so the swap never trades it down. Ranking by
-/// `effective_score` (rather than raw `score`) is ceiling-aware: an over-ceiling copy (never unknown)
-/// no longer masquerades as "best" and block its own corrective downgrade — e.g. owning only a 2160p
-/// copy under a 1080p ceiling must baseline off its (heavily penalised) effective score so a
-/// within-ceiling cached candidate can be recognised as an improvement.
-/// Each copy carries a `T` beside its quality, such as its torrent or what its file counts as, and
-/// the best quality comes with what the copy that has it carries.
-fn best_quality<T: Clone>(
-    prefs: &crate::config::QualityPrefs,
-    copies: impl IntoIterator<Item = (Option<QualitySummary>, T)>,
-) -> Option<(QualitySummary, T)> {
-    let ceiling = prefs.max_resolution.height();
-    let key = |q: &QualitySummary| {
-        (
-            !release::is_unknown_quality(q, ceiling),
-            release::effective_score(q, prefs),
-        )
-    };
-    let mut best: Option<(QualitySummary, T)> = None;
-    // The highest-resolution unknown within-ceiling copy (see the floor below).
-    let mut floor: Option<(QualitySummary, T)> = None;
-    for (q, carried) in copies {
-        let q = q.unwrap_or_else(QualitySummary::unknown);
-        if release::is_unknown_quality(&q, ceiling)
-            && floor
-                .as_ref()
-                .is_none_or(|(f, _)| (q.resolution, key(&q)) > (f.resolution, key(f)))
-        {
-            floor = Some((q.clone(), carried.clone()));
-        }
-        if best.as_ref().is_none_or(|(b, _)| key(&q) > key(b)) {
-            best = Some((q, carried));
-        }
-    }
-    // A known resolution stays a floor: an unknown within-ceiling copy at a HIGHER resolution than
-    // the best within-ceiling copy (known, or another unknown that out-scored it) becomes the
-    // baseline, so an improvement on it (a known release at or above that resolution) also improves
-    // every other copy the swap would prune and never trades its resolution down. An over-ceiling
-    // best is left alone: it already baselines the gated corrective-downgrade path.
-    if let (Some((b, _)), Some(f)) = (&best, floor) {
-        if b.resolution <= ceiling && f.0.resolution > b.resolution {
-            best = Some(f);
-        }
-    }
-    best
-}
-
-/// [`ceiling_floor`] of the copies of the title `kind` `tmdb_id` in the torrents `hashes`
+/// [`points::ceiling_floor`] of the copies of the title `kind` `tmdb_id` in the torrents `hashes`
 /// ([`title_copy`]).
 async fn within_ceiling_floor(
     app: &UpgradePass<'_>,
@@ -2205,39 +2136,7 @@ async fn within_ceiling_floor(
                 .and_then(|r| r.quality),
         );
     }
-    ceiling_floor(
-        app.config.acquisition.prefs.max_resolution.height(),
-        qualities,
-    )
-}
-
-/// The highest resolution among `qualities` that sits within the `MAX_RESOLUTION` `ceiling`, known
-/// quality or not (0 when none does or none is recorded): the floor a corrective downgrade must not
-/// go below ([`drop_downgrades_below`]).
-fn ceiling_floor(ceiling: u16, qualities: impl IntoIterator<Item = Option<QualitySummary>>) -> u16 {
-    qualities
-        .into_iter()
-        .flatten()
-        .map(|q| q.resolution)
-        .filter(|&resolution| resolution <= ceiling)
-        .max()
-        .unwrap_or(0)
-}
-
-/// Drop the corrective-downgrade candidates below `floor` ([`within_ceiling_floor`]). A group that
-/// owns an over-ceiling copy of known quality baselines on it, even when it also owns a
-/// within-ceiling copy of unknown quality (e.g. a 1080p file with no source tag, which ranks below
-/// any known copy), so every cached within-ceiling candidate reads as a `Downgrade` — a 720p one
-/// too. Adopting that would trade the owned within-ceiling resolution down, and the movie swap would
-/// prune the 1080p copy with the over-ceiling one. A known resolution stays a floor, so such a
-/// candidate is never staged. `Upgrade`s are untouched.
-fn drop_downgrades_below(
-    ranked: &mut Vec<(release::ReleaseInfo, release::Improvement)>,
-    floor: u16,
-) {
-    ranked.retain(|(c, imp)| {
-        *imp != release::Improvement::Downgrade || c.resolution.unwrap_or(0) >= floor
-    });
+    points::ceiling_floor(&app.config.acquisition.prefs, qualities)
 }
 
 /// The torrents holding the copies of the film `tmdb_id` that a movie upgrade REPLACES, of
@@ -2926,7 +2825,7 @@ enum Replacing<'a> {
 /// against once a swap of the title `swapped` had replaced the torrents `replaced`. Of those,
 /// the torrents rule 40 keeps ([`prunable_after_swap`], over the pass's listing,
 /// [`UpgradePass::listing`]) keep their copies, and each film or episode of `replacing` gets the
-/// highest rank dedup gives a kept copy of it: [`crate::selection::served_rank`] of the file
+/// highest rank dedup gives a kept copy of it: that of the [`served_quality`] of the file
 /// `tasks::CopyTable` takes, read from the torrent's record now. A record that does not count, is
 /// not settled, or whose files are unread serves nothing in dedup, and gives no rank. The torrents
 /// `staying`, which hold copies the swap does not replace, keep them whatever rule 40 says, and
@@ -2983,7 +2882,7 @@ async fn kept_after_swap(
             }
         }
     };
-    let mut ranks: Vec<Option<release::QualityRank>> = vec![None; copies.len()];
+    let mut ranks: Vec<Option<points::Rank>> = vec![None; copies.len()];
     for hash in replaced
         .iter()
         .filter(|h| !pruned.iter().any(|p| p.hash.eq_ignore_ascii_case(h)))
@@ -3023,7 +2922,8 @@ async fn kept_after_swap(
                 ) {
                     continue;
                 }
-                let kept = crate::selection::served_rank(file.quality.as_ref(), &file.path);
+                let served = served_quality(file.quality.as_ref(), &file.path);
+                let kept = points::rank(served.as_ref(), &app.config.acquisition.prefs);
                 *rank = (*rank).max(Some(kept));
             }
         }
@@ -3034,7 +2934,7 @@ async fn kept_after_swap(
 /// What [`kept_after_swap`] found: for each film or episode the swap replaces, the highest rank of
 /// a copy of it that stays after the swap, `None` when none does.
 struct KeptAfterSwap {
-    ranks: Vec<Option<release::QualityRank>>,
+    ranks: Vec<Option<points::Rank>>,
 }
 
 impl KeptAfterSwap {
@@ -3050,10 +2950,11 @@ impl KeptAfterSwap {
         prefs: &crate::config::QualityPrefs,
     ) -> bool {
         let quality = QualitySummary::of(cand, prefs);
-        let rank = match &cand.file_name {
-            Some(name) => crate::selection::served_rank(Some(&quality), name),
-            None => release::quality_rank(Some(&quality)),
+        let served = match &cand.file_name {
+            Some(name) => served_quality(Some(&quality), name),
+            None => Some(quality),
         };
+        let rank = points::rank(served.as_ref(), prefs);
         let undone = !self.ranks.is_empty()
             && self
                 .ranks
@@ -4222,7 +4123,7 @@ fn refuses_season(away: &crate::corrections::Away, season: u32) -> bool {
 /// after a tagged one at its resolution. The caller stages them in order until one is adopted (in-tick
 /// fall-through), so a top candidate that fails a candidate-specific gate no longer ends the tick.
 /// The list is direction-homogeneous (all `Upgrade` or all `Downgrade`) because
-/// `is_target_improvement` only rates a lower-resolution candidate as improving when the owned copy
+/// `points::improvement` only rates a lower-resolution candidate as improving when the owned copy
 /// is over the ceiling.
 async fn rank_changes(
     app: &UpgradePass<'_>,
@@ -4232,12 +4133,12 @@ async fn rank_changes(
     baseline: &QualitySummary,
     owned_hashes: &[String],
     req: &crate::store::AcquireRequest,
-) -> Result<Vec<(release::ReleaseInfo, release::Improvement)>, UpgradeSkip> {
+) -> Result<Vec<(release::ReleaseInfo, points::Improvement)>, UpgradeSkip> {
     let prefs = &app.config.acquisition.prefs;
     let order = ordering_prefs(app, req);
     // The improvement verdict ignores scores for an uncached or unknown-quality owned copy.
     let score_blind =
-        !baseline.cached || release::is_unknown_quality(baseline, prefs.max_resolution.height());
+        !baseline.cached || points::is_unknown_quality(baseline, prefs.max_resolution.height());
     // Fetch the per-title blacklist ONCE and test membership in memory, rather than one awaited redb
     // read per candidate (Torrentio commonly returns dozens of streams per title) — mirrors `acquire`.
     let blacklist = app.store.blacklisted_hashes_for(media, tmdb_id).await;
@@ -4262,8 +4163,7 @@ async fn rank_changes(
         .map(|slot| passed_over_for(decided, &slot))
         .unwrap_or_default();
     let title = (MediaType::from(media), tmdb_id);
-    let mut scored: Vec<(release::RankKey, release::ReleaseInfo, release::Improvement)> =
-        Vec::new();
+    let mut scored: Vec<(release::RankKey, release::ReleaseInfo, points::Improvement)> = Vec::new();
     for raw in raws {
         let r = release::parse(raw);
         if owned_hashes
@@ -4311,11 +4211,10 @@ async fn rank_changes(
             continue;
         }
         let q = QualitySummary::of(&r, prefs);
-        let imp = release::is_target_improvement(baseline, &q, prefs);
-        if imp == release::Improvement::None {
+        let imp = points::improvement(baseline, &q, prefs);
+        if imp == points::Improvement::None {
             continue;
         }
-        let order_score = release::score(&r, &order).unwrap_or(q.score);
         // It must ALSO still improve on the owned copy when scored the way acquisition ranks it
         // (the title's resolved audio): a release tagged only with other languages (`Rus`/🇷🇺 on an
         // English-original title) can be a raw-prefs category jump that acquisition, after its
@@ -4323,21 +4222,17 @@ async fn rank_changes(
         // it pass the probe. The penalty only ever LOWERS the candidate's score, so this is strictly
         // stronger than the raw test (the direction can't change): every swap still raises the raw
         // score that stored summaries carry, so there is still no flip-flop.
-        let as_ranked = QualitySummary {
-            score: order_score,
-            ..q.clone()
-        };
-        if release::is_target_improvement(baseline, &as_ranked, prefs) == release::Improvement::None
-        {
+        let as_ranked = QualitySummary::of(&r, &order);
+        if points::improvement(baseline, &as_ranked, prefs) == points::Improvement::None {
             continue;
         }
-        // …but against an owned copy of UNKNOWN quality (or an uncached one) `is_target_improvement`
+        // …but against an owned copy of UNKNOWN quality (or an uncached one) `points::improvement`
         // ignores scores — any known cached candidate improves it — so the test above can't see the
         // penalty. Nor can it for a corrective downgrade: the ceiling penalty on the over-ceiling
         // owned copy (`effective_score`) dwarfs the language penalty. Drop a wrong-language release
         // explicitly in both cases: it never replaces the user's copy, which may well be in the
         // right language.
-        if (score_blind || imp == release::Improvement::Downgrade)
+        if (score_blind || imp == points::Improvement::Downgrade)
             && release::wrong_audio_language(&r, &order)
         {
             continue;
@@ -4347,7 +4242,10 @@ async fn rank_changes(
         // source tier 0, unknown quality, which the next pass replaces with any tagged release at
         // its resolution, so adopting it first (as a corrective `Downgrade` may, where an untagged
         // HEVC encode out-scores a WEB one) would only download the title twice.
-        let key = release::rank_key(&r, &order).unwrap_or((i64::MIN, false, order_score));
+        // It has a key, since the hard filters asked above are the same under both prefs.
+        let Some(key) = release::rank_key(&r, &order) else {
+            continue;
+        };
         scored.push((key, r, imp));
     }
     // Best first (stable for ties).
@@ -4372,16 +4270,16 @@ async fn rank_changes(
 fn downgrade_allowed_or_log(
     app: &UpgradePass<'_>,
     tmdb_id: u64,
-    imp: release::Improvement,
+    imp: points::Improvement,
     old_hash: &str,
     stopgap: bool,
     current: &QualitySummary,
     cand: &release::ReleaseInfo,
 ) -> bool {
     match imp {
-        release::Improvement::Upgrade => true,
-        release::Improvement::Downgrade if app.config.allow_resolution_downgrade => true,
-        release::Improvement::Downgrade if stopgap => {
+        points::Improvement::Upgrade => true,
+        points::Improvement::Downgrade if app.config.allow_resolution_downgrade => true,
+        points::Improvement::Downgrade if stopgap => {
             info!(
                 "upgrade: tmdb {} tries {}({}p) in place of the stopgap {}({}p), a pick above the cap, though downgrades are off",
                 tmdb_id,
@@ -4392,7 +4290,7 @@ fn downgrade_allowed_or_log(
             );
             true
         }
-        release::Improvement::Downgrade => {
+        points::Improvement::Downgrade => {
             info!(
                 "upgrade: tmdb {} would downgrade {}({}p) -> {}({}p) [turn on Replace copies above the highest resolution on the Settings page to enable]",
                 tmdb_id,
@@ -4403,7 +4301,7 @@ fn downgrade_allowed_or_log(
             );
             false
         }
-        release::Improvement::None => false,
+        points::Improvement::None => false,
     }
 }
 
@@ -4611,11 +4509,12 @@ async fn try_upgrade_movie(
         .filter(|h| !wrong_sound(h))
         .cloned()
         .collect();
-    drop_downgrades_below(
+    points::drop_downgrades_below(
         &mut ranked,
         within_ceiling_floor(app, MediaKind::Movie, tmdb_id, &floor_copies).await,
     );
-    ranked.retain(|(cand, _)| keeps_the_tier(cand, &current, bar_standing));
+    let prefs = &app.config.acquisition.prefs;
+    ranked.retain(|(cand, _)| keeps_the_tier(cand, &current, bar_standing, prefs));
     let found_nothing = async || {
         for (hash, path) in &searched_for {
             note_searched(app, hash, path).await;
@@ -4650,8 +4549,7 @@ async fn try_upgrade_movie(
             .filter(|(h, copy)| {
                 wrong_sound(h)
                     || copy.quality.as_ref().is_none_or(|q| {
-                        release::is_target_improvement(&current, q, &app.config.acquisition.prefs)
-                            != release::Improvement::Upgrade
+                        points::improvement(&current, q, prefs) != points::Improvement::Upgrade
                     })
             })
             .map(|(h, _)| h.clone())
@@ -5271,8 +5169,10 @@ struct ConsolidationInput {
 
 /// Pure: should we consolidate this season's scattered episodes into the candidate pack?
 /// Requires: the pack is CACHED; it is a FULL-season pack (covers every aired episode); and it is
-/// not a quality regression vs ANY episode we currently own (same-or-higher tier AND resolution).
-fn consolidation_target(i: &ConsolidationInput) -> bool {
+/// not a quality regression vs ANY episode we currently own ([`points::may_gather`], which depends
+/// only on the candidate's scraped quality, so consolidation also asks it before staging: a
+/// candidate failing it would only be added, polled and deleted again).
+fn consolidation_target(i: &ConsolidationInput, prefs: &crate::config::QualityPrefs) -> bool {
     if !i.pack_cached {
         return false;
     }
@@ -5282,21 +5182,9 @@ fn consolidation_target(i: &ConsolidationInput) -> bool {
         return false;
     }
     // No regression vs any owned episode.
-    pack_no_regression(&i.pack_quality, &i.owned_episode_quality)
-}
-
-/// Pure: consolidation's no-regression gate — `pack` is at least every owned episode's source tier
-/// AND resolution. An UNKNOWN axis (0) is the lowest value on either side: an owned episode's unknown
-/// axis never blocks a pack, and a pack's unknown axis is a regression against any known episode
-/// axis. Depends only on the candidate's scraped quality, so consolidation also applies it before
-/// staging (a candidate failing it would only be added, polled and deleted again).
-fn pack_no_regression(
-    pack: &QualitySummary,
-    owned_episode_quality: &[(u32, QualitySummary)],
-) -> bool {
-    owned_episode_quality
+    i.owned_episode_quality
         .iter()
-        .all(|(_, q)| pack.source_tier >= q.source_tier && pack.resolution >= q.resolution)
+        .all(|(_, owned)| points::may_gather(&i.pack_quality, owned, prefs))
 }
 
 /// Per-episode owned quality for one season of the show `tmdb_id`, gathered from EVERY owned copy
@@ -5948,20 +5836,18 @@ fn pack_prunable_after_repoint(
         .all(|ep| other_provides.contains(ep))
 }
 
-/// Pure: may phase (a2) move a slot served by a multi-episode pack to `cand`, where `served` is the
-/// quality of the pack's file for that episode ([`episode_quality`])? On
-/// top of `is_target_improvement` (which `rank_changes` already applied — a strict score gain with a
-/// higher resolution, or a higher tier at the same resolution, or the unverified-copy rule), the
-/// candidate must be no regression vs that file on EITHER axis: source tier AND resolution at least
-/// the file's — the per-axis test [`consolidation_target`] applies. So (a2) never moves an episode
-/// to a single below the pack's file for it on either axis (e.g. a 720p BluRay pack is not split
-/// into 1080p WEB singles).
+/// The singles of `raws` that phase (a2) may move an episode to from a pack's file served at
+/// `served` ([`episode_quality`]), best first: the cached improvements [`rank_changes`] ranks
+/// against that file, kept only when the pack may give the episode up for them
+/// ([`points::may_split`]), so a pack whose only "better" singles are lower-tier counts as
+/// unimprovable; and not one found this tick to be no single (`not_singles`, see
+/// [`EpisodeTick`]), which this phase can never adopt.
 ///
 /// Why no show pass undoes another: each single (a2) adopts is at least the pack's file for its
 /// episode on both axes and, bar the unverified rule, above it on one. They were adopted on a
 /// probe `Pass`, so they are
 /// verified, and phase (a) only ever moves a verified single UP a category (a higher resolution, or a
-/// higher tier at the same resolution — `is_target_improvement` never rates a same-resolution tier
+/// higher tier at the same resolution — `points::improvement` never rates a same-resolution tier
 /// drop an upgrade, however it scores); so consolidation's no-regression gate, which judges each
 /// staged episode at the file (a2) will read, at the same served quality
 /// ([`staged_episode_quality`]), not only the release, never re-accepts the split pack against
@@ -5972,21 +5858,6 @@ fn pack_prunable_after_repoint(
 /// unread). Singles EQUAL to the pack's files on both axes come only from the unverified rule,
 /// and consolidation re-adopts a pack only on a probe `Pass`, recording it verified, so such a
 /// pack is split and folded back at most once.
-///
-/// An UNKNOWN axis of the file (0: untagged, or no recorded quality at all —
-/// [`QualitySummary::unknown`]) is the lowest value, so any known candidate passes it; a known axis
-/// is still compared.
-fn pack_split_no_regression(cand: &release::ReleaseInfo, served: &QualitySummary) -> bool {
-    cand.source.tier_score() >= served.source_tier
-        && cand.resolution.unwrap_or(0) >= served.resolution
-}
-
-/// The singles of `raws` that phase (a2) may move an episode to from a pack's file served at
-/// `served`, best first: the cached improvements [`rank_changes`] ranks against that file, kept
-/// only when at least the file on both source tier and resolution, as consolidation judges
-/// ([`pack_split_no_regression`]), so a pack whose only "better" singles are lower-tier counts as
-/// unimprovable; and not one found this tick to be no single (`not_singles`, see
-/// [`EpisodeTick`]), which this phase can never adopt.
 async fn pack_split_candidates(
     app: &UpgradePass<'_>,
     tmdb_id: u64,
@@ -5995,7 +5866,7 @@ async fn pack_split_candidates(
     owned_hashes: &[String],
     req: &crate::store::AcquireRequest,
     not_singles: &std::collections::HashSet<String>,
-) -> Result<Vec<(release::ReleaseInfo, release::Improvement)>, UpgradeSkip> {
+) -> Result<Vec<(release::ReleaseInfo, points::Improvement)>, UpgradeSkip> {
     let mut ranked = rank_changes(
         app,
         MediaKind::Series,
@@ -6006,8 +5877,9 @@ async fn pack_split_candidates(
         req,
     )
     .await?;
+    let prefs = &app.config.acquisition.prefs;
     ranked.retain(|(cand, _)| {
-        pack_split_no_regression(cand, served)
+        points::may_split(&QualitySummary::of(cand, prefs), served, prefs)
             && !not_singles.contains(&cand.info_hash.to_ascii_lowercase())
     });
     Ok(ranked)
@@ -6027,7 +5899,7 @@ struct SinglesFound {
     req: crate::store::AcquireRequest,
     raws: Vec<release::RawCandidate>,
     /// The candidates of `raws`, best first ([`pack_split_candidates`]).
-    ranked: Vec<(release::ReleaseInfo, release::Improvement)>,
+    ranked: Vec<(release::ReleaseInfo, points::Improvement)>,
     /// Whether the search was answered. One that failed gives no candidate and says nothing about
     /// what there is.
     answered: bool,
@@ -6246,7 +6118,7 @@ async fn upgrade_episode_slot(
     app: &UpgradePass<'_>,
     tmdb_id: u64,
     target: EpisodeTarget<'_>,
-    ranked: Vec<(release::ReleaseInfo, release::Improvement)>,
+    ranked: Vec<(release::ReleaseInfo, points::Improvement)>,
     idle_window: Duration,
     tick: &mut EpisodeTick,
 ) -> EpisodeUpgrade {
@@ -6887,8 +6759,8 @@ async fn replace_pack(
             continue;
         }
         let cand_q = QualitySummary::of(&cand, prefs);
-        let imp = release::is_target_improvement(&pack_q, &cand_q, prefs);
-        if imp == release::Improvement::None {
+        let imp = points::improvement(&pack_q, &cand_q, prefs);
+        if imp == points::Improvement::None {
             continue;
         }
         // Nor any other hash that has a record, of this show, another title or only shown:
@@ -7268,7 +7140,7 @@ async fn upgrade_show_episodes_and_packs(
         // The swap repoints the episode slot, so judge candidates against what the slot SERVES too:
         // when it points at another owned copy of this show (e.g. a better pack that also provides
         // the episode, or a copy adopted for it earlier this tick from a duplicate singleton), the
-        // baseline is the better of the two (`best_quality`: known before unknown, then effective
+        // baseline is the better of the two (`points::bar`: known before unknown, then effective
         // score): the singleton at its file for the episode (`episode_copy`), and the other copy at
         // the file the slot names (`slot_copy`), each as dedup and the selection repoint rank it.
         // Otherwise a candidate that beats only this singleton — any known one, when the singleton
@@ -7351,7 +7223,8 @@ async fn upgrade_show_episodes_and_packs(
             }
         }
         // The bar, with what the file of the copy that sets it counts as.
-        let best = best_quality(&app.config.acquisition.prefs, baseline.iter().cloned());
+        let prefs = &app.config.acquisition.prefs;
+        let best = points::bar(prefs, baseline.iter().cloned());
         let (q, bar_standing) = if searched_for.is_some() {
             (QualitySummary::unknown(), Standing::Unjudged)
         } else if singleton_refused || wrong_sound {
@@ -7437,11 +7310,11 @@ async fn upgrade_show_episodes_and_packs(
                 ..Default::default()
             };
         };
-        ranked.retain(|(cand, _)| keeps_the_tier(cand, &q, bar_standing));
+        ranked.retain(|(cand, _)| keeps_the_tier(cand, &q, bar_standing, prefs));
         // An over-ceiling singleton baselines the slot even when the copy the slot serves is a
         // within-ceiling one of unknown quality: the slot must not move below that copy.
         let qualities = baseline.into_iter().map(|(quality, _)| quality);
-        drop_downgrades_below(&mut ranked, ceiling_floor(ceiling, qualities));
+        points::drop_downgrades_below(&mut ranked, points::ceiling_floor(prefs, qualities));
         // Ruling 29: no candidate is staged that dedup would remove again once rule 40 has kept
         // the singleton.
         if !ranked.is_empty() {
@@ -7496,17 +7369,17 @@ async fn upgrade_show_episodes_and_packs(
     // whose selection slot points at the pack is re-scored against the quality of the pack's file
     // for that episode (`episode_quality`, as dedup ranks it) and, on a
     // better cached TRUE singleton at the same-or-better source tier AND resolution
-    // ([`pack_split_no_regression`] — consolidation's no-regression test; with phase (a) never
+    // ([`points::may_split`], the no-regression test consolidation applies; with phase (a) never
     // dropping a single's tier at the same resolution, consolidation doesn't fold the split pack
     // back while it reads the singles as this phase judged them, bar the returns
-    // `pack_split_no_regression` names), swapped exactly like phase (a). The pack itself is pruned
+    // `pack_split_candidates` names), swapped exactly like phase (a). The pack itself is pruned
     // only on the repoint that leaves it serving no slot AND with every episode it provides held
     // by another owned record
     // that is PRESENT on the provider (`PackPrune::resolve`, decided inside
     // `apply_upgrade` against the swap's own listing), and only when rule 40 lets it go
     // (`prunable_after_swap`); otherwise it is kept. Over-ceiling packs are
     // phase (b)'s. A served episode whose file is above the ceiling is not searched: no single
-    // within the ceiling passes `pack_split_no_regression` against it. Sample-first
+    // within the ceiling passes `points::may_split` against it. Sample-first
     // cost bound: the other served episodes are taken worst file first, so when the sample, the
     // first of them, yields no improving candidate (or its scrape fails), the rest of that pack,
     // whose files all rank at least as high, is skipped this visit — one scrape per unimprovable
@@ -7641,7 +7514,7 @@ async fn upgrade_show_episodes_and_packs(
                 note_searched(app, pack_hash, path).await;
             }
         }
-        // No recorded quality → unknown on both axes, the lowest (see `pack_split_no_regression`).
+        // No recorded quality → unknown on both axes, the lowest (see `points::may_split`).
         let pack_q = rec.quality.clone().unwrap_or_else(QualitySummary::unknown);
         if pack_q.resolution > ceiling {
             continue; // over-ceiling → pack correction (b)
@@ -7649,10 +7522,9 @@ async fn upgrade_show_episodes_and_packs(
         // Each episode the pack serves, at the quality the pack's file for it is served at
         // (`episode_quality`, as dedup judges it): a pack's files need not share one quality, and
         // the pack's own is its largest file's as recorded. One whose file is above the ceiling is
-        // not searched, since no single within the ceiling passes `pack_split_no_regression`
-        // against it; the rest go worst file first (by that quality's rank, the file's
-        // `selection::served_rank`, then episode order), so the sample stands for the episodes
-        // after it.
+        // not searched, since no single within the ceiling passes `points::may_split` against it;
+        // the rest go worst file first (by that quality's `points::rank`, then episode order), so
+        // the sample stands for the episodes after it.
         // A pack turned away for an episode sets no bar for it (rule 24 of the releases design),
         // and the episode's slot names the pack, so no other copy sets one here: the episode is
         // skipped. Phase (a) has judged a singleton of it against the singleton's own bar, and
@@ -7703,7 +7575,8 @@ async fn upgrade_show_episodes_and_packs(
             }
             served.push(((season, episode), q));
         }
-        served.sort_by_key(|(episode, q)| (release::quality_rank(Some(q)), *episode));
+        let prefs = &app.config.acquisition.prefs;
+        served.sort_by_key(|(episode, q)| (points::rank(Some(q), prefs), *episode));
         // Set when the sample's results improve nothing of the sample: the other episodes whose
         // file one of those same results would improve, the only ones still searched this visit.
         let mut worth_searching: Option<std::collections::HashSet<(u32, u32)>> = None;
@@ -8380,15 +8253,18 @@ async fn consolidate_show_seasons(
             // candidate below an owned episode's tier or resolution BEFORE staging it (e.g. the
             // lower-tier pack a season's singles were split from, or a single listed under the E1
             // query) instead of adding, polling and deleting it on every visit.
-            let pack_quality = QualitySummary::of(&r, &app.config.acquisition.prefs);
-            if !pack_no_regression(&pack_quality, &season_owned_q) {
+            let prefs = &app.config.acquisition.prefs;
+            let pack_quality = QualitySummary::of(&r, prefs);
+            let may_gather = |(_, owned): &(u32, QualitySummary)| {
+                points::may_gather(&pack_quality, owned, prefs)
+            };
+            if !season_owned_q.iter().all(may_gather) {
                 continue;
             }
             // Nor a pack that does not beat a pick of the season, judged as the per-episode
             // phases judge a candidate.
             if !pick_quality.iter().all(|pick| {
-                release::is_target_improvement(pick, &pack_quality, &app.config.acquisition.prefs)
-                    == release::Improvement::Upgrade
+                points::improvement(pick, &pack_quality, prefs) == points::Improvement::Upgrade
             }) {
                 continue;
             }
@@ -8499,7 +8375,7 @@ async fn consolidate_show_seasons(
                 },
                 pack_quality,
             };
-            if !consolidation_target(&input) {
+            if !consolidation_target(&input, prefs) {
                 // Non-destructive: drop the staged pack. A pack missing an aired episode stays
                 // missing it (its files never change), so it is never staged again. (The
                 // no-regression half was already checked before staging.)
@@ -8543,12 +8419,10 @@ async fn consolidate_show_seasons(
             .filter(|((s, _), _)| *s == season)
             .map(|((_, e), served)| (e, served));
             let file_regresses = slot_files.chain(read_files).any(|(e, served)| {
-                let owned_episode: Vec<(u32, QualitySummary)> = season_owned_q
+                season_owned_q
                     .iter()
-                    .filter(|(owned, _)| *owned == e)
-                    .cloned()
-                    .collect();
-                !pack_no_regression(&served, &owned_episode)
+                    .filter(|(episode, _)| *episode == e)
+                    .any(|(_, owned)| !points::may_gather(&served, owned, prefs))
             });
             if file_regresses {
                 debug!(
@@ -18872,6 +18746,7 @@ mod tests {
     #[test]
     fn only_a_file_unchecked_for_its_languages_keeps_its_source_tier() {
         use crate::languages::Why;
+        let prefs = &crate::config::AcquisitionConfig::default().prefs;
         let web = &release::parse(&web_1080_candidate());
         let bluray = |unverified: bool| QualitySummary {
             cached: true,
@@ -18885,12 +18760,14 @@ mod tests {
             assert!(!keeps_the_tier(
                 web,
                 &bluray(true),
-                Standing::Unchecked(why)
+                Standing::Unchecked(why),
+                prefs
             ));
             assert!(keeps_the_tier(
                 web,
                 &bluray(false),
-                Standing::Unchecked(why)
+                Standing::Unchecked(why),
+                prefs
             ));
         }
         for standing in [
@@ -18899,7 +18776,10 @@ mod tests {
             Standing::Unjudged,
             Standing::Due,
         ] {
-            assert!(keeps_the_tier(web, &bluray(true), standing), "{standing:?}");
+            assert!(
+                keeps_the_tier(web, &bluray(true), standing, prefs),
+                "{standing:?}"
+            );
         }
     }
 
@@ -18994,13 +18874,13 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            release::is_target_improvement(&best, &cand(720, 6_000), prefs),
-            release::Improvement::None,
+            points::improvement(&best, &cand(720, 6_000), prefs),
+            points::Improvement::None,
             "a 720p BluRay must not prune the 1080p copy"
         );
         assert_eq!(
-            release::is_target_improvement(&best, &cand(1080, 3_000), prefs),
-            release::Improvement::Upgrade,
+            points::improvement(&best, &cand(1080, 3_000), prefs),
+            points::Improvement::Upgrade,
             "a known 1080p release improves on both copies"
         );
         // Among unknown copies too: a higher-scoring copy with an untagged resolution doesn't make
@@ -19107,9 +18987,9 @@ mod tests {
         .await
         .map(|(best, _)| best)
         .expect("unknown baseline");
-        assert!(release::is_unknown_quality(&best, 1080));
+        assert!(points::is_unknown_quality(&best, 1080));
         assert_eq!(
-            release::is_target_improvement(
+            points::improvement(
                 &best,
                 &QualitySummary {
                     cached: true,
@@ -19121,7 +19001,7 @@ mod tests {
                 },
                 &app.config.get().acquisition.prefs
             ),
-            release::Improvement::Upgrade
+            points::Improvement::Upgrade
         );
         // No owned record at all → no baseline.
         assert!(best_owned_quality(
@@ -20111,6 +19991,10 @@ mod tests {
 
     // ── pure consolidation-decision tests ─────────────────────────────────────
 
+    fn default_prefs() -> crate::config::QualityPrefs {
+        AcquisitionConfig::default().prefs
+    }
+
     #[test]
     fn full_cached_season_pack_no_regression_consolidates() {
         // Owned scattered: E01 (WEB 1080p), E02 (WEB 1080p). Pack: cached BluRay 1080p covering E01-E03.
@@ -20129,7 +20013,7 @@ mod tests {
             },
         };
         assert!(
-            consolidation_target(&input),
+            consolidation_target(&input, &default_prefs()),
             "cached full-season pack, no regression → consolidate"
         );
     }
@@ -20144,7 +20028,7 @@ mod tests {
             pack_quality: q1080_bluray(),
         };
         assert!(
-            !consolidation_target(&input),
+            !consolidation_target(&input, &default_prefs()),
             "partial-season pack must not consolidate"
         );
     }
@@ -20159,7 +20043,7 @@ mod tests {
             pack_quality: q1080_bluray(), // worse than E01 → regression
         };
         assert!(
-            !consolidation_target(&input),
+            !consolidation_target(&input, &default_prefs()),
             "a pack worse than any owned episode must not consolidate"
         );
     }
@@ -20173,7 +20057,7 @@ mod tests {
             pack_episodes: vec![1, 2, 3],
             pack_quality: q1080_bluray(),
         };
-        assert!(!consolidation_target(&input));
+        assert!(!consolidation_target(&input, &default_prefs()));
     }
 
     #[test]
@@ -20186,7 +20070,7 @@ mod tests {
             pack_quality: q1080_bluray(),
         };
         assert!(
-            !consolidation_target(&input),
+            !consolidation_target(&input, &default_prefs()),
             "empty aired set must not consolidate"
         );
     }
@@ -20273,7 +20157,7 @@ mod tests {
             );
             let adopted = store.get_owned("hnew".into()).await.expect("adopted");
             let q = adopted.quality.expect("a known quality is recorded");
-            assert!(!release::is_unknown_quality(&q, 1080));
+            assert!(!points::is_unknown_quality(&q, 1080));
             assert!(
                 store.get_owned("hold".into()).await.is_none(),
                 "unknown copy pruned"
@@ -20372,7 +20256,7 @@ mod tests {
                     .quality
                     .expect("its quality was re-derived from the file name");
                 assert_eq!(q.resolution, 2160);
-                assert!(!release::is_unknown_quality(&q, 1080));
+                assert!(!points::is_unknown_quality(&q, 1080));
             }
         }
     }
@@ -20441,7 +20325,7 @@ mod tests {
                     .quality
                     .expect("its quality was read from the file name");
                 assert_eq!(q.resolution, 2160);
-                assert!(!release::is_unknown_quality(&q, 1080));
+                assert!(!points::is_unknown_quality(&q, 1080));
             }
         }
     }
@@ -20489,7 +20373,7 @@ mod tests {
             pack_quality: q1080_web(),
         };
         assert!(
-            !consolidation_target(&input),
+            !consolidation_target(&input, &default_prefs()),
             "a WEB pack must not supersede a held higher-quality REMUX pack"
         );
 
@@ -20512,14 +20396,14 @@ mod tests {
             pack_quality: q,
         };
         assert!(
-            consolidation_target(&pack(q1080_web())),
+            consolidation_target(&pack(q1080_web()), &default_prefs()),
             "a known pack replaces it"
         );
         // …while an untagged pack axis is the lowest too: a pack with unknown resolution is a
         // regression against a known 1080p episode.
         let mut untagged_res = q1080_bluray();
         untagged_res.resolution = 0;
-        assert!(!consolidation_target(&pack(untagged_res)));
+        assert!(!consolidation_target(&pack(untagged_res), &default_prefs()));
     }
 
     /// Phase (a2)'s per-axis filter treats an unknown pack axis as the lowest: ANY known candidate
@@ -20535,19 +20419,20 @@ mod tests {
                 file_name: Some(format!("{desc}.mkv")),
             })
         };
+        let prefs = &default_prefs();
+        let may_split = |cand: &release::ReleaseInfo, served: &QualitySummary| {
+            points::may_split(&QualitySummary::of(cand, prefs), served, prefs)
+        };
         let hdtv_720 = cand("S.S01E01.720p.HDTV.x264");
-        assert!(pack_split_no_regression(
-            &hdtv_720,
-            &QualitySummary::unknown()
-        ));
+        assert!(may_split(&hdtv_720, &QualitySummary::unknown()));
         let mut untagged_res_bluray = q1080_bluray();
         untagged_res_bluray.resolution = 0;
         assert!(
-            pack_split_no_regression(&cand("S.S01E01.720p.BluRay.x264"), &untagged_res_bluray),
+            may_split(&cand("S.S01E01.720p.BluRay.x264"), &untagged_res_bluray),
             "the unknown resolution axis accepts any known resolution"
         );
         assert!(
-            !pack_split_no_regression(&hdtv_720, &untagged_res_bluray),
+            !may_split(&hdtv_720, &untagged_res_bluray),
             "the known tier axis is still compared"
         );
     }
@@ -20695,8 +20580,8 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                ("hweb", release::Improvement::Downgrade),
-                ("huntagged", release::Improvement::Downgrade),
+                ("hweb", points::Improvement::Downgrade),
+                ("huntagged", points::Improvement::Downgrade),
             ]
         );
         let acquisition: Vec<_> = release::rank(raws.iter().map(release::parse).collect(), prefs)
@@ -23470,7 +23355,7 @@ mod tests {
         let qc = QualitySummary::of(&release::parse(&c), &prefs);
         assert!(
             qb.score > qc.score
-                && release::quality_rank(Some(&qb)) == release::quality_rank(Some(&qc)),
+                && points::rank(Some(&qb), &prefs) == points::rank(Some(&qc), &prefs),
             "fixture: B and C share a rank, B scores higher"
         );
         let added = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -27220,7 +27105,7 @@ mod tests {
     }
 
     /// Each show phase judges an episode at the rank dedup and the selection repoint give the file
-    /// it is served from (`selection::served_rank`): the file's recorded quality, lowered to what
+    /// it is served from (`selection::served_quality`): the file's recorded quality, lowered to what
     /// its name or folders tag. Phase (a2): a pack recorded at its release's 1080p REMUX holds an
     /// E02 named as a 480p DVDRip `.avi`, which is sampled first and moves to a 1080p WEB single.
     /// Consolidation: an older pack recorded at 1080p REMUX whose files are named BluRay is no
@@ -27346,12 +27231,11 @@ mod tests {
 
         // The reading itself.
         let copy = pack.copy_of(MediaKind::Series, SHOW_TMDB).unwrap();
+        let rank = |q: Option<QualitySummary>| points::rank(q.as_ref(), &default_prefs());
         for (episode, file) in [(1u32, &pack_files[0]), (2, &pack_files[1])] {
             assert_eq!(
-                release::quality_rank(
-                    episode_quality(&copy, Some(&pack), SHOW_TMDB, (1, episode)).as_ref()
-                ),
-                crate::selection::served_rank(file.quality.as_ref(), &file.path),
+                rank(episode_quality(&copy, Some(&pack), SHOW_TMDB, (1, episode))),
+                rank(served_quality(file.quality.as_ref(), &file.path)),
                 "E{episode} is read at its file's served rank"
             );
         }
@@ -28870,8 +28754,8 @@ mod tests {
             "fixture: the single out-scores the pack at a lower tier ({single_q:?} vs {pack_q:?})"
         );
         assert_eq!(
-            release::is_target_improvement(&pack_q, &single_q, &prefs),
-            release::Improvement::None,
+            points::improvement(&pack_q, &single_q, &prefs),
+            points::Improvement::None,
             "a same-resolution tier drop is not an upgrade, whatever the score"
         );
         let pack_info = TorrentInfo {
@@ -29110,8 +28994,8 @@ mod tests {
             q(&web_x265_single_raw(1)),
         );
         assert_eq!(
-            release::is_target_improvement(&pack_q, &bd_q, &prefs),
-            release::Improvement::Upgrade,
+            points::improvement(&pack_q, &bd_q, &prefs),
+            points::Improvement::Upgrade,
             "fixture: the BluRay single is an upgrade over the WEB pack"
         );
         assert!(
@@ -29211,12 +29095,12 @@ mod tests {
         let pack_q = QualitySummary::of(&release::parse(&pack_raw), &prefs);
         let single = |e: u32| single_candidate(e, &format!("hw{e}"), "1080p", "1080p.WEB-DL");
         assert_eq!(
-            release::is_target_improvement(
+            points::improvement(
                 &pack_q,
                 &QualitySummary::of(&release::parse(&single(1)), &prefs),
                 &prefs
             ),
-            release::Improvement::Upgrade,
+            points::Improvement::Upgrade,
             "fixture: the 1080p WEB single is an upgrade over the 720p BluRay pack"
         );
         let f = pack_fixture(
@@ -29414,12 +29298,12 @@ mod tests {
         };
         let rus = cand("Rus", "🇷🇺");
         assert_eq!(
-            release::is_target_improvement(
+            points::improvement(
                 &owned_q,
                 &QualitySummary::of(&release::parse(&rus), &prefs),
                 &prefs
             ),
-            release::Improvement::Upgrade,
+            points::Improvement::Upgrade,
             "fixture: a category jump on the raw prefs"
         );
         let resolved = prefs.with_resolved_audio(movie_req().original_language.as_deref(), &[]);

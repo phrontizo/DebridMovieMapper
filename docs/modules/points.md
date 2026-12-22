@@ -1,10 +1,10 @@
 # `points.rs`
 
-The kinds a release or a file can be of, the points an admin gives each kind, and their sum.
+The kinds a release or a file can be of, the points an admin gives each kind, and their sum, and the one place where the quality of two copies is compared.
 The rule numbers are those of the design `docs/superpowers/specs/2026-12-21-points-design.md`.
 The module does no I/O.
 The settings record holds the points an admin set (`settings.md`), and the running configuration carries them as `QualityPrefs::points`.
-Nothing compares releases or copies by them yet: `release::score` still ranks releases (`release.md`), and no page shows the points.
+Nothing compares releases or copies by them yet: `release::score` still ranks releases (`release.md`), the comparisons below go by resolution, source and score, and no page shows the points.
 
 ## The kinds
 
@@ -50,3 +50,38 @@ A known copy therefore never has fewer points than an unknown one of the same re
 `Points::ruled_out` gives the first stated kind that is "Never", in the order of the rows.
 A kind that nothing says rules nothing out, though it counts as the lowest or as SDR (rule 8).
 A stated kind rules a copy out even when its resolution or source is not known.
+
+## Comparing two copies
+
+Dedup, the selection repoint, `observe`'s pack gate, the upgrade engine and the pages ask the functions of this module which of two copies is better.
+A test in `mapper.rs` (`only_points_compares_two_copies`) fails when a `source_tier` is compared, or a quality's `score` read, anywhere else; only `release.rs`, which works the score out, reads it too.
+The test cannot see a comparison of two resolutions, or one of values copied out of a quality first.
+The VFS still weighs two files itself, by the resolution and source their names tag, when both would be shown under one name (`ShownCopy::beats`).
+The languages of a file, a kept file, a pick and a turned-away release come before quality, and the callers ask about them first (`languages.md`, `selection.md`).
+`rank`, `may_gather`, `may_split` and `keeps_the_source` take the `QualityPrefs` for the points they will read, and read nothing of them yet.
+
+`rank` gives a copy its `Rank` among the copies of its film or episode: resolution, then source tier, then checked before `unverified`.
+An untagged axis is 0 and a copy with no recorded quality ranks below everything, so an unknown copy is the lowest at its resolution, while a known resolution stays a floor (a 1080p copy with an untagged source outranks a 720p one).
+The highest resolution and the score play no part in it.
+`takes_slot` says whether a slot may leave one rank for another: for a greater one, but from a checked copy to an unchecked one only for a higher resolution (`a_slot_moves_to_a_higher_rank_and_off_a_checked_copy_only_for_the_resolution`).
+`languages::takes_slot` is another function, which the callers ask before it.
+`tie_break` orders copies of one rank where an order is needed, by the score.
+
+`improvement` says whether a release improves on a copy, as `None`, `Upgrade` or `Downgrade`.
+It follows the order of `release::score`, so upgrades stay consistent with acquisition: an `Upgrade` is a strict score gain with a higher resolution, or with a higher source tier at the same resolution.
+It is never a lower tier at the same resolution, even one that out-scores the owned copy on the HEVC or bitrate bonuses, since consolidation could then fold such singles back into the lower-tier pack they were split from, every visit.
+A copy whose tracks could not be checked (`unverified`) is also improved by any cached release with at least its score and at least its resolution, which happens once, because the upgrade pass adopts only a release that passes its probe.
+`effective_score` puts a copy above `MAX_RESOLUTION` so far down that any cached release within it outscores the copy, which is how a corrective downgrade is recognised after the setting was lowered.
+Such a copy is corrected by a release with a tagged resolution even when its source is untagged; `upgrade::rank_changes` orders tagged sources first, so that release is adopted only when no tagged one at its resolution qualifies.
+
+A quality is unknown (`is_unknown_quality`) when its resolution or its source tier is untagged (`tagged`), and so is a copy with none recorded (`QualitySummary::unknown()`).
+Within the ceiling any known cached release at or above the tagged resolution of an unknown copy is an `Upgrade` over it, whatever the scores, and an unknown release improves nothing.
+A lower resolution is none, since that would be a downgrade without its switch.
+A copy above the ceiling is never unknown, whatever its tier.
+
+`bar` picks the copy a release has to improve on when a swap deletes several (`the_bar_is_the_best_copy_a_swap_would_delete`).
+It is a known copy before an unknown one, then the highest `effective_score`, then the first given, but an unknown copy within the ceiling at a higher resolution than that one sets the bar instead.
+`ceiling_floor` is the highest resolution within the ceiling that a title owns, and `drop_downgrades_below` drops the corrective downgrades below it.
+
+`may_gather` asks whether an episode may go into a pack and `may_split` whether a pack may give it up for a single: both when neither the resolution nor the source tier gets lower, an untagged one being the lowest on either side.
+`keeps_the_source` compares the source tier alone, for a file that is unchecked only for its languages (`upgrade.md`).

@@ -765,8 +765,8 @@ The title's page counts its copies through the same standing (`title::held_copie
 A copy `observe` has just settled reads as gone until identification stores its details: for the rest of that tick, or longer while the lookup of its file list fails or TMDB is failing, its card reads "Waiting" and its title's page leaves the copy out.
 Nothing acts on that state: the standing is read by the pages alone.
 For a show's missing episodes, a copy on its way whose files name no episode supplies the episode it was fetched for, through `tasks::supplied_episodes`, the code the monitor and the title's page use; a special (season 0) on a copy on its way is left out with `is_regular_episode`, as the monitor leaves it out.
-The card's best copy is the one whose recorded quality `release::quality_rank` ranks highest.
-Dedup and the selection pass order copies the same way, but each at its file's quality capped by what the file's name shows (`selection::served_rank`).
+The card's best copy is the one whose recorded quality `points::rank` ranks highest.
+Dedup and the selection pass order copies the same way, but each at its file's quality capped by what the file's name shows (`selection::served_quality`).
 `short_date` writes a date such as "3 Dec" in the server's local time.
 
 `html::title_list` draws the cards for this page and the pages that follow, and `html::view_switch` draws the two view buttons.
@@ -1047,7 +1047,7 @@ A line's buttons stand 0.5 rem apart, and from its words, as a card's do.
 An admin also gets a form that puts the title on the list of another user who does not list it, chosen from a drop-down: "Add to the list of", a select as wide as the longest name, and "Add", in one row (`.box .add-for`), the select and the button one height.
 The list routes refuse a user who is not an admin and names someone else, whatever the page shows.
 
-"What the library holds" has one line per copy, the best first by `release::quality_rank`: one for each counting torrent that holds the title, read from the torrent records, with the quality of that torrent's own copy of the title (`TorrentRecord::quality_of`).
+"What the library holds" has one line per copy, the best first by `points::rank`: one for each counting torrent that holds the title, read from the torrent records, with the quality of that torrent's own copy of the title (`TorrentRecord::quality_of`).
 A placed set DMM is still checking gives a line on the page of each title it holds, ending "being fetched".
 A movie copy reads "Film · 4K Remux · fetched for a list", and a show copy "13 episodes, seasons 1 to 2 · 1080p BluRay · added directly".
 A show copy's episodes are the ones `tasks::group_owned` counts for its record: its `provides`, else its request's episode.

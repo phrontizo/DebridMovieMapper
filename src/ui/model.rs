@@ -5,7 +5,8 @@
 use crate::app_state::AppState;
 use crate::error::AppError;
 use crate::keeping::{self, StaysWith, TitleKey};
-use crate::release::{quality_rank, QualitySummary};
+use crate::points;
+use crate::release::QualitySummary;
 use crate::store::{episode_of_slot, title_of_miss_slot, ListSnapshot, OwnedStatus};
 use crate::tasks::media_type_of;
 use crate::titles::TitleRecord;
@@ -1448,7 +1449,7 @@ async fn read_library(
         // The copy dedup and the selection pass call best.
         let detail = copies
             .iter()
-            .max_by_key(|(_, r, _)| quality_rank(r.quality.as_ref()))
+            .max_by_key(|(_, r, _)| points::rank(r.quality.as_ref(), &config.acquisition.prefs))
             .and_then(|(_, r, _)| r.quality.as_ref())
             .map(QualitySummary::label);
         titles.push(TitleEntry {

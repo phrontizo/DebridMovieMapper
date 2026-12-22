@@ -49,8 +49,8 @@ Each module has a page under `docs/modules/`, named after it.
 | `reacquire.rs` | `materialise`, for the instant repair only |
 | `read_activity.rs` | `ReadActivity`: the in-memory read tracker behind the idle gates and the start-up grace |
 | `scraper.rs` | `Scraper` trait, `TorrentioScraper`, and `NumberedScraper`, which asks for an episode by the search's number |
-| `release.rs` | Release-name parser, `score` / `rank`, `quality_rank`, `is_target_improvement` |
-| `points.rs` | The kinds a release can be of (resolution, source, codec, picture), the points of each, their sum and "Never"; no I/O |
+| `release.rs` | Release-name parser, `score` / `rank`, and the quality recorded for a copy (`QualitySummary`) |
+| `points.rs` | The kinds a release can be of (resolution, source, codec, picture), the points of each, their sum and "Never", and every comparison of two copies' quality (`rank`, `improvement`); no I/O |
 | `releases.rs` | The release list of a title: one search for a film or an episode, every release found in `rank`'s order with the hard-filtered ones after, the marks a title's page shows on each, DMM's choice, and whether a release can be picked |
 | `probe.rs` | MKV/MP4 reader that checks audio and subtitle languages, and gives the codec, the picture and the size of the image |
 | `languages.rs` | What the tracks read from a file in the library count as against the current language settings (`judge`), which files are to be read (`files_to_read`, and `files_to_see` for their picture), which copy may replace which for it (`may_replace`), and the kinds of a file on the records planners rank (`Judged::as_judged`); no I/O |

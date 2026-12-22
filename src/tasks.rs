@@ -2288,7 +2288,7 @@ pub(crate) fn media_type_of(kind: MediaKind) -> MediaType {
 /// (an axis the file name tags wins). The codec and the picture are read from the names of its
 /// folders too, before the torrent's ([`crate::release::NamedKinds`]). A resolution or a source
 /// neither name tags is recorded as 0 — UNKNOWN, the lowest at its resolution (see
-/// [`crate::release::is_unknown_quality`]), so a known cached release may replace it. A file ABOVE
+/// [`crate::points::is_unknown_quality`]), so a known cached release may replace it. A file ABOVE
 /// the resolution ceiling keeps its real resolution ([`QualitySummary::of_owned`]): recording it as
 /// `None` would make it read as unknown-lowest, whereas it must stay under the corrective-downgrade
 /// rules (`ALLOW_RESOLUTION_DOWNGRADE`).
@@ -2516,7 +2516,7 @@ pub(crate) async fn backfill_owned_quality(
 /// none, whatever its torrent's origin, one with neither a codec nor a picture ([`lacks_kinds`]),
 /// and, in a torrent added directly (`heals`), one whose resolution or source tier is untagged.
 fn may_backfill(stored: Option<&crate::release::QualitySummary>, heals: bool) -> bool {
-    stored.is_none_or(|q| lacks_kinds(q) || (heals && (q.resolution == 0 || q.source_tier == 0)))
+    stored.is_none_or(|q| lacks_kinds(q) || (heals && crate::points::tagged(q) != (true, true)))
 }
 
 /// Whether `q` holds neither a codec nor a picture: every quality written before they were read
@@ -2540,10 +2540,10 @@ fn backfilled_quality(
     let Some(old) = stored else {
         return Some(reading);
     };
-    let tags_more = (old.resolution == 0 && reading.resolution != 0)
-        || (old.source_tier == 0 && reading.source_tier != 0);
-    let loses_none = (old.resolution == 0 || reading.resolution != 0)
-        && (old.source_tier == 0 || reading.source_tier != 0);
+    let (had_resolution, had_source) = crate::points::tagged(old);
+    let (has_resolution, has_source) = crate::points::tagged(&reading);
+    let tags_more = (!had_resolution && has_resolution) || (!had_source && has_source);
+    let loses_none = (!had_resolution || has_resolution) && (!had_source || has_source);
     if heals && tags_more && loses_none {
         return Some(crate::release::QualitySummary {
             unverified: reading.unverified || old.unverified,
@@ -3506,10 +3506,10 @@ pub(crate) struct DedupPlan {
 /// Copies are compared per film and per episode (rule 28), each at the rank of the file the torrent
 /// serves it from ([`CopyTable`]): a film's copy, and for an episode the largest file placed on it.
 /// Both are ranked as the selection repoint ranks the file it would serve, by
-/// [`crate::selection::served_rank`]: the file's own quality (rule 4), capped by what the file's
-/// name or folders tag. So a mixed-quality pack whose file for an episode is a 480p `.avi` never
-/// makes a better copy of that episode redundant, and nor does a DVDRip film in a set that the
-/// account mirror records at the set's 1080p BluRay. The
+/// [`crate::points::rank`] of [`crate::selection::served_quality`]: the file's own quality (rule
+/// 4), capped by what the file's name or folders tag. So a mixed-quality pack whose file for an
+/// episode is a 480p `.avi` never makes a better copy of that episode redundant, and nor does a
+/// DVDRip film in a set that the account mirror records at the set's 1080p BluRay. The
 /// rank is resolution, then source tier, then checked before `unverified`: an untagged axis is 0,
 /// so an unknown copy is the lowest at its resolution, yet a known resolution stays a floor, and a
 /// `None` quality is below everything. One copy serves a film or an episode at least as well as
@@ -3591,8 +3591,8 @@ pub(crate) fn plan_dedup(
         .collect();
     candidates.sort_by(|&a, &b| {
         table
-            .priority(a, &served)
-            .cmp(&table.priority(b, &served))
+            .priority(a, &served, prefs)
+            .cmp(&table.priority(b, &served, prefs))
             .then_with(|| table.torrents[b].hash.cmp(&table.torrents[a].hash))
     });
     let mut remove = Vec::new();
@@ -3709,7 +3709,7 @@ pub(crate) fn irreplaceable_torrents(
         let audio = audio_of(rec);
         let weigh = |copy: CopyOf, path: &str, quality: Option<&crate::release::QualitySummary>| {
             let info = after.files.get(hash).copied();
-            WeighedCopy::judged(0, hash, copy, path, decided)
+            WeighedCopy::judged(0, hash, copy, path, after.prefs, decided)
                 .weighed(hash, path, quality, info, &audio, decided)
         };
         let of_unread = |copy: CopyOf| {
@@ -3724,11 +3724,11 @@ pub(crate) fn irreplaceable_torrents(
                     .unplaced(hash, &slot)
                     .into_iter()
                     .map(|standing| WeighedCopy {
-                        rank: crate::release::quality_rank(quality),
+                        rank: crate::points::rank(quality, after.prefs),
                         standing,
                         newly_wrong: standing == crate::languages::Standing::WrongSound
                             && decided.judged.holds_newly_wrong(hash),
-                        ..WeighedCopy::judged(0, hash, copy, "", decided)
+                        ..WeighedCopy::judged(0, hash, copy, "", after.prefs, decided)
                     })
                     .collect(),
             };
@@ -3885,7 +3885,7 @@ struct WeighedCopy {
     /// The torrent's index in [`CopyTable::torrents`].
     torrent: usize,
     /// The rank of the file the torrent serves the film or the episode from.
-    rank: crate::release::QualityRank,
+    rank: crate::points::Rank,
     /// That file is tagged only with audio languages other than the title's, and its tracks do not
     /// state one of the title's.
     dub: bool,
@@ -3911,6 +3911,7 @@ impl WeighedCopy {
         hash: &str,
         copy: CopyOf,
         path: &str,
+        prefs: &crate::config::QualityPrefs,
         decided: crate::selection::Decided<'_>,
     ) -> WeighedCopy {
         let (tmdb_id, episode) = copy.tmdb_and_episode();
@@ -3919,7 +3920,7 @@ impl WeighedCopy {
         let standing = decided.judged.standing(hash, path, &slot);
         WeighedCopy {
             torrent,
-            rank: crate::release::quality_rank(None),
+            rank: crate::points::rank(None, prefs),
             dub: false,
             standing,
             newly_wrong: standing == crate::languages::Standing::WrongSound
@@ -3944,8 +3945,9 @@ impl WeighedCopy {
     ) -> WeighedCopy {
         let dub = !decided.judged.states_the_language(hash, path)
             && info.is_some_and(|info| crate::selection::copy_tags_wrong_audio(info, path, audio));
+        let served = crate::selection::served_quality(quality, path);
         WeighedCopy {
-            rank: crate::selection::served_rank(quality, path),
+            rank: crate::points::rank(served.as_ref(), audio),
             dub,
             ..self
         }
@@ -4051,7 +4053,7 @@ impl<'a> CopyTable<'a> {
             let mut weighed = Vec::new();
             for &(torrent, file) in &held {
                 let hash = &torrents[torrent].hash;
-                let judged = WeighedCopy::judged(torrent, hash, copy, &file.path, decided);
+                let judged = WeighedCopy::judged(torrent, hash, copy, &file.path, prefs, decided);
                 torrents[torrent].turned_away |= judged.turned_away;
                 torrents[torrent].picked |= judged.picked;
                 if held.len() < 2 {
@@ -4140,26 +4142,25 @@ impl<'a> CopyTable<'a> {
         &self,
         i: usize,
         served: &std::collections::HashSet<String>,
-    ) -> (crate::release::QualityRank, i64, bool, usize) {
+        prefs: &crate::config::QualityPrefs,
+    ) -> (crate::points::Rank, i64, bool, usize) {
+        use crate::points::{rank, tie_break};
         let torrent = &self.torrents[i];
         let mut titles = std::collections::HashSet::new();
-        let (rank, score) = torrent
+        let (best, among_equals) = torrent
             .copies
             .iter()
             .filter(|copy| titles.insert(copy.title()))
             .map(|copy| {
                 let (kind, tmdb_id) = copy.kind_and_id();
                 let quality = torrent.rec.quality_of(kind, tmdb_id);
-                (
-                    crate::release::quality_rank(quality),
-                    quality.map_or(i64::MIN, |q| q.score),
-                )
+                (rank(quality, prefs), tie_break(quality))
             })
             .max()
-            .unwrap_or((crate::release::quality_rank(None), i64::MIN));
+            .unwrap_or_else(|| (rank(None, prefs), tie_break(None)));
         (
-            rank,
-            score,
+            best,
+            among_equals,
             served.contains(&torrent.hash),
             torrent.copies.len(),
         )
@@ -6868,17 +6869,17 @@ mod tests {
         // cached release may replace it).
         let untagged = quality("The Matrix (1999).mkv");
         assert_eq!(res_tier(&untagged), (0, 0));
-        assert!(crate::release::is_unknown_quality(&untagged, 1080));
+        assert!(crate::points::is_unknown_quality(&untagged, 1080));
         // Resolution tagged but no source → recorded with the known axis, still unknown.
         let partial = quality("Movie.1080p.mkv");
         assert_eq!(res_tier(&partial), (1080, 0));
-        assert!(crate::release::is_unknown_quality(&partial, 1080));
+        assert!(crate::points::is_unknown_quality(&partial, 1080));
         // Both resolution and source tagged → known.
         let q = quality("Movie.2020.1080p.BluRay.x264.mkv");
         assert!(q.cached);
         assert_eq!(q.resolution, 1080);
         assert!(q.source_tier > 0);
-        assert!(!crate::release::is_unknown_quality(&q, 1080));
+        assert!(!crate::points::is_unknown_quality(&q, 1080));
         // ABOVE the ceiling → its real resolution is recorded (it used to be dropped to `None`, which
         // would now read as unknown-lowest): never unknown, so only a gated corrective downgrade can
         // replace it — whatever its source tier.
@@ -6886,8 +6887,8 @@ mod tests {
         assert_eq!(res_tier(&over), (2160, 3_000));
         let over_untagged = quality("Some.Show.S04E08.2160p.WEBMux.HDR.HEVC.mkv");
         assert_eq!(over_untagged.resolution, 2160);
-        assert!(!crate::release::is_unknown_quality(&over, 1080));
-        assert!(!crate::release::is_unknown_quality(&over_untagged, 1080));
+        assert!(!crate::points::is_unknown_quality(&over, 1080));
+        assert!(!crate::points::is_unknown_quality(&over_untagged, 1080));
         // A mirrored MKV/MP4 has not been probed but is assumed fine until it is read (flagging every
         // mirror copy would churn the whole library through the upgrade pass) → not flagged.
         assert!(!q.unverified, "a mirrored .mkv is not flagged unverified");
@@ -6983,7 +6984,7 @@ mod tests {
             (1080, web),
             "both axes from the torrent name"
         );
-        assert!(!crate::release::is_unknown_quality(&both, 1080));
+        assert!(!crate::points::is_unknown_quality(&both, 1080));
 
         let tier_only = quality(
             "Another Show Temporada 3 [BluRay 1080p]",
@@ -7010,7 +7011,7 @@ mod tests {
             over.resolution, 2160,
             "an over-ceiling torrent name is honoured"
         );
-        assert!(!crate::release::is_unknown_quality(&over, 1080));
+        assert!(!crate::points::is_unknown_quality(&over, 1080));
 
         let neither = quality("The Show", "The Show - S01E01.mkv");
         assert_eq!(
@@ -7349,11 +7350,11 @@ mod tests {
             .quality
             .unwrap();
         assert_eq!(healed.resolution, 2160);
-        assert!(!crate::release::is_unknown_quality(&healed, 1080));
+        assert!(!crate::points::is_unknown_quality(&healed, 1080));
         let cached_1080 = qs(1080, 6_000, 1);
         assert_ne!(
-            crate::release::is_target_improvement(&healed, &cached_1080, &prefs),
-            crate::release::Improvement::Upgrade,
+            crate::points::improvement(&healed, &cached_1080, &prefs),
+            crate::points::Improvement::Upgrade,
             "a 1080p release no longer reads as an ungated upgrade of the 2160p copy"
         );
         assert_eq!(
@@ -7888,7 +7889,7 @@ mod tests {
             .quality
             .expect("backfilled");
         assert_eq!(q.resolution, 2160);
-        assert!(!crate::release::is_unknown_quality(&q, 1080));
+        assert!(!crate::points::is_unknown_quality(&q, 1080));
     }
 
     /// The same for a mirror record whose files are read: its film's copy, which has no quality,
@@ -7916,7 +7917,7 @@ mod tests {
             .quality
             .expect("backfilled");
         assert_eq!(q.resolution, 2160);
-        assert!(!crate::release::is_unknown_quality(&q, 1080));
+        assert!(!crate::points::is_unknown_quality(&q, 1080));
     }
 
     /// A listed torrent whose cached info lists no video file (a lapsed TorBox entry, or one first
@@ -10409,7 +10410,7 @@ mod tests {
     }
 
     /// Rules 4 and 28: a film's copy inside a set is ranked as the selection repoint serves it, at
-    /// its file's quality capped by what the file's own name shows (`selection::served_rank`). A
+    /// its file's quality capped by what the file's own name shows (`selection::served_quality`). A
     /// set named as 1080p BluRay holds a DVDRip of Skyfall, which the mirror records at the set's
     /// 1080p BluRay, since `release::parse` reads no resolution or source in the file's name. The
     /// repoint serves the 1080p WEB single over it, so the single stays and is needed. The set
@@ -10813,7 +10814,7 @@ mod tests {
     /// file's name tags: a pack whose files all carry its best file's quality (1080p BluRay) but
     /// whose S01E01 is a 480p DVDRip `.avi` never makes a 1080p WEB single of S01E01 redundant.
     /// The selection repoint that runs next ranks each file the same way, at its own quality capped
-    /// by its name (`selection::served_rank`), so it would serve that single, and removing it would
+    /// by its name (`selection::served_quality`), so it would serve that single, and removing it would
     /// lose the better copy.
     #[test]
     fn plan_dedup_ranks_a_mixed_quality_pack_by_the_file_it_would_serve() {

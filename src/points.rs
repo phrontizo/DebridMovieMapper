@@ -1,7 +1,10 @@
 //! The kinds a release or a file can be of (its resolution, source, codec and picture), the points
-//! an admin gives each kind, and their sum. The rule numbers are those of the design
+//! an admin gives each kind, and their sum; and the one place where the quality of two copies is
+//! compared. The rule numbers are those of the design
 //! `docs/superpowers/specs/2026-12-21-points-design.md`. No I/O.
 
+use crate::config::QualityPrefs;
+use crate::release::{QualitySummary, ReleaseInfo};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::ops::RangeInclusive;
@@ -429,6 +432,305 @@ impl Points {
             AKind::Picture(Picture::DolbyVisionOnly) => self.dolby_vision_only,
         }
     }
+}
+
+// ---- Comparing two copies ----
+//
+// Every comparison of the quality of two copies is here, so that dedup, the selection repoint,
+// `observe` and the upgrade engine agree on which is better. None of them reads the points yet:
+// they go by the resolution, the source, the check and the score a quality records. The languages
+// of a file, a kept file, a pick and a release an admin turned away are asked first, by the
+// callers. The VFS alone weighs two files itself, by the tags of their names, when both would be
+// shown under one name (`vfs::ShownCopy::beats`).
+
+/// A copy's place among the copies of its film or episode; the greater serves. The derived `Ord`
+/// goes field by field: resolution, then source tier, then checked before unchecked (`unverified`,
+/// tracks that could not be read). An untagged field is 0, so a copy of unknown quality
+/// ([`is_unknown_quality`]) is the lowest at its resolution, and a known resolution stays a floor:
+/// a 1080p copy with an untagged source outranks a 720p WEB copy, so dedup never trades a known
+/// resolution down. The score is no part of it: two copies of one rank are the same quality, and
+/// [`tie_break`] orders them where an order is needed. Nor is the highest resolution: a copy above
+/// it is never ranked down for it, since the corrective downgrade is the upgrade engine's job,
+/// under `ALLOW_RESOLUTION_DOWNGRADE`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct Rank {
+    resolution: u16,
+    source_tier: i64,
+    checked: bool,
+}
+
+/// The [`Rank`] of a copy of quality `q`; a copy with none recorded has the lowest.
+pub fn rank(q: Option<&QualitySummary>, _prefs: &QualityPrefs) -> Rank {
+    Rank {
+        resolution: q.map_or(0, |q| q.resolution),
+        source_tier: q.map_or(0, |q| q.source_tier),
+        checked: q.is_some_and(|q| !q.unverified),
+    }
+}
+
+/// Whether a slot may leave a copy of rank `cur` for one of rank `new`: for a greater rank, but
+/// from a checked copy to an unchecked one only for a higher resolution (rule 20's last sentence).
+/// The upgrade engine swaps an unchecked copy for a checked one that can have a lower source at the
+/// same resolution, and a repoint must not undo that. [`crate::languages::takes_slot`] is asked
+/// before this one.
+pub fn takes_slot(new: Rank, cur: Rank) -> bool {
+    new > cur && (new.checked || !cur.checked || new.resolution > cur.resolution)
+}
+
+/// What orders two copies of one [`Rank`], the greater first: the score of the quality `q`, the
+/// lowest for a copy with none recorded.
+pub fn tie_break(q: Option<&QualitySummary>) -> i64 {
+    q.map_or(i64::MIN, |q| q.score)
+}
+
+/// Whether the resolution and the source of `q` are tagged, in that order.
+pub fn tagged(q: &QualitySummary) -> (bool, bool) {
+    (q.resolution != 0, q.source_tier != 0)
+}
+
+/// Whether `q` is of UNKNOWN quality: its resolution or its source is untagged ([`tagged`]). Such a
+/// copy is below every known one at its resolution, never below one of a lower resolution
+/// ([`rank`]), and the upgrade pass replaces it only with a known release at or above that
+/// resolution ([`improvement`]). A copy with no recorded quality is unknown too
+/// ([`QualitySummary::unknown`]). A copy above `ceiling` (`MAX_RESOLUTION`) never is: its
+/// resolution is known and higher than anything acquisition would fetch, so replacing it is a
+/// corrective downgrade, under `ALLOW_RESOLUTION_DOWNGRADE`, whatever its source.
+pub fn is_unknown_quality(q: &QualitySummary, ceiling: u16) -> bool {
+    q.resolution <= ceiling && tagged(q) != (true, true)
+}
+
+/// The direction of a beneficial swap under the current prefs, or `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Improvement {
+    None,
+    Upgrade,
+    Downgrade,
+}
+
+/// Whether swapping `current` for `candidate` moves the owned copy toward the ideal under `prefs`,
+/// and in which direction. A CORRECTIVE DOWNGRADE is one from a `current` above the ceiling, whose
+/// [`effective_score`] is penalised so that a cached `candidate` within it scores higher even at a
+/// lower resolution.
+///
+/// A `candidate` has passed `release::score`'s hard filter, so it is within the ceiling and its
+/// effective score is its score. An `Upgrade` is a strict score gain plus a category jump: a higher
+/// resolution (any source, since resolution dominates), or a higher source tier at the same
+/// resolution (never a tier drop for a bonus). Within a fixed ceiling every accepted swap strictly
+/// raises the owned effective score, which is bounded, so swaps converge. The one equal-score case,
+/// replacing an `unverified` copy, adopts only a probe-checked release, so the new copy is verified
+/// and that rule cannot fire for it again.
+///
+/// UNKNOWN quality ([`is_unknown_quality`]) is the lowest. Within the ceiling an unknown current is
+/// improved by any known cached candidate at or above its resolution when that is tagged, scores
+/// ignored: a known resolution stays a floor, so a 1080p copy with an untagged source is never
+/// traded for 720p. A known current is never improved by an unknown candidate within the ceiling.
+/// Replacing an unknown copy records a known one, so that rule fires at most once per slot. The one
+/// exception: an over-ceiling current is corrected by any within-ceiling candidate with a tagged
+/// resolution, its source untagged included (a corrective `Downgrade`). `upgrade::rank_changes`
+/// orders a tagged source first at each resolution (`release::rank_key`), so such a release is
+/// adopted only when no tagged one at its resolution qualifies; the next pass may then upgrade it
+/// once.
+pub fn improvement(
+    current: &QualitySummary,
+    candidate: &QualitySummary,
+    prefs: &QualityPrefs,
+) -> Improvement {
+    if !candidate.cached {
+        return Improvement::None;
+    }
+    if !current.cached {
+        return Improvement::Upgrade;
+    }
+    // For a current within the ceiling, unknown quality decides the comparison outright, scores
+    // ignored. The swap records the adopted release's known quality, so the next visit compares two
+    // known copies under the rules below. An over-ceiling current is never unknown and falls
+    // through to the corrective-downgrade rules.
+    let ceiling = prefs.max_resolution.height();
+    if current.resolution <= ceiling {
+        let candidate_known =
+            !is_unknown_quality(candidate, ceiling) && candidate.resolution <= ceiling;
+        if is_unknown_quality(current, ceiling) {
+            let keeps_resolution =
+                current.resolution == 0 || candidate.resolution >= current.resolution;
+            return if candidate_known && keeps_resolution {
+                Improvement::Upgrade
+            } else {
+                Improvement::None
+            };
+        }
+        if !candidate_known {
+            return Improvement::None;
+        }
+    }
+    let cur = effective_score(current, prefs);
+    let cand = effective_score(candidate, prefs);
+    // An owned copy whose tracks could never be checked (`unverified`) is replaced by any cached
+    // candidate at the same or a better effective score and the same or a higher resolution, with
+    // no category jump. The upgrade pass only adopts a candidate whose probe passes, so this trades
+    // an unchecked copy for a checked one at no quality cost, and the replacement is recorded
+    // verified, so the rule can't fire again for it. `resolution >=` keeps it from ever trading
+    // resolution, and leaves the corrective downgrade below untouched, since no candidate within
+    // the ceiling matches an over-ceiling `current`.
+    if current.unverified && cand >= cur && candidate.resolution >= current.resolution {
+        return Improvement::Upgrade;
+    }
+    if cand <= cur {
+        return Improvement::None;
+    }
+    // At the SAME resolution, require a HIGHER source tier: a marginal same-tier bitrate, HEVC, HDR
+    // or seeder wobble never triggers a swap, and neither does a LOWER tier that out-scores the
+    // owned copy on those bonuses (WEB x265 over BluRay x264: HEVC's +5k beats the 3k tier gap).
+    // Trading the tier for a bonus would also disagree with full-season consolidation, which judges
+    // by tier and resolution alone ([`may_gather`]): a show's singles swapped down a tier could be
+    // folded back into the lower-tier pack phase (a2) had split them from, and split again, every
+    // visit. With this rule every upgrade of a verified copy raises the resolution, or the tier at
+    // the same resolution: a move no show pass reverses.
+    if candidate.resolution == current.resolution && candidate.source_tier <= current.source_tier {
+        return Improvement::None;
+    }
+    if candidate.resolution < current.resolution {
+        // A lower-resolution candidate is only ever a CORRECTIVE downgrade, and only when `current`
+        // sits ABOVE the ceiling. Within the ceiling resolution is never traded for a higher tier
+        // or a bonus (a copy can be out-scored at a lower resolution when it carries a wrong-audio
+        // penalty; that must NOT prune the higher-resolution copy). So an over-ceiling `current`
+        // yields only `Downgrade`s and one within the ceiling only `Upgrade`s, as `rank_changes`
+        // assumes.
+        //
+        // The candidate must also carry a KNOWN resolution (`> 0`). `release::score` lets an
+        // untagged release through its ceiling filter, so nothing shows that it is within the
+        // ceiling, and a corrective downgrade DELETES the known over-ceiling copy. Without a
+        // conforming replacement that copy is kept.
+        if current.resolution > ceiling && candidate.resolution > 0 {
+            Improvement::Downgrade
+        } else {
+            Improvement::None
+        }
+    } else {
+        Improvement::Upgrade
+    }
+}
+
+/// The score of an owned copy with the ceiling of `prefs` counted: `q.score` within it, and above
+/// it a score so far down that a cached release within the ceiling always outscores it (which lets
+/// a corrective downgrade happen) and that a copy further over scores below one less far over (so
+/// the worst offender is corrected first). Both hold whatever the source tier and the bonuses.
+/// Acquisition does not ask it: `release::score` drops every release above the ceiling.
+pub(crate) fn effective_score(q: &QualitySummary, prefs: &QualityPrefs) -> i64 {
+    let ceiling = prefs.max_resolution.height();
+    if q.resolution <= ceiling {
+        return q.score;
+    }
+    // The rate per unit over the ceiling dominates the entire non-resolution score range (source
+    // tier <= 8k, additive bonuses <= ~15k, the up-to-50k language penalty). Saturating arithmetic
+    // mirrors `QualitySummary::mark_cached` and avoids underflow on an i64::MIN sentinel score.
+    const OVER_CEILING_PENALTY_PER_UNIT: i64 = 100_000;
+    let over = (q.resolution as i64) - ceiling as i64;
+    q.score
+        .saturating_sub(over.saturating_mul(OVER_CEILING_PENALTY_PER_UNIT))
+}
+
+/// The copy that sets the bar among several: the one a release has to improve on when a swap
+/// deletes them all. `None` as a quality is a copy with none recorded, which counts as
+/// [`QualitySummary::unknown`], and the answer is `None` when there is no copy.
+///
+/// Known quality beats unknown ([`is_unknown_quality`]), and among copies on the same side the
+/// highest [`effective_score`] wins, the first of equal ones. So a swap never downgrades by
+/// comparing against a worse duplicate, and a title owned only as unknown copies has an unknown
+/// bar, which any known cached release within the ceiling at or above its resolution improves on.
+/// A known resolution stays a floor: an unknown copy within the ceiling at a higher resolution than
+/// the best known one sets the bar instead, so the swap never trades it down. The effective score
+/// counts the ceiling, so a copy above it does not block its own corrective downgrade.
+///
+/// Each copy carries a `T` beside its quality, such as its torrent or what its file counts as, and
+/// the bar comes with what the copy that sets it carries.
+pub fn bar<T: Clone>(
+    prefs: &QualityPrefs,
+    copies: impl IntoIterator<Item = (Option<QualitySummary>, T)>,
+) -> Option<(QualitySummary, T)> {
+    let ceiling = prefs.max_resolution.height();
+    let key = |q: &QualitySummary| (!is_unknown_quality(q, ceiling), effective_score(q, prefs));
+    let mut best: Option<(QualitySummary, T)> = None;
+    // The highest-resolution unknown within-ceiling copy (see the floor below).
+    let mut floor: Option<(QualitySummary, T)> = None;
+    for (q, carried) in copies {
+        let q = q.unwrap_or_else(QualitySummary::unknown);
+        if is_unknown_quality(&q, ceiling)
+            && floor
+                .as_ref()
+                .is_none_or(|(f, _)| (q.resolution, key(&q)) > (f.resolution, key(f)))
+        {
+            floor = Some((q.clone(), carried.clone()));
+        }
+        if best.as_ref().is_none_or(|(b, _)| key(&q) > key(b)) {
+            best = Some((q, carried));
+        }
+    }
+    // An unknown within-ceiling copy at a HIGHER resolution than the best within-ceiling copy
+    // (known, or another unknown that out-scored it) becomes the bar, so an improvement on it also
+    // improves every other copy the swap would prune and never trades its resolution down. An
+    // over-ceiling best is left alone: it already sets the bar of the corrective downgrade.
+    if let (Some((b, _)), Some(f)) = (&best, floor) {
+        if b.resolution <= ceiling && f.0.resolution > b.resolution {
+            best = Some(f);
+        }
+    }
+    best
+}
+
+/// The highest resolution among `copies` within the ceiling of `prefs`, of known quality or not (0
+/// when none is, or none is recorded): the floor a corrective downgrade must not go below
+/// ([`drop_downgrades_below`]).
+pub fn ceiling_floor(
+    prefs: &QualityPrefs,
+    copies: impl IntoIterator<Item = Option<QualitySummary>>,
+) -> u16 {
+    copies
+        .into_iter()
+        .flatten()
+        .map(|q| q.resolution)
+        .filter(|&resolution| resolution <= prefs.max_resolution.height())
+        .max()
+        .unwrap_or(0)
+}
+
+/// Drop the corrective-downgrade candidates below `floor` ([`ceiling_floor`]). A group that owns an
+/// over-ceiling copy of known quality has it for its bar ([`bar`]), even when it also owns a
+/// within-ceiling copy of unknown quality (a 1080p file with no source tag), so every cached
+/// within-ceiling candidate reads as a `Downgrade`, a 720p one too. Adopting that would trade the
+/// owned within-ceiling resolution down, and the movie swap would prune the 1080p copy with the
+/// over-ceiling one. `Upgrade`s are untouched.
+pub fn drop_downgrades_below(ranked: &mut Vec<(ReleaseInfo, Improvement)>, floor: u16) {
+    ranked.retain(|(c, imp)| *imp != Improvement::Downgrade || c.resolution.unwrap_or(0) >= floor);
+}
+
+/// Whether an episode may go from `owned` into a pack that serves it at `pack` (rule 23): when it
+/// loses neither resolution nor source.
+pub fn may_gather(pack: &QualitySummary, owned: &QualitySummary, _prefs: &QualityPrefs) -> bool {
+    loses_nothing(pack, owned)
+}
+
+/// Whether a pack that serves an episode at `served` may give it up for `single` (rule 23): when it
+/// loses neither resolution nor source, asked on top of [`improvement`]. So a 720p BluRay pack is
+/// not split into 1080p WEB singles.
+pub fn may_split(single: &QualitySummary, served: &QualitySummary, _prefs: &QualityPrefs) -> bool {
+    loses_nothing(single, served)
+}
+
+/// Whether `new` has at least the resolution and at least the source tier of `old`. An untagged one
+/// is the lowest on either side: that of `old` holds nothing back, and that of `new` is a loss
+/// against any tagged one.
+fn loses_nothing(new: &QualitySummary, old: &QualitySummary) -> bool {
+    new.source_tier >= old.source_tier && new.resolution >= old.resolution
+}
+
+/// Whether `candidate` has at least the source of `current`, whatever their resolutions. The
+/// upgrade pass asks it for a file unchecked only for its languages (`upgrade::keeps_the_tier`).
+pub fn keeps_the_source(
+    candidate: &QualitySummary,
+    current: &QualitySummary,
+    _prefs: &QualityPrefs,
+) -> bool {
+    candidate.source_tier >= current.source_tier
 }
 
 #[cfg(test)]
@@ -898,6 +1200,191 @@ mod tests {
             (Named::Other, None),
         ] {
             assert_eq!(Source::of_tier(named.tier_score()), source, "{named:?}");
+        }
+    }
+
+    /// The preferences DMM starts with, with 1080p the highest resolution.
+    fn prefs() -> QualityPrefs {
+        QualityPrefs {
+            max_resolution: crate::config::MaxResolution::P1080,
+            ..crate::config::AcquisitionConfig::default().prefs
+        }
+    }
+
+    fn q(resolution: u16, source_tier: i64, score: i64) -> QualitySummary {
+        QualitySummary {
+            cached: true,
+            source_tier,
+            resolution,
+            score,
+            ..Default::default()
+        }
+    }
+
+    fn unchecked(q: QualitySummary) -> QualitySummary {
+        QualitySummary {
+            unverified: true,
+            ..q
+        }
+    }
+
+    /// A release whose name says nothing.
+    fn unnamed() -> crate::release::ReleaseInfo {
+        crate::release::parse(&crate::release::RawCandidate {
+            name: String::new(),
+            description: String::new(),
+            info_hash: String::new(),
+            file_idx: None,
+            file_name: None,
+        })
+    }
+
+    #[test]
+    fn a_slot_moves_to_a_higher_rank_and_off_a_checked_copy_only_for_the_resolution() {
+        let takes = |new: &QualitySummary, cur: &QualitySummary| {
+            takes_slot(rank(Some(new), &prefs()), rank(Some(cur), &prefs()))
+        };
+        let web = q(1080, 3_000, 9);
+        for (new, cur, answer) in [
+            (q(1080, 6_000, 1), web.clone(), true),
+            (web.clone(), web.clone(), false),
+            // The score decides nothing.
+            (q(1080, 3_000, 99), web.clone(), false),
+            (q(720, 8_000, 99), web.clone(), false),
+            (web.clone(), unchecked(web.clone()), true),
+            (unchecked(web.clone()), web.clone(), false),
+            // A better source does not make up for the check, and a higher resolution does.
+            (unchecked(q(1080, 8_000, 9)), web.clone(), false),
+            (unchecked(q(2160, 0, 1)), web.clone(), true),
+            (unchecked(q(1080, 6_000, 9)), unchecked(web.clone()), true),
+            // A checked copy of a lower source takes no slot from an unchecked one.
+            (web.clone(), unchecked(q(1080, 6_000, 1)), false),
+        ] {
+            assert_eq!(takes(&new, &cur), answer, "{new:?} from {cur:?}");
+        }
+        // Nothing recorded ranks as a copy that is unknown and unchecked.
+        let none = rank(None, &prefs());
+        assert_eq!(none, rank(Some(&unchecked(q(0, 0, 9))), &prefs()));
+        assert!(takes_slot(rank(Some(&q(0, 0, 1)), &prefs()), none));
+    }
+
+    #[test]
+    fn a_copy_with_no_quality_loses_every_tie_but_one_with_the_lowest_score() {
+        assert!(tie_break(None) < tie_break(Some(&q(0, 0, -50_000))));
+        assert_eq!(tie_break(None), tie_break(Some(&QualitySummary::unknown())));
+        assert!(tie_break(Some(&q(720, 0, 2))) > tie_break(Some(&q(1080, 8_000, 1))));
+    }
+
+    #[test]
+    fn the_bar_is_the_best_copy_a_swap_would_delete() {
+        // Which of the copies, by its place, sets the bar.
+        let bar_of = |copies: &[Option<QualitySummary>]| {
+            let copies = copies.iter().cloned().zip(0..);
+            bar(&prefs(), copies).map(|(_, at)| at)
+        };
+        let known = |resolution, score| Some(q(resolution, 3_000, score));
+        for (copies, at) in [
+            (vec![], None),
+            (vec![None], Some(0)),
+            // The first of equal copies.
+            (vec![known(1080, 5), known(1080, 5)], Some(0)),
+            (vec![None, None], Some(0)),
+            (vec![known(720, 7), known(1080, 9)], Some(1)),
+            // A known copy before an unknown one that scores more.
+            (vec![Some(q(1080, 0, 99)), known(1080, 1)], Some(1)),
+            (vec![Some(q(0, 8_000, 99)), known(720, 1)], Some(1)),
+            // An unknown copy of a higher resolution, which the swap would lose.
+            (vec![known(720, 99), Some(q(1080, 0, 1))], Some(1)),
+            // Among unknown copies the highest resolution, then the score, then the first.
+            (
+                vec![Some(q(0, 8_000, 99)), Some(q(720, 0, 1)), None],
+                Some(1),
+            ),
+            (vec![Some(q(720, 0, 1)), Some(q(720, 0, 2))], Some(1)),
+            // A copy above the highest resolution never sets the bar beside a known one within it,
+            // and does beside an unknown one.
+            (vec![Some(q(2160, 8_000, 99)), known(720, 1)], Some(1)),
+            (
+                vec![Some(q(1080, 0, 99)), Some(q(2160, 0, 1)), None],
+                Some(1),
+            ),
+            // Of two above it, the one that is over by less.
+            (
+                vec![Some(q(2160, 8_000, 99)), Some(q(1440, 1_000, 1))],
+                Some(1),
+            ),
+        ] {
+            assert_eq!(bar_of(&copies), at, "{copies:?}");
+        }
+        let (unknown, _) = bar(&prefs(), [(None, ())]).unwrap();
+        assert_eq!(unknown, QualitySummary::unknown());
+    }
+
+    #[test]
+    fn a_downgrade_goes_no_lower_than_a_copy_within_the_highest_resolution() {
+        let floor = |copies: Vec<Option<QualitySummary>>| ceiling_floor(&prefs(), copies);
+        assert_eq!(floor(vec![]), 0);
+        assert_eq!(floor(vec![None, Some(q(2160, 8_000, 9))]), 0);
+        assert_eq!(
+            floor(vec![
+                Some(q(720, 3_000, 9)),
+                Some(q(1080, 0, 1)),
+                Some(q(2160, 8_000, 9)),
+            ]),
+            1080,
+            "a copy whose source is unknown counts"
+        );
+
+        let release = |resolution| crate::release::ReleaseInfo {
+            resolution,
+            ..unnamed()
+        };
+        let ranked = || {
+            vec![
+                (release(Some(1080)), Improvement::Downgrade),
+                (release(Some(720)), Improvement::Downgrade),
+                (release(None), Improvement::Downgrade),
+                (release(Some(720)), Improvement::Upgrade),
+                (release(None), Improvement::Upgrade),
+            ]
+        };
+        let left = |floor| {
+            let mut ranked = ranked();
+            drop_downgrades_below(&mut ranked, floor);
+            let left = ranked.into_iter().map(|(r, imp)| (r.resolution, imp));
+            left.collect::<Vec<_>>()
+        };
+        assert_eq!(
+            left(1080),
+            [
+                (Some(1080), Improvement::Downgrade),
+                (Some(720), Improvement::Upgrade),
+                (None, Improvement::Upgrade),
+            ]
+        );
+        assert_eq!(left(0).len(), 5);
+    }
+
+    #[test]
+    fn an_episode_joins_or_leaves_a_pack_only_when_neither_row_gets_lower() {
+        let served = q(1080, 6_000, 9);
+        for (new, answer) in [
+            (q(1080, 6_000, 1), true),
+            (unchecked(q(1080, 6_000, 1)), true),
+            (q(2160, 8_000, 1), true),
+            (q(2160, 3_000, 99), false),
+            (q(720, 8_000, 99), false),
+            // An unknown row is the lowest.
+            (q(0, 8_000, 99), false),
+            (q(1080, 0, 99), false),
+        ] {
+            assert_eq!(may_gather(&new, &served, &prefs()), answer, "{new:?}");
+            assert_eq!(may_split(&new, &served, &prefs()), answer, "{new:?}");
+        }
+        for served in [q(0, 3_000, 9), q(720, 0, 9), QualitySummary::unknown()] {
+            let new = q(720, 3_000, 1);
+            assert!(may_gather(&new, &served, &prefs()), "{served:?}");
+            assert!(may_split(&new, &served, &prefs()), "{served:?}");
         }
     }
 }

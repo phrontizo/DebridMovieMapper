@@ -1773,9 +1773,10 @@ mod tests {
             let read = as_read("Film.mkv", stored.clone(), video);
             assert_eq!(read.kinds().resolution, counts_as, "{stored:?}");
             assert_eq!(read.resolution, stored.resolution);
+            let prefs = crate::config::AcquisitionConfig::default().prefs;
             assert_eq!(
-                crate::release::quality_rank(Some(&read)),
-                crate::release::quality_rank(Some(&stored))
+                crate::points::rank(Some(&read), &prefs),
+                crate::points::rank(Some(&stored), &prefs)
             );
         }
         let unknown = QualitySummary {

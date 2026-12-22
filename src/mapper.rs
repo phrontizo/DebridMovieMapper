@@ -276,6 +276,114 @@ mod tests {
         );
     }
 
+    /// Two copies are compared in `points.rs` alone, so that every pass orders them alike. The scan
+    /// reads the code under `src/` outside that file and the items marked `#[cfg(test)]`, and fails
+    /// on a call of a comparison by one of its old names, on a `source_tier` beside a comparison
+    /// operator, and on a read of a quality's `score`. `release.rs`, which works the score out, may
+    /// read it, and `line.score` is that of a line of the release list.
+    #[test]
+    fn only_points_compares_two_copies() {
+        const COMPARISONS: [&str; 3] = [
+            "quality_rank(",
+            "is_target_improvement(",
+            "effective_score(",
+        ];
+        let is_name = |c: char| c.is_alphanumeric() || c == '_';
+        let root = env!("CARGO_MANIFEST_DIR");
+        let mut dirs = vec![std::path::Path::new(root).join("src")];
+        let (mut files, mut found) = (0, Vec::new());
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                let file = path.strip_prefix(root).unwrap().display().to_string();
+                if path.extension().is_none_or(|e| e != "rs") || file == "src/points.rs" {
+                    continue;
+                }
+                files += 1;
+                let code = without_test_items(&std::fs::read_to_string(&path).unwrap());
+                let mut offence = |at: usize| {
+                    let line_start = code[..at].rfind('\n').map_or(0, |i| i + 1);
+                    if !code[line_start..at].contains("//") {
+                        let line = code[line_start..].lines().next().unwrap_or_default();
+                        let caller = enclosing_fn(&code[..at]);
+                        found.push(format!("{file}: {caller}: {}", line.trim()));
+                    }
+                };
+                for (at, _) in COMPARISONS.iter().flat_map(|c| code.match_indices(c)) {
+                    if !code[..at].ends_with(is_name) {
+                        offence(at);
+                    }
+                }
+                for (at, name) in code.match_indices(".source_tier") {
+                    let after = &code[at + name.len()..];
+                    if !after.starts_with(is_name) && is_compared(&code[..at], after) {
+                        offence(at);
+                    }
+                }
+                for (at, name) in code.match_indices(".score") {
+                    let after = &code[at + name.len()..];
+                    if file != "src/release.rs"
+                        && !after.starts_with(|c| is_name(c) || c == '(')
+                        && !code[..at].ends_with("line")
+                    {
+                        offence(at);
+                    }
+                }
+            }
+        }
+        assert!(files > 50, "the scan should find the sources: {files}");
+        assert!(
+            found.is_empty(),
+            "{} comparisons of two copies belong in points.rs:\n{}",
+            found.len(),
+            found.join("\n")
+        );
+    }
+
+    /// Whether the field between `before`, which ends with the value it is read from, and `after`
+    /// stands beside a comparison operator, alone or as the last of a tuple.
+    fn is_compared(before: &str, after: &str) -> bool {
+        let after = after.trim_start_matches(|c: char| c == ')' || c.is_whitespace());
+        let value = |c: char| c.is_alphanumeric() || "_.&*()".contains(c);
+        let before = before.trim_end_matches(value).trim_end();
+        ["==", "!=", "<", ">", ".cmp("]
+            .iter()
+            .any(|op| after.starts_with(op))
+            || ["==", "!=", "<=", ">=", " <", " >"]
+                .iter()
+                .any(|op| before.ends_with(op))
+    }
+
+    #[test]
+    fn a_field_beside_an_operator_is_compared() {
+        for code in [
+            "a.source_tier >= b",
+            "a.source_tier\n    == b",
+            "(a.resolution, a.source_tier) > b",
+            "a.source_tier.cmp(&b)",
+            "b < a.source_tier;",
+            "b.tier_score() >= a.source_tier",
+            "b != Some(a.source_tier)",
+        ] {
+            let (before, after) = code.split_once(".source_tier").unwrap();
+            assert!(is_compared(before, after), "{code}");
+        }
+        for code in [
+            "source_tier: a.source_tier,",
+            "map(|a| a.source_tier)",
+            "Some(a) => a.source_tier,",
+            "Source::of_tier(a.source_tier).is_none()",
+            "t.min(a.source_tier),",
+        ] {
+            let (before, after) = code.split_once(".source_tier").unwrap();
+            assert!(!is_compared(before, after), "{code}");
+        }
+    }
+
     /// The name of the last `fn` that `code` declares.
     fn enclosing_fn(code: &str) -> &str {
         code.rmatch_indices("fn ")

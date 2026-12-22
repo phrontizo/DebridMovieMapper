@@ -15,8 +15,10 @@
 //! movie slot moves onto a film's copy inside a set of several films, and off one, like any other.
 
 use crate::languages::{Judged, Standing};
+use crate::points;
 use crate::rd_client::TorrentInfo;
 use crate::read_activity::ReadActivity;
+use crate::release::QualitySummary;
 use crate::short_hash;
 use crate::store::{OwnedStatus, SelectionEntry, Store};
 use crate::torrents::{FileRecord, Placement, TitleCopy, TorrentRecord};
@@ -229,8 +231,8 @@ pub struct SlotRepoint {
 /// supplies a movie with the film's copy in its torrent ([`TorrentRecord::film_copy`]), inside a set of several films too (rule 41), and the slot then
 /// names that file, never the torrent's largest, which in a set can be another film's. Either file
 /// must be one the listing shows (`vfs::emittable_video_files`). Both are ranked per served file
-/// (`served_rank`): that file's own quality (rule 4, as dedup ranks it, `tasks::plan_dedup`) as
-/// [`crate::release::quality_rank`] reads it (resolution, then source tier, then checked before
+/// ([`served_quality`]): that file's own quality (rule 4, as dedup ranks it, `tasks::plan_dedup`)
+/// as [`points::rank`] reads it (resolution, then source tier, then checked before
 /// unverified; score ignored, so equal-quality copies never churn a slot), capped by the
 /// resolution and source tier the file's own name tags, else its nearest directory that tags one,
 /// and counted checked only for an MKV/MP4 file, so a pack whose files all carry the quality it was
@@ -321,7 +323,7 @@ pub(crate) fn plan_selection_repoints(
         // What the slot serves: a film's copy in the slot's torrent, which the VFS serves whatever
         // file the slot names, or the episode file the slot names, each at its own quality (rule
         // 4). A slot naming a file the record does not place on the show reads the copy's.
-        let (served, served_quality) = if is_movie {
+        let (served, recorded) = if is_movie {
             match cur.record.film_copy(tmdb) {
                 Some(copy) => (copy.path.as_str(), copy.quality.as_ref()),
                 None => continue,
@@ -332,7 +334,7 @@ pub(crate) fn plan_selection_repoints(
                 episode_slot_quality(cur.record, tmdb, &entry.file_path),
             )
         };
-        let cur_rank = served_rank(served_quality, served);
+        let cur_rank = points::rank(served_quality(recorded, served).as_ref(), prefs);
         let cur_standing = decided.judged.standing(&current, served, slot);
         // The title's audio requirement, resolved as acquisition resolves it: from the served
         // copy's languages, else from any copy of the title that has them.
@@ -342,10 +344,7 @@ pub(crate) fn plan_selection_repoints(
             title_langs.get(&(is_movie, tmdb)).copied(),
         );
         // Whether a file outranks the served one is asked only when neither's sound decides it. A
-        // slot served by a copy turned away for it outranks no other copy. Never undo what the
-        // upgrade engine adopts: its unverified rule swaps an unchecked copy for a checked one of a
-        // possibly LOWER tier at the same resolution, so a checked slot moves onto an unchecked copy
-        // only for a strictly higher resolution.
+        // slot served by a copy turned away for it outranks no other copy.
         let taking = |c: &ServableCopy, file: &FileRecord| {
             let standing = decided.judged.standing(&c.hash, &file.path, slot);
             if cur_refused {
@@ -356,7 +355,6 @@ pub(crate) fn plan_selection_repoints(
                 crate::languages::takes_slot(standing, cur_standing)
             }
         };
-        let outranks = |rank| rank > cur_rank && unchecked_may_displace(rank, cur_rank);
         // A file with the wrong sound gives its slot to a file that carries the episode after
         // another too (ruling Y of the unread-files plan).
         let later_too = cur_standing == Standing::WrongSound;
@@ -373,17 +371,15 @@ pub(crate) fn plan_selection_repoints(
             })
             .filter_map(|(c, file)| {
                 let takes = taking(c, file);
-                // The quality-rank test is exact and cheap, so it runs before the parse:
-                // `served_rank` only ever lowers a quality's axes, so a file whose own quality does
-                // not outrank the served file can't serve better.
-                if !takes.unwrap_or_else(|| {
-                    crate::release::quality_rank(file.quality.as_ref()) > cur_rank
-                }) {
+                // The rank of the recorded quality is exact and cheap, so it is asked before the
+                // parse: `served_quality` only ever lowers a quality's axes, so a file whose own
+                // quality does not outrank the served file can't serve better.
+                if !takes.unwrap_or_else(|| points::rank(file.quality.as_ref(), prefs) > cur_rank) {
                     return None;
                 }
-                let candidate = Candidate::of(c, file, slot);
+                let candidate = Candidate::of(c, file, slot, prefs);
                 takes
-                    .unwrap_or_else(|| outranks(candidate.rank))
+                    .unwrap_or_else(|| points::takes_slot(candidate.rank, cur_rank))
                     .then_some(candidate)
             })
             .filter(|c| c.may_serve(rules, &audio))
@@ -404,18 +400,27 @@ pub(crate) fn plan_selection_repoints(
 struct Candidate<'c, 'a> {
     copy: &'c ServableCopy<'a>,
     file: &'a FileRecord,
-    /// The [`served_rank`] of `file`.
-    rank: crate::release::QualityRank,
+    /// The resolution of the [`served_quality`] of `file`, 0 when nothing tells it.
+    resolution: u16,
+    /// The rank of that quality.
+    rank: points::Rank,
     /// What `file` counts as for the slot.
     standing: Standing,
 }
 
 impl<'c, 'a> Candidate<'c, 'a> {
-    fn of(copy: &'c ServableCopy<'a>, file: &'a FileRecord, slot: &str) -> Self {
+    fn of(
+        copy: &'c ServableCopy<'a>,
+        file: &'a FileRecord,
+        slot: &str,
+        prefs: &crate::config::QualityPrefs,
+    ) -> Self {
+        let quality = served_quality(file.quality.as_ref(), &file.path);
         Candidate {
             copy,
             file,
-            rank: served_rank(file.quality.as_ref(), &file.path),
+            resolution: quality.as_ref().map_or(0, |q| q.resolution),
+            rank: points::rank(quality.as_ref(), prefs),
             standing: copy.judged.standing(&copy.hash, &file.path, slot),
         }
     }
@@ -427,7 +432,7 @@ impl<'c, 'a> Candidate<'c, 'a> {
     /// serves a slot nothing better can. A kept file may take any slot.
     fn may_serve(&self, rules: RepointRules, audio: &crate::config::QualityPrefs) -> bool {
         let above_the_cap =
-            rules.allow_resolution_downgrade && self.rank.resolution > rules.max_resolution;
+            rules.allow_resolution_downgrade && self.resolution > rules.max_resolution;
         match self.standing {
             Standing::Kept => true,
             Standing::WrongSound => !above_the_cap,
@@ -462,7 +467,7 @@ impl<'c, 'a> Candidate<'c, 'a> {
 }
 
 /// The candidate that takes the slot: the one of the highest class ([`Candidate::class`]), then the
-/// highest rank, then the highest score; on a full tie the SMALLER hash. A file nobody has read
+/// highest rank, then [`points::tie_break`]; on a full tie the SMALLER hash. A file nobody has read
 /// gives way to any that passed (rule 16 of the unread-files design).
 fn best_of<'c, 'a>(mut candidates: Vec<Candidate<'c, 'a>>) -> Option<Candidate<'c, 'a>> {
     let passed = |c: &Candidate| matches!(c.standing, Standing::Passed { .. });
@@ -470,8 +475,8 @@ fn best_of<'c, 'a>(mut candidates: Vec<Candidate<'c, 'a>>) -> Option<Candidate<'
         candidates.retain(|c| c.standing != Standing::Due);
     }
     candidates.into_iter().max_by(|a, b| {
-        (a.class(), a.rank, a.copy.score())
-            .cmp(&(b.class(), b.rank, b.copy.score()))
+        (a.class(), a.rank, a.copy.tie_break())
+            .cmp(&(b.class(), b.rank, b.copy.tie_break()))
             .then_with(|| b.copy.hash.cmp(&a.copy.hash))
     })
 }
@@ -500,9 +505,10 @@ impl<'a> ServableCopy<'a> {
             .get_or_init(|| FileIndex::of(self.record, self.torrent, self.title, self.judged))
     }
 
-    /// Its quality's score, the lowest when it has no quality.
-    fn score(&self) -> i64 {
-        self.copy.quality.as_ref().map_or(i64::MIN, |q| q.score)
+    /// What orders it among copies whose files have one rank: the [`points::tie_break`] of the
+    /// copy's quality, which can be another than the file's.
+    fn tie_break(&self) -> i64 {
+        points::tie_break(self.copy.quality.as_ref())
     }
 }
 
@@ -585,8 +591,8 @@ type Supplier<'s, 'a> = (&'s ServableCopy<'a>, &'a FileRecord);
 /// shows, as [`plan_selection_repoints`] reads a candidate) the episode shows once per copy. Only a
 /// file placed on the show's own episode counts, so in a torrent that holds two shows the other
 /// show's file with the same episode code supplies nothing. Plan a slot on the copy that serves it
-/// best, ranked and filtered as [`plan_selection_repoints`] ranks candidates: [`served_rank`] of
-/// the file it would serve, then score, then the smallest hash;
+/// best, ranked and filtered as [`plan_selection_repoints`] ranks candidates: the rank of the
+/// [`served_quality`] of the file it would serve, then score, then the smallest hash;
 /// never a copy tagged only with other audio languages ([`copy_tags_wrong_audio`]), nor, with
 /// `ALLOW_RESOLUTION_DOWNGRADE` on, one above `MAX_RESOLUTION`. When only one supplier qualifies it
 /// still gets the slot, which hides the other copy's file. A slot that exists, even one serving an
@@ -764,7 +770,7 @@ fn best_supplier<'s, 'a>(
         .into_iter()
         .flatten()
         .filter(|(c, _)| leaves(c))
-        .map(|&(c, file)| Candidate::of(c, file, slot))
+        .map(|&(c, file)| Candidate::of(c, file, slot, audio))
         .filter(|c| c.may_serve(rules, audio))
         .collect();
     best_of(candidates)
@@ -824,7 +830,7 @@ pub(crate) fn plan_missing_film_slots(
             .filter(|c| {
                 c.hash != shown && !decided.open(&c.hash) && !decided.refuses(&c.hash, tmdb, None)
             })
-            .filter_map(|c| Some(Candidate::of(c, c.files().file_for(None)?, &slot)))
+            .filter_map(|c| Some(Candidate::of(c, c.files().file_for(None)?, &slot, prefs)))
             .filter(|c| c.may_serve(rules, &audio))
             .filter(|c| match c.standing {
                 Standing::Kept => shown_standing != Standing::Kept,
@@ -1067,34 +1073,38 @@ impl<'a> FileIndex<'a> {
     }
 }
 
-/// The [`QualityRank`](crate::release::QualityRank) of the file a copy serves for a slot: the
-/// [`crate::release::quality_rank`] of the file's quality (`record`), lowered on each axis to what
-/// the file's name, or failing that its folders, show. A file's quality can be its whole release's:
-/// every file of a pack DMM fetched carries the quality the release was fetched at, so a
-/// mixed-quality pack — a "complete series" with 1080p BluRay MKVs and a 480p DVDRip `.avi` — would
-/// otherwise serve every episode at its best file's rank. A resolution or source tier the file name
-/// tags caps the record's. An axis the file name leaves untagged is taken from the nearest
-/// directory that tags it: a repackaged pack often tags only its season folders
-/// (`Pack.1080p.BluRay/Season 5 [480p DVDRip]/Show - S05E01.avi`). When no directory tags it
-/// either, the record's stands, so an engine release with untagged episode files keeps its scraped
-/// quality. A standard-definition source tag ([`sd_hints`]: DVD, a DVD remux included, PDTV, SDTV,
-/// DSR, TVRip and VHSRip, plus HDTV and the XviD/DivX codecs, which scene naming leaves untagged
-/// only on an SD release) stands for at most 576p unless the same name tags a resolution, so a
-/// scene `show.s05e01.dvdrip.xvid-grp.avi` or `show.s01e01.hdtv.xvid-lol.avi` doesn't serve at its
-/// pack record's 1080p BluRay. A DVD, PDTV, SDTV, DSR, TVRip or VHSRip tag also stands for the
-/// lowest source tier (`release::parse` reads most of them as no source); HDTV keeps its tier, and
-/// XviD/DivX tag none. A directory's cam word is not read as a cam source, since in a
-/// folder it is far likelier a title word (`Body Cam/Season 1/`). The file counts as checked only
-/// when the record is and the file is MKV/MP4 (the containers the probe reads). Applied alike to
-/// the served copy and to every candidate, so a repoint still strictly raises the slot's rank and
-/// repeated passes converge. It never exceeds the record's rank on any axis, so never
-/// lexicographically either.
-pub(crate) fn served_rank(
-    record: Option<&crate::release::QualitySummary>,
+/// The quality a copy is served at from the file `path`: the recorded quality `record`, lowered on
+/// each axis to what the file's name, or failing that its folders, show. `None` when nothing is
+/// recorded. Its [`points::rank`] is the file's place among the copies of a slot. A file's quality
+/// can be its whole release's: every file of a pack DMM fetched carries the quality the release was
+/// fetched at, so a mixed-quality pack (a "complete series" with 1080p BluRay MKVs and a 480p
+/// DVDRip `.avi`) would otherwise serve every episode at its best file's rank.
+///
+/// A resolution or source tier the file name tags caps the record's. An axis the file name leaves
+/// untagged is taken from the nearest directory that tags it: a repackaged pack often tags only its
+/// season folders (`Pack.1080p.BluRay/Season 5 [480p DVDRip]/Show - S05E01.avi`). When no directory
+/// tags it either, the record's stands, so an engine release with untagged episode files keeps its
+/// scraped quality.
+///
+/// A standard-definition source tag ([`sd_hints`]: DVD, a DVD remux included, PDTV, SDTV, DSR,
+/// TVRip and VHSRip, plus HDTV and the XviD/DivX codecs, which scene naming leaves untagged only on
+/// an SD release) stands for at most 576p unless the same name tags a resolution, so a scene
+/// `show.s05e01.dvdrip.xvid-grp.avi` or `show.s01e01.hdtv.xvid-lol.avi` doesn't serve at its pack
+/// record's 1080p BluRay. A DVD, PDTV, SDTV, DSR, TVRip or VHSRip tag also stands for the lowest
+/// source tier (`release::parse` reads most of them as no source); HDTV keeps its tier, and
+/// XviD/DivX tag none. A directory's cam word is not read as a cam source, since in a folder it is
+/// far likelier a title word (`Body Cam/Season 1/`).
+///
+/// The file counts as checked only when the record is and the file is MKV/MP4 (the containers the
+/// probe reads). The rest, the score among it, stays the record's. Applied alike to the served copy
+/// and to every candidate, so a repoint still strictly raises the slot's rank and repeated passes
+/// converge. It never exceeds the record on any axis, so its rank never exceeds the record's.
+pub(crate) fn served_quality(
+    record: Option<&QualitySummary>,
     file_path: &str,
-) -> crate::release::QualityRank {
-    use crate::release::{quality_rank, QualityRank, Source};
-    let rank = quality_rank(record);
+) -> Option<QualitySummary> {
+    use crate::release::Source;
+    let recorded = record?;
     let tags = |name: &str, file_name: Option<&str>| {
         crate::release::parse(&crate::release::RawCandidate {
             name: name.to_string(),
@@ -1134,14 +1144,15 @@ pub(crate) fn served_rank(
         resolution = resolution.or(dir_resolution);
         tier = tier.or(dir_tier);
     }
-    QualityRank {
-        resolution: resolution.map_or(rank.resolution, |r| r.min(rank.resolution)),
-        source_tier: tier.map_or(rank.source_tier, |t| t.min(rank.source_tier)),
-        checked: rank.checked && file.container.is_verifiable(),
-    }
+    Some(QualitySummary {
+        resolution: resolution.map_or(recorded.resolution, |r| r.min(recorded.resolution)),
+        source_tier: tier.map_or(recorded.source_tier, |t| t.min(recorded.source_tier)),
+        unverified: recorded.unverified || !file.container.is_verifiable(),
+        ..recorded.clone()
+    })
 }
 
-/// The highest resolution a DVD holds (PAL; NTSC is 480), and the cap [`served_rank`] puts on any
+/// The highest resolution a DVD holds (PAL; NTSC is 480), and the cap [`served_quality`] puts on any
 /// standard-definition source that tags no resolution.
 const DVD_MAX_RESOLUTION: u16 = 576;
 
@@ -1185,33 +1196,24 @@ fn sd_hints(name: &str) -> SdHints {
     hints
 }
 
-/// Whether a copy of rank `new` may take a slot from one of rank `cur` as far as checking goes: a
-/// slot serving a checked copy moves onto an unchecked one only for a strictly higher resolution
-/// (the upgrade engine's unverified rule swaps an unchecked copy for a checked one of a possibly
-/// lower tier at the same resolution, which must not be undone).
-fn unchecked_may_displace(
-    new: crate::release::QualityRank,
-    cur: crate::release::QualityRank,
-) -> bool {
-    new.checked || !cur.checked || new.resolution > cur.resolution
-}
-
 /// Whether a copy may take an episode slot from the copy serving it, each given as a quality and
-/// the file it would serve: the [`served_rank`] of its file is higher (subject to
-/// [`unchecked_may_displace`]), or equal with a score at least as high. `observe`'s gate for a newly
-/// verified pack meeting a slot another owned release serves. [`plan_selection_repoints`] moves a
-/// slot only on a STRICTLY higher served rank under the same rules, so it never moves a slot back
-/// from what this gate chose. Both ask it only where [`crate::languages::takes_slot`] leaves the
-/// answer to quality.
+/// the file it would serve: [`points::takes_slot`] says so of the two files at their
+/// [`served_quality`], or the two have one rank and [`points::tie_break`] does not put the new one
+/// below. `observe`'s gate for a newly verified pack meeting a slot another owned release serves.
+/// [`plan_selection_repoints`] asks [`points::takes_slot`] alone, so it never moves a slot back from
+/// what this gate chose. Both ask it only where [`crate::languages::takes_slot`] leaves the answer
+/// to quality.
 pub(crate) fn takes_slot_from(
-    new: (Option<&crate::release::QualitySummary>, &str),
-    cur: (Option<&crate::release::QualitySummary>, &str),
+    new: (Option<&QualitySummary>, &str),
+    cur: (Option<&QualitySummary>, &str),
+    prefs: &crate::config::QualityPrefs,
 ) -> bool {
-    let new_rank = served_rank(new.0, new.1);
-    let cur_rank = served_rank(cur.0, cur.1);
-    let score = |q: Option<&crate::release::QualitySummary>| q.map(|q| q.score).unwrap_or(i64::MIN);
-    unchecked_may_displace(new_rank, cur_rank)
-        && (new_rank > cur_rank || (new_rank == cur_rank && score(new.0) >= score(cur.0)))
+    let rank = |(q, path): (Option<&QualitySummary>, &str)| {
+        points::rank(served_quality(q, path).as_ref(), prefs)
+    };
+    let (new_rank, cur_rank) = (rank(new), rank(cur));
+    points::takes_slot(new_rank, cur_rank)
+        || (new_rank == cur_rank && points::tie_break(new.0) >= points::tie_break(cur.0))
 }
 
 /// The quality an episode slot of the show `tmdb` that names the file `path` is ranked at, in
@@ -1223,7 +1225,7 @@ pub(crate) fn episode_slot_quality<'a>(
     record: &'a TorrentRecord,
     tmdb: u64,
     path: &str,
-) -> Option<&'a crate::release::QualitySummary> {
+) -> Option<&'a QualitySummary> {
     match record
         .episode_files(tmdb)
         .into_iter()
@@ -1542,6 +1544,20 @@ mod tests {
         })
     }
 
+    /// The rank of a copy of that resolution, source tier and check.
+    fn rank(resolution: u16, source_tier: i64, checked: bool) -> points::Rank {
+        let quality = QualitySummary {
+            unverified: !checked,
+            ..q(resolution, source_tier, 1).unwrap()
+        };
+        points::rank(Some(&quality), &prefs())
+    }
+
+    /// The rank a copy of the quality `record` is served at from the file `path`.
+    fn served_rank(record: Option<&QualitySummary>, path: &str) -> points::Rank {
+        points::rank(served_quality(record, path).as_ref(), &prefs())
+    }
+
     fn rec(
         kind: MediaKind,
         tmdb: u64,
@@ -1724,7 +1740,7 @@ mod tests {
         for quality in &qualities {
             for file in files {
                 let served = served_rank(quality.as_ref(), file);
-                let record = crate::release::quality_rank(quality.as_ref());
+                let record = points::rank(quality.as_ref(), &prefs());
                 assert!(
                     served <= record,
                     "{quality:?} {file}: {served:?} > {record:?}"
@@ -1746,6 +1762,7 @@ mod tests {
                 "P/Show.S01E01.1080p.BluRay.x265.mkv"
             ),
             (single.as_ref(), "Show.S01E01.1080p.REMUX.mkv"),
+            &prefs(),
         ));
         let unchecked_pack = Some(QualitySummary {
             unverified: true,
@@ -1754,19 +1771,23 @@ mod tests {
         assert!(!takes_slot_from(
             (unchecked_pack.as_ref(), "P/Show.S01E01.mkv"),
             (single.as_ref(), "Show.S01E01.mkv"),
+            &prefs(),
         ));
         // A higher rank takes it; at equal rank the score decides (ties go to the newcomer).
         assert!(takes_slot_from(
             (q(2160, 3_000, 1).as_ref(), "P/Show.S01E01.mkv"),
             (single.as_ref(), "Show.S01E01.mkv"),
+            &prefs(),
         ));
         assert!(takes_slot_from(
             (q(1080, 8_000, 1_000_000).as_ref(), "P/Show.S01E01.mkv"),
             (single.as_ref(), "Show.S01E01.mkv"),
+            &prefs(),
         ));
         assert!(!takes_slot_from(
             (q(1080, 8_000, 999_999).as_ref(), "P/Show.S01E01.mkv"),
             (single.as_ref(), "Show.S01E01.mkv"),
+            &prefs(),
         ));
         // The file the pack would serve counts, not its best one.
         assert!(!takes_slot_from(
@@ -1775,6 +1796,7 @@ mod tests {
                 "P/Show.S01E01.480p.DVDRip.XviD.avi"
             ),
             (single.as_ref(), "Show.S01E01.mkv"),
+            &prefs(),
         ));
     }
 
@@ -3075,12 +3097,6 @@ mod tests {
     /// wins over any directory, and the container still comes from the file name alone.
     #[test]
     fn served_rank_reads_an_untagged_axis_from_the_nearest_directory_that_tags_it() {
-        use crate::release::QualityRank;
-        let rank = |resolution, source_tier, checked| QualityRank {
-            resolution,
-            source_tier,
-            checked,
-        };
         let bluray = q(1080, 6_000, 9);
         // A DVD source is the lowest tier (see the DVD test below), so the torrent folder's BluRay
         // never reaches a file in the DVDRip season folder.
@@ -3195,12 +3211,6 @@ mod tests {
     /// record still caps.
     #[test]
     fn an_sd_source_with_no_resolution_tag_serves_as_standard_definition() {
-        use crate::release::QualityRank;
-        let rank = |resolution, source_tier, checked| QualityRank {
-            resolution,
-            source_tier,
-            checked,
-        };
         let bluray = q(1080, 6_000, 9);
         for (name, expected) in [
             ("show.s01e01.hdtv.xvid-lol.avi", rank(576, 1_000, false)),
@@ -3236,12 +3246,6 @@ mod tests {
     /// the record. `HD-DVD` is high definition and no DVD.
     #[test]
     fn a_dvd_source_with_no_resolution_tag_serves_as_standard_definition() {
-        use crate::release::QualityRank;
-        let rank = |resolution, source_tier, checked| QualityRank {
-            resolution,
-            source_tier,
-            checked,
-        };
         let bluray = q(1080, 6_000, 9);
         assert_eq!(
             served_rank(bluray.as_ref(), SCENE_DVDRIP_S05E01),
@@ -3358,10 +3362,11 @@ mod tests {
         assert!(!takes_slot_from(
             (q(1080, 6_000, 2_000_000).as_ref(), s05e01),
             (q(720, 3_000, 1).as_ref(), "Show.S05E01.720p.WEB.mkv"),
+            &prefs(),
         ));
     }
 
-    /// Dedup ranks a copy's coverage of an episode with [`served_rank`] too: the folder-tagged
+    /// Dedup ranks a copy's coverage of an episode at its [`served_quality`] too: the folder-tagged
     /// pack's 480p S05E01, or a scene DVDRip S05E01 that tags no resolution, never makes a 720p
     /// single of S05E01 redundant.
     #[test]

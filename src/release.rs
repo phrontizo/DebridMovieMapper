@@ -433,9 +433,9 @@ fn explicit_web_tag(lower: &str) -> bool {
 /// name that carries nothing else marking it as a release name: no year, SxxEyy or `Season N`
 /// anchor, no resolution, codec or other source tag, no explicit WEB tag (`WEB-DL`, `WEBRip`, a
 /// streaming code). A line with no anchor is all tag part, so a folder titled `Web of Lies` or
-/// `Web Therapy` parses as a WEB source; `selection::served_rank` reads such a folder as tagging no
-/// source, as it does a folder's cam word. `Show.Complete.1080p.WEB` and `Show.WEB.x264-GRP` keep
-/// their WEB tag.
+/// `Web Therapy` parses as a WEB source; `selection::served_quality` reads such a folder as
+/// tagging no source, as it does a folder's cam word. `Show.Complete.1080p.WEB` and
+/// `Show.WEB.x264-GRP` keep their WEB tag.
 pub(crate) fn web_source_is_a_title_word(name: &str) -> bool {
     let lower = name.replace('_', ".").to_ascii_lowercase();
     detect_source(&lower) == Source::Web
@@ -1088,11 +1088,11 @@ pub fn wrong_audio_language(r: &ReleaseInfo, prefs: &QualityPrefs) -> bool {
 /// ([`coarse_score`]: cached, resolution, the language penalty), then a tagged source before an
 /// untagged one (`Source::Other`), then the full score. Within one coarse group a release with no
 /// source tag therefore ranks below every tagged one, whatever its bonuses: it is recorded with
-/// source tier 0, which the upgrade pass treats as unknown quality ([`is_unknown_quality`]) and
-/// replaces with any known release at its resolution, so acquiring it over a tagged release would
-/// only download the title twice. Across coarse groups the order is `score`'s, bar a resolution
-/// gap small enough for the tier and bonuses to overturn (576p against 720p): there the higher
-/// resolution ranks first.
+/// source tier 0, which the upgrade pass treats as unknown quality
+/// ([`crate::points::is_unknown_quality`]) and replaces with any known release at its resolution, so
+/// acquiring it over a tagged release would only download the title twice. Across coarse groups the
+/// order is `score`'s, bar a resolution gap small enough for the tier and bonuses to overturn (576p
+/// against 720p): there the higher resolution ranks first.
 pub fn rank(candidates: Vec<ReleaseInfo>, prefs: &QualityPrefs) -> Vec<ReleaseInfo> {
     let mut scored: Vec<(RankKey, ReleaseInfo)> = candidates
         .into_iter()
@@ -1215,7 +1215,7 @@ pub struct QualitySummary {
     /// `Accept` (an unreadable container — `.avi`, an MP4 whose `moov` couldn't be read — or no
     /// tracks), or it is an account-mirror copy whose file isn't MKV/MP4 (the schema-v8 migration
     /// backfills it for existing records a `selection` entry serves from such a file).
-    /// `is_target_improvement` lets an equal-quality cached release
+    /// `points::improvement` lets an equal-quality cached release
     /// replace such a copy, and the upgrade pass only ever adopts a probe `Pass`, so an unchecked
     /// copy is swapped for a checked one and never the reverse. `false` (the serde default) for a
     /// record persisted before the flag existed.
@@ -1292,9 +1292,10 @@ impl QualitySummary {
     }
 
     /// The baseline for an owned copy with NO recorded quality (`quality: None`): unknown on both
-    /// axes, so [`is_unknown_quality`] holds and it ranks below every known quality (see
-    /// [`quality_rank`]). `cached: true` — an owned copy is in the account — so only a KNOWN-quality
-    /// cached candidate improves on it ([`is_target_improvement`]), never another unknown one.
+    /// axes, so [`crate::points::is_unknown_quality`] holds and it ranks below every known quality
+    /// ([`crate::points::rank`]). `cached: true`, since an owned copy is in the account, so only a
+    /// KNOWN-quality cached candidate improves on it ([`crate::points::improvement`]), never
+    /// another unknown one.
     pub fn unknown() -> Self {
         QualitySummary {
             cached: true,
@@ -1326,7 +1327,7 @@ impl QualitySummary {
     /// Mark this owned release as now present/cached on the provider — used when an UNCACHED torrent
     /// finishes downloading (so its acquire-time snapshot recorded `cached: false`). Flips `cached`
     /// AND adds [`CACHED_BONUS`] to `score` so the stored summary matches what `score()` would yield
-    /// for a cached release. Both are required: `is_target_improvement` short-circuits to "any cached
+    /// for a cached release. Both are required: `points::improvement` short-circuits to "any cached
     /// candidate is an upgrade" while `!current.cached`, and its fallback compares `score` — so a
     /// stale `cached:false` (or a score missing the bonus) would let the upgrade engine replace this
     /// working copy with a LOWER-quality cached release and delete it. Idempotent.
@@ -1336,195 +1337,6 @@ impl QualitySummary {
             self.score = self.score.saturating_add(CACHED_BONUS);
         }
     }
-}
-
-/// Whether `q` is UNKNOWN quality — ranked LOW wherever qualities are compared (dedup
-/// keep-priority, upgrade baselines, consolidation): its resolution or source tier is 0 (that axis
-/// untagged). A known RESOLUTION still stays a floor: an unknown copy is below every known quality
-/// at its resolution, never below a lower-resolution one ([`quality_rank`]), and the upgrade pass
-/// only replaces it with a known release at or above that resolution ([`is_target_improvement`]).
-/// A copy with NO recorded quality is unknown too ([`QualitySummary::unknown`]). The one exception
-/// is a copy whose resolution is ABOVE `ceiling` (`MAX_RESOLUTION`): its resolution is known and
-/// higher than anything acquisition would fetch, so it is never unknown-lowest — replacing it is a
-/// corrective downgrade, gated by `ALLOW_RESOLUTION_DOWNGRADE`, whatever its source tier.
-pub fn is_unknown_quality(q: &QualitySummary, ceiling: u16) -> bool {
-    q.resolution <= ceiling && (q.resolution == 0 || q.source_tier == 0)
-}
-
-/// A copy's quality rank, compared field by field (the derived `Ord`): resolution, then source
-/// tier, then checked before unchecked (`unverified` — tracks that could not be read). An untagged
-/// axis is 0, so UNKNOWN quality ([`is_unknown_quality`]) is the lowest at its resolution — a known
-/// source beats an untagged one — but a KNOWN resolution stays a floor: a 1080p copy with an
-/// untagged source outranks a 720p WEB copy, so dedup never trades a known resolution down. An
-/// untagged resolution (0) is the lowest of all, and no recorded quality is below everything.
-/// Score is deliberately NOT part of it: two copies with the same rank are the same quality. The
-/// ceiling plays no part — a copy above `MAX_RESOLUTION` is never ranked down for it (the
-/// corrective downgrade is the upgrade engine's job, under `ALLOW_RESOLUTION_DOWNGRADE`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct QualityRank {
-    pub resolution: u16,
-    pub source_tier: i64,
-    pub checked: bool,
-}
-
-/// The [`QualityRank`] of an owned copy's recorded quality (`None` = nothing recorded = the lowest).
-pub fn quality_rank(q: Option<&QualitySummary>) -> QualityRank {
-    match q {
-        Some(q) => QualityRank {
-            resolution: q.resolution,
-            source_tier: q.source_tier,
-            checked: !q.unverified,
-        },
-        None => QualityRank {
-            resolution: 0,
-            source_tier: 0,
-            checked: false,
-        },
-    }
-}
-
-/// The direction of a beneficial swap under the current prefs, or `None`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Improvement {
-    None,
-    Upgrade,
-    Downgrade,
-}
-
-/// Whether swapping `current` -> `candidate` moves the owned copy toward the ideal under `prefs`,
-/// and in which direction. Generalises the plain upgrade-only comparison to also fire a CORRECTIVE
-/// DOWNGRADE when `current` is above the ceiling (its `effective_score` is penalised, so a
-/// within-ceiling cached `candidate` now scores higher even at a lower raw resolution).
-///
-/// A `candidate` reaching this function has already passed `score()`'s hard filter, so it is always
-/// within the ceiling; its effective score equals its raw score. An `Upgrade` is a strict score gain
-/// plus a category jump: a higher resolution (any tier — resolution dominates), or a higher source
-/// tier at the same resolution (never a tier drop for a bonus). Convergence: within a fixed ceiling
-/// every accepted swap strictly increases the owned effective score (bounded) => no flip-flop — the
-/// one equal-score case, replacing an `unverified` copy, adopts only a probe-checked release, so the
-/// new copy is verified and that rule cannot fire for it again.
-///
-/// UNKNOWN quality ([`is_unknown_quality`]) is the lowest: within the ceiling an unknown current is
-/// improved by any known cached candidate at or above its resolution when that is tagged (scores
-/// ignored — a known resolution stays a floor, so a 1080p copy with an untagged source is never
-/// traded for 720p), and a known current is never improved by an unknown candidate within the
-/// ceiling. Replacing an unknown copy records a known one, so that rule fires at most once per slot
-/// (converges). The one exception: an over-ceiling current is corrected by any within-ceiling
-/// candidate with a tagged resolution, its source untagged included (a corrective `Downgrade`).
-/// `upgrade::rank_changes` orders a tagged source first at each resolution (`rank_key`), so such a
-/// release is adopted only when no tagged one at its resolution qualifies; the next pass may then
-/// upgrade it once.
-pub fn is_target_improvement(
-    current: &QualitySummary,
-    candidate: &QualitySummary,
-    prefs: &QualityPrefs,
-) -> Improvement {
-    if !candidate.cached {
-        return Improvement::None;
-    }
-    if !current.cached {
-        return Improvement::Upgrade;
-    }
-    // Unknown quality ranks below every known quality ([`is_unknown_quality`]). For a WITHIN-ceiling
-    // current that decides the comparison outright, scores ignored: an unknown current is improved by
-    // ANY known-quality cached within-ceiling candidate (the upgrade pass adopts it only on a probe
-    // `Pass`) that keeps its resolution when that is tagged — a known resolution stays a floor, so
-    // this ungated path never trades resolution down — and never by an unknown one; a known current
-    // is never "improved" by an unknown candidate. The swap records the adopted release's known
-    // quality, so the next visit compares two known copies under the rules below — it converges. An
-    // over-ceiling current is never unknown (its known resolution is above the ceiling) and falls
-    // through to the corrective-downgrade rules.
-    let ceiling = prefs.max_resolution.height();
-    if current.resolution <= ceiling {
-        let candidate_known =
-            !is_unknown_quality(candidate, ceiling) && candidate.resolution <= ceiling;
-        if is_unknown_quality(current, ceiling) {
-            let keeps_resolution =
-                current.resolution == 0 || candidate.resolution >= current.resolution;
-            return if candidate_known && keeps_resolution {
-                Improvement::Upgrade
-            } else {
-                Improvement::None
-            };
-        }
-        if !candidate_known {
-            return Improvement::None;
-        }
-    }
-    let cur = effective_score(current, prefs);
-    let cand = effective_score(candidate, prefs);
-    // An owned copy whose tracks could never be checked (`unverified`) is replaced by ANY cached
-    // candidate at the same-or-better effective score and same-or-higher resolution — no category
-    // jump needed. The upgrade pass only adopts a candidate whose probe PASSES, so this trades an
-    // unchecked copy for a checked one at no quality cost; the replacement is recorded verified, so
-    // the rule can't fire again for it (converges). `resolution >=` keeps it from ever trading
-    // resolution (and, since an over-ceiling `current` can't be matched by a within-ceiling
-    // candidate, leaves the corrective-downgrade direction below untouched).
-    if current.unverified && cand >= cur && candidate.resolution >= current.resolution {
-        return Improvement::Upgrade;
-    }
-    if cand <= cur {
-        return Improvement::None;
-    }
-    // At the SAME resolution, require a HIGHER source tier: a marginal same-tier bitrate/HEVC/HDR/
-    // seeder wobble never triggers a swap, and neither does a LOWER tier that out-scores the owned
-    // copy on those additive bonuses (e.g. WEB x265 over BluRay x264: HEVC's +5k beats the 3k tier
-    // gap). Trading the tier for a bonus would also disagree with full-season consolidation, which
-    // judges "no regression" on tier + resolution alone: a show's singles swapped down a tier could
-    // be folded back into the lower-tier pack phase (a2) had split them from, and split again, every
-    // visit. With this rule every upgrade of a verified copy (the unverified rule above aside — and
-    // the upgrade pass only adopts verified copies) raises the resolution, or the tier at the same
-    // resolution: a move no show pass reverses.
-    if candidate.resolution == current.resolution && candidate.source_tier <= current.source_tier {
-        return Improvement::None;
-    }
-    if candidate.resolution < current.resolution {
-        // A lower-resolution candidate is only ever a CORRECTIVE downgrade — and only when `current`
-        // actually sits ABOVE the ceiling. Within the ceiling we never trade resolution for a
-        // higher tier/bonus (a within-ceiling copy can be out-scored at a lower resolution when it
-        // carries e.g. a wrong-audio penalty; that must NOT prune the higher-res copy). Guarding on
-        // the ceiling keeps `rank_changes`'s direction-homogeneous assumption true: an over-ceiling
-        // `current` yields only `Downgrade`s, a within-ceiling `current` only `Upgrade`s.
-        //
-        // Additionally require the candidate to carry a KNOWN resolution (`> 0`). `score()` lets an
-        // untagged release (`resolution == None` -> `0`) through its ceiling filter, so an untagged
-        // candidate is NOT proven within the ceiling — and a corrective downgrade DELETES the known
-        // over-ceiling copy. Adopting an unverifiable-resolution release could leave us still over the
-        // ceiling and record a within-ceiling `resolution: 0` lie. Skip it (`None`): the sole
-        // over-ceiling copy is then kept, matching "no conforming replacement -> keep". A `None` here
-        // is filtered by `rank_changes`, so direction-homogeneity is preserved (the remaining
-        // `Downgrade`s all carry a tagged, provably-within-ceiling resolution).
-        if current.resolution > prefs.max_resolution.height() && candidate.resolution > 0 {
-            Improvement::Downgrade
-        } else {
-            Improvement::None
-        }
-    } else {
-        Improvement::Upgrade
-    }
-}
-
-/// Ceiling-aware score for an OWNED copy. Within the ceiling it is `q.score` unchanged; ABOVE the
-/// ceiling it is heavily penalised so a within-ceiling cached release always outscores it (enabling
-/// a corrective downgrade), and a more-over-ceiling copy scores below a less-over-ceiling one (so the
-/// worst offender is corrected first). Both properties hold UNCONDITIONALLY, regardless of source
-/// tier or bonuses. Used ONLY by the upgrade comparison — `score()`'s hard above-ceiling filter
-/// (acquisition) is deliberately untouched.
-pub fn effective_score(q: &QualitySummary, prefs: &QualityPrefs) -> i64 {
-    let ceiling = prefs.max_resolution.height();
-    if q.resolution <= ceiling {
-        return q.score;
-    }
-    // Penalise by the amount over the ceiling at a per-unit rate that dominates the entire
-    // non-resolution score range (source tier <= 8k, additive bonuses <= ~15k, the up-to-50k
-    // language penalty). This makes both properties hold UNCONDITIONALLY, regardless of tier/bonus:
-    //   * every over-ceiling copy sits far below any within-ceiling cached release, and
-    //   * a more-over-ceiling copy always scores below a less-over-ceiling one (worst offender first).
-    // Saturating arithmetic mirrors `mark_cached` and avoids underflow on an i64::MIN sentinel score.
-    const OVER_CEILING_PENALTY_PER_UNIT: i64 = 100_000;
-    let over = (q.resolution as i64) - ceiling as i64;
-    q.score
-        .saturating_sub(over.saturating_mul(OVER_CEILING_PENALTY_PER_UNIT))
 }
 
 #[cfg(test)]
@@ -2582,7 +2394,7 @@ mod tests {
         );
 
         // (b) An EXCLUDED release (above the P1080 ceiling) → `score` is None → `of` records the
-        // i64::MIN sentinel, which `is_target_improvement`'s strict `>` comparison relies on.
+        // i64::MIN sentinel, which `points::improvement`'s strict `>` comparison relies on.
         let excluded = QualitySummary::of(
             &parse(&raw(
                 "Torrentio\n2160p",
@@ -2647,7 +2459,7 @@ mod tests {
     fn bare_web_source_tag_is_web_not_other() {
         // The canonical scene `WEB` tag (no `-DL`/`Rip`) must classify as Source::Web, not Other —
         // otherwise it scores BELOW HDTV at the same resolution and blocks a legitimate HDTV→WEB
-        // upgrade (`is_target_improvement` needs the candidate's tier > the owned tier).
+        // upgrade (`points::improvement` needs the candidate's tier > the owned tier).
         for name in [
             "Show.S01E01.1080p.WEB.H264-GROUP",
             "Show S01E01 1080p WEB x264",
@@ -2721,7 +2533,8 @@ mod tests {
 
     #[test]
     fn meaningful_upgrade_requires_cached_category_jump() {
-        use super::{is_target_improvement, Improvement, QualitySummary};
+        use super::QualitySummary;
+        use crate::points::{improvement, Improvement};
         let owned_web_1080_cached = QualitySummary {
             cached: true,
             source_tier: 3_000,
@@ -2740,7 +2553,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            is_target_improvement(&owned_web_1080_cached, &cand_uncached, &prefs()),
+            improvement(&owned_web_1080_cached, &cand_uncached, &prefs()),
             Improvement::None
         );
         // cached, higher tier → upgrade
@@ -2753,7 +2566,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            is_target_improvement(&owned_web_1080_cached, &cand_remux, &prefs()),
+            improvement(&owned_web_1080_cached, &cand_remux, &prefs()),
             Improvement::Upgrade
         );
         // cached, same tier + same resolution → NOT an upgrade (marginal)
@@ -2766,7 +2579,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            is_target_improvement(&owned_web_1080_cached, &cand_same, &prefs()),
+            improvement(&owned_web_1080_cached, &cand_same, &prefs()),
             Improvement::None
         );
         // cached, higher resolution (within the P1080 ceiling — a fresh 720p owned copy) → upgrade
@@ -2787,7 +2600,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            is_target_improvement(&owned_720, &cand_1080, &prefs()),
+            improvement(&owned_720, &cand_1080, &prefs()),
             Improvement::Upgrade
         );
         // owned uncached → any cached candidate upgrades it
@@ -2800,14 +2613,15 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            is_target_improvement(&owned_uncached, &cand_same, &prefs()),
+            improvement(&owned_uncached, &cand_same, &prefs()),
             Improvement::Upgrade
         );
     }
 
     #[test]
     fn meaningful_upgrade_follows_score_no_flip_flop_no_cross_axis_strand() {
-        use super::{is_target_improvement, Improvement, QualitySummary};
+        use super::QualitySummary;
+        use crate::points::{improvement, Improvement};
         // A P2160 ceiling keeps every candidate here (up to 2160p) within-ceiling, so
         // `effective_score` reduces to the plain `score` — matching the ceiling-unaware upgrade
         // comparison this test was originally written against.
@@ -2853,7 +2667,7 @@ mod tests {
         // so the engine prefers it — must be an upgrade (a no-regression-on-both-axes rule would
         // wrongly strand the library on the 720p BluRay).
         assert_eq!(
-            is_target_improvement(&bluray_720, &web_1080, &prefs),
+            improvement(&bluray_720, &web_1080, &prefs),
             Improvement::Upgrade,
             "higher-scored cross-axis (720p BluRay → 1080p WEB) must upgrade"
         );
@@ -2861,12 +2675,12 @@ mod tests {
         // No flip-flop on the 2160p WEB ↔ 1080p REMUX pair: only the score-increasing direction
         // qualifies, so it converges to 2160p WEB and never oscillates.
         assert_eq!(
-            is_target_improvement(&remux_1080, &web_2160, &prefs),
+            improvement(&remux_1080, &web_2160, &prefs),
             Improvement::Upgrade,
             "1080p REMUX → 2160p WEB is the higher-scored direction → upgrade (converge)"
         );
         assert_eq!(
-            is_target_improvement(&web_2160, &remux_1080, &prefs),
+            improvement(&web_2160, &remux_1080, &prefs),
             Improvement::None,
             "2160p WEB → 1080p REMUX is a score downgrade → NOT an upgrade (no flip-flop)"
         );
@@ -2881,7 +2695,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            is_target_improvement(&web_1080, &web_1080_marginal, &prefs),
+            improvement(&web_1080, &web_1080_marginal, &prefs),
             Improvement::None,
             "marginal same-tier-same-resolution score wobble is not an upgrade"
         );
@@ -2889,7 +2703,8 @@ mod tests {
 
     #[test]
     fn same_resolution_lower_tier_is_never_an_upgrade_even_when_it_scores_higher() {
-        use super::{is_target_improvement, Improvement, QualitySummary};
+        use super::QualitySummary;
+        use crate::points::{improvement, Improvement};
         // At the same resolution only a HIGHER source tier is a category jump. A lower-tier release
         // can out-score the owned copy on the additive bonuses (HEVC's +5k beats BluRay's +3k tier
         // gap over WEB), but swapping to it would trade the source tier for a bonus: full-season
@@ -2908,7 +2723,7 @@ mod tests {
             "fixture: the WEB x265 out-scores the BluRay x264 at a lower tier ({web_x265:?} vs {bluray_x264:?})"
         );
         assert_eq!(
-            is_target_improvement(&bluray_x264, &web_x265, &prefs()),
+            improvement(&bluray_x264, &web_x265, &prefs()),
             Improvement::None,
             "a same-resolution tier drop is not an upgrade, whatever the score"
         );
@@ -2916,7 +2731,7 @@ mod tests {
         let web_x264 = q("Show.S01.1080p.WEB-DL.x264-GRP\n👤 20 💾 12 GB");
         assert!(bluray_x264.score > web_x264.score, "fixture");
         assert_eq!(
-            is_target_improvement(&web_x264, &bluray_x264, &prefs()),
+            improvement(&web_x264, &bluray_x264, &prefs()),
             Improvement::Upgrade,
             "WEB -> BluRay at the same resolution is a category jump"
         );
@@ -3452,7 +3267,8 @@ mod tests {
     }
 
     #[test]
-    fn is_target_improvement_requires_strictly_greater_score_at_equal_score() {
+    fn improvement_requires_strictly_greater_score_at_equal_score() {
+        use crate::points::{improvement, Improvement};
         // The flip-flop-prevention guarantee rests on the score comparison being STRICT (`>`). Two
         // cached releases with an EQUAL score but a genuine tier/resolution category jump must NOT be
         // upgrades of each other — if this regressed to `>=`, the upgrade engine would swap+prune
@@ -3480,7 +3296,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            is_target_improvement(&cur_tier, &cand_higher_tier, &prefs),
+            improvement(&cur_tier, &cand_higher_tier, &prefs),
             Improvement::None,
             "equal score + tier jump must NOT be an upgrade (strict > guards against flip-flop)"
         );
@@ -3501,7 +3317,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            is_target_improvement(&cur_res, &cand_higher_res, &prefs),
+            improvement(&cur_res, &cand_higher_res, &prefs),
             Improvement::None,
             "equal score + resolution jump must NOT be an upgrade"
         );
@@ -3548,6 +3364,7 @@ mod tests {
 
     #[test]
     fn upgrade_does_not_downgrade_resolution_after_uncached_copy_is_marked_cached() {
+        use crate::points::{improvement, Improvement};
         // Regression for the stale-`cached` bug: a movie acquired while UNCACHED (1080p WEB) records
         // `cached:false`; once it downloads, `record_verified` calls `mark_cached`. After that, a
         // LOWER-resolution but higher-tier CACHED candidate (720p BluRay) must NOT be a "meaningful
@@ -3577,7 +3394,7 @@ mod tests {
         );
         assert!(candidate.cached && current.cached);
         assert_eq!(
-            is_target_improvement(&current, &candidate, &prefs()),
+            improvement(&current, &candidate, &prefs()),
             Improvement::None,
             "a lower-resolution cached release must not upgrade a now-cached higher-resolution owned copy"
         );
@@ -3585,8 +3402,9 @@ mod tests {
 
     #[cfg(test)]
     mod target_improvement_tests {
-        use super::{is_target_improvement, Improvement, QualitySummary};
+        use super::QualitySummary;
         use crate::config::{AudioReq, MaxResolution, QualityPrefs, SubReq};
+        use crate::points::{improvement, Improvement};
 
         fn prefs(ceiling: MaxResolution) -> QualityPrefs {
             QualityPrefs {
@@ -3621,14 +3439,14 @@ mod tests {
             let mut untagged = cached(1080, 6_000);
             untagged.resolution = 0; // scraper failed to tag the resolution
             assert_eq!(
-                is_target_improvement(&cur, &untagged, &prefs(MaxResolution::P1080)),
+                improvement(&cur, &untagged, &prefs(MaxResolution::P1080)),
                 Improvement::None,
                 "an untagged-resolution candidate must not trigger a corrective downgrade"
             );
             // A tagged within-ceiling candidate still downgrades (guard is scoped to untagged only).
             let tagged = cached(1080, 6_000);
             assert_eq!(
-                is_target_improvement(&cur, &tagged, &prefs(MaxResolution::P1080)),
+                improvement(&cur, &tagged, &prefs(MaxResolution::P1080)),
                 Improvement::Downgrade
             );
         }
@@ -3665,7 +3483,7 @@ mod tests {
                 "test setup: candidate must out-score current"
             );
             assert_eq!(
-                is_target_improvement(&cur, &cand, &prefs(MaxResolution::P1080)),
+                improvement(&cur, &cand, &prefs(MaxResolution::P1080)),
                 Improvement::None,
                 "within-ceiling current must not be downgraded to a lower resolution"
             );
@@ -3677,7 +3495,7 @@ mod tests {
             cur.cached = false;
             let cand = cached(720, 1_000);
             assert_eq!(
-                is_target_improvement(&cur, &cand, &prefs(MaxResolution::P1080)),
+                improvement(&cur, &cand, &prefs(MaxResolution::P1080)),
                 Improvement::Upgrade
             );
         }
@@ -3693,21 +3511,21 @@ mod tests {
             let cand = cached(1080, 3_000);
             assert_eq!(cand.score, cur.score, "test setup: equal score");
             assert_eq!(
-                is_target_improvement(&cur, &cand, &prefs(MaxResolution::P1080)),
+                improvement(&cur, &cand, &prefs(MaxResolution::P1080)),
                 Improvement::Upgrade
             );
             // A higher-scoring same-category candidate qualifies too (`>=`, not only `==`).
             let mut better = cached(1080, 3_000);
             better.score += 500;
             assert_eq!(
-                is_target_improvement(&cur, &better, &prefs(MaxResolution::P1080)),
+                improvement(&cur, &better, &prefs(MaxResolution::P1080)),
                 Improvement::Upgrade
             );
             // A LOWER-scoring same-resolution candidate does not: the swap must never cost quality.
             let mut worse = cached(1080, 3_000);
             worse.score -= 1;
             assert_eq!(
-                is_target_improvement(&cur, &worse, &prefs(MaxResolution::P1080)),
+                improvement(&cur, &worse, &prefs(MaxResolution::P1080)),
                 Improvement::None
             );
         }
@@ -3720,13 +3538,13 @@ mod tests {
             assert!(!cur.unverified);
             let cand = cached(1080, 3_000);
             assert_eq!(
-                is_target_improvement(&cur, &cand, &prefs(MaxResolution::P1080)),
+                improvement(&cur, &cand, &prefs(MaxResolution::P1080)),
                 Improvement::None
             );
             let mut wobble = cached(1080, 3_000);
             wobble.score += 500;
             assert_eq!(
-                is_target_improvement(&cur, &wobble, &prefs(MaxResolution::P1080)),
+                improvement(&cur, &wobble, &prefs(MaxResolution::P1080)),
                 Improvement::None
             );
         }
@@ -3740,7 +3558,7 @@ mod tests {
             let mut cand = cached(720, 8_000);
             cand.score = cur.score + 10_000;
             assert_eq!(
-                is_target_improvement(&cur, &cand, &prefs(MaxResolution::P1080)),
+                improvement(&cur, &cand, &prefs(MaxResolution::P1080)),
                 Improvement::None,
                 "a lower-resolution candidate must not replace a within-ceiling unverified copy"
             );
@@ -3748,7 +3566,7 @@ mod tests {
             let mut over = cached(2160, 8_000);
             over.unverified = true;
             assert_eq!(
-                is_target_improvement(&over, &cached(1080, 6_000), &prefs(MaxResolution::P1080)),
+                improvement(&over, &cached(1080, 6_000), &prefs(MaxResolution::P1080)),
                 Improvement::Downgrade
             );
         }
@@ -3768,8 +3586,9 @@ mod tests {
 
     #[cfg(test)]
     mod effective_score_tests {
-        use super::{effective_score, QualitySummary};
+        use super::QualitySummary;
         use crate::config::{AudioReq, MaxResolution, QualityPrefs, SubReq};
+        use crate::points::effective_score;
 
         fn prefs(ceiling: MaxResolution) -> QualityPrefs {
             QualityPrefs {
@@ -3848,11 +3667,13 @@ mod tests {
     /// rules and `ALLOW_RESOLUTION_DOWNGRADE`).
     #[cfg(test)]
     mod unknown_quality_tests {
-        use super::{
-            is_target_improvement, is_unknown_quality, parse, quality_rank, Improvement,
-            QualitySummary, RawCandidate,
-        };
+        use super::{parse, QualitySummary, RawCandidate};
         use crate::config::{AudioReq, MaxResolution, QualityPrefs, SubReq};
+        use crate::points::{improvement, is_unknown_quality, Improvement};
+
+        fn quality_rank(q: Option<&QualitySummary>) -> crate::points::Rank {
+            crate::points::rank(q, &prefs(MaxResolution::P1080))
+        }
 
         fn prefs(ceiling: MaxResolution) -> QualityPrefs {
             QualityPrefs {
@@ -3962,19 +3783,19 @@ mod tests {
                 q(0, 0, 1),
             ] {
                 assert_eq!(
-                    is_target_improvement(&current, &known, &p),
+                    improvement(&current, &known, &p),
                     Improvement::Upgrade,
                     "{current:?} is unknown → any known cached within-ceiling candidate improves it"
                 );
                 assert_eq!(
-                    is_target_improvement(&current, &q(1080, 0, 9_999_999), &p),
+                    improvement(&current, &q(1080, 0, 9_999_999), &p),
                     Improvement::None,
                     "an UNKNOWN candidate never improves an unknown current (no unknown→unknown churn)"
                 );
                 let mut uncached = known.clone();
                 uncached.cached = false;
                 assert_eq!(
-                    is_target_improvement(&current, &uncached, &p),
+                    improvement(&current, &uncached, &p),
                     Improvement::None,
                     "an uncached candidate is never an improvement"
                 );
@@ -3990,22 +3811,22 @@ mod tests {
             let p = prefs(MaxResolution::P1080);
             let untagged_source_1080 = q(1080, 0, 9_000_000);
             assert_eq!(
-                is_target_improvement(&untagged_source_1080, &q(720, 6_000, 1_000_100), &p),
+                improvement(&untagged_source_1080, &q(720, 6_000, 1_000_100), &p),
                 Improvement::None,
                 "a known 720p BluRay never replaces a 1080p copy with an untagged source"
             );
             assert_eq!(
-                is_target_improvement(&untagged_source_1080, &q(1080, 1_000, 1), &p),
+                improvement(&untagged_source_1080, &q(1080, 1_000, 1), &p),
                 Improvement::Upgrade,
                 "a known 1080p release does, whatever its score"
             );
             assert_eq!(
-                is_target_improvement(&q(720, 0, 9_000_000), &q(1080, 3_000, 1), &p),
+                improvement(&q(720, 0, 9_000_000), &q(1080, 3_000, 1), &p),
                 Improvement::Upgrade,
                 "and so does a higher resolution"
             );
             assert_eq!(
-                is_target_improvement(&q(0, 8_000, 9_000_000), &q(720, 3_000, 1), &p),
+                improvement(&q(0, 8_000, 9_000_000), &q(720, 3_000, 1), &p),
                 Improvement::Upgrade,
                 "an untagged resolution sets no floor"
             );
@@ -4018,7 +3839,7 @@ mod tests {
             // Higher resolution AND higher score, but its source tier is untagged → unknown → lower.
             let cand = q(1080, 0, 1_110_000);
             assert_eq!(
-                is_target_improvement(&current, &cand, &p),
+                improvement(&current, &cand, &p),
                 Improvement::None,
                 "unknown quality ranks below every known quality"
             );
@@ -4029,7 +3850,7 @@ mod tests {
             let p = prefs(MaxResolution::P1080);
             let over = q(2160, 0, 1_216_000);
             assert_eq!(
-                is_target_improvement(&over, &q(1080, 6_000, 1_114_000), &p),
+                improvement(&over, &q(1080, 6_000, 1_114_000), &p),
                 Improvement::Downgrade,
                 "an over-ceiling copy is replaced only as a gated corrective downgrade, never as unknown"
             );
@@ -4040,7 +3861,7 @@ mod tests {
             let p = prefs(MaxResolution::P1080);
             let adopted = q(1080, 3_000, 1_113_000);
             assert_eq!(
-                is_target_improvement(&QualitySummary::unknown(), &adopted, &p),
+                improvement(&QualitySummary::unknown(), &adopted, &p),
                 Improvement::Upgrade
             );
             // Once adopted the copy is known: the same release, an equal one, or any unknown one is
@@ -4050,10 +3871,7 @@ mod tests {
                 q(1080, 3_000, 1_113_500),
                 q(0, 8_000, 9_999_999),
             ] {
-                assert_eq!(
-                    is_target_improvement(&adopted, &again, &p),
-                    Improvement::None
-                );
+                assert_eq!(improvement(&adopted, &again, &p), Improvement::None);
             }
         }
 
