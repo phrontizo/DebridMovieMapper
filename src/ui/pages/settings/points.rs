@@ -408,19 +408,12 @@ impl Library {
             &self.kept,
             &self.selection,
             &serving,
-            (prefs, rules),
+            prefs,
             &self.corrections,
             decided,
         );
         let mut redundant: HashSet<String> = planned.remove.into_iter().collect();
-        let needed = needed_torrents(
-            records,
-            &self.kept,
-            &redundant,
-            &serving,
-            (prefs, rules),
-            decided,
-        );
+        let needed = needed_torrents(records, &self.kept, &redundant, &serving, prefs, decided);
         redundant.retain(|hash| !needed.contains(hash));
         Planned {
             slots,

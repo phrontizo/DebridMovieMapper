@@ -597,13 +597,6 @@ impl Weight {
         self.rank >= other.rank && self.may_displace(other)
     }
 
-    /// Whether a slot may leave the copy `cur` for this one though this one ranks lower, where `cur`
-    /// is above the highest resolution and is to be replaced, and this one is within it. This one
-    /// must be of no ruled-out kind, and the rest is as for any move ([`Self::may_displace`]).
-    pub fn may_correct(&self, cur: &Weight) -> bool {
-        self.rank.allowed && self.may_displace(cur)
-    }
-
     /// Whether both copies were read, and this one is checked or `other` is not. An unchecked copy
     /// displaces a checked one only when its resolution has more points (rule 20), since the
     /// upgrade engine takes a checked release of equal points in place of an unchecked copy and no

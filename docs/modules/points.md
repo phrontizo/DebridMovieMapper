@@ -99,9 +99,6 @@ A `Weight` holds what the question needs of a copy: its rank, the points of its 
 `Weight::makes_redundant` answers whether one copy may cost another its place, for dedup, for the prune after a swap and for the test before a release is staged.
 It asks for a rank that is as high, and lets an unchecked copy cost a checked one only where a slot would leave the checked one for it.
 Dedup and the slot therefore never disagree about the better copy (ruling 37 of the points plan, `a_copy_makes_another_redundant_only_where_a_slot_would_leave_it`).
-Neither question looks at the highest resolution.
-While copies above it are to be replaced, the callers ask about it first (`selection::RepointRules::replaces`, `selection.md`, `tasks.md`).
-`Weight::may_correct` then says whether a slot may leave such a copy for one within the limit that ranks lower: when both files were read, and the lower one is of no ruled-out kind and checked, or neither is checked.
 
 ### Replacing a copy
 

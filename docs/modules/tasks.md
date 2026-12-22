@@ -68,12 +68,8 @@ The prune after a swap and the test before a release is staged ask the same.
 An AVI may cost a checked copy and an unchecked MKV the AVI, so the plan can hold both; the last check before the deletes, against the copies left, then keeps the checked copy of a kept title and logs a warning (`a_checked_copy_stays_when_the_copy_that_would_cost_it_goes_too`).
 The files are compared one by one, so a pack with one file in the wrong language stays while it alone holds another kept episode (`a_pack_with_one_wrong_file_stays_while_it_alone_holds_another_episode`).
 The test is inert under `AUDIO_LANGUAGE=original` for a title with no recorded language.
-A copy above `MAX_RESOLUTION` is never ranked down for it, since a corrective downgrade is the upgrade engine's job under `ALLOW_RESOLUTION_DOWNGRADE`.
-While that switch is on, such a copy makes no copy within the limit redundant (`selection::RepointRules::replaces`, ruling 78 of the points plan).
-The engine will replace it with one within the limit, so deleting the one already there would cost a fetch, or the last conforming copy when no release is on offer (`a_copy_above_the_limit_costs_none_within_it_while_it_is_to_be_replaced`).
-The repoint moves the slot onto the copy within the limit, and both copies stay until the engine finds a release better than that one, which replaces both.
-A copy with the wrong sound is the exception, because a slot may leave it for the copy above the limit (`selection.md`, `the_wrong_sound_gives_way_to_a_copy_above_the_limit_when_no_other_can_serve`).
-`plan_dedup`, `needed_torrents` and `irreplaceable_torrents` take the switch and the limit as the `RepointRules` the repoint takes.
+Dedup never consults `MAX_RESOLUTION`: a copy above it is never ranked down for it, since a corrective downgrade is the upgrade engine's job under `ALLOW_RESOLUTION_DOWNGRADE`.
+Known limit: with `ALLOW_RESOLUTION_DOWNGRADE` on, dedup ranks a copy above `MAX_RESOLUTION` by its points, so it can delete a copy within the limit, and the upgrade pass then replaces the copy above when a release within the limit is on offer.
 With the starting points it never deletes the copy of a higher resolution, and it does where an admin gives the lower one more points.
 A copy of a ruled-out kind costs no allowed copy, whatever its points, and goes once an allowed copy that was read is there (`dedup_keeps_a_ruled_out_copy_only_until_an_allowed_one_was_read`).
 A torrent is a candidate when it holds a duplicate, a copy that another torrent taking part serves at least as well, and is not protected (`keeping::protected`, rule 31 and ruling 23 of the plan, and a torrent holding a file TMDB has no episode for while it places no episode of that file's show).

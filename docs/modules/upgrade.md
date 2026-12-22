@@ -421,8 +421,7 @@ Each site asks `UpgradePass::may_add` right after `may_stage`, and once the 60 a
 **Nothing is staged that dedup would remove again** (ruling 29).
 Dedup ranks copies by what their files show, at `selection::served_quality`, and knows nothing of why the upgrade preferred the new one.
 So where rule 40 keeps the torrent a swap replaces and dedup ranks its copy at least as high as the new one's, dedup deletes the new copy once its fresh window is over, and the next pass stages the same release again.
-Two adoptions can do this: the replacement of a stopgap whose torrent stays, and a consolidation pack that ranks no higher than singles that all stay.
-A corrective downgrade under `ALLOW_RESOLUTION_DOWNGRADE` whose copy above the ceiling sits in a torrent that stays is held back in the same way, though dedup would spare the new copy.
+Two adoptions can do this: a corrective downgrade under `ALLOW_RESOLUTION_DOWNGRADE` whose copy above the ceiling sits in a torrent that stays, and a consolidation pack that ranks no higher than singles that all stay.
 Any other adoption is an `Upgrade`, which always ranks above the copy it replaces.
 Before the film pass, phase (1) and consolidation stage a candidate, they ask `kept_after_swap` which of the torrents the swap would replace rule 40 keeps (`prunable_after_swap` over the pass's listing, `UpgradePass::listing`), and what dedup weighs in them of each film or episode the swap replaces, read from their records then.
 A candidate is not staged when each of those films or episodes has a copy in a kept torrent that makes the candidate's redundant, as dedup asks it (`KeptAfterSwap::worth_staging`, `points::Weight::makes_redundant`), and that is logged at debug.
@@ -437,8 +436,6 @@ A visit knows the languages of a release only once it is staged, so `apply_upgra
 `undone_by_dedup` runs dedup's own planner on the library as the swap would leave it, with the new copy's files placed as the scan will place them (`LibraryNow`).
 When dedup would delete the new copy for one that stays, the release is rolled back and the next one is tried (`a_release_dedup_would_remove_again_is_dropped_before_the_swap_and_remembered`, `the_release_after_a_dropped_one_is_tried`).
 So a copy above the cap that states its language waits for a release that states one too, with downgrades on and as a stopgap.
-The planner is asked as if downgrades were off, and so is the question before staging.
-With them on, dedup spares the new copy beside one above the ceiling (`tasks.md`), but while that better copy has to stay, a lesser one is not worth its add, and the next release may be one that can replace it.
 The engine remembers the dropped release for its title for a week, or until DMM restarts or the points change (`AcquisitionEngine::upgrade_was_undone`), and does not blacklist it, since a title with no copy may take it.
 After the week it is tried again, since the copy it lost to may have gone (ruling 78 of the points plan, `a_release_dropped_for_dedup_is_tried_again_after_a_week`).
 A release that ranks higher than each copy that stays is adopted beside them, and the next visit adds nothing (`a_better_release_with_no_stated_language_is_adopted_beside_the_old_copy`).

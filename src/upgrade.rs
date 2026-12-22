@@ -3101,7 +3101,6 @@ impl LibraryNow {
         let decided = &self.decided;
         let corrections = &self.corrections;
         let prefs = &config.acquisition.prefs;
-        let rules = crate::selection::RepointRules::of(config);
         // Where none of a torrent's file lists can be read (the read fails, or its row does not
         // decode), what an unread torrent holds is unknown, and the carve-out below keeps it.
         if let Err(unread) = &self.infos {
@@ -3121,7 +3120,7 @@ impl LibraryNow {
             &kept,
             &without,
             &serving,
-            (prefs, rules),
+            prefs,
             decided.decided(),
         );
         // At a swap, the torrents with a copy of the swapped title whose place no copy left may
@@ -3157,7 +3156,7 @@ impl LibraryNow {
                         present: &present,
                         files: &files,
                         prefs,
-                        rules,
+                        rules: crate::selection::RepointRules::of(config),
                         decided: decided.decided(),
                     },
                 )
@@ -3243,20 +3242,12 @@ fn undone_by_dedup(
     }
     let mut serving = library.serving(listing);
     serving.retain(|hash, _| !pruned.iter().any(|p| p.hash.eq_ignore_ascii_case(hash)));
-    // Dedup spares a copy within the limit that a better one above it would cost (ruling 78 of the
-    // points plan). Beside a copy above it that stays, though, a lesser release is not worth its
-    // add, so the release is judged as if downgrades were off, as `KeptAfterSwap::worth_staging`
-    // judges it before it is staged.
-    let rules = crate::selection::RepointRules {
-        allow_resolution_downgrade: false,
-        ..crate::selection::RepointRules::of(config)
-    };
     let plan = crate::tasks::plan_dedup(
         &library.records,
         &library.kept(config),
         &library.selection,
         &serving,
-        (&config.acquisition.prefs, rules),
+        &config.acquisition.prefs,
         &library.corrections,
         library.decided.decided(),
     );
@@ -18818,10 +18809,11 @@ mod tests {
                 ..q720_web()
             };
             let copies = vec![single("hsingle", E1, sd, english()), (hold, record, reads)];
-            // The search for either episode finds the pack.
+            // The search for either episode finds the pack. It alone holds episode 3, so dedup keeps
+            // it beside the 2160p file of the last case, which has more points than its own.
             let offers = [E1, E2].map(|ep| Offer {
                 wanted: episode_wanted(ep),
-                ..pack_offer("hpack", "1080p.WEB-DL", &in_english_pack(&[E1, E2]))
+                ..pack_offer("hpack", "1080p.WEB-DL", &in_english_pack(&season(3)))
             });
             let shelf = Shelf::with_slots(copies, offers.into()).await;
             shelf
@@ -18874,78 +18866,6 @@ mod tests {
             assert_eq!(shelf.added(), ["hnew"], "{case}");
             assert_eq!(shelf.serves(slot_of(E1)).await, "hnew", "{case}");
             the_next_day_changes_nothing(&shelf, &[E1, E2], &case).await;
-        }
-    }
-
-    /// Finding JB3 of the final review (ruling 78 of the points plan): with "Replace copies above the
-    /// highest resolution" on, a film's 2160p copy does not cost its 1080p copy its place, wherever
-    /// the slot is. The film then plays from the 1080p copy, and the next better release replaces
-    /// both. With it off, dedup keeps the copy with more points as before.
-    #[tokio::test]
-    async fn a_copy_above_the_limit_costs_none_within_it_while_it_is_to_be_replaced() {
-        let within = film_copy_at("hwithin", SET_FILM, q1080_web(), english());
-        let above = film_copy_at("habove", SET_FILM, q2160_remux(), english());
-        for copies in [
-            [within.clone(), above.clone()],
-            [above.clone(), within.clone()],
-        ] {
-            let first = copies[0].0.clone();
-            for better in [false, true] {
-                let new = offer(FILM_WANTED, "hnew", "1080p.BluRay", english());
-                let offers = Vec::from_iter(better.then_some(new));
-                let shelf = Shelf::with_slots(by_name(&copies), offers).await;
-                shelf
-                    .change_config(|c| c.allow_resolution_downgrade = true)
-                    .await;
-                shelf.scan().await;
-                for day in 1..=3 {
-                    let case = format!("the slot on {first}, a better one: {better}, day {day}");
-                    shelf.day().await;
-                    let left = match better {
-                        true => vec!["hnew"],
-                        false => vec!["habove", "hwithin"],
-                    };
-                    assert_eq!(shelf.holds().await, left, "{case}");
-                    let serves = shelf.serves(movie_slot(SET_FILM)).await;
-                    assert_eq!(serves, if better { "hnew" } else { "hwithin" }, "{case}");
-                }
-            }
-            let shelf = Shelf::with_slots(by_name(&copies), vec![]).await;
-            shelf.scan().await;
-            assert_eq!(shelf.holds().await, ["habove"], "downgrades off");
-        }
-    }
-
-    /// The other half of JB3: an episode in Russian beside a 2160p file in English. No copy within
-    /// the limit has the right sound, so the slot moves to the 2160p file, and the pass leaves the
-    /// Russian file to that. Where the Russian copy is a torrent of its own, dedup deletes it, since
-    /// the slot has a better place to go.
-    #[tokio::test]
-    async fn the_wrong_sound_gives_way_to_a_copy_above_the_limit_when_no_other_can_serve() {
-        let above = |hash| {
-            let files = [E1, E2].map(|ep| {
-                let path = format!("P/S.S01E{:02}.2160p.mkv", ep.1);
-                episode_file_of(&path, &[ep], q2160_remux())
-            });
-            let record =
-                crate::torrents::fixtures::added_directly(vec![the_show()], files.to_vec());
-            (hash, record, vec![english(), english()])
-        };
-        let alone = Shelf::episodes(&[(E1, q720_web(), russian())]);
-        let needed = Shelf::episodes(&[(E1, q720_web(), russian()), (E3, q720_web(), english())]);
-        for (copy, left, slot) in [
-            (alone, vec!["habove"], "nothing"),
-            (needed, vec!["habove", "hold"], "habove"),
-        ] {
-            let shelf = Shelf::with_slots(vec![copy, above("habove")], vec![]).await;
-            shelf
-                .change_config(|c| c.allow_resolution_downgrade = true)
-                .await;
-            for day in 1..=2 {
-                shelf.day().await;
-                assert_eq!(shelf.holds().await, left, "day {day}");
-                assert_eq!(shelf.serves(slot_of(E1)).await, slot, "day {day}");
-            }
         }
     }
 

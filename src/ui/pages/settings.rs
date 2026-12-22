@@ -116,10 +116,8 @@ pub(crate) const DEDUP_SENTENCE: &str = "When the library holds a title more tha
      same release is deleted either way.";
 /// Rule 9, beside the replacing of copies above the resolution limit.
 pub(crate) const DOWNGRADE_SENTENCE: &str = "When a copy in the library is above the highest \
-     resolution, the upgrade engine replaces it with one within the limit and deletes it. When the \
-     library already has a good copy within the limit, that copy plays, and the one above it stays \
-     until a better release turns up. A copy with nothing to replace it is kept. Off, a copy above \
-     the limit stays as it is.";
+     resolution, the upgrade engine replaces it with one within the limit and deletes it. A copy \
+     with nothing to replace it is kept. Off, a copy above the limit stays as it is.";
 
 /// What a save that turns on a switch that deletes, without its tick, says beside the tick.
 pub(crate) const TICK_NEEDED: &str = "Tick the box to say you have read what this deletes.";
