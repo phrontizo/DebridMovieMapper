@@ -28,7 +28,7 @@ The titles it writes are those the written files are placed on (`placing::titles
 `write_placing` is the scan's way to make either write: it writes only while each show it is given still has in force the translation given with it, and checks that under the lock `put_numbering` holds over its write and its change of what is in force, so a translation comes into force either before the check or after the write (ruling 23 of the episode numbering plan, `tasks.md`).
 `put_torrent_if_absent_by` is `put_torrent_if_absent` with the same check, and answers `Ok(None)` when it writes nothing for that reason.
 The account mirror writes its record of a torrent with no record through it (ruling 24), and so does the account move for each record it writes (ruling 26, `account_move.md`).
-`set_copy_quality_if` writes the quality of one file of a record whose files are read, only while that file still holds the expected quality (none, or a given one), in one transaction that touches no other file; it is the quality backfill's compare-and-set (`set_copy_quality_if_writes_one_file_while_it_holds_the_expected_quality`).
+`set_copy_qualities_if` writes the qualities of files of a record whose files are read, each only while that file still holds the expected quality (none, or a given one), in one transaction that touches no other file; it is the quality backfill's compare-and-set (`set_copy_qualities_if_writes_each_file_while_it_holds_the_expected_quality`).
 `set_unread_quality_if` does the same for the quality a record whose files are unread holds for its one title, which `place_unread` then gives to the title's copy (`set_unread_quality_if_writes_while_the_record_holds_the_expected_quality`).
 `set_title_imdb_id_if_empty` writes a title's IMDB id into every record that holds the title with an empty one, in one write transaction, and returns how many records it wrote; the daily IMDB backfill writes through it (`set_title_imdb_id_if_empty_fills_the_title_in_every_record_that_holds_it`).
 `name_files_as_listed` names the read files of a record a move brought over as the new debrid account lists them (ruling 25, `TorrentRecord::name_files_as_listed`), in one transaction against the record as it is then; it writes nothing when nothing changes, and makes no record for a hash that has none (`a_moved_records_files_are_named_as_the_new_account_lists_them`).
@@ -230,7 +230,10 @@ The `file_languages` and `kept_files` tables hold what was read from each file a
 Both are keyed by `<hash>|<path>`, the hash in lower case; a path can hold a `|` itself, so only the first one ends the hash.
 A row of either outlives the torrent's record.
 `file_languages` holds a JSON `languages::Reading`.
-`put_reading(hash, path, bytes, tracks, at)` writes one in place of the file's earlier reading and keeps that one's `searched_at` (`reading_a_file_again_keeps_when_it_was_searched_for`).
+`put_reading(hash, path, bytes, probed, at)` writes the tracks and the video of a file in place of its earlier reading and keeps that one's `searched_at` (`reading_a_file_again_keeps_when_it_was_searched_for`).
+When the earlier reading has no video and the same tracks, its `at` stays too, so the waits counted from it do not start again, such as the day an admin has to keep a dub (`a_second_reading_keeps_when_it_was_searched_for`).
+`put_unparsed_reading(hash, path, bytes, at)` writes that a file could not be parsed: a reading with no tracks and an empty video, or the earlier reading with an empty video when there is one (`an_unparsed_file_keeps_the_languages_it_had`).
+A row written before the video was read decodes with none (`a_reading_written_before_the_picture_decodes`).
 `note_searched(hash, path, at)` sets `searched_at` on a reading, and does nothing for a file that has none.
 `apply_correction` clears `searched_at` on each file the correction places on another title or episode, in the transaction that writes the record (`a_correction_that_places_a_file_on_another_title_forgets_its_search`).
 `try_all_readings` reads the table by hash, then path.

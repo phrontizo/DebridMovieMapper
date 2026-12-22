@@ -3853,7 +3853,7 @@ mod tests {
             ];
             for (path, sound, subtitles) in read {
                 store
-                    .put_reading(PACK.into(), path, GB, mkv(sound, subtitles), 1)
+                    .put_reading(PACK.into(), path, GB, mkv(sound, subtitles).into(), 1)
                     .await
                     .unwrap();
             }
@@ -4295,8 +4295,9 @@ mod tests {
             )
             .await;
             for path in [SAUL_FILE, BAD_FILE] {
+                let read = mkv(&["rus"], &["eng"]).into();
                 r.store
-                    .put_reading(SAUL.into(), path.into(), GB, mkv(&["rus"], &["eng"]), 1)
+                    .put_reading(SAUL.into(), path.into(), GB, read, 1)
                     .await
                     .unwrap();
             }
@@ -4365,8 +4366,9 @@ mod tests {
             );
             assert!(crate::keeping::is_unsplit_set(&record, &[]));
             hold(&r.store, SET, record, None).await;
+            let read = mkv(&["rus"], &["eng"]).into();
             r.store
-                .put_reading(SET.into(), FILM.into(), GB, mkv(&["rus"], &["eng"]), 1)
+                .put_reading(SET.into(), FILM.into(), GB, read, 1)
                 .await
                 .unwrap();
             let body = copy_page_of(&r, "dddddddddddddddd").await;
@@ -4437,7 +4439,7 @@ mod tests {
             pack_held(&r.store).await;
             set_languages(&r, true);
             r.store
-                .put_reading(PACK.into(), pack_file(4), GB, Vec::new(), 1)
+                .put_reading(PACK.into(), pack_file(4), GB, Default::default(), 1)
                 .await
                 .unwrap();
             let body = copy_page_of(&r, PACK_ID).await;
@@ -4500,8 +4502,9 @@ mod tests {
                 vec![episode_file(DOUBLE, GB, 1396, &[(1, 5), (1, 6)])],
             );
             hold(&r.store, PACK, record, None).await;
+            let read = mkv(&["rus"], &["eng"]).into();
             r.store
-                .put_reading(PACK.into(), DOUBLE.into(), GB, mkv(&["rus"], &["eng"]), 1)
+                .put_reading(PACK.into(), DOUBLE.into(), GB, read, 1)
                 .await
                 .unwrap();
             for (ended, said) in [
@@ -4602,7 +4605,7 @@ mod tests {
                     OTHER.into(),
                     OTHER_E02.into(),
                     GB,
-                    mkv(&["eng"], &["eng"]),
+                    mkv(&["eng"], &["eng"]).into(),
                     1,
                 )
                 .await
@@ -4662,9 +4665,12 @@ mod tests {
 
         #[async_trait::async_trait]
         impl crate::acquire::Prober for CountingProber {
-            async fn probe(&self, _: &str) -> Result<Vec<Track>, crate::probe::ProbeError> {
+            async fn probe(
+                &self,
+                _: &str,
+            ) -> Result<crate::probe::Probed, crate::probe::ProbeError> {
                 self.0.fetch_add(1, Ordering::SeqCst);
-                Ok(Vec::new())
+                Ok(Default::default())
             }
         }
 
@@ -4858,7 +4864,7 @@ mod tests {
             for e in [2, 3] {
                 let tracks = mkv(&["eng"], &["eng"]);
                 r.store
-                    .put_reading(PACK.into(), pack_file(e), GB, tracks, 1)
+                    .put_reading(PACK.into(), pack_file(e), GB, tracks.into(), 1)
                     .await
                     .unwrap();
             }
@@ -5326,8 +5332,9 @@ mod tests {
                 &[FILM.into(), "Heat.Set/Untitled.mkv".into()],
             )
             .await;
+            let read = mkv(&["rus"], &["eng"]).into();
             r.store
-                .put_reading(SET.into(), FILM.into(), GB, mkv(&["rus"], &["eng"]), 1)
+                .put_reading(SET.into(), FILM.into(), GB, read, 1)
                 .await
                 .unwrap();
             let (status, screen) = r.page("/ui/copy/dddddddddddddddd/keep?file=0").await;

@@ -1,4 +1,5 @@
 use crate::config::{AudioReq, SubReq};
+use crate::points::{Codec, Picture, Resolution};
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
@@ -19,6 +20,104 @@ pub struct Track {
     /// language is.
     #[serde(default)]
     pub assumed: bool,
+}
+
+/// What the container says of the picture; each `None` where it says nothing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub struct Video {
+    pub codec: Option<Codec>,
+    pub picture: Option<Picture>,
+    /// The size of the image in pixels, 0 by 0 when it is not known.
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Video {
+    /// The resolution the size of the image stands for: the higher of what its width and its height
+    /// stand for, since a wide film is stored without its black bars (1920 by 802 is 1080p).
+    pub fn resolution(&self) -> Option<Resolution> {
+        if (self.width, self.height) == (0, 0) {
+            return None;
+        }
+        let by_width = match self.width {
+            3_000.. => Resolution::P2160,
+            2_300.. => Resolution::P1440,
+            1_700.. => Resolution::P1080,
+            1_100.. => Resolution::P720,
+            900.. => Resolution::P576,
+            _ => Resolution::P480,
+        };
+        let by_height = match self.height {
+            2_000.. => Resolution::P2160,
+            1_400.. => Resolution::P1440,
+            1_000.. => Resolution::P1080,
+            700.. => Resolution::P720,
+            560.. => Resolution::P576,
+            _ => Resolution::P480,
+        };
+        // The higher resolution sorts first.
+        Some(by_width.min(by_height))
+    }
+
+    fn pixels(&self) -> u64 {
+        u64::from(self.width) * u64::from(self.height)
+    }
+
+    /// The video of a file with these video tracks, each `None` when it is a still image such as a
+    /// cover: the one with the most pixels, the first of several. Nothing is said when one of them
+    /// is broken, since it may be the one.
+    fn of_tracks(tracks: Vec<Result<Option<Video>, ProbeError>>) -> Video {
+        let tracks: Result<Vec<Option<Video>>, ProbeError> = tracks.into_iter().collect();
+        tracks
+            .unwrap_or_default()
+            .into_iter()
+            .flatten()
+            .reduce(|most, video| {
+                if video.pixels() > most.pixels() {
+                    video
+                } else {
+                    most
+                }
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// The picture a track says it has, by the transfer characteristics of its colour (ISO/IEC 23091-2)
+/// and the compatibility id of its Dolby Vision record ([`dolby_vision_compatibility`]).
+fn picture_of(transfer: Option<u64>, dolby_vision: Option<u8>) -> Option<Picture> {
+    match (dolby_vision, transfer) {
+        (Some(0), _) => Some(Picture::DolbyVisionOnly),
+        (Some(_), _) => Some(Picture::DolbyVisionWithHdr10),
+        (None, Some(16)) => Some(Picture::Hdr10),
+        (None, Some(18)) => Some(Picture::Hlg),
+        (None, Some(1 | 4..=8 | 11 | 13..=15)) => Some(Picture::Sdr),
+        (None, _) => None,
+    }
+}
+
+/// The `dv_bl_signal_compatibility_id` of a Dolby Vision configuration record: which picture a
+/// player without Dolby Vision can show, 0 for none.
+fn dolby_vision_compatibility(record: &[u8]) -> Result<u8, ProbeError> {
+    record.get(4).map(|b| b >> 4).ok_or(ProbeError::Corrupt)
+}
+
+/// What was read from one file.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Probed {
+    pub tracks: Vec<Track>,
+    pub video: Video,
+}
+
+/// Tracks from a container that says nothing of its picture.
+#[cfg(test)]
+impl From<Vec<Track>> for Probed {
+    fn from(tracks: Vec<Track>) -> Self {
+        Probed {
+            tracks,
+            video: Video::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -528,9 +627,10 @@ fn ebml_end(base: usize, size: u64) -> Option<usize> {
     usize::try_from(size).ok().and_then(|s| base.checked_add(s))
 }
 
-/// Parse MKV track languages. `Corrupt` on a structurally-broken header,
-/// `TracksNotFound` if no `Tracks` element is present in the buffer.
-pub fn parse_mkv_tracks(buf: &[u8]) -> Result<Vec<Track>, ProbeError> {
+/// Parse an MKV's track languages and its video. `Corrupt` on a structurally-broken header,
+/// `TracksNotFound` if no `Tracks` element is present in the buffer. Whatever is wrong inside the
+/// description of the video costs only the video.
+pub fn parse_mkv_tracks(buf: &[u8]) -> Result<Probed, ProbeError> {
     if detect_container(buf) != Some(ContainerKind::Mkv) {
         return Err(ProbeError::Corrupt);
     }
@@ -554,7 +654,8 @@ pub fn parse_mkv_tracks(buf: &[u8]) -> Result<Vec<Track>, ProbeError> {
     if tracks_capped {
         return Err(ProbeError::Transient);
     }
-    let mut out = Vec::new();
+    let mut tracks = Vec::new();
+    let mut videos = Vec::new();
     let mut pos = t_start;
     while pos < t_end {
         let id = read_ebml_id(buf, &mut pos)?;
@@ -568,11 +669,118 @@ pub fn parse_mkv_tracks(buf: &[u8]) -> Result<Vec<Track>, ProbeError> {
             return Err(overrun_error(end, buf.len()));
         }
         if id == 0xAE {
-            out.push(parse_mkv_track_entry(buf, pos, end)?);
+            let track = parse_mkv_track_entry(buf, pos, end)?;
+            if track.kind == TrackKind::Video {
+                videos.push(mkv_video(&buf[pos..end]));
+            }
+            tracks.push(track);
         }
         pos = end;
     }
-    Ok(out)
+    Ok(Probed {
+        tracks,
+        video: Video::of_tracks(videos),
+    })
+}
+
+/// The `CodecID`s of still images, which an MKV holds as covers in a video track.
+const MKV_STILL_IMAGES: [&str; 6] = ["V_MJPEG", "V_PNG", "V_GIF", "V_BMP", "V_WEBP", "V_TIFF"];
+
+/// What the video TrackEntry with the payload `entry` says of its picture, or `None` when it holds
+/// a still image. An error when any part of that is broken.
+fn mkv_video(entry: &[u8]) -> Result<Option<Video>, ProbeError> {
+    let mut video = Video::default();
+    let (mut transfer, mut dolby_vision) = (None, None);
+    for element in ebml_children(entry) {
+        match element? {
+            (0x86, id) => {
+                let id = ebml_string(id).unwrap_or_default();
+                if MKV_STILL_IMAGES.contains(&id) {
+                    return Ok(None);
+                }
+                video.codec = match id {
+                    "" => None,
+                    "V_MPEGH/ISO/HEVC" => Some(Codec::Hevc),
+                    "V_AV1" => Some(Codec::Av1),
+                    "V_MPEG4/ISO/AVC" => Some(Codec::H264),
+                    _ => Some(Codec::Another),
+                };
+            }
+            (0xE0, image) => {
+                for element in ebml_children(image) {
+                    match element? {
+                        (0xB0, width) => video.width = ebml_pixels(width)?,
+                        (0xBA, height) => video.height = ebml_pixels(height)?,
+                        (0x55B0, colour) => {
+                            for element in ebml_children(colour) {
+                                if let (0x55BA, value) = element? {
+                                    transfer = Some(ebml_uint(value)?);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            (0x41E4, mapping) => {
+                let (mut kind, mut extra) = (None, None);
+                for element in ebml_children(mapping) {
+                    match element? {
+                        (0x41E7, value) => kind = Some(ebml_uint(value)?),
+                        (0x41ED, value) => extra = Some(value),
+                        _ => {}
+                    }
+                }
+                // The types are the four letters of the MP4 box that holds the same record.
+                let dolby = [*b"dvcC", *b"dvvC"].map(|t| u64::from(u32::from_be_bytes(t)));
+                if let (Some(kind), Some(record)) = (kind, extra) {
+                    if dolby.contains(&kind) {
+                        dolby_vision = Some(dolby_vision_compatibility(record)?);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    video.picture = picture_of(transfer, dolby_vision);
+    Ok(Some(video))
+}
+
+/// The child elements of an element with the payload `data`, each its id and its payload. One that
+/// is cut, has no size or runs past `data` is an error, and the last item.
+fn ebml_children(data: &[u8]) -> impl Iterator<Item = Result<(u32, &[u8]), ProbeError>> {
+    let mut rest = data;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let element = first_ebml_element(rest);
+        rest = element.map_or(&[], |(_, _, rest)| rest);
+        Some(element.map(|(id, payload, _)| (id, payload)))
+    })
+}
+
+/// The id and the payload of the element `data` starts with, and the bytes after it.
+fn first_ebml_element(data: &[u8]) -> Result<(u32, &[u8], &[u8]), ProbeError> {
+    let mut pos = 0;
+    let id = read_ebml_id(data, &mut pos)?;
+    let size = read_ebml_size(data, &mut pos)?;
+    let end = ebml_end(pos, size).ok_or(ProbeError::Corrupt)?;
+    let payload = data.get(pos..end).ok_or(ProbeError::Corrupt)?;
+    Ok((id, payload, &data[end..]))
+}
+
+/// The value of an EBML unsigned integer element, which is 0 to 8 bytes long.
+fn ebml_uint(value: &[u8]) -> Result<u64, ProbeError> {
+    if value.len() > 8 {
+        return Err(ProbeError::Corrupt);
+    }
+    Ok(value.iter().fold(0, |sum, b| (sum << 8) | u64::from(*b)))
+}
+
+/// [`ebml_uint`] of a width or a height.
+fn ebml_pixels(value: &[u8]) -> Result<u32, ProbeError> {
+    u32::try_from(ebml_uint(value)?).map_err(|_| ProbeError::Corrupt)
 }
 
 /// Find the first child element with `target_id` between [start,end). Returns its payload range,
@@ -801,8 +1009,9 @@ fn read_box_header(buf: &[u8], pos: usize) -> Result<([u8; 4], usize, usize), Pr
     Ok((typ, payload_start, box_end))
 }
 
-/// Walk top-level boxes for `moov`; parse its `trak`s. `TracksNotFound` if no `moov` here.
-pub fn parse_mp4_tracks(buf: &[u8]) -> Result<Vec<Track>, ProbeError> {
+/// Walk top-level boxes for `moov`; parse its `trak`s. `TracksNotFound` if no `moov` here. As in
+/// [`parse_mkv_tracks`], a broken description of the video costs only the video.
+pub fn parse_mp4_tracks(buf: &[u8]) -> Result<Probed, ProbeError> {
     let mut pos = 0;
     while pos + 8 <= buf.len() {
         let (typ, p_start, b_end) = read_box_header(buf, pos)?;
@@ -868,8 +1077,9 @@ fn front_mp4_next_box_offset(buf: &[u8]) -> Option<u64> {
     None
 }
 
-fn parse_mp4_moov(buf: &[u8], start: usize, end: usize) -> Result<Vec<Track>, ProbeError> {
-    let mut out = Vec::new();
+fn parse_mp4_moov(buf: &[u8], start: usize, end: usize) -> Result<Probed, ProbeError> {
+    let mut tracks = Vec::new();
+    let mut videos = Vec::new();
     let mut pos = start;
     while pos + 8 <= end {
         let (typ, p_start, b_end) = read_box_header(buf, pos)?;
@@ -877,11 +1087,101 @@ fn parse_mp4_moov(buf: &[u8], start: usize, end: usize) -> Result<Vec<Track>, Pr
             return Err(overrun_error(b_end, buf.len()));
         }
         if &typ == b"trak" {
-            out.push(parse_mp4_trak(buf, p_start, b_end)?);
+            let track = parse_mp4_trak(buf, p_start, b_end)?;
+            if track.kind == TrackKind::Video {
+                videos.push(mp4_video(&buf[p_start..b_end]));
+            }
+            tracks.push(track);
         }
         pos = b_end;
     }
-    Ok(out)
+    Ok(Probed {
+        tracks,
+        video: Video::of_tracks(videos),
+    })
+}
+
+/// The bytes of a visual sample entry before its child boxes: its width is at 24 and its height at
+/// 26, 16 bits each.
+const MP4_SAMPLE_ENTRY_HEAD: usize = 78;
+
+/// What the video track with the `trak` payload `trak` says of its picture, by its first sample
+/// entry, or `None` when it holds a still image. An error when any part of that is broken.
+fn mp4_video(trak: &[u8]) -> Result<Option<Video>, ProbeError> {
+    let mut table = trak;
+    for kind in [b"mdia", b"minf", b"stbl", b"stsd"] {
+        match mp4_children(table).find(|child| !matches!(child, Ok((k, _)) if k != kind)) {
+            Some(child) => table = child?.1,
+            None => return Ok(Some(Video::default())),
+        }
+    }
+    // The table's version, its flags and the count of its entries come before them.
+    let entries = table.get(8..).ok_or(ProbeError::Corrupt)?;
+    let Some(entry) = mp4_children(entries).next() else {
+        return Ok(Some(Video::default()));
+    };
+    let (kind, entry) = entry?;
+    let codec = match &kind {
+        b"jpeg" | b"png " => return Ok(None),
+        b"hvc1" | b"hev1" | b"dvh1" | b"dvhe" => Codec::Hevc,
+        b"av01" | b"dav1" => Codec::Av1,
+        b"avc1" | b"avc3" => Codec::H264,
+        _ => Codec::Another,
+    };
+    let children = entry
+        .get(MP4_SAMPLE_ENTRY_HEAD..)
+        .ok_or(ProbeError::Corrupt)?;
+    let (mut transfer, mut dolby_vision) = (None, None);
+    for child in mp4_children(children) {
+        match child? {
+            (kind, colour) if &kind == b"colr" && colour.starts_with(b"nclx") => {
+                transfer = Some(u64::from(be_u16(colour, 6)?));
+            }
+            (kind, record) if &kind == b"dvcC" || &kind == b"dvvC" => {
+                dolby_vision = Some(dolby_vision_compatibility(record)?);
+            }
+            _ => {}
+        }
+    }
+    Ok(Some(Video {
+        codec: Some(codec),
+        picture: picture_of(transfer, dolby_vision),
+        width: be_u16(entry, 24)?.into(),
+        height: be_u16(entry, 26)?.into(),
+    }))
+}
+
+/// The big-endian 16-bit number at `at` in `data`.
+fn be_u16(data: &[u8], at: usize) -> Result<u16, ProbeError> {
+    match data.get(at..at + 2) {
+        Some(&[high, low]) => Ok(u16::from_be_bytes([high, low])),
+        _ => Err(ProbeError::Corrupt),
+    }
+}
+
+/// The child boxes in `data`, each its type and its payload. One that runs past `data` or is smaller
+/// than its head is an error, and the last item. Fewer bytes than a head at the end are passed over,
+/// as QuickTime ends a list of boxes with four zeroes.
+fn mp4_children(data: &[u8]) -> impl Iterator<Item = Result<Mp4Box<'_>, ProbeError>> {
+    let mut rest = data;
+    std::iter::from_fn(move || {
+        if rest.len() < 8 {
+            return None;
+        }
+        let child = first_mp4_box(rest);
+        rest = child.map_or(&[], |(_, rest)| rest);
+        Some(child.map(|(child, _)| child))
+    })
+}
+
+/// A box's type and its payload.
+type Mp4Box<'a> = ([u8; 4], &'a [u8]);
+
+/// The box `data` starts with, and the bytes after it.
+fn first_mp4_box(data: &[u8]) -> Result<(Mp4Box<'_>, &[u8]), ProbeError> {
+    let (kind, start, end) = read_box_header(data, 0)?;
+    let payload = data.get(start..end).ok_or(ProbeError::Corrupt)?;
+    Ok(((kind, payload), &data[end..]))
 }
 
 fn parse_mp4_trak(buf: &[u8], start: usize, end: usize) -> Result<Track, ProbeError> {
@@ -967,11 +1267,12 @@ fn parse_mdhd_language(buf: &[u8], start: usize, end: usize) -> Option<String> {
 
 // --- HTTP orchestration ---
 
-/// Fetch the container header(s) over ranged GETs and extract tracks. `Transient`, `Busy` or
+/// Fetch the container header(s) over ranged GETs and extract the tracks and, from the same bytes,
+/// the video. `Transient`, `Busy` or
 /// `Refused` on any fetch failure (caller re-resolves/retries), except that of the read of an MP4's
 /// trailing `moov`, after which the suffix is read and gives the answer. Reuses the Range-header
 /// pattern from `dav_fs`.
-pub async fn probe_tracks(http: &reqwest::Client, cdn_url: &str) -> Result<Vec<Track>, ProbeError> {
+pub async fn probe_tracks(http: &reqwest::Client, cdn_url: &str) -> Result<Probed, ProbeError> {
     const FRONT: u64 = 4 * 1024 * 1024;
     let front = fetch_range(http, cdn_url, 0, FRONT - 1).await?;
     // A front read shorter than the container magic (8 bytes covers both the MKV EBML signature and
@@ -1044,7 +1345,7 @@ pub async fn probe_tracks(http: &reqwest::Client, cdn_url: &str) -> Result<Vec<T
                     let end = off.saturating_add(MAX_PROBE_FETCH as u64 - 1);
                     match fetch_range(http, cdn_url, off, end).await {
                         Ok(buf) => match parse_mp4_tracks(&buf) {
-                            Ok(tracks) => return Ok(tracks),
+                            Ok(probed) => return Ok(probed),
                             Err(e) => debug!(
                                 "probe: trailing moov at offset {off} unparseable ({e:?}); trying the suffix"
                             ),
@@ -1339,7 +1640,7 @@ mod tests {
     #[test]
     fn mkv_audio_and_subtitle_languages() {
         let bytes = mkv_with("eng", Some("fre"));
-        let tracks = parse_mkv_tracks(&bytes).expect("parse");
+        let tracks = parse_mkv_tracks(&bytes).expect("parse").tracks;
         assert!(tracks
             .iter()
             .any(|t| t.kind == TrackKind::Audio && t.language.as_deref() == Some("eng")));
@@ -1365,7 +1666,9 @@ mod tests {
         let mut bytes = ebml_elem(0x1A45DFA3, &[]);
         bytes.extend(segment);
 
-        let parsed = parse_mkv_tracks(&bytes).expect("oversized-Segment MKV must parse, not defer");
+        let parsed = parse_mkv_tracks(&bytes)
+            .expect("oversized-Segment MKV must parse, not defer")
+            .tracks;
         assert!(
             parsed
                 .iter()
@@ -1389,8 +1692,9 @@ mod tests {
         let mut bytes = ebml_elem(0x1A45DFA3, &[]);
         bytes.extend(segment);
 
-        let parsed =
-            parse_mkv_tracks(&bytes).expect("unknown-size Segment MKV must parse, not defer");
+        let parsed = parse_mkv_tracks(&bytes)
+            .expect("unknown-size Segment MKV must parse, not defer")
+            .tracks;
         assert!(
             parsed
                 .iter()
@@ -1672,7 +1976,7 @@ mod tests {
     #[test]
     fn mp4_tracks_front_moov() {
         let bytes = mp4_with(&[(b"soun", packed("eng")), (b"subt", packed("ger"))]);
-        let tracks = parse_mp4_tracks(&bytes).expect("parse");
+        let tracks = parse_mp4_tracks(&bytes).expect("parse").tracks;
         assert!(tracks
             .iter()
             .any(|t| t.kind == TrackKind::Audio && t.language.as_deref() == Some("eng")));
@@ -1693,7 +1997,7 @@ mod tests {
         let moov = mp4_box(b"moov", &trak);
         let mut bytes = mp4_box(b"ftyp", b"isom\0\0\0\0isom");
         bytes.extend(moov);
-        let tracks = parse_mp4_tracks(&bytes).expect("parse");
+        let tracks = parse_mp4_tracks(&bytes).expect("parse").tracks;
         assert!(
             tracks
                 .iter()
@@ -1881,7 +2185,8 @@ mod tests {
         let url = format!("http://{}/", addr);
         let tracks = probe_tracks(&reqwest::Client::new(), &url)
             .await
-            .expect("recovery re-fetch must yield tracks");
+            .expect("recovery re-fetch must yield tracks")
+            .tracks;
         assert!(
             tracks
                 .iter()
@@ -1951,7 +2256,8 @@ mod tests {
         let (url, log) = serve_ranges_logged(file).await;
         let found = probe_tracks(&reqwest::Client::new(), &url)
             .await
-            .expect("the recovery read must yield the tracks");
+            .expect("the recovery read must yield the tracks")
+            .tracks;
         assert!(
             found
                 .iter()
@@ -2018,7 +2324,8 @@ mod tests {
         let url = format!("http://{}/", addr);
         let tracks = probe_tracks(&reqwest::Client::new(), &url)
             .await
-            .expect("MP4 recovery re-fetch must yield tracks");
+            .expect("MP4 recovery re-fetch must yield tracks")
+            .tracks;
         assert!(
             tracks
                 .iter()
@@ -2179,7 +2486,8 @@ mod tests {
         let (url, log) = serve_ignoring_range(file).await;
         let tracks = within_deadline(probe_tracks(&reqwest::Client::new(), &url))
             .await
-            .expect("a Range-ignoring 200 at offset 0 is a usable front read");
+            .expect("a Range-ignoring 200 at offset 0 is a usable front read")
+            .tracks;
         assert!(
             tracks
                 .iter()
@@ -2332,7 +2640,8 @@ mod tests {
         let url = serve_ranges(file).await;
         let tracks = probe_tracks(&reqwest::Client::new(), &url)
             .await
-            .expect("a trailing moov at the mdat's declared end must be probed");
+            .expect("a trailing moov at the mdat's declared end must be probed")
+            .tracks;
         assert!(
             tracks
                 .iter()
@@ -2463,7 +2772,7 @@ mod tests {
         // NOT the "eng" default. Otherwise a (very common) und-tagged MKV release is wrongly
         // rejected as wrong-language, asymmetric with the MP4 path.
         let bytes = mkv_with("und", Some(""));
-        let tracks = parse_mkv_tracks(&bytes).expect("parse");
+        let tracks = parse_mkv_tracks(&bytes).expect("parse").tracks;
         let audio = tracks
             .iter()
             .find(|t| t.kind == TrackKind::Audio)
@@ -2505,7 +2814,7 @@ mod tests {
         let segment = ebml_elem(0x18538067, &tracks_elem);
         let mut bytes = ebml_elem(0x1A45DFA3, &[]);
         bytes.extend(segment);
-        let tracks = parse_mkv_tracks(&bytes).expect("parse");
+        let tracks = parse_mkv_tracks(&bytes).expect("parse").tracks;
         let audio = tracks
             .iter()
             .find(|t| t.kind == TrackKind::Audio)
@@ -2530,7 +2839,7 @@ mod tests {
         let segment = ebml_elem(0x18538067, &ebml_elem(0x1654AE6B, &ebml_elem(0xAE, &audio)));
         let mut bytes = ebml_elem(0x1A45DFA3, &[]);
         bytes.extend(segment);
-        let tracks = parse_mkv_tracks(&bytes).expect("parse");
+        let tracks = parse_mkv_tracks(&bytes).expect("parse").tracks;
         assert_eq!(tracks.len(), 1);
         tracks[0].clone()
     }
@@ -2569,11 +2878,451 @@ mod tests {
         assert_eq!(mkv_audio_track(None, Some("und")), neither);
     }
 
+    // ── the video ────────────────────────────────────────────────────────────
+
+    /// A Dolby Vision configuration record of `profile` whose other picture is `compatible` (its
+    /// `dv_bl_signal_compatibility_id`, 0 for none).
+    fn dolby_vision(profile: u8, compatible: u8) -> Vec<u8> {
+        let mut record = vec![1, 0, profile << 1, 0b0011_0101, compatible << 4];
+        record.extend([0; 19]);
+        record
+    }
+
+    /// The children of an MKV's `Video` element for an image of `width` by `height`, with the
+    /// transfer in its `Colour` when one is given.
+    fn mkv_image(width: u16, height: u16, transfer: Option<u8>) -> Vec<u8> {
+        let mut video = ebml_elem(0xB0, &width.to_be_bytes());
+        video.extend(ebml_elem(0xBA, &height.to_be_bytes()));
+        if let Some(transfer) = transfer {
+            // MatrixCoefficients, then TransferCharacteristics.
+            let mut colour = ebml_elem(0x55B1, &[9]);
+            colour.extend(ebml_elem(0x55BA, &[transfer]));
+            video.extend(ebml_elem(0x55B0, &colour));
+        }
+        video
+    }
+
+    /// An MKV's `BlockAdditionMapping` of the type `kind`, holding `extra`.
+    fn mkv_mapping(kind: &[u8], extra: &[u8]) -> Vec<u8> {
+        let mut mapping = ebml_elem(0x41E7, kind);
+        mapping.extend(ebml_elem(0x41ED, extra));
+        ebml_elem(0x41E4, &mapping)
+    }
+
+    /// A video TrackEntry's payload: the codec, the children of its `Video` element and what
+    /// follows.
+    fn mkv_video_track(codec: &str, video: &[u8], after: &[u8]) -> Vec<u8> {
+        let mut entry = ebml_elem(0x83, &[1]);
+        entry.extend(ebml_elem(0x86, codec.as_bytes()));
+        entry.extend(ebml_elem(0xE0, video));
+        entry.extend_from_slice(after);
+        entry
+    }
+
+    /// An MKV with the video tracks `videos` and then one sound track in Japanese.
+    fn mkv_with_videos(videos: &[Vec<u8>]) -> Vec<u8> {
+        let mut sound = ebml_elem(0x83, &[2]);
+        sound.extend(ebml_elem(0x22B59C, b"jpn"));
+        let tracks: Vec<u8> = videos
+            .iter()
+            .chain([&sound])
+            .flat_map(|entry| ebml_elem(0xAE, entry))
+            .collect();
+        let mut file = ebml_elem(0x1A45DFA3, &[]);
+        file.extend(ebml_elem(0x18538067, &ebml_elem(0x1654AE6B, &tracks)));
+        file
+    }
+
+    /// An MP4 sample entry of the type `kind` for an image of `width` by `height`, with the boxes
+    /// `children`.
+    fn mp4_sample_entry(kind: &[u8; 4], width: u16, height: u16, children: &[u8]) -> Vec<u8> {
+        let mut entry = vec![0; 24];
+        entry.extend(width.to_be_bytes());
+        entry.extend(height.to_be_bytes());
+        entry.extend([0; 50]);
+        entry.extend_from_slice(children);
+        mp4_box(kind, &entry)
+    }
+
+    /// An MP4 `colr` box of the type `kind` with the transfer `transfer`.
+    fn colr(kind: &[u8; 4], transfer: u16) -> Vec<u8> {
+        let mut colour = kind.to_vec();
+        colour.extend([0, 9]);
+        colour.extend(transfer.to_be_bytes());
+        colour.extend([0, 9, 0]);
+        mp4_box(b"colr", &colour)
+    }
+
+    /// An MP4 `stsd` with one sample entry, `entry`.
+    fn stsd(entry: &[u8]) -> Vec<u8> {
+        let mut table = vec![0, 0, 0, 0, 0, 0, 0, 1];
+        table.extend_from_slice(entry);
+        mp4_box(b"stsd", &table)
+    }
+
+    /// An MP4 with a video track for each of `tables`, its `stsd`, and then one sound track in
+    /// Japanese.
+    fn mp4_with_videos(tables: &[Vec<u8>]) -> Vec<u8> {
+        let mut moov = Vec::new();
+        for table in tables {
+            let mut media = hdlr(b"vide");
+            media.extend(mdhd(packed("und")));
+            media.extend(mp4_box(b"minf", &mp4_box(b"stbl", table)));
+            moov.extend(mp4_box(b"trak", &mp4_box(b"mdia", &media)));
+        }
+        moov.extend(trak(b"soun", packed("jpn")));
+        let mut file = mp4_box(b"ftyp", b"isom\0\0\0\0isom");
+        file.extend(mp4_box(b"moov", &moov));
+        file
+    }
+
+    /// Whether the tracks of a file of [`mkv_with_videos`] or [`mp4_with_videos`] with one video
+    /// were read.
+    fn tracks_were_read(probed: &Probed) -> bool {
+        probed.tracks.len() == 2
+            && probed.tracks[0].kind == TrackKind::Video
+            && probed.tracks[1] == audio_track(Some("jpn"), false)
+    }
+
+    /// The transfer and the Dolby Vision record of a file, each when it has one, and the picture
+    /// they say.
+    type PictureCase = (Option<u8>, Option<(u8, u8)>, Option<Picture>);
+
+    fn picture_cases() -> Vec<PictureCase> {
+        use Picture::{DolbyVisionOnly, DolbyVisionWithHdr10, Hdr10, Hlg, Sdr};
+        vec![
+            (Some(1), None, Some(Sdr)),
+            (Some(4), None, Some(Sdr)),
+            (Some(5), None, Some(Sdr)),
+            (Some(6), None, Some(Sdr)),
+            (Some(7), None, Some(Sdr)),
+            (Some(8), None, Some(Sdr)),
+            (Some(11), None, Some(Sdr)),
+            (Some(13), None, Some(Sdr)),
+            (Some(14), None, Some(Sdr)),
+            (Some(15), None, Some(Sdr)),
+            (Some(16), None, Some(Hdr10)),
+            (Some(18), None, Some(Hlg)),
+            // Unspecified, and a transfer no kind stands for.
+            (Some(2), None, None),
+            (Some(17), None, None),
+            // Profiles 5, 7, 8.1 and 8.4, with the transfer their other picture has.
+            (Some(2), Some((5, 0)), Some(DolbyVisionOnly)),
+            (Some(16), Some((7, 6)), Some(DolbyVisionWithHdr10)),
+            (Some(16), Some((8, 1)), Some(DolbyVisionWithHdr10)),
+            (Some(18), Some((8, 4)), Some(DolbyVisionWithHdr10)),
+            (None, Some((8, 1)), Some(DolbyVisionWithHdr10)),
+        ]
+    }
+
+    #[test]
+    fn an_mkv_says_its_codec_picture_and_size() {
+        for (transfer, dolby, picture) in picture_cases() {
+            let case = format!("{transfer:?} {dolby:?}");
+            let kind = if dolby == Some((5, 0)) {
+                b"dvcC"
+            } else {
+                b"dvvC"
+            };
+            // A mapping for HDR10+ (type 4) comes first and says nothing here.
+            let mut after = mkv_mapping(&[4], &[0xB5, 0, 0x3C]);
+            if let Some((profile, compatible)) = dolby {
+                after.extend(mkv_mapping(kind, &dolby_vision(profile, compatible)));
+            }
+            let image = mkv_image(3840, 1600, transfer);
+            let file = mkv_with_videos(&[mkv_video_track("V_MPEGH/ISO/HEVC", &image, &after)]);
+            let probed = parse_mkv_tracks(&file).expect("parse");
+            let video = Video {
+                codec: Some(Codec::Hevc),
+                picture,
+                width: 3840,
+                height: 1600,
+            };
+            assert_eq!(probed.video, video, "{case}");
+            assert!(tracks_were_read(&probed), "{case}");
+        }
+        for (id, codec) in [
+            ("V_MPEGH/ISO/HEVC", Some(Codec::Hevc)),
+            ("V_AV1", Some(Codec::Av1)),
+            ("V_AV1\0", Some(Codec::Av1)),
+            ("V_MPEG4/ISO/AVC", Some(Codec::H264)),
+            ("V_VP9", Some(Codec::Another)),
+            ("V_MPEG4/ISO/ASP", Some(Codec::Another)),
+            ("", None),
+        ] {
+            let track = mkv_video_track(id, &mkv_image(1920, 1080, None), &[]);
+            let probed = parse_mkv_tracks(&mkv_with_videos(&[track])).expect("parse");
+            assert_eq!(probed.video.codec, codec, "{id}");
+        }
+    }
+
+    #[test]
+    fn an_mp4_does_too() {
+        for (transfer, dolby, picture) in picture_cases() {
+            let case = format!("{transfer:?} {dolby:?}");
+            let mut children = mp4_box(b"hvcC", &[1; 23]);
+            if let Some(transfer) = transfer {
+                children.extend(colr(b"nclx", transfer.into()));
+            }
+            if let Some((profile, compatible)) = dolby {
+                let kind = if profile < 8 { b"dvcC" } else { b"dvvC" };
+                children.extend(mp4_box(kind, &dolby_vision(profile, compatible)));
+            }
+            let table = stsd(&mp4_sample_entry(b"hvc1", 3840, 1600, &children));
+            let probed = parse_mp4_tracks(&mp4_with_videos(&[table])).expect("parse");
+            let video = Video {
+                codec: Some(Codec::Hevc),
+                picture,
+                width: 3840,
+                height: 1600,
+            };
+            assert_eq!(probed.video, video, "{case}");
+            assert!(tracks_were_read(&probed), "{case}");
+        }
+        for (kind, codec) in [
+            (b"hvc1", Codec::Hevc),
+            (b"hev1", Codec::Hevc),
+            (b"dvh1", Codec::Hevc),
+            (b"dvhe", Codec::Hevc),
+            (b"av01", Codec::Av1),
+            (b"dav1", Codec::Av1),
+            (b"avc1", Codec::H264),
+            (b"avc3", Codec::H264),
+            (b"vp09", Codec::Another),
+            (b"mp4v", Codec::Another),
+        ] {
+            let table = stsd(&mp4_sample_entry(kind, 1920, 1080, &[]));
+            let probed = parse_mp4_tracks(&mp4_with_videos(&[table])).expect("parse");
+            assert_eq!(probed.video.codec, Some(codec), "{kind:?}");
+        }
+        // A colour profile holds no transfer.
+        let table = stsd(&mp4_sample_entry(b"avc1", 1920, 1080, &colr(b"prof", 16)));
+        let probed = parse_mp4_tracks(&mp4_with_videos(&[table])).expect("parse");
+        assert_eq!(probed.video.picture, None);
+    }
+
+    /// A cover is left out however large it is, and of two real tracks the one with the most pixels
+    /// is the video: the second layer of Dolby Vision profile 7 is a smaller track of its own.
+    #[test]
+    fn a_cover_picture_is_not_the_video() {
+        let film = |w, h| mkv_video_track("V_MPEGH/ISO/HEVC", &mkv_image(w, h, Some(16)), &[]);
+        for cover in ["V_MJPEG", "V_PNG"] {
+            let cover = mkv_video_track(cover, &mkv_image(4000, 6000, Some(13)), &[]);
+            let file = mkv_with_videos(&[cover, film(1920, 1080), film(3840, 2160)]);
+            let video = parse_mkv_tracks(&file).expect("parse").video;
+            assert_eq!((video.width, video.height), (3840, 2160));
+            assert_eq!(video.codec, Some(Codec::Hevc));
+        }
+        let only_a_cover = mkv_video_track("V_MJPEG", &mkv_image(600, 900, None), &[]);
+        let probed = parse_mkv_tracks(&mkv_with_videos(&[only_a_cover])).expect("parse");
+        assert_eq!(probed.video, Video::default());
+
+        let film = |w, h| stsd(&mp4_sample_entry(b"hvc1", w, h, &[]));
+        for cover in [b"jpeg", b"png "] {
+            let cover = stsd(&mp4_sample_entry(cover, 4000, 6000, &[]));
+            let file = mp4_with_videos(&[cover, film(1920, 1080), film(3840, 2160)]);
+            let video = parse_mp4_tracks(&file).expect("parse").video;
+            assert_eq!((video.width, video.height), (3840, 2160));
+            assert_eq!(video.codec, Some(Codec::Hevc));
+        }
+        // Of two of one size, the first.
+        let two = [b"hvc1", b"avc1"].map(|k| stsd(&mp4_sample_entry(k, 1920, 1080, &[])));
+        let video = parse_mp4_tracks(&mp4_with_videos(&two)).expect("parse");
+        assert_eq!(video.video.codec, Some(Codec::Hevc));
+    }
+
+    #[test]
+    fn a_track_with_no_colour_says_nothing_of_its_picture() {
+        let video = Video {
+            codec: Some(Codec::H264),
+            picture: None,
+            width: 1920,
+            height: 802,
+        };
+        let track = mkv_video_track("V_MPEG4/ISO/AVC", &mkv_image(1920, 802, None), &[]);
+        let probed = parse_mkv_tracks(&mkv_with_videos(&[track])).expect("parse");
+        assert_eq!(probed.video, video);
+        let table = stsd(&mp4_sample_entry(b"avc1", 1920, 802, &[]));
+        let probed = parse_mp4_tracks(&mp4_with_videos(&[table])).expect("parse");
+        assert_eq!(probed.video, video);
+    }
+
+    /// Whatever is wrong inside the description of a video, the languages of the file are read, and
+    /// nothing is said of the video. A second video that can be read does not stand in for it.
+    #[test]
+    fn a_cut_or_broken_video_element_leaves_the_languages_read() {
+        let hevc = |video: &[u8], after: &[u8]| mkv_video_track("V_MPEGH/ISO/HEVC", video, after);
+        let image = mkv_image(3840, 2160, Some(16));
+        let broken_mkv = [
+            (
+                "a width longer than the element",
+                hevc(&[0xB0, 0x88, 7], &[]),
+            ),
+            ("a header cut after its id", hevc(&[0xB0], &[])),
+            ("an id cut in two", hevc(&[0x55], &[])),
+            ("no size", hevc(&[0xB0, 0], &[])),
+            ("an id too wide", hevc(&[0x08, 0x81, 0], &[])),
+            ("an element of unknown size", hevc(&[0xB0, 0xFF, 1], &[])),
+            (
+                "a width of nine bytes",
+                hevc(&ebml_elem(0xB0, &[0, 0, 0, 0, 0, 0, 0, 7, 8]), &[]),
+            ),
+            (
+                "a width past 32 bits",
+                hevc(&ebml_elem(0xB0, &[1, 0, 0, 0, 0]), &[]),
+            ),
+            (
+                "a transfer longer than its colour",
+                hevc(&ebml_elem(0x55B0, &[0x55, 0xBA, 0x84, 16]), &[]),
+            ),
+            (
+                "a Dolby Vision record of four bytes",
+                hevc(&image, &mkv_mapping(b"dvcC", &dolby_vision(8, 1)[..4])),
+            ),
+            (
+                "a mapping cut in two",
+                hevc(&image, &ebml_elem(0x41E4, &[0x41, 0xE7, 0x84, b'd'])),
+            ),
+        ];
+        for (case, broken) in broken_mkv {
+            let probed = parse_mkv_tracks(&mkv_with_videos(std::slice::from_ref(&broken)));
+            let probed = probed.expect(case);
+            assert!(tracks_were_read(&probed), "{case}");
+            assert_eq!(probed.video, Video::default(), "{case}");
+
+            let sound = hevc(&mkv_image(640, 360, Some(1)), &[]);
+            let probed = parse_mkv_tracks(&mkv_with_videos(&[broken, sound])).expect(case);
+            assert_eq!(probed.tracks.len(), 3, "{case}");
+            assert_eq!(probed.video, Video::default(), "{case}");
+        }
+
+        let entry = |children: &[u8]| mp4_sample_entry(b"hvc1", 3840, 2160, children);
+        let overrunning = |kind: &[u8; 4]| {
+            let mut declared = 400u32.to_be_bytes().to_vec();
+            declared.extend_from_slice(kind);
+            declared.extend([0; 24]);
+            declared
+        };
+        let broken_mp4 = [
+            ("a table that overruns its parent", overrunning(b"stsd")),
+            ("a table cut in its head", mp4_box(b"stsd", &[0; 3])),
+            (
+                "an entry that overruns the table",
+                stsd(&overrunning(b"hvc1")),
+            ),
+            (
+                "an entry too short for a size",
+                stsd(&mp4_box(b"hvc1", &[0; 26])),
+            ),
+            (
+                "a child that overruns the entry",
+                stsd(&entry(&overrunning(b"colr"))),
+            ),
+            (
+                "a child smaller than its head",
+                stsd(&entry(&[0, 0, 0, 3, b'c', b'o', b'l', b'r'])),
+            ),
+            (
+                "a colour cut before its transfer",
+                stsd(&entry(&mp4_box(b"colr", b"nclx\0\x09\0"))),
+            ),
+            (
+                "a Dolby Vision record of four bytes",
+                stsd(&entry(&mp4_box(b"dvvC", &dolby_vision(8, 1)[..4]))),
+            ),
+        ];
+        for (case, broken) in broken_mp4 {
+            let file = mp4_with_videos(std::slice::from_ref(&broken));
+            let probed = parse_mp4_tracks(&file).expect(case);
+            assert!(tracks_were_read(&probed), "{case}");
+            assert_eq!(probed.video, Video::default(), "{case}");
+
+            let sound = stsd(&mp4_sample_entry(b"avc1", 640, 360, &[]));
+            let probed = parse_mp4_tracks(&mp4_with_videos(&[broken, sound])).expect(case);
+            assert_eq!(probed.tracks.len(), 3, "{case}");
+            assert_eq!(probed.video, Video::default(), "{case}");
+        }
+    }
+
+    /// The bytes come from outside: no value of any byte, and no cut, makes the parse panic or loop.
+    #[test]
+    fn no_changed_byte_and_no_cut_stops_the_parse() {
+        let dolby = mkv_mapping(b"dvvC", &dolby_vision(8, 1));
+        let image = mkv_image(3840, 2160, Some(16));
+        let mkv = mkv_with_videos(&[mkv_video_track("V_MPEGH/ISO/HEVC", &image, &dolby)]);
+        let mut children = colr(b"nclx", 16);
+        children.extend(mp4_box(b"dvvC", &dolby_vision(8, 1)));
+        let mp4 = mp4_with_videos(&[stsd(&mp4_sample_entry(b"hvc1", 3840, 2160, &children))]);
+        type Parse = fn(&[u8]) -> Result<Probed, ProbeError>;
+        for (file, parse) in [(mkv, parse_mkv_tracks as Parse), (mp4, parse_mp4_tracks)] {
+            let whole = parse(&file).expect("parse").video;
+            assert_eq!(whole.picture, Some(Picture::DolbyVisionWithHdr10));
+            for at in 0..file.len() {
+                let _ = parse(&file[..at]);
+                for value in [0, 1, 0x40, 0x7F, 0x80, 0xFF] {
+                    let mut changed = file.clone();
+                    changed[at] = value;
+                    let _ = parse(&changed);
+                }
+            }
+        }
+    }
+
+    /// The higher of what the width and the height stand for: a wide film is stored without its
+    /// black bars, and a narrow one without those at its sides.
+    #[test]
+    fn the_size_gives_the_resolution() {
+        use Resolution::*;
+        for (width, height, resolution) in [
+            (0, 0, None),
+            (3840, 2160, Some(P2160)),
+            (3840, 1600, Some(P2160)),
+            (4096, 1716, Some(P2160)),
+            (2880, 2160, Some(P2160)),
+            (2560, 1440, Some(P1440)),
+            (2560, 1072, Some(P1440)),
+            (1920, 1080, Some(P1080)),
+            (1920, 802, Some(P1080)),
+            (1440, 1080, Some(P1080)),
+            (1280, 720, Some(P720)),
+            (1280, 536, Some(P720)),
+            (960, 720, Some(P720)),
+            (1024, 576, Some(P576)),
+            (720, 576, Some(P576)),
+            (720, 480, Some(P480)),
+            (640, 360, Some(P480)),
+            (1920, 0, Some(P1080)),
+            // The bounds themselves.
+            (3000, 0, Some(P2160)),
+            (2999, 1999, Some(P1440)),
+            (0, 2000, Some(P2160)),
+            (2300, 0, Some(P1440)),
+            (2299, 1399, Some(P1080)),
+            (0, 1400, Some(P1440)),
+            (1700, 0, Some(P1080)),
+            (1699, 999, Some(P720)),
+            (0, 1000, Some(P1080)),
+            (1100, 0, Some(P720)),
+            (1099, 699, Some(P576)),
+            (0, 700, Some(P720)),
+            (900, 0, Some(P576)),
+            (899, 559, Some(P480)),
+            (0, 560, Some(P576)),
+        ] {
+            let video = Video {
+                width,
+                height,
+                ..Video::default()
+            };
+            assert_eq!(video.resolution(), resolution, "{width} by {height}");
+        }
+    }
+
     #[test]
     fn an_mp4_track_is_never_assumed() {
         let bytes = mp4_with(&[(b"soun", packed("eng")), (b"soun", packed("und"))]);
         assert_eq!(
-            parse_mp4_tracks(&bytes).expect("parse"),
+            parse_mp4_tracks(&bytes).expect("parse").tracks,
             [audio_track(Some("eng"), false), audio_track(None, false)]
         );
     }
@@ -2627,7 +3376,7 @@ mod tests {
         let segment = ebml_elem(0x18538067, &ebml_elem(0x1654AE6B, &ebml_elem(0xAE, &audio)));
         let mut bytes = ebml_elem(0x1A45DFA3, &[]);
         bytes.extend(segment);
-        let tracks = parse_mkv_tracks(&bytes).expect("parse");
+        let tracks = parse_mkv_tracks(&bytes).expect("parse").tracks;
         assert_eq!(tracks[0].language.as_deref(), Some("pt"));
         // An all-NUL value is empty: inconclusive, NOT the `eng` an absent element defaults to.
         assert_eq!(mkv_audio_language(Some("\0\0\0"), None), None);

@@ -8853,7 +8853,7 @@ mod tests {
     use super::*;
     use crate::app_state::AppState;
     use crate::config::{AcquisitionConfig, Config};
-    use crate::probe::{ProbeError, Track, TrackKind};
+    use crate::probe::{ProbeError, Probed, Track, TrackKind};
     use crate::provider::{DebridProvider, MockProvider};
     use crate::rd_client::{AddMagnetResponse, Torrent, TorrentFile, TorrentInfo};
     use crate::release::RawCandidate;
@@ -9043,8 +9043,8 @@ mod tests {
     struct CannedProber(Result<Vec<Track>, ProbeError>);
     #[async_trait]
     impl crate::acquire::Prober for CannedProber {
-        async fn probe(&self, _url: &str) -> Result<Vec<Track>, ProbeError> {
-            self.0.clone()
+        async fn probe(&self, _url: &str) -> Result<Probed, ProbeError> {
+            self.0.clone().map(Probed::from)
         }
     }
 
@@ -9375,7 +9375,7 @@ mod tests {
     struct HangingProber;
     #[async_trait]
     impl crate::acquire::Prober for HangingProber {
-        async fn probe(&self, _url: &str) -> Result<Vec<Track>, ProbeError> {
+        async fn probe(&self, _url: &str) -> Result<Probed, ProbeError> {
             std::future::pending().await
         }
     }
@@ -9897,6 +9897,7 @@ mod tests {
                         resolution: 2160,
                         score: 1_008_000,
                         unverified: false,
+                        ..Default::default()
                     }),
                 },
             )
@@ -9991,6 +9992,7 @@ mod tests {
                             resolution: res,
                             score,
                             unverified: false,
+                            ..Default::default()
                         }),
                     },
                 )
@@ -10399,6 +10401,7 @@ mod tests {
                 resolution: 1080,
                 score: 10,
                 unverified: false,
+                ..Default::default()
             }),
         };
         store.put_owned("hold".into(), rec(3_000)).await.unwrap();
@@ -10616,6 +10619,7 @@ mod tests {
                 resolution,
                 score: 1,
                 unverified: false,
+                ..Default::default()
             }),
             ..crate::torrents::fixtures::film_file(path, 1, 27205)
         }
@@ -10647,7 +10651,7 @@ mod tests {
         for (hash, path, reading) in [("hold", "old.mkv", old), ("hnew", "new.mkv", Some(new))] {
             let Some(read) = reading else { continue };
             store
-                .put_reading(hash.into(), path.into(), 1, read.tracks, 1)
+                .put_reading(hash.into(), path.into(), 1, read.tracks.into(), 1)
                 .await
                 .unwrap();
         }
@@ -10743,7 +10747,7 @@ mod tests {
             let tracks = russian().tracks;
             let at = now_secs() - ago;
             store
-                .put_reading("hold".into(), "old.mkv".into(), 1, tracks, at)
+                .put_reading("hold".into(), "old.mkv".into(), 1, tracks.into(), at)
                 .await
                 .unwrap();
             store
@@ -10782,8 +10786,9 @@ mod tests {
             let third = added_directly(vec![title], vec![film_file_at(path, resolution)]);
             store.put_torrent("third".into(), third).await.unwrap();
             if path == "third.mkv" {
+                let read = english().tracks.into();
                 store
-                    .put_reading("third".into(), path.into(), 1, english().tracks, 1)
+                    .put_reading("third".into(), path.into(), 1, read, 1)
                     .await
                     .unwrap();
             }
@@ -10815,7 +10820,7 @@ mod tests {
             .unwrap();
         let tracks = english().tracks;
         store
-            .put_reading("third".into(), "third.mkv".into(), 1, tracks, 1)
+            .put_reading("third".into(), "third.mkv".into(), 1, tracks.into(), 1)
             .await
             .unwrap();
         let here = ["hold", "hnew", "third"];
@@ -10941,7 +10946,7 @@ mod tests {
             }
             let tracks = russian().tracks;
             store
-                .put_reading("hold".into(), DOUBLE.into(), 1, tracks, 1)
+                .put_reading("hold".into(), DOUBLE.into(), 1, tracks.into(), 1)
                 .await
                 .unwrap();
             let files = vec![episode_file("new/S01E05.mkv", 1, 7, &[(1, 5)])];
@@ -11143,7 +11148,7 @@ mod tests {
             );
             let read = async |hash: &str, path: &str| {
                 store
-                    .put_reading(hash.into(), path.into(), 1, english().tracks, 1)
+                    .put_reading(hash.into(), path.into(), 1, english().tracks.into(), 1)
                     .await
                     .unwrap();
             };
@@ -11205,7 +11210,7 @@ mod tests {
                     hash.to_string(),
                     path.to_string(),
                     1,
-                    read.tracks.clone(),
+                    read.tracks.clone().into(),
                     1,
                 )
                 .await
@@ -13484,6 +13489,7 @@ mod tests {
             resolution: 1080,
             score: 100_000,
             unverified: false,
+            ..Default::default()
         }
     }
 
@@ -14083,7 +14089,7 @@ mod tests {
 
     #[async_trait]
     impl crate::acquire::Prober for SoundAt {
-        async fn probe(&self, url: &str) -> Result<Vec<Track>, ProbeError> {
+        async fn probe(&self, url: &str) -> Result<Probed, ProbeError> {
             let meanwhile = self.meanwhile.lock().unwrap().take();
             match meanwhile {
                 Some((store, Meanwhile::ALanguageSettingChanges)) => {
@@ -14097,7 +14103,7 @@ mod tests {
                     .await
                     .unwrap(),
                 Some((store, Meanwhile::AFileIsReadAgain(hash, path, tracks))) => store
-                    .put_reading(hash.into(), path, 8_000_000_000, tracks, 2)
+                    .put_reading(hash.into(), path, 8_000_000_000, tracks.into(), 2)
                     .await
                     .unwrap(),
                 None => {}
@@ -14109,7 +14115,8 @@ mod tests {
             if self.corrupt.lock().unwrap().contains(url) {
                 return Err(ProbeError::Corrupt);
             }
-            self.sounds.get(url).cloned().ok_or(ProbeError::Transient)
+            let tracks = self.sounds.get(url).cloned();
+            tracks.map(Probed::from).ok_or(ProbeError::Transient)
         }
     }
 
@@ -14676,7 +14683,7 @@ mod tests {
                 for (file, read) in record.read_files().iter().zip(reads) {
                     let path = file.path.clone();
                     store
-                        .put_reading(hash.into(), path, file.bytes, read.tracks, 1)
+                        .put_reading(hash.into(), path, file.bytes, read.tracks.into(), 1)
                         .await
                         .unwrap();
                 }
@@ -16524,7 +16531,8 @@ mod tests {
             let store = &shelf.app.store;
             let read = |episode: (u32, u32), at: u64| {
                 let path = Shelf::old_path(episode);
-                store.put_reading("hold".into(), path, 8_000_000_000, russian().tracks, at)
+                let read = russian().tracks.into();
+                store.put_reading("hold".into(), path, 8_000_000_000, read, at)
             };
             read(E1, now_secs() - 3600).await.unwrap();
             shelf.day().await;
@@ -17168,7 +17176,7 @@ mod tests {
             let store = shelf.app.store.clone();
             async move {
                 let path = Shelf::old_path(E1);
-                let tracks = english().tracks;
+                let tracks = english().tracks.into();
                 let read = store.put_reading("hold".into(), path, 8_000_000_000, tracks, at);
                 read.await.unwrap();
             }
@@ -18650,6 +18658,7 @@ mod tests {
                             resolution,
                             score: 10,
                             unverified: false,
+                            ..Default::default()
                         }),
                     },
                 )
@@ -18811,6 +18820,7 @@ mod tests {
             resolution: 1080,
             score: 10,
             unverified,
+            ..Default::default()
         };
         for why in [Why::Subtitles, Why::AssumedSound] {
             assert!(!keeps_the_tier(
@@ -18850,6 +18860,7 @@ mod tests {
             resolution,
             score: 10,
             unverified,
+            ..Default::default()
         };
         let good = rec(OwnedStatus::Verified, Some(q(1080, 3_000, false)));
         assert!(!needs_attention([&good], 1080));
@@ -18888,6 +18899,7 @@ mod tests {
                 resolution,
                 score,
                 unverified: false,
+                ..Default::default()
             }),
         };
         store
@@ -18920,6 +18932,7 @@ mod tests {
             resolution,
             score: 2_000_000,
             unverified: false,
+            ..Default::default()
         };
         assert_eq!(
             release::is_target_improvement(&best, &cand(720, 6_000), prefs),
@@ -18964,6 +18977,7 @@ mod tests {
                 resolution: 1080,
                 score,
                 unverified: false,
+                ..Default::default()
             }),
         };
         // "aweb" sorts BEFORE "zremux" — the old code baselined off the first (worse) copy.
@@ -19044,6 +19058,7 @@ mod tests {
                     resolution: 720,
                     score: 1,
                     unverified: false,
+                    ..Default::default()
                 },
                 &app.config.get().acquisition.prefs
             ),
@@ -19188,6 +19203,7 @@ mod tests {
                         resolution: 2160,
                         score: 1_008_000,
                         unverified: false,
+                        ..Default::default()
                     }),
                 },
             )
@@ -19416,6 +19432,7 @@ mod tests {
             resolution: 2160,
             score: 1_008_000,
             unverified: false,
+            ..Default::default()
         });
         store
             .put_owned("a2160".into(), a2160.clone())
@@ -19427,6 +19444,7 @@ mod tests {
             resolution: 1080,
             score: 500_000,
             unverified: false,
+            ..Default::default()
         });
         store.put_owned("b1080".into(), b1080).await.unwrap();
         let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -20048,6 +20066,7 @@ mod tests {
                 resolution: 1080,
                 score: 5,
                 unverified: false,
+                ..Default::default()
             },
         };
         assert!(
@@ -20154,6 +20173,7 @@ mod tests {
                 resolution: 1080,
                 score: 9_999_999,
                 unverified: false,
+                ..Default::default()
             }),
         ] {
             let store = mem_store().await;
@@ -20703,6 +20723,7 @@ mod tests {
                 resolution: 1080,
                 score: 9_999_999,
                 unverified: false,
+                ..Default::default()
             },
         ] {
             let ranked = rank_changes(
@@ -22084,6 +22105,7 @@ mod tests {
             resolution: 1080,
             score,
             unverified: false,
+            ..Default::default()
         }
     }
     fn q1080_bluray() -> crate::release::QualitySummary {
@@ -22093,6 +22115,7 @@ mod tests {
             resolution: 1080,
             score: 2,
             unverified: false,
+            ..Default::default()
         }
     }
     fn q2160_remux() -> crate::release::QualitySummary {
@@ -22102,6 +22125,7 @@ mod tests {
             resolution: 2160,
             score: 9,
             unverified: false,
+            ..Default::default()
         }
     }
     fn q720_web() -> crate::release::QualitySummary {
@@ -22111,6 +22135,7 @@ mod tests {
             resolution: 720,
             score: 1,
             unverified: false,
+            ..Default::default()
         }
     }
 
@@ -24265,6 +24290,7 @@ mod tests {
                 resolution: 1080,
                 score: 9_999_999,
                 unverified: false,
+                ..Default::default()
             }),
         ] {
             let h = show_harness_singleton_720_ep().await;
@@ -25169,6 +25195,7 @@ mod tests {
             resolution: 0,
             score: 1,
             unverified: true,
+            ..Default::default()
         }
     }
 
@@ -33765,6 +33792,7 @@ mod tests {
                         resolution: 2160,
                         score: 5,
                         unverified: false,
+                        ..Default::default()
                     }),
                     ..hold.clone()
                 },
@@ -34418,13 +34446,14 @@ mod tests {
     }
     #[async_trait]
     impl crate::acquire::Prober for PickingProber {
-        async fn probe(&self, _url: &str) -> Result<Vec<Track>, ProbeError> {
+        async fn probe(&self, _url: &str) -> Result<Probed, ProbeError> {
             pick_request(&self.store, self.picked, crate::picking::PickState::Waiting).await;
             Ok(vec![Track {
                 kind: TrackKind::Audio,
                 language: Some("eng".into()),
                 assumed: false,
-            }])
+            }]
+            .into())
         }
     }
 

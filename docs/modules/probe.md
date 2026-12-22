@@ -19,3 +19,34 @@ A failed fetch is `Transient`, except that a 429 is `Busy` and a 403, 404 or 410
 A fetch's check treats all three alike, and the reading job does not (`acquire.md`, `language_check.md`).
 A failed read of a trailing `moov` gives none of them, whatever its status, since the suffix read that follows gives the answer (`a_refused_read_of_a_trailing_moov_leaves_the_answer_to_the_suffix`).
 The suffix/tail fetch and the targeted trailing-`moov` read still require `206` (a `200` returns the head, not the requested offset).
+
+## The video
+
+`probe_tracks`, `parse_mkv_tracks` and `parse_mp4_tracks` answer a `Probed`: the tracks and a `Video`, read from the same bytes with no request more (rule 14 of the points design).
+A `Video` has the codec, the picture and the size of the image, and leaves out what the container does not say.
+Only the container's own fields are read, and not the headers of the video stream, so a file that leaves them out is judged by its name.
+
+| | MKV | MP4 |
+|---|---|---|
+| Codec | `CodecID`: `V_MPEGH/ISO/HEVC`, `V_AV1`, `V_MPEG4/ISO/AVC`, and any other is `Another` | The first sample entry of `stsd`: `hvc1`, `hev1`, `dvh1` and `dvhe` are HEVC, `av01` and `dav1` AV1, `avc1` and `avc3` H.264, and any other is `Another` |
+| Size | `PixelWidth` and `PixelHeight` in `Video` | The width and height of the sample entry |
+| Transfer | `TransferCharacteristics` in `Video`'s `Colour` | A `colr` box of the type `nclx` |
+| Dolby Vision | A `BlockAdditionMapping` of the type `dvcC` or `dvvC` | A `dvcC` or `dvvC` box |
+
+A Dolby Vision record decides the picture before the transfer does.
+The high four bits of its fifth byte say which other picture the file has: 0 is `DolbyVisionOnly`, and any other `DolbyVisionWithHdr10`, whatever that picture is.
+Without a record, transfer 16 is `Hdr10`, 18 is `Hlg`, and 1, 4 to 8, 11 and 13 to 15 are `Sdr`.
+Any other transfer, or none, says nothing (`an_mkv_says_its_codec_picture_and_size`, `an_mp4_does_too`).
+HDR10+ is not in the part the probe reads, so such a file reads as `Hdr10`.
+
+A track that holds a still image, such as a cover, is not the video.
+Of several others the one with the most pixels is, since the second layer of Dolby Vision profile 7 can be a smaller track of its own (`a_cover_picture_is_not_the_video`).
+
+The languages of a file are never lost to its video.
+Whatever is wrong inside the description of a video track leaves an empty `Video` for the file and the tracks as they are (`a_cut_or_broken_video_element_leaves_the_languages_read`).
+A second video track that can be read does not stand in for a broken one, which may be the larger.
+Every element and box is read within its parent, and each step moves on by at least its head, so no value makes the parse read outside the fetched bytes or loop (`no_changed_byte_and_no_cut_stops_the_parse`).
+
+`Video::resolution` gives the higher of the resolutions the width and the height stand for: 3,000 wide or 2,000 high is 2160p, 2,300 or 1,400 is 1440p, 1,700 or 1,000 is 1080p, 1,100 or 700 is 720p, 900 or 560 is 576p, and less is 480p.
+A film stored without its black bars at 1920 by 802 is therefore 1080p (`the_size_gives_the_resolution`).
+`Video` is stored with a reading, so the rule about renamed fields and variants holds for it too, and for `points::Codec` and `points::Picture`.

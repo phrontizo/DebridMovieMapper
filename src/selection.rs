@@ -1532,6 +1532,7 @@ mod tests {
             resolution,
             score,
             unverified: false,
+            ..Default::default()
         })
     }
 
@@ -4696,7 +4697,7 @@ mod tests {
                     hash.into(),
                     path_of(hash),
                     reading.bytes,
-                    reading.tracks,
+                    reading.tracks.into(),
                     reading.at,
                 )
                 .await

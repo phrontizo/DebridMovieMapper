@@ -2202,6 +2202,7 @@ mod tests {
                 resolution,
                 score: 1,
                 unverified: false,
+                ..Default::default()
             });
             store
                 .put_authoritative(hash.clone(), rec.request.metadata.clone())

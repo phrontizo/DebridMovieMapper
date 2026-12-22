@@ -9,7 +9,9 @@ The selection repoint, dedup, `observe`'s pack gate and an upgrade's prune ask w
 
 ## A reading
 
-A `Reading` holds the tracks read from one file, when they were read (`at`), the file's size (`bytes`) and when the upgrade engine last searched for a replacement and found nothing (`searched_at`).
+A `Reading` holds the tracks read from one file, when they were read (`at`), the file's size (`bytes`), when the upgrade engine last searched for a replacement and found nothing (`searched_at`), and what was read of its picture (`video`, `probe.md`).
+`video` is `None` in a reading written before DMM read the picture.
+Its tracks stay valid, so the file counts as before until it is read once more (rule 16 of the points design, `a_reading_from_before_is_still_judged_for_its_languages`).
 It holds the tracks and not a verdict, so a changed setting, or a correction that moves the file to another title, needs no new read (rule 14).
 A file whose tracks could not be parsed in three runs of the reading job in a row has a reading with no tracks (`language_check.md`).
 The store keeps the readings in its `file_languages` table (`store.md`), and `Readings` is all of them, by lowercased hash, then path.
@@ -17,11 +19,16 @@ A row that does not decode is `None` there, and its file is `Due`.
 
 ## Which files are read
 
-`files_to_read` gives the files of a torrent's record that the reading job reads, whether it has read them yet or not (rule 1).
+`files_to_read` gives the files of a torrent's record that the reading job reads for their languages, whether it has read them yet or not (rule 1).
 Each is an MKV or MP4 placed as a film or on an episode, in a `Verified` record that counts and whose files are read.
 A torrent DMM fetched that holds a single copy has none, because the check of its fetch read that copy.
 When a reading of such a torrent does not decode and it has no other of that copy, the copy is read again (rule 11, `a_fetched_copy_whose_reading_does_not_decode_is_due`).
 The copies are counted before the container is looked at, so in a fetched pack of one MKV and one AVI the MKV is read.
+
+`files_to_see` gives those the job still has to read for their picture (rule 16 of the points design).
+They are the same files and the single copies DMM fetched, each with no reading or with one that has no `video` (`a_file_is_due_for_its_picture_until_it_was_read_for_it`).
+A file is never `Due` for its picture alone, so a fetched single counts as its fetch left it until the job reads it.
+Then its languages are stored too, and it is judged by them like any other file.
 
 ## A decision to keep a file
 
@@ -132,6 +139,15 @@ It also holds for a kept file placed on no title, so that its torrent is not rem
 
 `as_judged` gives a record whose files have `quality.unverified` set as their tracks say: false for `Passed`, true for `Unchecked`, and as recorded for the rest (rule 19).
 The planners rank that copy of the record, and it is never written back (`as_judged_sets_only_what_the_tracks_answer`).
+
+It also puts the kinds of `points.md` on each file's quality, a kept file's too (rules 14 and 15 of the points design):
+
+- `codec` and `picture` are what was read from the file, and where the file says nothing what its own name, its folders' and the release's say, in that order (`the_file_wins_over_its_name`).
+  A file that reads as HDR10 is HDR10+ when one of those names says so (`hdr10_is_hdr10_plus_when_the_name_says_so`).
+- `image_resolution` is the resolution the size of the image stands for, only where the quality has none from a name.
+  `QualitySummary::kinds` counts it, and `resolution` stays 0, since dedup, the selection repoint and the upgrade pass still compare that field and no copy is to move by a size yet (`the_size_of_the_picture_counts_only_where_no_name_gives_a_resolution`).
+- `kinds_due` is true for a file of `files_to_see`, and for a copy whose files are unread.
+
 `states_the_language` is true for a file whose tracks state a wanted language, and the test of a file's name for a dub is then not made (rule 21).
 
 `settled_at(now)` marks the files of torrents added by hand that were read with the wrong sound less than `SETTLE_SECS` (a day) before `now` (ruling AJ of the unread-files plan).

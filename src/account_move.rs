@@ -1247,6 +1247,7 @@ mod tests {
             resolution,
             score: 100,
             unverified: false,
+            ..Default::default()
         }
     }
 
@@ -1571,7 +1572,7 @@ mod tests {
     // ── start ────────────────────────────────────────────────────────────────
 
     use crate::acquire::{Prober, TitleCheck, TitleValidator};
-    use crate::probe::{ProbeError, Track};
+    use crate::probe::{ProbeError, Probed};
     use crate::provider::{DebridProvider, MockProvider};
     use crate::rd_client::{Torrent, TorrentFile, TorrentInfo};
     use crate::settings::Settings;
@@ -2809,11 +2810,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Prober for Probe {
-        async fn probe(&self, url: &str) -> Result<Vec<Track>, ProbeError> {
+        async fn probe(&self, url: &str) -> Result<Probed, ProbeError> {
             if url.contains("corrupt") {
                 Err(ProbeError::Corrupt)
             } else {
-                Ok(Vec::new())
+                Ok(Probed::default())
             }
         }
     }
@@ -3813,7 +3814,7 @@ mod tests {
         }
         #[async_trait::async_trait]
         impl Prober for Unasked {
-            async fn probe(&self, _url: &str) -> Result<Vec<Track>, ProbeError> {
+            async fn probe(&self, _url: &str) -> Result<Probed, ProbeError> {
                 panic!("nothing is probed")
             }
         }
@@ -4063,7 +4064,7 @@ mod tests {
             ("/Two.2002.720p.mkv", 2 * GB),
         ] {
             store
-                .put_reading("set".into(), path.into(), bytes, vec![], 1)
+                .put_reading("set".into(), path.into(), bytes, Default::default(), 1)
                 .await
                 .unwrap();
             let keep = crate::languages::Keep {

@@ -775,9 +775,9 @@ A swap or prune waits while a player is reading one of the copies it changes (a 
 - `src/scraper.rs`: `Scraper` trait + `TorrentioScraper` — queries a Stremio-compatible addon for candidate streams, paced (`SCRAPER_MIN_INTERVAL_MS`) and backing off on `429`.
 - `src/selection.rs`: switches a library slot to a better copy already in the account (the scan loop runs it after dedup).
 - `src/release.rs`: Parses candidates into `ReleaseInfo` and scores/ranks them with the quality preferences.
-- `src/probe.rs`: Hand-rolled MKV/MP4 track reader — fetches the first 4 MB of a CDN URL to verify audio/subtitle languages, plus one targeted read when the track list lies further in: a trailing MP4 `moov` at its exact offset (falling back to the file's last 4 MB when that read fails), or up to 8 MB from the start of an MKV whose `Tracks` element runs past the first 4 MB.
+- `src/probe.rs`: Hand-rolled MKV/MP4 track reader — fetches the first 4 MB of a CDN URL to verify audio/subtitle languages and to read the codec and the picture, plus one targeted read when the track list lies further in: a trailing MP4 `moov` at its exact offset (falling back to the file's last 4 MB when that read fails), or up to 8 MB from the start of an MKV whose `Tracks` element runs past the first 4 MB.
 - `src/languages.rs`: What a file's sound and subtitle languages count as against the current settings.
-- `src/language_check.rs`: The reading job, which reads the languages of the library's files that nobody has read.
+- `src/language_check.rs`: The reading job, which reads the languages and the picture of the library's files that nobody has read.
 - `src/read_activity.rs`: In-memory proxy read-activity tracker, per torrent, that holds back swaps, prunes and removals while a file is being read (with a start-up grace).
 - `src/wanted.rs`: Pure reconcile-core — diffs each title's listers against owned content and emits acquire/remove decisions (the removal lifecycle rules).
 - `src/watchlist.rs`: The watchlist entry types and the pure list rules (started watching, finished), plus `maintain_lists` and `assign_direct_adds`, which apply them to the store.

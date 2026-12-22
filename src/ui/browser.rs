@@ -1134,6 +1134,7 @@ fn hd() -> QualitySummary {
         resolution: 1080,
         score: 0,
         unverified: false,
+        ..Default::default()
     }
 }
 
@@ -1969,7 +1970,7 @@ async fn hold_marked_bad(app: &AppState, alex: &UserRecord, james: &UserRecord, 
                 pack_hash.clone(),
                 pack_file(e),
                 1_500_000_000,
-                tracks,
+                tracks.into(),
                 ago(1),
             )
             .await

@@ -23,6 +23,7 @@ A camera recording and an untagged source both have tier 0 and are `None`.
 
 `Kinds` holds one kind of each row, with `None` for a kind that nothing says.
 `release::ReleaseInfo::kinds` gives those of a release's name, and `release.md` says how a name is read.
+`release::QualitySummary::kinds` gives those of a copy's file: of its names as the quality is stored, and of the file itself on a record `languages::Judged::as_judged` hands out (`languages.md`).
 `Kinds::known` is true when both the resolution and the source are known.
 
 ## The points

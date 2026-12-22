@@ -1042,7 +1042,7 @@ mod tests {
 mod job_tests {
     use super::*;
     use crate::acquire::{Prober, TitleCheck, TitleValidator};
-    use crate::probe::{ProbeError, Track, TrackKind};
+    use crate::probe::{ProbeError, Probed, Track, TrackKind};
     use crate::provider::{DebridProvider, MockProvider};
     use crate::rd_client::{AddMagnetResponse, Torrent, TorrentFile, TorrentInfo};
     use crate::release::RawCandidate;
@@ -1076,8 +1076,8 @@ mod job_tests {
     struct CannedProber(Result<Vec<Track>, ProbeError>);
     #[async_trait]
     impl Prober for CannedProber {
-        async fn probe(&self, _url: &str) -> Result<Vec<Track>, ProbeError> {
-            self.0.clone()
+        async fn probe(&self, _url: &str) -> Result<Probed, ProbeError> {
+            self.0.clone().map(Probed::from)
         }
     }
 
@@ -1187,6 +1187,7 @@ mod job_tests {
             resolution: 1080,
             score: 10,
             unverified: false,
+            ..Default::default()
         }
     }
 
@@ -2034,7 +2035,7 @@ mod job_tests {
     }
     #[async_trait]
     impl Prober for SwitchingProber {
-        async fn probe(&self, _url: &str) -> Result<Vec<Track>, ProbeError> {
+        async fn probe(&self, _url: &str) -> Result<Probed, ProbeError> {
             let gate = self.gate.clone();
             tokio::spawn(async move {
                 let _switched = gate.switch(Duration::from_secs(10)).await;
@@ -2046,7 +2047,8 @@ mod job_tests {
                 kind: TrackKind::Audio,
                 language: Some("eng".into()),
                 assumed: false,
-            }])
+            }]
+            .into())
         }
     }
 
@@ -2204,13 +2206,14 @@ mod job_tests {
     }
     #[async_trait]
     impl Prober for CountingProber {
-        async fn probe(&self, _url: &str) -> Result<Vec<Track>, ProbeError> {
+        async fn probe(&self, _url: &str) -> Result<Probed, ProbeError> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(vec![Track {
                 kind: TrackKind::Audio,
                 language: Some(self.language.into()),
                 assumed: false,
-            }])
+            }]
+            .into())
         }
     }
 
@@ -2295,7 +2298,7 @@ mod job_tests {
     }
     #[async_trait]
     impl Prober for FetchingProber {
-        async fn probe(&self, _url: &str) -> Result<Vec<Track>, ProbeError> {
+        async fn probe(&self, _url: &str) -> Result<Probed, ProbeError> {
             let _ = self
                 .store
                 .set_pick_state(&self.waiting, PickState::Fetching { since: now_secs() })
@@ -2304,7 +2307,8 @@ mod job_tests {
                 kind: TrackKind::Audio,
                 language: Some("eng".into()),
                 assumed: false,
-            }])
+            }]
+            .into())
         }
     }
 
@@ -2366,13 +2370,14 @@ mod job_tests {
     }
     #[async_trait]
     impl Prober for ArmingProber {
-        async fn probe(&self, _url: &str) -> Result<Vec<Track>, ProbeError> {
+        async fn probe(&self, _url: &str) -> Result<Probed, ProbeError> {
             self.switch.arm_after(2, self.per_commit);
             Ok(vec![Track {
                 kind: TrackKind::Audio,
                 language: Some("eng".into()),
                 assumed: false,
-            }])
+            }]
+            .into())
         }
     }
 
@@ -2625,7 +2630,7 @@ mod job_tests {
     }
     #[async_trait]
     impl Prober for DeferringOnceProber {
-        async fn probe(&self, _url: &str) -> Result<Vec<Track>, ProbeError> {
+        async fn probe(&self, _url: &str) -> Result<Probed, ProbeError> {
             if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
                 return Err(ProbeError::Transient);
             }
@@ -2633,7 +2638,8 @@ mod job_tests {
                 kind: TrackKind::Audio,
                 language: Some("eng".into()),
                 assumed: false,
-            }])
+            }]
+            .into())
         }
     }
 
@@ -2641,7 +2647,7 @@ mod job_tests {
     struct AlwaysDeferringProber;
     #[async_trait]
     impl Prober for AlwaysDeferringProber {
-        async fn probe(&self, _url: &str) -> Result<Vec<Track>, ProbeError> {
+        async fn probe(&self, _url: &str) -> Result<Probed, ProbeError> {
             Err(ProbeError::Transient)
         }
     }
@@ -3590,7 +3596,7 @@ mod job_tests {
     }
     #[async_trait]
     impl Prober for ConfigChangingProber {
-        async fn probe(&self, _url: &str) -> Result<Vec<Track>, ProbeError> {
+        async fn probe(&self, _url: &str) -> Result<Probed, ProbeError> {
             let handle = self.config.get().expect("set before the run");
             let mut config = (*handle.get()).clone();
             config.upgrade.idle_secs = 86_400;
@@ -3599,7 +3605,8 @@ mod job_tests {
                 kind: TrackKind::Audio,
                 language: Some("eng".into()),
                 assumed: false,
-            }])
+            }]
+            .into())
         }
     }
 

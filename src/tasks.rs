@@ -2285,11 +2285,13 @@ pub(crate) fn media_type_of(kind: MediaKind) -> MediaType {
 /// (rule 4): a copy the scan places in a torrent added directly, a copy new to a torrent's record,
 /// and a copy the backfill gives a quality or heals ([`backfill_owned_quality`]). It is
 /// read from the file's name, with every axis the name leaves untagged filled from the TORRENT name
-/// (an axis the file name tags wins). Every axis neither name tags is recorded as 0 — UNKNOWN, the
-/// lowest at its resolution (see [`crate::release::is_unknown_quality`]), so a known cached
-/// release may replace it. A file ABOVE the resolution ceiling keeps its real resolution
-/// ([`QualitySummary::of_owned`]): recording it as `None` would make it read as unknown-lowest,
-/// whereas it must stay under the corrective-downgrade rules (`ALLOW_RESOLUTION_DOWNGRADE`).
+/// (an axis the file name tags wins). The codec and the picture are read from the names of its
+/// folders too, before the torrent's ([`crate::release::NamedKinds`]). A resolution or a source
+/// neither name tags is recorded as 0 — UNKNOWN, the lowest at its resolution (see
+/// [`crate::release::is_unknown_quality`]), so a known cached release may replace it. A file ABOVE
+/// the resolution ceiling keeps its real resolution ([`QualitySummary::of_owned`]): recording it as
+/// `None` would make it read as unknown-lowest, whereas it must stay under the corrective-downgrade
+/// rules (`ALLOW_RESOLUTION_DOWNGRADE`).
 ///
 /// A summary is flagged `unverified` iff the file isn't MKV/MP4 — a container the probe can never
 /// read (e.g. `.avi`), so the upgrade pass may replace it with an equal-quality checked copy. A
@@ -2303,6 +2305,7 @@ fn mirror_quality(
     file: &crate::rd_client::TorrentFile,
     prefs: &crate::config::QualityPrefs,
 ) -> crate::release::QualitySummary {
+    use crate::release::NamedKinds;
     let name = file
         .path
         .rsplit('/')
@@ -2324,6 +2327,7 @@ fn mirror_quality(
     } else {
         &info.filename
     };
+    let mut release = NamedKinds::default();
     if !torrent_name.is_empty() {
         use crate::release::Source;
         let t = crate::release::parse(&crate::release::RawCandidate {
@@ -2339,14 +2343,20 @@ fn mirror_quality(
         if r.source == Source::Other && !matches!(t.source, Source::Cam | Source::Other) {
             r.source = t.source;
         }
+        // For the score alone, which reads no folder's name.
         r.codec = r.codec.or(t.codec);
         r.picture = r.picture.or(t.picture);
+        release = NamedKinds::of_release(&t);
     }
     r.cached = true; // present in the provider listing == available
-    let mut summary = crate::release::QualitySummary::of_owned(&r, prefs);
-    // `r.container` is `Container::from_name` of the file name parsed above.
-    summary.unverified = !r.container.is_verifiable();
-    summary
+    let named = NamedKinds::of_path(&file.path).or(release);
+    crate::release::QualitySummary {
+        // `r.container` is `Container::from_name` of the file name parsed above.
+        unverified: !r.container.is_verifiable(),
+        codec: named.codec,
+        picture: named.picture,
+        ..crate::release::QualitySummary::of_owned(&r, prefs)
+    }
 }
 
 /// The quality of the largest video file of `info` the VFS serves
@@ -2393,8 +2403,11 @@ fn largest_file_quality(
 /// directly among them, keeps the quality of the release it fetched, and a `Pending` one gets its
 /// quality from `observe`.
 ///
-/// Each write is a compare-and-set on the one file ([`Store::set_copy_quality_if`]) or on the
-/// unread quality ([`Store::set_unread_quality_if`]), so a quality `observe` or an upgrade wrote
+/// A copy whose quality holds neither a codec nor a picture, whatever its torrent's origin, takes
+/// those the names state and keeps the rest: its quality was written before they were read.
+///
+/// Each write is a compare-and-set on the files it names ([`Store::set_copy_qualities_if`]) or on
+/// the unread quality ([`Store::set_unread_quality_if`]), so a quality `observe` or an upgrade wrote
 /// meanwhile wins, and a record forgotten meanwhile is never written back. The other films of a
 /// set keep theirs.
 ///
@@ -2423,20 +2436,25 @@ pub(crate) async fn backfill_owned_quality(
             continue;
         };
         let heals = rec.origin == Origin::AddedDirectly;
-        // Each quality to write, with the file it goes to (`None`: the unread quality) and the
-        // quality the store must still hold.
-        let mut writes = Vec::new();
-        match &rec.files {
+        let written = match &rec.files {
             Files::Unread { quality, .. } => {
-                if may_backfill(quality.as_ref(), heals) {
-                    if let Some(new) = largest_file_quality(info, prefs)
-                        .and_then(|reading| backfilled_quality(quality.as_ref(), reading, heals))
-                    {
-                        writes.push((None, quality.clone(), new));
-                    }
+                if !may_backfill(quality.as_ref(), heals) {
+                    continue;
                 }
+                let new = largest_file_quality(info, prefs)
+                    .and_then(|reading| backfilled_quality(quality.as_ref(), reading, heals));
+                let Some(new) = new else {
+                    continue;
+                };
+                store
+                    .set_unread_quality_if(hash.clone(), quality.clone(), new)
+                    .await
+                    .map(usize::from)
             }
             Files::Read(files) => {
+                // One write for all the files of a torrent: the first pass after a build that reads
+                // more from the names writes nearly every file of the library.
+                let mut writes = Vec::new();
                 let copies: std::collections::BTreeSet<usize> = rec
                     .titles
                     .iter()
@@ -2451,29 +2469,18 @@ pub(crate) async fn backfill_owned_quality(
                     };
                     let reading = mirror_quality(info, listed_file, prefs);
                     if let Some(new) = backfilled_quality(file.quality.as_ref(), reading, heals) {
-                        writes.push((Some(file.path.clone()), file.quality.clone(), new));
+                        writes.push((file.path.clone(), file.quality.clone(), new));
                     }
                 }
-            }
-        }
-        for (path, expected, new) in writes {
-            let written = match path {
-                Some(path) => {
-                    store
-                        .set_copy_quality_if(hash.clone(), path, expected, new)
-                        .await
+                if writes.is_empty() {
+                    continue;
                 }
-                None => {
-                    store
-                        .set_unread_quality_if(hash.clone(), expected, new)
-                        .await
-                }
-            };
-            match written {
-                Ok(true) => filled += 1,
-                Ok(false) => {}
-                Err(e) => warn!("quality backfill for {} failed: {}", short_hash(hash), e),
+                store.set_copy_qualities_if(hash.clone(), writes).await
             }
+        };
+        match written {
+            Ok(n) => filled += n,
+            Err(e) => warn!("quality backfill for {} failed: {}", short_hash(hash), e),
         }
     }
     if filled > 0 {
@@ -2486,17 +2493,25 @@ pub(crate) async fn backfill_owned_quality(
 }
 
 /// Whether [`backfill_owned_quality`] reads a copy whose quality is `stored` at all: one with
-/// none, whatever its torrent's origin, and, in a torrent added directly (`heals`), one whose
-/// resolution or source tier is untagged. A quality that tags both axes is never read again.
+/// none, whatever its torrent's origin, one with neither a codec nor a picture ([`lacks_kinds`]),
+/// and, in a torrent added directly (`heals`), one whose resolution or source tier is untagged.
 fn may_backfill(stored: Option<&crate::release::QualitySummary>, heals: bool) -> bool {
-    stored.is_none_or(|q| heals && (q.resolution == 0 || q.source_tier == 0))
+    stored.is_none_or(|q| lacks_kinds(q) || (heals && (q.resolution == 0 || q.source_tier == 0)))
+}
+
+/// Whether `q` holds neither a codec nor a picture: every quality written before they were read
+/// does, and so does one of names that state neither, whose names are then read again at each
+/// backfill.
+fn lacks_kinds(q: &crate::release::QualitySummary) -> bool {
+    q.codec.is_none() && q.picture.is_none()
 }
 
 /// What [`backfill_owned_quality`] writes over `stored` from a copy's `reading`, or `None` when
 /// it writes nothing: the reading where there is no quality; in a torrent added directly
 /// (`heals`), a reading that tags an axis the stored quality left at 0 and untags none, keeping
 /// the stored `unverified` flag (`observe` sets it on a copy whose audio it could not check, and
-/// the heal fixes the axes, never that flag).
+/// the heal fixes the axes, never that flag); and otherwise the stored quality with the codec and
+/// the picture of the reading, where it has neither and the reading has one.
 fn backfilled_quality(
     stored: Option<&crate::release::QualitySummary>,
     reading: crate::release::QualitySummary,
@@ -2509,9 +2524,16 @@ fn backfilled_quality(
         || (old.source_tier == 0 && reading.source_tier != 0);
     let loses_none = (old.resolution == 0 || reading.resolution != 0)
         && (old.source_tier == 0 || reading.source_tier != 0);
-    (heals && tags_more && loses_none).then_some(crate::release::QualitySummary {
-        unverified: reading.unverified || old.unverified,
-        ..reading
+    if heals && tags_more && loses_none {
+        return Some(crate::release::QualitySummary {
+            unverified: reading.unverified || old.unverified,
+            ..reading
+        });
+    }
+    (lacks_kinds(old) && !lacks_kinds(&reading)).then(|| crate::release::QualitySummary {
+        codec: reading.codec,
+        picture: reading.picture,
+        ..old.clone()
     })
 }
 
@@ -7015,6 +7037,143 @@ mod tests {
         );
     }
 
+    /// `quality` with the codec `codec`.
+    fn in_codec(
+        codec: crate::points::Codec,
+        quality: crate::release::QualitySummary,
+    ) -> crate::release::QualitySummary {
+        crate::release::QualitySummary {
+            codec: Some(codec),
+            ..quality
+        }
+    }
+
+    /// Rules 13 and 15 of the points design: the file's name, then its folders', then the torrent's,
+    /// and Dolby Vision alone is what the nearest source makes it.
+    #[test]
+    fn mirror_quality_holds_the_codec_and_the_picture_of_the_names() {
+        use crate::points::Codec::{Hevc, H264};
+        use crate::points::Picture::{DolbyVisionOnly, DolbyVisionWithHdr10, Hdr10, Sdr};
+        let prefs = crate::config::AcquisitionConfig::default().prefs;
+        for (torrent, path, codec, picture) in [
+            (
+                "Show S01 1080p WEB-DL x265 HDR",
+                "Show - S01E01.mkv",
+                Some(Hevc),
+                Some(Hdr10),
+            ),
+            (
+                "Show S01 1080p WEB-DL x265 HDR",
+                "Show - S01E01 x264 SDR.mkv",
+                Some(H264),
+                Some(Sdr),
+            ),
+            (
+                "Show S01 1080p WEB-DL x265 HDR",
+                "Show S01 x264 SDR/Show - S01E01.mkv",
+                Some(H264),
+                Some(Sdr),
+            ),
+            (
+                "Film 2020 UHD BluRay 2160p",
+                "Film.DV.mkv",
+                None,
+                Some(DolbyVisionWithHdr10),
+            ),
+            (
+                "Film 2020 WEB-DL 2160p",
+                "Film.DV.mkv",
+                None,
+                Some(DolbyVisionOnly),
+            ),
+            (
+                "Film 2020 2160p",
+                "Film.BluRay/Film.DV.mkv",
+                None,
+                Some(DolbyVisionWithHdr10),
+            ),
+            ("Film 2020 2160p", "Film.mkv", None, None),
+        ] {
+            let info = listing_with("h", torrent, &[(path, 2_000_000_000)]);
+            let quality = mirror_quality(&info, &info.files[0], &prefs);
+            assert_eq!(
+                (quality.codec, quality.picture),
+                (codec, picture),
+                "{path} in {torrent}"
+            );
+        }
+    }
+
+    /// A quality written before the codec and the picture were read takes them from the names, one
+    /// of a copy DMM fetched too, and keeps all else it holds. A quality that has either is left
+    /// alone, and nothing is written twice.
+    #[tokio::test]
+    async fn the_backfill_gives_qualities_written_before_their_codec_and_picture() {
+        use crate::points::{Codec, Picture};
+        let store = Store::in_memory();
+        let before = crate::release::QualitySummary {
+            unverified: true,
+            ..qs(720, 3_000, 42)
+        };
+        let has_its_codec = crate::release::QualitySummary {
+            codec: Some(Codec::H264),
+            ..before.clone()
+        };
+        let name = "Film.2019.2160p.BluRay.HDR.x265.mkv";
+        let added = film_added_directly(603, name, Some(before.clone()));
+        let fetched = crate::torrents::fixtures::fetched(
+            &added.titles[0],
+            added.titles.clone(),
+            added.placed().unwrap().files,
+        );
+        let unread = TorrentRecord {
+            files: Files::Unread {
+                episodes: vec![],
+                quality: Some(before.clone()),
+            },
+            ..fetched.clone()
+        };
+        let known = film_added_directly(603, name, Some(has_its_codec.clone()));
+        let silent = film_added_directly(603, "Film.mkv", Some(before.clone()));
+        let mut infos = Vec::new();
+        for (hash, name, rec) in [
+            ("added", name, added),
+            ("fetched", name, fetched),
+            ("unread", name, unread),
+            ("known", name, known),
+            ("silent", "Film.mkv", silent),
+        ] {
+            store.put_torrent(hash.into(), rec).await.unwrap();
+            infos.push(listing_with(hash, "Film", &[(name, 2_000_000_000)]));
+        }
+        let prefs = crate::config::AcquisitionConfig::default().prefs;
+        let infos: Vec<&crate::rd_client::TorrentInfo> = infos.iter().collect();
+        let filled = crate::release::QualitySummary {
+            codec: Some(Codec::Hevc),
+            picture: Some(Picture::Hdr10),
+            ..before.clone()
+        };
+        for written in [3, 0] {
+            let records = store.all_torrents().await;
+            let n = backfill_owned_quality(&store, &prefs, &records, &infos).await;
+            assert_eq!(n, written);
+            for (hash, quality) in [
+                ("added", &filled),
+                ("fetched", &filled),
+                ("unread", &filled),
+                ("known", &has_its_codec),
+                ("silent", &before),
+            ] {
+                let rec = store.get_torrent(hash.into()).await.unwrap();
+                let held = match &rec.files {
+                    Files::Read(files) => files[0].quality.as_ref(),
+                    Files::Unread { quality, .. } => quality.as_ref(),
+                };
+                assert_eq!(held, Some(quality), "{hash}");
+            }
+        }
+    }
+
     /// A settled film `tmdb_id` added directly, whose one file `path` is the film's copy and holds
     /// `quality`.
     fn film_added_directly(
@@ -7037,10 +7196,10 @@ mod tests {
     /// its source tier read, and nothing re-derived a recorded quality: the upgrade engine would then
     /// replace a 2160p film with any cached 1080p release and delete it, with no
     /// `ALLOW_RESOLUTION_DOWNGRADE`. The backfill re-derives such a mirror record's quality when the
-    /// file names now tag an axis it left at 0. An engine record (it holds its scraped release's
-    /// quality) and a record whose names still tag nothing new are left alone. A record added
-    /// directly that `observe` flagged `unverified` (its audio could not be checked) keeps the
-    /// flag through the heal, so the upgrade pass still replaces it.
+    /// file names now tag an axis it left at 0. An engine record, which holds its scraped release's
+    /// quality, keeps its axes and takes the codec alone, and a record whose names still tag nothing
+    /// new is left alone. A record added directly that `observe` flagged `unverified` (its audio
+    /// could not be checked) keeps the flag through the heal, so the upgrade pass still replaces it.
     #[tokio::test]
     async fn backfill_owned_quality_heals_a_mirror_quality_left_untagged_by_an_older_parser() {
         let store = Store::in_memory();
@@ -7089,7 +7248,8 @@ mod tests {
         let infos: Vec<&crate::rd_client::TorrentInfo> = infos.iter().collect();
         assert_eq!(
             backfill_owned_quality(&store, &prefs, &records, &infos).await,
-            2
+            3,
+            "two healed, and the engine record given its codec"
         );
         let unchecked = store
             .get_owned("unchecked".into())
@@ -7118,7 +7278,8 @@ mod tests {
         );
         assert_eq!(
             store.get_owned("eng".into()).await.unwrap().quality,
-            Some(legacy)
+            Some(in_codec(crate::points::Codec::Hevc, legacy)),
+            "its axes are left alone"
         );
         assert_eq!(
             store.get_owned("bare".into()).await.unwrap().quality,
@@ -7323,8 +7484,8 @@ mod tests {
         assert_eq!(healed.resolution, 2160);
         assert_eq!(
             file_quality(&store, "hset", dr_no).await,
-            Some(recorded),
-            "a quality that tags both axes is never read again"
+            Some(in_codec(crate::points::Codec::H264, recorded)),
+            "the axes of a quality that tags both are never read again"
         );
         assert_eq!(
             file_quality(&store, "hset", extras).await,
@@ -7381,9 +7542,10 @@ mod tests {
             Some(own),
             "a copy with no quality takes its own file's reading"
         );
+        // It takes the codec, which no quality of the build before holds, and its axes stay.
         assert_eq!(
             file_quality(&store, "hfetched", skyfall).await,
-            Some(untagged)
+            Some(in_codec(crate::points::Codec::Hevc, untagged))
         );
     }
 
@@ -7509,8 +7671,8 @@ mod tests {
         assert_eq!(filled.resolution, 2160);
         assert_eq!(
             unread_quality(store.get_torrent("huntagged".into()).await.unwrap()),
-            Some(untagged),
-            "a fetched quality is never healed"
+            Some(in_codec(crate::points::Codec::Hevc, untagged)),
+            "a fetched quality is never healed, and takes the codec alone"
         );
     }
 
@@ -8214,7 +8376,7 @@ mod tests {
         let old = "Film (1999)/Film (1999).mkv";
         store.keep_files("aaa".into(), kept_at(old)).await.unwrap();
         store
-            .put_reading("aaa".into(), old.into(), 100, vec![], 1)
+            .put_reading("aaa".into(), old.into(), 100, Default::default(), 1)
             .await
             .unwrap();
 
@@ -9770,6 +9932,7 @@ mod tests {
             resolution,
             score,
             unverified: false,
+            ..Default::default()
         }
     }
 
@@ -13310,7 +13473,7 @@ mod reconcile_wanted_tests {
         store.put_torrent("rus".into(), record).await.unwrap();
         let rus = reading(&["rus"], &["eng"]);
         store
-            .put_reading("rus".into(), "Film.mkv".into(), 9, rus.tracks, 1)
+            .put_reading("rus".into(), "Film.mkv".into(), 9, rus.tracks.into(), 1)
             .await
             .unwrap();
         let ops = plan_reconcile_ops(&store, &[torrent("t1", "rus")], 100, 604_800).await;
@@ -17300,7 +17463,7 @@ mod monitor_episodes_tests {
         for (path, _) in paths {
             let tracks = reading(&["rus"], &["eng"]).tracks;
             store
-                .put_reading("held".into(), path, 9, tracks, 1)
+                .put_reading("held".into(), path, 9, tracks.into(), 1)
                 .await
                 .unwrap();
         }
@@ -19537,6 +19700,7 @@ mod dedup_owned_tests {
                 resolution: 1080,
                 score,
                 unverified: false,
+                ..Default::default()
             }),
         }
     }
@@ -19771,6 +19935,7 @@ mod dedup_owned_tests {
                 resolution,
                 score: 1,
                 unverified,
+                ..Default::default()
             }),
             ..film_file(path, 2_000_000_000, 27205)
         };
@@ -19798,7 +19963,7 @@ mod dedup_owned_tests {
                 let file = record.read_files()[0].clone();
                 let tracks = crate::languages::fixtures::mkv(&[sound], &[subtitles]);
                 store
-                    .put_reading(hash.into(), file.path, file.bytes, tracks, 1)
+                    .put_reading(hash.into(), file.path, file.bytes, tracks.into(), 1)
                     .await
                     .unwrap();
             }
@@ -20542,6 +20707,7 @@ mod dedup_owned_tests {
                 resolution: 2160,
                 score: 100,
                 unverified: false,
+                ..Default::default()
             });
             let mut new = movie_owned(27205, 50);
             if fresh {
@@ -20592,6 +20758,7 @@ mod dedup_owned_tests {
                 resolution,
                 score: 1,
                 unverified: false,
+                ..Default::default()
             }),
             ..film_file(&format!("Film.{tmdb}.mkv"), 2_000_000_000, tmdb)
         };
@@ -20661,6 +20828,7 @@ mod dedup_owned_tests {
                 resolution: 1080,
                 score: 1,
                 unverified: false,
+                ..Default::default()
             }),
             ..film_file(&format!("Film.{tmdb}.mkv"), 2_000_000_000, tmdb)
         };
@@ -20728,6 +20896,7 @@ mod dedup_owned_tests {
                 resolution: 1080,
                 score: 1,
                 unverified: false,
+                ..Default::default()
             }),
             ..episode_file(path, 2_000_000_000, 1399, &[(1, episode)])
         };
@@ -21172,6 +21341,7 @@ mod scan_tick_tests {
                 resolution,
                 score: 1,
                 unverified: false,
+                ..Default::default()
             }),
         }
     }
@@ -25606,6 +25776,7 @@ mod scan_tick_tests {
                 resolution: 720,
                 score: 50,
                 unverified: false,
+                ..Default::default()
             }),
             ..film_file(dmm_file, 4 * GB, 37724)
         };
@@ -25739,6 +25910,7 @@ mod scan_tick_tests {
             resolution: 1080,
             score: 140,
             unverified: false,
+            ..Default::default()
         }
     }
 
@@ -26593,6 +26765,7 @@ mod scan_tick_tests {
                 resolution,
                 score: 1,
                 unverified: false,
+                ..Default::default()
             }),
         };
         store.put_owned("h720".into(), pack(720)).await.unwrap();

@@ -928,6 +928,7 @@ mod tests {
             resolution: 1080,
             score: 120,
             unverified: false,
+            ..Default::default()
         }
     }
 

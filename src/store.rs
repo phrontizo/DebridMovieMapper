@@ -3,7 +3,7 @@ use crate::error::AppError;
 use crate::fetch_pacing::FetchMiss;
 use crate::languages::{Keep, Keeps, Reading, Readings};
 use crate::numbering::{NumberingRow, Numberings};
-use crate::probe::Track;
+use crate::probe::{Probed, Video};
 use crate::rd_client::TorrentInfo;
 use crate::short_hash;
 use crate::titles::TitleRecord;
@@ -4043,41 +4043,53 @@ impl Store {
         Self::flatten_join_app(result)
     }
 
-    /// Write `new` as the quality of the file `path` of the torrent `hash`, whose files are read,
-    /// ONLY while that file still holds `expected` (`None`: no quality), in one read-modify-write
-    /// transaction that touches no other file or field. A compare-and-set, so the quality backfill's
-    /// reading of a copy's file name never overwrites a quality `observe`, an upgrade or another
-    /// backfill wrote meanwhile. Returns `true` if it wrote; `false` when there is no record (none
-    /// is made), its files are unread, it holds no file at `path`, or the file holds another
-    /// quality.
-    pub async fn set_copy_quality_if(
+    /// Write the quality of files of the torrent `hash`, whose files are read, in one
+    /// read-modify-write transaction that touches no other file or field. Each of `writes` is a
+    /// path, the quality the file must still hold (`None`: no quality) and the new one. A
+    /// compare-and-set, so the quality backfill's reading of a copy's file name never overwrites a
+    /// quality `observe`, an upgrade or another backfill wrote meanwhile. Returns how many files it
+    /// wrote: none when there is no record (none is made) or its files are unread, and none for a
+    /// path it holds no file at or whose file holds another quality.
+    pub async fn set_copy_qualities_if(
         &self,
         hash: String,
-        path: String,
-        expected: Option<crate::release::QualitySummary>,
-        new: crate::release::QualitySummary,
-    ) -> Result<bool, AppError> {
-        self.update_torrent(hash, move |rec| {
-            let Files::Read(files) = &mut rec.files else {
-                return false;
-            };
-            match files.iter_mut().find(|f| f.path == path) {
-                Some(file) if file.quality == expected => {
-                    file.quality = Some(new);
-                    true
+        writes: Vec<(
+            String,
+            Option<crate::release::QualitySummary>,
+            crate::release::QualitySummary,
+        )>,
+    ) -> Result<usize, AppError> {
+        let hash = hash.to_ascii_lowercase(); // case-normalised key (see put_torrent)
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let mut written = 0;
+            let ctx = "set_copy_qualities_if";
+            Self::update_json::<TorrentRecord>(&db, TORRENTS_TABLE, &hash, ctx, |rec| {
+                let Files::Read(files) = &mut rec.files else {
+                    return false;
+                };
+                for (path, expected, new) in writes {
+                    let file = files.iter_mut().find(|f| f.path == path);
+                    if let Some(file) = file.filter(|f| f.quality == expected) {
+                        file.quality = Some(new);
+                        written += 1;
+                    }
                 }
-                _ => false,
-            }
+                written > 0
+            })?;
+            Ok(written)
         })
-        .await
+        .await;
+        Self::flatten_join_app(result)
     }
 
     /// Write `new` as the quality the record of the torrent `hash`, whose files are unread, holds
     /// for its one title (`Files::Unread`), ONLY while it still holds `expected` (`None`: no
     /// quality), in one read-modify-write transaction that touches no other field: the
-    /// compare-and-set [`Store::set_copy_quality_if`] is for one file. The quality backfill reads
-    /// such a record from its torrent's largest video file, and [`Store::place_unread`] gives the
-    /// quality to the title's copy once the scan places the files. Returns `true` if it wrote;
+    /// compare-and-set [`Store::set_copy_qualities_if`] is for files that are read. The quality
+    /// backfill reads such a record from its torrent's largest video file, and
+    /// [`Store::place_unread`] gives the quality to the title's copy once the scan places the
+    /// files. Returns `true` if it wrote;
     /// `false` when there is no record (none is made), its files are read, or it holds another
     /// quality.
     pub async fn set_unread_quality_if(
@@ -7862,22 +7874,52 @@ impl Store {
 
     // ── what each file holds, and the files an admin keeps ───────────────────
 
-    /// Store the tracks read at `at` from the file `path`, of `bytes`, of the release `hash`, in
-    /// place of an earlier reading, whose `searched_at` it keeps.
+    /// Store the tracks and the video read at `at` from the file `path`, of `bytes`, of the release
+    /// `hash`, in place of an earlier reading, whose `searched_at` it keeps. When that one has no
+    /// video and the same tracks, its `at` stays too: the file's languages have been known since,
+    /// and the waits counted from it ([`crate::languages`]) must not start again.
     pub async fn put_reading(
         &self,
         hash: String,
         path: String,
         bytes: u64,
-        tracks: Vec<Track>,
+        probed: Probed,
         at: u64,
     ) -> Result<(), AppError> {
         self.write_reading(hash, path, move |stored| {
+            let seen_first = |r: &&Reading| r.video.is_none() && r.tracks == probed.tracks;
             Some(Reading {
+                at: stored.as_ref().filter(seen_first).map_or(at, |r| r.at),
+                bytes,
+                searched_at: stored.and_then(|r| r.searched_at),
+                tracks: probed.tracks,
+                video: Some(probed.video),
+            })
+        })
+        .await
+    }
+
+    /// Store that the file `path`, of `bytes`, of the release `hash` was read at `at` and cannot be
+    /// parsed: a reading with no tracks that says nothing of the picture. An earlier reading keeps
+    /// its tracks and all else it holds, since a read for the picture must not cost the languages.
+    pub async fn put_unparsed_reading(
+        &self,
+        hash: String,
+        path: String,
+        bytes: u64,
+        at: u64,
+    ) -> Result<(), AppError> {
+        self.write_reading(hash, path, move |stored| {
+            let known = stored.unwrap_or(Reading {
                 at,
                 bytes,
-                tracks,
-                searched_at: stored.and_then(|r| r.searched_at),
+                tracks: Vec::new(),
+                searched_at: None,
+                video: None,
+            });
+            Some(Reading {
+                video: known.video.or(Some(Video::default())),
+                ..known
             })
         })
         .await
@@ -10135,11 +10177,12 @@ mod tests {
         }
     }
 
-    /// `set_copy_quality_if` writes the quality of one file while it still holds the expected one,
+    /// `set_copy_qualities_if` writes the quality of a file while it still holds the expected one,
     /// none or a quality, and touches no other file. A stale expectation, a path the record does
-    /// not hold, files that are unread and a missing record write nothing.
+    /// not hold, files that are unread and a missing record write nothing, and a write that is
+    /// refused holds back none beside it.
     #[tokio::test]
-    async fn set_copy_quality_if_writes_one_file_while_it_holds_the_expected_quality() {
+    async fn set_copy_qualities_if_writes_each_file_while_it_holds_the_expected_quality() {
         use crate::torrents::fixtures::{added_directly, film, film_file};
         let store = Store::in_memory();
         let (old, new) = (quality_at(0, 6000), quality_at(2160, 6000));
@@ -10164,9 +10207,10 @@ mod tests {
             let new = new.clone();
             async move {
                 store
-                    .set_copy_quality_if(hash, path, expected, new)
+                    .set_copy_qualities_if(hash, vec![(path, expected, new)])
                     .await
                     .unwrap()
+                    == 1
             }
         };
 
@@ -10184,6 +10228,16 @@ mod tests {
         assert_eq!(
             file_qualities(&store.get_torrent("h".into()).await.unwrap()),
             vec![Some(new.clone()), Some(new.clone())]
+        );
+        let writes = vec![
+            (skyfall.to_string(), None, old.clone()),
+            (quantum.to_string(), Some(new.clone()), old.clone()),
+        ];
+        let written = store.set_copy_qualities_if("h".into(), writes).await;
+        assert_eq!(written.unwrap(), 1);
+        assert_eq!(
+            file_qualities(&store.get_torrent("h".into()).await.unwrap()),
+            vec![Some(new.clone()), Some(old.clone())]
         );
 
         let unread = TorrentRecord {
@@ -11797,6 +11851,7 @@ mod tests {
                 resolution: 1080,
                 score: 1_111_000,
                 unverified: false,
+                ..Default::default()
             })
         };
         {
@@ -11990,6 +12045,7 @@ mod tests {
             resolution,
             score: 10,
             unverified: false,
+            ..Default::default()
         }
     }
 
@@ -15580,7 +15636,7 @@ mod tests {
             ("aaaa", "/Other.mkv"),
             ("bbbb", "/Skyfall.mkv"),
         ] {
-            st.put_reading(hash.into(), path.into(), 9_000, vec![], 1)
+            st.put_reading(hash.into(), path.into(), 9_000, Probed::default(), 1)
                 .await
                 .unwrap();
             st.note_searched(hash.into(), path.into(), 2).await.unwrap();
@@ -16534,6 +16590,7 @@ mod tests {
             resolution,
             score: 1,
             unverified: false,
+            ..Default::default()
         };
         let rec = TitleCopy {
             request: show_req("tt1", 27205),
@@ -16767,6 +16824,7 @@ mod tests {
                 resolution: 1080,
                 score: 42,
                 unverified: false,
+                ..Default::default()
             }),
         };
         store.put_owned("H1".into(), rec.clone()).await.unwrap();
@@ -18219,6 +18277,7 @@ mod tests {
     // ── what each file holds, and the files an admin keeps ───────────────────
 
     use crate::languages::fixtures::mkv;
+    use crate::points::{Codec, Picture};
 
     /// A decision of "Alex" to keep a file of `bytes`.
     fn keep(bytes: u64) -> Keep {
@@ -18261,25 +18320,39 @@ mod tests {
         // A path may hold the character that ends the hash in the key.
         let path = "Show|2/E01 | Pilot.mkv";
         let tracks = mkv(&["rus", "eng*"], &["eng"]);
-        st.put_reading("AAAA".into(), path.into(), 100, tracks.clone(), 5)
+        let video = Video {
+            codec: Some(Codec::Hevc),
+            picture: Some(Picture::Hdr10),
+            width: 3840,
+            height: 1600,
+        };
+        let probed = Probed {
+            tracks: tracks.clone(),
+            video,
+        };
+        st.put_reading("AAAA".into(), path.into(), 100, probed, 5)
             .await
             .unwrap();
-        st.put_reading("aaaa".into(), "E02.mkv".into(), 7, vec![], 6)
+        st.put_reading("aaaa".into(), "E02.mkv".into(), 7, Probed::default(), 6)
             .await
             .unwrap();
-        let reading = |at, bytes, tracks| Reading {
+        let reading = |at, bytes, tracks, video| Reading {
             at,
             bytes,
             tracks,
             searched_at: None,
+            video: Some(video),
         };
         assert_eq!(
             st.all_readings().await,
             HashMap::from([(
                 "aaaa".to_string(),
                 HashMap::from([
-                    (path.to_string(), reading(5, 100, tracks)),
-                    ("E02.mkv".to_string(), reading(6, 7, vec![])),
+                    (path.to_string(), reading(5, 100, tracks, video)),
+                    (
+                        "E02.mkv".to_string(),
+                        reading(6, 7, vec![], Video::default()),
+                    ),
                 ])
             )])
         );
@@ -18290,7 +18363,7 @@ mod tests {
     #[tokio::test]
     async fn a_reading_that_does_not_decode_is_no_reading_and_is_written_over() {
         let st = Store::in_memory();
-        st.put_reading("aaaa".into(), "E01.mkv".into(), 1, vec![], 5)
+        st.put_reading("aaaa".into(), "E01.mkv".into(), 1, Probed::default(), 5)
             .await
             .unwrap();
         st.put_raw_row("file_languages", "aaaa|E02.mkv", b"not a reading");
@@ -18305,7 +18378,7 @@ mod tests {
             .unwrap();
         assert_eq!(paths(&st.all_readings().await["aaaa"]), ["E01.mkv"]);
 
-        st.put_reading("aaaa".into(), "E02.mkv".into(), 2, vec![], 7)
+        st.put_reading("aaaa".into(), "E02.mkv".into(), 2, Probed::default(), 7)
             .await
             .unwrap();
         assert_eq!(
@@ -18324,11 +18397,12 @@ mod tests {
     #[tokio::test]
     async fn the_languages_of_one_release_are_read_alone() {
         let st = Store::in_memory();
-        st.put_reading("AAAA".into(), "E01.mkv".into(), 1, mkv(&["eng"], &[]), 5)
+        let read = mkv(&["eng"], &[]).into();
+        st.put_reading("AAAA".into(), "E01.mkv".into(), 1, read, 5)
             .await
             .unwrap();
         st.put_raw_row("file_languages", "aaaa|E02.mkv", b"not a reading");
-        st.put_reading("aaaab".into(), "E03.mkv".into(), 1, vec![], 5)
+        st.put_reading("aaaab".into(), "E03.mkv".into(), 1, Probed::default(), 5)
             .await
             .unwrap();
         st.put_raw_row("file_languages", "bbbb|E04.mkv", b"not a reading");
@@ -18374,14 +18448,15 @@ mod tests {
             .unwrap();
         assert!(st.all_readings().await.is_empty());
 
-        st.put_reading("aaaa".into(), "Film.mkv".into(), 1, vec![], 5)
+        st.put_reading("aaaa".into(), "Film.mkv".into(), 1, Probed::default(), 5)
             .await
             .unwrap();
         st.note_searched("AAAA".into(), "Film.mkv".into(), 6)
             .await
             .unwrap();
         let tracks = mkv(&["rus"], &[]);
-        st.put_reading("aaaa".into(), "Film.mkv".into(), 1, tracks.clone(), 7)
+        let read = tracks.clone().into();
+        st.put_reading("aaaa".into(), "Film.mkv".into(), 1, read, 7)
             .await
             .unwrap();
         assert_eq!(
@@ -18391,8 +18466,113 @@ mod tests {
                 bytes: 1,
                 tracks,
                 searched_at: Some(6),
+                video: Some(Video::default()),
             }
         );
+    }
+
+    /// Rule 16 of the points design: a reading of the build before this one lacks the video and is
+    /// read as it was, not as a row that does not decode.
+    #[tokio::test]
+    async fn a_reading_written_before_the_picture_decodes() {
+        let st = Store::in_memory();
+        put_reading_from_before(&st);
+        let rows = &st.try_all_readings().await.unwrap()["aaaa"];
+        assert_eq!(rows["Film.mkv"], Some(reading_from_before()));
+    }
+
+    /// The reading [`put_reading_from_before`] stores.
+    fn reading_from_before() -> Reading {
+        Reading {
+            at: 5,
+            bytes: 9,
+            tracks: mkv(&["rus"], &[]),
+            searched_at: Some(6),
+            video: None,
+        }
+    }
+
+    /// Store what the build before the picture was read wrote for the file `Film.mkv` of `aaaa`.
+    fn put_reading_from_before(st: &Store) {
+        let row = r#"{"at":5,"bytes":9,"tracks":[{"kind":"Audio","language":"rus","assumed":false}],"searched_at":6}"#;
+        st.put_raw_row("file_languages", "aaaa|Film.mkv", row.as_bytes());
+    }
+
+    /// The read for the picture adds the video. The file's languages have been known since the read
+    /// before, so `at` stays too: a file added by hand gets no second day with the wrong sound.
+    #[tokio::test]
+    async fn a_second_reading_keeps_when_it_was_searched_for() {
+        let video = Video {
+            codec: Some(Codec::Hevc),
+            picture: Some(Picture::Hdr10),
+            width: 3840,
+            height: 2160,
+        };
+        let read = |tracks| Probed { tracks, video };
+        let st = Store::in_memory();
+        put_reading_from_before(&st);
+        let same = reading_from_before().tracks;
+        st.put_reading("aaaa".into(), "Film.mkv".into(), 9, read(same), 50)
+            .await
+            .unwrap();
+        let with_its_video = Reading {
+            video: Some(video),
+            ..reading_from_before()
+        };
+        assert_eq!(
+            st.all_readings().await["aaaa"]["Film.mkv"],
+            with_its_video.clone()
+        );
+
+        // A later read of a file that has its video is a new one.
+        let same = reading_from_before().tracks;
+        st.put_reading("aaaa".into(), "Film.mkv".into(), 9, read(same), 60)
+            .await
+            .unwrap();
+        let again = Reading {
+            at: 60,
+            ..with_its_video.clone()
+        };
+        assert_eq!(st.all_readings().await["aaaa"]["Film.mkv"], again);
+
+        // So is one that finds other tracks.
+        put_reading_from_before(&st);
+        let other = mkv(&["eng"], &[]);
+        st.put_reading("aaaa".into(), "Film.mkv".into(), 9, read(other.clone()), 70)
+            .await
+            .unwrap();
+        let changed = Reading {
+            at: 70,
+            tracks: other,
+            ..with_its_video
+        };
+        assert_eq!(st.all_readings().await["aaaa"]["Film.mkv"], changed);
+    }
+
+    /// A file whose languages were read before keeps them when the read for its picture finds
+    /// nothing to parse. One with no reading is stored with no tracks.
+    #[tokio::test]
+    async fn an_unparsed_file_keeps_the_languages_it_had() {
+        let st = Store::in_memory();
+        put_reading_from_before(&st);
+        for path in ["Film.mkv", "Other.mkv"] {
+            st.put_unparsed_reading("AAAA".into(), path.into(), 9, 50)
+                .await
+                .unwrap();
+        }
+        let readings = &st.all_readings().await["aaaa"];
+        let known = Reading {
+            video: Some(Video::default()),
+            ..reading_from_before()
+        };
+        assert_eq!(readings["Film.mkv"], known);
+        let unknown = Reading {
+            at: 50,
+            tracks: vec![],
+            searched_at: None,
+            ..known
+        };
+        assert_eq!(readings["Other.mkv"], unknown);
     }
 
     /// A row that does not decode is read as `None` (ruling AG of the unread-files plan: it holds
@@ -18461,7 +18641,8 @@ mod tests {
     async fn a_move_renames_readings_and_kept_files_by_name_and_size() {
         let st = Store::in_memory();
         for (path, bytes) in [("Show/E01.mkv", 100), ("Show/E02.mkv", 200)] {
-            st.put_reading("aaaa".into(), path.into(), bytes, mkv(&["rus"], &[]), bytes)
+            let read = mkv(&["rus"], &[]).into();
+            st.put_reading("aaaa".into(), path.into(), bytes, read, bytes)
                 .await
                 .unwrap();
             st.keep_files("aaaa".into(), vec![(path.into(), keep(bytes))])
@@ -18471,7 +18652,8 @@ mod tests {
         st.note_searched("aaaa".into(), "Show/E01.mkv".into(), 6)
             .await
             .unwrap();
-        st.put_reading("bbbb".into(), "Show/E01.mkv".into(), 100, vec![], 1)
+        let read = Probed::default();
+        st.put_reading("bbbb".into(), "Show/E01.mkv".into(), 100, read, 1)
             .await
             .unwrap();
         st.put_raw_row("kept_files", "aaaa|Show/E03.mkv", b"not a decision");
@@ -18579,7 +18761,7 @@ mod tests {
         for (case, before, listed, after) in cases {
             let st = Store::in_memory();
             for &(path, bytes, at) in before {
-                st.put_reading("aaaa".into(), path.into(), bytes, vec![], at)
+                st.put_reading("aaaa".into(), path.into(), bytes, Probed::default(), at)
                     .await
                     .unwrap();
                 let kept = Keep { at, ..keep(bytes) };
@@ -18622,7 +18804,8 @@ mod tests {
         let listed = listed_as(&[("Show.S01/E01.mkv", 100)]);
         let with_rows = |st: Store, reading: bool, kept: bool| async move {
             if reading {
-                st.put_reading("aaaa".into(), "Show/E01.mkv".into(), 100, vec![], 1)
+                let read = Probed::default();
+                st.put_reading("aaaa".into(), "Show/E01.mkv".into(), 100, read, 1)
                     .await
                     .unwrap();
             }
@@ -18671,7 +18854,8 @@ mod tests {
     #[tokio::test]
     async fn a_renaming_that_fails_leaves_both_tables_as_they_were() {
         let (st, switch) = fail_writes::fail_after_arm_store();
-        st.put_reading("aaaa".into(), "Show/E01.mkv".into(), 100, vec![], 1)
+        let read = Probed::default();
+        st.put_reading("aaaa".into(), "Show/E01.mkv".into(), 100, read, 1)
             .await
             .unwrap();
         st.keep_files("aaaa".into(), vec![("Show/E01.mkv".into(), keep(100))])
@@ -19569,7 +19753,7 @@ mod account_move_tests {
         let store = Store::in_memory();
         library(&store).await;
         store
-            .put_reading("aaaa".into(), "Film.mkv".into(), 1, vec![], 5)
+            .put_reading("aaaa".into(), "Film.mkv".into(), 1, Probed::default(), 5)
             .await
             .unwrap();
         let kept = Keep {

@@ -824,6 +824,7 @@ mod tests {
             resolution,
             score: 100,
             unverified: false,
+            ..Default::default()
         }
     }
 

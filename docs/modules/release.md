@@ -28,11 +28,24 @@ The first line that applies decides (`a_name_gives_its_codec_and_picture`):
 | Dolby Vision alone, from any other source or from none the name gives | `DolbyVisionOnly` |
 | `hdr10+`, `hdr10plus` or `hdr10p` | `Hdr10Plus` |
 | `hlg` as a token | `Hlg` |
-| `hdr`, also glued to another tag (`2160pHDR`) but not in `HDRip`, `HDRezka`, `HDRemux` or `UHDRemux` | `Hdr10` |
+| `hdr`, also glued to another tag (`2160pHDR`) but not in `HDRip`, in `HDRezka` or in any word with `hdrem` (`HDRemux`, `UHDRemux`, `HDRemastered`) | `Hdr10` |
 | `sdr` as a token | `Sdr` |
 
 A token has no letter or digit on either side, so `[DV HDR10]` holds `dv` and `DVDRip` does not.
 A name says Dolby Vision with `dv` as a token, with `dovi` at the start of a word (`DoViHDR10`, but not `Ludovic`), or with `dolby` and `vision` joined by a space, a dot, a hyphen, an underscore or nothing.
+
+`NamedKinds` reads the codec and the picture from several names: the file's own, then its folders', the nearest first, then the release's (rule 15).
+Each comes from the nearest name that states it.
+Dolby Vision alone in a name that gives no source is asked about by the nearest source any of the names gives, so a file named only `DV` in a BluRay release is `DolbyVisionWithHdr10` (`dolby_vision_alone_is_what_the_nearest_source_makes_it`).
+A folder's bare `web` word is a title there, and no source.
+`NamedKinds` also says whether any of the names says HDR10+, which decides what a file that reads as HDR10 is (`languages.md`).
+
+`QualitySummary` holds the codec and the picture of a copy's names.
+`QualitySummary::of` and `of_owned` take them from the release's name, and `tasks::mirror_quality` from the file's, its folders' and the torrent's, all through `NamedKinds`.
+A quality written before they were read has neither, and the quality backfill fills it (`tasks.md`).
+`image_resolution` and `kinds_due` are set only on the qualities `languages::Judged::as_judged` hands out, and are never stored (`a_stored_quality_may_lack_its_kinds_and_never_holds_what_is_read_for_a_pass`).
+`QualitySummary::kinds` gives the four kinds, with `image_resolution` where no name gives a resolution.
+Nothing compares two copies by any of these yet.
 
 `score`/`rank` with quality prefs; hard-filters the resolution ceiling, cam/telesync/screener sources, **and uncached zero-seeder releases** (quality/availability floor), where the bare cam markers (`cam`/`tc`/`scr`/`screener`/`r5`/`ts`) and the bare `WEB` source token count only in a line's tag part (after its first year, SxxEyy or `Season N` token, or the whole line when it has none; the bare `WEB` token also counts only when the text names no other source (`hdtv`/`pdtv`/`sdtv`/`tvrip`/`dvdrip`, `NON_WEB_SOURCE_TAGS`), since a show line's tag part and a pack's file line hold the episode title, so `S01E05.Web.of.Lies.720p.HDTV` stays HDTV; for the bare cam markers on a show line, i.e. one with an episode code, only from the first resolution/source/codec tag after the code, or, when no such tag follows (a pack's file line such as `S02E03 - Hidden Cam.mkv`), only in the token right after the code and only when it is the line's last token bar a container extension (`S01E01.CAM`, `S01E01.CAM.mkv`, but not `S01E05 - Cam Girl.mkv`), so an episode title such as `S02E03.Nanny.Cam.720p` isn't cam-rejected) or inside a bracket group, so a title word (`Cam (2018)`, `Body Cam`, an episode titled `Hidden Cam`, `Charlotte's Web`) doesn't cam-reject every release or make an HDTV release WEB; the unambiguous tags (`HDCAM`, `CAMRip`, `HDTS`, `TELESYNC`, `TELECINE`, `DVDScr`, `WORKPRINT`, …) count anywhere.
 The HEVC bonus asks for the codec `Hevc`, and the HDR bonus for `ReleaseInfo::hdr`, which is every picture but `Sdr`.

@@ -343,6 +343,12 @@ fn detect_codec(lower: &str) -> Option<Codec> {
     }
 }
 
+/// Whether the (lowercased) name/description says HDR10+. `hdr10p` is also the start of
+/// `hdr10plus`.
+fn says_hdr10_plus(lower: &str) -> bool {
+    lower.contains("hdr10+") || lower.contains("hdr10p")
+}
+
 /// The picture the (lowercased) name/description of a release from `source` states.
 ///
 /// Dolby Vision with no other picture beside it is "with an HDR10 picture" on a BluRay or Remux,
@@ -355,8 +361,7 @@ fn detect_picture(lower: &str, source: Source) -> Option<Picture> {
         .replace("hdrip", " ")
         .replace("hdrezka", " ")
         .replace("hdrem", " ");
-    let beside_dolby_vision = if text.contains("hdr10+") || text.contains("hdr10p") {
-        // `hdr10p` is also the start of `hdr10plus`.
+    let beside_dolby_vision = if says_hdr10_plus(&text) {
         Some(Picture::Hdr10Plus)
     } else if HLG_RE.is_match(&text) {
         Some(Picture::Hlg)
@@ -1108,6 +1113,91 @@ pub(crate) fn rank_key(r: &ReleaseInfo, prefs: &QualityPrefs) -> Option<RankKey>
     Some((coarse_score(r, prefs), r.source != Source::Other, s))
 }
 
+/// What names say of a file's codec and picture: one name, or several read together
+/// ([`NamedKinds::or`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct NamedKinds {
+    pub codec: Option<Codec>,
+    pub picture: Option<Picture>,
+    /// One of the names says HDR10+, whatever the picture is.
+    pub hdr10_plus: bool,
+    /// The source the nearest name that gives one gives.
+    source: Option<crate::points::Source>,
+}
+
+impl NamedKinds {
+    /// What the names on the path of a file say: its own, then those of its folders, the nearest
+    /// first (rule 15 of the points design).
+    pub fn of_path(path: &str) -> Self {
+        let mut names = path.rsplit('/').filter(|name| !name.is_empty());
+        let own = names.next().map(Self::of_name).unwrap_or_default();
+        names.fold(own, |nearer, folder| {
+            let mut says = Self::of_name(folder);
+            // `Web of Lies` is a title.
+            if web_source_is_a_title_word(folder) {
+                says.source = None;
+            }
+            nearer.or(says)
+        })
+    }
+
+    fn of_name(name: &str) -> Self {
+        let lower = name.replace('_', ".").to_ascii_lowercase();
+        let source = detect_source(&lower);
+        NamedKinds {
+            codec: detect_codec(&lower),
+            picture: detect_picture(&lower, source),
+            hdr10_plus: says_hdr10_plus(&lower),
+            source: crate::points::Source::of_tier(source.tier_score()),
+        }
+    }
+
+    /// What the name of the release `r` says.
+    pub fn of_release(r: &ReleaseInfo) -> Self {
+        Self::of_kinds(r.kinds())
+    }
+
+    /// What the quality `q`, which holds what the names of its release said, says.
+    pub fn of_quality(q: &QualitySummary) -> Self {
+        Self::of_kinds(q.kinds())
+    }
+
+    fn of_kinds(kinds: Kinds) -> Self {
+        let says = NamedKinds {
+            codec: kinds.codec,
+            picture: kinds.picture,
+            hdr10_plus: kinds.picture == Some(Picture::Hdr10Plus),
+            source: kinds.source,
+        };
+        says.or(Self::default())
+    }
+
+    /// These names, and `farther` for what they leave out.
+    ///
+    /// The nearest name that says anything of the picture gives it. Dolby Vision alone from a name
+    /// with no source is asked about by the nearest source there is, since the source is a fact
+    /// about the disc and not about one name: a BluRay or a Remux always carries an HDR10 picture
+    /// (rule 13 of the points design).
+    pub fn or(self, farther: Self) -> Self {
+        use crate::points::Source as Kind;
+        let source = self.source.or(farther.source);
+        let picture = match self.picture.or(farther.picture) {
+            Some(Picture::DolbyVisionOnly)
+                if matches!(source, Some(Kind::BluRay | Kind::Remux)) =>
+            {
+                Some(Picture::DolbyVisionWithHdr10)
+            }
+            picture => picture,
+        };
+        NamedKinds {
+            codec: self.codec.or(farther.codec),
+            picture,
+            hdr10_plus: self.hdr10_plus || farther.hdr10_plus,
+            source,
+        }
+    }
+}
+
 /// A compact, serialisable snapshot of a release's quality, recorded on `TitleCopy` at acquire
 /// time so the upgrade engine can compare a fresh candidate against what we own without
 /// re-parsing the provider listing. All primitives (no enum serde needed); `source_tier` is
@@ -1128,6 +1218,23 @@ pub struct QualitySummary {
     /// record persisted before the flag existed.
     #[serde(default)]
     pub unverified: bool,
+    /// The codec the names state, or the file itself on a record `Judged::as_judged` handed out.
+    /// `None` when nothing states one, and on a record written before it was read, which the
+    /// quality backfill then fills.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codec: Option<Codec>,
+    /// The picture, found as the codec is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture: Option<Picture>,
+    /// The resolution the size of the image gives where no name gives one (rule 15). Set by
+    /// `Judged::as_judged` alone, and apart from `resolution`, which today's comparisons read: a
+    /// size read from a file must move no copy yet.
+    #[serde(skip)]
+    pub image_resolution: Option<Resolution>,
+    /// The job still has to read the file for its picture (rule 19). Set by `Judged::as_judged`
+    /// alone.
+    #[serde(skip)]
+    pub kinds_due: bool,
 }
 
 impl QualitySummary {
@@ -1156,15 +1263,28 @@ impl QualitySummary {
         }
     }
 
+    /// The kinds its points are counted from (`points.rs`).
+    pub fn kinds(&self) -> Kinds {
+        Kinds {
+            resolution: Resolution::of(self.resolution).or(self.image_resolution),
+            source: crate::points::Source::of_tier(self.source_tier),
+            codec: self.codec,
+            picture: self.picture,
+        }
+    }
+
     /// Snapshot a candidate's quality. Always `unverified: false` — the caller sets the flag from
     /// the probe verdict once the release has actually been checked (or couldn't be).
     pub fn of(r: &ReleaseInfo, prefs: &QualityPrefs) -> Self {
+        let named = NamedKinds::of_release(r);
         QualitySummary {
             cached: r.cached,
             source_tier: r.source.tier_score(),
             resolution: r.resolution.unwrap_or(0),
             score: score(r, prefs).unwrap_or(i64::MIN),
-            unverified: false,
+            codec: named.codec,
+            picture: named.picture,
+            ..Self::default()
         }
     }
 
@@ -1175,10 +1295,8 @@ impl QualitySummary {
     pub fn unknown() -> Self {
         QualitySummary {
             cached: true,
-            source_tier: 0,
-            resolution: 0,
             score: i64::MIN,
-            unverified: false,
+            ..Self::default()
         }
     }
 
@@ -2606,6 +2724,7 @@ mod tests {
             resolution: 1080,
             score: 1,
             unverified: false,
+            ..Default::default()
         };
         // uncached candidate is never an upgrade
         let cand_uncached = QualitySummary {
@@ -2614,6 +2733,7 @@ mod tests {
             resolution: 2160,
             score: 9,
             unverified: false,
+            ..Default::default()
         };
         assert_eq!(
             is_target_improvement(&owned_web_1080_cached, &cand_uncached, &prefs()),
@@ -2626,6 +2746,7 @@ mod tests {
             resolution: 1080,
             score: 5,
             unverified: false,
+            ..Default::default()
         };
         assert_eq!(
             is_target_improvement(&owned_web_1080_cached, &cand_remux, &prefs()),
@@ -2638,6 +2759,7 @@ mod tests {
             resolution: 1080,
             score: 999,
             unverified: false,
+            ..Default::default()
         };
         assert_eq!(
             is_target_improvement(&owned_web_1080_cached, &cand_same, &prefs()),
@@ -2650,6 +2772,7 @@ mod tests {
             resolution: 720,
             score: 1,
             unverified: false,
+            ..Default::default()
         };
         let cand_1080 = QualitySummary {
             cached: true,
@@ -2657,6 +2780,7 @@ mod tests {
             resolution: 1080,
             score: 2,
             unverified: false,
+            ..Default::default()
         };
         assert_eq!(
             is_target_improvement(&owned_720, &cand_1080, &prefs()),
@@ -2669,6 +2793,7 @@ mod tests {
             resolution: 1080,
             score: 0,
             unverified: false,
+            ..Default::default()
         };
         assert_eq!(
             is_target_improvement(&owned_uncached, &cand_same, &prefs()),
@@ -2693,6 +2818,7 @@ mod tests {
             resolution: 720,
             score: 1_078_000,
             unverified: false,
+            ..Default::default()
         };
         let web_1080 = QualitySummary {
             cached: true,
@@ -2700,6 +2826,7 @@ mod tests {
             resolution: 1080,
             score: 1_111_000,
             unverified: false,
+            ..Default::default()
         };
         let remux_1080 = QualitySummary {
             cached: true,
@@ -2707,6 +2834,7 @@ mod tests {
             resolution: 1080,
             score: 1_116_000,
             unverified: false,
+            ..Default::default()
         };
         let web_2160 = QualitySummary {
             cached: true,
@@ -2714,6 +2842,7 @@ mod tests {
             resolution: 2160,
             score: 1_219_000,
             unverified: false,
+            ..Default::default()
         };
 
         // Legitimate cross-axis upgrade: 720p BluRay → 1080p WEB scores higher (resolution wins),
@@ -2745,6 +2874,7 @@ mod tests {
             resolution: 1080,
             score: 1_111_500, // slightly higher than web_1080 but same tier+res
             unverified: false,
+            ..Default::default()
         };
         assert_eq!(
             is_target_improvement(&web_1080, &web_1080_marginal, &prefs),
@@ -3033,6 +3163,13 @@ mod tests {
                 Some(Hdr10),
             ),
             ("Movie.2019.2160p.HDR.Remux.HEVC", Some(Hevc), Some(Hdr10)),
+            // Any `hdrem`, a glued "HD Remastered" too.
+            ("Movie.1982.1080p.HDRemastered.x264", Some(H264), None),
+            (
+                "Movie.1982.2160p.HDRemastered.HDR.x265",
+                Some(Hevc),
+                Some(Hdr10),
+            ),
             // The two words of Dolby Vision, however they are joined.
             (
                 "Movie 2020 WEB-DL Dolby Vision",
@@ -3099,6 +3236,61 @@ mod tests {
             }
         );
         assert_eq!(kinds("Movie 2020"), Kinds::default());
+    }
+
+    /// A search result gives its codec and picture to the quality recorded for it, and an owned
+    /// copy's quality takes them from its name the same way. A result whose second line names a
+    /// file with Dolby Vision alone is asked about by the source of the release (rule 13).
+    #[test]
+    fn a_quality_holds_the_kinds_of_the_name() {
+        use crate::points::{Kinds, Picture, Resolution, Source as Kind};
+        let found = |description: &str| parse(&raw("Torrentio\n4k", description, "h", None));
+        let kinds = Kinds {
+            resolution: Some(Resolution::P2160),
+            source: Some(Kind::Web),
+            codec: Some(Codec::Hevc),
+            picture: Some(Picture::Hdr10),
+        };
+        let r = found("Movie.2020.2160p.WEB-DL.HDR.x265-GRP\n👤 5 💾 9 GB");
+        assert_eq!(QualitySummary::of(&r, &prefs()).kinds(), kinds);
+        assert_eq!(QualitySummary::of_owned(&r, &prefs()).kinds(), kinds);
+        assert_eq!(QualitySummary::unknown().kinds(), Kinds::default());
+
+        let r = found("Movie 2020 UHD BluRay 2160p x265\nMovie.DV.mkv\n👤 5 💾 9 GB");
+        let quality = QualitySummary::of(&r, &prefs());
+        assert_eq!(quality.picture, Some(Picture::DolbyVisionWithHdr10));
+    }
+
+    /// A quality of the build before this one decodes with no codec and no picture, and what
+    /// `Judged::as_judged` sets for one pass is never written.
+    #[test]
+    fn a_stored_quality_may_lack_its_kinds_and_never_holds_what_is_read_for_a_pass() {
+        let before = r#"{"cached":true,"source_tier":3000,"resolution":1080,"score":7}"#;
+        let decoded: QualitySummary = serde_json::from_str(before).unwrap();
+        let plain = QualitySummary {
+            cached: true,
+            source_tier: 3_000,
+            resolution: 1080,
+            score: 7,
+            ..Default::default()
+        };
+        assert_eq!(decoded, plain);
+
+        let stored = QualitySummary {
+            codec: Some(Codec::Av1),
+            picture: Some(crate::points::Picture::Hlg),
+            ..plain
+        };
+        let judged = QualitySummary {
+            image_resolution: Some(Resolution::P720),
+            kinds_due: true,
+            ..stored.clone()
+        };
+        let json = serde_json::to_string(&judged).unwrap();
+        assert_eq!(
+            serde_json::from_str::<QualitySummary>(&json).unwrap(),
+            stored
+        );
     }
 
     /// `PREFER_HDR` counts every picture but SDR, and a name that states none has none.
@@ -3273,6 +3465,7 @@ mod tests {
             resolution: 1080,
             score: 100,
             unverified: false,
+            ..Default::default()
         };
         let cand_higher_tier = QualitySummary {
             cached: true,
@@ -3280,6 +3473,7 @@ mod tests {
             resolution: 1080,
             score: 100, // …but identical score
             unverified: false,
+            ..Default::default()
         };
         assert_eq!(
             is_target_improvement(&cur_tier, &cand_higher_tier, &prefs),
@@ -3292,6 +3486,7 @@ mod tests {
             resolution: 1080,
             score: 200,
             unverified: false,
+            ..Default::default()
         };
         let cand_higher_res = QualitySummary {
             cached: true,
@@ -3299,6 +3494,7 @@ mod tests {
             resolution: 2160, // a real resolution jump…
             score: 200,       // …but identical score
             unverified: false,
+            ..Default::default()
         };
         assert_eq!(
             is_target_improvement(&cur_res, &cand_higher_res, &prefs),
@@ -3404,6 +3600,7 @@ mod tests {
                 resolution: res,
                 score: 1_000_000 + tier + res as i64 * 100,
                 unverified: false,
+                ..Default::default()
             }
         }
 
@@ -3447,6 +3644,7 @@ mod tests {
                 // 1_000_000 + 3_000 + 108_000 - 50_000 (wrong-audio penalty) = 1_061_000
                 score: 1_061_000,
                 unverified: false,
+                ..Default::default()
             };
             let cand = QualitySummary {
                 cached: true,
@@ -3455,6 +3653,7 @@ mod tests {
                 // 1_000_000 + 8_000 + 72_000 + 5_000 (hevc) = 1_085_000 (> cur)
                 score: 1_085_000,
                 unverified: false,
+                ..Default::default()
             };
             assert!(
                 cand.score > cur.score,
@@ -3585,6 +3784,7 @@ mod tests {
                 resolution: res,
                 score: 1_000_000 + tier + res as i64 * 100,
                 unverified: false,
+                ..Default::default()
             }
         }
 
@@ -3621,6 +3821,7 @@ mod tests {
                 resolution: 1080,
                 score: 1_000_000 + 1080 * 100,
                 unverified: false,
+                ..Default::default()
             };
             // ...must still beat a more-over-ceiling copy with the STRONGEST (max tier + bonuses).
             let more_over = QualitySummary {
@@ -3629,6 +3830,7 @@ mod tests {
                 resolution: 2160,
                 score: 1_000_000 + 8_000 + 2160 * 100 + 15_000,
                 unverified: false,
+                ..Default::default()
             };
             assert!(effective_score(&more_over, &p) < effective_score(&less_over, &p));
         }
@@ -3662,6 +3864,7 @@ mod tests {
                 resolution: res,
                 score,
                 unverified: false,
+                ..Default::default()
             }
         }
 

@@ -2,7 +2,7 @@ use crate::config::QualityPrefs;
 use crate::corrections::Correction;
 use crate::error::AppError;
 use crate::keeping::TitleKey;
-use crate::probe::{self, ProbeError, Track, Verify};
+use crate::probe::{self, ProbeError, Probed, Track, Verify};
 use crate::provider::{DebridProvider, FileLocator};
 use crate::rd_client::TorrentInfo;
 use crate::release::{self, ReleaseInfo};
@@ -173,10 +173,10 @@ pub trait TitleValidator: Send + Sync {
     }
 }
 
-/// Probes a cached file's tracks (seam over `probe::probe_tracks` for testability).
+/// Probes a cached file's tracks and video (seam over `probe::probe_tracks` for testability).
 #[async_trait]
 pub trait Prober: Send + Sync {
-    async fn probe(&self, cdn_url: &str) -> Result<Vec<Track>, ProbeError>;
+    async fn probe(&self, cdn_url: &str) -> Result<Probed, ProbeError>;
 }
 
 pub struct HttpProber {
@@ -185,7 +185,7 @@ pub struct HttpProber {
 
 #[async_trait]
 impl Prober for HttpProber {
-    async fn probe(&self, cdn_url: &str) -> Result<Vec<Track>, ProbeError> {
+    async fn probe(&self, cdn_url: &str) -> Result<Probed, ProbeError> {
         probe::probe_tracks(&self.http, cdn_url).await
     }
 }
@@ -937,11 +937,11 @@ pub enum VerifyResult {
     Defer,
 }
 
-/// What a read of a library file's tracks gave ([`AcquisitionEngine::read_tracks`]).
+/// What a read of a library file's tracks and video gave ([`AcquisitionEngine::read_tracks`]).
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum TrackRead {
-    /// The tracks, now stored as the file's reading.
-    Read(Vec<Track>),
+    /// The tracks and the video, now stored as the file's reading.
+    Read(Probed),
     /// No track could be parsed from what came back. Nothing is stored for it, since one failed
     /// request, or an error page sent as a file, looks the same.
     Unparsed,
@@ -2188,9 +2188,10 @@ impl AcquisitionEngine {
         self.verify_file(prefs, &locator, bytes, req).await
     }
 
-    /// Read the tracks of the file at `locator`, of `bytes`, and judge them for `req`. The tracks
-    /// are stored whatever the verdict (`Store::put_reading`), so the file is not read again
-    /// (rule 10 of the unread-files design); a store that cannot be written changes no verdict.
+    /// Read the tracks of the file at `locator`, of `bytes`, and judge them for `req`. The tracks,
+    /// and the video read with them, are stored whatever the verdict (`Store::put_reading`), so the
+    /// file is not read again (rule 10 of the unread-files design); a store that cannot be written
+    /// changes no verdict.
     async fn verify_file(
         &self,
         prefs: &QualityPrefs,
@@ -2212,11 +2213,11 @@ impl AcquisitionEngine {
         };
         let langreq = lang_req(prefs, req);
         match self.prober.probe(&url).await {
-            Ok(tracks) => {
+            Ok(probed) => {
                 let (hash, path) = (locator.hash.clone(), locator.file_path.clone());
                 if let Err(e) = self
                     .store
-                    .put_reading(hash, path, bytes, tracks.clone(), now_secs())
+                    .put_reading(hash, path, bytes, probed.clone(), now_secs())
                     .await
                 {
                     warn!(
@@ -2224,7 +2225,7 @@ impl AcquisitionEngine {
                         req.tmdb_id, short_hash(&locator.hash)
                     );
                 }
-                verdict_on(&tracks, &langreq)
+                verdict_on(&probed.tracks, &langreq)
             }
             Err(ProbeError::Corrupt) => VerifyResult::Reject("Corrupt"),
             Err(ProbeError::Unsupported) | Err(ProbeError::TracksNotFound) => VerifyResult::Accept,
@@ -2242,11 +2243,11 @@ impl AcquisitionEngine {
         }
     }
 
-    /// Read the tracks of the library's file at `locator`, of `bytes`, and store them
-    /// ([`Self::store_tracks`]), for the reading job (`language_check`). It judges nothing, resolves
-    /// the file once and probes it once. Nothing is stored for a file that cannot be parsed, which
-    /// is the job's to decide. The address the provider cached is dropped only when the CDN refused
-    /// it: players share it, and a timeout or a 5xx says nothing against it.
+    /// Read the tracks and the video of the library's file at `locator`, of `bytes`, and store them,
+    /// for the reading job (`language_check`). It judges nothing, resolves the file once and probes
+    /// it once. Nothing is stored for a file that cannot be parsed, which is the job's to decide
+    /// ([`Self::store_unparsed`]). The address the provider cached is dropped only when the CDN
+    /// refused it: players share it, and a timeout or a 5xx says nothing against it.
     pub(crate) async fn read_tracks(&self, locator: &FileLocator, bytes: u64) -> TrackRead {
         let named = short_hash(&locator.hash);
         let url = match self.provider.resolve_url(locator).await {
@@ -2258,7 +2259,14 @@ impl AcquisitionEngine {
             }
         };
         match self.prober.probe(&url).await {
-            Ok(tracks) => self.store_tracks(locator, bytes, tracks).await,
+            Ok(probed) => {
+                let (hash, path) = (locator.hash.clone(), locator.file_path.clone());
+                let stored = self
+                    .store
+                    .put_reading(hash, path, bytes, probed.clone(), now_secs())
+                    .await;
+                Self::read_if_stored(locator, probed, stored)
+            }
             Err(ProbeError::Busy) => TrackRead::Busy,
             Err(ProbeError::Transient) => TrackRead::NoAnswer,
             Err(ProbeError::Refused) => {
@@ -2274,19 +2282,25 @@ impl AcquisitionEngine {
         }
     }
 
-    /// Store `tracks` as the reading of the library's file at `locator`, of `bytes`: `Read` with
-    /// them, or `NoAnswer` when they cannot be stored, which leaves the file unread.
-    pub(crate) async fn store_tracks(
-        &self,
-        locator: &FileLocator,
-        bytes: u64,
-        tracks: Vec<Track>,
-    ) -> TrackRead {
+    /// Store that the library's file at `locator`, of `bytes`, was read and cannot be parsed
+    /// (`Store::put_unparsed_reading`): `Read` with no tracks and no video, or `NoAnswer` when that
+    /// cannot be stored.
+    pub(crate) async fn store_unparsed(&self, locator: &FileLocator, bytes: u64) -> TrackRead {
         let (hash, path) = (locator.hash.clone(), locator.file_path.clone());
         let stored = self
             .store
-            .put_reading(hash, path, bytes, tracks.clone(), now_secs())
+            .put_unparsed_reading(hash, path, bytes, now_secs())
             .await;
+        Self::read_if_stored(locator, Probed::default(), stored)
+    }
+
+    /// `Read` with `probed`, read from the file at `locator`, or `NoAnswer` when it could not be
+    /// `stored`, which leaves the file unread.
+    fn read_if_stored(
+        locator: &FileLocator,
+        probed: Probed,
+        stored: Result<(), AppError>,
+    ) -> TrackRead {
         if let Err(e) = stored {
             warn!(
                 "languages: the tracks of a file of {} could not be stored ({e})",
@@ -2294,7 +2308,7 @@ impl AcquisitionEngine {
             );
             return TrackRead::NoAnswer;
         }
-        TrackRead::Read(tracks)
+        TrackRead::Read(probed)
     }
 
     /// Settle the torrent `observe` checked ([`Store::settle_fetched`]) and write the `selection`
@@ -4659,8 +4673,8 @@ mod tests {
     struct CannedProber(Result<Vec<Track>, ProbeError>);
     #[async_trait]
     impl Prober for CannedProber {
-        async fn probe(&self, _url: &str) -> Result<Vec<Track>, ProbeError> {
-            self.0.clone()
+        async fn probe(&self, _url: &str) -> Result<Probed, ProbeError> {
+            self.0.clone().map(Probed::from)
         }
     }
     /// Records every URL it probes, then passes.
@@ -4670,9 +4684,9 @@ mod tests {
     }
     #[async_trait]
     impl Prober for RecordingProber {
-        async fn probe(&self, url: &str) -> Result<Vec<Track>, ProbeError> {
+        async fn probe(&self, url: &str) -> Result<Probed, ProbeError> {
             self.urls.lock().unwrap().push(url.to_string());
-            Ok(vec![])
+            Ok(Probed::default())
         }
     }
     /// Hash-aware provider for end-to-end re-acquire tests: `add_magnet` derives the torrent id from
@@ -9863,6 +9877,7 @@ mod tests {
             resolution: 1080,
             score: 111_000, // an uncached score (no CACHED_BONUS)
             unverified: false,
+            ..Default::default()
         };
         st.put_owned(
             "h1".into(),
@@ -9913,6 +9928,7 @@ mod tests {
             resolution: 1080,
             score: 111_000,
             unverified: false,
+            ..Default::default()
         };
         let mut settled = fetched.clone();
         settled.mark_cached();
@@ -11201,6 +11217,7 @@ mod tests {
                     resolution: 1080,
                     score: 1_111_000,
                     unverified: false,
+                    ..Default::default()
                 }),
             },
         )
@@ -11706,9 +11723,9 @@ mod tests {
     }
     #[async_trait]
     impl Prober for RemovingProber {
-        async fn probe(&self, _url: &str) -> Result<Vec<Track>, ProbeError> {
+        async fn probe(&self, _url: &str) -> Result<Probed, ProbeError> {
             self.store.remove_owned(self.hash.into()).await.unwrap();
-            Ok(vec![])
+            Ok(Probed::default())
         }
     }
 
@@ -12293,6 +12310,7 @@ mod tests {
                     resolution: 1080,
                     score: 1_111_000,
                     unverified: false,
+                    ..Default::default()
                 }),
             },
         )
@@ -12411,7 +12429,7 @@ mod tests {
         const PATH: &str = "Movie.2023.1080p.x265.mkv";
         let tracks = mkv(&["rus"], &[]);
         for (resolve, probed, want, dropped) in [
-            (None, Ok(tracks.clone()), TrackRead::Read(tracks), 0),
+            (None, Ok(tracks.clone()), TrackRead::Read(tracks.into()), 0),
             (None, Err(ProbeError::Corrupt), TrackRead::Unparsed, 0),
             (None, Err(ProbeError::Unsupported), TrackRead::Unparsed, 0),
             (
@@ -12467,9 +12485,12 @@ mod tests {
                 .await
                 .remove("h1")
                 .and_then(|mut files| files.remove(PATH))
-                .map(|r| (r.bytes, r.tracks));
+                .map(|r| (r.bytes, r.tracks, r.video));
             match want {
-                TrackRead::Read(tracks) => assert_eq!(stored, Some((10, tracks)), "{case}"),
+                TrackRead::Read(probed) => {
+                    let want = (10, probed.tracks, Some(probed.video));
+                    assert_eq!(stored, Some(want), "{case}")
+                }
                 _ => assert_eq!(stored, None, "{case}"),
             }
         }
@@ -12550,6 +12571,7 @@ mod tests {
                     resolution: 0,
                     score: 1_003_002,
                     unverified: false,
+                    ..Default::default()
                 }),
             },
         )
@@ -13249,6 +13271,7 @@ mod tests {
                 resolution,
                 score: 1,
                 unverified: false,
+                ..Default::default()
             })
         };
         st.put_owned(
@@ -14531,7 +14554,7 @@ mod tests {
     }
     #[async_trait]
     impl Prober for CorrectedDuringTheProbe {
-        async fn probe(&self, _url: &str) -> Result<Vec<Track>, ProbeError> {
+        async fn probe(&self, _url: &str) -> Result<Probed, ProbeError> {
             let checked = self.store.get_torrent("hcor".into()).await.unwrap();
             let corrected =
                 TorrentRecord {
@@ -14551,7 +14574,7 @@ mod tests {
                 .put_corrections("hcor".into(), vec![skyfall_corrected_to_spectre()])
                 .await
                 .unwrap();
-            Ok(vec![])
+            Ok(Probed::default())
         }
     }
 
@@ -16488,6 +16511,7 @@ mod tests {
                 resolution: 1080,
                 score,
                 unverified: false,
+                ..Default::default()
             })
         };
         run_pack_gate_q(q(single_score), q(pack_score)).await
@@ -16640,6 +16664,7 @@ mod tests {
                 resolution,
                 score: 1,
                 unverified: false,
+                ..Default::default()
             })
         };
         let st = store();
@@ -16649,8 +16674,8 @@ mod tests {
         ];
         for (hash, path, sound) in read {
             let Some(sound) = sound else { continue };
-            let tracks = crate::languages::fixtures::mkv(sound, &["eng"]);
-            st.put_reading(hash.into(), path.into(), 1, tracks, 1)
+            let read = crate::languages::fixtures::mkv(sound, &["eng"]).into();
+            st.put_reading(hash.into(), path.into(), 1, read, 1)
                 .await
                 .unwrap();
         }
@@ -16723,6 +16748,7 @@ mod tests {
                 resolution: 1080,
                 score,
                 unverified: false,
+                ..Default::default()
             })
         };
         let slot = |st: Store| async move {
@@ -16858,7 +16884,7 @@ mod tests {
     }
     #[async_trait]
     impl Prober for WritesQualityWhileProbing {
-        async fn probe(&self, _url: &str) -> Result<Vec<Track>, ProbeError> {
+        async fn probe(&self, _url: &str) -> Result<Probed, ProbeError> {
             let quality = self.quality.clone();
             self.store
                 .update_torrent(self.hash.into(), move |rec| match &mut rec.files {
@@ -16874,7 +16900,8 @@ mod tests {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("eng".into()),
                 assumed: false,
-            }])
+            }]
+            .into())
         }
     }
 
@@ -16889,6 +16916,7 @@ mod tests {
             resolution,
             score,
             unverified: false,
+            ..Default::default()
         };
         let st = store();
         let base = AcquireRequest {
@@ -16935,8 +16963,8 @@ mod tests {
         .await
         .unwrap();
         // The pack's file for the single's episode was read, so quality decides the slot.
-        let tracks = crate::languages::fixtures::mkv(&["eng"], &["eng"]);
-        st.put_reading("hpack".into(), "Show.S01E01.mkv".into(), 1, tracks, 1)
+        let read = crate::languages::fixtures::mkv(&["eng"], &["eng"]).into();
+        st.put_reading("hpack".into(), "Show.S01E01.mkv".into(), 1, read, 1)
             .await
             .unwrap();
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
@@ -16988,6 +17016,7 @@ mod tests {
             resolution,
             score: 1_000,
             unverified: false,
+            ..Default::default()
         }
     }
 
@@ -17191,6 +17220,7 @@ mod tests {
                 resolution: res,
                 score,
                 unverified: false,
+                ..Default::default()
             })
         };
         let slot = |st: Store| async move {

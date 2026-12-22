@@ -1320,6 +1320,7 @@ mod tests {
                     resolution: 1080,
                     score: 95,
                     unverified: false,
+                    ..Default::default()
                 }),
             }
         );
