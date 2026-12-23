@@ -771,7 +771,7 @@ Each pass covers every owned title (`UPGRADE_BUDGET_PER_TICK` can cap it), with 
 - A title that is in your library only because it came along in a release DMM fetched for another title, such as the other films of a set, isn't upgraded while nobody lists it.
 - With `AUDIO_LANGUAGE=original`, a title with no language on record is left alone until TMDB supplies one (see *Quality upgrades* below).
 
-One pass replaces at most 20 copies, whatever the reason, and adds at most 60 releases to try for them. A season pack counts as one, a release you pick yourself doesn't count, and the next pass starts with the titles that are left. After a changed setting, or for a library DMM reads for the first time, the replacements are therefore spread over several days.
+One pass replaces at most 20 copies, whatever the reason, and adds at most 60 releases to try for them. At most 20 of those 60 are releases that failed for the same title in the last 30 days, so titles whose releases keep failing don't hold back the others. A season pack counts as one, a release you pick yourself doesn't count, and the next pass starts with the titles that are left. After a changed setting, or for a library DMM reads for the first time, the replacements are therefore spread over several days.
 
 Titles holding a copy with the wrong sound that is still in your account are visited first, then those holding a copy of a kind marked "Never", then those holding a copy of unknown or unchecked quality (see below). Under a cap these titles get half of it (rounded down) and the rest goes to the least recently checked titles, so attention titles that never find a better copy can't crowd out the others.
 

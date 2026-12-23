@@ -78,6 +78,10 @@ const SWAPS_PER_PASS: usize = 20;
 /// title tries its ranked releases until one passes.
 const ADDS_PER_PASS: usize = 3 * SWAPS_PER_PASS;
 
+/// How many of the [`ADDS_PER_PASS`] may go to releases that failed before ([`FAILED`], ruling 97 of
+/// the points plan).
+const RETRIES_PER_PASS: usize = 20;
+
 /// Why a title waits for the next pass once the pass has made all its swaps or adds.
 const ENOUGH_REPLACED: &str =
     "the pass has replaced as many copies, or staged as many releases, as it may";
@@ -129,6 +133,16 @@ struct UpgradePass<'a> {
     swaps: std::sync::atomic::AtomicUsize,
     /// How many releases the pass has staged, adopted or not ([`ADDS_PER_PASS`]).
     adds: std::sync::atomic::AtomicUsize,
+    /// How many of those had failed before ([`RETRIES_PER_PASS`]).
+    retries: std::sync::atomic::AtomicUsize,
+    /// The debrid service took one of those adds.
+    took_an_add: std::sync::atomic::AtomicBool,
+    /// The releases the pass staged for a title that have not passed there, but for those something
+    /// else than the release stopped ([`UpgradePass::was_not_at_fault`]): what [`note_what_failed`]
+    /// notes.
+    not_passed: std::sync::Mutex<std::collections::HashSet<UnansweredKey>>,
+    /// Those among them whose add was answered with a 403.
+    forbidden: std::sync::Mutex<std::collections::HashSet<UnansweredKey>>,
     /// The files of a ruled-out kind, by lowercased hash and path, whose last search found nothing
     /// that could take their place, in this pass or, while they wait, before it ([`log_never`]).
     nothing_replaces: std::sync::Mutex<std::collections::HashSet<(String, String)>>,
@@ -172,6 +186,10 @@ impl<'a> UpgradePass<'a> {
             decided_failed: std::sync::atomic::AtomicBool::new(false),
             swaps: std::sync::atomic::AtomicUsize::new(0),
             adds: std::sync::atomic::AtomicUsize::new(0),
+            retries: std::sync::atomic::AtomicUsize::new(0),
+            took_an_add: std::sync::atomic::AtomicBool::new(false),
+            not_passed: std::sync::Mutex::new(std::collections::HashSet::new()),
+            forbidden: std::sync::Mutex::new(std::collections::HashSet::new()),
             nothing_replaces: std::sync::Mutex::new(std::collections::HashSet::new()),
             unanswered: std::sync::Mutex::new(std::collections::HashSet::new()),
             counts_unanswered: false,
@@ -190,17 +208,55 @@ impl<'a> UpgradePass<'a> {
         self.swaps.load(Relaxed) < SWAPS_PER_PASS && self.adds.load(Relaxed) < ADDS_PER_PASS
     }
 
-    /// Count a release about to be staged. False, and nothing counted, once the pass has staged as
-    /// many as it may ([`ADDS_PER_PASS`]): the title then waits for the next pass, as at
-    /// [`SWAPS_PER_PASS`]. Asked right after [`may_stage`].
-    fn may_add(&self) -> bool {
+    /// Count the release `hash`, about to be staged for the title `kind` `tmdb_id`. Nothing is
+    /// counted once the pass has staged as many as it may ([`ADDS_PER_PASS`]): the title then waits
+    /// for the next pass, as at [`SWAPS_PER_PASS`]. Nor is anything for a release that failed before
+    /// once the pass has tried as many of those as it may ([`RETRIES_PER_PASS`]). That one is passed
+    /// over for the visit, which then notes no search as one that found nothing
+    /// ([`UpgradePass::faulted`]), and the title's next release is tried. Asked right after
+    /// [`may_stage`].
+    fn may_add(&self, kind: MediaKind, tmdb_id: u64, hash: &str) -> MayAdd {
         use std::sync::atomic::Ordering::Relaxed;
         // A pass visits one title at a time, so nothing counts between the load and the add.
         if self.adds.load(Relaxed) >= ADDS_PER_PASS {
-            return false;
+            return MayAdd::NoMore;
+        }
+        let key = unanswered_key(kind, tmdb_id, hash);
+        if has_failed(self, &key) {
+            if self.retries.load(Relaxed) >= RETRIES_PER_PASS {
+                debug!(
+                    "upgrade: tmdb {tmdb_id} {} failed before, and the pass has tried {RETRIES_PER_PASS} such releases; passing it over",
+                    short_hash(hash)
+                );
+                self.note_fault(hash);
+                return MayAdd::NotThisOne;
+            }
+            self.retries.fetch_add(1, Relaxed);
         }
         self.adds.fetch_add(1, Relaxed);
-        true
+        MayAdd::Yes
+    }
+
+    /// Note that the release `hash` passed its check for the title being visited, and is worth the
+    /// swap: it no longer counts as one that failed ([`FAILED`]).
+    fn passed(&self, kind: MediaKind, tmdb_id: u64, hash: &str) {
+        let key = unanswered_key(kind, tmdb_id, hash);
+        lock(&self.not_passed).remove(&key);
+        if self.counts_unanswered {
+            with_memo(&FAILED, self, |m| m.remove(&key));
+        }
+    }
+
+    /// Note that the release `hash`, which passed, was dropped before its swap after all, since that
+    /// would not have lasted ([`SwapSkip::Undone`]).
+    fn was_undone(&self, kind: MediaKind, tmdb_id: u64, hash: &str) {
+        lock(&self.not_passed).insert(unanswered_key(kind, tmdb_id, hash));
+    }
+
+    /// Note that something other than the release `hash` kept it from passing, such as TMDB or the
+    /// store, or that nothing was added at all.
+    fn was_not_at_fault(&self, kind: MediaKind, tmdb_id: u64, hash: &str) {
+        lock(&self.not_passed).remove(&unanswered_key(kind, tmdb_id, hash));
     }
 
     /// Count a release adopted, as its slots are written. One staged and dropped is not counted.
@@ -303,6 +359,22 @@ impl<'a> UpgradePass<'a> {
         let now = self.app.store.numberings();
         now.of(show) != visited.of(show) || now.by_imdb(imdb_id) != visited.by_imdb(imdb_id)
     }
+}
+
+/// What [`UpgradePass::may_add`] says of a release about to be staged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MayAdd {
+    Yes,
+    /// It failed before, and the pass has tried enough such releases: try the next one.
+    NotThisOne,
+    /// The pass has staged as many releases as it may: stop.
+    NoMore,
+}
+
+/// `set`, for a moment's read or write.
+fn lock<T>(set: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    set.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Why a show's visit stops when its translation in force changed during a search
@@ -894,6 +966,7 @@ where
             }
         }
     }
+    note_what_failed(app);
     log_never(app);
 }
 
@@ -2206,7 +2279,10 @@ async fn turn_down(
                 reason: "WrongTitle",
             }
         }
-        FileFail::TitleUnavailable => StagedReject::TitleUnavailable,
+        FileFail::TitleUnavailable => {
+            app.was_not_at_fault(kind, tmdb_id, hash);
+            StagedReject::TitleUnavailable
+        }
         FileFail::Unverifiable => StagedReject::NextCandidate {
             why: "unverifiable release".into(),
             reason: crate::picking::UNVERIFIABLE,
@@ -2271,7 +2347,7 @@ type StillImproves<'a> = dyn Fn(&QualitySummary) -> bool + Sync + 'a;
 /// deleted and the title waits (ruling 35 of the points plan): the next candidate can be a lesser
 /// one, and once it is swapped in, this one may never replace it.
 async fn worth_the_swap(
-    app: &AppState,
+    app: &UpgradePass<'_>,
     title: &crate::keeping::TitleKey,
     cand: &release::ReleaseInfo,
     torrent_id: &str,
@@ -2279,14 +2355,17 @@ async fn worth_the_swap(
     still_improves: &StillImproves<'_>,
 ) -> Result<(), UpgradeSkip> {
     let hash = &cand.info_hash;
+    let (kind, tmdb_id) = (MediaKind::from(&title.0), title.1);
     let (read, _) = app.store.try_languages_of(hash).await.unwrap_or_default();
     let Some(file) = quality_as_read(&read, path, &QualitySummary::of(cand)) else {
         discard_staged(app, hash, torrent_id).await;
+        app.was_not_at_fault(kind, tmdb_id, hash);
         return Err(UpgradeSkip::Deferred(
             "what was read of a staged release is not stored; dropped it".into(),
         ));
     };
     if still_improves(&file) {
+        app.passed(kind, tmdb_id, hash);
         return Ok(());
     }
     info!(
@@ -3620,7 +3699,9 @@ async fn apply_upgrade(
         Ok(Some(pruned)) => pruned,
         Ok(None) => {
             roll_back_recorded(app, &staged).await;
-            app.engine.note_undone_upgrade(&prune.title(), &staged.hash);
+            let title = prune.title();
+            app.engine.note_undone_upgrade(&title, &staged.hash);
+            app.was_undone(MediaKind::from(&title.0), title.1, &staged.hash);
             let or_else = match prune {
                 PrunePlan::PickedPack(_) => ", or the pack it replaces would stay",
                 _ => "",
@@ -5033,8 +5114,10 @@ async fn try_upgrade_movie(
             ));
         }
         may_stage(app).await?;
-        if !app.may_add() {
-            return Err(UpgradeSkip::Deferred(ENOUGH_REPLACED.into()));
+        match app.may_add(MediaKind::Movie, tmdb_id, &cand.info_hash) {
+            MayAdd::Yes => {}
+            MayAdd::NotThisOne => continue,
+            MayAdd::NoMore => return Err(UpgradeSkip::Deferred(ENOUGH_REPLACED.into())),
         }
         if let Some(pick) = bar_hash.filter(|_| bar.stopgap) {
             log_stopgap(tmdb_id, pick, &cand);
@@ -5425,6 +5508,13 @@ async fn add_staging_candidate(
                     e.status()
                 );
                 return Err(UpgradeSkip::Deferred(ADD_FAILED_THERE.into()));
+            }
+            if e.status() == Some(reqwest::StatusCode::FORBIDDEN) {
+                debug!(
+                    "upgrade: the debrid service refused the add of {} with a 403",
+                    short_hash(hash)
+                );
+                return Err(UpgradeSkip::Deferred(ADD_FORBIDDEN.into()));
             }
             return Err(UpgradeSkip::Deferred(format!("add failed: {e}")));
         }
@@ -5957,6 +6047,20 @@ const UNANSWERED_PASSES: u32 = 3;
 static OF_NO_USE: std::sync::Mutex<Memo<std::collections::HashMap<(UnansweredKey, NoUse), u64>>> =
     std::sync::Mutex::new(Vec::new());
 
+/// When a release the upgrade pass staged for a title last failed there, whatever for: it did not
+/// pass its check, was worth less than its name, or was dropped before its swap. [`OF_NO_USE`] and
+/// [`UNANSWERED`] pass a release over for a week, and then every such release is due again at once.
+/// So for [`FAILS_FOR`] after it last failed, or until it passes, a release is one of the
+/// [`RETRIES_PER_PASS`] a pass tries, and the rest of the adds are left for the others (ruling 97 of
+/// the points plan). It is noted at the end of a pass in which the debrid service took an add
+/// ([`note_what_failed`]). Older entries are dropped at each note. Scoped as [`NOT_SEASON_PACKS`] is.
+/// A pick neither notes nor asks.
+static FAILED: std::sync::Mutex<Memo<std::collections::HashMap<UnansweredKey, u64>>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// For how many seconds after it last failed a release counts as one that failed ([`FAILED`]).
+const FAILS_FOR: u64 = 30 * 86_400;
+
 /// What a release in [`OF_NO_USE`] is of no use for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum NoUse {
@@ -6165,6 +6269,7 @@ async fn stage_for_the_pass(
     hash: &str,
     selection: FileSelection<'_>,
 ) -> Result<StagedTorrent, UpgradeSkip> {
+    lock(&app.not_passed).insert(unanswered_key(kind, tmdb_id, hash));
     let mut staged = stage_and_await_cached(app, hash, selection).await;
     if let Ok(StagedTorrent {
         torrent_id, fresh, ..
@@ -6180,18 +6285,44 @@ async fn stage_for_the_pass(
             staged = Err(UpgradeSkip::NoChange(why.into()));
         }
     }
-    if let Err(UpgradeSkip::NoChange(why) | UpgradeSkip::Deferred(why)) = &staged {
-        match why.as_str() {
-            NOT_CACHED | NO_VIDEO_FILE | LISTS_NO_VIDEO | ADD_REFUSED => {
+    let mut took_the_add = true;
+    match &staged {
+        Ok(_) => {}
+        Err(UpgradeSkip::Busy(_)) => {
+            took_the_add = false;
+            app.was_not_at_fault(kind, tmdb_id, hash);
+        }
+        Err(UpgradeSkip::NoChange(why) | UpgradeSkip::Deferred(why)) => match why.as_str() {
+            NOT_CACHED | NO_VIDEO_FILE | LISTS_NO_VIDEO => {
+                note_of_no_use(app, kind, tmdb_id, hash, NoUse::Title);
+            }
+            ADD_REFUSED => {
+                took_the_add = false;
                 note_of_no_use(app, kind, tmdb_id, hash, NoUse::Title);
             }
             NOT_KNOWN_CACHED | NO_FILES_YET => {
                 app.note_fault(hash);
                 note_unanswered(app, kind, tmdb_id, hash);
             }
-            ADD_FAILED_THERE | LOOKUP_FAILED_THERE => note_unanswered(app, kind, tmdb_id, hash),
-            _ => {}
-        }
+            LOOKUP_FAILED_THERE => note_unanswered(app, kind, tmdb_id, hash),
+            ADD_FAILED_THERE => {
+                took_the_add = false;
+                note_unanswered(app, kind, tmdb_id, hash);
+            }
+            // Counted once the pass ends ([`note_what_failed`]).
+            ADD_FORBIDDEN => {
+                took_the_add = false;
+                lock(&app.forbidden).insert(unanswered_key(kind, tmdb_id, hash));
+            }
+            _ => {
+                took_the_add = false;
+                app.was_not_at_fault(kind, tmdb_id, hash);
+            }
+        },
+    }
+    if took_the_add {
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        app.took_an_add.store(true, relaxed);
     }
     staged
 }
@@ -6229,6 +6360,42 @@ fn note_unanswered(app: &UpgradePass<'_>, kind: MediaKind, tmdb_id: u64, hash: &
             short_hash(hash)
         );
     }
+}
+
+/// Whether the release of `key` failed for its title within the last [`FAILS_FOR`] and has not passed
+/// since ([`FAILED`]).
+fn has_failed(app: &AppState, key: &UnansweredKey) -> bool {
+    let at = with_memo(&FAILED, app, |m| m.get(key).copied());
+    at.is_some_and(still_fails)
+}
+
+/// Whether a release that last failed at `at` still counts as one that failed.
+fn still_fails(at: u64) -> bool {
+    now_secs().saturating_sub(at) < FAILS_FOR
+}
+
+/// At the end of a pass, note the releases it staged that did not pass ([`FAILED`]), and count a 403
+/// to an add as a release that gave no answer ([`UNANSWERED`]). Neither is done for a pass in which
+/// the debrid service took no add at all: that is about the account or the moment, and says nothing
+/// of a release (ruling 98 of the points plan).
+fn note_what_failed(app: &UpgradePass<'_>) {
+    let relaxed = std::sync::atomic::Ordering::Relaxed;
+    if !app.counts_unanswered || !app.took_an_add.load(relaxed) {
+        return;
+    }
+    for (is_film, tmdb_id, hash) in std::mem::take(&mut *lock(&app.forbidden)) {
+        let kind = if is_film {
+            MediaKind::Movie
+        } else {
+            MediaKind::Series
+        };
+        note_unanswered(app, kind, tmdb_id, &hash);
+    }
+    let failed = std::mem::take(&mut *lock(&app.not_passed));
+    with_memo(&FAILED, app, |m| {
+        m.retain(|_, at| still_fails(*at));
+        m.extend(failed.into_iter().map(|key| (key, now_secs())));
+    });
 }
 
 // ── per-episode upgrade + replacing a pack whole ──────────────────────────────────────────────
@@ -6277,6 +6444,11 @@ const ADD_REFUSED: &str = "the debrid service refused the release";
 /// trouble of its own. One it answers so every time is passed over in the end (ruling 61 of the
 /// points plan, [`note_unanswered`]).
 const ADD_FAILED_THERE: &str = "the add failed at the debrid service";
+
+/// Why [`add_staging_candidate`] defers a candidate whose add was answered with a 403, which can be
+/// about the release or about the account. The other adds of the pass tell the two apart
+/// ([`note_what_failed`], ruling 98 of the points plan).
+const ADD_FORBIDDEN: &str = "the debrid service refused the add with a 403";
 
 /// Why [`stage_and_await_cached`] defers a candidate whose first lookup after the add the debrid
 /// service answered with trouble of its own, or with a 404 through every retry. It is counted as
@@ -7188,9 +7360,13 @@ async fn upgrade_episode_slot(
             Err(UpgradeSkip::Busy(_)) => return EpisodeUpgrade::Busy,
             Err(_) => return EpisodeUpgrade::Deferred,
         }
-        if !app.may_add() {
-            debug!("upgrade: tmdb {tmdb_id} s{season}e{episode}: {ENOUGH_REPLACED}");
-            return EpisodeUpgrade::Deferred;
+        match app.may_add(MediaKind::Series, tmdb_id, &cand.info_hash) {
+            MayAdd::Yes => {}
+            MayAdd::NotThisOne => continue,
+            MayAdd::NoMore => {
+                debug!("upgrade: tmdb {tmdb_id} s{season}e{episode}: {ENOUGH_REPLACED}");
+                return EpisodeUpgrade::Deferred;
+            }
         }
         if bar.stopgap {
             log_stopgap(tmdb_id, supersede.current_hash(), &cand);
@@ -8050,12 +8226,16 @@ async fn replace_pack(
             Err(UpgradeSkip::Busy(_)) => return PackReplaced::Busy,
             Err(_) => return PackReplaced::Deferred,
         }
-        if !app.may_add() {
-            debug!(
-                "upgrade: tmdb {tmdb_id} pack {}: {ENOUGH_REPLACED}",
-                short_hash(pack_hash)
-            );
-            return PackReplaced::Deferred;
+        match app.may_add(MediaKind::Series, tmdb_id, &cand.info_hash) {
+            MayAdd::Yes => {}
+            MayAdd::NotThisOne => continue,
+            MayAdd::NoMore => {
+                debug!(
+                    "upgrade: tmdb {tmdb_id} pack {}: {ENOUGH_REPLACED}",
+                    short_hash(pack_hash)
+                );
+                return PackReplaced::Deferred;
+            }
         }
         let Ok(corrections) = staging_corrections(app, tmdb_id, &cand.info_hash).await else {
             return PackReplaced::Deferred;
@@ -8201,6 +8381,7 @@ async fn replace_pack(
             Ok(()) => {
                 let Some(read) = read_of_pack(app, &hash, &checked).await else {
                     discard_staged(app, &cand.info_hash, &torrent_id).await;
+                    app.was_not_at_fault(MediaKind::Series, tmdb_id, &hash);
                     return PackReplaced::Waits;
                 };
                 if !improves(&|path: &str| quality_as_read(&read, path, &cand_q))
@@ -8214,6 +8395,7 @@ async fn replace_pack(
                     remember_pack_found(app, (tmdb_id, season, &hash), holds);
                     continue;
                 }
+                app.passed(MediaKind::Series, tmdb_id, &hash);
             }
             Err(StagedReject::NextCandidate { why: reason, .. }) => {
                 debug!(
@@ -9876,9 +10058,13 @@ async fn consolidate_show_seasons(
             // uncached pack all move on to the next pack (the helper deletes what it added). A busy
             // provider would queue the next pack's add too, so it ends the pass.
             may_stage(app).await?;
-            if !app.may_add() {
-                debug!("consolidate: tmdb {tmdb_id} s{season}: {ENOUGH_REPLACED}");
-                return Err(UpgradeSkip::Deferred(ENOUGH_REPLACED.into()));
+            match app.may_add(MediaKind::Series, tmdb_id, &r.info_hash) {
+                MayAdd::Yes => {}
+                MayAdd::NotThisOne => continue,
+                MayAdd::NoMore => {
+                    debug!("consolidate: tmdb {tmdb_id} s{season}: {ENOUGH_REPLACED}");
+                    return Err(UpgradeSkip::Deferred(ENOUGH_REPLACED.into()));
+                }
             }
             let corrections = staging_corrections(app, tmdb_id, &r.info_hash).await?;
             let all = FileSelection::AllVideos;
@@ -10056,6 +10242,7 @@ async fn consolidate_show_seasons(
                 Ok(()) => {
                     let Some(read_now) = read_of_pack(app, &hash, &checked).await else {
                         discard_staged(app, &r.info_hash, &torrent_id).await;
+                        app.was_not_at_fault(MediaKind::Series, tmdb_id, &hash);
                         return Err(UpgradeSkip::Deferred(format!(
                             "s{season} what was read of a staged pack is not stored; dropped it"
                         )));
@@ -10075,6 +10262,7 @@ async fn consolidate_show_seasons(
                         remember_lesser_pack(app, (tmdb_id, season, &r.info_hash));
                         continue;
                     }
+                    app.passed(MediaKind::Series, tmdb_id, &hash);
                 }
                 Err(StagedReject::NextCandidate { why: reason, .. }) => {
                     debug!(
@@ -10276,6 +10464,7 @@ async fn consolidate_show_seasons(
                 Ok(None) => {
                     roll_back_recorded(app, &staged).await;
                     app.engine.note_undone_upgrade(&swapped, &r.info_hash);
+                    app.was_undone(MediaKind::Series, tmdb_id, &hash);
                     info!(
                         "consolidate: tmdb {tmdb_id} s{season}: dedup would delete pack {} again for a copy that stays; rolled it back, trying the next pack",
                         short_hash(&r.info_hash)
@@ -10301,6 +10490,7 @@ async fn consolidate_show_seasons(
             if !gathers_enough(&left) {
                 roll_back_recorded(app, &staged).await;
                 app.engine.note_undone_upgrade(&swapped, &r.info_hash);
+                app.was_undone(MediaKind::Series, tmdb_id, &hash);
                 info!(
                     "consolidate: tmdb {tmdb_id} s{season}: pack {} would serve too few episodes beside the better copies that stay; rolled it back, trying the next pack",
                     short_hash(&r.info_hash)
@@ -18811,7 +19001,8 @@ mod tests {
                 copies.push(film_copy_at("hfilm", GOOD, q720_web(), english()));
                 let shelf = Shelf::with_slots(by_name(&copies), offers).await;
                 checked_in_order(&shelf, GOOD..=GOOD).await;
-                for _ in 1..=8 {
+                // Of those tried before, a pass tries 20 (ruling 97).
+                for _ in 1..=9 {
                     shelf.pass().await;
                 }
                 let case = format!("{fault:?}, of a show: {of_a_show}");
@@ -18821,6 +19012,214 @@ mod tests {
                 let times = |hash: String| added.iter().filter(|h| **h == hash).count();
                 assert!((1..=MANY).all(|n| times(format!("hbad{n}")) == 3), "{case}");
             }
+        }
+    }
+
+    /// How the releases of [`many_bad_releases`] fail.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Failing {
+        /// The debrid service takes the add, and the check gives no answer.
+        AtTheCheck,
+        /// The debrid service does not hold the release ready.
+        NotReady,
+        /// The add is answered with this HTTP status.
+        AtTheAdd(u16),
+    }
+
+    /// Films 2 to `many` + 1, or as many episodes of the show, each at 720p with one release on
+    /// offer, `hbad` and its number, that fails so.
+    fn many_bad_releases(many: u32, of_a_show: bool, how: Failing) -> (Vec<HeldCopy>, Vec<Offer>) {
+        let mut copies = Vec::new();
+        let mut offers = Vec::new();
+        for n in 2..=many + 1 {
+            let held = format!("h{n:03}");
+            let wanted = if of_a_show {
+                let copy = single(&held, (1, n), q720_web(), english());
+                copies.push((held.clone(), copy.1, copy.2));
+                episode_wanted((1, n))
+            } else {
+                copies.push(film_copy_at(&held, n.into(), q720_web(), english()));
+                (n.into(), None)
+            };
+            let bad = offer(wanted, &format!("hbad{n}"), "1080p.WEB-DL", english());
+            offers.push(match how {
+                Failing::AtTheCheck => Offer {
+                    tracks: None,
+                    ..bad
+                },
+                Failing::NotReady => not_ready(bad),
+                Failing::AtTheAdd(status) => faulty(bad, Fault::Refused(status)),
+            });
+        }
+        (copies, offers)
+    }
+
+    /// Ruling 97 of the points plan: 240 films, or 240 episodes of one show, whose releases always
+    /// fail, come before a film with a good one, and that is replaced within a week of daily passes.
+    /// A refused add (403) counts so as long as the debrid service takes another (ruling 98), here
+    /// one a pass for the first film, whose releases give no answer. Each of the four is a test of
+    /// its own, since a library of this size takes a while and they then run side by side.
+    async fn a_title_behind_240_that_fail_waits_no_week(how: Failing, of_a_show: bool) {
+        const GOOD: u64 = 500;
+        let (mut copies, mut offers) = many_bad_releases(240, of_a_show, how);
+        // Without subtitles the first film is searched for before the others.
+        let first = film_copy_at("h001", 1, q720_web(), reading(&["eng"], &[]));
+        copies.insert(0, first);
+        for quality in ["REMUX", "BluRay", "WEB-DL"] {
+            let silent = format!("hsilent{quality}");
+            let bad = offer((1, None), &silent, &format!("1080p.{quality}"), english());
+            offers.push(Offer {
+                tracks: None,
+                ..bad
+            });
+        }
+        copies.push(film_copy_at("hfilm", GOOD, q720_web(), english()));
+        offers.push(offer((GOOD, None), "hgood", "1080p.WEB-DL", english()));
+        let shelf = Shelf::with_slots(by_name(&copies), offers).await;
+        checked_in_order(&shelf, GOOD..=GOOD).await;
+        let mut passes = 0;
+        while shelf.serves(movie_slot(GOOD)).await != "hgood" {
+            assert!(passes < 7);
+            let before = shelf.added().len();
+            shelf.pass().await;
+            passes += 1;
+            assert!(shelf.added().len() - before <= ADDS_PER_PASS);
+            days_pass_in_memory(&shelf.app, 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn films_whose_releases_never_answer_hold_back_no_title_for_a_week() {
+        a_title_behind_240_that_fail_waits_no_week(Failing::AtTheCheck, false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn episodes_whose_releases_never_answer_hold_back_no_title_for_a_week() {
+        a_title_behind_240_that_fail_waits_no_week(Failing::AtTheCheck, true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn films_whose_releases_are_refused_hold_back_no_title_for_a_week() {
+        a_title_behind_240_that_fail_waits_no_week(Failing::AtTheAdd(403), false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn episodes_whose_releases_are_refused_hold_back_no_title_for_a_week() {
+        a_title_behind_240_that_fail_waits_no_week(Failing::AtTheAdd(403), true).await;
+    }
+
+    /// Ruling 97: a pass tries at most 20 releases that failed before. One over that is passed over
+    /// for the visit, and the title's next release is tried.
+    #[tokio::test(start_paused = true)]
+    async fn a_pass_tries_at_most_twenty_releases_that_failed_before() {
+        let (copies, mut offers) = many_bad_releases(22, false, Failing::AtTheCheck);
+        offers.push(offer((22, None), "hnext", "720p.BluRay", english()));
+        let shelf = Shelf::with_slots(by_name(&copies), offers).await;
+        checked_in_order(&shelf, 2..=23).await;
+        shelf.pass().await;
+        assert_eq!(shelf.added().len(), 22, "each is new");
+        shelf.pass().await;
+        let bad = |n: u32| format!("hbad{n}");
+        let mut expected: Vec<String> = (2..=21).map(bad).collect();
+        assert_eq!(expected.len(), RETRIES_PER_PASS);
+        expected.push("hnext".into());
+        assert_eq!(shelf.added()[22..], expected);
+        assert_eq!(shelf.serves(movie_slot(22)).await, "hnext");
+    }
+
+    /// A title whose only release is passed over so is not noted as searched in vain, so it is
+    /// searched for again on the next pass and not a week later.
+    #[tokio::test(start_paused = true)]
+    async fn a_release_passed_over_for_having_failed_costs_no_search_its_week() {
+        let (mut copies, offers) = many_bad_releases(21, false, Failing::AtTheCheck);
+        for (_, _, reads) in &mut copies {
+            *reads = vec![reading(&["eng"], &[])];
+        }
+        let shelf = Shelf::with_slots(by_name(&copies), offers).await;
+        checked_in_order(&shelf, 2..=22).await;
+        for _ in 1..=2 {
+            shelf.pass().await;
+        }
+        assert_eq!(shelf.added().len(), 21 + RETRIES_PER_PASS);
+        let path = format!("h022/{OLD_FILM}");
+        assert_eq!(shelf.searched_in("h022", &path).await, None);
+    }
+
+    /// A release counts as one that failed for 30 days after it last did, which is longer than the
+    /// week it is passed over for, and no longer once it passes.
+    #[tokio::test(start_paused = true)]
+    async fn a_release_that_failed_counts_so_for_thirty_days_or_until_it_passes() {
+        let (copies, offers) = many_bad_releases(21, false, Failing::NotReady);
+        let shelf = Shelf::with_slots(by_name(&copies), offers).await;
+        let added_after = async |days: u64| {
+            days_pass_in_memory(&shelf.app, days);
+            let before = shelf.added().len();
+            shelf.pass().await;
+            shelf.added().len() - before
+        };
+        assert_eq!(added_after(0).await, 21);
+        assert_eq!(added_after(8).await, 20, "the week is over");
+        assert_eq!(added_after(21).await, 20, "29 days for the one left out");
+        assert_eq!(added_after(31).await, 21, "the thirty days are over");
+
+        let bad = offer(FILM_WANTED, "hbad", "1080p.WEB-DL", english());
+        let shelf = Shelf::film(q720_web(), english(), vec![bad]).await;
+        let failed = || with_memo(&FAILED, &shelf.app, |m| m.len());
+        let url = "https://cdn/hbad".to_string();
+        shelf.prober.silent.lock().unwrap().insert(url);
+        shelf.pass().await;
+        assert_eq!((shelf.added().len(), failed()), (1, 1));
+        shelf.prober.silent.lock().unwrap().clear();
+        shelf.pass().await;
+        assert_eq!(shelf.serves(movie_slot(SET_FILM)).await, "hbad");
+        assert_eq!(failed(), 0);
+    }
+
+    /// Ruling 98: when the debrid service refuses every add of a pass, that says nothing of the
+    /// releases, whatever it answers, so none is remembered and the next pass tries as many again.
+    #[tokio::test(start_paused = true)]
+    async fn a_pass_whose_every_add_is_refused_remembers_no_release_as_failing() {
+        for status in [403, 502, 401] {
+            let (copies, offers) = many_bad_releases(30, false, Failing::AtTheAdd(status));
+            let shelf = Shelf::with_slots(by_name(&copies), offers).await;
+            for pass in 1..=2 {
+                shelf.pass().await;
+                assert_eq!(shelf.added().len(), 30 * pass, "{status}, pass {pass}");
+            }
+            let failed = with_memo(&FAILED, &shelf.app, |m| m.len());
+            assert_eq!(failed, 0, "{status}");
+        }
+    }
+
+    /// Ruling 98: a 403 counts as a fault that passes in a pass that took another add. From the
+    /// fourth such pass on the release is passed over for the title, and the next one is tried.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_counts_as_a_fault_in_a_pass_that_took_another_add() {
+        for another in [true, false] {
+            let bad = offer(FILM_WANTED, "hbad", "1080p.BluRay", english());
+            let mut offers = vec![
+                faulty(bad, Fault::Refused(403)),
+                offer(FILM_WANTED, "hnext", "1080p.WEB-DL", english()),
+            ];
+            let mut copies = vec![film_copy_at("hold", SET_FILM, q720_web(), english())];
+            copies.push(film_copy_at("hother", 1, q720_web(), english()));
+            for quality in ["REMUX", "BluRay"] {
+                let hash = format!("hsilent{quality}");
+                let silent = offer((1, None), &hash, &format!("1080p.{quality}"), english());
+                offers.extend(another.then_some(Offer {
+                    tracks: None,
+                    ..silent
+                }));
+            }
+            let shelf = Shelf::with_slots(by_name(&copies), offers).await;
+            for pass in 1..=4 {
+                shelf.pass().await;
+                let refused = shelf.added().iter().filter(|h| *h == "hbad").count();
+                let expected = if another { pass.min(3) } else { pass };
+                assert_eq!(refused, expected, "another: {another}, pass {pass}");
+            }
+            let serves = shelf.serves(movie_slot(SET_FILM)).await;
+            assert_eq!(serves, if another { "hnext" } else { "hold" });
         }
     }
 
@@ -19042,14 +19441,15 @@ mod tests {
             assert_eq!(shelf.added().len(), each_once, "{case}: six days later");
             days_pass_in_memory(&shelf.app, 1);
             shelf.pass().await;
+            // They are due again, and a pass tries 20 of those that failed (ruling 97).
             assert_eq!(
                 shelf.added().len(),
-                each_once + ADDS_PER_PASS,
+                each_once + RETRIES_PER_PASS,
                 "{case}: a week later"
             );
             // What is older than a week goes at the next note.
             let noted = with_memo(&OF_NO_USE, &shelf.app, |m| m.len());
-            assert_eq!(noted, ADDS_PER_PASS, "{case}");
+            assert_eq!(noted, RETRIES_PER_PASS, "{case}");
         }
     }
 
@@ -19187,6 +19587,7 @@ mod tests {
             map.values_mut().for_each(|at| *at -= days * DAY);
         }
         with_memo(&OF_NO_USE, app, |m| age(m, days));
+        with_memo(&FAILED, app, |m| age(m, days));
         with_memo(&SEARCHED_UNREAD, app, |m| age(m, days));
         with_memo(&UNANSWERED, app, |m| {
             m.values_mut().for_each(|noted| noted.last -= days * DAY);

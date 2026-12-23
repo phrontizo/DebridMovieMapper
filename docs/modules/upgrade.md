@@ -352,7 +352,9 @@ A check that gives no answer ends a film's visit, and an episode's search, so th
 A week after the third pass it is tried again and its count starts from nothing, and passes a week or more apart do not add up (ruling 62 of the points plan, `a_release_that_gave_no_answer_is_tried_again_after_a_week`, `passes_with_no_answer_a_week_apart_do_not_add_up`).
 A passing fault (below) and an add the debrid service answers with a 408 or a 5xx, which is how TorBox's `success: false` arrives, count in the same way, since a release that never gets past one would use up an add of every pass (ruling 61 of the points plan, `a_release_that_never_gets_past_a_fault_starves_no_title`).
 So does the first lookup after the add when it is answered with a 404 through every retry, a 408 or a 5xx (`LOOKUP_FAILED_THERE`).
-A 401, a 402, a 403, a 429 and an add that never reached the service count nothing (`an_add_that_fails_for_the_account_or_unsent_is_never_counted`).
+A 401, a 402, a 429 and an add that never reached the service count nothing, and nor does a 403 to a lookup (`an_add_that_fails_for_the_account_or_unsent_is_never_counted`).
+A 403 to an add can be about the release or about the account.
+It counts once the pass ends, and only when the debrid service took another add of that pass (`note_what_failed`, ruling 98 of the points plan, `a_refusal_counts_as_a_fault_in_a_pass_that_took_another_add`).
 The count is the title's alone, and a check that gives an answer ends it (`note_answered`, `the_count_of_faults_is_the_title_s_and_ends_with_an_answer`).
 A pick and a fetch neither count nor ask.
 
@@ -437,6 +439,16 @@ A pick an admin made is no part of the pass and does not count.
 After the twentieth the pass ends at the next title, and a show stops at its next episode, pack or season (`a_pass_ends_after_twenty_swaps_of_any_kind`, `the_twenty_first_replacement_waits_whatever_it_is_for`, `the_twenty_first_file_of_a_show_waits_for_the_next_pass`).
 The titles left keep their cursors, so the next pass starts with them within their group (`the_next_pass_starts_with_the_titles_left`).
 A title of a ruled-out kind that waits its week is visited and stamped as any other, so it is not visited first every day (`a_ruled_out_copy_that_waits_is_visited_in_its_turn`).
+
+At most 20 of the releases a pass stages may be ones that failed for that title before (`RETRIES_PER_PASS`, `FAILED`, ruling 97 of the points plan, `a_pass_tries_at_most_twenty_releases_that_failed_before`).
+Without that limit, 240 titles whose releases always fail would use up the adds of every pass for weeks, and a title behind them would wait as long (`films_whose_releases_never_answer_hold_back_no_title_for_a_week`, `episodes_whose_releases_are_refused_hold_back_no_title_for_a_week`).
+A release fails when it is staged and does not pass: the debrid service refuses it or does not hold it, its check rejects it or gives no answer, its file is worth less than its name, or it is dropped before its swap because dedup would delete it or a picked pack would stay.
+One dropped before its swap met no fault at all, but it too uses up an add each time it is tried, which is what the limit is about.
+One that TMDB, the store or a player's read stopped has not failed.
+It counts so for 30 days after it last failed, or until it passes (`a_release_that_failed_counts_so_for_thirty_days_or_until_it_passes`), in memory and beside the week for which it may be passed over altogether.
+The failures of a pass are noted when it ends, and only when the debrid service took one of its adds: when it refused every one, that says nothing of the releases (`a_pass_whose_every_add_is_refused_remembers_no_release_as_failing`).
+One over the 20 is passed over for the visit, and the title's other releases are tried.
+The visit then notes no search as one that found nothing (`a_release_passed_over_for_having_failed_costs_no_search_its_week`).
 
 One pass also stages at most 60 releases, adopted or not (`ADDS_PER_PASS`, three times the swaps, ruling 1 of the points plan), since a release that fails its check is added and deleted without counting as a swap.
 Each site asks `UpgradePass::may_add` right after `may_stage`, and once the 60 are used up the title waits for the next pass (`a_pass_adds_at_most_60_releases`, `a_pass_adds_at_most_60_releases_for_ordinary_upgrades`).
