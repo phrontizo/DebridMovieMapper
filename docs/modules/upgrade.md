@@ -87,15 +87,24 @@ It sets no bar: a ready release within the cap, of no ruled-out kind and not pas
 A release that names no resolution does not replace it, before staging or once its file is read, unless the size of the file's image is known and within the cap (`a_release_of_unknown_resolution_takes_no_place_of_a_pick_above_the_limit`).
 The swap prunes the stopgap and ends the mark, for a film, a single episode and a season pack (`the_upgrade_replaces_a_stopgap_whatever_its_points`, `a_pick_above_the_limit_goes_once_beside_a_copy_within_it`).
 A stopgap in a pack is replaced only with the whole pack, by pack correction, so a pack one of whose other files does not give way stays (`a_pack_with_a_slot_not_marked_as_a_stopgap_stays`).
-Such a pack can also hold a file of an episode that another copy plays.
+Such a pack can also hold a file it does not serve: of an episode that another copy plays, or a second version of one it plays itself.
 A swap keeps the pack when no copy left may take that file's place (`tasks::irreplaceable_copies`), and the next scan would then move the slots back onto it without their marks.
-So where none of the copies there now may (`only_its_own_replacement`, ruling 109 of the points plan), the file a pack found has of that episode must, and a pack whose file may not is passed over before it is added (`Irreplaceable::gives_way_to`).
-That file counts by its stored reading, else by what it was found to be when the pack was staged before, else by the name of its release (`a_picked_pack_goes_for_one_whose_own_file_may_take_the_place_of_its_file`, `a_picked_pack_stays_when_the_file_read_of_the_pack_found_has_the_wrong_sound`).
-The picked pack, its marks and its slots then stay as they are in these cases:
+So where none of the copies there now may (`only_its_own_replacement`, ruling 109 of the points plan), the file a pack found has of that episode must.
+`replace_pack` sees to that for every pack with a live mark made above the cap (`picked_above_the_limit`), so also for one replaced because its kind is at "Never" by now.
+One function asks the question, `FoundPack::leaves_any_of`, at each point where more is known of the pack found (ruling 120 of the points plan):
 
-- Its file of the episode ranks above every release within the cap (`points::best_to_be_had`), so nothing is searched for (`a_picked_pack_with_a_better_file_of_an_episode_another_copy_plays_is_left_alone`).
+1. Before the add, by the files it was found to list when it was staged before, else by the readings stored of it, else by the name of its release (`a_picked_pack_goes_for_one_whose_own_file_may_take_the_place_of_its_file`, `a_picked_pack_stays_when_the_file_read_of_the_pack_found_has_the_wrong_sound`).
+2. Right after the add, by the names of its files and before any of them is read.
+3. After its check, by the quality and the sound that were read, of the file that serves the episode.
+
+Until a file is read it is taken to pass, and of several files of an episode any may turn out to serve it (`a_pack_found_that_holds_the_episode_twice_is_not_passed_over_for_half_a_reading`).
+A pack found that falls short after the add is deleted and remembered, so it is added once and not every day (`a_pack_found_that_falls_short_once_it_is_added_costs_the_picked_pack_nothing`).
+The swap then judges the library afresh, since that may have changed while the pack was read, and is not made when it would keep the picked pack (`PrunePlan::PickedPack`, `a_picked_pack_a_swap_would_keep_after_all_is_not_swapped_out`).
+The picked pack, its marks and its slots stay as they are in these cases:
+
+- A file it does not serve ranks above every release within the cap (`points::best_to_be_had`), so nothing is searched for (`a_picked_pack_with_a_better_file_of_an_episode_another_copy_plays_is_left_alone`, `a_picked_pack_with_a_second_version_above_the_limit_is_left_alone`).
 - That file is still to be read for its languages or its picture, or was read with the wrong sound less than a day ago in a torrent added by hand. Nothing is searched for until that is over.
-- Every pack found has a worse file of the episode, or one read with the wrong sound or without a check.
+- Every pack found has a worse file of the episode, or one read with the wrong sound or without a check. An episode of a kind at "Never" is then still searched for on its own.
 - The library cannot be read before the search. The next visit asks again.
 
 An unchecked copy that plays the episode holds nothing up by itself: it may not take the place of a checked file, but the file of a pack found may.
@@ -450,7 +459,7 @@ A visit knows the languages of a release only once it is staged, so `apply_upgra
 `undone_by_dedup` runs dedup's own planner on the library as the swap would leave it, with the new copy's files placed as the scan will place them (`LibraryNow`).
 When dedup would delete the new copy for one that stays, the release is rolled back and the next one is tried (`a_release_dedup_would_remove_again_is_dropped_before_the_swap_and_remembered`, `the_release_after_a_dropped_one_is_tried`).
 So a stopgap that states its language waits for a release that states one too.
-The engine remembers the dropped release for its title for a week, or until DMM restarts or the points change (`AcquisitionEngine::upgrade_was_undone`), and does not blacklist it, since a title with no copy may take it.
+The engine remembers the dropped release for its title for a week, or until DMM restarts or the points change (`AcquisitionEngine::upgrade_was_undone`; so it does a pack found beside which a picked pack would stay), and does not blacklist it, since a title with no copy may take it.
 After the week it is tried again, since the copy it lost to may have gone (ruling 78 of the points plan, `a_release_dropped_for_dedup_is_tried_again_after_a_week`).
 A release that ranks higher than each copy that stays is adopted beside them, and the next visit adds nothing (`a_better_release_with_no_stated_language_is_adopted_beside_the_old_copy`).
 A release dropped because a language setting or the points changed while it was staged is not remembered (`no_pick_above_the_cap_is_replaced_in_the_day_after_a_language_setting_changed`, `no_pick_above_the_cap_is_replaced_in_the_day_after_the_points_changed`).

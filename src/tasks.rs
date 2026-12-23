@@ -3624,7 +3624,7 @@ pub(crate) struct Irreplaceable {
     /// The torrent's lowercased hash.
     pub hash: String,
     copy: CopyOf,
-    /// Each file the torrent holds of it.
+    /// Each file the torrent holds of it that was asked about.
     files: Vec<WeighedCopy>,
 }
 
@@ -3693,9 +3693,10 @@ pub(crate) struct AfterTheSwap<'a> {
 /// turned away for the film or the episode, whose torrent is the staged one, or is there to serve
 /// and no open pick's. The hashes are lowercased.
 ///
-/// With no staged torrent it is asked before a replacement is staged, and of the episodes whose slot
-/// names a copy outside `replaced` alone: the replacement will be judged at the others. Whether it
-/// may take the place of one of these itself is [`Irreplaceable::gives_way_to`]'s to say.
+/// With no staged torrent it is asked before a replacement is staged, and not of the files
+/// `replaced` serves: the replacement will be judged at those. That leaves the episodes whose slot
+/// names a copy outside `replaced`, and a second file of one it serves. Whether the replacement may
+/// take the place of one of these itself is [`Irreplaceable::gives_way_to`]'s to say.
 ///
 /// The scan may not have placed the files of a copy adopted in this visit yet. The file its slot
 /// names then answers for the film or the episode, at the quality of its release with the kinds
@@ -3843,19 +3844,27 @@ pub(crate) fn irreplaceable_copies(
             })
         })
     };
-    // Before a copy is staged, only one whose slot names another torrent is asked about.
-    let is_asked = |copy: &CopyOf| {
+    // Before a copy is staged, the file `replaced` serves is not asked about, unless the slot names
+    // another torrent.
+    let asked_of = |(copy, mut old): (CopyOf, Vec<WeighedCopy>)| {
         let slot = slots.get(copy.slot().as_str());
         let elsewhere = |entry: &&crate::store::SelectionEntry| {
             !replaced.contains(&entry.hash.to_ascii_lowercase())
         };
-        after.staged.is_some() || slot.is_some_and(elsewhere)
+        if after.staged.is_none() && !slot.is_some_and(elsewhere) {
+            old.retain(|file| !file.serves);
+            if old.is_empty() {
+                return None;
+            }
+        }
+        Some((copy, old))
     };
     let mut out = Vec::new();
     for (hash, copies) in going {
         let stay = copies
             .into_iter()
-            .filter(|(copy, old)| is_asked(copy) && !replaceable(copy, old));
+            .filter_map(asked_of)
+            .filter(|(copy, old)| !replaceable(copy, old));
         out.extend(stay.map(|(copy, files)| Irreplaceable {
             hash: hash.clone(),
             copy,
