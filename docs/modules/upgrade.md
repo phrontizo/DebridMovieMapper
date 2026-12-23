@@ -87,8 +87,18 @@ It sets no bar: a ready release within the cap, of no ruled-out kind and not pas
 A release that names no resolution does not replace it, before staging or once its file is read, unless the size of the file's image is known and within the cap (`a_release_of_unknown_resolution_takes_no_place_of_a_pick_above_the_limit`).
 The swap prunes the stopgap and ends the mark, for a film, a single episode and a season pack (`the_upgrade_replaces_a_stopgap_whatever_its_points`, `a_pick_above_the_limit_goes_once_beside_a_copy_within_it`).
 A stopgap in a pack is replaced only with the whole pack, by pack correction, so a pack one of whose other files does not give way stays (`a_pack_with_a_slot_not_marked_as_a_stopgap_stays`).
-The pass also leaves such a pack alone, before it searches, while it holds a better file of an episode that another copy plays (`stays_for_an_episode_played_elsewhere`, ruling 109 of the points plan).
-A swap would keep the pack for that file, and the next scan would move the slots back onto it without their marks, so its pick, marks and slots stay as they are (`a_picked_pack_with_a_better_file_of_an_episode_another_copy_plays_is_left_alone`).
+Such a pack can also hold a file of an episode that another copy plays.
+A swap keeps the pack when no copy left may take that file's place (`tasks::irreplaceable_copies`), and the next scan would then move the slots back onto it without their marks.
+So where none of the copies there now may (`only_its_own_replacement`, ruling 109 of the points plan), the file a pack found has of that episode must, and a pack whose file may not is passed over before it is added (`Irreplaceable::gives_way_to`).
+That file counts by its stored reading, else by what it was found to be when the pack was staged before, else by the name of its release (`a_picked_pack_goes_for_one_whose_own_file_may_take_the_place_of_its_file`, `a_picked_pack_stays_when_the_file_read_of_the_pack_found_has_the_wrong_sound`).
+The picked pack, its marks and its slots then stay as they are in these cases:
+
+- Its file of the episode ranks above every release within the cap (`points::best_to_be_had`), so nothing is searched for (`a_picked_pack_with_a_better_file_of_an_episode_another_copy_plays_is_left_alone`).
+- That file is still to be read for its languages or its picture, or was read with the wrong sound less than a day ago in a torrent added by hand. Nothing is searched for until that is over.
+- Every pack found has a worse file of the episode, or one read with the wrong sound or without a check.
+- The library cannot be read before the search. The next visit asks again.
+
+An unchecked copy that plays the episode holds nothing up by itself: it may not take the place of a checked file, but the file of a pack found may.
 Its replacement costs no better copy: another copy of the film goes with the stopgap only where the new one makes it redundant, and no release is staged that such a copy would make redundant itself (`a_pick_above_the_limit_costs_no_better_copy_beside_it`).
 The pick passed over every release the list ranked, so a stopgap stays while only those are within the cap, while the candidate is not ready, and when it fails its probe (`a_stopgap_stays_while_only_passed_over_releases_are_within_the_cap`, `a_stopgap_stays_while_the_candidate_is_not_ready`, `a_stopgap_stays_when_the_candidate_fails_its_probe`).
 Another copy of the title above the cap counts by its points, so it is not pruned with the stopgap for a release that has fewer (`another_copy_above_the_cap_is_not_pruned_with_the_stopgap`).
@@ -262,7 +272,7 @@ When the turned-away releases, the marks, the pick requests, the files an admin 
 
 **The languages of a replaced copy** can keep it too (rules 14 to 18 and 34 of `docs/superpowers/specs/2026-12-21-checking-unread-files-design.md`).
 A torrent with a file an admin keeps is never pruned (`a_swap_never_deletes_the_torrent_of_a_kept_file`).
-A replaced torrent also stays when it holds a copy of the swapped title whose place no copy left may take (`tasks::irreplaceable_torrents`).
+A replaced torrent also stays when it holds a copy of the swapped title whose place no copy left may take (`tasks::irreplaceable_copies`).
 For a film or an episode whose slot the new copy takes, the new copy may when `languages::may_replace` lets it, since the visit has compared their quality (`a_swap_deletes_only_a_copy_the_new_one_may_replace`).
 A pack replaced whole can also hold a file of an episode whose slot names another copy, and no visit has compared that file with anything.
 There the new copy counts as any other copy left (below), so the old pack stays while that file still has to be read, or is better than the copies left (ruling 76 of the points plan, `a_replaced_pack_stays_for_its_better_file_of_an_episode_another_copy_serves`).

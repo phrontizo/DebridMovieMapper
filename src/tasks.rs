@@ -3618,7 +3618,47 @@ pub(crate) fn needed_torrents(
     needed
 }
 
-/// The library as a swap leaves it, for [`irreplaceable_torrents`].
+/// A copy no copy left may take the place of, in a torrent a swap replaces
+/// ([`irreplaceable_copies`]).
+pub(crate) struct Irreplaceable {
+    /// The torrent's lowercased hash.
+    pub hash: String,
+    copy: CopyOf,
+    /// Each file the torrent holds of it.
+    files: Vec<WeighedCopy>,
+}
+
+impl Irreplaceable {
+    /// The episode it is a copy of, or `None` for a film.
+    pub(crate) fn episode(&self) -> Option<(u32, u32)> {
+        self.copy.tmdb_and_episode().1
+    }
+
+    /// Whether a checked file of quality `quality` and standing `standing`, in a release that is not
+    /// in the account yet, would serve it at least as well under `prefs`, as dedup compares the two
+    /// once it is ([`WeighedCopy::serves_at_least_as_well_as`]).
+    pub(crate) fn gives_way_to(
+        &self,
+        quality: &crate::release::QualitySummary,
+        standing: crate::languages::Standing,
+        prefs: &crate::config::QualityPrefs,
+    ) -> bool {
+        let found = WeighedCopy {
+            torrent: 0,
+            serves: true,
+            weight: crate::points::Weight::of(Some(quality), prefs),
+            dub: false,
+            standing,
+            newly_wrong: false,
+            turned_away: false,
+            picked: false,
+        };
+        let mut files = self.files.iter();
+        files.all(|file| found.serves_at_least_as_well_as(file))
+    }
+}
+
+/// The library as a swap leaves it, for [`irreplaceable_copies`].
 pub(crate) struct AfterTheSwap<'a> {
     pub records: &'a [(String, crate::torrents::TorrentRecord)],
     /// With the staged copy in its slots.
@@ -3635,10 +3675,10 @@ pub(crate) struct AfterTheSwap<'a> {
     pub decided: crate::selection::Decided<'a>,
 }
 
-/// Of the torrents `replaced`, whose copies of the title `title` a swap has just replaced, those
-/// that hold a copy of it no copy left may take the place of. The staged copy may when the sound and
-/// subtitles of the two files let it ([`crate::languages::may_replace`], rules 15, 16 and 18 of the
-/// unread-files design), but not of a file of a torrent added by hand read with the wrong sound less
+/// The copies of the title `title` in the torrents `replaced`, which a swap has just replaced, whose
+/// place no copy left may take: a torrent that holds one stays. The staged copy may when the sound
+/// and subtitles of the two files let it ([`crate::languages::may_replace`], rules 15, 16 and 18 of
+/// the unread-files design), but not of a file of a torrent added by hand read with the wrong sound less
 /// than a day ago (ruling AJ, [`crate::languages::Judged::settled_at`]). That is enough for a film or
 /// an episode whose slot the staged copy takes, since the visit has compared the quality of those
 /// files. A pack replaced whole can hold a file of an episode whose slot names another copy, which
@@ -3650,18 +3690,19 @@ pub(crate) struct AfterTheSwap<'a> {
 /// or is there to serve and no open pick's. The hashes are lowercased.
 ///
 /// With no staged torrent it is asked before a replacement is staged, and of the episodes whose slot
-/// names a copy outside `replaced` alone: the replacement will be judged at the others.
+/// names a copy outside `replaced` alone: the replacement will be judged at the others. Whether it
+/// may take the place of one of these itself is [`Irreplaceable::gives_way_to`]'s to say.
 ///
 /// The scan may not have placed the files of a copy adopted in this visit yet. The file its slot
 /// names then answers for the film or the episode, at the quality of its release with the kinds
 /// read from that file ([`crate::languages::Judged::as_the_file`]). Where no slot of it names the
 /// torrent, every file the staged or a replaced torrent may hold must do, a replaced one at the
 /// quality of its release, and another copy left serves nothing, as in dedup.
-pub(crate) fn irreplaceable_torrents(
+pub(crate) fn irreplaceable_copies(
     title: &crate::keeping::TitleKey,
     replaced: &std::collections::HashSet<String>,
     after: AfterTheSwap<'_>,
-) -> std::collections::HashSet<String> {
+) -> Vec<Irreplaceable> {
     let decided = after.decided;
     let records = &decided.judged.all_as_judged(after.records);
     let slots: HashMap<&str, &crate::store::SelectionEntry> = after
@@ -3793,14 +3834,18 @@ pub(crate) fn irreplaceable_torrents(
         };
         after.staged.is_some() || slot.is_some_and(elsewhere)
     };
-    going
-        .into_iter()
-        .filter(|(_, copies)| {
-            let mut copies = copies.iter();
-            copies.any(|(copy, old)| is_asked(copy) && !replaceable(copy, old))
-        })
-        .map(|(hash, _)| hash)
-        .collect()
+    let mut out = Vec::new();
+    for (hash, copies) in going {
+        let stay = copies
+            .into_iter()
+            .filter(|(copy, old)| is_asked(copy) && !replaceable(copy, old));
+        out.extend(stay.map(|(copy, files)| Irreplaceable {
+            hash: hash.clone(),
+            copy,
+            files,
+        }));
+    }
+    out
 }
 
 /// A film, or one episode of a show: what a copy is a copy of (rule 5).
@@ -13280,7 +13325,7 @@ mod tests {
             let records = recs(after);
             let tables = judged(&records);
             let listing = listing_of(&records);
-            let needed = irreplaceable_torrents(
+            let needed = irreplaceable_copies(
                 &(MediaType::Movie, SKYFALL),
                 &hset(&["mkv"]),
                 AfterTheSwap {

@@ -691,6 +691,37 @@ pub fn may_be_taken(candidate: &QualitySummary, prefs: &QualityPrefs) -> bool {
         && prefs.points.ruled_out(&candidate.kinds()).is_none()
 }
 
+/// The quality no release that [`may_be_taken`] ranks above: for each part the kind with the most
+/// points, of those within the highest resolution that are not ruled out.
+pub fn best_to_be_had(prefs: &QualityPrefs) -> QualitySummary {
+    let within = |of: &Resolution| of.height() <= prefs.max_resolution.height();
+    let mut best = QualitySummary {
+        cached: true,
+        ..Default::default()
+    };
+    let mut better = |change: &dyn Fn(&mut QualitySummary)| {
+        let mut changed = best.clone();
+        change(&mut changed);
+        // A known kind goes before none of as many points.
+        if rank(Some(&changed), prefs) >= rank(Some(&best), prefs) {
+            best = changed;
+        }
+    };
+    for of in Resolution::ALL.into_iter().filter(within) {
+        better(&|q| q.resolution = of.height());
+    }
+    for of in Source::ALL {
+        better(&|q| q.source_tier = of.tier());
+    }
+    for of in Codec::ALL {
+        better(&|q| q.codec = Some(of));
+    }
+    for of in Picture::ALL {
+        better(&|q| q.picture = Some(of));
+    }
+    best
+}
+
 /// What a swap under the current prefs would be worth.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Improvement {
@@ -1902,6 +1933,57 @@ mod tests {
         };
         assert!(!is_ruled_out(&due, &prefs));
         assert!(!is_ruled_out(&at_1080p(Source::Web, Codec::H264), &prefs));
+    }
+
+    /// Whatever the points, no release within the highest resolution and of no ruled-out kind ranks
+    /// above [`best_to_be_had`], one that leaves a part of its name out included, and it is such a
+    /// release itself.
+    #[test]
+    fn no_release_that_may_be_taken_ranks_above_the_best_to_be_had() {
+        fn or_none<T: Copy>(all: &[T]) -> Vec<Option<T>> {
+            all.iter().copied().map(Some).chain([None]).collect()
+        }
+        let mut releases = Vec::new();
+        for resolution in or_none(&Resolution::ALL) {
+            for source in or_none(&Source::ALL) {
+                for codec in or_none(&Codec::ALL) {
+                    for picture in or_none(&Picture::ALL) {
+                        let height = resolution.map_or(0, Resolution::height);
+                        releases.push(QualitySummary {
+                            codec,
+                            picture,
+                            ..q(height, source.map_or(0, Source::tier))
+                        });
+                    }
+                }
+            }
+        }
+        let changes: [fn(&mut QualityPrefs); 5] = [
+            |_| {},
+            |p| p.points.p1080.never = true,
+            |p| p.points.remux.points = -500,
+            |p| {
+                p.points.p480.points = 3_000;
+                p.points.hevc.never = true;
+                p.points.another.points = 40;
+            },
+            |p| {
+                p.max_resolution = crate::config::MaxResolution::P720;
+                p.points.p720.points = p.points.p480.points;
+                p.points.sdr.points = 7;
+                p.points.web.never = true;
+            },
+        ];
+        for (case, change) in changes.into_iter().enumerate() {
+            let mut prefs = prefs();
+            change(&mut prefs);
+            let best = best_to_be_had(&prefs);
+            assert!(may_be_taken(&best, &prefs), "case {case}: {best:?}");
+            for release in releases.iter().filter(|r| may_be_taken(r, &prefs)) {
+                let ranks = (rank(Some(release), &prefs), rank(Some(&best), &prefs));
+                assert!(ranks.0 <= ranks.1, "case {case}: {release:?} over {best:?}");
+            }
+        }
     }
 
     /// Rule 15 and ruling 12: the size of the image counts like a name's resolution, the check
