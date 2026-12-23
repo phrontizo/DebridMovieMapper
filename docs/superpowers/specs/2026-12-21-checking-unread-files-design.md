@@ -135,6 +135,7 @@ A ruling named by a letter was made while the plan (`docs/superpowers/plans/2026
     Without them, dedup could delete a checked 720p copy in favour of a 1080p pack somebody just added, minutes before the job finds the pack is in Russian.
     An unchecked file never makes a checked copy redundant either, whatever their resolutions, though a higher resolution still takes the slot, so the library holds both until a checked copy replaces them (ruling H).
     A file the job never reads, such as an AVI, is not held back by this rule, and may still make a checked copy of a lower rank redundant, as today (ruling H).
+    Part 5 narrows this: it does so only where a slot would leave the checked copy for it (ruling 37 in `2026-12-21-points-design.md`).
 
 ### A copy with the wrong sound
 

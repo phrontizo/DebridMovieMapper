@@ -515,7 +515,7 @@ fn standing_line(
         (Standing::WrongSound, false) => "Its sound is not in the language set.",
         (Standing::Unchecked(Why::Subtitles), true) if ruled_out => {
             "It has no subtitles in the language set. DMM replaces it when it finds a release you \
-             allow."
+             allow that has them."
         }
         (Standing::Unchecked(Why::Subtitles), true) => {
             "It has no subtitles in the language set. DMM replaces it when it finds one that has \
@@ -5797,7 +5797,7 @@ mod tests {
             }
             let body = copy_page_of(&r, PACK_ID).await;
             let said = "It has no subtitles in the language set. DMM replaces it when it finds a \
-                release you allow.";
+                release you allow that has them.";
             let ruled_out = file_block(&body, &pack_file(3));
             assert!(ruled_out.contains("You ruled out this kind: HEVC."));
             assert!(ruled_out.contains(said), "{ruled_out}");

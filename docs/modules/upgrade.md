@@ -421,7 +421,7 @@ Each site asks `UpgradePass::may_add` right after `may_stage`, and once the 60 a
 **Nothing is staged that dedup would remove again** (ruling 29).
 Dedup ranks copies by what their files show, at `selection::served_quality`, and knows nothing of why the upgrade preferred the new one.
 So where rule 40 keeps the torrent a swap replaces and dedup ranks its copy at least as high as the new one's, dedup deletes the new copy once its fresh window is over, and the next pass stages the same release again.
-Two adoptions can do this: a corrective downgrade under `ALLOW_RESOLUTION_DOWNGRADE` whose copy above the ceiling sits in a torrent that stays, and a consolidation pack that ranks no higher than singles that all stay.
+Two adoptions can do this: a corrective downgrade, under `ALLOW_RESOLUTION_DOWNGRADE` or of a stopgap, whose copy above the ceiling sits in a torrent that stays, and a consolidation pack that ranks no higher than singles that all stay.
 Any other adoption is an `Upgrade`, which always ranks above the copy it replaces.
 Before the film pass, phase (1) and consolidation stage a candidate, they ask `kept_after_swap` which of the torrents the swap would replace rule 40 keeps (`prunable_after_swap` over the pass's listing, `UpgradePass::listing`), and what dedup weighs in them of each film or episode the swap replaces, read from their records then.
 A candidate is not staged when each of those films or episodes has a copy in a kept torrent that makes the candidate's redundant, as dedup asks it (`KeptAfterSwap::worth_staging`, `points::Weight::makes_redundant`), and that is logged at debug.

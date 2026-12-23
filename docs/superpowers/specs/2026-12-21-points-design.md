@@ -1,6 +1,6 @@
 # Points an admin sets: design
 
-Status: approved by the owner on 21 December 2026.
+Status: approved by the owner on 21 December 2026, and built.
 
 This is stage 2, part 5 of `2026-11-28-watchlists-web-ui-design.md`, which the owner added on 21 December 2026.
 It is built after part 4 (`2026-12-21-checking-unread-files-design.md`) and uses what that part stores.
@@ -49,6 +49,7 @@ The owner was shown the choice between points for new releases only and points f
 3. The fixed order, with switches to avoid HDR and Dolby Vision. It would have solved *Gattaca* and nothing else the owner asked for.
 
 Where a rule below says "my call", the owner has not decided it.
+A ruling named by a number was made while the plan (`docs/superpowers/plans/2026-12-21-points.md`) was built, and the owner has not decided it either.
 
 ## The design
 
@@ -91,6 +92,7 @@ Where a rule below says "my call", the owner has not decided it.
 9. These stay as they are and are asked first: the highest resolution, camera recordings, releases an admin turned away, the language checks of part 4, files an admin keeps, and whether a release is ready at the debrid service.
    A ready release is still taken before one that is not, whatever their points.
 10. Among releases that are equally ready, one whose name gives only other languages comes after every one that does not, where today it loses 50,000 points (my call).
+    So does a release whose file is under 50 MB, which also never replaces a copy; it is not dropped, since a short film can be that small (ruling 33).
 11. Between releases of equal points, a known source comes first, and then today's sum decides: 2,000 for a file DMM can check, up to 3,000 for size and up to 2,000 for seeders.
     That sum never decides a replacement.
 12. A pick is replaced as today: only by a release that was not passed over when it was picked, and then under rule 18.
@@ -101,6 +103,7 @@ Where a rule below says "my call", the owner has not decided it.
 
 13. Before DMM has a file, the kinds come from the release's name.
     Dolby Vision without a mention of HDR counts as "only" for a WEB release, and as "with an HDR10 picture" for a BluRay or Remux, whose discs always carry one (my call).
+    A file whose own name gives no source or no mention of HDR takes them from its folder, then from its release (rulings 5 and 13).
 14. When DMM reads a file's tracks (part 4), it also reads the codec, the picture and the size of the image from the same bytes, at no extra request, and stores them with the languages.
     For Dolby Vision that is its profile and whether another picture is in the file.
     HDR10+ is not in the part DMM reads, so a file that reads as HDR10 is HDR10+ when its name says so.
@@ -110,11 +113,17 @@ Where a rule below says "my call", the owner has not decided it.
 16. A file read before this build has no picture stored.
     It is read once more, and so is a fetched torrent with a single copy, both after every file that was never read (my call).
     That takes as many days in the background as the files due divided by 2,880: three to four for a library with season packs.
+    A file due for its languages keeps its place before these until three tries got no answer, so one busy file cannot hold the pictures back (ruling 16).
     The languages stored for such a file stay valid meanwhile, so part 4 goes on as before.
 17. A stored reading belongs to the release, so it is used wherever that release turns up again, in a search too.
     A release that is fetched or staged, read, and found to be of a ruled-out kind or not worth the step is dropped.
     From then on it is ranked by what its file says, so it is not fetched again for a name that promised more.
     Nothing is written on a list of bad releases, and when an admin changes the points it is judged by the new ones.
+    A search result that names a file takes that file's reading; one that names none takes a codec and picture only where every reading of the release agrees (ruling 31).
+    The upgrade engine passes over a release it could not use for the title for a week: one that was not ready, could not be read, was refused by the debrid service, or did not hold what was wanted (rulings 51, 55 and 57).
+    A momentary fault counts only from the third time (rulings 61 and 62).
+    A release dropped because removing duplicates would delete it again is tried again after a week too (ruling 78).
+    These are kept in memory, so a restart clears them, and neither a pick nor the fetch of a missing title asks them.
 
 ### In the library
 
@@ -124,20 +133,37 @@ Where a rule below says "my call", the owner has not decided it.
     A file in a container DMM cannot read, such as AVI, is judged by its name.
     So for the first three to four days after this build, few copies are replaced and few duplicates go.
     A copy with the wrong sound does not wait for this.
+    The files of a copy still being checked, and one with no quality on record, count as not read (rulings 14 and 17).
+    A file that never answers therefore holds its film back; the reading job's log counts such files (ruling 72).
 20. A slot is served from the copy with the most points, and removing duplicates keeps that copy.
     At equal points a known copy comes before an unknown one, and then a checked one before an unchecked one.
     A slot leaves a checked copy for an unchecked one only when the unchecked one's resolution has more points, as today.
+    Removing duplicates follows the same line: a file no check can pass, such as an AVI, costs a checked copy its place only where a slot would leave that copy for it (ruling 37, which narrows ruling H of part 4).
+    A film no slot names is served by its points too (ruling 39).
+    A copy that can never serve sets no bar for the release that replaces it, such as an AVI beside a checked copy, or a dub that was read (rulings 43 and 78); the copy that plays always does (ruling 50).
 21. An unchecked copy is replaced by a checked release with at least as many points, and so is a copy whose resolution or source is not known by one with both known.
 22. A copy of a ruled-out kind serves only when no other copy can, except one with the wrong sound or one an admin turned away, which rank below it.
     It sets no bar for the release that replaces it: any checked release that is not ruled out will do, and the copy stays until there is one.
     It still counts as owned, so its title is not fetched as missing.
+    One above the highest resolution is replaced only under the switch of rule 26, unless an admin picked it (ruling 47).
 23. Single episodes are gathered into a pack when no episode loses as much as the step, episodes of a ruled-out kind left aside.
     Splitting an episode off again needs the whole step, so a pack is not gathered and split in turn.
+    An episode whose other copy ranks above the pack keeps its slot (ruling 38), and no episode goes to a worse source (ruling 41).
+    No pack is searched for while a file of the season is still to be read (ruling 73).
 24. A pack is replaced by another pack when every episode it serves either gains the step or is of a ruled-out kind.
     Otherwise its episodes are looked at one by one, as today.
+    An episode whose slot names another copy in the account does not hold the pack back (ruling 53).
+    The old pack then stays while its own file of that episode is unread or better than the copies left (ruling 76).
+    A ruled-out file waits up to a day for the files of its pack that are still to be read (ruling 54).
 25. In a pack that was added by hand and whose episodes have no slot, only episodes of a ruled-out kind are replaced, as part 4 does for the wrong sound.
     More points alone do not open such a pack, as today (my call).
+    In a pack DMM fetched, an episode with no slot and no other copy counts as served by the pack, and is upgraded like the others (ruling 77).
 26. A copy above the highest resolution is replaced under the switch it is under today, by the release with the most points.
+    Known limit, older than this part: with that switch on, removing duplicates ranks a copy above the limit by its points and can delete a copy within it.
+    The upgrade engine then replaces the copy above when a release within the limit is ready.
+    A slot moves neither way between the two, so a copy with the wrong sound can go on playing beside a right one above the limit, and a copy above the limit beside a lesser one within it.
+    A new pack within the limit can also be deleted again for a better file of the old pack.
+    A first fix opened worse cases and was taken out again; how such a copy ranks needs a design of its own (rulings 89 and 96).
 
 ### Changing the points
 
@@ -145,9 +171,13 @@ Where a rule below says "my call", the owner has not decided it.
     For a day, no copy in the library is replaced, deleted or moved out of its slot, as after a language change in part 4.
     Setting the old numbers back within the day leaves nothing behind.
     The first start of this build counts as such a change, since the order changes with it.
+    Coming back to this build after an older one that saved the settings counts as one too, and a switch turned there is applied to the points kept: HDR off lowers only the HDR kinds above 0, and HDR on raises only those at 0 (rulings 19, 22 and 23).
 28. From this build on, one upgrade pass replaces at most 20 copies for any reason, a pack counting as one (my call).
     Files with the wrong sound go first, then ruled-out kinds, then the other titles in the order of today, the one checked longest ago first.
     Part 4 limits only its own replacements. `UPGRADE_BUDGET_PER_TICK`, which limits how many titles a pass looks at, stays.
+    A pass also stages at most 60 releases for any reason, adopted or not (ruling 1).
+    A file of a ruled-out kind whose search found nothing waits a week, which a change of the points ends (ruling 3).
+    Ordinary upgrades wait while there are 20 copies of the wrong sound or a ruled-out kind to replace each day (ruling 48).
 29. Saving a change that affects copies in the library opens a confirming screen first. It says:
     - how many copies are of a kind now ruled out;
     - how many copies lose points, and how many gain;
@@ -155,6 +185,9 @@ Where a rule below says "my call", the owner has not decided it.
     - how many files have not been read yet and are counted by their names.
 
     It cannot say how many copies will be replaced, because that depends on the releases each search finds, and it says so.
+    It counts what an earlier change still waits to do as well, and comes during the day of rule 27 whenever something will move or go (ruling 63).
+    It says how much more can move or go once the unread files are read (ruling 64), and how many of the ruled-out copies DMM may replace (ruling 66).
+    It also comes when a change can only raise what releases score, since DMM may then replace copies (ruling 65).
 30. The points are never stored with a copy.
     They are worked out from its kinds whenever they are used, so no record needs rewriting after a change.
 
@@ -162,8 +195,11 @@ Where a rule below says "my call", the owner has not decided it.
 
 31. "How it scored" on a title's releases lists the four kinds with their points and the total, and says which kind rules a release out.
     A release with a stored reading says that its kinds come from the file.
+    A ruled-out release keeps its points, with "(never)" at the kind (ruling 74), and its line of facts names the same kinds as the points (rulings 75 and 86).
 32. A release of a ruled-out kind can still be picked, with "Pick anyway" and the sentence that DMM replaces it later, as one above the highest resolution.
+    While the upgrade engine is off, the page says that DMM does not replace it (ruling 79).
 33. A copy's page shows each file's kinds and points, and says when a kind came from the name only.
+    Where the file gave only one of the codec and the picture, the page says which of the two came from the name (ruling 79).
 34. Beside "Never" the page says that a title with no other release stays without a copy until one appears.
     Beside AV1 it says that many players cannot play it.
 
@@ -172,5 +208,6 @@ Where a rule below says "my call", the owner has not decided it.
 - The layout of the group, within `DESIGN.md`. It must be usable on a phone and without a script.
 - How the kinds are stored, as long as no schema version is needed.
 - What happens to the `score` stored in a copy's quality, which nothing may use for a comparison once this is built.
+  It holds the number the build before would have worked out, so that going back to that build costs no better copy; this build never reads it (ruling 32).
 - Which file's reading stands for a release that holds several, as long as an episode is judged by its own file where that one was read.
 - The order of the work, as long as no build between tasks compares copies one way in one place and another way elsewhere.
