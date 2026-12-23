@@ -1941,6 +1941,44 @@ mod tests {
         assert_eq!(record_of(&f.store).await.library.removal_delay_secs, 60);
     }
 
+    /// A settings screen drawn by the build before the update, whose upgrades group held one switch
+    /// more, still saves, whichever way that switch stood.
+    #[tokio::test]
+    async fn a_settings_screen_drawn_before_the_switch_for_copies_above_the_limit_went_saves() {
+        use crate::ui::pages::settings::fingerprint;
+        use std::hash::{Hash, Hasher};
+        for switch in [false, true] {
+            let record = seeded();
+            let f = before_setup(None).await;
+            crate::settings::save(&f.store, &record).await.unwrap();
+            let mut d = draft(vec![admin()]);
+            d.settings_done = false;
+            put_draft(&f.store, &d).await;
+            let now = serde_json::to_string(&record.upgrades).unwrap();
+            let fields = now.strip_suffix('}').unwrap();
+            let mut hasher = std::hash::DefaultHasher::new();
+            format!(r#"{fields},"allow_resolution_downgrade":{switch}}}"#).hash(&mut hasher);
+            let drawn = format!("{:016x}", hasher.finish());
+            let field = drawn_field(Group::Upgrades).unwrap();
+            let sent = settings_form(&record, &[(field, &drawn), ("removal_delay_secs", "60")]);
+            let mut form = form_urlencoded::Serializer::new(sent);
+            for group in SETTINGS_GROUPS
+                .into_iter()
+                .filter(|g| *g != Group::Upgrades)
+            {
+                let name = drawn_field(group).unwrap();
+                form.append_pair(name, &fingerprint(group, &record).unwrap());
+            }
+            form.append_pair("allow_resolution_downgrade", "on");
+            let resp =
+                f.ui.handle(post("/ui/setup/settings", &form.finish()))
+                    .await;
+            assert_eq!(location(&resp), "/ui/setup", "{switch}");
+            let stored = record_of(&f.store).await;
+            assert_eq!(stored.library.removal_delay_secs, 60, "{switch}");
+        }
+    }
+
     /// R1 of the residual review: a form refused for one field is drawn again with the values it
     /// sent, and the sentence above the groups is said of the switches as they are drawn, so a
     /// form that turned one of the two off names only the one still on.

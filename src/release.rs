@@ -107,16 +107,16 @@ pub struct ReleaseInfo {
     pub cached: bool,
     pub container: Container,
     pub source: Source,
-    /// The kinds of its file, when DMM read the release before (`languages::as_read`). The other
+    /// The quality of its file, when DMM read the release before (`languages::as_read`). The other
     /// fields go on saying what its names say, which is what a record keeps of it.
-    pub read: Option<Kinds>,
+    pub read: Option<QualitySummary>,
 }
 
 impl ReleaseInfo {
     /// The kinds its points are counted from (`points.rs`): its file's where DMM read it, else
     /// those its names state.
     pub fn kinds(&self) -> Kinds {
-        self.read.unwrap_or_else(|| self.named_kinds())
+        (self.read.as_ref()).map_or_else(|| self.named_kinds(), QualitySummary::kinds)
     }
 
     /// The kinds its names state.
@@ -455,16 +455,17 @@ fn explicit_web_tag(lower: &str) -> bool {
 
 /// Whether the WEB source [`parse`] reads in `name` rests on nothing but a bare `web` word, in a
 /// name that carries nothing else marking it as a release name: no year, SxxEyy or `Season N`
-/// anchor, no resolution, codec or other source tag, no explicit WEB tag (`WEB-DL`, `WEBRip`, a
-/// streaming code). A line with no anchor is all tag part, so a folder titled `Web of Lies` or
-/// `Web Therapy` parses as a WEB source; `selection::served_quality` reads such a folder as
-/// tagging no source, as it does a folder's cam word. `Show.Complete.1080p.WEB` and
+/// anchor, no resolution, codec, picture or other source tag, no explicit WEB tag (`WEB-DL`,
+/// `WEBRip`, a streaming code). A line with no anchor is all tag part, so a folder titled `Web of
+/// Lies` or `Web Therapy` parses as a WEB source; `selection::served_quality` reads such a folder
+/// as tagging no source, as it does a folder's cam word. `Show.Complete.1080p.WEB` and
 /// `Show.WEB.x264-GRP` keep their WEB tag.
 pub(crate) fn web_source_is_a_title_word(name: &str) -> bool {
     let lower = name.replace('_', ".").to_ascii_lowercase();
     detect_source(&lower) == Source::Web
         && !explicit_web_tag(&lower)
         && !TAGS_START_RE.is_match(&lower)
+        && detect_picture(&lower).0.is_none()
         && QUALITY_TAG_RE
             .find_iter(&lower)
             .all(|tag| tag.as_str() == "web")
@@ -876,20 +877,11 @@ pub(crate) enum HardFilter {
 /// The first hard filter that drops `r` under `prefs`, or `None`. A name that gives no resolution,
 /// or says nothing of a kind, is not dropped for it: many good releases leave it out.
 pub(crate) fn hard_filter(r: &ReleaseInfo, prefs: &QualityPrefs) -> Option<HardFilter> {
-    // A height the names give is told apart from the limit as it is, also once the file was read:
-    // 1200p has the points of 1080p, and is above a limit of 1080p.
-    let height = match r.read {
-        Some(read) => {
-            let of_it = read.resolution;
-            of_it.map(|of_it| of_it.height_as_named(r.resolution))
-        }
-        None => r.resolution,
-    };
-    let above = height.filter(|height| *height > prefs.max_resolution.height());
+    let quality = QualitySummary::of_candidate(r);
     if r.source == Source::Cam {
         Some(HardFilter::Cam)
-    } else if let Some(resolution) = above {
-        Some(HardFilter::AboveMaxResolution(resolution))
+    } else if crate::points::is_above(&quality, prefs.max_resolution.height()) {
+        Some(HardFilter::AboveMaxResolution(quality.resolution))
     } else if let Some(kind) = prefs.points.ruled_out(&r.kinds()) {
         Some(HardFilter::RuledOut(kind))
     } else if not_ready_no_seeders(r) {
@@ -1140,6 +1132,12 @@ impl NamedKinds {
         }
     }
 
+    /// Whether the picture is "with an HDR10 picture" for its disc alone, as
+    /// [`QualitySummary::hdr10_from_disc`] records it.
+    pub fn hdr10_from_disc(&self) -> bool {
+        self.picture == Some(Picture::DolbyVisionWithHdr10) && !self.mentions_hdr
+    }
+
     /// These names, and `farther` for what they leave out.
     ///
     /// The nearest name that says anything of the picture gives it. What Dolby Vision is comes from
@@ -1310,16 +1308,21 @@ impl QualitySummary {
     /// The quality of the release `r`, which a search found, for a comparison with a copy: that of
     /// its names, or with the kinds of its file where DMM read it before ([`ReleaseInfo::read`]).
     pub fn of_candidate(r: &ReleaseInfo) -> Self {
-        let of_it = Self::of(r);
-        match r.read {
-            None => of_it,
-            Some(read) => QualitySummary {
-                source_tier: read.source.map_or(0, |source| source.tier()),
-                resolution: read.resolution.map_or(0, Resolution::height),
-                codec: read.codec,
-                picture: read.picture,
-                ..of_it
+        let Some(read) = &r.read else {
+            return Self::of(r);
+        };
+        // The resolution of its image stands for the one no name gives.
+        let of_the_image = read.image_resolution.map_or(0, Resolution::height);
+        QualitySummary {
+            cached: r.cached,
+            unverified: false,
+            resolution: match read.resolution {
+                0 => of_the_image,
+                named => named,
             },
+            kinds_due: false,
+            image_resolution: None,
+            ..read.clone()
         }
     }
 
@@ -3168,6 +3171,26 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(decoded, plain);
+
+        // Whether the HDR10 picture is only the disc's is written when it is so. A record without
+        // it counts as before, as one whose name mentions HDR.
+        let of = |hdr10_from_disc| QualitySummary {
+            picture: Some(Picture::DolbyVisionWithHdr10),
+            hdr10_from_disc,
+            ..plain.clone()
+        };
+        let web = NamedKinds::of_path("Show.S01E01.WEB-DL.mkv");
+        for (from_disc, picture) in [
+            (true, Picture::DolbyVisionOnly),
+            (false, Picture::DolbyVisionWithHdr10),
+        ] {
+            let json = serde_json::to_string(&of(from_disc)).unwrap();
+            assert_eq!(json.contains("hdr10_from_disc"), from_disc, "{json}");
+            let read: QualitySummary = serde_json::from_str(&json).unwrap();
+            assert_eq!(read, of(from_disc));
+            let of_a_file = web.or(NamedKinds::of_quality(&read));
+            assert_eq!(of_a_file.picture, Some(picture), "{json}");
+        }
 
         let stored = QualitySummary {
             codec: Some(Codec::Av1),

@@ -2,7 +2,7 @@ use crate::config::QualityPrefs;
 use crate::corrections::Correction;
 use crate::error::AppError;
 use crate::keeping::TitleKey;
-use crate::points::{AKind, Kinds, Points};
+use crate::points::{AKind, Points};
 use crate::probe::{self, ProbeError, Probed, Track, Verify};
 use crate::provider::{DebridProvider, FileLocator};
 use crate::rd_client::TorrentInfo;
@@ -433,7 +433,7 @@ pub struct AcquisitionEngine {
     /// What the file of each release is that an upgrade dropped because it was not worth the swap,
     /// by the title and the release's lowercased hash ([`Self::found_to_be`]). In memory, like
     /// `known_sets`.
-    found_to_be: std::sync::Mutex<HashMap<(TitleKey, String), Kinds>>,
+    found_to_be: std::sync::Mutex<HashMap<(TitleKey, String), crate::release::QualitySummary>>,
     /// The releases fetched for a title and deleted because their file is of a kind an admin ruled
     /// out ([`Self::ruled_out_as_read`]), each by the title and its lowercased hash. A search ranks
     /// them by their stored reading from then on, so none should be fetched again; one that is,
@@ -1175,23 +1175,32 @@ impl AcquisitionEngine {
     /// read it and dropped the release for it (`upgrade::worth_the_swap`). A search ranks the release
     /// by that, whatever the result names, so it is judged afresh for each bar, by the settings of
     /// that moment (ruling 44 of the points plan).
-    pub(crate) fn found_to_be(&self, title: &TitleKey, hash: &str) -> Option<Kinds> {
+    pub(crate) fn found_to_be(
+        &self,
+        title: &TitleKey,
+        hash: &str,
+    ) -> Option<crate::release::QualitySummary> {
         let found = self
             .found_to_be
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         found
             .get(&(title.clone(), hash.to_ascii_lowercase()))
-            .copied()
+            .cloned()
     }
 
-    /// Note that the file of the release `hash` that would serve `title` is of `kinds`
+    /// Note that the file of the release `hash` that would serve `title` is of quality `file`
     /// ([`Self::found_to_be`]).
-    pub(crate) fn note_found_to_be(&self, title: &TitleKey, hash: &str, kinds: Kinds) {
+    pub(crate) fn note_found_to_be(
+        &self,
+        title: &TitleKey,
+        hash: &str,
+        file: crate::release::QualitySummary,
+    ) {
         self.found_to_be
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert((title.clone(), hash.to_ascii_lowercase()), kinds);
+            .insert((title.clone(), hash.to_ascii_lowercase()), file);
     }
 
     /// The releases fetched and deleted for their kind, for a moment's read or write.
@@ -4172,7 +4181,7 @@ impl AcquisitionEngine {
         //
         // SCOPE for a multi-episode pack: `req` carries only the single episode the record names
         // (the one an acquired pack was added for, a consolidated pack's S{n}E01 sentinel, or the
-        // episode a pack-correction replacement inherited from the old pack), so this immediately
+        // episode a pack that replaced another whole took over from it), so this immediately
         // restores that ONE episode, with whatever ranks best for it, possibly a single. The pack's
         // OTHER episodes (whose selection slots were cleared above) are left un-selected here — but
         // the pack is only reaped when the provider actually lost it, so those episodes were

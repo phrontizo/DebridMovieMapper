@@ -114,9 +114,9 @@ A pick above `MAX_RESOLUTION` because the limit was lowered later is judged by i
 A pick an admin made above the cap with "Pick anyway" is the exception (rules 17 to 21 of the numbering design, `docs/superpowers/specs/2026-12-16-episode-numbering-design.md`, and rule 12 of the points design).
 The release list lets an admin pick a release that only the resolution cap or a ruled-out kind drops; a camera recording, a release neither ready nor shared and one of several seasons stay unpickable.
 The pick job takes it only while the search drops it for nothing else, and records its copy at its own resolution.
-A picked copy of a ruled-out kind is a stopgap as one above the cap is, for as long as the kind is ruled out (rules 12 and 32 of the points design).
-Its marks say it went over the cap, and the copy is a stopgap: the upgrade engine replaces it with the best ready release within the cap that passes its probe and that the pick did not pass over, whatever its points, and prunes it.
+The marks of one above the cap say so, and the copy is a stopgap: the upgrade engine replaces it with the best ready release within the cap that passes its probe and that the pick did not pass over, whatever its points, and prunes it.
 The pick passed over every release the list ranked, so only a release found later can replace it.
+A picked copy of a ruled-out kind is replaced the same way for as long as the kind is ruled out, though it is not called a stopgap (rules 12 and 32 of the points design).
 Dedup and the repoint keep a stopgap in its slot as any pick, and another copy above the cap counts by its points.
 An upgrade swap's prune compares copies as dedup does, so it keeps a torrent that holds another title's live pick while that title is kept.
 When the marks or the pick requests cannot be read, the repoint and dedup move and remove nothing that tick, the upgrade pass defers the title, and a swap prunes nothing.

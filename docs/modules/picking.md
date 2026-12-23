@@ -27,7 +27,9 @@ There is one request per key.
 ## A slot's mark
 
 A `SlotPick` is the mark of a pick on one slot it filled (rule 16): the picked release's hash, the releases passed over for that slot, the admin's id, the time, and `over_the_cap` (`#[serde(default)]`), copied from the request.
-A copy whose live mark has `over_the_cap`, or whose file is of a kind that is ruled out now, is a stopgap, which the upgrade engine replaces with a release within the cap that is of no such kind (`upgrade.md`); dedup and the repoint keep it in its slot as any pick (rule 21 of the numbering design, `dedup_keeps_a_stopgap_in_its_slot`, `the_repoint_keeps_a_stopgap_in_its_slot`).
+A copy whose live mark has `over_the_cap` is a stopgap while it is above the cap (`upgrade::is_stopgap`).
+The upgrade engine replaces it with a release within the cap of no ruled-out kind that the pick did not pass over (`upgrade.md`), and does the same with a picked copy whose file is of a kind that is ruled out now, which is no stopgap.
+Dedup and the repoint keep either in its slot as any pick (rule 21 of the numbering design, `dedup_keeps_a_stopgap_in_its_slot`, `the_repoint_keeps_a_stopgap_in_its_slot`).
 `slot_picks` keeps it under the slot's key.
 It is live while the slot's `selection` row names its hash, and the store removes it with any write that puts another hash in the slot or removes the slot, so a pick ends when it is replaced or its copy goes (rule 20).
 

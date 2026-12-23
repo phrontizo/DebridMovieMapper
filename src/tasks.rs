@@ -2339,6 +2339,7 @@ pub(crate) fn mirror_quality(
         unverified: !r.container.is_verifiable(),
         codec: named.codec,
         picture: named.picture,
+        hdr10_from_disc: named.hdr10_from_disc(),
         ..crate::release::QualitySummary::of(&r)
     }
 }
@@ -2535,6 +2536,7 @@ fn backfilled_quality(
     (lacks_kinds(old) && !lacks_kinds(&reading)).then(|| crate::release::QualitySummary {
         codec: reading.codec,
         picture: reading.picture,
+        hdr10_from_disc: reading.hdr10_from_disc,
         ..old.clone()
     })
 }
@@ -3635,8 +3637,9 @@ pub(crate) struct AfterTheSwap<'a> {
     pub records: &'a [(String, crate::torrents::TorrentRecord)],
     /// With the staged copy in its slots.
     pub selection: &'a [(String, crate::store::SelectionEntry)],
-    /// The hash of the copy swapped in.
-    pub staged: &'a str,
+    /// The hash of the copy swapped in, or `None` before one is staged. The copies `replaced` serves
+    /// from its slots are then left out: what takes those is not known yet.
+    pub staged: Option<&'a str>,
     /// The torrents there to serve, by lowercased hash. The staged one is whether it is here or
     /// not.
     pub present: &'a std::collections::HashSet<String>,
@@ -3659,6 +3662,9 @@ pub(crate) struct AfterTheSwap<'a> {
 /// happens to be there costs no checked one. A copy left is one of a counting `Verified` record
 /// outside `replaced`, not turned away for the film or the episode, whose torrent is the staged one,
 /// or is there to serve and no open pick's. The hashes are lowercased.
+///
+/// With no staged torrent it is asked before a replacement is staged, and of the episodes whose slot
+/// names a copy outside `replaced` alone: the replacement will be judged at the others.
 ///
 /// The scan may not have placed the files of a copy adopted in this visit yet. The file its slot
 /// names then answers for the film or the episode, at the quality of its release with the kinds
@@ -3751,11 +3757,12 @@ pub(crate) fn irreplaceable_torrents(
         };
         of_title
     };
+    let is_staged = |hash: &str| after.staged.is_some_and(|s| s.eq_ignore_ascii_case(hash));
     let mut going = Vec::new();
     let mut left = Vec::new();
     for (hash, rec) in records {
         let hash = hash.to_ascii_lowercase();
-        let staged = hash.eq_ignore_ascii_case(after.staged);
+        let staged = is_staged(&hash);
         if replaced.contains(&hash) {
             let copies = copies_of(&hash, rec, false);
             going.push((hash, copies));
@@ -3768,7 +3775,7 @@ pub(crate) fn irreplaceable_torrents(
     }
     let replaceable = |copy: &CopyOf, old: &[WeighedCopy]| {
         let slot = slots.get(copy.slot().as_str());
-        let is_moved = slot.is_some_and(|entry| entry.hash.eq_ignore_ascii_case(after.staged));
+        let is_moved = slot.is_some_and(|entry| is_staged(&entry.hash));
         left.iter().any(|(staged, copies)| {
             let takes_the_place = |new: &WeighedCopy, old: &WeighedCopy| {
                 if *staged && is_moved {
@@ -3787,11 +3794,19 @@ pub(crate) fn irreplaceable_torrents(
             })
         })
     };
+    // Before a copy is staged, only one whose slot names another torrent is asked about.
+    let is_asked = |copy: &CopyOf| {
+        let slot = slots.get(copy.slot().as_str());
+        let elsewhere = |entry: &&crate::store::SelectionEntry| {
+            !replaced.contains(&entry.hash.to_ascii_lowercase())
+        };
+        after.staged.is_some() || slot.is_some_and(elsewhere)
+    };
     going
         .into_iter()
         .filter(|(_, copies)| {
             let mut copies = copies.iter();
-            copies.any(|(copy, old)| !replaceable(copy, old))
+            copies.any(|(copy, old)| is_asked(copy) && !replaceable(copy, old))
         })
         .map(|(hash, _)| hash)
         .collect()
@@ -7115,6 +7130,19 @@ mod tests {
                 None,
                 Some(DolbyVisionWithHdr10),
             ),
+            // The disc is the torrent's, and the file is from the web.
+            (
+                "Show.S01.DV.BluRay",
+                "Show.S01E01.WEB-DL.mkv",
+                None,
+                Some(DolbyVisionOnly),
+            ),
+            (
+                "Show.S01.DV.BluRay",
+                "Show.S01E01.mkv",
+                None,
+                Some(DolbyVisionWithHdr10),
+            ),
             // Ruling 13 of the points plan: the torrent's mention of HDR.
             (
                 "Show S01 WEB-DL 2160p DV HDR",
@@ -7131,6 +7159,31 @@ mod tests {
                 (codec, picture),
                 "{path} in {torrent}"
             );
+        }
+    }
+
+    /// Rule 13 for a record whose files are unread, which holds the quality of its largest file: what
+    /// it says of another file's Dolby Vision, once that is placed, depends on whether the HDR10
+    /// picture was only the disc's. The backfill writes that with the picture.
+    #[test]
+    fn a_mirrored_quality_keeps_whether_its_hdr10_picture_is_only_the_disc_s() {
+        use crate::points::Picture::{DolbyVisionOnly, DolbyVisionWithHdr10};
+        use crate::release::NamedKinds;
+        for (torrent, from_disc, of_a_web_file) in [
+            ("Show.S01.DV.BluRay", true, DolbyVisionOnly),
+            ("Show.S01.DV.HDR.BluRay", false, DolbyVisionWithHdr10),
+        ] {
+            let info = listing_with("h", torrent, &[("Show.S01E01.mkv", 2_000_000_000)]);
+            let reading = largest_file_quality(&info).unwrap();
+            assert_eq!(reading.picture, Some(DolbyVisionWithHdr10), "{torrent}");
+            let before = qs(1080, 6_000);
+            let filled = backfilled_quality(Some(&before), reading.clone(), true).unwrap();
+            for quality in [reading, filled] {
+                assert_eq!(quality.hdr10_from_disc, from_disc, "{torrent}");
+                let web = NamedKinds::of_path("Show.S01E02.WEB-DL.mkv");
+                let of_it = web.or(NamedKinds::of_quality(&quality));
+                assert_eq!(of_it.picture, Some(of_a_web_file), "{torrent}");
+            }
         }
     }
 
@@ -13200,7 +13253,7 @@ mod tests {
                             file_path: "New.mkv".into(),
                         },
                     )],
-                    staged: "new",
+                    staged: Some("new"),
                     present: &hset(&["mkv", "avi", "new"]),
                     files: &files_of(&listing),
                     prefs: &prefs,

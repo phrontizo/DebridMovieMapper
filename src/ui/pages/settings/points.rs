@@ -54,8 +54,9 @@ pub(super) const LEAD: &str =
     "DMM adds up the points of a release's resolution, source, codec and \
      picture. It takes a release that is ready before one that is not, and then the one with the \
      most points. The upgrade engine replaces a copy in the library when a ready release scores \
-     enough more. The highest resolution, the languages and what an admin chose for a title come \
-     first.";
+     enough more. It takes no release above the highest resolution unless an admin picks it, while \
+     a copy the library already holds above it counts by its points like any other. The languages \
+     and what an admin chose for a title come before the points.";
 /// Above the tables, for the ticks (rule 34).
 const NEVER_HINT: &str = "Never fetch this kind. A title that has no other release keeps the copy \
      it has, or stays without one until another release appears.";
@@ -1123,8 +1124,9 @@ mod tests {
             "DMM adds up the points of a release's resolution, source, codec and picture. It takes \
              a release that is ready before one that is not, and then the one with the most \
              points. The upgrade engine replaces a copy in the library when a ready release scores \
-             enough more. The highest resolution, the languages and what an admin chose for a title \
-             come first.",
+             enough more. It takes no release above the highest resolution unless an admin picks \
+             it, while a copy the library already holds above it counts by its points like any \
+             other. The languages and what an admin chose for a title come before the points.",
             ">Never fetch this kind. A title that has no other release keeps the copy it has, or stays without one until \
              another release appears.",
             "Many players cannot play it.",

@@ -58,14 +58,6 @@ impl Resolution {
             Self::P480 => 480,
         }
     }
-
-    /// `named`, the height a name gives, where [`Self::of`] calls it this resolution, as it calls
-    /// 1200p 1080p, and else its own.
-    pub(crate) fn height_as_named(self, named: Option<u16>) -> u16 {
-        named
-            .filter(|height| Self::of(*height) == Some(self))
-            .unwrap_or(self.height())
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
@@ -525,8 +517,8 @@ impl Points {
 // `observe` and the upgrade engine agree on which is better. They go by the points of a copy's
 // kinds (`QualitySummary::kinds`), what is ruled out, whether its resolution and source are known,
 // and whether its tracks were checked. The languages of a file, a kept file, a pick and a release
-// an admin turned away are asked first, by the callers. The VFS alone weighs two files itself, by
-// the tags of their names, when both would be shown under one name (`vfs::ShownCopy::beats`).
+// an admin turned away are asked first, by the callers. The VFS goes by it too where two files would
+// be shown under one name (`selection::OneNameWeights`).
 
 /// A copy's place among the copies of its film or episode; the greater serves (rules 20 and 22).
 /// The derived `Ord` goes field by field. Two copies of equal rank are as good as each other, and
@@ -635,13 +627,14 @@ pub fn tagged(q: &QualitySummary) -> (bool, bool) {
     (q.resolution != 0, q.source_tier != 0)
 }
 
-/// Whether the resolution of `q`, a name's or else its image's, is above `highest`
-/// (`MAX_RESOLUTION` as a height).
+/// Whether `q` is above `highest` (`MAX_RESOLUTION` as a height): by the height a name gives, as it
+/// is, so 1200p is above 1080p though it has its points (ruling 106 of the points plan), and by the
+/// resolution its image stands for only where no name gives one. The search's filter asks it too.
 pub fn is_above(q: &QualitySummary, highest: u16) -> bool {
-    // The higher resolution sorts first.
-    let limit = Resolution::of(highest);
-    let of_it = q.kinds().resolution;
-    of_it.zip(limit).is_some_and(|(of_it, limit)| of_it < limit)
+    match q.resolution {
+        0 => (q.image_resolution).is_some_and(|of_the_image| of_the_image.height() > highest),
+        named => named > highest,
+    }
 }
 
 /// Whether a copy of quality `q` is of a ruled-out kind and does not wait to be read, so that any
@@ -1925,6 +1918,18 @@ mod tests {
         let remux = q(1080, 8_000);
         assert!(is_above(&above, 1080));
         assert!(!is_above(&within, 1080));
+        // A height a name gives counts as it is, whatever resolution has its points.
+        for (height, highest, expected) in [
+            (1072, 1080, false),
+            (1080, 1080, false),
+            (1088, 1080, true),
+            (1200, 1080, true),
+            (1200, 2160, false),
+            (4320, 2160, true),
+        ] {
+            let above = is_above(&q(height, 3_000), highest);
+            assert_eq!(above, expected, "{height} and {highest}");
+        }
         assert_eq!(improvement(&above, &remux, &prefs()), Improvement::None);
         assert_eq!(improvement(&remux, &above, &prefs()), Improvement::None);
         assert_eq!(improvement(&within, &remux, &prefs()), Improvement::Upgrade);

@@ -163,6 +163,13 @@ const SETUP_TOKEN_HINT: &str = "Leave it empty to keep the token that is set. A 
 const SETUP_JELLYFIN_URL_HINT: &str = "Jellyfin's address, such as http://jellyfin:8096. An \
      address and key for another Jellyfin server are saved at once, and every link to a Jellyfin \
      account is taken away, so the users are linked again on the users step.";
+/// Beside the resolution limit on setup's settings screen, which has no points: as
+/// [`RESOLUTION_SENTENCE`], but for where they are.
+const SETUP_RESOLUTION_HINT: &str = "It limits what DMM fetches. When you raise it, the \
+     upgrade engine can replace copies with ones of a higher resolution, and deletes the copies it \
+     replaces. When you lower it, the copies you have above the new limit are still compared by \
+     their points, so they stay until a release within the limit scores enough more. To have them \
+     replaced, set their resolution to Never under the points on the Settings page, after setup.";
 /// Beside the box that clears the Jellyfin connection, on setup's connections screen.
 const SETUP_JELLYFIN_CLEAR_HINT: &str = "Jellyfin is then no longer told about changes or read \
      for what users have watched, and every link to a Jellyfin account is taken away.";
@@ -177,12 +184,14 @@ pub(crate) enum Place {
 }
 
 /// The sentences under `field` where it is drawn: in setup, those of the three fields whose
-/// sentences speak of a confirmation or of signing in say what setup does instead.
+/// sentences speak of a confirmation or of signing in say what setup does instead, and that of the
+/// resolution limit says where the points are.
 fn hint_in(field: &Field, place: Place) -> &'static [&'static str] {
     match (place, field.name) {
         (Place::Setup, "token") => &[SETUP_TOKEN_HINT],
         (Place::Setup, "jellyfin_url") => &[SETUP_JELLYFIN_URL_HINT],
         (Place::Setup, "jellyfin_clear") => &[SETUP_JELLYFIN_CLEAR_HINT],
+        (Place::Setup, "max_resolution") => &[SETUP_RESOLUTION_HINT],
         _ => field.hint,
     }
 }
@@ -2893,6 +2902,14 @@ mod tests {
                 "jellyfin_clear",
                 JELLYFIN_CLEAR_HINT,
                 SETUP_JELLYFIN_CLEAR_HINT,
+            ),
+            (
+                Group::Quality,
+                "max_resolution",
+                RESOLUTION_SENTENCE,
+                "so they stay until a release within the limit scores enough more. To have them \
+                 replaced, set their resolution to Never under the points on the Settings page, \
+                 after setup.",
             ),
         ] {
             let on_page = draw(group, Place::Page);

@@ -2152,11 +2152,14 @@ mod tests {
         assert!(env_differing(&Settings::default(), &env(&[left])).is_empty());
         let mut stored = Settings::default();
         stored.upgrades.dedup_remove_duplicates = false;
-        let mut json = serde_json::to_value(&stored).unwrap();
-        let upgrades = json["upgrades"].as_object_mut().unwrap();
-        assert!(!upgrades.contains_key("allow_resolution_downgrade"));
-        upgrades.insert("allow_resolution_downgrade".into(), true.into());
-        assert_eq!(serde_json::from_value::<Settings>(json).unwrap(), stored);
+        for was in [false, true] {
+            let mut json = serde_json::to_value(&stored).unwrap();
+            let upgrades = json["upgrades"].as_object_mut().unwrap();
+            assert!(!upgrades.contains_key("allow_resolution_downgrade"));
+            upgrades.insert("allow_resolution_downgrade".into(), was.into());
+            let read = serde_json::from_value::<Settings>(json).unwrap();
+            assert_eq!(read, stored, "{was}");
+        }
     }
 
     /// Every moved variable is read as the old `Config::from_env` read it: trimmed, blank as

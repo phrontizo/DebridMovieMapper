@@ -6,7 +6,7 @@ The README's environment-variable table is the user-facing version.
 ## Where the settings are kept
 
 Six variables are read from the environment at every start: `DB_PATH`, `PORT`, `RUST_LOG`, `UI_ALLOWED_HOSTS`, `RESET_PASSWORD_USER` and `RESET_PASSWORD`.
-The other 30 below (`settings::MOVED`) are kept in the database as one settings record, in the `ui_settings` table (`docs/modules/settings.md`).
+The other 29 below (`settings::MOVED`) are kept in the database as one settings record, in the `ui_settings` table (`docs/modules/settings.md`).
 The environment is read for them only when the database has no record yet, at the first start of this build on an existing database or on a new one.
 That start writes the record from the environment and the defaults, through the parsers below, so a value a parser corrects is stored corrected.
 A token or TMDB key that is missing is no error at that point: the record is written without it.

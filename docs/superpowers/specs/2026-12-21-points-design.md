@@ -89,7 +89,7 @@ A ruling named by a number was made while the plan (`docs/superpowers/plans/2026
 
 ### What comes before the points
 
-9. These stay as they are and are asked first: the highest resolution, camera recordings, releases an admin turned away, the language checks of part 4, files an admin keeps, and whether a release is ready at the debrid service.
+9. These stay as they are and are asked first: the highest resolution, for a release, camera recordings, releases an admin turned away, the language checks of part 4, files an admin keeps, and whether a release is ready at the debrid service.
    A ready release is still taken before one that is not, whatever their points.
 10. Among releases that are equally ready, one whose name gives only other languages comes after every one that does not, where today it loses 50,000 points (my call).
     So does a release whose file is under 50 MB, which also never replaces a copy; it is not dropped, since a short film can be that small (ruling 33).

@@ -8410,6 +8410,9 @@ mod tests {
                     let case = format!("{name} under {limit:?}, read: {read}");
                     let facts = format!("{resolution} · WEB · HEVC · 9 GB");
                     assert_eq!(facts_of(line), facts, "{case}");
+                    // A pick of one above the limit is what the upgrade engine replaces later.
+                    let replaced = "DMM replaces it when a release within the limit turns up.";
+                    assert_eq!(line.contains(replaced), says.is_err(), "{case}: {line}");
                     match says {
                         Ok(row) => {
                             assert_eq!(filter_of(line), None, "{case}");

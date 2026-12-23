@@ -30,7 +30,7 @@ A correction of what a copy is clears slots in the transaction that rewrites the
 It clears an episode's slot that names a file of its release no longer placed on the episode, even when another file of the release now is, and a film's slot that names its release once no file of the release is placed on the film.
 This pass makes a film slot only on a copy that is to serve in place of the one shown (below), so another film whose slot a correction cleared has none until an upgrade or a fetch writes one, and the tree serves the copy that holds most of the film meanwhile; an episode gets a slot again here only when two or more present copies supply it.
 `record_mirror_owned` never writes one, so before this pass a better pre-existing or re-added copy stayed hidden behind a worse engine copy's slot.
-Mirror copies get slots from this repoint, from upgrade swaps that replace them, and from `plan_missing_episode_slots`: a show episode with no slot that two or more present `Verified` copies supply (each with a file placed on it as the file's first episode, which the listing shows) gets a slot on the best of them, by the same ranking and the same wrong-language and ceiling filters.
+Mirror copies get slots from this repoint, from upgrade swaps that replace them, and from `plan_missing_episode_slots`: a show episode with no slot that two or more present `Verified` copies supply (each with a file placed on it as the file's first episode, which the listing shows) gets a slot on the best of them, by the same ranking and the same wrong-language filter.
 The VFS shows one copy of a film without a slot, so a film gets one from `plan_missing_film_slots` only when another copy is to serve it: when a slot on the copy shown would move, or when another is kept (below).
 The VFS serves a film with no slot from the torrent that holds the most bytes of it (`DebridVfs::build_placed`): a torrent that holds several titles counts with its copy of the film and a torrent of one title with its whole size, so a single copy larger than a set's copy is served over the set.
 A chosen multi-episode file gets the slots of the later episodes it is placed on too (as `observe` slots every episode a file carries), and a show whose copies' episodes all have slots is skipped before its files are looked up.
@@ -45,7 +45,7 @@ The executor writes each repoint with `Store::repoint_selection_unless_picked`, 
 The planner checks that the mark names the slot's own hash, so a mark left on another hash holds nothing (`a_slot_whose_mark_is_dead_moves_as_today`).
 A copy turned away for a slot ranks below every other copy of it.
 No slot moves onto such a copy and none is made on one, and a copy turned away for one episode is still a copy of the others (`no_slot_moves_onto_a_turned_away_copy`).
-A slot such a copy serves moves to the best other copy, a worse one too, one slot at a time as replacements arrive; only the ceiling and audio-language filters still apply (`a_slot_served_by_a_turned_away_copy_moves_to_any_other_copy`).
+A slot such a copy serves moves to the best other copy, a worse one too, one slot at a time as replacements arrive; only the audio-language filter still applies (`a_slot_served_by_a_turned_away_copy_moves_to_any_other_copy`).
 A slot only turned-away copies can serve stays where it is (`a_slot_a_turned_away_copy_alone_can_serve_stays`).
 A mark on a copy turned away for its slot holds nothing, so the slot moves as for any turned-away copy.
 The copy of an open pick (decision 20 of the releases plan) takes no slot, and a slot it already serves stays, until the pick job swaps it in (`an_open_pick_s_copy_is_left_to_the_pick_job`).
@@ -56,7 +56,7 @@ A slot whose file has the wrong sound moves to any copy that has not, a worse on
 No slot moves onto a file with the wrong sound, unless it leaves a turned-away copy and no other can serve it (`only_a_wrong_sound_and_a_turned_away_copy_the_wrong_sound_one_serves`).
 A file nobody has read takes no slot from a checked one, and gives way to any checked candidate for the same slot (`an_unread_1080p_pack_takes_no_slot_from_a_checked_720p_copy`).
 A file kept for a slot takes it from any other copy, a picked one too, and keeps it (`a_kept_file_takes_its_slot_back_and_leaves_it_for_nothing`).
-Neither the ceiling nor its name stops it, but a kept file turned away for the slot takes nothing.
+Its name does not stop it, but a kept file turned away for the slot takes nothing.
 The audio-language test above goes by names, so it is not asked of a file whose tracks state a wanted language (`tracks_that_state_the_language_outweigh_a_name_that_says_rus`).
 A pick whose file has the wrong sound holds no slot: `DecidedTables::read` leaves its mark out of `picks` and notes the slot in `void_picks`, which lets the repoint write over the stored mark (rule 22, `a_pick_does_not_hold_a_slot_with_the_wrong_sound`).
 `plan_missing_episode_slots` gives a file with the wrong sound a slot only when no other copy qualifies, and leaves the later episodes of such a file to any copy that has them with other sound (`a_wrong_sound_file_gets_a_missing_episode_slot_only_when_no_other_supplies_it`).

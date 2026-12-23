@@ -711,11 +711,11 @@ pub(crate) fn bool_word(value: &str) -> Option<bool> {
 }
 
 impl AcquisitionConfig {
-    /// The single boolean-env parser for the whole crate (the settings seed's two removal switches
-    /// and the `PREFER_*` knobs delegate here). Accepts `true`/`1`/`yes`/`on` and `false`/`0`/`no`/`off`
-    /// (case-insensitive); anything else returns `default`. An unrecognised non-blank value of the
-    /// env var `name` is `warn!`ed like every other knob's (a typo such as `ture` must be visible,
-    /// not silently read as the default); absent or blank stays silent.
+    /// The single boolean-env parser for the whole crate (the settings seed's switch for removing
+    /// duplicates and the `PREFER_*` knobs delegate here). Accepts `true`/`1`/`yes`/`on` and
+    /// `false`/`0`/`no`/`off` (case-insensitive); anything else returns `default`. An unrecognised
+    /// non-blank value of the env var `name` is `warn!`ed like every other knob's (a typo such as
+    /// `ture` must be visible, not silently read as the default); absent or blank stays silent.
     pub(crate) fn parse_bool(s: Option<String>, name: &str, default: bool) -> bool {
         let Some(raw) = s.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
             return default;
