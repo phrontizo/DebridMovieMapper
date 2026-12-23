@@ -67,7 +67,7 @@ A copy's page shows those of a file and the kind of it that is ruled out, and ta
 A resolution may be held against 0, which says that no name gives it.
 The test also fails when it finds no comparison in `points.rs` itself, since it then reads nothing.
 It cannot see a comparison of values copied out of a quality first.
-The VFS still weighs two files itself, by the resolution and source their names tag, when both would be shown under one name (`ShownCopy::beats`).
+The VFS asks `rank` too where two files of an episode would be shown under one name and no slot names either (`selection::OneNameWeights`, `vfs.md`).
 The languages of a file, a kept file, a pick and a turned-away release come before the points, and the callers ask about them first (`languages.md`, `selection.md`).
 
 ### The rank of a copy

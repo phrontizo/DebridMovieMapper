@@ -4,8 +4,8 @@ use crate::error::AppError;
 use crate::placing::Placing;
 use crate::provider::DebridProvider;
 use crate::rd_client::Torrent;
-use crate::repair::RepairManager;
 use crate::scraper::MediaKind;
+use crate::selection::OneNameWeights;
 use crate::short_hash;
 use crate::store::{AcquireRequest, OwnedStatus, Store};
 use crate::tmdb_client::TmdbClient;
@@ -17,7 +17,6 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::RwLock;
 use tracing::{debug, error, info, warn};
 
 /// How long a torrent whose files a TMDB outage left unplaced waits before they are placed again
@@ -778,13 +777,12 @@ async fn update_tick_vfs(
         None
     } else {
         update_vfs(
-            &app.vfs,
+            app,
             current_data,
-            &app.repair_manager,
             app.jellyfin_client.get(),
-            &app.store,
             names,
             corrections,
+            &config.acquisition.prefs,
         )
         .await
     };
@@ -2128,17 +2126,10 @@ async fn prepopulate_vfs(
             return None;
         }
     };
-    update_vfs(
-        &app.vfs,
-        persisted_data,
-        &app.repair_manager,
-        None,
-        &app.store,
-        names,
-        &corrections,
-    )
-    .await
-    .map(|_| names)
+    let prefs = &app.config.get().acquisition.prefs;
+    update_vfs(app, persisted_data, None, names, &corrections, prefs)
+        .await
+        .map(|_| names)
 }
 
 /// Replace the served tree with an empty one through the build and swap a scan tick makes
@@ -2146,19 +2137,19 @@ async fn prepopulate_vfs(
 /// (`account_move`) does it, so a read between the switch and the next scan finds no file of the
 /// old account. The naming recorded as served is left as it is.
 pub(crate) async fn empty_vfs(app: &AppState) {
+    let config = app.config.get();
     let names = app
         .store
         .served_episode_names()
         .await
-        .unwrap_or(app.config.get().episode_file_names);
+        .unwrap_or(config.episode_file_names);
     update_vfs(
-        &app.vfs,
+        app,
         &[],
-        &app.repair_manager,
         app.jellyfin_client.get(),
-        &app.store,
         names,
         &crate::corrections::AllCorrections::default(),
+        &config.acquisition.prefs,
     )
     .await;
 }
@@ -2166,29 +2157,37 @@ pub(crate) async fn empty_vfs(app: &AppState) {
 /// Build the VFS from `current_data`, each torrent with its placements (less the torrents a repair
 /// hides) and with the files `corrections` name ([`corrected_files`]), and swap it in, recording
 /// the episode naming it serves, and, when it changed, tell `jellyfin` (the client the caller took
-/// from the holder, if any) which files did. Returns the changes, or `None` when the build failed
-/// and the previous tree was kept.
+/// from the holder, if any) which files did. Two files of an episode that share a canonical name
+/// are weighed under `prefs` ([`OneNameWeights`]). Returns the changes, or `None` when the build
+/// failed and the previous tree was kept.
 async fn update_vfs(
-    vfs: &Arc<RwLock<DebridVfs>>,
+    app: &AppState,
     current_data: &[ShownTorrent],
-    repair_manager: &Arc<RepairManager>,
     jellyfin: Option<Arc<crate::jellyfin_client::JellyfinClient>>,
-    store: &Store,
     names: crate::vfs::EpisodeNames,
     corrections: &crate::corrections::AllCorrections,
+    prefs: &crate::config::QualityPrefs,
 ) -> Option<Vec<crate::vfs::VfsChange>> {
-    let hidden_ids = repair_manager.hidden_torrent_ids().await;
+    let store = &app.store;
+    let hidden_ids = app.repair_manager.hidden_torrent_ids().await;
     let filtered = served_torrents(current_data, &hidden_ids, corrections);
     let corrected = corrected_files(&filtered, corrections);
     // SP3: resolve the live-selection map so build() shows the managed release per slot.
     let selection: crate::vfs::SelectionMap = store.all_selection().await.into_iter().collect();
+    // Under their own names no two files are weighed.
+    let weights = match names {
+        crate::vfs::EpisodeNames::Original => OneNameWeights::by_names(prefs.clone()),
+        crate::vfs::EpisodeNames::Canonical => {
+            OneNameWeights::read(store, &filtered, &selection, prefs).await
+        }
+    };
     // Build the VFS off the async runtime: `build` is CPU-bound (groups + sorts + regex-matches every
     // file across the whole library), and the scan loop shares its runtime with the WebDAV server, so
     // doing it inline would stall byte-serving for large libraries. (The lock is also not held during
     // the build — only the cheap diff+swap below is.) A panic in the build task is logged and this
     // update is skipped, keeping the previous VFS rather than tearing down the scan.
     let new_vfs = match tokio::task::spawn_blocking(move || {
-        DebridVfs::build_corrected(filtered, &selection, names, &corrected)
+        DebridVfs::build_weighed(filtered, &selection, names, &corrected, &weights)
     })
     .await
     {
@@ -2199,7 +2198,7 @@ async fn update_vfs(
         }
     };
     // Diff old vs new, then swap
-    let mut vfs_lock = vfs.write().await;
+    let mut vfs_lock = app.vfs.write().await;
     let changes = crate::vfs::diff_trees(&vfs_lock.root, &new_vfs.root, "");
     *vfs_lock = new_vfs;
     drop(vfs_lock);
@@ -2289,7 +2288,7 @@ pub(crate) fn media_type_of(kind: MediaKind) -> MediaType {
 /// mirrored MKV/MP4 has not been probed either, but is assumed fine until the reading job has read
 /// it (`language_check`): flagging every mirror copy would churn the whole library through the
 /// upgrade pass.
-fn mirror_quality(
+pub(crate) fn mirror_quality(
     info: &crate::rd_client::TorrentInfo,
     file: &crate::rd_client::TorrentFile,
 ) -> crate::release::QualitySummary {
@@ -21667,14 +21666,14 @@ mod scan_tick_tests {
         let served =
             |vfs: &DebridVfs| crate::vfs::test_support::season_file_names(vfs, "Season 01");
         async fn scan(state: &AppState, data: &[ShownTorrent]) -> Vec<crate::vfs::VfsChange> {
+            let config = state.config.get();
             update_vfs(
-                &state.vfs,
+                state,
                 data,
-                &state.repair_manager,
                 None,
-                &state.store,
-                state.config.get().episode_file_names,
+                config.episode_file_names,
                 &Default::default(),
+                &config.acquisition.prefs,
             )
             .await
             .expect("the tree is built")
@@ -22325,13 +22324,12 @@ mod scan_tick_tests {
         let mut state = knows_episode_1();
         // The tree is served in canonical names, and the change waits for no one yet.
         let built = update_vfs(
-            &app.vfs,
+            &app,
             &super::test_support::shown_as_identified(vec![(show_episode(1), some_show())]),
-            &app.repair_manager,
             None,
-            &store,
             Canonical,
             &Default::default(),
+            &app.config.get().acquisition.prefs,
         )
         .await;
         assert!(built.is_some());
@@ -26701,21 +26699,237 @@ mod scan_tick_tests {
         };
 
         update_vfs(
-            &app.vfs,
+            &app,
             &[
                 unplaced(misnamed_release("twaiting", WAITING, 9 * GB)),
                 unplaced(plain),
             ],
-            &app.repair_manager,
             None,
-            &store,
             crate::vfs::EpisodeNames::Original,
             &corrections,
+            &app.config.get().acquisition.prefs,
         )
         .await
         .expect("the tree is built");
 
         assert_eq!(served_hashes(&app).await, ["hplain"]);
+    }
+
+    /// Two files of an episode that the season folder would show under one name, in one torrent or
+    /// in two, are chosen between as a slot would be while none names either (rule 20 of the points
+    /// design): by what an admin turned away, by the languages DMM read, then by the points, with
+    /// what was read of the picture and a "Never" counted. The slot's file is shown whatever the
+    /// points, and under their own names two files of one name go by the larger torrent.
+    #[tokio::test]
+    async fn an_episode_no_slot_names_is_served_by_its_points_where_two_files_share_its_name() {
+        use crate::points::{Picture, Points};
+        use crate::probe::Video;
+        use crate::selection::fixtures::whole;
+        use crate::store::{episode_slot, SelectionEntry};
+        use crate::torrents::fixtures::{added_directly, episode_file, show};
+        use crate::vfs::test_support::GB;
+        use crate::vfs::EpisodeNames::{self, Canonical, Original};
+        type Read = Option<(&'static str, Option<Picture>)>;
+        #[derive(Clone)]
+        struct Case {
+            /// The height of the larger file and of the smaller one.
+            heights: [u16; 2],
+            /// What was read of each.
+            read: [Read; 2],
+            points: fn(&mut Points),
+            /// The smaller file is in a torrent of its own.
+            apart: bool,
+            /// The file the episode's slot names.
+            slot: Option<usize>,
+            /// The torrent turned away for the episode, by its file.
+            turned_away: Option<usize>,
+            names: EpisodeNames,
+        }
+        let plain = || Case {
+            heights: [1080, 1080],
+            read: [None, None],
+            points: |_| {},
+            apart: false,
+            slot: None,
+            turned_away: None,
+            names: Canonical,
+        };
+        let english = |picture| Some(("eng", Some(picture)));
+        const DOLBY: Picture = Picture::DolbyVisionOnly;
+        let never: fn(&mut Points) = |points| points.dolby_vision_only.never = true;
+        // Each case with the file the tree should show, 0 the larger one and 1 the smaller.
+        let cases: Vec<(&str, usize, Case)> = vec![
+            ("equal points", 0, plain()),
+            (
+                "more points",
+                1,
+                Case {
+                    heights: [2160, 1080],
+                    points: |points| points.p2160.points = 0,
+                    ..plain()
+                },
+            ),
+            (
+                "more points in another torrent",
+                1,
+                Case {
+                    heights: [2160, 1080],
+                    points: |points| points.p2160.points = 0,
+                    apart: true,
+                    ..plain()
+                },
+            ),
+            (
+                "read to be of a kind ruled out",
+                1,
+                Case {
+                    heights: [1080, 720],
+                    read: [english(DOLBY), english(Picture::Sdr)],
+                    points: never,
+                    ..plain()
+                },
+            ),
+            (
+                "the wrong sound",
+                1,
+                Case {
+                    heights: [1080, 720],
+                    read: [Some(("rus", None)), english(DOLBY)],
+                    points: never,
+                    ..plain()
+                },
+            ),
+            (
+                "turned away",
+                1,
+                Case {
+                    heights: [1080, 720],
+                    apart: true,
+                    turned_away: Some(0),
+                    ..plain()
+                },
+            ),
+            (
+                "the slot's file",
+                0,
+                Case {
+                    heights: [2160, 1080],
+                    points: |points| points.p2160.points = 0,
+                    slot: Some(0),
+                    ..plain()
+                },
+            ),
+            (
+                "their own names",
+                0,
+                Case {
+                    heights: [2160, 1080],
+                    points: |points| points.p2160.points = 0,
+                    apart: true,
+                    names: Original,
+                    ..plain()
+                },
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (name, shown, case) in cases {
+            let store = Store::in_memory();
+            let app = app(
+                store.clone(),
+                Arc::new(MockProvider::default()),
+                None,
+                false,
+            )
+            .await;
+            let mut config = (*app.config.get()).clone();
+            (case.points)(&mut config.acquisition.prefs.points);
+            app.config.set(config);
+            let files: Vec<_> = (0..2)
+                .map(|n| crate::torrents::FileRecord {
+                    quality: Some(crate::release::QualitySummary {
+                        cached: true,
+                        resolution: case.heights[n],
+                        source_tier: 3_000,
+                        ..Default::default()
+                    }),
+                    // The file names are alike, as they are where both keep their own.
+                    ..episode_file(
+                        &format!("Pack {n}/Some.Show.S01E01.mkv"),
+                        [2 * GB, GB][n],
+                        5,
+                        &[(1, 1)],
+                    )
+                })
+                .collect();
+            let torrents = if case.apart {
+                vec![
+                    ("h0", vec![files[0].clone()]),
+                    ("h1", vec![files[1].clone()]),
+                ]
+            } else {
+                vec![("h0", files.clone())]
+            };
+            let hash_of = |n: usize| if case.apart { ["h0", "h1"][n] } else { "h0" };
+            let title = crate::languages::fixtures::in_english(show(5, "Some Show", "2020"));
+            let mut data = Vec::new();
+            for (hash, files) in &torrents {
+                let record = added_directly(vec![title.clone()], files.clone());
+                store.put_torrent(hash.to_string(), record).await.unwrap();
+                let listed: Vec<_> = files.iter().map(|f| (f.path.as_str(), f.bytes)).collect();
+                let info = crate::vfs::test_support::torrent_of(hash, hash, &listed);
+                data.push(ShownTorrent {
+                    fallback: fallback_of(&info, None),
+                    info,
+                    placed: Placed {
+                        titles: vec![title.clone()],
+                        files: files.clone(),
+                    },
+                });
+            }
+            for (n, read) in case.read.iter().enumerate() {
+                let Some((sound, picture)) = read else {
+                    continue;
+                };
+                let read = crate::probe::Probed {
+                    tracks: crate::languages::fixtures::mkv(&[*sound], &["eng"]),
+                    video: Video {
+                        picture: *picture,
+                        ..Default::default()
+                    },
+                };
+                let path = files[n].path.clone();
+                store
+                    .put_reading(hash_of(n).into(), path, files[n].bytes, read, 1)
+                    .await
+                    .unwrap();
+            }
+            if let Some(n) = case.slot {
+                let entry = SelectionEntry {
+                    hash: hash_of(n).into(),
+                    file_path: files[n].path.clone(),
+                };
+                store
+                    .put_selection(episode_slot(5, 1, 1), entry)
+                    .await
+                    .unwrap();
+            }
+            if let Some(n) = case.turned_away {
+                store.turn_away(vec![whole(hash_of(n))]).await.unwrap();
+            }
+            let prefs = &app.config.get().acquisition.prefs;
+            update_vfs(&app, &data, None, case.names, &Default::default(), prefs)
+                .await
+                .expect("the tree is built");
+            let vfs = app.vfs.read().await;
+            let names = crate::vfs::test_support::season_file_names(&vfs, "Season 01");
+            assert_eq!(names.len(), 1, "{name}: {names:?}");
+            let served = format!("Shows/Some Show [tmdbid-5]/Season 01/{}", names[0]);
+            let served = &crate::vfs::test_support::media_file(&vfs.root, &served).1;
+            if served.file_path != files[shown].path {
+                wrong.push(format!("{name}: {}", served.file_path));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// Decision 1 for a read that fails as a whole: a tick that cannot read the corrections table

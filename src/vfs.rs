@@ -2,6 +2,7 @@ use crate::numbering::FileNumbering;
 use crate::provider::FileLocator;
 use crate::rd_client::TorrentInfo;
 use crate::scraper::MediaKind;
+use crate::selection::OneNameWeights;
 use crate::torrents::{Placed, Placement, TitleRef};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -798,6 +799,20 @@ impl DebridVfs {
         names: EpisodeNames,
         corrected: &std::collections::HashSet<(String, String)>,
     ) -> Self {
+        let weights = OneNameWeights::by_names(crate::config::AcquisitionConfig::default().prefs);
+        Self::build_weighed(torrents, selection, names, corrected, &weights)
+    }
+
+    /// [`DebridVfs::build_corrected`], with `weights` choosing between two files of an episode that
+    /// would be shown under one canonical name and that no slot names. The other builders weigh
+    /// them by the points of their names, with the points DMM starts with.
+    pub(crate) fn build_weighed(
+        torrents: Vec<ShownTorrent>,
+        selection: &SelectionMap,
+        names: EpisodeNames,
+        corrected: &std::collections::HashSet<(String, String)>,
+        weights: &OneNameWeights,
+    ) -> Self {
         let mut movies_nodes = BTreeMap::new();
         let mut shows_nodes = BTreeMap::new();
         let mut timestamps: HashMap<String, SystemTime> = HashMap::new();
@@ -1278,11 +1293,11 @@ impl DebridVfs {
                                     name: String::new(),
                                     selected,
                                     coded: !codes.is_empty(),
-                                    path: file.path.clone(),
-                                    bytes: file.bytes,
+                                    member,
+                                    file,
                                 };
                                 if let Some(existing) = shown.get(&key) {
-                                    if !incoming.beats(existing, names) {
+                                    if !incoming.beats(existing, names, weights) {
                                         continue;
                                     }
                                     season_children.remove(&existing.name);
@@ -1527,24 +1542,25 @@ impl DebridVfs {
 }
 
 /// A file a show's season folder shows, as a name collision weighs it ([`ShownCopy::beats`]).
-struct ShownCopy {
+struct ShownCopy<'a> {
     /// The name it is shown under.
     name: String,
     /// A slot selects it for an episode it carries.
     selected: bool,
     /// Its name carries an episode code (a code-less file is shown by the episode it maps to).
     coded: bool,
-    path: String,
-    bytes: u64,
+    /// Its torrent.
+    member: GroupMember<'a>,
+    file: &'a crate::rd_client::TorrentFile,
 }
 
-impl ShownCopy {
+impl ShownCopy<'_> {
     /// Whether this copy replaces `other` when the two collide on a name: the slot's file always
     /// wins (a double-episode file's second episode may have no slot, so the other copy's file isn't
-    /// hidden). Under canonical names a coded file then beats a code-less one, then the better
-    /// resolution and source tier the names tag ([`tagged_quality`]), then the larger file. Anything
+    /// hidden). Under canonical names a coded file then beats a code-less one, then the greater
+    /// place as a slot would have it ([`OneNameWeights::place`]), then the larger file. Anything
     /// else keeps the copy already shown, the larger torrent's under original names.
-    fn beats(&self, other: &ShownCopy, names: EpisodeNames) -> bool {
+    fn beats(&self, other: &ShownCopy, names: EpisodeNames, weights: &OneNameWeights) -> bool {
         if self.selected != other.selected {
             return self.selected;
         }
@@ -1554,11 +1570,18 @@ impl ShownCopy {
         if self.coded != other.coded {
             return self.coded;
         }
-        let (mine, theirs) = (tagged_quality(&self.path), tagged_quality(&other.path));
+        let (mine, theirs) = (self.place(weights), other.place(weights));
         if mine != theirs {
             return mine > theirs;
         }
-        self.bytes > other.bytes
+        self.file.bytes > other.file.bytes
+    }
+
+    /// Its place among the files of its name.
+    fn place(&self, weights: &OneNameWeights) -> crate::selection::FilePlace {
+        let mut placed = self.member.torrent.shown.placed.files.iter();
+        let record = placed.find(|record| record.path == self.file.path);
+        weights.place(self.member.info(), self.file, record)
     }
 }
 
@@ -1748,7 +1771,7 @@ fn title_of(placement: &Placement) -> Option<TitleRef> {
 
 /// The resolution and source tier a file's name tags, else its nearest directory that tags one, 0
 /// for an axis tagged nowhere. A directory's cam word is read as a title word.
-fn tagged_quality(path: &str) -> (u16, i64) {
+pub(crate) fn tagged_quality(path: &str) -> (u16, i64) {
     use crate::release::Source;
     let (mut resolution, mut tier) = (None, None);
     for (i, component) in path.rsplit('/').filter(|c| !c.is_empty()).enumerate() {
@@ -6591,6 +6614,21 @@ mod tests {
             served("Season 03/Some Show (2020) - S03E05.mkv"),
             "C/Some.Show.S03E05.mkv"
         );
+    }
+
+    /// A resolution or a source that only the folder of a file names counts where two files of an
+    /// episode share a canonical name, so the smaller 1080p file is shown and not the 720p one.
+    #[test]
+    fn a_name_collision_reads_the_folder_of_a_file_whose_name_tags_nothing() {
+        const HIGH: &str = "Pack/1080p BluRay/Some.Show.S01E01.mkv";
+        let files = [
+            ("Pack/720p BluRay/Some.Show.S01E01.mkv", 2 * GB),
+            (HIGH, GB),
+        ];
+        let data = vec![(torrent_of("1", "pack", &files), some_show())];
+        let vfs = DebridVfs::build_with(data, &SelectionMap::new(), EpisodeNames::Canonical);
+        let path = "Shows/Some Show [tmdbid-5]/Season 01/Some Show (2020) - S01E01.mkv";
+        assert_eq!(media_file(&vfs.root, path).1.file_path, HIGH);
     }
 
     /// Kodi's reading of an episode file name under its default `tvshowmatching` rules

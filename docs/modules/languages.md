@@ -140,6 +140,7 @@ It also holds for a kept file placed on no title, so that its torrent is not rem
 
 `as_judged` gives a record whose files have `quality.unverified` set as their tracks say: false for `Passed`, true for `Unchecked`, and as recorded for the rest (rule 19).
 The planners rank that copy of the record, and it is never written back (`as_judged_sets_only_what_the_tracks_answer`).
+`file_as_judged` does the same for one file, which is how the tree weighs two files of one name (`selection.md`).
 
 It also puts the kinds of `points.md` on each file's quality, a kept file's too (rules 14 and 15 of the points design):
 

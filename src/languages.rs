@@ -418,6 +418,37 @@ impl JudgedFile {
     }
 }
 
+impl JudgedTorrent {
+    /// Put on `file`, one of the torrent's, what [`Judged::as_judged`] says of its quality.
+    fn put_on(&self, file: &mut FileRecord) {
+        let readable = Container::from_name(&file.path).is_verifiable();
+        let Some(judged) = self.files.get(&file.path) else {
+            if let Some(quality) = &mut file.quality {
+                quality.kinds_due = readable && file.placement.title().is_some();
+            }
+            return;
+        };
+        if file.quality.is_none() && !judged.kinds_due {
+            file.quality = Some(QualitySummary {
+                unverified: !readable,
+                ..QualitySummary::unknown()
+            });
+        }
+        let Some(quality) = &mut file.quality else {
+            return;
+        };
+        judged.set_kinds(quality);
+        if slots_of(&file.placement).iter().any(|s| judged.kept_for(s)) {
+            return;
+        }
+        match judged.standing {
+            Standing::Passed { .. } => quality.unverified = false,
+            Standing::Unchecked(_) => quality.unverified = true,
+            _ => {}
+        }
+    }
+}
+
 /// What the store holds of one torrent's files.
 struct Stored<'a> {
     readings: Option<&'a HashMap<String, Option<Reading>>>,
@@ -743,34 +774,16 @@ impl Judged {
                 return rec;
             }
         };
-        for file in files {
-            let readable = Container::from_name(&file.path).is_verifiable();
-            let Some(judged) = torrent.files.get(&file.path) else {
-                if let Some(quality) = &mut file.quality {
-                    quality.kinds_due = readable && file.placement.title().is_some();
-                }
-                continue;
-            };
-            if file.quality.is_none() && !judged.kinds_due {
-                file.quality = Some(QualitySummary {
-                    unverified: !readable,
-                    ..QualitySummary::unknown()
-                });
-            }
-            let Some(quality) = &mut file.quality else {
-                continue;
-            };
-            judged.set_kinds(quality);
-            if slots_of(&file.placement).iter().any(|s| judged.kept_for(s)) {
-                continue;
-            }
-            match judged.standing {
-                Standing::Passed { .. } => quality.unverified = false,
-                Standing::Unchecked(_) => quality.unverified = true,
-                _ => {}
-            }
-        }
+        files.iter_mut().for_each(|file| torrent.put_on(file));
         rec
+    }
+
+    /// `file`, one of the torrent `hash`, as [`Self::as_judged`] gives it on its record.
+    pub(crate) fn file_as_judged(&self, hash: &str, mut file: FileRecord) -> FileRecord {
+        if let Some(torrent) = self.torrents.get(&hash.to_ascii_lowercase()) {
+            torrent.put_on(&mut file);
+        }
+        file
     }
 
     /// `quality`, that of a copy in the torrent `hash`, as the quality of the torrent's file at

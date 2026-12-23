@@ -458,28 +458,39 @@ fn class_of(standing: Standing) -> u8 {
 
 /// How the pages order the copies of a title, so that a card's best copy and the first line of a
 /// title's page are the copy the library plays: a film's copy that plays first, then as
-/// [`plan_selection_repoints`] ranks what may take a slot. It moves nothing.
+/// [`plan_selection_repoints`] ranks what may take a slot. A copy that cannot serve is still
+/// placed, after those that can. It moves nothing.
 pub(crate) struct CopyOrder {
     /// The torrents that hold a title more than one holds, by lowercased hash, as judged.
     records: HashMap<String, TorrentRecord>,
     /// The torrent each film among them plays from, by lowercased hash.
     plays: HashMap<u64, String>,
-    /// The titles, as `(is_movie, tmdb_id)`, with a copy that can take a slot and whose file passed.
-    /// Only in one of these does a copy nobody has read go behind the others, as in [`best_of`].
-    one_passed: HashSet<(bool, u64)>,
+    /// The copies that can serve a slot ([`servable_copies`]). One the instant repair hides, or
+    /// whose corrections row does not decode, cannot.
+    servable: HashSet<CopyKey>,
+    /// Those of them that may take no slot ([`Candidate::may_serve`]), for the file that speaks for
+    /// the copy: a dub by its name.
+    dubs: HashSet<CopyKey>,
+    /// Those of them that are due to be read and give way to copies that passed in most of the
+    /// slots they could serve ([`Self::gives_way`]).
+    behind: HashSet<CopyKey>,
     judged: Judged,
     turned_away: crate::turned_away::TurnedAway,
     prefs: crate::config::QualityPrefs,
 }
 
-/// A copy's place in a [`CopyOrder`], the greater first: the film plays from it, it can serve a slot
-/// ([`gives_servable_copies`]), it was not turned away, the class of its file's languages, its file
-/// is not still to be read for them where a copy that passed is there ([`best_of`]), and its rank.
+/// A copy: its torrent's lowercased hash, and its title as `(is_movie, tmdb_id)`.
+type CopyKey = (String, (bool, u64));
+
+/// A copy's place in a [`CopyOrder`], the greater first: the film plays from it, it can serve a
+/// slot, it was not turned away, it is no dub by its name, the class of its file's languages, it
+/// does not give way to copies that passed, and its rank.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(crate) struct CopyPlace {
     plays: bool,
     servable: bool,
     not_turned_away: bool,
+    no_dub: bool,
     class: u8,
     not_behind_one_that_passed: bool,
     rank: points::Rank,
@@ -509,7 +520,9 @@ impl CopyOrder {
         let mut order = CopyOrder {
             records: HashMap::new(),
             plays: HashMap::new(),
-            one_passed: HashSet::new(),
+            servable: HashSet::new(),
+            dubs: HashSet::new(),
+            behind: HashSet::new(),
             judged: Judged::default(),
             turned_away: Default::default(),
             prefs: prefs.clone(),
@@ -565,25 +578,66 @@ impl CopyOrder {
                 order.plays.insert(film.tmdb, hash);
             }
         }
-        order.records = order.judged.all_as_judged(&compared).into_iter().collect();
-        let mut one_passed = HashSet::new();
-        for (hash, rec) in compared.iter().filter(|(hash, _)| there.contains_key(hash)) {
-            for title in &rec.titles {
-                let (place, standing) = order.judged_place(hash, rec, title.kind, title.tmdb_id);
-                let passed = matches!(standing, Standing::Passed { .. });
-                if passed && place.servable && place.not_turned_away {
-                    let film = title.kind == crate::scraper::MediaKind::Movie;
-                    one_passed.insert((film, title.tmdb_id));
+        let judged_records = order.judged.all_as_judged(&compared);
+        let copies = crate::torrents::copies(&judged_records);
+        let languages = title_language_requests(&copies);
+        let (mut servable, mut dubs, mut behind) = (HashSet::new(), HashSet::new(), HashSet::new());
+        for (title, copies) in servable_copies(&judged_records, &there, &order.judged) {
+            let key = |copy: &ServableCopy| (copy.hash.clone(), title);
+            servable.extend(copies.iter().map(key));
+            if copies.len() < 2 {
+                continue;
+            }
+            let fallback = languages.get(&title).copied();
+            let audio = title_audio_prefs(prefs, &copies[0].copy.request, fallback);
+            dubs.extend(copies.iter().filter(|c| c.is_kept_out(&audio)).map(key));
+            // Only a file due to be read gives way, and once the job is through there is none.
+            for copy in copies.iter().filter(|copy| copy.has_a_file_due()) {
+                if order.gives_way(copy, &copies, &audio) {
+                    behind.insert(key(copy));
                 }
             }
         }
-        order.one_passed = one_passed;
+        (order.servable, order.dubs, order.behind) = (servable, dubs, behind);
+        order.records = judged_records.into_iter().collect();
         order
+    }
+
+    /// Whether `copy` gives way to the others of `copies`, the title's copies that can serve a slot,
+    /// in more than half of the slots it could serve: its file for the slot is due to be read, and
+    /// the file another copy would take the slot with passed, as [`best_of`] asks slot by slot. A
+    /// copy of another season therefore holds none back, and a pack is not put behind the single
+    /// episode that passed.
+    fn gives_way(
+        &self,
+        copy: &ServableCopy,
+        copies: &[ServableCopy],
+        audio: &crate::config::QualityPrefs,
+    ) -> bool {
+        let (kind, tmdb) = (copy.copy.request.kind, copy.copy.request.tmdb_id);
+        let one_passed = |episode: Option<(u32, u32)>, slot: &str| {
+            let asked: Vec<(u32, u32)> = episode.into_iter().collect();
+            copies.iter().any(|other| {
+                other.files().file_for(episode).is_some_and(|file| {
+                    let standing = other.judged.standing(&other.hash, &file.path, slot);
+                    matches!(standing, Standing::Passed { .. })
+                        && !self.turned_away.refuses(&other.hash, kind, tmdb, &asked)
+                        && other.may_serve_with(file, slot, audio)
+                })
+            })
+        };
+        let slots = copy.files().slots(tmdb);
+        let given = slots.iter().filter(|(episode, slot, file)| {
+            copy.judged.standing(&copy.hash, &file.path, slot) == Standing::Due
+                && one_passed(*episode, slot)
+        });
+        2 * given.count() > slots.len()
     }
 
     /// The place of the copy of `kind` `tmdb` in the torrent `hash`, whose record is `rec`, among
     /// the title's copies. The film's copy, or the largest file placed on the show's episodes,
-    /// speaks for the whole copy, as its quality does ([`TorrentRecord::quality_of`]).
+    /// speaks for the whole copy, as its quality does ([`TorrentRecord::quality_of`]), but where the
+    /// copy is asked slot by slot ([`Self::gives_way`]).
     pub(crate) fn place(
         &self,
         hash: &str,
@@ -591,26 +645,10 @@ impl CopyOrder {
         kind: crate::scraper::MediaKind,
         tmdb: u64,
     ) -> CopyPlace {
-        self.judged_place(hash, rec, kind, tmdb).0
-    }
-
-    /// [`Self::place`], with what the file that speaks for the copy counts as.
-    fn judged_place(
-        &self,
-        hash: &str,
-        rec: &TorrentRecord,
-        kind: crate::scraper::MediaKind,
-        tmdb: u64,
-    ) -> (CopyPlace, Standing) {
         let hash = hash.to_ascii_lowercase();
         let rec = self.records.get(&hash).unwrap_or(rec);
         let film = kind == crate::scraper::MediaKind::Movie;
-        let files = rec.read_files();
-        let file = rec
-            .quality_files(kind, tmdb)
-            .into_iter()
-            .map(|i| &files[i])
-            .max_by_key(|file| file.bytes);
+        let file = speaking_file(rec, kind, tmdb);
         let quality = match file {
             Some(file) => served_quality(file.quality.as_ref(), &file.path),
             None => rec.quality_of(kind, tmdb).cloned(),
@@ -632,17 +670,176 @@ impl CopyOrder {
         };
         let turned_away =
             refuses(&[]) || (!episodes.is_empty() && episodes.iter().all(|e| refuses(&[*e])));
-        let behind = standing == Standing::Due && self.one_passed.contains(&(film, tmdb));
-        let place = CopyPlace {
-            plays: film && self.plays.get(&tmdb) == Some(&hash),
-            servable: gives_servable_copies(rec),
+        let plays = film && self.plays.get(&tmdb) == Some(&hash);
+        let key = (hash, (film, tmdb));
+        CopyPlace {
+            plays,
+            servable: self.servable.contains(&key),
+            not_turned_away: !turned_away,
+            no_dub: !self.dubs.contains(&key),
+            class: class_of(standing),
+            not_behind_one_that_passed: !self.behind.contains(&key),
+            rank: points::rank(quality.as_ref(), &self.prefs),
+        }
+    }
+}
+
+/// The file that speaks for the copy of the title `kind` `tmdb` in the torrent of `rec`, whose
+/// quality is the copy's ([`TorrentRecord::quality_of`]): the film's copy, or the largest file
+/// placed on the show's episodes.
+fn speaking_file(
+    rec: &TorrentRecord,
+    kind: crate::scraper::MediaKind,
+    tmdb: u64,
+) -> Option<&FileRecord> {
+    let files = rec.read_files();
+    let of_it = rec.quality_files(kind, tmdb).into_iter();
+    of_it.map(|i| &files[i]).max_by_key(|file| file.bytes)
+}
+
+/// What the tree weighs two files of a show by that it would show under one name, where no slot
+/// names either (rule 20 of the points design): the points, after what an admin turned away and what
+/// the languages of the files count as. A file that was not read counts as its names have it.
+pub(crate) struct OneNameWeights {
+    prefs: crate::config::QualityPrefs,
+    judged: Judged,
+    turned_away: crate::turned_away::TurnedAway,
+}
+
+/// A file's place among those of its name, the greater shown: its torrent was not turned away for
+/// it, the class of its languages, then its rank, as a slot asks them.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(crate) struct FilePlace {
+    not_turned_away: bool,
+    class: u8,
+    rank: points::Rank,
+}
+
+impl OneNameWeights {
+    /// The weights by the names of the files alone, under the points `prefs` hold.
+    pub(crate) fn by_names(prefs: crate::config::QualityPrefs) -> Self {
+        OneNameWeights {
+            prefs,
+            judged: Judged::default(),
+            turned_away: Default::default(),
+        }
+    }
+
+    /// The weights for a build of `torrents` under `selection` and `prefs`. Every build asks for
+    /// them, so the tables are read only when an episode has two files and no slot names one of
+    /// them, and the readings only of the torrents those files are in. A read that fails is logged,
+    /// and the files are then weighed without what it would have said.
+    pub(crate) async fn read(
+        store: &Store,
+        torrents: &[crate::vfs::ShownTorrent],
+        selection: &crate::vfs::SelectionMap,
+        prefs: &crate::config::QualityPrefs,
+    ) -> Self {
+        let mut weights = Self::by_names(prefs.clone());
+        let (shows, hashes) = held_twice_without_a_slot(torrents, selection);
+        if shows.is_empty() {
+            return weights;
+        }
+        let read = async {
+            // A title's languages can come from any of its copies.
+            let mut records = store.try_all_torrents().await?;
+            records.retain(|(_, rec)| {
+                let mut titles = rec.titles.iter();
+                titles.any(|t| {
+                    t.kind == crate::scraper::MediaKind::Series && shows.contains(&t.tmdb_id)
+                })
+            });
+            let readings = store.try_readings_of(hashes).await?;
+            let keeps = store.try_all_keeps().await?;
+            Ok::<_, crate::error::AppError>(Judged::of(&records, &readings, &keeps, prefs))
+        };
+        match read.await {
+            Ok(judged) => weights.judged = judged,
+            Err(e) => warn!("The tree weighs files of one name by their names alone: {e}"),
+        }
+        match store.try_turned_away().await {
+            Ok(turned_away) => weights.turned_away = turned_away,
+            Err(e) => warn!("The tree weighs files of one name as if none was turned away: {e}"),
+        }
+        weights
+    }
+
+    /// The place of `file` of the torrent `info`, with `record` as its placed file, `None` in a
+    /// torrent none of whose files is placed. A file with no quality on record has that of its
+    /// names, and a resolution or a source that is not known is taken from its folders'.
+    pub(crate) fn place(
+        &self,
+        info: &TorrentInfo,
+        file: &crate::rd_client::TorrentFile,
+        record: Option<&FileRecord>,
+    ) -> FilePlace {
+        let recorded = record.and_then(|record| record.quality.clone());
+        let mut quality = recorded.unwrap_or_else(|| crate::tasks::mirror_quality(info, file));
+        let (resolution, source_tier) = crate::vfs::tagged_quality(&file.path);
+        if quality.resolution == 0 {
+            quality.resolution = resolution;
+        }
+        if quality.source_tier == 0 {
+            quality.source_tier = source_tier;
+        }
+        let mut quality = Some(quality);
+        let (mut standing, mut turned_away) = (Standing::Unjudged, false);
+        if let Some(record) = record {
+            let judged = FileRecord {
+                quality,
+                ..record.clone()
+            };
+            quality = self.judged.file_as_judged(&info.hash, judged).quality;
+            if let Placement::Episodes { tmdb_id, episodes } = &record.placement {
+                let kind = crate::scraper::MediaKind::Series;
+                turned_away = (self.turned_away).refuses(&info.hash, kind, *tmdb_id, episodes);
+            }
+            if let Some(slot) = crate::languages::slots_of(&record.placement).first() {
+                standing = self.judged.standing(&info.hash, &file.path, slot);
+            }
+        }
+        let served = served_quality(quality.as_ref(), &file.path);
+        FilePlace {
             not_turned_away: !turned_away,
             class: class_of(standing),
-            not_behind_one_that_passed: !behind,
-            rank: points::rank(quality.as_ref(), &self.prefs),
-        };
-        (place, standing)
+            rank: points::rank(served.as_ref(), &self.prefs),
+        }
     }
+}
+
+/// The shows of `torrents` with an episode that two of their files are placed on while its slot in
+/// `selection` names neither, and the lowercased hashes of the torrents of those files.
+fn held_twice_without_a_slot(
+    torrents: &[crate::vfs::ShownTorrent],
+    selection: &crate::vfs::SelectionMap,
+) -> (HashSet<u64>, HashSet<String>) {
+    /// The hash of a torrent and the path of one of its files.
+    type FileOf<'a> = (&'a str, &'a str);
+    let mut files: HashMap<(u64, (u32, u32)), Vec<FileOf>> = HashMap::new();
+    for shown in torrents {
+        for file in &shown.placed.files {
+            if let Placement::Episodes { tmdb_id, episodes } = &file.placement {
+                for &episode in episodes {
+                    let of_it = files.entry((*tmdb_id, episode)).or_default();
+                    of_it.push((&shown.info.hash, &file.path));
+                }
+            }
+        }
+    }
+    let (mut shows, mut hashes) = (HashSet::new(), HashSet::new());
+    for ((tmdb, (season, episode)), of_it) in files.into_iter().filter(|(_, of)| of.len() > 1) {
+        let slot = selection.get(&crate::store::episode_slot(tmdb, season, episode));
+        let named = slot.is_some_and(|entry| {
+            (of_it.iter()).any(|(hash, path)| {
+                entry.hash.eq_ignore_ascii_case(hash) && entry.file_path == *path
+            })
+        });
+        if !named {
+            shows.insert(tmdb);
+            hashes.extend(of_it.iter().map(|(hash, _)| hash.to_ascii_lowercase()));
+        }
+    }
+    (shows, hashes)
 }
 
 /// The candidate that takes the slot: the one of the highest class ([`Candidate::class`]), then the
@@ -681,6 +878,32 @@ impl<'a> ServableCopy<'a> {
     fn files(&self) -> &FileIndex<'a> {
         self.files
             .get_or_init(|| FileIndex::of(self.record, self.torrent, self.title, self.judged))
+    }
+
+    /// Whether it may take `slot` with `file` ([`Candidate::may_serve`]).
+    fn may_serve_with(
+        &self,
+        file: &'a FileRecord,
+        slot: &str,
+        audio: &crate::config::QualityPrefs,
+    ) -> bool {
+        Candidate::of(self, file, slot, audio).may_serve(audio)
+    }
+
+    /// Whether the file that speaks for it may not take the first slot it is placed on.
+    fn is_kept_out(&self, audio: &crate::config::QualityPrefs) -> bool {
+        let title = &self.copy.request;
+        speaking_file(self.record, title.kind, title.tmdb_id).is_some_and(|file| {
+            let slots = crate::languages::slots_of(&file.placement);
+            (slots.first()).is_some_and(|slot| !self.may_serve_with(file, slot, audio))
+        })
+    }
+
+    /// Whether one of the torrent's files is due to be read for its languages.
+    fn has_a_file_due(&self) -> bool {
+        let standing = |file: &FileRecord| self.judged.standing_unkept(&self.hash, &file.path);
+        let mut files = self.record.read_files().iter();
+        files.any(|file| standing(file) == Standing::Due)
     }
 }
 
@@ -1177,6 +1400,9 @@ pub(crate) fn copy_tags_wrong_audio(
     crate::release::wrong_audio_language(&release, audio)
 }
 
+/// A slot's episode, `None` for a film, the slot, and the file a copy could serve it with.
+type SlotFile<'a> = (Option<(u32, u32)>, String, &'a FileRecord);
+
 /// The files of a copy that can serve its title's slots, as the planners look them up: those its
 /// record places on the title that the listing shows (`vfs::emittable_video_files`). A film's is
 /// its copy ([`TorrentRecord::film_copy`]), the one file of the torrent a film's slot may name, so
@@ -1264,6 +1490,17 @@ impl<'a> FileIndex<'a> {
             None => self.film,
             Some(ep) => self.by_episode.get(&ep).copied(),
         }
+    }
+
+    /// The slots of the title `tmdb` this copy could serve, each with its episode, `None` for a
+    /// film, and [`Self::file_for`]'s file.
+    fn slots(&self, tmdb: u64) -> Vec<SlotFile<'a>> {
+        let film = self.film.map(|f| (None, crate::store::movie_slot(tmdb), f));
+        let episodes = self.by_episode.iter().map(|(&(season, episode), &file)| {
+            let slot = crate::store::episode_slot(tmdb, season, episode);
+            (Some((season, episode)), slot, file)
+        });
+        film.into_iter().chain(episodes).collect()
     }
 
     /// The files this copy may serve a slot with: [`Self::file_for`]'s, and with `later_too` the
@@ -5149,6 +5386,59 @@ mod tests {
         .await;
         assert_eq!(made, 1);
         assert!(store.get_selection(episode_slot(7, 1, 1)).await.is_some());
+    }
+
+    /// A build of the tree reads the languages, the keeps and the turned-away releases only when two
+    /// files share an episode and its slot names neither. When they cannot be read the files are
+    /// weighed by their names, and the log says so.
+    #[tokio::test]
+    async fn the_weights_of_one_name_are_read_only_where_two_files_share_an_episode() {
+        const HIGH: &str = "Pack/1080p/Show.S01E01.1080p.WEB.mkv";
+        const LOW: &str = "Pack/720p/Show.S01E01.720p.WEB.mkv";
+        let store = Store::in_memory();
+        for table in ["file_languages", "kept_files", "turned_away"] {
+            store.make_json_table_unreadable(table);
+        }
+        let slot_on = |path: &str| {
+            let entry = SelectionEntry {
+                hash: "PACK".into(),
+                file_path: path.into(),
+            };
+            crate::vfs::SelectionMap::from([(episode_slot(7, 1, 1), entry)])
+        };
+        for (files, selection, reads) in [
+            (vec![HIGH], Default::default(), false),
+            (vec![HIGH, LOW], slot_on(LOW), false),
+            (vec![HIGH, LOW], Default::default(), true),
+            // A slot that names a file no longer there chooses between neither.
+            (vec![HIGH, LOW], slot_on("Pack/gone.mkv"), true),
+        ] {
+            let listed: Vec<_> = files.iter().map(|path| (*path, 1_000)).collect();
+            let info = crate::vfs::test_support::torrent_of("t", "pack", &listed);
+            let placed: Vec<_> = files
+                .iter()
+                .map(|path| episode_file(path, 1_000, 7, &[(1, 1)]))
+                .collect();
+            let shown = crate::vfs::ShownTorrent {
+                fallback: crate::identification::fallback_metadata(&info),
+                info: info.clone(),
+                placed: crate::torrents::Placed {
+                    titles: vec![show(7, "Show", "2020")],
+                    files: placed.clone(),
+                },
+            };
+            let (weights, logs) = crate::test_log::capture_async(
+                tracing::Level::WARN,
+                OneNameWeights::read(&store, &[shown], &selection, &prefs()),
+            )
+            .await;
+            let warned = logs.matches("The tree weighs files of one name").count();
+            assert_eq!(warned, if reads { 2 } else { 0 }, "{files:?}: {logs}");
+            if let [high, low] = placed.as_slice() {
+                let place = |n: usize, record| weights.place(&info, &info.files[n], Some(record));
+                assert!(place(0, high) > place(1, low), "{selection:?}");
+            }
+        }
     }
 
     /// Decision 11: a pass that cannot read the turned-away releases, the marks or the pick

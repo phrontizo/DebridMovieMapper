@@ -2727,6 +2727,161 @@ mod tests {
         }
     }
 
+    /// The copies of a show are ordered by what each episode would be served from. A copy due to be
+    /// read stands behind one that passed only when that one has most of its episodes. A dub by its
+    /// name stands behind a copy that is none, one with the wrong sound included, and so does a copy
+    /// that cannot play because the instant repair hides it, behind every copy that can.
+    #[tokio::test]
+    async fn a_shows_copies_stand_in_the_order_its_episodes_are_served() {
+        use crate::torrents::fixtures::{added_directly, episode_file, show};
+        /// The languages of the sound DMM read, `None` for a copy it has not read.
+        type Sound = Option<&'static str>;
+        struct Copy {
+            name: &'static str,
+            resolution: u16,
+            season: u32,
+            episodes: std::ops::RangeInclusive<u32>,
+            sound: Sound,
+            hidden: bool,
+        }
+        let of = |resolution, season, episodes, sound| Copy {
+            name: "Bravo",
+            resolution,
+            season,
+            episodes,
+            sound,
+            hidden: false,
+        };
+        const ENGLISH: Sound = Some("eng");
+        const RUSSIAN: Sound = Some("rus");
+        const UNSTATED: Sound = Some("?");
+        const UNREAD: Sound = None;
+        let dub = |resolution| Copy {
+            name: "Bravo.S01.RUS",
+            ..of(resolution, 1, 1..=1, UNSTATED)
+        };
+        let hidden = |copy| Copy {
+            hidden: true,
+            ..copy
+        };
+        // The copies of each case in the order the page should list them.
+        let cases: [(&str, Vec<Copy>); 9] = [
+            (
+                "another season passed",
+                vec![of(1080, 2, 1..=1, UNREAD), of(720, 1, 1..=1, ENGLISH)],
+            ),
+            (
+                "one of its three episodes passed",
+                vec![of(1080, 1, 1..=3, UNREAD), of(720, 1, 1..=1, ENGLISH)],
+            ),
+            (
+                "two of its three episodes passed",
+                vec![of(720, 1, 1..=2, ENGLISH), of(1080, 1, 1..=3, UNREAD)],
+            ),
+            ("a dub", vec![of(720, 1, 1..=1, ENGLISH), dub(1080)]),
+            (
+                "a dub beside the wrong sound",
+                vec![of(720, 1, 1..=1, RUSSIAN), dub(1080)],
+            ),
+            (
+                "a dub that passed holds no unread copy back",
+                vec![
+                    of(1080, 1, 1..=1, UNREAD),
+                    of(720, 1, 1..=1, Some("")),
+                    dub(576),
+                ],
+            ),
+            (
+                "hidden",
+                vec![
+                    of(720, 1, 1..=1, ENGLISH),
+                    hidden(of(1080, 1, 1..=1, ENGLISH)),
+                ],
+            ),
+            (
+                "hidden beside a dub",
+                vec![dub(720), hidden(of(1080, 1, 1..=1, ENGLISH))],
+            ),
+            (
+                "a hidden copy that passed holds no unread copy back",
+                vec![
+                    of(1080, 1, 1..=1, UNREAD),
+                    of(720, 1, 1..=1, Some("")),
+                    hidden(of(576, 1, 1..=1, ENGLISH)),
+                ],
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (case, copies) in cases {
+            let r = rig(Arc::new(MockScraper::default())).await;
+            known(&r.store, MediaType::Show, 2, "Bravo", Some("tt0000002")).await;
+            let mut lines = Vec::new();
+            // The hashes run against the order, so that no tie is broken by them for the test.
+            for (n, copy) in (41..=49).rev().zip(&copies) {
+                let files: Vec<_> = (copy.episodes.clone())
+                    .map(|e| crate::torrents::FileRecord {
+                        quality: Some(QualitySummary {
+                            cached: true,
+                            resolution: copy.resolution,
+                            source_tier: 6_000,
+                            ..Default::default()
+                        }),
+                        ..episode_file(
+                            &format!("Bravo/Bravo.S{:02}E{e:02}.mkv", copy.season),
+                            1_000,
+                            2,
+                            &[(copy.season, e)],
+                        )
+                    })
+                    .collect();
+                let bravo = crate::languages::fixtures::in_english(show(2, "Bravo", "2011"));
+                r.store
+                    .put_torrent(hash(n), added_directly(vec![bravo], files.clone()))
+                    .await
+                    .unwrap();
+                let listed: Vec<_> = files.iter().map(|f| (f.path.as_str(), f.bytes)).collect();
+                let id = format!("id-{n}");
+                let info = crate::rd_client::TorrentInfo {
+                    filename: copy.name.into(),
+                    ..crate::vfs::test_support::torrent_of(&id, &hash(n), &listed)
+                };
+                r.store.put_infos(vec![(id.clone(), info)]).await.unwrap();
+                if copy.hidden {
+                    r.app.repair_manager.mark_broken(&id).await;
+                }
+                if let Some(sound) = copy.sound {
+                    let sound: Vec<&str> = [sound].into_iter().filter(|s| !s.is_empty()).collect();
+                    let subtitles: &[&str] = if sound.is_empty() { &[] } else { &["eng"] };
+                    for file in &files {
+                        let read = crate::languages::fixtures::mkv(&sound, subtitles).into();
+                        r.store
+                            .put_reading(hash(n), file.path.clone(), file.bytes, read, 1)
+                            .await
+                            .unwrap();
+                    }
+                }
+                let held = match files.len() {
+                    1 => "1 episode".to_string(),
+                    n => format!("{n} episodes"),
+                };
+                let quality = match copy.resolution {
+                    576 => "SD".to_string(),
+                    p => format!("{p}p"),
+                };
+                lines.push(format!(
+                    "{held}, season {} · {quality} BluRay · added directly",
+                    copy.season
+                ));
+            }
+            let (_, body) = r.page("/ui/title/s/2").await;
+            let listed = items(&body, "holds");
+            if listed != lines {
+                wrong.push(format!("{case}: {listed:#?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// Rule 32 of the re-match design: an admin reaches each copy's page from its line of "What the
     /// library holds", by an address that names no title; a member's lines link nowhere.
     #[tokio::test]

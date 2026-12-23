@@ -88,11 +88,27 @@ A film's first copy is the one the library plays: the one its slot names, or, wi
 It is told from the torrents the tree serves (`servable_torrents`), so a copy the instant repair hides, or whose corrections row does not decode, is never named as the one that plays (`a_card_names_no_copy_the_repair_hides`).
 A torrent that is only shown can be the largest one: no page lists it as a copy, and then none of the listed ones counts as played (`a_card_names_the_copy_the_library_plays`).
 So the page and the player agree while a slot waits, as in the day after a change of the points.
-After that come the copies that can serve a slot, those not turned away before those that are, a kept file first and the wrong sound last, a file nobody has read for its languages after the others where one of them passed, as `best_of` has it for a slot, then by `points::rank` of the file as judged and as served.
-A show's copy is ordered by its largest episode file, and counts as turned away only when each of its episodes is.
-`the_copies_stand_in_the_order_dmm_ranks_them` checks that the first line is the copy `plan_missing_episode_slots` gives the slot.
-The order does not ask `Candidate::may_serve`, so a dub by its name can still come first.
+After it a copy's place is a key of these parts, in this order, so the order is total (`CopyPlace`):
+
+- The copy can serve a slot (`servable_copies`). One the instant repair hides, one whose corrections row does not decode and one still being checked cannot, so they are listed last.
+- It was not turned away. A show's copy counts as turned away only when each of its episodes is.
+- It may take a slot (`Candidate::may_serve`), so a dub by its name comes after a copy that is none, one with the wrong sound included, as a slot has it. This is asked only of a copy that can serve.
+- What its languages count as: a kept file first and the wrong sound last.
+- It does not give way to copies that passed (`CopyOrder::gives_way`).
+- The `points::rank` of its file as judged and as served.
+
+A show's copy is placed by its largest episode file in all of these but two: whether it was turned away and whether it gives way are asked of each episode.
+A copy gives way when, for more than half of the episodes it could serve, its own file is still due to be read for its languages and another copy that may take the slot has one that passed, which is when `best_of` passes the first one over.
+So a season 1 copy that passed does not put an unread season 2 copy behind it, and one episode that passed does not put the unread pack of its season behind it.
+Those cases are in `a_shows_copies_stand_in_the_order_its_episodes_are_served`, and `the_copies_stand_in_the_order_dmm_ranks_them` checks that the first line is the copy `plan_missing_episode_slots` gives the slot.
 Only the torrents that hold a title another one holds too are read for it, and a read that fails leaves out what it would have said and no more: with the readings unreadable a copy turned away still comes last.
+`OneNameWeights` is what the tree weighs two files of an episode by where both would have one canonical name and no slot names either (`vfs.md`, rule 20 of the points design).
+`OneNameWeights::place` asks what a slot asks: whether the file's torrent was turned away for it, what its languages count as, then the `points::rank` of the file as judged and as served.
+`tasks::update_vfs` reads the weights once before each build that uses canonical names.
+Nothing is read from the store unless an episode is on two files and its slot names neither of them, and the readings are then read of the torrents of those files alone (`the_weights_of_one_name_are_read_only_where_two_files_share_an_episode`).
+A read that fails is logged at warn, and the files are weighed without what it would have said.
+A file with no quality on record is weighed by its names (`tasks::mirror_quality`), and a resolution or a source nothing else gives is taken from its folders' names.
+Unlike a slot, this asks neither whether a file is a dub by its name nor whether it is still due to be read.
 `served_quality` and `takes_slot_from` are `pub(crate)`: dedup and the upgrade engine use `served_quality`, and `observe`'s pack gate `takes_slot_from`, which asks the repoint's own question of the two files, so the repoint never moves back a slot `observe` wrote.
 So is `episode_slot_quality`, the quality an episode slot's file is ranked at (its own, else the copy's when the record does not place it on the show), which the repoint reads for the file a slot serves and `observe`'s pack gate for the slot's holder, so the two cannot read that side differently.
 So are `title_language_requests`, `title_audio_prefs` and `copy_tags_wrong_audio`, which dedup shares for its audio-language test.

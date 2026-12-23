@@ -1105,6 +1105,7 @@ An admin also gets a form that puts the title on the list of another user who do
 The list routes refuse a user who is not an admin and names someone else, whatever the page shows.
 
 "What the library holds" has one line per copy, in the order the card names its best copy by (`selection::CopyOrder`, `the_copies_stand_in_the_order_dmm_ranks_them`): one for each counting torrent that holds the title, read from the torrent records, with the quality of that torrent's own copy of the title (`TorrentRecord::quality_of`).
+A copy the instant repair hides keeps its line, after those of the copies that can play (`a_shows_copies_stand_in_the_order_its_episodes_are_served`).
 A placed set DMM is still checking gives a line on the page of each title it holds, ending "being fetched".
 A movie copy reads "Film · 4K Remux · fetched for a list", and a show copy "13 episodes, seasons 1 to 2 · 1080p BluRay · added directly".
 A show copy's episodes are the ones `tasks::group_owned` counts for its record: its `provides`, else its request's episode.
