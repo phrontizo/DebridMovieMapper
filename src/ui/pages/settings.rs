@@ -67,11 +67,12 @@ const BACK_TO_SETTINGS: &str = "Back to the settings.";
 /// Where an admin dismisses the line of a finished move to another debrid account.
 const MOVE_SEEN: &str = "/ui/settings/move-seen";
 
-/// Rule 10, beside the resolution limit.
-pub(crate) const RESOLUTION_SENTENCE: &str = "A change can bring a deletion forward. When you \
-     raise it, the upgrade engine can replace copies with ones of a higher resolution. When you \
-     lower it while copies above the highest resolution are replaced (under upgrades and \
-     clean-up), the copies above the new limit are replaced. A copy that is replaced is deleted.";
+/// Rule 10, beside the resolution limit, with rule 26 of the points design.
+pub(crate) const RESOLUTION_SENTENCE: &str = "It limits what DMM fetches. When you raise it, the \
+     upgrade engine can replace copies with ones of a higher resolution, and deletes the copies it \
+     replaces. When you lower it, the copies you have above the new limit are still compared by \
+     their points, so they stay until a release within the limit scores enough more. To have them \
+     replaced, set their resolution to Never under the points.";
 /// Rule 10, beside the audio language, with rules 14 and 29 of the unread-files design: a change
 /// reaches the copies the library has once a day has passed.
 pub(crate) const AUDIO_SENTENCE: &str = "A change also applies to the copies the library \
@@ -114,10 +115,6 @@ pub(crate) const DEDUP_SENTENCE: &str = "When the library holds a title more tha
      between them hold every episode. A copy added at the debrid service can be deleted too. \
      Off, the copies it would delete are only listed in the log, though a second copy of the very \
      same release is deleted either way.";
-/// Rule 9, beside the replacing of copies above the resolution limit.
-pub(crate) const DOWNGRADE_SENTENCE: &str = "When a copy in the library is above the highest \
-     resolution, the upgrade engine replaces it with one within the limit and deletes it. A copy \
-     with nothing to replace it is kept. Off, a copy above the limit stays as it is.";
 
 /// What a save that turns on a switch that deletes, without its tick, says beside the tick.
 pub(crate) const TICK_NEEDED: &str = "Tick the box to say you have read what this deletes.";
@@ -391,7 +388,7 @@ const LIBRARY: [Field; 3] = [
     },
 ];
 
-const UPGRADES: [Field; 5] = [
+const UPGRADES: [Field; 4] = [
     Field {
         name: "upgrade_interval_secs",
         label: "Upgrade interval, in seconds; 0 or off turns the upgrade engine off",
@@ -419,12 +416,6 @@ const UPGRADES: [Field; 5] = [
         label: "Remove duplicates",
         kind: Kind::Switch,
         hint: &[DEDUP_SENTENCE],
-    },
-    Field {
-        name: "allow_resolution_downgrade",
-        label: "Replace copies above the highest resolution",
-        kind: Kind::Switch,
-        hint: &[DOWNGRADE_SENTENCE],
     },
 ];
 
@@ -696,7 +687,6 @@ pub(crate) fn tick_name(switch: DeletingSwitch) -> &'static str {
     match switch {
         DeletingSwitch::UpgradeEngine => "upgrade_engine_read",
         DeletingSwitch::RemoveDuplicates => "dedup_remove_duplicates_read",
-        DeletingSwitch::ResolutionDowngrade => "allow_resolution_downgrade_read",
     }
 }
 
@@ -721,9 +711,6 @@ fn tick_label(switch: DeletingSwitch) -> &'static str {
     match switch {
         DeletingSwitch::UpgradeEngine => "I have read what the upgrade engine deletes.",
         DeletingSwitch::RemoveDuplicates => "I have read what removing duplicates deletes.",
-        DeletingSwitch::ResolutionDowngrade => {
-            "I have read what replacing copies above the highest resolution deletes."
-        }
     }
 }
 
@@ -755,7 +742,11 @@ pub(crate) fn drawn_field(group: Group) -> Option<&'static str> {
 /// which its form does not show and which follow the points. No value group holds a secret. `None`
 /// for a connection's group.
 pub(crate) fn fingerprint(group: Group, s: &Settings) -> Option<String> {
-    use std::hash::{Hash, Hasher};
+    group_text(group, s).map(|text| fingerprint_of(&text))
+}
+
+/// What [`fingerprint`] hashes: the group as the record holds it.
+fn group_text(group: Group, s: &Settings) -> Option<String> {
     let text = match group {
         Group::Quality => serde_json::to_string(&QualitySettings {
             prefer_hevc: false,
@@ -767,11 +758,29 @@ pub(crate) fn fingerprint(group: Group, s: &Settings) -> Option<String> {
         Group::Upgrades => serde_json::to_string(&s.upgrades),
         Group::Advanced => serde_json::to_string(&s.advanced),
         Group::Debrid | Group::Tmdb | Group::Jellyfin => return None,
-    }
-    .ok()?;
+    };
+    text.ok()
+}
+
+fn fingerprint_of(text: &str) -> String {
+    use std::hash::{Hash, Hasher};
     let mut hasher = std::hash::DefaultHasher::new();
     text.hash(&mut hasher);
-    Some(format!("{:016x}", hasher.finish()))
+    format!("{:016x}", hasher.finish())
+}
+
+/// Whether `drawn` is the fingerprint a build before 23 December 2026 gave the upgrades group of
+/// `s`, whose last field was then the switch for copies above the highest resolution. A page left
+/// open over the update carries one.
+fn drawn_with_the_old_switch(drawn: &str, s: &Settings) -> bool {
+    let text = group_text(Group::Upgrades, s).unwrap_or_default();
+    let fields = text.strip_suffix('}').unwrap_or_default();
+    [false, true].into_iter().any(|switch| {
+        drawn
+            == fingerprint_of(&format!(
+                r#"{fields},"allow_resolution_downgrade":{switch}}}"#
+            ))
+    })
 }
 
 /// Whether a form of value group `group` that carried the fingerprint `drawn` was drawn from
@@ -781,7 +790,8 @@ pub(crate) fn fingerprint(group: Group, s: &Settings) -> Option<String> {
 /// [`carries_no_fingerprint`] first, to say which it was. A connection's group has no
 /// fingerprint, and its forms keep their own check.
 pub(crate) fn drawn_stale(group: Group, drawn: Option<&str>, s: &Settings) -> bool {
-    drawn != fingerprint(group, s).as_deref()
+    let as_before = |drawn| group == Group::Upgrades && drawn_with_the_old_switch(drawn, s);
+    drawn != fingerprint(group, s).as_deref() && !drawn.is_some_and(as_before)
 }
 
 /// Whether a value group's form carried no fingerprint, or an empty one: a form sent with none
@@ -850,13 +860,8 @@ pub(crate) fn stored_values(s: &Settings) -> HashMap<&'static str, String> {
         values.insert("upgrade_budget_per_tick", budget.to_string());
     }
     values.extend(points::form_values(&s.points.clone().unwrap_or_default()));
-    for (name, on) in [
-        ("dedup_remove_duplicates", u.dedup_remove_duplicates),
-        ("allow_resolution_downgrade", u.allow_resolution_downgrade),
-    ] {
-        if on {
-            values.insert(name, "on".to_string());
-        }
+    if u.dedup_remove_duplicates {
+        values.insert("dedup_remove_duplicates", "on".to_string());
     }
     for group in VALUE_GROUPS {
         if let (Some(name), Some(drawn)) = (drawn_field(group), fingerprint(group, s)) {
@@ -1566,7 +1571,6 @@ mod tests {
         stored.upgrades.upgrade_budget_per_tick = Some(77);
         stored.upgrades.upgrade_idle_secs = 45;
         stored.upgrades.dedup_remove_duplicates = false;
-        stored.upgrades.allow_resolution_downgrade = true;
         stored.advanced.scan_interval_secs = 123;
         stored.advanced.watchlist_sync_interval_secs = 601;
         stored.advanced.episode_check_interval_secs = 3601;
@@ -1750,17 +1754,14 @@ mod tests {
         &body[start..end]
     }
 
-    /// A whole upgrades form: the interval, the budget and idle time at their defaults, the two
-    /// boxes, and the ticks named.
-    fn upgrades_form(interval: &str, dedup: bool, downgrade: bool, ticks: &[&str]) -> String {
+    /// A whole upgrades form: the interval, the budget and idle time at their defaults, the box, and
+    /// the ticks named.
+    fn upgrades_form(interval: &str, dedup: bool, ticks: &[&str]) -> String {
         let mut form = format!(
             "upgrade_interval_secs={interval}&upgrade_budget_per_tick=&upgrade_idle_secs=300"
         );
         if dedup {
             form.push_str("&dedup_remove_duplicates=on");
-        }
-        if downgrade {
-            form.push_str("&allow_resolution_downgrade=on");
         }
         for tick in ticks {
             form.push_str(&format!("&{tick}=on"));
@@ -1898,14 +1899,9 @@ mod tests {
             );
             assert!(!tag.contains("aria-invalid"), "{name}: {tag}");
         }
-        for (name, on) in [
-            ("dedup_remove_duplicates", false),
-            ("allow_resolution_downgrade", true),
-        ] {
-            let tag = control(&body, name);
-            assert!(tag.contains(r#"type="checkbox""#), "{name}: {tag}");
-            assert_eq!(tag.contains("checked"), on, "{name}: {tag}");
-        }
+        let tag = control(&body, "dedup_remove_duplicates");
+        assert!(tag.contains(r#"type="checkbox""#), "{tag}");
+        assert!(!tag.contains("checked"), "{tag}");
         // Each field says its default beside its label.
         assert!(block(&body, "removal_delay_secs").contains("default 604800"));
         assert!(block(&body, "scan_interval_secs").contains("default 60"));
@@ -2120,7 +2116,6 @@ mod tests {
         assert_eq!(stored.upgrades.upgrade_budget_per_tick, Some(40));
         assert_eq!(stored.upgrades.upgrade_idle_secs, 600);
         assert!(stored.upgrades.dedup_remove_duplicates);
-        assert!(!stored.upgrades.allow_resolution_downgrade);
         let config = f.app.config.get();
         assert_eq!(config.upgrade.interval_secs, 3600);
         assert_eq!(config.upgrade.budget_per_tick, Some(40));
@@ -2338,22 +2333,16 @@ mod tests {
         let mut off = record();
         off.upgrades.upgrade_interval_secs = 0;
         off.upgrades.dedup_remove_duplicates = false;
-        off.upgrades.allow_resolution_downgrade = false;
         for (switch, form, ticked) in [
             (
                 DeletingSwitch::UpgradeEngine,
-                upgrades_form("86400", false, false, &[]),
-                upgrades_form("86400", false, false, &["upgrade_engine_read"]),
+                upgrades_form("86400", false, &[]),
+                upgrades_form("86400", false, &["upgrade_engine_read"]),
             ),
             (
                 DeletingSwitch::RemoveDuplicates,
-                upgrades_form("0", true, false, &[]),
-                upgrades_form("0", true, false, &["dedup_remove_duplicates_read"]),
-            ),
-            (
-                DeletingSwitch::ResolutionDowngrade,
-                upgrades_form("0", false, true, &[]),
-                upgrades_form("0", false, true, &["allow_resolution_downgrade_read"]),
+                upgrades_form("0", true, &[]),
+                upgrades_form("0", true, &["dedup_remove_duplicates_read"]),
             ),
         ] {
             let f = fixture_with(&off).await;
@@ -2397,7 +2386,6 @@ mod tests {
             let running = match switch {
                 DeletingSwitch::UpgradeEngine => config.upgrade.enabled(),
                 DeletingSwitch::RemoveDuplicates => config.dedup_remove_duplicates,
-                DeletingSwitch::ResolutionDowngrade => config.allow_resolution_downgrade,
             };
             assert!(running, "{switch:?} is on in the running configuration");
             let (_, body) = f.get("/ui/settings").await;
@@ -2411,21 +2399,14 @@ mod tests {
         let mut on = record();
         on.upgrades.upgrade_interval_secs = 86_400;
         on.upgrades.dedup_remove_duplicates = true;
-        on.upgrades.allow_resolution_downgrade = true;
         let f = fixture_with(&on).await;
         let resp = f
-            .post_as_drawn(
-                "/ui/settings/upgrades",
-                &upgrades_form("3600", true, true, &[]),
-            )
+            .post_as_drawn("/ui/settings/upgrades", &upgrades_form("3600", true, &[]))
             .await;
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
         assert_eq!(f.stored().await.upgrades.upgrade_interval_secs, 3600);
         let resp = f
-            .post_as_drawn(
-                "/ui/settings/upgrades",
-                &upgrades_form("off", false, false, &[]),
-            )
+            .post_as_drawn("/ui/settings/upgrades", &upgrades_form("off", false, &[]))
             .await;
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
         let stored = f.stored().await.upgrades;
@@ -2433,6 +2414,50 @@ mod tests {
             assert!(!switch.is_on(&stored), "{switch:?}");
         }
         assert!(!f.app.config.get().upgrade.enabled());
+    }
+
+    /// Rule 26 of the points design: a page the build before drew still shows the switch for copies
+    /// above the highest resolution, sends it when it is ticked, and marks the group with a
+    /// fingerprint that counts it. The form saves, without the switch. One drawn from other values
+    /// is refused as before.
+    #[tokio::test]
+    async fn a_form_drawn_while_there_was_a_switch_for_copies_above_the_limit_saves() {
+        use std::hash::{Hash, Hasher};
+        // The group as that build stored it, with every other value at its default.
+        let drawn = |interval: u64, switch: bool| {
+            let stored = format!(
+                r#"{{"upgrade_interval_secs":{interval},"upgrade_budget_per_tick":null,"upgrade_idle_secs":300,"dedup_remove_duplicates":true,"allow_resolution_downgrade":{switch}}}"#
+            );
+            let mut hasher = std::hash::DefaultHasher::new();
+            stored.hash(&mut hasher);
+            format!("{:016x}", hasher.finish())
+        };
+        for (interval, was_on, saves) in [
+            (86_400, false, true),
+            (86_400, true, true),
+            (3_600, false, false),
+        ] {
+            let f = fixture().await;
+            let form = format!(
+                "{}&allow_resolution_downgrade=on&allow_resolution_downgrade_read=on&upgrades_drawn={}",
+                upgrades_form("7200", true, &[]),
+                drawn(interval, was_on)
+            );
+            let resp = f.post("/ui/settings/upgrades", &form).await;
+            let case = format!("{interval} {was_on}");
+            let stored = f.stored().await.upgrades;
+            if saves {
+                assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{case}");
+                assert_eq!(stored.upgrade_interval_secs, 7_200, "{case}");
+                let row = f.store.raw_ui_setting_row(SETTINGS_KEY);
+                assert!(!format!("{row:?}").contains("downgrade"), "{case}");
+            } else {
+                assert_eq!(resp.status(), StatusCode::CONFLICT, "{case}");
+                assert_eq!(stored.upgrade_interval_secs, 86_400, "{case}");
+            }
+        }
+        let (_, page) = fixture().await.get("/ui/settings").await;
+        assert!(!page.contains("allow_resolution_downgrade"));
     }
 
     /// The sentences of rules 9, 10 and 11 are on the page, each beside its field.
@@ -2449,7 +2474,6 @@ mod tests {
             ("episode_file_names", EPISODE_NAMES_SENTENCE),
             ("upgrade_interval_secs", UPGRADE_ENGINE_SENTENCE),
             ("dedup_remove_duplicates", DEDUP_SENTENCE),
-            ("allow_resolution_downgrade", DOWNGRADE_SENTENCE),
         ] {
             let field_block = block(&body, field);
             assert!(field_block.contains(sentence), "{field}: {field_block}");
@@ -2710,12 +2734,11 @@ mod tests {
     /// the switch on in between.
     #[test]
     fn a_tick_is_drawn_for_each_switch_off_and_each_switch_a_refusal_names() {
-        use DeletingSwitch::{RemoveDuplicates, ResolutionDowngrade, UpgradeEngine};
+        use DeletingSwitch::{RemoveDuplicates, UpgradeEngine};
         let on = record().upgrades;
         let mut on = on;
         on.upgrade_interval_secs = 86_400;
         on.dedup_remove_duplicates = true;
-        on.allow_resolution_downgrade = true;
         assert!(ticks_to_draw(&on, &[]).is_empty());
         let named = [FieldError {
             field: tick_name(RemoveDuplicates),
@@ -2724,14 +2747,10 @@ mod tests {
         assert_eq!(ticks_to_draw(&on, &named), vec![RemoveDuplicates]);
         let mut off = on.clone();
         off.upgrade_interval_secs = 0;
-        off.allow_resolution_downgrade = false;
-        assert_eq!(
-            ticks_to_draw(&off, &[]),
-            vec![UpgradeEngine, ResolutionDowngrade]
-        );
+        assert_eq!(ticks_to_draw(&off, &[]), vec![UpgradeEngine]);
         assert_eq!(
             ticks_to_draw(&off, &named),
-            vec![UpgradeEngine, RemoveDuplicates, ResolutionDowngrade]
+            vec![UpgradeEngine, RemoveDuplicates]
         );
         let out = group_fields(
             Group::Upgrades,
@@ -2806,7 +2825,6 @@ mod tests {
                     "upgrade_budget_per_tick",
                     "upgrade_idle_secs",
                     "dedup_remove_duplicates",
-                    "allow_resolution_downgrade",
                 ][..],
             ),
             (

@@ -3360,35 +3360,26 @@ mod tests {
         }
 
         #[test]
-        fn over_ceiling_current_and_untagged_candidate_is_not_downgrade() {
-            // A corrective downgrade DELETES the known over-ceiling copy, so it must only ever replace
-            // it with a PROVABLY within-ceiling release. An untagged candidate (`resolution == 0`) is
-            // NOT filtered by `score()` (it lets unknown resolutions through), so it might actually
-            // still be over the ceiling — and would then be pruned-in and recorded as a within-ceiling
-            // `resolution: 0` lie. It must read as `None`, so the sole over-ceiling copy is kept rather
-            // than swapped for an unverifiable one.
+        fn an_untagged_candidate_replaces_no_known_copy_above_the_ceiling() {
+            // With 1080p worth more than 2160p, a 1080p release replaces a known 2160p copy. One
+            // whose resolution nothing tags may be above the ceiling itself, and counts as the lowest
+            // (rule 7 of the points design), so it does not.
+            let mut p = prefs(MaxResolution::P1080);
+            p.points.p2160.points = 900;
             let cur = cached(2160, 8_000);
-            let mut untagged = cached(1080, 6_000);
-            untagged.resolution = 0; // scraper failed to tag the resolution
-            assert_eq!(
-                improvement(&cur, &untagged, &prefs(MaxResolution::P1080)),
-                Improvement::None,
-                "an untagged-resolution candidate must not trigger a corrective downgrade"
-            );
-            // A tagged within-ceiling candidate still downgrades (guard is scoped to untagged only).
+            let untagged = cached(0, 6_000);
+            assert_eq!(improvement(&cur, &untagged, &p), Improvement::None);
             let tagged = cached(1080, 6_000);
-            assert_eq!(
-                improvement(&cur, &tagged, &prefs(MaxResolution::P1080)),
-                Improvement::Downgrade
-            );
+            assert_eq!(improvement(&cur, &tagged, &p), Improvement::Upgrade);
+            // With the starting points neither does (rule 26).
+            let p = prefs(MaxResolution::P1080);
+            assert_eq!(improvement(&cur, &tagged, &p), Improvement::None);
         }
 
         #[test]
         fn within_ceiling_current_is_not_downgraded_for_higher_tier_lower_res() {
             // Regression: with the starting points a WITHIN-ceiling current copy must never be traded
-            // DOWN in resolution for a lower-res candidate of a better source and codec. It must be
-            // `None`, not `Downgrade`: under ALLOW_RESOLUTION_DOWNGRADE that would prune the 1080p
-            // copy, though the flag only corrects copies sitting ABOVE the ceiling.
+            // DOWN in resolution for a lower-res candidate of a better source and codec.
             let cur = cached(1080, 3_000); // WEB, exactly at the ceiling -> within
             let cand = QualitySummary {
                 codec: Some(crate::points::Codec::Hevc),
@@ -3469,8 +3460,8 @@ mod tests {
 
         #[test]
         fn unverified_current_never_trades_resolution() {
-            // With the starting points a within-ceiling unverified copy is never traded DOWN in
-            // resolution, even for a candidate of the best source.
+            // With the starting points an unverified copy, within the ceiling or above it, is never
+            // traded DOWN in resolution, even for a candidate of the best source.
             let mut cur = cached(1080, 3_000);
             cur.unverified = true;
             let cand = cached(720, 8_000);
@@ -3479,12 +3470,11 @@ mod tests {
                 Improvement::None,
                 "a lower-resolution candidate must not replace a within-ceiling unverified copy"
             );
-            // Over-ceiling corrective-downgrade semantics are unchanged by the flag.
             let mut over = cached(2160, 8_000);
             over.unverified = true;
             assert_eq!(
                 improvement(&over, &cached(1080, 6_000), &prefs(MaxResolution::P1080)),
-                Improvement::Downgrade
+                Improvement::None
             );
         }
 
@@ -3541,31 +3531,40 @@ mod tests {
         }
 
         #[test]
-        fn a_copy_above_the_ceiling_sets_no_bar_beside_any_within_it() {
-            let over = cached(2160, 8_000); // 4K REMUX, ceiling 1080
+        fn a_copy_above_the_ceiling_sets_the_bar_by_its_points() {
+            let over = cached(2160, 3_000); // 4K WEB, ceiling 1080
             let p = prefs(MaxResolution::P1080);
-            // Worst-case comparators that are WITHIN the 1080 ceiling and cached:
+            let mut never = p.clone();
+            never.points.p2160.never = true;
+            let mut lower_first = p.clone();
+            lower_first.points.p2160.points = 400;
+            // Comparators that are WITHIN the 1080 ceiling and cached:
             for within in [cached(1080, 8_000), cached(1080, 3_000), cached(480, 1_000)] {
-                assert_eq!(bar_of(&[over.clone(), within.clone()], &p), 1, "{within:?}");
-                assert_eq!(bar_of(&[within, over.clone()], &p), 0);
+                let copies = [over.clone(), within.clone()];
+                assert_eq!(bar_of(&copies, &p), 0, "{within:?}");
+                assert_eq!(bar_of(&copies, &never), 1, "{within:?}");
+                assert_eq!(bar_of(&copies, &lower_first), 1, "{within:?}");
             }
         }
 
         #[test]
-        fn of_two_above_the_ceiling_the_worst_offender_sets_the_bar() {
+        fn of_two_above_the_ceiling_the_one_with_more_points_sets_the_bar() {
             let p = prefs(MaxResolution::P720);
-            // Whatever else they are: here the best of sources is over by most, and there none is.
+            // The best of sources is on the higher resolution, and there on the lower one.
             for (more, less) in [(8_000, 0), (0, 8_000)] {
                 let copies = [cached(1080, less), cached(2160, more)];
                 assert_eq!(bar_of(&copies, &p), 1);
             }
+            let mut lower_first = p.clone();
+            lower_first.points.p1080.points = 3_000;
+            let copies = [cached(1080, 3_000), cached(2160, 8_000)];
+            assert_eq!(bar_of(&copies, &lower_first), 0);
         }
     }
 
     /// Unknown quality is LOW quality: a `None` summary, or one whose resolution or source tier is 0
-    /// (that axis untagged), ranks below every known quality — EXCEPT a copy whose recorded resolution
-    /// is above `MAX_RESOLUTION`, which is never unknown-lowest (it stays under the corrective-downgrade
-    /// rules and `ALLOW_RESOLUTION_DOWNGRADE`).
+    /// (that axis untagged), ranks below every known quality of its resolution, above `MAX_RESOLUTION`
+    /// as within it.
     #[cfg(test)]
     mod unknown_quality_tests {
         use super::{parse, QualitySummary, RawCandidate};
@@ -3595,25 +3594,13 @@ mod tests {
         }
 
         #[test]
-        fn unknown_is_none_or_an_untagged_axis_but_never_an_over_ceiling_resolution() {
-            assert!(is_unknown_quality(&QualitySummary::unknown(), 1080));
-            assert!(
-                is_unknown_quality(&q(0, 3_000), 1080),
-                "resolution untagged"
-            );
-            assert!(
-                is_unknown_quality(&q(1080, 0), 1080),
-                "source tier untagged"
-            );
-            assert!(!is_unknown_quality(&q(720, 3_000), 1080), "both axes known");
-            assert!(
-                !is_unknown_quality(&q(2160, 0), 1080),
-                "a resolution above the ceiling is never unknown-lowest, whatever its tier"
-            );
-            assert!(
-                is_unknown_quality(&q(2160, 0), 2160),
-                "at a 2160 ceiling the same copy is within the ceiling, so its untagged tier is unknown"
-            );
+        fn unknown_is_none_or_an_untagged_axis_whatever_the_resolution() {
+            assert!(is_unknown_quality(&QualitySummary::unknown()));
+            assert!(is_unknown_quality(&q(0, 3_000)), "resolution untagged");
+            assert!(is_unknown_quality(&q(1080, 0)), "source tier untagged");
+            assert!(!is_unknown_quality(&q(720, 3_000)), "both axes known");
+            assert!(is_unknown_quality(&q(2160, 0)), "at 2160p too");
+            assert!(!is_unknown_quality(&q(2160, 3_000)));
         }
 
         /// With the starting points the rank goes as it went before them: by the resolution, then
@@ -3646,11 +3633,11 @@ mod tests {
             );
             assert!(
                 quality_rank(Some(&q(2160, 3_000))) > quality_rank(Some(&q(1080, 8_000))),
-                "resolution dominates tier, and an over-ceiling copy is never ranked down"
+                "resolution dominates tier, and a copy above the ceiling is not ranked down for it"
             );
             assert!(
                 quality_rank(Some(&q(2160, 0))) > quality_rank(Some(&q(1080, 8_000))),
-                "an over-ceiling copy with an untagged tier is not unknown-lowest"
+                "a copy above the ceiling keeps its resolution as a floor with an untagged tier"
             );
             let not_ready = QualitySummary {
                 cached: false,
@@ -3746,13 +3733,19 @@ mod tests {
         }
 
         #[test]
-        fn an_over_ceiling_untagged_tier_copy_stays_under_the_corrective_downgrade_rules() {
-            let p = prefs(MaxResolution::P1080);
+        fn an_untagged_copy_above_the_ceiling_keeps_its_resolution_as_a_floor() {
+            let mut p = prefs(MaxResolution::P1080);
             let over = q(2160, 0);
             assert_eq!(
                 improvement(&over, &q(1080, 6_000), &p),
-                Improvement::Downgrade,
-                "an over-ceiling copy is replaced only as a gated corrective downgrade, never as unknown"
+                Improvement::None,
+                "a 1080p release never has the points of 2160p"
+            );
+            // It is an unknown copy, so as many points are enough where the admin gave them.
+            p.points.p2160.points = 1_080;
+            assert_eq!(
+                improvement(&over, &q(1080, 1_000), &p),
+                Improvement::Upgrade
             );
         }
 
@@ -3791,16 +3784,16 @@ mod tests {
             let over = QualitySummary::of(&r("Show.S04E05.2160p.WEB.h265-GRP.mkv"));
             assert_eq!((over.resolution, over.source_tier), (2160, 3_000));
             assert!(over.cached);
-            assert!(!is_unknown_quality(&over, 1080));
+            assert!(!is_unknown_quality(&over));
             let untagged = QualitySummary::of(&r("The Matrix (1999).mkv"));
             assert_eq!((untagged.resolution, untagged.source_tier), (0, 0));
-            assert!(is_unknown_quality(&untagged, 1080));
+            assert!(is_unknown_quality(&untagged));
             let cam = QualitySummary::of(&r("Movie.2024.1080p.CAM.x264.mkv"));
             assert_eq!(
                 cam.source_tier, 0,
                 "a cam copy is unknown-lowest, never acquired over"
             );
-            assert!(is_unknown_quality(&cam, 1080));
+            assert!(is_unknown_quality(&cam));
         }
     }
 

@@ -553,9 +553,9 @@ pub fn parse_allowed_hosts(raw: Option<String>) -> Vec<String> {
     out
 }
 
-/// Settings the service no longer reads (the Trakt integration and finish-removal). Each is ignored;
-/// start-up warns when one is still set.
-pub const RETIRED_SETTINGS: [&str; 7] = [
+/// Settings the service no longer reads (the Trakt integration, finish-removal and the switch for
+/// copies above the highest resolution). Each is ignored; start-up warns when one is still set.
+pub const RETIRED_SETTINGS: [&str; 8] = [
     "TRAKT_CLIENT_ID",
     "TRAKT_CLIENT_SECRET",
     "TRAKT_SYNC_INTERVAL_SECS",
@@ -563,6 +563,7 @@ pub const RETIRED_SETTINGS: [&str; 7] = [
     "TRAKT_CATCHUP_LOOKBACK",
     "TRAKT_ENROL_ALLOWED_HOSTS",
     "REMOVE_FINISHED_SHOWS",
+    "ALLOW_RESOLUTION_DOWNGRADE",
 ];
 
 /// The retired settings that are set to something other than blank, in the order of
@@ -911,11 +912,6 @@ pub struct Config {
     /// (`DEDUP_REMOVE_DUPLICATES`); [`Config::from_parts`] builds it `false`, so a test turns
     /// removal on itself.
     pub dedup_remove_duplicates: bool,
-    /// When `true`, the upgrade engine may perform a CORRECTIVE DOWNGRADE — replacing an owned copy
-    /// that is now above `MAX_RESOLUTION` with a ceiling-conforming cached release (deleting the
-    /// higher-res copy). Default `false` only *logs* the planned downgrades (a preview). Pure quality
-    /// upgrades are unaffected by this flag. Mirrors `DEDUP_REMOVE_DUPLICATES`.
-    pub allow_resolution_downgrade: bool,
     /// Size (bytes) of the FIRST read-ahead fetch when a media file is opened — front-loads the
     /// container header + early index so a player's open/ffprobe burst needs fewer cold CDN
     /// round-trips before playback. Subsequent reads use the normal `BUFFER_SIZE` (2 MB) window.
@@ -1224,10 +1220,6 @@ impl std::fmt::Debug for Config {
             .field("watchlist", &self.watchlist)
             .field("upgrade", &self.upgrade)
             .field("dedup_remove_duplicates", &self.dedup_remove_duplicates)
-            .field(
-                "allow_resolution_downgrade",
-                &self.allow_resolution_downgrade,
-            )
             .field("cdn_first_read_bytes", &self.cdn_first_read_bytes)
             .field("episode_file_names", &self.episode_file_names)
             .field("jellyfin", &self.jellyfin)
@@ -1269,7 +1261,6 @@ impl Config {
             watchlist: WatchlistConfig::from_parts(None, None, None, None, None, None),
             upgrade: UpgradeConfig::default(),
             dedup_remove_duplicates: false,
-            allow_resolution_downgrade: false,
             cdn_first_read_bytes: parse_cdn_first_read_bytes(None),
             episode_file_names: crate::vfs::EpisodeNames::default(),
             jellyfin: None,
@@ -2097,7 +2088,7 @@ mod tests {
 
     #[test]
     fn parse_bool_accepts_all_synonyms_and_falls_back() {
-        // The single crate-wide bool parser backs DEDUP_REMOVE_DUPLICATES and ALLOW_RESOLUTION_DOWNGRADE,
+        // The single crate-wide bool parser backs DEDUP_REMOVE_DUPLICATES, PREFER_HEVC and PREFER_HDR,
         // documented to accept true/1/yes/on (and false/0/no/off), case-insensitively.
         for t in ["true", "1", "yes", "on", "ON", "Yes"] {
             assert!(
@@ -2134,17 +2125,17 @@ mod tests {
 
     #[test]
     fn parse_bool_warns_on_an_unrecognised_value_but_not_on_blank_or_absent() {
-        // A typo like `ALLOW_RESOLUTION_DOWNGRADE=ture` must be visible (as every numeric knob's is),
-        // not silently read as the default while the operator believes the flag is on.
+        // A typo like `PREFER_HDR=ture` must be visible (as every numeric knob's is), not silently
+        // read as the default while the operator believes the flag is on.
         let logs = captured_warnings(|| {
             assert!(!AcquisitionConfig::parse_bool(
                 Some("ture".into()),
-                "ALLOW_RESOLUTION_DOWNGRADE",
+                "PREFER_HDR",
                 false
             ));
         });
         assert!(
-            logs.contains("Invalid ALLOW_RESOLUTION_DOWNGRADE value 'ture', falling back to false"),
+            logs.contains("Invalid PREFER_HDR value 'ture', falling back to false"),
             "an unrecognised value must warn, naming the variable: {logs:?}"
         );
         // Absent or blank (compose passes `${VAR:-}` empties) stays silent, as does a valid value.
@@ -2172,14 +2163,17 @@ mod tests {
     #[test]
     fn retired_settings_are_reported_in_declared_order() {
         let env = |name: &str| match name {
+            "ALLOW_RESOLUTION_DOWNGRADE" => Some("true".to_string()),
             "REMOVE_FINISHED_SHOWS" => Some("true".to_string()),
             "TRAKT_CATCHUP_LOOKBACK" => Some("6mo".to_string()),
             _ => None,
         };
-        assert_eq!(
-            retired_settings_in_use(env),
-            vec!["TRAKT_CATCHUP_LOOKBACK", "REMOVE_FINISHED_SHOWS"]
-        );
+        let in_use = [
+            "TRAKT_CATCHUP_LOOKBACK",
+            "REMOVE_FINISHED_SHOWS",
+            "ALLOW_RESOLUTION_DOWNGRADE",
+        ];
+        assert_eq!(retired_settings_in_use(env), in_use);
     }
 
     /// The start-up warning names the retired settings still set, and when `REMOVE_FINISHED_SHOWS`

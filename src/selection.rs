@@ -28,34 +28,6 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
-/// The upgrade engine's resolution rules, which the planner must not undo: with
-/// `allow_resolution_downgrade` the engine moves slots off copies above `max_resolution` (the
-/// ceiling), so the planner never moves a slot onto one. Without it the ceiling plays no part.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RepointRules {
-    /// `MAX_RESOLUTION` as a height (720/1080/2160).
-    pub max_resolution: u16,
-    /// `ALLOW_RESOLUTION_DOWNGRADE`.
-    pub allow_resolution_downgrade: bool,
-}
-
-impl RepointRules {
-    /// The rules of `config`.
-    pub(crate) fn of(config: &crate::config::Config) -> RepointRules {
-        RepointRules {
-            max_resolution: config.acquisition.prefs.max_resolution.height(),
-            allow_resolution_downgrade: config.allow_resolution_downgrade,
-        }
-    }
-
-    /// Whether a copy of quality `quality` is one the upgrade pass replaces for its resolution: it is
-    /// above `max_resolution` while downgrades are on.
-    pub(crate) fn replaces(&self, quality: Option<&QualitySummary>) -> bool {
-        self.allow_resolution_downgrade
-            && quality.is_some_and(|quality| points::is_above(quality, self.max_resolution))
-    }
-}
-
 /// What comes before quality wherever copies are compared. What an admin decided (rules 18, 25 and
 /// 29 of the releases design): the releases turned away, the live pick marks by slot (a mark is
 /// live while its slot names its hash, `Store::try_live_slot_picks`), and the lowercased hashes of
@@ -264,10 +236,9 @@ pub struct SlotRepoint {
 /// hash. A slot whose served copy is absent, unsettled, unowned or unread is left alone (the VFS
 /// already falls back for a stale slot), and this planner creates no slot
 /// ([`plan_missing_episode_slots`] does).
-/// Two exceptions keep the planner from undoing the upgrade engine (`rules`): a slot serving a
-/// checked copy moves onto an unchecked one only when its resolution has more points
-/// ([`points::takes_slot`]), and with `ALLOW_RESOLUTION_DOWNGRADE` no slot moves onto a copy above
-/// `MAX_RESOLUTION`. And a copy
+/// One exception keeps the planner from undoing the upgrade engine: a slot serving a checked copy
+/// moves onto an unchecked one only when its resolution has more points ([`points::takes_slot`]).
+/// `MAX_RESOLUTION` plays no part (rule 26 of the points design). And a copy
 /// tagged only with other audio languages never takes a slot:
 /// `release::wrong_audio_language` on the copy's torrent name, file name and the directories above
 /// the file (a pack may tag a season's language on its folder only), under `prefs` with
@@ -281,8 +252,8 @@ pub struct SlotRepoint {
 /// What an admin decided (`decided`) comes before rank. A slot whose live mark names the copy it
 /// serves stays (rule 18 of the releases design). A copy turned away for a slot ranks below every
 /// other copy of it (rule 25): it is never a candidate, and a slot it serves moves to the best
-/// other copy, a worse one too, with only the ceiling and audio-language filters applied, so a
-/// slot only turned-away copies can serve stays. A mark on a copy turned away for its slot holds
+/// other copy, a worse one too, with only the audio-language filter applied, so a slot only
+/// turned-away copies can serve stays. A mark on a copy turned away for its slot holds
 /// nothing. An open pick's copy is the pick job's to swap in: it is no candidate, and a slot it
 /// serves stays.
 /// The languages of the two files come next ([`crate::languages::takes_slot`], rules 16, 17 and 34
@@ -298,7 +269,6 @@ pub(crate) fn plan_selection_repoints(
     records: &[(String, TorrentRecord)],
     selection: &[(String, SelectionEntry)],
     present: &[&TorrentInfo],
-    rules: RepointRules,
     prefs: &crate::config::QualityPrefs,
     decided: Decided<'_>,
 ) -> Vec<SlotRepoint> {
@@ -404,7 +374,7 @@ pub(crate) fn plan_selection_repoints(
                     })
                     .then_some(candidate)
             })
-            .filter(|c| c.may_serve(rules, &audio))
+            .filter(|c| c.may_serve(&audio))
             .collect();
         if let Some(best) = best_of(candidates) {
             out.push(SlotRepoint {
@@ -447,18 +417,12 @@ impl<'c, 'a> Candidate<'c, 'a> {
         }
     }
 
-    /// Whether the copy may take a slot at all: with `ALLOW_RESOLUTION_DOWNGRADE` on in `rules` it
-    /// is not above `MAX_RESOLUTION`, since the upgrade engine moves slots off such copies, and its
-    /// name does not say it is in other languages than `audio`. The name is not asked of a file
-    /// whose tracks state a wanted language, nor of one known to have the wrong sound, which only
-    /// serves a slot nothing better can. A kept file may take any slot.
-    fn may_serve(&self, rules: RepointRules, audio: &crate::config::QualityPrefs) -> bool {
-        let above_the_cap = rules.replaces(self.quality.as_ref());
-        match self.standing {
-            Standing::Kept => true,
-            Standing::WrongSound => !above_the_cap,
-            _ => !above_the_cap && !self.is_a_dub(audio),
-        }
+    /// Whether the copy may take a slot at all: its name does not say it is in other languages than
+    /// `audio`. The name is not asked of a file whose tracks state a wanted language, nor of one
+    /// known to have the wrong sound, which only serves a slot nothing better can. A kept file may
+    /// take any slot.
+    fn may_serve(&self, audio: &crate::config::QualityPrefs) -> bool {
+        matches!(self.standing, Standing::Kept | Standing::WrongSound) || !self.is_a_dub(audio)
     }
 
     /// Whether the file is a dub by its name ([`copy_tags_wrong_audio`]), which its tracks do not
@@ -802,11 +766,11 @@ type Supplier<'s, 'a> = (&'s ServableCopy<'a>, &'a FileRecord);
 /// best, ranked and filtered as [`plan_selection_repoints`] ranks candidates: the rank of the
 /// [`served_quality`] of the file it would serve, then the smallest hash. A file not read for its
 /// picture yet is ranked by its names, since the episode has to be served by one of them;
-/// never a copy tagged only with other audio languages ([`copy_tags_wrong_audio`]), nor, with
-/// `ALLOW_RESOLUTION_DOWNGRADE` on, one above `MAX_RESOLUTION`. When only one supplier qualifies it
-/// still gets the slot, which hides the other copy's file. A slot that exists, even one serving an
-/// absent copy (the VFS falls back for it), is not this planner's business, and nor are movies: the
-/// VFS shows one copy of a film without a slot ([`plan_missing_film_slots`] gives some of them one).
+/// never a copy tagged only with other audio languages ([`copy_tags_wrong_audio`]). When only one
+/// supplier qualifies it still gets the slot, which hides the other copy's file. A slot that
+/// exists, even one serving an absent copy (the VFS falls back for it), is not this planner's
+/// business, and nor are movies: the VFS shows one copy of a film without a slot
+/// ([`plan_missing_film_slots`] gives some of them one).
 /// A kept file goes before every other copy, and one with the wrong sound gets the slot only when no
 /// other copy qualifies (rules 17 and 34 of the unread-files design).
 /// When a file of the episode has the wrong sound and no file that carries it first may serve
@@ -822,7 +786,6 @@ pub(crate) fn plan_missing_episode_slots(
     records: &[(String, TorrentRecord)],
     selection: &[(String, SelectionEntry)],
     present: &[&TorrentInfo],
-    rules: RepointRules,
     prefs: &crate::config::QualityPrefs,
     decided: Decided<'_>,
 ) -> Vec<SlotCreation> {
@@ -900,13 +863,13 @@ pub(crate) fn plan_missing_episode_slots(
             let several = firsts.is_some_and(|found| found.len() > 1);
             // The episode is served with the wrong sound when no file of it serves without, and a
             // file that carries it after another then takes it.
-            let (best, by_a_later_one) = match best_supplier(firsts, &slot, leaves, rules, &audio) {
+            let (best, by_a_later_one) = match best_supplier(firsts, &slot, leaves, &audio) {
                 Some(best) if best.standing != Standing::WrongSound => (Some(best), false),
                 best => {
                     let laters = later_suppliers.get(&(season, episode));
                     let in_its_place = served_wrong
                         .contains(&(season, episode))
-                        .then(|| best_supplier(laters, &slot, leaves, rules, &audio))
+                        .then(|| best_supplier(laters, &slot, leaves, &audio))
                         .flatten();
                     match in_its_place {
                         Some(later) => (Some(later), true),
@@ -966,13 +929,11 @@ pub(crate) fn plan_missing_episode_slots(
 }
 
 /// Of the suppliers `found` of the episode whose slot is `slot`, the one that takes the slot
-/// ([`best_of`]): one that `leaves` and that [`Candidate::may_serve`] lets serve under `rules` and
-/// `audio`.
+/// ([`best_of`]): one that `leaves` and that [`Candidate::may_serve`] lets serve under `audio`.
 fn best_supplier<'s, 'a>(
     found: Option<&Vec<Supplier<'s, 'a>>>,
     slot: &str,
     leaves: impl Fn(&ServableCopy<'a>) -> bool,
-    rules: RepointRules,
     audio: &crate::config::QualityPrefs,
 ) -> Option<Candidate<'s, 'a>> {
     let candidates = found
@@ -980,7 +941,7 @@ fn best_supplier<'s, 'a>(
         .flatten()
         .filter(|(c, _)| leaves(c))
         .map(|&(c, file)| Candidate::of(c, file, slot, audio))
-        .filter(|c| c.may_serve(rules, audio))
+        .filter(|c| c.may_serve(audio))
         .collect();
     best_of(candidates)
 }
@@ -993,16 +954,14 @@ fn best_supplier<'s, 'a>(
 /// points ([`points::takes_slot`], ruling 39 of the points plan), and on a kept file when that
 /// torrent's is another (rule 34 of the unread-files design). So the next repoint leaves the new
 /// slot where it is. The copies are those [`plan_selection_repoints`] moves a slot
-/// between, ranked as it ranks them, and none turned away for the film, of an open pick, or that may
-/// not serve a slot under `rules` and the title's sound (`Candidate::may_serve`: above the cap with
-/// `ALLOW_RESOLUTION_DOWNGRADE` on, or tagged only with other audio languages) gets the slot. A film
+/// between, ranked as it ranks them, and none turned away for the film, of an open pick, or tagged
+/// only with other audio languages than the title's (`Candidate::may_serve`) gets the slot. A film
 /// whose largest file no other outranks gets none, and nor does one with a slot, even one on an
 /// absent copy.
 pub(crate) fn plan_missing_film_slots(
     records: &[(String, TorrentRecord)],
     selection: &[(String, SelectionEntry)],
     present: &[&TorrentInfo],
-    rules: RepointRules,
     prefs: &crate::config::QualityPrefs,
     decided: Decided<'_>,
 ) -> Vec<SlotCreation> {
@@ -1052,7 +1011,7 @@ pub(crate) fn plan_missing_film_slots(
                 c.hash != shown && !decided.open(&c.hash) && !decided.refuses(&c.hash, tmdb, None)
             })
             .filter_map(|c| Some(Candidate::of(c, c.files().file_for(None)?, &slot, prefs)))
-            .filter(|c| c.may_serve(rules, &audio))
+            .filter(|c| c.may_serve(&audio))
             .filter(|c| match c.standing {
                 _ if shown_refused => true,
                 Standing::Kept => shown_standing != Standing::Kept,
@@ -1521,20 +1480,18 @@ pub(crate) fn plan_slots(
     records: &[(String, TorrentRecord)],
     selection: &[(String, SelectionEntry)],
     present: &[&TorrentInfo],
-    rules: RepointRules,
     prefs: &crate::config::QualityPrefs,
     tables: &DecidedTables,
 ) -> (Vec<SlotCreation>, Vec<SlotRepoint>) {
     let decided = tables.decided();
-    let mut creations =
-        plan_missing_episode_slots(records, selection, present, rules, prefs, decided);
+    let mut creations = plan_missing_episode_slots(records, selection, present, prefs, decided);
     if tables.settling {
         return (creations, Vec::new());
     }
     creations.extend(plan_missing_film_slots(
-        records, selection, present, rules, prefs, decided,
+        records, selection, present, prefs, decided,
     ));
-    let repoints = plan_selection_repoints(records, selection, present, rules, prefs, decided);
+    let repoints = plan_selection_repoints(records, selection, present, prefs, decided);
     (creations, repoints)
 }
 
@@ -1545,12 +1502,11 @@ pub(crate) fn episodes_given_the_right_sound(
     records: &[(String, TorrentRecord)],
     selection: &[(String, SelectionEntry)],
     present: &[&TorrentInfo],
-    rules: RepointRules,
     prefs: &crate::config::QualityPrefs,
     tables: &DecidedTables,
     tmdb: u64,
 ) -> HashSet<(u32, u32)> {
-    let (creations, repoints) = plan_slots(records, selection, present, rules, prefs, tables);
+    let (creations, repoints) = plan_slots(records, selection, present, prefs, tables);
     let made = creations.into_iter().map(|c| (c.slot, c.to));
     let moved = repoints.into_iter().map(|r| (r.slot, r.to));
     made.chain(moved)
@@ -1584,7 +1540,6 @@ pub async fn repoint_to_better_copies(
     idle_window: Duration,
     hidden_ids: &HashSet<String>,
     current: &[crate::vfs::ShownTorrent],
-    rules: RepointRules,
     prefs: &crate::config::QualityPrefs,
 ) -> usize {
     let no_corrections = HashSet::new();
@@ -1626,7 +1581,7 @@ pub async fn repoint_to_better_copies(
     if decided.settling {
         debug!("selection: {SETTLING}; no slot is moved");
     }
-    let (creations, plan) = plan_slots(&records, &selection, &present, rules, prefs, &decided);
+    let (creations, plan) = plan_slots(&records, &selection, &present, prefs, &decided);
     if plan.is_empty() && creations.is_empty() {
         return 0;
     }
@@ -1758,12 +1713,6 @@ mod tests {
     use crate::torrents::fixtures::{added_directly, episode_file, film, film_file, show};
     use crate::torrents::{FileRecord, Files, HeldTitle, Origin, Placement, TitleRef};
     use crate::vfs::{MediaMetadata, MediaType};
-
-    /// The default rules: `ALLOW_RESOLUTION_DOWNGRADE` off, so the ceiling plays no part.
-    const OFF: RepointRules = RepointRules {
-        max_resolution: 1080,
-        allow_resolution_downgrade: false,
-    };
 
     /// The default acquisition prefs: `AUDIO_LANGUAGE=original`, resolved per title.
     fn prefs() -> crate::config::QualityPrefs {
@@ -1911,14 +1860,12 @@ mod tests {
         owned: &[(String, TitleCopy)],
         selection: &[(String, SelectionEntry)],
         present: &[&TorrentInfo],
-        rules: RepointRules,
         prefs: &crate::config::QualityPrefs,
     ) -> Vec<SlotRepoint> {
         plan_selection_repoints(
             &records(owned, present),
             selection,
             present,
-            rules,
             prefs,
             undecided(),
         )
@@ -1930,14 +1877,12 @@ mod tests {
         owned: &[(String, TitleCopy)],
         selection: &[(String, SelectionEntry)],
         present: &[&TorrentInfo],
-        rules: RepointRules,
         prefs: &crate::config::QualityPrefs,
     ) -> Vec<SlotCreation> {
         plan_missing_episode_slots(
             &records(owned, present),
             selection,
             present,
-            rules,
             prefs,
             undecided(),
         )
@@ -2108,7 +2053,7 @@ mod tests {
                 sel("pack", "P/Show.S02E01.1080p.BluRay.mkv"),
             ),
         ];
-        let plan = repoints(&owned, &selection, &[&pack, &remux], OFF, &prefs());
+        let plan = repoints(&owned, &selection, &[&pack, &remux], &prefs());
         assert_eq!(
             plan,
             vec![
@@ -2134,7 +2079,7 @@ mod tests {
                     .unwrap_or_else(|| (slot.clone(), e.clone()))
             })
             .collect();
-        assert!(repoints(&owned, &after, &[&pack, &remux], OFF, &prefs()).is_empty());
+        assert!(repoints(&owned, &after, &[&pack, &remux], &prefs()).is_empty());
     }
 
     /// Only a STRICTLY better rank moves a slot: a copy of the same rank and a worse one leave it
@@ -2161,7 +2106,7 @@ mod tests {
             let alt = info("other", &[("Show.S01E01.other.mkv", 9)]);
             let selection = vec![(episode_slot(7, 1, 1), sel("cur", "Show.S01E01.mkv"))];
             assert!(
-                repoints(&owned, &selection, &[&cur, &alt], OFF, &prefs()).is_empty(),
+                repoints(&owned, &selection, &[&cur, &alt], &prefs()).is_empty(),
                 "{other:?} must not take the slot"
             );
         }
@@ -2185,7 +2130,7 @@ mod tests {
         let avi = info("avi", &[("Show.S01E01.avi", 1)]);
         let mkv = info("mkv", &[("Show.S01E01.mkv", 1)]);
         let selection = vec![(episode_slot(7, 1, 1), sel("avi", "Show.S01E01.avi"))];
-        let plan = repoints(&owned, &selection, &[&avi, &mkv], OFF, &prefs());
+        let plan = repoints(&owned, &selection, &[&avi, &mkv], &prefs());
         assert_eq!(plan.len(), 1);
         assert_eq!(plan[0].to, sel("mkv", "Show.S01E01.mkv"));
     }
@@ -2217,7 +2162,7 @@ mod tests {
             .collect();
         let refs: Vec<&TorrentInfo> = infos.iter().collect();
         let selection = vec![(episode_slot(7, 1, 1), sel("cur", "cur/Show.S01E01.mkv"))];
-        let plan = repoints(&owned, &selection, &refs, OFF, &prefs());
+        let plan = repoints(&owned, &selection, &refs, &prefs());
         assert_eq!(plan.len(), 1);
         assert_eq!(plan[0].to, sel("aremux", "aremux/Show.S01E01.mkv"));
     }
@@ -2246,27 +2191,27 @@ mod tests {
         );
         let selection = vec![(episode_slot(7, 1, 1), sel("cur", "Show.S01E01.mkv"))];
         assert_eq!(
-            repoints(&base(), &selection, &[&cur, &better], OFF, &prefs()).len(),
+            repoints(&base(), &selection, &[&cur, &better], &prefs()).len(),
             1,
             "control: the better copy takes the slot"
         );
 
         let mut pending = base();
         pending[1].1.status = OwnedStatus::Pending;
-        assert!(repoints(&pending, &selection, &[&cur, &better], OFF, &prefs()).is_empty());
+        assert!(repoints(&pending, &selection, &[&cur, &better], &prefs()).is_empty());
 
         assert!(
-            repoints(&base(), &selection, &[&cur], OFF, &prefs()).is_empty(),
+            repoints(&base(), &selection, &[&cur], &prefs()).is_empty(),
             "an absent copy can't serve"
         );
 
         let mut other_title = base();
         other_title[1].1.request.tmdb_id = 8;
-        assert!(repoints(&other_title, &selection, &[&cur, &better], OFF, &prefs()).is_empty());
+        assert!(repoints(&other_title, &selection, &[&cur, &better], &prefs()).is_empty());
 
         let no_file = info("better", &[("B/Show.S01E02.mkv", 5)]);
         assert!(
-            repoints(&base(), &selection, &[&cur, &no_file], OFF, &prefs()).is_empty(),
+            repoints(&base(), &selection, &[&cur, &no_file], &prefs()).is_empty(),
             "no file is E01"
         );
         // Placed while its E01 file was listed, which the listing now shows unselected.
@@ -2278,7 +2223,6 @@ mod tests {
                 &placed_from_better,
                 &selection,
                 &[&cur, &unselected],
-                OFF,
                 &prefs(),
                 undecided()
             )
@@ -2304,7 +2248,6 @@ mod tests {
                 &not_placed,
                 &selection,
                 &[&cur, &better],
-                OFF,
                 &prefs(),
                 undecided()
             )
@@ -2315,15 +2258,8 @@ mod tests {
         let mut unread = placed_from_better.clone();
         unread[1].1 = TorrentRecord::single_title(&base()[1].1);
         assert!(
-            plan_selection_repoints(
-                &unread,
-                &selection,
-                &[&cur, &better],
-                OFF,
-                &prefs(),
-                undecided()
-            )
-            .is_empty(),
+            plan_selection_repoints(&unread, &selection, &[&cur, &better], &prefs(), undecided())
+                .is_empty(),
             "a copy whose files are unread has no file to name"
         );
         let mut shown_only = placed_from_better.clone();
@@ -2333,7 +2269,6 @@ mod tests {
                 &shown_only,
                 &selection,
                 &[&cur, &better],
-                OFF,
                 &prefs(),
                 undecided()
             )
@@ -2347,7 +2282,6 @@ mod tests {
                 &cur_unread,
                 &selection,
                 &[&cur, &better],
-                OFF,
                 &prefs(),
                 undecided()
             )
@@ -2358,11 +2292,11 @@ mod tests {
         let mut cur_pending = base();
         cur_pending[0].1.status = OwnedStatus::Pending;
         assert!(
-            repoints(&cur_pending, &selection, &[&cur, &better], OFF, &prefs()).is_empty(),
+            repoints(&cur_pending, &selection, &[&cur, &better], &prefs()).is_empty(),
             "a slot serving an unsettled copy is left to observe"
         );
         assert!(
-            repoints(&base(), &selection, &[&better], OFF, &prefs()).is_empty(),
+            repoints(&base(), &selection, &[&better], &prefs()).is_empty(),
             "a slot serving an absent copy is left alone (the VFS already falls back)"
         );
     }
@@ -2414,7 +2348,7 @@ mod tests {
                 sel("avi", "A/Season 2/Show - S02E01 - Five [dd].avi"),
             ),
         ];
-        let plan = creations(&owned, &selection, &[&avi, &web], OFF, &prefs());
+        let plan = creations(&owned, &selection, &[&avi, &web], &prefs());
         let created = |e: u32, name: &str| SlotCreation {
             slot: episode_slot(7, 1, e),
             to: sel(
@@ -2429,8 +2363,8 @@ mod tests {
         // With the slots in place nothing more is planned, and the repoint keeps them.
         let mut after = selection.clone();
         after.extend(plan.iter().map(|c| (c.slot.clone(), c.to.clone())));
-        assert!(creations(&owned, &after, &[&avi, &web], OFF, &prefs()).is_empty());
-        assert!(repoints(&owned, &after, &[&avi, &web], OFF, &prefs()).is_empty());
+        assert!(creations(&owned, &after, &[&avi, &web], &prefs()).is_empty());
+        assert!(repoints(&owned, &after, &[&avi, &web], &prefs()).is_empty());
     }
 
     /// A double-episode file serves both its episodes, so the slot created for its first episode
@@ -2450,7 +2384,7 @@ mod tests {
         ];
         let good = info("good", &[("G/Show.S01E01E02.1080p.BluRay.mkv", 2)]);
         let poor = info("poor", &[("P/Show.S01E01E02.480p.WEB.mkv", 9)]);
-        let plan = creations(&owned, &[], &[&good, &poor], OFF, &prefs());
+        let plan = creations(&owned, &[], &[&good, &poor], &prefs());
         let to = sel("good", "G/Show.S01E01E02.1080p.BluRay.mkv");
         assert_eq!(
             plan,
@@ -2493,7 +2427,7 @@ mod tests {
         );
         let records = vec![two_record, web_record];
         assert_eq!(
-            plan_missing_episode_slots(&records, &[], &[&two, &web], OFF, &prefs(), undecided()),
+            plan_missing_episode_slots(&records, &[], &[&two, &web], &prefs(), undecided()),
             vec![SlotCreation {
                 slot: episode_slot(7, 1, 1),
                 to: sel("two", seven),
@@ -2502,7 +2436,7 @@ mod tests {
         );
         let on_web = vec![(episode_slot(7, 1, 1), sel("web", web_path))];
         assert_eq!(
-            plan_selection_repoints(&records, &on_web, &[&two, &web], OFF, &prefs(), undecided()),
+            plan_selection_repoints(&records, &on_web, &[&two, &web], &prefs(), undecided()),
             vec![SlotRepoint {
                 slot: episode_slot(7, 1, 1),
                 from: sel("web", web_path),
@@ -2545,7 +2479,7 @@ mod tests {
         );
         let records = vec![pack_record, web_record];
         assert_eq!(
-            plan_missing_episode_slots(&records, &[], &[&pack, &web], OFF, &prefs(), undecided()),
+            plan_missing_episode_slots(&records, &[], &[&pack, &web], &prefs(), undecided()),
             vec![SlotCreation {
                 slot: episode_slot(7, 1, 1),
                 to: sel("pack", pilot),
@@ -2554,14 +2488,7 @@ mod tests {
         );
         let on_web = vec![(episode_slot(7, 1, 1), sel("web", web_path))];
         assert_eq!(
-            plan_selection_repoints(
-                &records,
-                &on_web,
-                &[&pack, &web],
-                OFF,
-                &prefs(),
-                undecided()
-            ),
+            plan_selection_repoints(&records, &on_web, &[&pack, &web], &prefs(), undecided()),
             vec![SlotRepoint {
                 slot: episode_slot(7, 1, 1),
                 from: sel("web", web_path),
@@ -2583,18 +2510,11 @@ mod tests {
         };
         let a = info("a", &[("A/Show.S01E01.1080p.WEB.mkv", 2)]);
         let b = info("b", &[("B/Show.S01E01.1080p.BluRay.mkv", 2)]);
-        assert!(creations(&[show("a", 3_000)], &[], &[&a], OFF, &prefs()).is_empty());
+        assert!(creations(&[show("a", 3_000)], &[], &[&a], &prefs()).is_empty());
         let mut pending = show("b", 6_000);
         pending.1.status = OwnedStatus::Pending;
-        assert!(creations(&[show("a", 3_000), pending], &[], &[&a, &b], OFF, &prefs()).is_empty());
-        assert!(creations(
-            &[show("a", 3_000), show("b", 6_000)],
-            &[],
-            &[&a],
-            OFF,
-            &prefs()
-        )
-        .is_empty());
+        assert!(creations(&[show("a", 3_000), pending], &[], &[&a, &b], &prefs()).is_empty());
+        assert!(creations(&[show("a", 3_000), show("b", 6_000)], &[], &[&a], &prefs()).is_empty());
         let film = |h: &str| {
             (
                 h.to_string(),
@@ -2603,13 +2523,12 @@ mod tests {
         };
         let fa = info("fa", &[("Film.2020.1080p.WEB.mkv", 2)]);
         let fb = info("fb", &[("Film.2020.1080p.BluRay.mkv", 2)]);
-        assert!(creations(&[film("fa"), film("fb")], &[], &[&fa, &fb], OFF, &prefs()).is_empty());
+        assert!(creations(&[film("fa"), film("fb")], &[], &[&fa, &fb], &prefs()).is_empty());
         // Both settled and present: the BluRay copy gets the slot.
         let plan = creations(
             &[show("a", 3_000), show("b", 6_000)],
             &[],
             &[&a, &b],
-            OFF,
             &prefs(),
         );
         assert_eq!(
@@ -2622,10 +2541,10 @@ mod tests {
     }
 
     /// A created slot follows the repoint's rules: never onto a copy tagged only with another audio
-    /// language, nor, with `ALLOW_RESOLUTION_DOWNGRADE` on, onto one above `MAX_RESOLUTION`. When
-    /// only one copy qualifies it still gets the slot, which hides the other copy's file.
+    /// language. When only one copy qualifies it still gets the slot, which hides the other copy's
+    /// file.
     #[test]
-    fn a_created_slot_skips_wrong_language_and_over_ceiling_copies() {
+    fn a_created_slot_skips_a_copy_in_the_wrong_language() {
         let english = |mut r: TitleCopy| {
             r.request.original_language = Some("en".into());
             r
@@ -2643,36 +2562,11 @@ mod tests {
         let web = info("web", &[("W/Show.S01E01.1080p.WEB.mkv", 4)]);
         let mut rus = info("rus", &[("R/Show.S01E01.1080p.BluRay.mkv", 8)]);
         rus.filename = "Show.S01.1080p.BluRay.RUS".into();
-        let plan = creations(&owned, &[], &[&web, &rus], OFF, &prefs());
+        let plan = creations(&owned, &[], &[&web, &rus], &prefs());
         assert_eq!(plan.len(), 1);
         assert_eq!(
             plan[0].to.hash, "web",
             "the English copy serves the English show"
-        );
-
-        let ceiling = RepointRules {
-            max_resolution: 1080,
-            allow_resolution_downgrade: true,
-        };
-        let owned = vec![
-            (
-                "hd".to_string(),
-                rec(MediaKind::Series, 7, eps(1, 1), q(1080, 3_000)),
-            ),
-            (
-                "uhd".to_string(),
-                rec(MediaKind::Series, 7, eps(1, 1), q(2160, 6_000)),
-            ),
-        ];
-        let hd = info("hd", &[("H/Show.S01E01.1080p.WEB.mkv", 4)]);
-        let uhd = info("uhd", &[("U/Show.S01E01.2160p.BluRay.mkv", 8)]);
-        let plan = creations(&owned, &[], &[&hd, &uhd], ceiling, &prefs());
-        assert_eq!(plan.len(), 1);
-        assert_eq!(plan[0].to.hash, "hd");
-        let plan = creations(&owned, &[], &[&hd, &uhd], OFF, &prefs());
-        assert_eq!(
-            plan[0].to.hash, "uhd",
-            "with downgrades off the ceiling plays no part"
         );
     }
 
@@ -2687,31 +2581,15 @@ mod tests {
         busy.touch("pack").await;
         let window = Duration::from_secs(300);
         assert_eq!(
-            repoint_to_better_copies(
-                &store,
-                &busy,
-                window,
-                &HashSet::new(),
-                &current,
-                OFF,
-                &prefs()
-            )
-            .await,
+            repoint_to_better_copies(&store, &busy, window, &HashSet::new(), &current, &prefs())
+                .await,
             0
         );
         assert_eq!(store.get_selection(episode_slot(7, 1, 1)).await, None);
         let idle = ReadActivity::without_startup_grace();
         assert_eq!(
-            repoint_to_better_copies(
-                &store,
-                &idle,
-                window,
-                &HashSet::new(),
-                &current,
-                OFF,
-                &prefs()
-            )
-            .await,
+            repoint_to_better_copies(&store, &idle, window, &HashSet::new(), &current, &prefs())
+                .await,
             1
         );
         assert_eq!(
@@ -2772,7 +2650,6 @@ mod tests {
             Duration::from_secs(300),
             &HashSet::new(),
             &current,
-            OFF,
             &prefs(),
         )
         .await;
@@ -2792,27 +2669,18 @@ mod tests {
         busy.touch("pack").await;
         let window = Duration::from_secs(300);
         assert_eq!(
-            repoint_to_better_copies(
-                &store,
-                &busy,
-                window,
-                &HashSet::new(),
-                &current,
-                OFF,
-                &prefs()
-            )
-            .await,
+            repoint_to_better_copies(&store, &busy, window, &HashSet::new(), &current, &prefs())
+                .await,
             0
         );
         let idle = ReadActivity::without_startup_grace();
         let hidden: HashSet<String> = ["id-remux".to_string()].into_iter().collect();
         assert_eq!(
-            repoint_to_better_copies(&store, &idle, window, &hidden, &current, OFF, &prefs()).await,
+            repoint_to_better_copies(&store, &idle, window, &hidden, &current, &prefs()).await,
             0
         );
         assert_eq!(
-            repoint_to_better_copies(&store, &idle, window, &HashSet::new(), &[], OFF, &prefs())
-                .await,
+            repoint_to_better_copies(&store, &idle, window, &HashSet::new(), &[], &prefs()).await,
             0,
             "an empty listing plans nothing"
         );
@@ -2833,16 +2701,8 @@ mod tests {
         let idle = ReadActivity::without_startup_grace();
         let window = Duration::from_secs(300);
         assert_eq!(
-            repoint_to_better_copies(
-                &store,
-                &idle,
-                window,
-                &HashSet::new(),
-                &current,
-                OFF,
-                &prefs()
-            )
-            .await,
+            repoint_to_better_copies(&store, &idle, window, &HashSet::new(), &current, &prefs())
+                .await,
             0
         );
         assert_eq!(
@@ -2869,16 +2729,8 @@ mod tests {
             other, meta,
         )]));
         assert_eq!(
-            repoint_to_better_copies(
-                &store,
-                &idle,
-                window,
-                &HashSet::new(),
-                &current,
-                OFF,
-                &prefs()
-            )
-            .await,
+            repoint_to_better_copies(&store, &idle, window, &HashSet::new(), &current, &prefs())
+                .await,
             1
         );
         assert_eq!(
@@ -2903,7 +2755,6 @@ mod tests {
                 Duration::from_secs(300),
                 &HashSet::new(),
                 &current,
-                OFF,
                 &prefs(),
             ),
         )
@@ -2936,7 +2787,7 @@ mod tests {
             &[("Film/sample.mkv", 1), ("Film/Film.1080p.BluRay.mkv", 8)],
         );
         let selection = vec![(movie_slot(5), sel("web", "Film.1080p.WEB.mkv"))];
-        let plan = repoints(&owned, &selection, &[&web, &bluray], OFF, &prefs());
+        let plan = repoints(&owned, &selection, &[&web, &bluray], &prefs());
         assert_eq!(
             plan,
             vec![SlotRepoint {
@@ -3006,13 +2857,7 @@ mod tests {
             })
             .chain([(movie_slot(5), sel("web", "Film.720p.WEB.mkv"))])
             .collect();
-        let plan = repoints(
-            &owned,
-            &selection,
-            &[&cur, &pack, &web, &bluray],
-            OFF,
-            &prefs(),
-        );
+        let plan = repoints(&owned, &selection, &[&cur, &pack, &web, &bluray], &prefs());
         let to: Vec<_> = plan
             .iter()
             .map(|r| (r.slot.clone(), r.to.clone()))
@@ -3054,7 +2899,7 @@ mod tests {
             ("web".to_string(), single.clone()),
         ];
         assert!(
-            repoints(&owned, &selection, &[&pack, &web], OFF, &prefs()).is_empty(),
+            repoints(&owned, &selection, &[&pack, &web], &prefs()).is_empty(),
             "a checked 1080p copy keeps its slot against an unchecked 1080p pack of a higher tier"
         );
 
@@ -3062,16 +2907,16 @@ mod tests {
             ("pack".to_string(), unchecked_pack(2160)),
             ("web".to_string(), single),
         ];
-        let plan = repoints(&owned, &selection, &[&pack, &web], OFF, &prefs());
+        let plan = repoints(&owned, &selection, &[&pack, &web], &prefs());
         assert_eq!(plan.len(), 1, "a higher resolution still takes the slot");
         assert_eq!(plan[0].to, sel("pack", "P/Show.S01E01.avi"));
     }
 
-    /// With `ALLOW_RESOLUTION_DOWNGRADE` on, the upgrade engine moves slots off copies above the
-    /// ceiling, so the planner never moves a slot onto one. With the flag off the ceiling plays no
-    /// part (the documented behaviour: a better copy is served whatever its resolution).
+    /// Rules 20 and 26 of the points design, for an episode at 2160p and at 1080p under a limit of
+    /// 1080p: its slot goes to the one with more points, from either of them, and so does a slot
+    /// that is made for it.
     #[test]
-    fn an_over_ceiling_copy_takes_no_slot_when_downgrades_are_allowed() {
+    fn a_copy_above_the_ceiling_takes_and_gives_a_slot_by_its_points() {
         let owned = vec![
             (
                 "uhd".to_string(),
@@ -3090,27 +2935,30 @@ mod tests {
             ],
         );
         let hd = info("hd", &[("Show.S01E01.1080p.mkv", 4)]);
-        let selection = vec![(episode_slot(7, 1, 1), sel("hd", "Show.S01E01.1080p.mkv"))];
-        let on = RepointRules {
-            max_resolution: 1080,
-            allow_resolution_downgrade: true,
-        };
-        assert!(
-            repoints(&owned, &selection, &[&uhd, &hd], on, &prefs()).is_empty(),
-            "the 2160p pack must not take a slot from the 1080p copy above a 1080p ceiling"
-        );
-        let plan = repoints(&owned, &selection, &[&uhd, &hd], OFF, &prefs());
-        assert_eq!(plan.len(), 1, "with the flag off the ceiling plays no part");
-        assert_eq!(plan[0].to, sel("uhd", "U/Show.S01E01.2160p.mkv"));
-        let raised = RepointRules {
-            max_resolution: 2160,
-            allow_resolution_downgrade: true,
-        };
-        assert_eq!(
-            repoints(&owned, &selection, &[&uhd, &hd], raised, &prefs()).len(),
-            1,
-            "within the ceiling the better copy takes the slot"
-        );
+        let on_hd = sel("hd", "Show.S01E01.1080p.mkv");
+        let on_uhd = sel("uhd", "U/Show.S01E01.2160p.mkv");
+        let slot = || episode_slot(7, 1, 1);
+        type Change = fn(&mut points::Points);
+        let cases: [(&str, Change, &SelectionEntry); 3] = [
+            ("the starting points", |_| {}, &on_uhd),
+            ("Never", |p| p.p2160.never = true, &on_hd),
+            ("fewer points", |p| p.p2160.points = 900, &on_hd),
+        ];
+        for (case, change, best) in cases {
+            let mut prefs = prefs();
+            change(&mut prefs.points);
+            for from in [&on_hd, &on_uhd] {
+                let selection = vec![(slot(), from.clone())];
+                let plan = repoints(&owned, &selection, &[&uhd, &hd], &prefs);
+                let to: Vec<&SelectionEntry> = plan.iter().map(|r| &r.to).collect();
+                let moves = (from != best).then_some(best);
+                assert_eq!(to, Vec::from_iter(moves), "{case}, from {}", from.hash);
+            }
+            // The first episode without its slot gets one on the same copy.
+            let plan = creations(&owned, &[], &[&uhd, &hd], &prefs);
+            assert_eq!(plan.len(), 1, "{case}");
+            assert_eq!(&plan[0].to, best, "{case}");
+        }
     }
 
     /// A copy tagged only with another audio language never takes a slot from the copy it serves,
@@ -3150,26 +2998,13 @@ mod tests {
 
         let rus = bluray("Show.S01.1080p.BluRay.RUS");
         assert!(
-            repoints(
-                &owned(served.clone()),
-                &selection,
-                &[&web, &rus],
-                OFF,
-                &prefs()
-            )
-            .is_empty(),
+            repoints(&owned(served.clone()), &selection, &[&web, &rus], &prefs()).is_empty(),
             "a Russian-only copy must not serve an English show"
         );
 
         for name in ["Show.S01.1080p.BluRay.RUS.ENG", "Show.S01.1080p.BluRay"] {
             let t = bluray(name);
-            let plan = repoints(
-                &owned(served.clone()),
-                &selection,
-                &[&web, &t],
-                OFF,
-                &prefs(),
-            );
+            let plan = repoints(&owned(served.clone()), &selection, &[&web, &t], &prefs());
             assert_eq!(plan.len(), 1, "{name}: the better copy takes the slot");
             assert_eq!(plan[0].to.hash, "bluray");
         }
@@ -3177,7 +3012,7 @@ mod tests {
         // No language recorded anywhere for the title: inert, as for acquisition.
         let unknown = rec(MediaKind::Series, 7, eps(1, 1), q(1080, 3_000));
         assert_eq!(
-            repoints(&owned(unknown), &selection, &[&web, &rus], OFF, &prefs()).len(),
+            repoints(&owned(unknown), &selection, &[&web, &rus], &prefs()).len(),
             1
         );
 
@@ -3188,7 +3023,7 @@ mod tests {
             english(rec(MediaKind::Series, 7, vec![(1, 2)], q(1080, 3_000))),
         ));
         assert!(
-            repoints(&group, &selection, &[&web, &rus], OFF, &prefs()).is_empty(),
+            repoints(&group, &selection, &[&web, &rus], &prefs()).is_empty(),
             "the title's language is taken from any record of the group"
         );
     }
@@ -3225,13 +3060,13 @@ mod tests {
         };
         let german = pack("Season 2 [German]");
         assert!(
-            repoints(&owned, &selection, &[&web, &german], OFF, &prefs()).is_empty(),
+            repoints(&owned, &selection, &[&web, &german], &prefs()).is_empty(),
             "a German-only season must not serve an English show"
         );
         for folder in ["Season 2", "Season 2 [German Subs]"] {
             let t = pack(folder);
             assert_eq!(
-                repoints(&owned, &selection, &[&web, &t], OFF, &prefs()).len(),
+                repoints(&owned, &selection, &[&web, &t], &prefs()).len(),
                 1,
                 "{folder}: the better copy takes the slot"
             );
@@ -3264,11 +3099,11 @@ mod tests {
             ..prefs()
         };
         assert!(
-            repoints(&owned, &selection, &[&web, &rus], OFF, &english).is_empty(),
+            repoints(&owned, &selection, &[&web, &rus], &english).is_empty(),
             "AUDIO_LANGUAGE=en keeps a Russian-only copy off the slot"
         );
         assert_eq!(
-            repoints(&owned, &selection, &[&web, &rus], OFF, &prefs()).len(),
+            repoints(&owned, &selection, &[&web, &rus], &prefs()).len(),
             1,
             "control: under AUDIO_LANGUAGE=original with nothing recorded the test is inert"
         );
@@ -3308,20 +3143,20 @@ mod tests {
         // Control: a pack whose S01E01 file matches its record takes the slot.
         let good = pack_with("Show.S01E01.1080p.BluRay.mkv");
         assert_eq!(
-            repoints(&owned, &selection, &[&single, &good], OFF, &prefs()).len(),
+            repoints(&owned, &selection, &[&single, &good], &prefs()).len(),
             1,
             "control: a BluRay MKV episode file beats the WEB single"
         );
 
         let dvd = pack_with("Show.S01E01.480p.DVDRip.XviD.avi");
         assert!(
-            repoints(&owned, &selection, &[&single, &dvd], OFF, &prefs()).is_empty(),
+            repoints(&owned, &selection, &[&single, &dvd], &prefs()).is_empty(),
             "the pack's 480p .avi must not take the slot from a 1080p single"
         );
 
         let avi = pack_with("Show.S01E01.1080p.BluRay.avi");
         assert!(
-            repoints(&owned, &selection, &[&single, &avi], OFF, &prefs()).is_empty(),
+            repoints(&owned, &selection, &[&single, &avi], &prefs()).is_empty(),
             "an unchecked .avi at the same resolution must not take a checked slot"
         );
 
@@ -3330,7 +3165,7 @@ mod tests {
             episode_slot(7, 1, 1),
             sel("pack", "Pack/Show.S01E01.480p.DVDRip.XviD.avi"),
         )];
-        let plan = repoints(&owned, &on_dvd, &[&single, &dvd], OFF, &prefs());
+        let plan = repoints(&owned, &on_dvd, &[&single, &dvd], &prefs());
         assert_eq!(
             plan,
             vec![SlotRepoint {
@@ -3341,7 +3176,7 @@ mod tests {
         );
         // ...and stays there (converges).
         let moved = vec![(episode_slot(7, 1, 1), plan[0].to.clone())];
-        assert!(repoints(&owned, &moved, &[&single, &dvd], OFF, &prefs()).is_empty());
+        assert!(repoints(&owned, &moved, &[&single, &dvd], &prefs()).is_empty());
     }
 
     /// A repackaged "complete series" tags its quality on the season folders and leaves the episode
@@ -3597,12 +3432,12 @@ mod tests {
             sel("single", "Show.S05E01.720p.WEB.mkv"),
         )];
         assert!(
-            repoints(&owned, &on_single, &[&single, &pack], OFF, &prefs()).is_empty(),
+            repoints(&owned, &on_single, &[&single, &pack], &prefs()).is_empty(),
             "the pack's SD {s05e01} must not take the slot from a 720p single"
         );
         let on_pack = vec![(episode_slot(7, 5, 1), sel("pack", s05e01))];
         assert_eq!(
-            repoints(&owned, &on_pack, &[&single, &pack], OFF, &prefs()),
+            repoints(&owned, &on_pack, &[&single, &pack], &prefs()),
             vec![SlotRepoint {
                 slot: episode_slot(7, 5, 1),
                 from: sel("pack", s05e01),
@@ -3734,7 +3569,6 @@ mod tests {
                 &records,
                 &selection,
                 &[&single_info, &pack_info],
-                OFF,
                 &prefs(),
                 undecided(),
             );
@@ -3815,14 +3649,7 @@ mod tests {
         let records = vec![single_record, pack_record];
         let on_pack = vec![(episode_slot(7, 1, 2), sel("pack", "Pack/Show.S01E02.mkv"))];
         assert_eq!(
-            plan_selection_repoints(
-                &records,
-                &on_pack,
-                &[&single, &pack],
-                OFF,
-                &prefs(),
-                undecided()
-            ),
+            plan_selection_repoints(&records, &on_pack, &[&single, &pack], &prefs(), undecided()),
             vec![SlotRepoint {
                 slot: episode_slot(7, 1, 2),
                 from: sel("pack", "Pack/Show.S01E02.mkv"),
@@ -3840,14 +3667,7 @@ mod tests {
             a_single_and_a_pack_with_a_worse_s01e02();
         let records = vec![single_record, pack_record];
         assert_eq!(
-            plan_missing_episode_slots(
-                &records,
-                &[],
-                &[&single, &pack],
-                OFF,
-                &prefs(),
-                undecided()
-            ),
+            plan_missing_episode_slots(&records, &[], &[&single, &pack], &prefs(), undecided()),
             vec![SlotCreation {
                 slot: episode_slot(7, 1, 2),
                 to: sel("single", "Show.S01E02.mkv"),
@@ -3905,8 +3725,7 @@ mod tests {
         let (web_record, web) = quantum("web", web_path, q(1080, 3_000));
         let records = vec![set_record, web_record];
         let on_web = vec![(movie_slot(QUANTUM), sel("web", web_path))];
-        let plan =
-            plan_selection_repoints(&records, &on_web, &[&set, &web], OFF, &prefs(), undecided());
+        let plan = plan_selection_repoints(&records, &on_web, &[&set, &web], &prefs(), undecided());
         assert_eq!(
             plan,
             vec![SlotRepoint {
@@ -3916,15 +3735,10 @@ mod tests {
             }]
         );
         let moved = vec![(movie_slot(QUANTUM), plan[0].to.clone())];
-        assert!(plan_selection_repoints(
-            &records,
-            &moved,
-            &[&set, &web],
-            OFF,
-            &prefs(),
-            undecided()
-        )
-        .is_empty());
+        assert!(
+            plan_selection_repoints(&records, &moved, &[&set, &web], &prefs(), undecided())
+                .is_empty()
+        );
     }
 
     /// Rule 41: a film's slot on its copy inside a set moves off it onto a better single-film copy.
@@ -3939,14 +3753,8 @@ mod tests {
             (movie_slot(QUANTUM), sel("bond", SET_QUANTUM)),
             (movie_slot(SKYFALL), sel("bond", SET_SKYFALL)),
         ];
-        let plan = plan_selection_repoints(
-            &records,
-            &on_set,
-            &[&set, &remux],
-            OFF,
-            &prefs(),
-            undecided(),
-        );
+        let plan =
+            plan_selection_repoints(&records, &on_set, &[&set, &remux], &prefs(), undecided());
         assert_eq!(
             plan,
             vec![SlotRepoint {
@@ -3956,15 +3764,10 @@ mod tests {
             }]
         );
         let moved = vec![(movie_slot(QUANTUM), plan[0].to.clone()), on_set[1].clone()];
-        assert!(plan_selection_repoints(
-            &records,
-            &moved,
-            &[&set, &remux],
-            OFF,
-            &prefs(),
-            undecided()
-        )
-        .is_empty());
+        assert!(
+            plan_selection_repoints(&records, &moved, &[&set, &remux], &prefs(), undecided())
+                .is_empty()
+        );
     }
 
     /// A film's slot the planner writes names the film's own copy in the torrent, never the
@@ -3992,7 +3795,7 @@ mod tests {
         let (set_record, set) = set_listing_quantum(1);
         let records = vec![set_record, web_record.clone()];
         let to: Vec<SelectionEntry> =
-            plan_selection_repoints(&records, &on_web, &[&set, &web], OFF, &prefs(), undecided())
+            plan_selection_repoints(&records, &on_web, &[&set, &web], &prefs(), undecided())
                 .into_iter()
                 .map(|r| r.to)
                 .collect();
@@ -4001,15 +3804,8 @@ mod tests {
         let (set_record, unlisted) = set_listing_quantum(0);
         let records = vec![set_record, web_record];
         assert!(
-            plan_selection_repoints(
-                &records,
-                &on_web,
-                &[&unlisted, &web],
-                OFF,
-                &prefs(),
-                undecided()
-            )
-            .is_empty(),
+            plan_selection_repoints(&records, &on_web, &[&unlisted, &web], &prefs(), undecided())
+                .is_empty(),
             "Skyfall's file never stands in for Quantum of Solace's"
         );
     }
@@ -4039,7 +3835,6 @@ mod tests {
             &records,
             &on_bluray,
             &[&set, &bluray],
-            OFF,
             &prefs(),
             undecided(),
         )
@@ -4053,7 +3848,6 @@ mod tests {
                 &records,
                 &naming_skyfall,
                 &[&set, &bluray],
-                OFF,
                 &prefs(),
                 undecided()
             )
@@ -4081,7 +3875,6 @@ mod tests {
             &records,
             &on_bluray,
             &[&set, &bluray],
-            OFF,
             &prefs(),
             undecided()
         )
@@ -4137,7 +3930,6 @@ mod tests {
             &records,
             &selection,
             &[&low, &uhd],
-            OFF,
             &prefs(),
             tables.decided(),
         )
@@ -4197,14 +3989,7 @@ mod tests {
         let records = records(&owned, &[&web, &uhd]);
         let turned = decided(vec![for_episode("uhd", 1, 1)], vec![], &[]);
         assert_eq!(
-            plan_missing_episode_slots(
-                &records,
-                &[],
-                &[&web, &uhd],
-                OFF,
-                &prefs(),
-                turned.decided()
-            ),
+            plan_missing_episode_slots(&records, &[], &[&web, &uhd], &prefs(), turned.decided()),
             vec![
                 SlotCreation {
                     slot: episode_slot(7, 1, 1),
@@ -4217,15 +4002,10 @@ mod tests {
             ]
         );
         let both = decided(vec![whole("uhd"), whole("web")], vec![], &[]);
-        assert!(plan_missing_episode_slots(
-            &records,
-            &[],
-            &[&web, &uhd],
-            OFF,
-            &prefs(),
-            both.decided()
-        )
-        .is_empty());
+        assert!(
+            plan_missing_episode_slots(&records, &[], &[&web, &uhd], &prefs(), both.decided())
+                .is_empty()
+        );
     }
 
     /// Rule 25: a slot a copy turned away for it serves moves to any other copy, a worse one too,
@@ -4281,7 +4061,6 @@ mod tests {
                 &records,
                 &selection,
                 &[&pack, &single],
-                OFF,
                 &prefs(),
                 turned.decided()
             ),
@@ -4308,7 +4087,6 @@ mod tests {
             &records(&owned, &[&uhd]),
             &selection,
             &[&uhd],
-            OFF,
             &prefs(),
             turned.decided()
         )
@@ -4342,7 +4120,6 @@ mod tests {
             Duration::from_secs(300),
             &HashSet::new(),
             &current,
-            OFF,
             &prefs(),
         )
         .await;
@@ -4375,7 +4152,6 @@ mod tests {
             Duration::from_secs(300),
             &HashSet::new(),
             &current,
-            OFF,
             &prefs(),
         )
         .await;
@@ -4502,8 +4278,7 @@ mod tests {
         let present: Vec<&TorrentInfo> = listing.iter().collect();
         let prefs = crate::languages::fixtures::prefs();
         let selection = [(movie_slot(FILM), sel(on, path))];
-        let plan =
-            plan_selection_repoints(records, &selection, &present, OFF, &prefs, tables.decided());
+        let plan = plan_selection_repoints(records, &selection, &present, &prefs, tables.decided());
         assert!(plan.len() < 2, "{plan:?}");
         plan.into_iter().next().map(|r| r.to.hash)
     }
@@ -4617,7 +4392,6 @@ mod tests {
                 &records,
                 &selection,
                 &present,
-                OFF,
                 &crate::languages::fixtures::prefs(),
                 tables.decided(),
             );
@@ -4664,7 +4438,6 @@ mod tests {
             &records,
             &[],
             &present,
-            OFF,
             &crate::languages::fixtures::prefs(),
             tables.decided(),
         );
@@ -4761,13 +4534,12 @@ mod tests {
             };
             let decided = tables.decided();
             let selection = [(movie_slot(FILM), sel(on, &path_of(on)))];
-            let plan =
-                plan_selection_repoints(&records, &selection, &present, OFF, &prefs, decided);
+            let plan = plan_selection_repoints(&records, &selection, &present, &prefs, decided);
             let moved: Vec<&str> = plan.iter().map(|r| r.to.hash.as_str()).collect();
             assert_eq!(moved, Vec::from_iter(to), "from {on}");
             // The tree shows the copy with the most bytes, `big`, without a slot.
             if on == "big" {
-                let plan = plan_missing_film_slots(&records, &[], &present, OFF, &prefs, decided);
+                let plan = plan_missing_film_slots(&records, &[], &present, &prefs, decided);
                 let made: Vec<&str> = plan.iter().map(|c| c.to.hash.as_str()).collect();
                 assert_eq!(made, Vec::from_iter(to), "without a slot");
             }
@@ -4786,10 +4558,6 @@ mod tests {
             read_torrent("single", vec![title.clone()], vec![episode(single_path)]);
         let (pack, pack_info) = read_torrent("pack", vec![title], vec![episode(pack_path)]);
         let records = vec![single, pack];
-        let rules = RepointRules {
-            max_resolution: 2160,
-            allow_resolution_downgrade: false,
-        };
         let rows = vec![
             ("single", single_path, english()),
             ("pack", pack_path, english()),
@@ -4812,7 +4580,6 @@ mod tests {
                 &records,
                 &[(episode_slot(7, 1, 1), sel(on, path))],
                 &[&single_info, &pack_info],
-                rules,
                 &prefs,
                 tables.decided(),
             );
@@ -4901,7 +4668,7 @@ mod tests {
             );
             let present: Vec<&TorrentInfo> = listing.iter().collect();
             let prefs = crate::languages::fixtures::prefs();
-            let plan = |slots: &[_]| plan_slots(&records, slots, &present, OFF, &prefs, &tables);
+            let plan = |slots: &[_]| plan_slots(&records, slots, &present, &prefs, &tables);
             let (made, moved) = plan(&[]);
             assert!(moved.is_empty(), "{case}");
             let on: Vec<&str> = made.iter().map(|c| c.to.hash.as_str()).collect();
@@ -4947,7 +4714,7 @@ mod tests {
         let created_beside = |selection: &[(String, SelectionEntry)]| {
             let prefs = crate::languages::fixtures::prefs();
             let decided = tables.decided();
-            let plan = plan_missing_film_slots(&records, selection, &present, OFF, &prefs, decided);
+            let plan = plan_missing_film_slots(&records, selection, &present, &prefs, decided);
             plan.into_iter().map(|c| c.to.hash).collect::<Vec<_>>()
         };
         assert_eq!(created_beside(&[]), ["low"], "without a slot it gets one");
@@ -4955,25 +4722,26 @@ mod tests {
         assert!(created_beside(&gone).is_empty());
     }
 
-    /// With `ALLOW_RESOLUTION_DOWNGRADE` on, a copy above the cap gets no slot, which the repoint
-    /// would never move one onto.
+    /// Rule 26 of the points design: a copy above the cap gets the slot of a film that has none by
+    /// its points, and none beside an allowed copy where its resolution is ruled out.
     #[test]
-    fn a_film_with_no_slot_gets_none_on_a_copy_above_the_cap() {
-        let (records, listing) = film_held(&[("big", 1080), ("mid", 720), ("low", 480)]);
+    fn a_film_with_no_slot_gets_one_on_a_copy_above_the_cap_by_its_points() {
+        let (records, listing) = film_held(&[("big", 1440), ("mid", 1080), ("low", 720)]);
         let present: Vec<&TorrentInfo> = listing.iter().collect();
         let rows = vec![("big", russian()), ("mid", english()), ("low", english())];
         let read = film_readings(rows);
-        let tables = judged_in(DecidedTables::default(), &records, &read, &Keeps::new());
-        let prefs = crate::languages::fixtures::prefs();
-        let capped = RepointRules {
-            max_resolution: 480,
-            allow_resolution_downgrade: true,
-        };
-        for (rules, to) in [(OFF, "mid"), (capped, "low")] {
+        for (never, to) in [(false, "mid"), (true, "low")] {
+            let mut prefs = crate::languages::fixtures::prefs();
+            prefs.max_resolution = crate::config::MaxResolution::P720;
+            prefs.points.p1080.never = never;
+            let tables = DecidedTables {
+                judged: Judged::of(&records, &read, &Keeps::new(), &prefs),
+                ..Default::default()
+            };
             let decided = tables.decided();
-            let plan = plan_missing_film_slots(&records, &[], &present, rules, &prefs, decided);
+            let plan = plan_missing_film_slots(&records, &[], &present, &prefs, decided);
             let on: Vec<String> = plan.into_iter().map(|c| c.to.hash).collect();
-            assert_eq!(on, [to], "{rules:?}");
+            assert_eq!(on, [to], "never 1080p: {never}");
         }
     }
 
@@ -5004,7 +4772,6 @@ mod tests {
                 &records,
                 &[],
                 &present,
-                OFF,
                 &crate::languages::fixtures::prefs(),
                 tables.decided(),
             )
@@ -5045,7 +4812,6 @@ mod tests {
                 &records,
                 &[],
                 &present,
-                OFF,
                 &crate::languages::fixtures::prefs(),
                 tables.decided(),
             );
@@ -5109,14 +4875,8 @@ mod tests {
                 (slot.clone(), sel("pack", "P/S01E02.mkv")),
             ];
             let prefs = crate::languages::fixtures::prefs();
-            let plan = plan_selection_repoints(
-                &records,
-                &selection,
-                &present,
-                OFF,
-                &prefs,
-                tables.decided(),
-            );
+            let plan =
+                plan_selection_repoints(&records, &selection, &present, &prefs, tables.decided());
             let expected = moves.then(|| SlotRepoint {
                 slot: slot.clone(),
                 from: sel("pack", "P/S01E02.mkv"),
@@ -5140,7 +4900,7 @@ mod tests {
             let present: Vec<&TorrentInfo> = listing.iter().collect();
             let prefs = crate::languages::fixtures::prefs();
             let plan =
-                plan_missing_episode_slots(&records, &[], &present, OFF, &prefs, tables.decided());
+                plan_missing_episode_slots(&records, &[], &present, &prefs, tables.decided());
             let on = |e: u32| {
                 let slot = episode_slot(7, 1, e);
                 plan.iter()
@@ -5204,7 +4964,6 @@ mod tests {
             Duration::from_secs(300),
             &HashSet::new(),
             &current,
-            OFF,
             prefs,
         )
         .await;
@@ -5385,7 +5144,6 @@ mod tests {
             Duration::from_secs(300),
             &HashSet::new(),
             &current,
-            OFF,
             &prefs,
         )
         .await;
@@ -5409,7 +5167,6 @@ mod tests {
                     Duration::from_secs(300),
                     &HashSet::new(),
                     &current,
-                    OFF,
                     &prefs(),
                 ),
             )

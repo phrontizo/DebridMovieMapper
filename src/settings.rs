@@ -43,7 +43,7 @@ pub(crate) const POINTS_KEPT_KEY: &str = "points_kept";
 
 /// The environment variables whose values the record holds, in the order of the record's groups.
 /// The environment is read for them only when the database has no record.
-pub const MOVED: [&str; 30] = [
+pub const MOVED: [&str; 29] = [
     "RD_API_TOKEN",
     "TORBOX_API_KEY",
     "SCRAPER_ADDON_URL",
@@ -65,7 +65,6 @@ pub const MOVED: [&str; 30] = [
     "UPGRADE_BUDGET_PER_TICK",
     "UPGRADE_IDLE_SECS",
     "DEDUP_REMOVE_DUPLICATES",
-    "ALLOW_RESOLUTION_DOWNGRADE",
     "SCAN_INTERVAL_SECS",
     "WATCHLIST_SYNC_INTERVAL_SECS",
     "EPISODE_CHECK_INTERVAL_SECS",
@@ -157,7 +156,7 @@ pub struct LibrarySettings {
     pub episode_file_names: String,
 }
 
-/// The upgrade engine and the two removal switches. `upgrade_interval_secs` 0 turns the engine
+/// The upgrade engine and the removal of duplicates. `upgrade_interval_secs` 0 turns the engine
 /// off, and `upgrade_budget_per_tick` `None` is no cap.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -166,7 +165,6 @@ pub struct UpgradeSettings {
     pub upgrade_budget_per_tick: Option<u32>,
     pub upgrade_idle_secs: u64,
     pub dedup_remove_duplicates: bool,
-    pub allow_resolution_downgrade: bool,
 }
 
 /// The intervals, the acquisition timeouts and attempts, and the first read's size in MB.
@@ -592,11 +590,6 @@ impl Settings {
                 upgrade_budget_per_tick: upgrade.budget_per_tick,
                 upgrade_idle_secs: upgrade.idle_secs,
                 dedup_remove_duplicates: seed_dedup(lookup("DEDUP_REMOVE_DUPLICATES")),
-                allow_resolution_downgrade: AcquisitionConfig::parse_bool(
-                    lookup("ALLOW_RESOLUTION_DOWNGRADE"),
-                    "ALLOW_RESOLUTION_DOWNGRADE",
-                    false,
-                ),
             },
             advanced: AdvancedSettings {
                 scan_interval_secs: parse_scan_interval(lookup("SCAN_INTERVAL_SECS")),
@@ -684,7 +677,6 @@ impl Settings {
                 text(u.upgrade_idle_secs),
             ),
             dedup_remove_duplicates: u.dedup_remove_duplicates,
-            allow_resolution_downgrade: u.allow_resolution_downgrade,
             cdn_first_read_bytes: parse_cdn_first_read_bytes(text(a.cdn_first_read_mb)),
             episode_file_names: parse_episode_file_names(text(&l.episode_file_names)),
             jellyfin: self.jellyfin.connection(),
@@ -1058,9 +1050,6 @@ fn holds_the_same(
         "UPGRADE_IDLE_SECS" => s.upgrades.upgrade_idle_secs == e.upgrades.upgrade_idle_secs,
         "DEDUP_REMOVE_DUPLICATES" => {
             s.upgrades.dedup_remove_duplicates == e.upgrades.dedup_remove_duplicates
-        }
-        "ALLOW_RESOLUTION_DOWNGRADE" => {
-            s.upgrades.allow_resolution_downgrade == e.upgrades.allow_resolution_downgrade
         }
         "SCAN_INTERVAL_SECS" => s.advanced.scan_interval_secs == e.advanced.scan_interval_secs,
         "WATCHLIST_SYNC_INTERVAL_SECS" => {
@@ -1485,9 +1474,9 @@ pub fn library_from_form(
 /// The upgrades group a form holds: `upgrade_interval_secs` (0 or one of
 /// `config::UPGRADE_OFF_WORDS` for the engine off, else `config::UPGRADE_INTERVAL_SECS`),
 /// `upgrade_budget_per_tick` (blank for no cap, else within `config::UPGRADE_BUDGET_PER_TICK`),
-/// `upgrade_idle_secs` (`config::UPGRADE_IDLE_SECS`), and the checkboxes `dedup_remove_duplicates`
-/// and `allow_resolution_downgrade`. Whether a switch that deletes may be turned on is asked of the
-/// stored record ([`switches_turned_on`]), not here.
+/// `upgrade_idle_secs` (`config::UPGRADE_IDLE_SECS`), and the checkbox `dedup_remove_duplicates`.
+/// Whether a switch that deletes may be turned on is asked of the stored record
+/// ([`switches_turned_on`]), not here.
 pub fn upgrades_from_form(
     get: &dyn Fn(&str) -> Option<String>,
 ) -> Result<UpgradeSettings, Vec<FieldError>> {
@@ -1542,13 +1531,11 @@ pub fn upgrades_from_form(
     };
     let upgrade_idle_secs = f.number("upgrade_idle_secs", UPGRADE_IDLE_SECS, Unit::Seconds);
     let dedup_remove_duplicates = f.switch("dedup_remove_duplicates");
-    let allow_resolution_downgrade = f.switch("allow_resolution_downgrade");
     f.finish(UpgradeSettings {
         upgrade_interval_secs,
         upgrade_budget_per_tick,
         upgrade_idle_secs,
         dedup_remove_duplicates,
-        allow_resolution_downgrade,
     })
 }
 
@@ -1587,7 +1574,7 @@ pub fn advanced_from_form(
     f.finish(advanced)
 }
 
-/// The three switches that delete (rule 9). A save that turns one on needs the admin's tick that
+/// The two switches that delete (rule 9). A save that turns one on needs the admin's tick that
 /// they have read what it deletes; one that leaves it on, or turns it off, needs none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeletingSwitch {
@@ -1595,15 +1582,12 @@ pub enum DeletingSwitch {
     UpgradeEngine,
     /// `dedup_remove_duplicates`.
     RemoveDuplicates,
-    /// `allow_resolution_downgrade`.
-    ResolutionDowngrade,
 }
 
 impl DeletingSwitch {
-    pub const ALL: [DeletingSwitch; 3] = [
+    pub const ALL: [DeletingSwitch; 2] = [
         DeletingSwitch::UpgradeEngine,
         DeletingSwitch::RemoveDuplicates,
-        DeletingSwitch::ResolutionDowngrade,
     ];
 
     /// The upgrades field that turns the switch on: for the upgrade engine, its interval.
@@ -1611,7 +1595,6 @@ impl DeletingSwitch {
         match self {
             DeletingSwitch::UpgradeEngine => "upgrade_interval_secs",
             DeletingSwitch::RemoveDuplicates => "dedup_remove_duplicates",
-            DeletingSwitch::ResolutionDowngrade => "allow_resolution_downgrade",
         }
     }
 
@@ -1620,7 +1603,6 @@ impl DeletingSwitch {
         match self {
             DeletingSwitch::UpgradeEngine => upgrades.upgrade_interval_secs != 0,
             DeletingSwitch::RemoveDuplicates => upgrades.dedup_remove_duplicates,
-            DeletingSwitch::ResolutionDowngrade => upgrades.allow_resolution_downgrade,
         }
     }
 }
@@ -2095,7 +2077,6 @@ mod tests {
             u.dedup_remove_duplicates,
             "removing duplicates is on by default, the one default that changed"
         );
-        assert!(!u.allow_resolution_downgrade);
         let a = &s.advanced;
         assert_eq!(a.scan_interval_secs, 60);
         assert_eq!(a.watchlist_sync_interval_secs, 900);
@@ -2159,20 +2140,23 @@ mod tests {
         assert_eq!(env_differing(&stored, &lookup), ["DEDUP_REMOVE_DUPLICATES"]);
     }
 
-    /// Each removal switch seeds its own field, so a name swap can never turn on the deletion
-    /// the admin meant to leave off.
+    /// Rule 26 of the points design: a value still set for the switch that is gone seeds nothing and
+    /// differs from nothing, and a record that still holds it reads like one that does not. A record
+    /// this build writes reads in the build before, which takes a missing field for off.
     #[test]
-    fn each_removal_switch_seeds_its_own_field() {
-        let u = seeded(&[("ALLOW_RESOLUTION_DOWNGRADE", "true")]).upgrades;
-        assert!(u.allow_resolution_downgrade && u.dedup_remove_duplicates);
-        let u = seeded(&[("DEDUP_REMOVE_DUPLICATES", "false")]).upgrades;
-        assert!(!u.allow_resolution_downgrade && !u.dedup_remove_duplicates);
-        let u = seeded(&[
-            ("DEDUP_REMOVE_DUPLICATES", "no"),
-            ("ALLOW_RESOLUTION_DOWNGRADE", "yes"),
-        ])
-        .upgrades;
-        assert!(u.allow_resolution_downgrade && !u.dedup_remove_duplicates);
+    fn a_value_left_of_the_switch_for_copies_above_the_limit_is_ignored() {
+        let left = ("ALLOW_RESOLUTION_DOWNGRADE", "true");
+        assert_eq!(seeded(&[left]), seeded(&[]));
+        let u = seeded(&[("DEDUP_REMOVE_DUPLICATES", "no"), left]).upgrades;
+        assert!(!u.dedup_remove_duplicates);
+        assert!(env_differing(&Settings::default(), &env(&[left])).is_empty());
+        let mut stored = Settings::default();
+        stored.upgrades.dedup_remove_duplicates = false;
+        let mut json = serde_json::to_value(&stored).unwrap();
+        let upgrades = json["upgrades"].as_object_mut().unwrap();
+        assert!(!upgrades.contains_key("allow_resolution_downgrade"));
+        upgrades.insert("allow_resolution_downgrade".into(), true.into());
+        assert_eq!(serde_json::from_value::<Settings>(json).unwrap(), stored);
     }
 
     /// Every moved variable is read as the old `Config::from_env` read it: trimmed, blank as
@@ -2332,11 +2316,6 @@ mod tests {
             !seed("DEDUP_REMOVE_DUPLICATES", "no")
                 .upgrades
                 .dedup_remove_duplicates
-        );
-        assert!(
-            seed("ALLOW_RESOLUTION_DOWNGRADE", "on")
-                .upgrades
-                .allow_resolution_downgrade
         );
         assert_eq!(
             seed("SCAN_INTERVAL_SECS", "1").advanced.scan_interval_secs,
@@ -2575,7 +2554,6 @@ mod tests {
                 idle_secs: 300,
             },
             dedup_remove_duplicates: false,
-            allow_resolution_downgrade: false,
             cdn_first_read_bytes: 8 * 1024 * 1024,
             episode_file_names: EpisodeNames::Canonical,
             jellyfin: None,
@@ -2596,7 +2574,6 @@ mod tests {
             watchlist,
             upgrade,
             dedup_remove_duplicates,
-            allow_resolution_downgrade,
             cdn_first_read_bytes,
             episode_file_names,
             jellyfin,
@@ -2638,10 +2615,6 @@ mod tests {
         assert_eq!(
             &got.dedup_remove_duplicates, dedup_remove_duplicates,
             "{label}: dedup"
-        );
-        assert_eq!(
-            &got.allow_resolution_downgrade, allow_resolution_downgrade,
-            "{label}: downgrade"
         );
         assert_eq!(
             &got.cdn_first_read_bytes, cdn_first_read_bytes,
@@ -2692,7 +2665,6 @@ mod tests {
             ("SCRAPER_PROXY_URL", "http://user:pw@proxy.example:3128"),
             ("SCRAPER_MIN_INTERVAL_MS", "2500"),
             ("DEDUP_REMOVE_DUPLICATES", "false"),
-            ("ALLOW_RESOLUTION_DOWNGRADE", "true"),
             ("WATCHLIST_SYNC_INTERVAL_SECS", "600"),
             ("EPISODE_CHECK_INTERVAL_SECS", "7200"),
             ("REMOVAL_DELAY_SECS", "0"),
@@ -2736,7 +2708,6 @@ mod tests {
             budget_per_tick: Some(40),
             idle_secs: 600,
         };
-        want2.allow_resolution_downgrade = true;
         want2.cdn_first_read_bytes = 12 * 1024 * 1024;
         want2.episode_file_names = EpisodeNames::Original;
         want2.jellyfin = Some(JellyfinConfig {
@@ -2764,7 +2735,6 @@ mod tests {
             ("SCRAPER_PROXY_URL", " "),
             ("SCRAPER_MIN_INTERVAL_MS", "0"),
             ("DEDUP_REMOVE_DUPLICATES", "yes"),
-            ("ALLOW_RESOLUTION_DOWNGRADE", "maybe"),
             ("WATCHLIST_SYNC_INTERVAL_SECS", "5"),
             ("EPISODE_CHECK_INTERVAL_SECS", "5"),
             ("REMOVAL_DELAY_SECS", "a week"),
@@ -2911,7 +2881,7 @@ mod tests {
     }
 
     /// Each moved variable, a value it can take and another value it can take.
-    const VALUES: [(&str, &str, &str); 30] = [
+    const VALUES: [(&str, &str, &str); 29] = [
         ("RD_API_TOKEN", "rd-SECRET-a", "rd-SECRET-b"),
         ("TORBOX_API_KEY", "tb-SECRET-a", "tb-SECRET-b"),
         (
@@ -2945,7 +2915,6 @@ mod tests {
         ("UPGRADE_BUDGET_PER_TICK", "40", "50"),
         ("UPGRADE_IDLE_SECS", "600", "60"),
         ("DEDUP_REMOVE_DUPLICATES", "false", "true"),
-        ("ALLOW_RESOLUTION_DOWNGRADE", "true", "false"),
         ("SCAN_INTERVAL_SECS", "120", "180"),
         ("WATCHLIST_SYNC_INTERVAL_SECS", "600", "1200"),
         ("EPISODE_CHECK_INTERVAL_SECS", "7200", "600"),
@@ -4141,11 +4110,6 @@ mod tests {
         switch_field("dedup_remove_duplicates", &read, &|u: &UpgradeSettings| {
             u.dedup_remove_duplicates
         });
-        switch_field(
-            "allow_resolution_downgrade",
-            &read,
-            &|u: &UpgradeSettings| u.allow_resolution_downgrade,
-        );
     }
 
     #[test]
@@ -4335,7 +4299,6 @@ mod tests {
                 ("upgrade_interval_secs", "600"),
                 ("upgrade_budget_per_tick", "4294967295"),
                 ("upgrade_idle_secs", "18446744073709551615"),
-                ("allow_resolution_downgrade", "on"),
             ]),
             env(&[]),
         ] {
@@ -4348,7 +4311,6 @@ mod tests {
             assert_eq!(c.upgrade.budget_per_tick, u.upgrade_budget_per_tick);
             assert_eq!(c.upgrade.idle_secs, u.upgrade_idle_secs);
             assert_eq!(c.dedup_remove_duplicates, u.dedup_remove_duplicates);
-            assert_eq!(c.allow_resolution_downgrade, u.allow_resolution_downgrade);
         }
 
         for form in [
@@ -4405,22 +4367,20 @@ mod tests {
     /// on in the new values. The upgrade engine is on while its interval is not 0.
     #[test]
     fn a_switch_that_deletes_is_turned_on_only_from_off() {
-        use DeletingSwitch::{RemoveDuplicates, ResolutionDowngrade, UpgradeEngine};
+        use DeletingSwitch::{RemoveDuplicates, UpgradeEngine};
         let all_off = UpgradeSettings {
             upgrade_interval_secs: 0,
             dedup_remove_duplicates: false,
-            allow_resolution_downgrade: false,
             ..UpgradeSettings::default()
         };
         let all_on = UpgradeSettings {
             upgrade_interval_secs: 600,
             dedup_remove_duplicates: true,
-            allow_resolution_downgrade: true,
             ..UpgradeSettings::default()
         };
         assert_eq!(
             switches_turned_on(&all_off, &all_on),
-            vec![UpgradeEngine, RemoveDuplicates, ResolutionDowngrade]
+            vec![UpgradeEngine, RemoveDuplicates]
         );
         assert!(switches_turned_on(&all_on, &all_on).is_empty(), "left on");
         assert!(
@@ -4440,7 +4400,6 @@ mod tests {
         for (switch, field) in [
             (UpgradeEngine, "upgrade_interval_secs"),
             (RemoveDuplicates, "dedup_remove_duplicates"),
-            (ResolutionDowngrade, "allow_resolution_downgrade"),
         ] {
             assert_eq!(switch.field(), field);
             let one_on = |on: &UpgradeSettings| {
@@ -4448,7 +4407,6 @@ mod tests {
                 match switch {
                     UpgradeEngine => u.upgrade_interval_secs = on.upgrade_interval_secs,
                     RemoveDuplicates => u.dedup_remove_duplicates = true,
-                    ResolutionDowngrade => u.allow_resolution_downgrade = true,
                 }
                 u
             };
@@ -4462,26 +4420,24 @@ mod tests {
     /// for nothing else.
     #[test]
     fn a_switch_turned_on_without_its_tick_is_unticked() {
-        use DeletingSwitch::{RemoveDuplicates, ResolutionDowngrade, UpgradeEngine};
+        use DeletingSwitch::{RemoveDuplicates, UpgradeEngine};
         let off = UpgradeSettings {
             upgrade_interval_secs: 0,
             dedup_remove_duplicates: false,
-            allow_resolution_downgrade: false,
             ..UpgradeSettings::default()
         };
         let on = UpgradeSettings {
             upgrade_interval_secs: 600,
             dedup_remove_duplicates: true,
-            allow_resolution_downgrade: true,
             ..UpgradeSettings::default()
         };
         assert_eq!(
             unticked(&off, &on, &|_| false),
-            vec![UpgradeEngine, RemoveDuplicates, ResolutionDowngrade]
+            vec![UpgradeEngine, RemoveDuplicates]
         );
         assert_eq!(
             unticked(&off, &on, &|switch| switch == RemoveDuplicates),
-            vec![UpgradeEngine, ResolutionDowngrade]
+            vec![UpgradeEngine]
         );
         assert!(unticked(&off, &on, &|_| true).is_empty());
         assert!(unticked(&on, &on, &|_| false).is_empty(), "left on");

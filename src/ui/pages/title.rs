@@ -2718,7 +2718,6 @@ mod tests {
                 &records,
                 &[],
                 &present,
-                crate::selection::RepointRules::of(&r.app.config.get()),
                 &prefs,
                 tables.decided(),
             );

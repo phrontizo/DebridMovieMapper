@@ -1184,7 +1184,7 @@ async fn scan_tick(
             );
         }
         // Bound the otherwise append-only upgrade_checks cursor table: drop rows for titles that
-        // have left the library (removal / dedup / downgrade prune) so it can't grow unbounded
+        // have left the library (removal / dedup) so it can't grow unbounded
         // over the deployment's lifetime — same rationale as the blacklist prune above.
         let cursors = store.prune_upgrade_checks_not_owned().await;
         if cursors > 0 {
@@ -1902,7 +1902,6 @@ async fn scan_tick(
         Duration::from_secs(config.upgrade.idle_secs),
         &hidden_ids,
         &current_data,
-        crate::selection::RepointRules::of(&config),
         &config.acquisition.prefs,
     )
     .await;
@@ -2282,9 +2281,8 @@ pub(crate) fn media_type_of(kind: MediaKind) -> MediaType {
 /// folders too, before the torrent's ([`crate::release::NamedKinds`]). A resolution or a source
 /// neither name tags is recorded as 0 — UNKNOWN, the lowest at its resolution (see
 /// [`crate::points::is_unknown_quality`]), so a known cached release may replace it. A file ABOVE
-/// the resolution ceiling keeps its real resolution: recording it as `None` would make it read as
-/// unknown-lowest, whereas it must stay under the corrective-downgrade rules
-/// (`ALLOW_RESOLUTION_DOWNGRADE`).
+/// the resolution ceiling keeps its real resolution, whose points it is compared by like any other
+/// (rule 26 of the points design).
 ///
 /// A summary is flagged `unverified` iff the file isn't MKV/MP4 — a container the probe can never
 /// read (e.g. `.avi`), so the upgrade pass may replace it with an equal-quality checked copy. A
@@ -2384,14 +2382,14 @@ pub(crate) struct Backfilled {
 /// A copy with NO quality, whatever its torrent's origin, takes the reading: one version 9 recorded
 /// before quality capture or as `None` for sitting above the ceiling, a fetched row the step to
 /// version 10 carried with a null quality, or a record waiting for TMDB to place its files.
-/// Without one it reads as unknown-lowest, and the upgrade engine would treat an over-ceiling copy
-/// as unknown instead of keeping it under the corrective-downgrade rules.
+/// Without one it reads as unknown-lowest, and the upgrade engine would replace a 2160p copy with
+/// any release of a known kind.
 ///
 /// A copy of a torrent added directly whose quality leaves an axis untagged (a resolution or source
 /// tier of 0) that its file name now tags is healed: older builds read no resolution glued in by
 /// underscores (`Movie_2019_2160p_UHD_BluRay`), so such a 2160p copy was recorded as
 /// unknown-lowest, and the upgrade engine would have replaced it with a cached 1080p release and
-/// deleted it with no `ALLOW_RESOLUTION_DOWNGRADE`. The new reading is written only when it tags an
+/// deleted it. The new reading is written only when it tags an
 /// axis the stored one left at 0 and untags none, and it keeps the stored `unverified` flag
 /// (`observe` sets it on a copy whose tracks or audio it could not check), so a healed unchecked
 /// copy is still replaced by a checked one. A copy DMM fetched, the replacement of one added
@@ -3505,9 +3503,8 @@ pub(crate) struct DedupPlan {
 /// ([`crate::selection::copy_tags_wrong_audio`] under `prefs` with `AUDIO_LANGUAGE` resolved from any
 /// record of the title that records its languages, [`crate::selection::title_audio_prefs`]), so a dub
 /// never makes a right-language copy redundant; under the default `AUDIO_LANGUAGE=original` a title
-/// with no recorded language has no dub, as for acquisition. `MAX_RESOLUTION` plays no part: a copy
-/// above it is never ranked down for it (a corrective downgrade is the upgrade engine's job, under
-/// `ALLOW_RESOLUTION_DOWNGRADE`).
+/// with no recorded language has no dub, as for acquisition. `MAX_RESOLUTION` plays no part
+/// (rule 26 of the points design).
 ///
 /// A torrent serves its copies when its record counts, is settled (`Verified`), has its files read
 /// (rule 25), and its torrent is in `files`, the torrents the caller can serve with their file
@@ -3647,7 +3644,6 @@ pub(crate) struct AfterTheSwap<'a> {
     /// The file lists at hand, by lowercased hash.
     pub files: &'a HashMap<String, &'a crate::rd_client::TorrentInfo>,
     pub prefs: &'a crate::config::QualityPrefs,
-    pub rules: crate::selection::RepointRules,
     pub decided: crate::selection::Decided<'a>,
 }
 
@@ -3657,14 +3653,13 @@ pub(crate) struct AfterTheSwap<'a> {
 /// unread-files design), but not of a file of a torrent added by hand read with the wrong sound less
 /// than a day ago (ruling AJ, [`crate::languages::Judged::settled_at`]). That is enough for a film or
 /// an episode whose slot the staged copy takes, since the visit has compared the quality of those
-/// files, and for a file above the highest resolution while downgrades are on. A pack replaced whole
-/// can hold a file of an episode whose slot names another copy, which nothing has compared (ruling 76
-/// of the points plan). There the staged copy counts as any other copy left, and each of those must
-/// also serve the film or the episode at least as well, as dedup compares the two
-/// ([`WeighedCopy::serves_at_least_as_well_as`], ruling W): a far worse copy that happens to be
-/// there costs no checked one. A copy left is one of a counting `Verified` record outside
-/// `replaced`, not turned away for the film or the episode, whose torrent is the staged one, or is
-/// there to serve and no open pick's. The hashes are lowercased.
+/// files. A pack replaced whole can hold a file of an episode whose slot names another copy, which
+/// nothing has compared (ruling 76 of the points plan). There the staged copy counts as any other
+/// copy left, and each of those must also serve the film or the episode at least as well, as dedup
+/// compares the two ([`WeighedCopy::serves_at_least_as_well_as`], ruling W): a far worse copy that
+/// happens to be there costs no checked one. A copy left is one of a counting `Verified` record
+/// outside `replaced`, not turned away for the film or the episode, whose torrent is the staged one,
+/// or is there to serve and no open pick's. The hashes are lowercased.
 ///
 /// The scan may not have placed the files of a copy adopted in this visit yet. The file its slot
 /// names then answers for the film or the episode, at the quality of its release with the kinds
@@ -3757,17 +3752,6 @@ pub(crate) fn irreplaceable_torrents(
         };
         of_title
     };
-    // The copies the visit replaces for their resolution, among those whose file was placed.
-    let replaced_for_its_resolution = |rec: &crate::torrents::TorrentRecord| {
-        copies_in(rec)
-            .into_iter()
-            .filter(|(_, file)| {
-                let served = crate::selection::served_quality(file.quality.as_ref(), &file.path);
-                after.rules.replaces(served.as_ref())
-            })
-            .map(|(copy, _)| copy)
-            .collect::<std::collections::HashSet<CopyOf>>()
-    };
     let mut going = Vec::new();
     let mut left = Vec::new();
     for (hash, rec) in records {
@@ -3775,7 +3759,7 @@ pub(crate) fn irreplaceable_torrents(
         let staged = hash.eq_ignore_ascii_case(after.staged);
         if replaced.contains(&hash) {
             let copies = copies_of(&hash, rec, false);
-            going.push((hash, copies, replaced_for_its_resolution(rec)));
+            going.push((hash, copies));
         } else if rec.counts()
             && rec.status == OwnedStatus::Verified
             && (staged || (after.present.contains(&hash) && !decided.open(&hash)))
@@ -3783,13 +3767,12 @@ pub(crate) fn irreplaceable_torrents(
             left.push((staged, copies_of(&hash, rec, !staged)));
         }
     }
-    // `for_its_resolution`: the old copy is one of [`replaced_for_its_resolution`].
-    let replaceable = |copy: &CopyOf, old: &[WeighedCopy], for_its_resolution: bool| {
+    let replaceable = |copy: &CopyOf, old: &[WeighedCopy]| {
         let slot = slots.get(copy.slot().as_str());
         let is_moved = slot.is_some_and(|entry| entry.hash.eq_ignore_ascii_case(after.staged));
         left.iter().any(|(staged, copies)| {
             let takes_the_place = |new: &WeighedCopy, old: &WeighedCopy| {
-                if *staged && (is_moved || for_its_resolution) {
+                if *staged && is_moved {
                     !new.turned_away
                         && !old.newly_wrong
                         && crate::languages::may_replace(new.standing, old.standing)
@@ -3807,11 +3790,11 @@ pub(crate) fn irreplaceable_torrents(
     };
     going
         .into_iter()
-        .filter(|(_, copies, above)| {
+        .filter(|(_, copies)| {
             let mut copies = copies.iter();
-            copies.any(|(copy, old)| !replaceable(copy, old, above.contains(copy)))
+            copies.any(|(copy, old)| !replaceable(copy, old))
         })
-        .map(|(hash, ..)| hash)
+        .map(|(hash, _)| hash)
         .collect()
 }
 
@@ -4232,9 +4215,9 @@ pub(crate) fn episode_copy_files(
 /// upgrade swap in flight (the staged hash is recorded owned before the selection is repointed and
 /// the copies it replaces pruned), so dedup removes no torrent that holds it: for an ordinary
 /// upgrade the better new copy wins dedup anyway, but where dedup prefers the OLD copy it would
-/// delete the just-staged one while the swap then prunes the old one, losing both — a corrective
-/// downgrade (`ALLOW_RESOLUTION_DOWNGRADE`), an over-ceiling pack correction, and a consolidation
-/// pack that ranks below the singles covering it by less than the step. Time-bounded by
+/// delete the just-staged one while the swap then prunes the old one, losing both: a copy that
+/// takes the place of a pick above the highest resolution, and a consolidation pack that ranks
+/// below the singles covering it by less than the step. Time-bounded by
 /// `UPGRADE_IDLE_SECS`; the swap itself re-checks the staged copy is still owned before it prunes.
 /// Pure, for testability.
 pub(crate) fn fresh_dedup_groups(
@@ -4423,9 +4406,9 @@ pub(crate) async fn dedup_owned(
     // records a staged hash owned BEFORE it repoints the selection and prunes the copies it
     // replaces. For an ordinary upgrade the better new copy wins dedup, but a concurrent dedup tick
     // (separate task) that preferred the OLD copy would delete the just-staged one while the swap
-    // then prunes the old one, losing BOTH (permanent for a pure-mirror title): a corrective
-    // downgrade, an over-ceiling pack correction, or a consolidation pack that ranks below the
-    // singles covering it by less than the step ([`fresh_dedup_groups`]). Leaving every torrent
+    // then prunes the old one, losing BOTH (permanent for a pure-mirror title): a copy that takes
+    // the place of a pick above the highest resolution, or a consolidation pack that ranks below
+    // the singles covering it by less than the step ([`fresh_dedup_groups`]). Leaving every torrent
     // that holds such a title lets an in-flight swap finish; a genuine duplicate is reclaimed on a
     // later pass once the stage settles. Removing fewer torrents than planned is always safe: each
     // planned removal's copies are served by torrents the plan keeps.
@@ -6875,26 +6858,34 @@ mod tests {
         // cached release may replace it).
         let untagged = quality("The Matrix (1999).mkv");
         assert_eq!(res_tier(&untagged), (0, 0));
-        assert!(crate::points::is_unknown_quality(&untagged, 1080));
+        assert!(crate::points::is_unknown_quality(&untagged));
         // Resolution tagged but no source → recorded with the known axis, still unknown.
         let partial = quality("Movie.1080p.mkv");
         assert_eq!(res_tier(&partial), (1080, 0));
-        assert!(crate::points::is_unknown_quality(&partial, 1080));
+        assert!(crate::points::is_unknown_quality(&partial));
         // Both resolution and source tagged → known.
         let q = quality("Movie.2020.1080p.BluRay.x264.mkv");
         assert!(q.cached);
         assert_eq!(q.resolution, 1080);
         assert!(q.source_tier > 0);
-        assert!(!crate::points::is_unknown_quality(&q, 1080));
+        assert!(!crate::points::is_unknown_quality(&q));
         // ABOVE the ceiling → its real resolution is recorded (it used to be dropped to `None`, which
-        // would now read as unknown-lowest): never unknown, so only a gated corrective downgrade can
-        // replace it — whatever its source tier.
+        // would now read as unknown-lowest), so it is compared by the points of that. With its source
+        // untagged it is unknown like any such copy, and keeps its resolution as a floor.
         let over = quality("Movie.2020.2160p.WEB-DL.x265.mkv");
         assert_eq!(res_tier(&over), (2160, 3_000));
         let over_untagged = quality("Some.Show.S04E08.2160p.WEBMux.HDR.HEVC.mkv");
         assert_eq!(over_untagged.resolution, 2160);
-        assert!(!crate::points::is_unknown_quality(&over, 1080));
-        assert!(!crate::points::is_unknown_quality(&over_untagged, 1080));
+        assert!(!crate::points::is_unknown_quality(&over));
+        assert!(crate::points::is_unknown_quality(&over_untagged));
+        let prefs = crate::languages::fixtures::prefs();
+        for copy in [&over, &over_untagged] {
+            assert_eq!(
+                crate::points::improvement(copy, &qs(1080, 8_000), &prefs),
+                crate::points::Improvement::None,
+                "{copy:?}"
+            );
+        }
         // A mirrored MKV/MP4 has not been probed but is assumed fine until it is read (flagging every
         // mirror copy would churn the whole library through the upgrade pass) → not flagged.
         assert!(!q.unverified, "a mirrored .mkv is not flagged unverified");
@@ -6954,8 +6945,8 @@ mod tests {
     /// Episode files are often untagged while the TORRENT name carries the quality ("Show (S02)
     /// (1080p) (WebDL)" holding "S02E01.mkv"). `mirror_quality` fills every axis the file name
     /// leaves untagged from the torrent name, so such a copy isn't ranked unknown-lowest — and a
-    /// "2160p" torrent with untagged files keeps its over-ceiling resolution, so only the gated
-    /// corrective downgrade can replace it. An axis the FILE name tags always wins.
+    /// "2160p" torrent with untagged files keeps the points of its resolution. An axis the FILE name
+    /// tags always wins.
     #[test]
     fn mirror_quality_fills_untagged_axes_from_the_torrent_name() {
         let info = |torrent: &str, path: &str| crate::rd_client::TorrentInfo {
@@ -6988,7 +6979,7 @@ mod tests {
             (1080, web),
             "both axes from the torrent name"
         );
-        assert!(!crate::points::is_unknown_quality(&both, 1080));
+        assert!(!crate::points::is_unknown_quality(&both));
 
         let tier_only = quality(
             "Another Show Temporada 3 [BluRay 1080p]",
@@ -7015,7 +7006,7 @@ mod tests {
             over.resolution, 2160,
             "an over-ceiling torrent name is honoured"
         );
-        assert!(!crate::points::is_unknown_quality(&over, 1080));
+        assert!(!crate::points::is_unknown_quality(&over));
 
         let neither = quality("The Show", "The Show - S01E01.mkv");
         assert_eq!(
@@ -7276,12 +7267,12 @@ mod tests {
     /// Before the parser read a resolution glued in by underscores (`_2160p_`), a mirror copy of
     /// `Movie_2019_2160p_UHD_BluRay_x265.mkv` was recorded at resolution 0 (unknown, the lowest) with
     /// its source tier read, and nothing re-derived a recorded quality: the upgrade engine would then
-    /// replace a 2160p film with any cached 1080p release and delete it, with no
-    /// `ALLOW_RESOLUTION_DOWNGRADE`. The backfill re-derives such a mirror record's quality when the
-    /// file names now tag an axis it left at 0. An engine record, which holds its scraped release's
-    /// quality, keeps its axes and takes the codec alone, and a record whose names still tag nothing
-    /// new is left alone. A record added directly that `observe` flagged `unverified` (its audio
-    /// could not be checked) keeps the flag through the heal, so the upgrade pass still replaces it.
+    /// replace a 2160p film with any cached 1080p release and delete it. The backfill re-derives such
+    /// a mirror record's quality when the file names now tag an axis it left at 0. An engine record,
+    /// which holds its scraped release's quality, keeps its axes and takes the codec alone, and a
+    /// record whose names still tag nothing new is left alone. A record added directly that
+    /// `observe` flagged `unverified` (its audio could not be checked) keeps the flag through the
+    /// heal, so the upgrade pass still replaces it.
     #[tokio::test]
     async fn backfill_owned_quality_heals_a_mirror_quality_left_untagged_by_an_older_parser() {
         let store = Store::in_memory();
@@ -7353,12 +7344,12 @@ mod tests {
             .quality
             .unwrap();
         assert_eq!(healed.resolution, 2160);
-        assert!(!crate::points::is_unknown_quality(&healed, 1080));
+        assert!(!crate::points::is_unknown_quality(&healed));
         let cached_1080 = qs(1080, 6_000);
         assert_ne!(
             crate::points::improvement(&healed, &cached_1080, &prefs),
             crate::points::Improvement::Upgrade,
-            "a 1080p release no longer reads as an ungated upgrade of the 2160p copy"
+            "a 1080p release no longer reads as an upgrade of the 2160p copy"
         );
         assert_eq!(
             store.get_owned("eng".into()).await.unwrap().quality,
@@ -7881,7 +7872,7 @@ mod tests {
             .quality
             .expect("backfilled");
         assert_eq!(q.resolution, 2160);
-        assert!(!crate::points::is_unknown_quality(&q, 1080));
+        assert!(!crate::points::is_unknown_quality(&q));
     }
 
     /// The same for a mirror record whose files are read: its film's copy, which has no quality,
@@ -7909,7 +7900,7 @@ mod tests {
             .quality
             .expect("backfilled");
         assert_eq!(q.resolution, 2160);
-        assert!(!crate::points::is_unknown_quality(&q, 1080));
+        assert!(!crate::points::is_unknown_quality(&q));
     }
 
     /// A listed torrent whose cached info lists no video file (a lapsed TorBox entry, or one first
@@ -12546,9 +12537,54 @@ mod tests {
         assert!(plan_.remove.is_empty(), "E2's only other provider is worse");
     }
 
-    /// Dedup never ranks by `MAX_RESOLUTION`: a copy above the ceiling is not ranked down for it (the
-    /// corrective downgrade is the upgrade engine's job under `ALLOW_RESOLUTION_DOWNGRADE`), and one
-    /// whose tier is untagged is not unknown-lowest either.
+    /// Rules 20 and 26 of the points design, for a film held at 2160p and at 1080p under a limit of
+    /// 1080p: the one with fewer points goes as the duplicate, whichever of them the slot names.
+    #[test]
+    fn plan_dedup_keeps_the_copy_with_more_points_above_the_ceiling_or_within_it() {
+        type Change = fn(&mut crate::points::Points);
+        let cases: [(&str, Change, &str); 3] = [
+            ("the starting points", |_| {}, "within"),
+            ("Never", |p| p.p2160.never = true, "above"),
+            ("fewer points", |p| p.p2160.points = 900, "above"),
+        ];
+        let records = recs(vec![
+            ("above", skyfall_at("Above.mkv", 2160)),
+            ("within", skyfall_at("Within.mkv", 1080)),
+        ]);
+        let read = readings(vec![
+            ("above", "Above.mkv", english()),
+            ("within", "Within.mkv", english()),
+        ]);
+        let listing = listing_of(&records);
+        for (case, change, goes) in cases {
+            let mut prefs = crate::languages::fixtures::prefs();
+            change(&mut prefs.points);
+            assert_eq!(
+                prefs.max_resolution,
+                crate::config::MaxResolution::P1080,
+                "the limit"
+            );
+            let tables = crate::selection::DecidedTables {
+                judged: Judged::of(&records, &read, &Keeps::new(), &prefs),
+                ..Default::default()
+            };
+            for on in ["above", "within"] {
+                let plan = plan_dedup(
+                    &records,
+                    &every_title(&records),
+                    &[slot_on(crate::store::movie_slot(SKYFALL), on)],
+                    &files_of(&listing),
+                    &prefs,
+                    &Default::default(),
+                    tables.decided(),
+                );
+                assert_eq!(removed(&plan), [goes], "{case}, the slot on {on}");
+            }
+        }
+    }
+
+    /// Dedup never ranks by `MAX_RESOLUTION`: with the starting points a copy above the ceiling is
+    /// not ranked down for it, and one whose tier is untagged keeps its resolution as a floor.
     #[test]
     fn plan_dedup_never_trades_an_over_ceiling_copy_down() {
         use crate::scraper::MediaKind::{Movie, Series};
@@ -13143,10 +13179,6 @@ mod tests {
                 &records,
                 &slot,
                 &listing.iter().collect::<Vec<_>>(),
-                crate::selection::RepointRules {
-                    max_resolution: 2160,
-                    allow_resolution_downgrade: false,
-                },
                 &prefs,
                 tables.decided(),
             );
@@ -13173,10 +13205,6 @@ mod tests {
                     present: &hset(&["mkv", "avi", "new"]),
                     files: &files_of(&listing),
                     prefs: &prefs,
-                    rules: crate::selection::RepointRules {
-                        max_resolution: 1080,
-                        allow_resolution_downgrade: false,
-                    },
                     decided: tables.decided(),
                 },
             );
@@ -20874,10 +20902,11 @@ mod dedup_owned_tests {
         assert!(store.get_owned("worse".into()).await.is_some());
     }
 
-    /// A corrective downgrade in flight: the upgrade engine has recorded its staged 1080p copy and
-    /// is about to prune the 2160p one. Quality-first dedup prefers the OLD copy, so without the
-    /// fresh-title skip it would delete the just-staged one and the swap would then prune the old
-    /// one — both copies lost. The control (the staged copy no longer fresh) is deduped as usual.
+    /// A pick above the highest resolution on its way out: the upgrade engine has recorded its staged
+    /// 1080p copy and is about to prune the 2160p one. Quality-first dedup prefers the OLD copy, so
+    /// without the fresh-title skip it would delete the just-staged one and the swap would then
+    /// prune the old one — both copies lost. The control (the staged copy no longer fresh) is deduped
+    /// as usual.
     #[tokio::test]
     async fn skips_a_title_with_a_freshly_staged_copy() {
         for fresh in [true, false] {

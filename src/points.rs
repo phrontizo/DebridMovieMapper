@@ -4,7 +4,7 @@
 //! `docs/superpowers/specs/2026-12-21-points-design.md`. No I/O.
 
 use crate::config::QualityPrefs;
-use crate::release::{QualitySummary, ReleaseInfo};
+use crate::release::QualitySummary;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::ops::RangeInclusive;
@@ -522,8 +522,8 @@ impl Points {
 
 /// A copy's place among the copies of its film or episode; the greater serves (rules 20 and 22).
 /// The derived `Ord` goes field by field. Two copies of equal rank are as good as each other, and
-/// nothing moves or goes for the difference. The highest resolution plays no part: replacing a copy
-/// above it is the upgrade engine's job, under `ALLOW_RESOLUTION_DOWNGRADE`.
+/// nothing moves or goes for the difference. The highest resolution plays no part: it limits only
+/// what DMM fetches (rule 26).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct Rank {
     /// None of its kinds is ruled out.
@@ -674,58 +674,46 @@ pub fn revalued(q: Option<&QualitySummary>, old: &Points, new: &Points) -> Reval
 
 /// Whether the resolution or the source of `q` is not known. Such a copy counts as the lowest in
 /// the other rows (rule 7), and any known release of at least its points replaces it
-/// ([`improvement`]). A copy above `ceiling` (`MAX_RESOLUTION`) never counts as unknown: its
-/// resolution is known and higher than anything DMM would fetch, so replacing it is a corrective
-/// downgrade, under `ALLOW_RESOLUTION_DOWNGRADE`, whatever its source.
-pub fn is_unknown_quality(q: &QualitySummary, ceiling: u16) -> bool {
-    !is_above(q, ceiling) && !q.kinds().known()
+/// ([`improvement`]).
+pub fn is_unknown_quality(q: &QualitySummary) -> bool {
+    !q.kinds().known()
 }
 
-/// The direction of a beneficial swap under the current prefs, or `None`.
+/// Whether the upgrade engine may take a release of quality `candidate` at all: it is ready, it was
+/// read or has nothing to be read, it is within the highest resolution (rule 26), and none of its
+/// kinds is ruled out.
+pub fn may_be_taken(candidate: &QualitySummary, prefs: &QualityPrefs) -> bool {
+    candidate.cached
+        && !candidate.kinds_due
+        && !is_above(candidate, prefs.max_resolution.height())
+        && prefs.points.ruled_out(&candidate.kinds()).is_none()
+}
+
+/// What a swap under the current prefs would be worth.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Improvement {
     None,
     Upgrade,
-    Downgrade,
 }
 
 /// Whether replacing the copy of quality `current` by the release of quality `candidate` is worth
-/// it under `prefs` (rules 18 to 22 and 26), and in which direction. The upgrade engine adopts only
-/// a release whose probe passes, so a `candidate` counts as checked.
+/// it under `prefs` (rules 18 to 22 and 26). The upgrade engine adopts only a release whose probe
+/// passes, so a `candidate` counts as checked. The highest resolution limits the candidate alone
+/// ([`may_be_taken`]).
 ///
-/// A `Downgrade` corrects a copy above the highest resolution, whatever the points. Within it an
-/// `Upgrade` always has a greater [`Rank`] than the copy it replaces: the step more points, or the
-/// same points and what the copy lacks, a check or a known resolution and source, or a kind that is
-/// not ruled out. Such a swap is therefore not undone later, by another one, by dedup or by a
-/// repoint (`every_improvement_ranks_higher`). A pack that gathers a season ([`may_gather`]) is no
+/// An `Upgrade` always has a greater [`Rank`] than the copy it replaces: the step more points, or
+/// the same points and what the copy lacks, a check or a known resolution and source, or a kind
+/// that is not ruled out. Such a swap is therefore not undone later, by another one, by dedup or by
+/// a repoint (`every_improvement_ranks_higher`). A pack that gathers a season ([`may_gather`]) is no
 /// `Upgrade`, and this says nothing of it.
-///
-/// A `current` above the highest resolution gives only `Downgrade`s and any other only `Upgrade`s,
-/// which `upgrade::rank_changes` relies on.
 pub fn improvement(
     current: &QualitySummary,
     candidate: &QualitySummary,
     prefs: &QualityPrefs,
 ) -> Improvement {
-    let highest = prefs.max_resolution.height();
     let points = &prefs.points;
     let (cur, cand) = (current.kinds(), candidate.kinds());
-    if !candidate.cached
-        || candidate.kinds_due
-        || is_above(candidate, highest)
-        || points.ruled_out(&cand).is_some()
-    {
-        return Improvement::None;
-    }
-    if is_above(current, highest) {
-        // A release that gives no resolution may be above the limit too, and the copy it would
-        // delete is known.
-        return match cand.resolution {
-            Some(_) => Improvement::Downgrade,
-            None => Improvement::None,
-        };
-    }
-    if current.kinds_due {
+    if !may_be_taken(candidate, prefs) || current.kinds_due {
         return Improvement::None;
     }
     let worth_it = if points.ruled_out(&cur).is_some() {
@@ -748,10 +736,9 @@ pub fn improvement(
 /// deletes them all. `None` as a quality is a copy with none recorded, which counts as
 /// [`QualitySummary::unknown`], and the answer is `None` when there is no copy.
 ///
-/// It is the copy of the greatest [`Rank`] within the highest resolution, the first of equal ones,
-/// so that a release that improves on it improves on every other. Where all are above the highest
-/// resolution it is the one that is over by most. The bar counts as not read while any of the
-/// copies does, since the swap would delete that one too (rule 19).
+/// It is the copy of the greatest [`Rank`], the first of equal ones, so that a release that improves
+/// on it improves on every other. The bar counts as not read while any of the copies does, since
+/// the swap would delete that one too (rule 19).
 ///
 /// Each copy carries a `T` beside its quality, such as its torrent or what its file counts as, and
 /// the bar comes with what the copy that sets it carries.
@@ -759,22 +746,13 @@ pub fn bar<T: Clone>(
     prefs: &QualityPrefs,
     copies: impl IntoIterator<Item = (Option<QualitySummary>, T)>,
 ) -> Option<(QualitySummary, T)> {
-    let highest = prefs.max_resolution.height();
     let mut due = false;
     let mut best: Option<(QualitySummary, T)> = None;
     for (q, carried) in copies {
         due |= Rank::due(q.as_ref());
         let q = q.unwrap_or_else(QualitySummary::unknown);
-        let sets_it = best.as_ref().is_none_or(|(b, _)| {
-            match (is_above(&q, highest), is_above(b, highest)) {
-                (false, true) => true,
-                (true, false) => false,
-                (false, false) => rank(Some(&q), prefs) > rank(Some(b), prefs),
-                // The higher resolution sorts first.
-                (true, true) => q.kinds().resolution < b.kinds().resolution,
-            }
-        });
-        if sets_it {
+        let ranks_higher = |b: &QualitySummary| rank(Some(&q), prefs) > rank(Some(b), prefs);
+        if best.as_ref().is_none_or(|(b, _)| ranks_higher(b)) {
             best = Some((q, carried));
         }
     }
@@ -800,96 +778,40 @@ pub fn gains_the_step(
 }
 
 /// Which of `copies`, those of one film, set no bar for a release while they do not serve the film
-/// (rulings 43 and 50 of the points plan): those that rank above the best checked copy within the
-/// highest resolution, though a slot would not leave that one for them ([`Weight::may_displace`]),
-/// such as an AVI of the same resolution. Beside a checked copy that serves, such a copy gets no
+/// (rulings 43 and 50 of the points plan): those that rank above the best checked copy, though a
+/// slot would not leave that one for them ([`Weight::may_displace`]), such as an AVI of the same
+/// resolution. Beside a checked copy that serves, such a copy gets no
 /// slot and costs that one nothing, so it must not hold back its replacement. Whether it is the
 /// copy that serves is the caller's to ask, and that one always sets the bar. One that still has to
 /// be read is not among them: it holds back every swap ([`bar`]).
 pub fn set_no_bar(prefs: &QualityPrefs, copies: &[Option<QualitySummary>]) -> Vec<bool> {
-    let highest = prefs.max_resolution.height();
-    // The weight of each copy within the highest resolution. One above it sets no bar beside them.
-    let weights: Vec<Option<Weight>> = copies
-        .iter()
-        .map(|q| {
-            let within = q.as_ref().is_some_and(|q| !is_above(q, highest));
-            within.then(|| Weight::of(q.as_ref(), prefs))
-        })
-        .collect();
-    let checked = weights.iter().flatten().filter(|w| w.rank.checked);
-    let best_checked = checked.max_by_key(|w| w.rank);
-    let sets_none = |copy: &Option<Weight>| {
-        copy.zip(best_checked.copied()).is_some_and(|(copy, best)| {
-            !copy.due && !best.due && copy.rank > best.rank && !copy.may_displace(&best)
-        })
+    let weigh = |q: &Option<QualitySummary>| Weight::of(q.as_ref(), prefs);
+    let checked = copies.iter().map(weigh).filter(|w| w.rank.checked);
+    let Some(best) = checked.max_by_key(|w| w.rank) else {
+        return vec![false; copies.len()];
     };
-    weights.iter().map(sets_none).collect()
-}
-
-/// The copy of the greatest [`Rank`] among `copies` within the highest resolution whose kinds are
-/// not ruled out: what a corrective downgrade must not go below ([`drop_downgrades_below`]). `None`
-/// when there is none; a copy with no quality is passed over.
-pub fn best_within(
-    prefs: &QualityPrefs,
-    copies: impl IntoIterator<Item = Option<QualitySummary>>,
-) -> Option<QualitySummary> {
-    let highest = prefs.max_resolution.height();
-    copies
-        .into_iter()
-        .flatten()
-        .filter(|q| !is_above(q, highest) && rank(Some(q), prefs).allowed)
-        .max_by_key(|q| rank(Some(q), prefs))
-}
-
-/// Whether the change `imp` to a release of quality `candidate` is no corrective downgrade that
-/// ranks below `floor`, the title's [`best_within`]. Where a pick above the highest resolution sets
-/// the bar alone, every release within the limit corrects it, one worse than another copy of the
-/// title too, and the swap would delete that copy with the pick.
-pub fn stays_above(
-    floor: Option<&QualitySummary>,
-    imp: Improvement,
-    candidate: &QualitySummary,
-    prefs: &QualityPrefs,
-) -> bool {
-    imp != Improvement::Downgrade
-        || floor.is_none_or(|floor| rank(Some(candidate), prefs) >= rank(Some(floor), prefs))
-}
-
-/// Drop the corrective downgrades of `ranked` that go below `floor` ([`stays_above`]).
-pub fn drop_downgrades_below(
-    ranked: &mut Vec<(ReleaseInfo, Improvement)>,
-    floor: Option<&QualitySummary>,
-    prefs: &QualityPrefs,
-) {
-    ranked.retain(|(r, imp)| stays_above(floor, *imp, &QualitySummary::of_candidate(r), prefs));
+    let sets_none =
+        |copy: Weight| !copy.due && !best.due && copy.rank > best.rank && !copy.may_displace(&best);
+    copies.iter().map(weigh).map(sets_none).collect()
 }
 
 /// Whether an episode may go from the copy `owned` into a pack that serves it at `pack` (rule 23):
 /// when it loses less than the step, or when `owned` alone is ruled out. The resolution and the
-/// source of `pack` must be known, and neither may still have to be read (rule 19). A copy above
-/// the highest resolution is never gathered: replacing one is a corrective downgrade.
+/// source of `pack` must be known, and neither may still have to be read (rule 19).
+///
+/// A pack gives an episode up for a single only for an `Upgrade` ([`improvement`]), so for the whole
+/// step. One pack and one single therefore never trade an episode in turn. That promise is for the
+/// pair: a third copy can lead back to the first in steps that are each allowed. It does not
+/// repeat, since consolidation leaves a season that a pack holds alone. A single that stays beside
+/// the pack with more points keeps its slot (`upgrade::left_to_better_copies`).
 pub fn may_gather(pack: &QualitySummary, owned: &QualitySummary, prefs: &QualityPrefs) -> bool {
     let points = &prefs.points;
     let (into, from) = (pack.kinds(), owned.kinds());
-    if points.ruled_out(&into).is_some()
-        || pack.kinds_due
-        || owned.kinds_due
-        || is_above(owned, prefs.max_resolution.height())
-    {
+    if points.ruled_out(&into).is_some() || pack.kinds_due || owned.kinds_due {
         return false;
     }
     points.ruled_out(&from).is_some()
         || (into.known() && points.total(&from) - points.total(&into) < i64::from(points.step))
-}
-
-/// Whether a pack that serves an episode at `served` may give it up for `single` (rule 23): only
-/// for an `Upgrade`, so for the whole step, where gathering the episode again needs a loss of less
-/// than it. One pack and one single therefore never trade an episode in turn. That promise is for
-/// the pair: a third copy can lead back to the first in steps that are each allowed. It does not
-/// repeat, since consolidation leaves a season that a pack holds alone. A single that stays beside
-/// the pack with more points keeps its slot (`upgrade::left_to_better_copies`).
-pub fn may_split(single: &QualitySummary, served: &QualitySummary, prefs: &QualityPrefs) -> bool {
-    improvement(served, single, prefs) == Improvement::Upgrade
 }
 
 /// Whether the source of `candidate` has at least the points of the source of `current`, whatever
@@ -1683,7 +1605,7 @@ mod tests {
         assert!(upgrades > 100_000, "{upgrades}");
     }
 
-    /// Rule 19, unless it is above the highest resolution, which does not go by the points.
+    /// Rule 19, above the highest resolution too.
     #[test]
     fn a_copy_not_read_for_its_picture_is_never_replaced() {
         let best = copy(Kinds {
@@ -1698,15 +1620,50 @@ mod tests {
                     unverified,
                     ..held.clone()
                 };
-                let above = held.resolution > 1080;
-                let expected = if above {
-                    Improvement::Downgrade
-                } else {
-                    Improvement::None
-                };
-                assert_eq!(improvement(&unread, &best, &prefs), expected, "{unread:?}");
+                let answer = improvement(&unread, &best, &prefs);
+                assert_eq!(answer, Improvement::None, "{unread:?}");
             }
         }
+    }
+
+    /// Rule 26: the highest resolution limits the release alone. A copy above it is improved on as
+    /// the same copy is where the limit is as high, by any release within the lower one.
+    #[test]
+    fn a_copy_above_the_highest_resolution_is_compared_by_its_points() {
+        let never_2160 = Points {
+            p2160: never(),
+            ..Points::default()
+        };
+        let lower_first = Points {
+            p2160: kind(900),
+            ..Points::default()
+        };
+        for points in [Points::default(), never_2160, lower_first] {
+            let high = with(points);
+            let low = QualityPrefs {
+                max_resolution: crate::config::MaxResolution::P1080,
+                ..high.clone()
+            };
+            for cur in every_kinds().into_iter().map(copy) {
+                for cand in every_kinds().into_iter().map(copy).step_by(7) {
+                    let expected = if is_above(&cand, 1080) {
+                        Improvement::None
+                    } else {
+                        improvement(&cur, &cand, &high)
+                    };
+                    assert_eq!(improvement(&cur, &cand, &low), expected, "{cur:?} {cand:?}");
+                    assert_eq!(rank(Some(&cur), &low), rank(Some(&cur), &high));
+                }
+            }
+        }
+        let (above, remux) = (q(2160, 3_000), q(1080, 8_000));
+        let mut prefs = prefs();
+        assert_eq!(improvement(&above, &remux, &prefs), Improvement::None);
+        prefs.points.p2160 = kind(900);
+        assert_eq!(improvement(&above, &remux, &prefs), Improvement::Upgrade);
+        prefs.points.p2160 = never();
+        let lesser = q(480, 1_000);
+        assert_eq!(improvement(&above, &lesser, &prefs), Improvement::Upgrade);
     }
 
     /// Rule 19: a swap of a film deletes each of its copies, so it waits for all of them.
@@ -1730,17 +1687,6 @@ mod tests {
             assert_eq!(both.kinds(), read.kinds(), "the read copy sets the bar");
             assert_eq!(improvement(&both, &remux, &prefs), Improvement::None);
         }
-    }
-
-    /// A release whose name says nothing.
-    fn unnamed() -> crate::release::ReleaseInfo {
-        crate::release::parse(&crate::release::RawCandidate {
-            name: String::new(),
-            description: String::new(),
-            info_hash: String::new(),
-            file_idx: None,
-            file_name: None,
-        })
     }
 
     #[test]
@@ -1924,7 +1870,7 @@ mod tests {
         // Beside another copy that one sets the bar.
         let copies = [(Some(dolby_vision.clone()), 0), (Some(sd.clone()), 1)];
         assert_eq!(bar(&prefs, copies).unwrap().1, 1);
-        // Above the highest resolution it is still under that switch.
+        // Above the highest resolution too (rule 26).
         let above = QualitySummary {
             resolution: 2160,
             ..dolby_vision.clone()
@@ -1933,7 +1879,7 @@ mod tests {
             max_resolution: crate::config::MaxResolution::P1080,
             ..prefs
         };
-        assert_eq!(improvement(&above, &sd, &prefs), Improvement::Downgrade);
+        assert_eq!(improvement(&above, &sd, &prefs), Improvement::Upgrade);
         assert_eq!(
             improvement(&above, &dolby_vision, &prefs),
             Improvement::None
@@ -1971,10 +1917,7 @@ mod tests {
         let remux = q(1080, 8_000);
         assert!(is_above(&above, 1080));
         assert!(!is_above(&within, 1080));
-        assert_eq!(
-            improvement(&above, &remux, &prefs()),
-            Improvement::Downgrade
-        );
+        assert_eq!(improvement(&above, &remux, &prefs()), Improvement::None);
         assert_eq!(improvement(&remux, &above, &prefs()), Improvement::None);
         assert_eq!(improvement(&within, &remux, &prefs()), Improvement::Upgrade);
         assert_eq!(
@@ -1982,7 +1925,7 @@ mod tests {
             rank(Some(&q(720, 3_000)), &prefs())
         );
         assert_eq!(
-            bar(&prefs(), [(Some(above), 0), (Some(within), 1)])
+            bar(&prefs(), [(Some(within), 0), (Some(above), 1)])
                 .unwrap()
                 .1,
             1
@@ -2063,12 +2006,10 @@ mod tests {
             (vec![Some(q(720, 0)), Some(q(720, 0))], Some(0)),
             // A checked copy before an unchecked one of its points.
             (vec![known(1080).map(unchecked), known(1080)], Some(1)),
-            // A copy above the highest resolution never sets the bar beside one within it, known
-            // or not.
-            (vec![Some(q(2160, 8_000)), known(720)], Some(1)),
-            (vec![Some(q(2160, 8_000)), Some(q(1080, 0)), None], Some(1)),
-            (vec![Some(q(2160, 8_000)), None], Some(1)),
-            // Of two above it, the one that is over by most.
+            // The highest resolution, 1080p here, plays no part (rule 26).
+            (vec![known(720), Some(q(2160, 8_000))], Some(1)),
+            (vec![None, Some(q(1080, 0)), Some(q(2160, 8_000))], Some(2)),
+            (vec![None, Some(q(2160, 8_000))], Some(1)),
             (vec![Some(q(1440, 8_000)), Some(q(2160, 1_000))], Some(1)),
         ] {
             assert_eq!(bar_of(&copies), at, "{copies:?}");
@@ -2083,85 +2024,9 @@ mod tests {
         );
     }
 
-    /// Ruling 25: the floor goes by the points, so 1080p that an admin scored above 2160p is kept
-    /// from a 2160p release, and the other way round with the starting points.
-    #[test]
-    fn a_downgrade_goes_below_no_copy_the_points_put_above_it() {
-        let release = |resolution| crate::release::ReleaseInfo {
-            resolution: Some(resolution),
-            source: crate::release::Source::Web,
-            ..unnamed()
-        };
-        let left = |points: Points, owned: u16| {
-            let prefs = with(points);
-            let floor = best_within(&prefs, [Some(q(owned, 3_000)), None]);
-            let mut ranked: Vec<_> = [1080, 1440]
-                .map(|r| (release(r), Improvement::Downgrade))
-                .into();
-            drop_downgrades_below(&mut ranked, floor.as_ref(), &prefs);
-            let left = ranked.into_iter().filter_map(|(r, _)| r.resolution);
-            left.collect::<Vec<u16>>()
-        };
-        let lower_first = Points {
-            p1080: kind(3_000),
-            ..Points::default()
-        };
-        assert_eq!(left(Points::default(), 1080), [1080, 1440]);
-        assert_eq!(left(Points::default(), 1440), [1440]);
-        assert_eq!(left(lower_first.clone(), 1080), [1080]);
-        assert_eq!(left(lower_first, 1440), [1080, 1440]);
-        // A copy that is ruled out keeps nothing off.
-        let never_1440 = Points {
-            p1440: never(),
-            ..Points::default()
-        };
-        assert_eq!(left(never_1440, 1440), [1080, 1440]);
-    }
-
-    #[test]
-    fn a_downgrade_goes_no_lower_than_a_copy_within_the_highest_resolution() {
-        let floor = |copies: Vec<Option<QualitySummary>>| best_within(&prefs(), copies);
-        assert_eq!(floor(vec![]), None);
-        assert_eq!(floor(vec![None, Some(q(2160, 8_000))]), None);
-        let untagged = q(1080, 0);
-        assert_eq!(
-            floor(vec![
-                Some(q(720, 3_000)),
-                Some(untagged.clone()),
-                Some(q(2160, 8_000)),
-            ]),
-            Some(untagged.clone()),
-            "a copy whose source is unknown counts"
-        );
-
-        let release = |resolution| crate::release::ReleaseInfo {
-            resolution,
-            ..unnamed()
-        };
-        let ranked = || {
-            vec![
-                (release(Some(1080)), Improvement::Downgrade),
-                (release(Some(720)), Improvement::Downgrade),
-                (release(None), Improvement::Downgrade),
-                (release(Some(720)), Improvement::Upgrade),
-                (release(None), Improvement::Upgrade),
-            ]
-        };
-        let left = |floor: Option<&QualitySummary>| {
-            let mut ranked = ranked();
-            drop_downgrades_below(&mut ranked, floor, &prefs());
-            let left = ranked.into_iter().map(|(r, imp)| (r.resolution, imp));
-            left.collect::<Vec<_>>()
-        };
-        assert_eq!(
-            left(Some(&untagged)),
-            [
-                (Some(1080), Improvement::Downgrade),
-                (Some(720), Improvement::Upgrade),
-                (None, Improvement::Upgrade),
-            ]
-        );
-        assert_eq!(left(None).len(), 5);
+    /// Whether a pack that serves an episode at `served` gives it up for `single`.
+    fn may_split(single: &QualitySummary, served: &QualitySummary, prefs: &QualityPrefs) -> bool {
+        improvement(served, single, prefs) == Improvement::Upgrade
     }
 
     /// Rule 23: into a pack for a loss of less than the step, and out of one for the whole step.
@@ -2199,7 +2064,7 @@ mod tests {
 
     /// Rules 19, 22, 23 and 26 at the pack.
     #[test]
-    fn a_pack_takes_no_unread_episode_none_above_the_limit_and_none_for_a_ruled_out_kind() {
+    fn a_pack_takes_no_unread_episode_and_one_above_the_limit_by_its_points() {
         let step_more = q(1080, 8_000);
         let web = q(1080, 3_000);
         assert!(may_gather(&step_more, &web, &prefs()));
@@ -2210,10 +2075,11 @@ mod tests {
         assert!(!may_gather(&step_more, &due(&web), &prefs()));
         assert!(!may_gather(&due(&step_more), &web, &prefs()));
         assert!(!may_split(&step_more, &due(&web), &prefs()));
-        // With 1080p above 2160p in points, the pack would gain, and still takes no such copy.
+        // A copy above the highest resolution goes where the pack has the points.
+        assert!(!may_gather(&step_more, &q(2160, 3_000), &prefs()));
         let mut lower_first = prefs();
         lower_first.points.p1080 = kind(3_000);
-        assert!(!may_gather(&web, &q(2160, 3_000), &lower_first));
+        assert!(may_gather(&web, &q(2160, 3_000), &lower_first));
         let mut never_web = prefs();
         never_web.points.web = never();
         assert!(may_gather(&q(720, 1_000), &web, &never_web));

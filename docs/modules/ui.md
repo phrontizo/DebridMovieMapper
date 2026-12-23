@@ -242,14 +242,14 @@ Then `settings_defaults` says rule 27 of the two switches as the screen draws th
 The upgrade engine counts as on unless `upgrades_from_form` reads its interval as off (0 or an off word), and the removal of duplicates while its box is ticked.
 With both on, it says `SETTINGS_DEFAULTS`, "The upgrade engine and the removal of duplicates are on. Going on means you have read what each of them deletes, which the sentences below say."; with one on, "The upgrade engine is on." or "The removal of duplicates is on.", then "Going on means you have read what it deletes, which the sentence below says."; and with neither on, nothing, as after an environment that seeded `UPGRADE_INTERVAL_SECS=0` and `DEDUP_REMOVE_DUPLICATES=false` (`going_on_from_the_settings_screen_stands_for_the_ticks_of_the_two_defaults_that_are_on`).
 Each switch that deletes carries the page's sentence (rule 27).
-The upgrade engine and the removal of duplicates draw no tick, since going on stands for it; the resolution downgrade draws its tick while it is off, as on the page.
+Neither draws a tick, since going on stands for it.
 The screen ends with the moved variables the environment sets (`AppState::env_moved`), by name and never with a value, under "These environment variables are set, and DMM no longer needs them: the database keeps their settings now, and the Settings page changes them. They can be taken out of the environment." (rule 28); with none set there is no list.
 
 `POST /ui/setup/settings` reads the four groups with the page's form functions and saves them to the record in one `AppState::change_settings`.
-A value outside its limits, or a switch that deletes turned on without its tick (`settings::unticked`, with the upgrade engine's and the removal of duplicates' ticks counted as given), refuses the form with 400, the messages beside their fields and "Nothing on this screen was saved. The message beside each marked field says why.", and saves nothing.
+A value outside its limits refuses the form with 400, the messages beside their fields and "Nothing on this screen was saved. The message beside each marked field says why.", and saves nothing.
 A save marks `settings_done`.
 The setup gate holds back the upgrade pass, the removals and every fetch until the confirmation, whatever the switches say (`the_setup_gate_holds_whatever_the_settings_screen_turns_on`).
-The selection repoint, which reads the resolution downgrade switch, is not behind the gate; it deletes nothing.
+The selection repoint is not behind the gate; it deletes nothing.
 
 ### The confirmation
 
@@ -468,6 +468,8 @@ Each of the four groups' forms carries, in a hidden field (`quality_drawn`, `lib
 The quality group is hashed without the record's two switches for HEVC and HDR, which its form does not show and which follow the points, so a save of the points leaves a quality form good (`the_old_switches_are_gone`).
 Under the saves lock the fingerprint is worked out again from the record as it is then, and a form whose fingerprint differs was drawn before another save of its group, from another tab or by another admin (`drawn_stale`).
 Such a form saves nothing, since it would put back every field of the group the other save changed, the removal delay and the highest resolution among them (rule 10): the page answers 409 with "These settings were changed after this form was drawn, from another tab or by another admin, so nothing was saved. They are shown as they are now: look at them again and save once more." above the group as it is now (`STALE_FORM`, `a_form_drawn_before_another_save_of_its_group_saves_nothing`).
+A build before 23 December 2026 counted one switch more in the upgrades group, `allow_resolution_downgrade`, so for that group a fingerprint worked out with the switch, on or off, matches too (`drawn_with_the_old_switch`).
+A page left open over the update therefore still saves, and what it sends for the switch is ignored (`a_form_drawn_while_there_was_a_switch_for_copies_above_the_limit_saves`).
 A form that carries no fingerprint, or an empty one, built by hand or left open from a build before the fingerprint, is refused in the same way, with 409 and nothing saved (`carries_no_fingerprint`).
 Since nothing shows that the group changed, the sentence above it is its own, `UNMARKED_FORM`: "This form carried no mark of when it was drawn, as a form left open from an earlier version of this page does, so nothing was saved. The settings are shown as they are now: look at them again and save once more."
 The group drawn under it carries its fingerprint, so the page's own form sent again goes through, and the log line of each refusal says which of the two it was (`a_form_with_no_fingerprint_saves_nothing`).
@@ -503,14 +505,13 @@ That field carries `aria-invalid="true"` and an `aria-describedby` that names th
 The other groups show the stored values.
 When the record cannot be read at the save, the database holds none, the store refuses the write, a client cannot be built, or, for a Jellyfin save, the users cannot be read, the page answers 500 with "The settings could not be saved, and nothing was changed. Try again.", and the error goes to the log at warn.
 
-Three switches delete (rule 9): the upgrade engine, which is on while the upgrade interval is not 0, removing duplicates, and replacing copies above the highest resolution.
+Two switches delete (rule 9): the upgrade engine, which is on while the upgrade interval is not 0, and removing duplicates.
 Each carries a sentence that says what it deletes:
 
 - Beside the upgrade interval: "Every interval, the upgrade engine looks for better releases of the titles in the library. When it finds one, it puts it in place and deletes the copy it replaces, and a copy added at the debrid service can be replaced too. It also gathers a show's single episodes into a whole season and deletes the single episodes. It changes a copy only once that copy has not been read for the idle time below."
 - Beside "Remove duplicates": "When the library holds a title more than once, this deletes the extra copies: it keeps the best copy of a film, and for a show the copies that between them hold every episode. A copy added at the debrid service can be deleted too. Off, the copies it would delete are only listed in the log, though a second copy of the very same release is deleted either way."
-- Beside "Replace copies above the highest resolution": "When a copy in the library is above the highest resolution, the upgrade engine replaces it with one within the limit and deletes it. A copy with nothing to replace it is kept. Off, a copy above the limit stays as it is."
 
-While a switch is off in the stored record, a tick follows it: "I have read what the upgrade engine deletes.", "I have read what removing duplicates deletes." or "I have read what replacing copies above the highest resolution deletes."
+While a switch is off in the stored record, a tick follows it: "I have read what the upgrade engine deletes." or "I have read what removing duplicates deletes."
 A page drawn after a refusal reads the record again, so it also draws the tick of each switch the refusal names, which another save may have turned on in between (`ticks_to_draw`).
 A save that turns a switch on, off in the stored record and on in the form, is refused without that switch's tick, with "Tick the box to say you have read what this deletes." beside the tick.
 The upgrades save asks this inside the function `change_settings` applies (`settings::unticked`), so whether the switch was off is asked of the record the save changes.
@@ -518,7 +519,7 @@ A save that leaves a switch on, or turns it off, needs no tick.
 
 The fields that can bring a removal forward carry a sentence and no tick (rule 10):
 
-- The highest resolution: "A change can bring a deletion forward. When you raise it, the upgrade engine can replace copies with ones of a higher resolution. When you lower it while copies above the highest resolution are replaced (under upgrades and clean-up), the copies above the new limit are replaced. A copy that is replaced is deleted."
+- The highest resolution: "It limits what DMM fetches. When you raise it, the upgrade engine can replace copies with ones of a higher resolution, and deletes the copies it replaces. When you lower it, the copies you have above the new limit are still compared by their points, so they stay until a release within the limit scores enough more. To have them replaced, set their resolution to Never under the points."
 - The audio language: "A change also applies to the copies the library already has, a day after you make it. Until then no copy is replaced or removed as a duplicate, so you can put it back. After that, the upgrade engine replaces the copies whose sound is not in the new language. It replaces at most 20 copies a run, whatever the reason. Each copy still being checked is checked against the new language at once, and one that fails is deleted."
 - The subtitle language: "A change also applies to the copies the library already has, a day after you make it. Until then no copy is replaced or removed as a duplicate, so you can put it back. After that, the upgrade engine replaces the copies without subtitles in the new language when it finds a release that has them, with as many points and no worse a source. It replaces at most 20 copies a run, whatever the reason. Each copy still being checked is checked against the new language at once, and one that fails is deleted."
 - The removal delay: "A title on no list leaves the library this long after its last entry came off. Shortening it brings forward the removal of every title already leaving."

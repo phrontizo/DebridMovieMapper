@@ -10,7 +10,7 @@ use crate::app_state::{AppState, SettingsNotChanged};
 use crate::error::AppError;
 use crate::settings::{
     advanced_from_form, debrid_from_form, jellyfin_from_form, library_from_form, quality_from_form,
-    unticked, upgrades_from_form, DeletingSwitch, FieldError, JellyfinForm, Settings,
+    upgrades_from_form, DeletingSwitch, FieldError, JellyfinForm, Settings,
 };
 use crate::setup::{Changing, SetupStep};
 use crate::store::Store;
@@ -18,9 +18,8 @@ use crate::ui::http::{redirect, Form};
 use crate::ui::pages::message;
 use crate::ui::pages::settings::{
     carries_no_fingerprint, connection_outcome, drawn_field, drawn_stale, group_fields, is_ticked,
-    secrets_set, stored_values, test_stored, tick_name, ticks_to_draw, unusable, Connection, Group,
-    GroupRefusal, Outcome, PendingChange, Place, Saver, SETUP_LIBRARY_BUSY, SETUP_SYNC_BUSY,
-    STALE_FORM, TICK_NEEDED, UNMARKED_FORM,
+    secrets_set, stored_values, test_stored, unusable, Connection, Group, GroupRefusal, Outcome,
+    PendingChange, Place, Saver, SETUP_LIBRARY_BUSY, SETUP_SYNC_BUSY, STALE_FORM, UNMARKED_FORM,
 };
 use crate::ui::UiService;
 use dav_server::body::Body;
@@ -102,15 +101,6 @@ const SETTINGS_GROUPS: [Group; 4] = [
     Group::Upgrades,
     Group::Advanced,
 ];
-
-/// Whether going on from the settings screen stands for `switch`'s tick (rule 27): the upgrade
-/// engine's and the removal of duplicates', which are on by default.
-fn stands_for_tick(switch: DeletingSwitch) -> bool {
-    matches!(
-        switch,
-        DeletingSwitch::UpgradeEngine | DeletingSwitch::RemoveDuplicates
-    )
-}
 
 /// What a refused form shows again: the form as sent, whose secrets are never drawn, the message
 /// beside each field it names, and the sentence above each group that has one.
@@ -550,8 +540,8 @@ fn changes_to_mark(connection: Connection, form: &Form, stored: &Settings) -> Ch
 /// The settings screen (rules 27 and 28): the quality, library, upgrade and clean-up, and advanced
 /// groups, drawn as the Settings page draws them ([`group_fields`]), in one form with one save,
 /// with the sentence of each switch that deletes. The upgrade engine and the removal of
-/// duplicates draw no tick, since going on stands for it; the resolution downgrade draws its tick
-/// while it is off, as on the page. It ends with the moved variables the environment sets
+/// duplicates draw no tick, since going on stands for it (rule 27). It ends with the moved
+/// variables the environment sets
 /// (`AppState::env_moved`), by name. With `problems`, the form as it was sent and why it was
 /// refused, and the sentence above the groups says what is true of the switches as that form drew
 /// them ([`settings_defaults`]). With `stale`, the screen is drawn as the record holds it now,
@@ -574,10 +564,6 @@ pub(super) async fn settings_screen(
     };
     let set = secrets_set(&stored);
     let errors = problems.map_or(&[][..], |p| p.errors.as_slice());
-    let ticks: Vec<DeletingSwitch> = ticks_to_draw(&stored.upgrades, errors)
-        .into_iter()
-        .filter(|switch| !stands_for_tick(*switch))
-        .collect();
     let env = &ui.app.env_moved;
     setup_page(
         status,
@@ -599,7 +585,7 @@ pub(super) async fn settings_screen(
                     @let heading = format!("{}-heading", group.slug());
                     section aria-labelledby=(heading) {
                         h3 id=(heading) { (group.heading()) }
-                        (group_fields(group, &values, errors, &ticks, &set, Place::Setup))
+                        (group_fields(group, &values, errors, &[], &set, Place::Setup))
                     }
                 }
                 button.primary type="submit" { "Next: confirm" }
@@ -621,11 +607,11 @@ pub(super) async fn settings_screen(
 
 /// `POST /ui/setup/settings`: the four groups of the settings screen, read with the Settings
 /// page's form functions and saved to the record in one save (`AppState::change_settings`), which
-/// assigns those groups only. A value outside its limits refuses the form, and a switch that
-/// deletes which the form turns on needs its tick (`settings::unticked`), except the two that
-/// going on stands for. Either refusal saves nothing, and so does a form one of whose groups was
-/// saved since it was drawn ([`drawn_stale`]), or that left out a group's fingerprint
-/// ([`carries_no_fingerprint`]), each with 409 and a sentence of its own. Once saved, the screen
+/// assigns those groups only. A value outside its limits refuses the form. A switch that deletes
+/// needs no tick, since going on stands for it (rule 27). A refusal saves nothing, and so does a
+/// form one of whose groups was saved since it was drawn ([`drawn_stale`]), or that left out a
+/// group's fingerprint ([`carries_no_fingerprint`]), each with 409 and a sentence of its own. Once
+/// saved, the screen
 /// is marked sent and accepted. The setup gate holds back the upgrade pass, the removals and every
 /// fetch until the confirmation, whatever the switches say.
 pub(super) async fn post_settings(ui: &UiService, mut s: Setup, form: &Form) -> Response<Body> {
@@ -657,10 +643,6 @@ pub(super) async fn post_settings(ui: &UiService, mut s: Setup, form: &Form) -> 
     };
     // The save runs in a task of its own (`AppState::change_settings`), so its change owns what it
     // reads of the form.
-    let ticks: Vec<DeletingSwitch> = DeletingSwitch::ALL
-        .into_iter()
-        .filter(|switch| stands_for_tick(*switch) || is_ticked(form.get(tick_name(*switch))))
-        .collect();
     let drawn: Vec<(Group, Option<String>)> = SETTINGS_GROUPS
         .into_iter()
         .map(|group| {
@@ -689,17 +671,6 @@ pub(super) async fn post_settings(ui: &UiService, mut s: Setup, form: &Form) -> 
             {
                 return Err(GroupRefusal::Stale);
             }
-            let ticked = |switch| ticks.contains(&switch);
-            let refused: Vec<FieldError> = unticked(&record.upgrades, &upgrades, &ticked)
-                .into_iter()
-                .map(|switch| FieldError {
-                    field: tick_name(switch),
-                    message: TICK_NEEDED.to_string(),
-                })
-                .collect();
-            if !refused.is_empty() {
-                return Err(GroupRefusal::Fields(refused));
-            }
             quality.put_in(&mut record.quality);
             record.library = library;
             record.upgrades = upgrades;
@@ -708,8 +679,8 @@ pub(super) async fn post_settings(ui: &UiService, mut s: Setup, form: &Form) -> 
         })
         .await;
     match saved {
-        // The change above never refuses as unchanged, which only the Settings page's saves of one
-        // group do; values that are as stored are as good as saved.
+        // The change above never refuses as unchanged, or for a field, which only the Settings
+        // page's saves of one group do; values that are as stored are as good as saved.
         Ok(()) | Err(SettingsNotChanged::Refused(GroupRefusal::Unchanged)) => {
             info!("Setup saved the quality, library, upgrade and advanced settings");
             s.draft.settings_done = true;
@@ -754,7 +725,7 @@ mod tests {
     use crate::store::title_key;
     use crate::test_loopback::Loopback;
     use crate::ui::html::wording::{assert_wording, assert_wording_naming, SETTINGS_NAMES};
-    use crate::ui::pages::settings::{DEDUP_SENTENCE, DOWNGRADE_SENTENCE, UPGRADE_ENGINE_SENTENCE};
+    use crate::ui::pages::settings::{DEDUP_SENTENCE, UPGRADE_ENGINE_SENTENCE};
     use crate::ui::pages::setup::UNLINKED;
     use crate::ui::test_support::*;
     use crate::ui::UiService;
@@ -1827,7 +1798,7 @@ mod tests {
 
     /// Rules 27 and 9: the settings screen shows the four groups that are not connections, and
     /// with them the sentence of each switch that deletes. The upgrade engine and the removal of
-    /// duplicates need no tick; the resolution downgrade, off, has its tick.
+    /// duplicates need no tick.
     #[tokio::test]
     async fn the_settings_screen_shows_the_four_groups_and_what_each_switch_that_deletes_deletes() {
         let f = before_setup(None).await;
@@ -1846,12 +1817,7 @@ mod tests {
                 "{heading}: {body}"
             );
         }
-        for sentence in [
-            UPGRADE_ENGINE_SENTENCE,
-            DEDUP_SENTENCE,
-            DOWNGRADE_SENTENCE,
-            SETTINGS_DEFAULTS,
-        ] {
+        for sentence in [UPGRADE_ENGINE_SENTENCE, DEDUP_SENTENCE, SETTINGS_DEFAULTS] {
             assert!(body.contains(sentence), "{sentence}: {body}");
         }
         // Each sentence above the groups reads at the first go, with DMM as the program.
@@ -1867,10 +1833,6 @@ mod tests {
         assert!(!body.contains(r#"name="upgrade_engine_read""#), "{body}");
         assert!(
             !body.contains(r#"name="dedup_remove_duplicates_read""#),
-            "{body}"
-        );
-        assert!(
-            body.contains(r#"name="allow_resolution_downgrade_read""#),
             "{body}"
         );
         assert!(!body.contains(r#"name="token""#), "no connection: {body}");
@@ -2039,12 +2001,11 @@ mod tests {
     }
 
     /// Rule 27 and decision 5 of Task 10: going on from the settings screen stands for the ticks of
-    /// the upgrade engine and the removal of duplicates, whatever the record held before; the
-    /// resolution downgrade needs its tick, as on the Settings page. The four groups are saved to
-    /// the record in one save, and a value out of its limits saves nothing. B-M2 of the final
-    /// review: the sentence above the groups says only what is true of the switches drawn below
-    /// it, so a record with both off draws none, one with one on names that one, and one with both
-    /// on names both.
+    /// the upgrade engine and the removal of duplicates, whatever the record held before. The four
+    /// groups are saved to the record in one save, and a value out of its limits saves nothing. B-M2
+    /// of the final review: the sentence above the groups says only what is true of the switches
+    /// drawn below it, so a record with both off draws none, one with one on names that one, and one
+    /// with both on names both.
     #[tokio::test]
     async fn going_on_from_the_settings_screen_stands_for_the_ticks_of_the_two_defaults_that_are_on(
     ) {
@@ -2075,39 +2036,18 @@ mod tests {
         ));
         crate::settings::save(&f.store, &record).await.unwrap();
 
-        let refused = |field: &'static str, sentence: &'static str| {
-            move |body: &str| {
-                assert!(field_block(body, field).contains(sentence), "{body}");
-            }
-        };
-        for (typed, field, sentence) in [
-            (
-                vec![
-                    ("allow_resolution_downgrade", "on"),
-                    ("removal_delay_secs", "4567"),
-                ],
-                "allow_resolution_downgrade_read",
-                TICK_NEEDED,
-            ),
-            (
-                vec![("removal_delay_secs", "soon")],
-                "removal_delay_secs",
-                "",
-            ),
-        ] {
-            let resp =
-                f.ui.handle(post("/ui/setup/settings", &settings_form(&record, &typed)))
-                    .await;
-            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{field}");
-            let body = body_text(resp).await;
-            refused(field, sentence)(&body);
-            assert!(
-                field_block(&body, field).contains(r#"class="problem""#),
-                "{body}"
-            );
-            assert_eq!(record_of(&f.store).await, record, "{field}");
-            assert!(!stored_draft(&f.store).await.settings_done);
-        }
+        let typed = [("removal_delay_secs", "soon")];
+        let resp =
+            f.ui.handle(post("/ui/setup/settings", &settings_form(&record, &typed)))
+                .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = body_text(resp).await;
+        assert!(
+            field_block(&body, "removal_delay_secs").contains(r#"class="problem""#),
+            "{body}"
+        );
+        assert_eq!(record_of(&f.store).await, record);
+        assert!(!stored_draft(&f.store).await.settings_done);
 
         let resp =
             f.ui.handle(post(
@@ -2117,8 +2057,6 @@ mod tests {
                     &[
                         ("upgrade_interval_secs", "21600"),
                         ("dedup_remove_duplicates", "on"),
-                        ("allow_resolution_downgrade", "on"),
-                        ("allow_resolution_downgrade_read", "on"),
                         ("removal_delay_secs", "4567"),
                     ],
                 ),
@@ -2128,7 +2066,6 @@ mod tests {
         let stored = record_of(&f.store).await;
         assert_eq!(stored.upgrades.upgrade_interval_secs, 21600);
         assert!(stored.upgrades.dedup_remove_duplicates);
-        assert!(stored.upgrades.allow_resolution_downgrade);
         assert_eq!(stored.library.removal_delay_secs, 4567);
         assert_eq!(stored.debrid, record.debrid, "no connection is touched");
         assert!(stored_draft(&f.store).await.settings_done);
@@ -2178,12 +2115,11 @@ mod tests {
     }
 
     /// The setup gate holds whatever the settings screen turns on. With the connections ready and
-    /// the upgrade engine, the removal of duplicates and the resolution downgrade turned on through
-    /// the screen: the upgrade pass lists nothing; a reconcile run, whose one list holds a film the
-    /// library lacks, fetches nothing, puts nothing on a list and sets no leaving time; and a scan
-    /// tick over two identified copies of one film adds nothing and deletes neither copy nor its
-    /// record. Once setup is finished, the next tick deletes the worse copy, so the gate is what
-    /// held it back.
+    /// the upgrade engine and the removal of duplicates turned on through the screen: the upgrade
+    /// pass lists nothing; a reconcile run, whose one list holds a film the library lacks, fetches
+    /// nothing, puts nothing on a list and sets no leaving time; and a scan tick over two identified
+    /// copies of one film adds nothing and deletes neither copy nor its record. Once setup is
+    /// finished, the next tick deletes the worse copy, so the gate is what held it back.
     #[tokio::test]
     async fn the_setup_gate_holds_whatever_the_settings_screen_turns_on() {
         use crate::provider::MockProvider;
@@ -2285,8 +2221,6 @@ mod tests {
                     &[
                         ("upgrade_interval_secs", "3600"),
                         ("dedup_remove_duplicates", "on"),
-                        ("allow_resolution_downgrade", "on"),
-                        ("allow_resolution_downgrade_read", "on"),
                     ],
                 ),
             ))
@@ -2294,7 +2228,6 @@ mod tests {
         assert_eq!(location(&resp), "/ui/setup");
         let config = app.config.get();
         assert!(config.upgrade.enabled() && config.dedup_remove_duplicates);
-        assert!(config.allow_resolution_downgrade);
 
         crate::upgrade::run_upgrade_once(&app).await;
         assert_eq!(

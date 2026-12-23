@@ -426,10 +426,10 @@ The steps are (rule 24 of the settings design):
    It is shown only when it has a title to offer, and the confirmation cannot be reached before it is sent.
    What a user has watched comes from Jellyfin alone, so without a Jellyfin link nobody has finished anything and the screen is not shown.
 6. The settings: the quality, library, upgrade and clean-up, and advanced values, in one form with one save.
-   Going on stands for the tick that says the admin has read what the upgrade engine and the removal of duplicates delete (rule 27), and the screen says so of each of the two that is on, and nothing when neither is; the resolution downgrade needs its tick when it is turned on.
+   Going on stands for the tick that says the admin has read what the upgrade engine and the removal of duplicates delete (rule 27), and the screen says so of each of the two that is on, and nothing when neither is.
    The screen ends with the moved environment variables that are set, by name, and says they are no longer needed (rule 28).
    Until the confirmation the setup gate holds back the upgrade pass, dedup's removals and every fetch, whatever these switches say.
-   The selection repoint, which reads the resolution downgrade switch, is not behind the gate; it deletes nothing.
+   The selection repoint is not behind the gate; it deletes nothing.
 7. The confirmation: how many titles go on a list, how many leave and on what date, and how many episodes of the listed shows the service will start fetching; every title setup lists is in the library, so no film is fetched.
    The users, their lists and their watch state are written only when this step is confirmed, in one transaction (`Store::commit_setup`).
    Steps 2 and 6 write the settings record as their screens are sent, and a token for another account forgets the old account's records then.

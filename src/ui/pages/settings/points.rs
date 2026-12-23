@@ -19,9 +19,8 @@ use crate::points::{
     kind_words, revalued, AKind, Codec, Picture, Points, Rank, Resolution, Source, KIND_FIELDS,
 };
 use crate::rd_client::{Torrent, TorrentInfo};
-use crate::release::QualitySummary;
 use crate::scraper::MediaKind;
-use crate::selection::{plan_slots, served_quality, DecidedTables, RepointRules};
+use crate::selection::{plan_slots, served_quality, DecidedTables};
 use crate::settings::{points_from_form, QualitySettings, Settings, UpgradeSettings};
 use crate::store::{episode_of_slot, movie_slot, OwnedStatus, SelectionEntry};
 use crate::tasks::{episode_copy_files, needed_torrents, plan_dedup, serving_torrents};
@@ -302,7 +301,6 @@ struct Library {
     tables: DecidedTables,
     /// The same with every unread file taken at its names (`languages::Judged::once_read`).
     once_read: DecidedTables,
-    allow_resolution_downgrade: bool,
     remove_duplicates: bool,
     engine_on: bool,
 }
@@ -336,7 +334,6 @@ impl Library {
             holding: store.settling(crate::now_unix_secs()).await?,
             tables: DecidedTables::default(),
             once_read: DecidedTables::default(),
-            allow_resolution_downgrade: false,
             remove_duplicates: false,
             engine_on: false,
         };
@@ -362,7 +359,6 @@ impl Library {
         Ok(Library {
             tables,
             once_read,
-            allow_resolution_downgrade: config.allow_resolution_downgrade,
             remove_duplicates: config.dedup_remove_duplicates,
             engine_on: config.upgrade.enabled(),
             ..self
@@ -377,11 +373,7 @@ impl Library {
         prefs: &QualityPrefs,
     ) -> Planned {
         let present: Vec<&TorrentInfo> = self.infos.iter().collect();
-        let rules = RepointRules {
-            max_resolution: prefs.max_resolution.height(),
-            allow_resolution_downgrade: self.allow_resolution_downgrade,
-        };
-        let (made, moved) = plan_slots(records, &self.selection, &present, rules, prefs, tables);
+        let (made, moved) = plan_slots(records, &self.selection, &present, prefs, tables);
         let (of_episodes, of_films): (Vec<_>, Vec<_>) =
             (made.into_iter()).partition(|made| episode_of_slot(&made.slot).is_some());
         let slots = (of_films.into_iter().map(|c| (c.slot, c.to)))
@@ -531,7 +523,7 @@ fn affected(
 ) -> Affected {
     let mut counts = Preview::default();
     let mut copies = 0;
-    let mut ruled_out: Vec<(&str, &TorrentRecord, FileRecord, QualitySummary)> = Vec::new();
+    let mut ruled_out: Vec<(&str, &TorrentRecord, FileRecord)> = Vec::new();
     let settled =
         (records.iter()).filter(|(_, rec)| rec.counts() && rec.status == OwnedStatus::Verified);
     for (hash, rec) in settled {
@@ -543,13 +535,8 @@ fn affected(
             counts.lose += usize::from(change.points == Ordering::Less);
             counts.gain += usize::from(change.points == Ordering::Greater);
             counts.by_name_only += usize::from(Rank::due(quality.as_ref()));
-            if let (true, Some(quality)) = (change.ruled_out, quality) {
-                // Taken at its names while it is not read, as the count takes it.
-                let quality = QualitySummary {
-                    kinds_due: false,
-                    ..quality
-                };
-                ruled_out.push((hash, rec, file.clone(), quality));
+            if change.ruled_out {
+                ruled_out.push((hash, rec, file.clone()));
             }
         }
     }
@@ -580,12 +567,10 @@ fn affected(
             (&library.on_a_list, &library.leaving),
             &library.corrections,
             &library.once_read,
-            new,
-            library.allow_resolution_downgrade,
             (library.slots_after(&once_read), library.present()),
         );
-        for (hash, rec, file, quality) in &ruled_out {
-            if !is_redundant(hash) && engine.may_replace(hash, rec, file, quality) {
+        for (hash, rec, file) in &ruled_out {
+            if !is_redundant(hash) && engine.may_replace(hash, rec, file) {
                 replaceable.insert((hash.to_string(), file.path.clone()));
             }
         }
@@ -955,6 +940,7 @@ mod tests {
     use crate::points::Kind;
     use crate::probe::{Probed, Video};
     use crate::rd_client::TorrentFile;
+    use crate::release::QualitySummary;
     use crate::settings::SETTINGS_KEY;
     use crate::torrents::fixtures::{added_directly, episode_file, film, film_file, show};
     use crate::torrents::HeldTitle;
@@ -1647,22 +1633,15 @@ mod tests {
         let line = first(asked(&f, &never_h264).await);
         assert_eq!(line, format!("{RULED_OUT}{LEFT}"), "an unsplit set");
 
-        // A copy above the highest resolution goes only with its switch on, or when an admin
-        // picked it there.
+        // A copy above the highest resolution goes like any other (rule 26), picked there or not.
         let uhd = Held {
             name: "Film.2160p.BluRay.x264.mkv",
             resolution: 2160,
             ..COPY
         };
         let never_uhd = [("never_p2160", "on")];
-        for (switch, picked, does) in [
-            (false, false, LEFT),
-            (true, false, REPLACED),
-            (false, true, REPLACED),
-        ] {
-            let mut stored = record();
-            stored.upgrades.allow_resolution_downgrade = switch;
-            let f = fixture_with(&stored).await;
+        for picked in [false, true] {
+            let f = fixture().await;
             put_film(&f, 1, uhd).await;
             serve(&f, 1, uhd).await;
             if picked {
@@ -1674,7 +1653,7 @@ mod tests {
                 f.store.put_slot_picks(marks).await.unwrap();
             }
             let line = first(asked(&f, &never_uhd).await);
-            assert_eq!(line, format!("{RULED_OUT}{does}"), "{switch} {picked}");
+            assert_eq!(line, format!("{RULED_OUT}{REPLACED}"), "{picked}");
         }
 
         // A spare copy goes as a duplicate or stays, and nothing is fetched in its place.
@@ -1833,10 +1812,6 @@ mod tests {
             std::time::Duration::from_secs(300),
             &Default::default(),
             &shown,
-            crate::selection::RepointRules {
-                max_resolution: 1080,
-                allow_resolution_downgrade: false,
-            },
             &prefs,
         )
         .await;

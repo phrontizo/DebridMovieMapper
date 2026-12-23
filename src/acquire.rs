@@ -17193,10 +17193,6 @@ mod tests {
             &records,
             &selection,
             &[&single, &pack],
-            crate::selection::RepointRules {
-                max_resolution: 1080,
-                allow_resolution_downgrade: false,
-            },
             &prefs(),
             crate::selection::DecidedTables::default().decided(),
         );
@@ -17516,10 +17512,6 @@ mod tests {
             &st.all_torrents().await,
             &st.all_selection().await,
             &[&old_info, &pack_info],
-            crate::selection::RepointRules {
-                max_resolution: 1080,
-                allow_resolution_downgrade: false,
-            },
             &prefs(),
             crate::selection::DecidedTables::default().decided(),
         );

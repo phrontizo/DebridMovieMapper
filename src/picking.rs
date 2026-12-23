@@ -111,8 +111,8 @@ pub struct SlotPick {
     /// When it was picked (unix seconds).
     pub at: u64,
     /// The pick went over the resolution cap: the copy is a stopgap, which the upgrade engine
-    /// replaces with a release within the cap whether or not downgrades are allowed (rule 20 of the
-    /// numbering design). `false` for a mark stored before the field existed.
+    /// replaces with any release within the cap, whatever its points (rule 12 of the points design).
+    /// `false` for a mark stored before the field existed.
     #[serde(default)]
     pub over_the_cap: bool,
 }

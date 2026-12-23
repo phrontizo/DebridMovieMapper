@@ -102,18 +102,20 @@ Dedup and the slot therefore never disagree about the better copy (ruling 37 of 
 
 ### Replacing a copy
 
-`improvement` says whether a release improves on a copy, as `None`, `Upgrade` or `Downgrade`.
+`improvement` says whether a release improves on a copy, as `None` or `Upgrade`.
 The first line that applies decides:
 
 | The release or the copy | Answer |
 |---|---|
 | The release is not ready, still has to be read, is above the highest resolution or is of a ruled-out kind | `None` |
-| The copy is above the highest resolution | `Downgrade` for a release whose resolution is known, else `None` |
 | The copy still has to be read | `None` |
 | The copy is of a ruled-out kind | `Upgrade` |
 | The release's resolution or source is not known | `None` |
 | The copy's resolution or source is not known, or its tracks were not checked | `Upgrade` for at least as many points |
 | Any other | `Upgrade` for at least the step more points |
+
+The first line alone is `may_be_taken`: a release it lets through replaces a pick made above the highest resolution, whatever the points (rule 12, `upgrade.md`).
+No line asks whether the copy is above the highest resolution (rule 26, `a_copy_above_the_highest_resolution_is_compared_by_its_points`).
 
 An `Upgrade` always has a greater rank than the copy it replaces, since the upgrade engine adopts only a release that passes its check (`every_improvement_ranks_higher`).
 No such swap is therefore undone by another one, by dedup or by a repoint.
@@ -121,22 +123,20 @@ A pack that gathers a season is no `Upgrade` (see Packs below).
 `gains_the_step` asks for the step alone, and `is_ruled_out` says that a copy which was read is of a ruled-out kind, which is how the upgrade engine finds the copies any allowed release replaces (`upgrade.md`).
 Each better source replaces a copy of the same codec with the starting points, and HEVC alone replaces nothing (`each_better_source_replaces_a_copy_of_the_same_codec`, `hevc_alone_replaces_nothing`).
 
-`is_unknown_quality` says that the resolution or the source of a copy within the highest resolution is not known.
-A copy above it is never unknown.
+`is_unknown_quality` says that the resolution or the source of a copy is not known.
 `tagged` says which of the two a name gave, for the quality backfill.
 
 `bar` picks the copy a release has to improve on when a swap deletes several (`the_bar_is_the_best_copy_a_swap_would_delete`).
-It is the one of the greatest rank within the highest resolution, the first of equal ones, and with none within it the one that is above it by most.
+It is the one of the greatest rank, the first of equal ones.
 It counts as not read while any of the copies does, since the swap would delete that one too (`one_unread_copy_of_a_film_holds_back_the_swap_that_would_delete_it`).
 `set_no_bar` says which copies of a film are left out before `bar` is asked, unless they are the one that serves: those that rank above the best checked copy but may not displace it (`a_copy_that_could_not_take_the_slot_from_a_checked_one_sets_no_bar`, `upgrade.md`).
 The film pass leaves out a dub too, which it tells by the names and the tracks.
-`best_within` is the best copy within the highest resolution that is of no ruled-out kind, and `drop_downgrades_below` drops the corrective downgrades that rank below it (`a_downgrade_goes_below_no_copy_the_points_put_above_it`).
 
 ### Packs
 
 `may_gather` asks whether an episode may go into a pack: when it loses less than the step, and always when only its present copy is of a ruled-out kind (rule 23).
-The pack's resolution and source must be known, both files must have been read, and a copy above the highest resolution is never gathered.
-`may_split` asks whether a pack may give an episode up for a single, which it may only for an `Upgrade`.
+The pack's resolution and source must be known, and both files must have been read.
+A pack gives an episode up for a single only for an `Upgrade`.
 Gathering allows less than the step and splitting asks for all of it, so no episode goes round between one pack and one single (`no_episode_goes_round_between_a_pack_and_a_single`).
 That holds for the pair alone.
 When the single's torrent stays after the gathering, because it holds another title or a file DMM could not place, and it ranks above the pack, consolidation leaves the episode's slot on it (`upgrade::left_to_better_copies`, ruling 38 of the points plan).

@@ -1,7 +1,7 @@
 # `settings.rs`
 
 The settings record: one JSON value in the `ui_settings` table, under the key `SETTINGS_KEY` (`"settings"`), that holds every setting except the six that stay in the environment (`DB_PATH`, `PORT`, `RUST_LOG`, `UI_ALLOWED_HOSTS`, `RESET_PASSWORD_USER` and `RESET_PASSWORD`).
-`MOVED` names the 30 environment variables whose values the record holds, in the order of the record's groups.
+`MOVED` names the 29 environment variables whose values the record holds, in the order of the record's groups.
 The design is `docs/superpowers/specs/2026-11-29-settings-page-design.md`, whose numbered rules the code cites.
 
 ## The record
@@ -142,7 +142,8 @@ A blank number is the one DMM starts with, and a box that is not sent is not tic
 Anything but a whole number within the limits is refused beside its own field, with "Type a whole number from -10,000 to 10,000." for a kind and "Type a whole number from 1 to 10,000." for the step (`the_form_refuses_a_fraction_a_word_and_a_number_out_of_range`, `the_step_is_at_least_1`).
 `RESOLUTION_CHOICES` and `EPISODE_NAMES_CHOICES` are the values the record stores for the two fields the page draws as choices.
 
-`DeletingSwitch` names the three switches that delete (rule 9): `UpgradeEngine`, which is on while `upgrade_interval_secs` is not 0, `RemoveDuplicates` and `ResolutionDowngrade`.
+`DeletingSwitch` names the two switches that delete (rule 9): `UpgradeEngine`, which is on while `upgrade_interval_secs` is not 0, and `RemoveDuplicates`.
+A build before 23 December 2026 also had `allow_resolution_downgrade` in the record: a stored value of it is read past, and the next save leaves it out (`a_value_left_of_the_switch_for_copies_above_the_limit_is_ignored`).
 `DeletingSwitch::field` gives the upgrades field that turns each on, and `DeletingSwitch::is_on` says whether it is on in a group.
 `switches_turned_on(old, new)` lists the switches that are off in `old`, the stored values, and on in `new`; a switch left on, or turned off, is not listed (`a_switch_that_deletes_is_turned_on_only_from_off`).
 `unticked(old, new, ticked)` is rule 9's tick: the switches `new` turns on whose tick `ticked` says was not given, for each of which a save is refused (`a_switch_turned_on_without_its_tick_is_unticked`).

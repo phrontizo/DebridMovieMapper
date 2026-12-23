@@ -7261,9 +7261,8 @@ impl Store {
     /// Single-slot `selection` point lookup. Used by `acquire::record_verified` to gate a
     /// season-pack's episode-slot overwrite on quality (don't clobber a better single), by the
     /// upgrade engine to look up the copy a slot serves before a swap or prune (the read-gate's
-    /// `copies_serving`, an episode's served baseline, consolidation's repoint set, the over-ceiling
-    /// retention check), and by the tests. The VFS build path reads the whole map at once via
-    /// `all_selection`.
+    /// `copies_serving`, an episode's served baseline, consolidation's repoint set), and by the
+    /// tests. The VFS build path reads the whole map at once via `all_selection`.
     pub async fn get_selection(&self, slot: String) -> Option<SelectionEntry> {
         self.get_json(SELECTION_TABLE, slot, "get_selection").await
     }
@@ -8469,8 +8468,7 @@ impl Store {
 
     /// Prune `upgrade_checks` cursor rows whose `(media_type, tmdb_id)` is no longer owned. The table
     /// is otherwise append-only — `set_upgrade_checked` only ever upserts, and nothing removes a row
-    /// when a title leaves the library (the removal of a title nobody lists, dedup deletion,
-    /// downgrade prune) — so
+    /// when a title leaves the library (the removal of a title nobody lists, dedup deletion) — so
     /// like the append-only `blacklist` it needs a bound over a deployment's lifetime. Called ~daily
     /// from the scan loop. The keep-set is every title a counting record holds
     /// ([`owned_title_keys`]), keyed exactly as the upgrade job stamps the cursor

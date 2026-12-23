@@ -119,9 +119,6 @@ services:
       - UPGRADE_BUDGET_PER_TICK=${UPGRADE_BUDGET_PER_TICK:-}
       # Secs without a proxy read before a copy may be swapped, pruned or removed (default 300, min 30).
       - UPGRADE_IDLE_SECS=${UPGRADE_IDLE_SECS:-}
-      # true = replace an owned copy above MAX_RESOLUTION with a within-ceiling cached release
-      # (default false: preview, log only).
-      - ALLOW_RESOLUTION_DOWNGRADE=${ALLOW_RESOLUTION_DOWNGRADE:-}
     volumes:
       - metadata:/data
     # Overrides Dockerfile HEALTHCHECK with faster intervals for depends_on startup ordering

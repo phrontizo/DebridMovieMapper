@@ -1,6 +1,6 @@
 # Configuration
 
-Every setting the service has, with its parser, limits and fallbacks: the six it reads from the environment at every start, and the thirty the settings record in the database holds.
+Every setting the service has, with its parser, limits and fallbacks: the six it reads from the environment at every start, and the twenty-nine the settings record in the database holds.
 The README's environment-variable table is the user-facing version.
 
 ## Where the settings are kept
@@ -101,6 +101,9 @@ The first start writes the record whatever it lacks, so after a start that lacke
 ### Quality
 
 - `MAX_RESOLUTION` (default: `1080`) — hard resolution ceiling for acquisition (`720`/`1080`/`2160`, each also accepted with a `p` suffix, or the `2160` synonyms `4k`/`uhd`); candidates above it are excluded.
+  A copy the library already holds above it counts by its points like any other (rule 26 of the points design), so lowering the ceiling replaces none by itself.
+  To have such copies replaced, set their resolution to "Never" under the points, or give it fewer points than a resolution within the ceiling.
+  A copy an admin picked above the ceiling is replaced by any allowed release within it that the pick did not pass over (`docs/modules/upgrade.md`).
 - `AUDIO_LANGUAGE` (default: `original`) — required audio language: a 2-/3-letter ISO code or `original` (TMDB's original language **plus its listed `spoken_languages`** — any of them is acceptable, for both ranking and the probe; a title with no spoken languages listed behaves exactly as before, original only.
   An explicit ISO code ignores spoken languages entirely).
   A value that is not a language code (a full name, a locale, a 2-letter code `probe::is_known_language_code` doesn't know, `off`/`any`/`all`, or `und`/`mul`, which the probe knows but no parsed track carries: `config::NO_TRACK_CODES`) falls back to `original` with a warning.
@@ -167,19 +170,9 @@ The first start writes the record whatever it lacks, so after a start that lacke
   Only settled (`Verified`) copies whose files DMM has read take part (rule 25): a `Pending` acquisition, or a torrent whose files are unread, is neither removed nor allowed to displace one.
   A torrent that holds a title with a record added within `UPGRADE_IDLE_SECS` (`tasks::fresh_dedup_groups`, e.g. an upgrade stage in flight) is left out of the plan, dry-run log included, until the window passes.
   This flag doesn't govern the scan loop's same-hash duplicate deletion, which is always on (see `docs/modules/tasks.md`).
-  Nor does the dry run keep several copies of a film: an adopted movie upgrade replaces every within-ceiling owned copy of the film (`upgrade::supersede_hashes`), editions and dubs under the same TMDB id included, whatever this flag says.
+  Nor does the dry run keep several copies of a film: an adopted movie upgrade replaces every owned copy of the film, editions and dubs under the same TMDB id included, whatever this flag says.
   It prunes each torrent that held one unless rule 40 keeps it: a torrent another kept title needs, one added directly that holds a file DMM could not place or is a set DMM could not split, or one added directly whose files are unread unless its listing shows a single film (ruling 26, `upgrade::prunable_after_swap`).
   Only `UPGRADE_INTERVAL_SECS=0` stops that.
-- `ALLOW_RESOLUTION_DOWNGRADE` (default unset/`false`) — when `true`/`1`/`yes`/`on`, the upgrade engine may perform a **corrective downgrade**: when `MAX_RESOLUTION` is lowered below an owned copy, it replaces that above-ceiling copy with a ceiling-conforming CACHED release and prunes the higher-res copy (idle-gated, and only when such a replacement exists — a sole over-ceiling copy with no conforming cached release is kept).
-  It applies to engine-acquired copies (acquired under a previously-higher ceiling) and pre-existing account-mirror copies alike: a mirrored over-ceiling file has its real resolution recorded (older mirror records stored `quality: None` and are re-derived from their file names — see `docs/design/account-mirror.md`), so it is **never treated as unknown-lowest quality** — replacing it is always this gated corrective downgrade, except that a film or single episode with the wrong sound is replaced whatever this says (`docs/modules/upgrade.md`).
-  Default is a **dry-run** that only logs the planned downgrades (`upgrade: … would downgrade …`).
-  Pure quality upgrades are unaffected by this flag.
-  For a movie or a singleton episode it never takes a release that ranks below a copy within the ceiling that the title already owns, a copy whose source is untagged included (`upgrade::within_ceiling_floor`): owning a 2160p copy and an untagged 1080p copy under a 1080p ceiling, with the starting points only a cached 1080p release replaces them, never a 720p one.
-  An over-ceiling season pack (`correct_over_ceiling_packs`) has no such floor: it is replaced by the best cached within-ceiling pack covering its episodes, whatever else the show owns.
-  Only the old pack is pruned, and the scan loop's selection repoint then moves a slot to any better within-ceiling copy the show already owns for that episode.
-  An over-ceiling pack the correction could not prune (`upgrade::prunable_after_swap`) is not corrected at all: one added directly that holds a file DMM could not place (rule 31), or one that holds a copy of another kept title (rule 40).
-  Pack correction skips it before scraping, since keeping it beside a replacement would stage another pack on every visit.
-  A pack DMM fetched that holds no other kept title is corrected like any other, a file DMM could not place included.
 
 ### Advanced
 
@@ -214,12 +207,15 @@ The first start writes the record whatever it lacks, so after a start that lacke
 
 ## Retired settings
 
-`config::RETIRED_SETTINGS` names seven settings that are no longer read: `TRAKT_CLIENT_ID`, `TRAKT_CLIENT_SECRET`, `TRAKT_SYNC_INTERVAL_SECS`, `TRAKT_EPISODE_CHECK_INTERVAL_SECS`, `TRAKT_CATCHUP_LOOKBACK`, `TRAKT_ENROL_ALLOWED_HOSTS` and `REMOVE_FINISHED_SHOWS`.
+`config::RETIRED_SETTINGS` names eight settings that are no longer read: `TRAKT_CLIENT_ID`, `TRAKT_CLIENT_SECRET`, `TRAKT_SYNC_INTERVAL_SECS`, `TRAKT_EPISODE_CHECK_INTERVAL_SECS`, `TRAKT_CATCHUP_LOOKBACK`, `TRAKT_ENROL_ALLOWED_HOSTS`, `REMOVE_FINISHED_SHOWS` and `ALLOW_RESOLUTION_DOWNGRADE`.
 Each is ignored.
 Start-up logs one warning that names those of them set to a non-blank value, and carries on (`config::warn_retired_settings`).
 When `REMOVE_FINISHED_SHOWS` is among them, the warning adds "A finished title now comes off its user's list and leaves the library after REMOVAL_DELAY_SECS; mark it Keep forever in the web UI to keep it."
 Under the shipped `compose.yml` none of them is passed into the container, so the warning does not appear there.
 `WATCHLIST_SYNC_INTERVAL_SECS` and `EPISODE_CHECK_INTERVAL_SECS` take the place of the two Trakt intervals, and `UI_ALLOWED_HOSTS` that of `TRAKT_ENROL_ALLOWED_HOSTS`.
 Nothing replaces `TRAKT_CLIENT_ID`, `TRAKT_CLIENT_SECRET` or `TRAKT_CATCHUP_LOOKBACK`.
+`ALLOW_RESOLUTION_DOWNGRADE` let the upgrade engine replace the copies above `MAX_RESOLUTION`, which now count by their points like any other.
+To have them replaced, set their resolution to "Never" under the points on the Settings page.
+A database that still holds the switch, on or off, is read as if it did not.
 `REMOVE_FINISHED_SHOWS` was a safety switch whose default, `false`, only logged the finished shows the Trakt build would remove.
 Its place is taken by the list rules: a finished title comes off its user's list and leaves after `REMOVAL_DELAY_SECS`, "Keep forever" keeps it, and since `REMOVAL_DELAY_SECS` has no upper limit, a very large value in effect stops removal by the lists.

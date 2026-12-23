@@ -1,7 +1,7 @@
 # `selection.rs`
 
 **Serve the best copy already in the account.**
-PURE `plan_selection_repoints(records, selection, present, rules, prefs, decided)` + idle-gated executor `repoint_to_better_copies(store, read_activity, idle_window, hidden_ids, current_data, rules, prefs)` (`RepointRules { max_resolution, allow_resolution_downgrade }`), called by the scan loop after `dedup_owned`: a `selection` slot moves from the copy it serves (present, settled, owned) to another present `Verified` copy of the same title that supplies it, at a STRICTLY higher `points::rank` (best rank, then smallest hash).
+PURE `plan_selection_repoints(records, selection, present, prefs, decided)` + idle-gated executor `repoint_to_better_copies(store, read_activity, idle_window, hidden_ids, current_data, prefs)`, called by the scan loop after `dedup_owned`: a `selection` slot moves from the copy it serves (present, settled, owned) to another present `Verified` copy of the same title that supplies it, at a STRICTLY higher `points::rank` (best rank, then smallest hash).
 Both planners read the torrents' records (`Store::all_torrents`) and take a title's copies from the files each record places on it.
 A record that is only shown counts for nothing and gives no copy.
 Nor does a record whose files are unread, since it has no file a slot could name, and a slot serving such a copy is left alone, as one serving an unsettled copy is.
@@ -67,7 +67,8 @@ When an admin turned that copy away for the film, the best of the others gets th
 When that copy has the wrong sound it gives the slot to the best copy that has not, and when another copy is kept it gives the slot to that one (rule 23, `a_film_with_no_slot_gets_one_when_its_largest_copy_has_the_wrong_sound`, `a_film_with_no_slot_gets_none_when_the_largest_is_fine`, `a_film_with_no_slot_gets_one_on_its_kept_copy`).
 Otherwise the points decide as they do for a slot: the best copy that `points::takes_slot` prefers to the one shown gets the slot, and with none the film stays without one (ruling 39 of the points plan, `a_film_with_no_slot_gets_one_on_the_copy_with_more_points`).
 So a film served from its largest copy moves to a smaller one with more points, and off a copy of a ruled-out kind (`a_ruled_out_copy_serves_only_when_no_other_can`), and the next repoint leaves the new slot where it is.
-It takes only a copy the repoint may move a slot onto (`Candidate::may_serve`), so with `ALLOW_RESOLUTION_DOWNGRADE` on it makes no slot on a copy above `MAX_RESOLUTION` (`a_film_with_no_slot_gets_none_on_a_copy_above_the_cap`).
+It takes only a copy the repoint may move a slot onto (`Candidate::may_serve`).
+A copy above `MAX_RESOLUTION` gets a slot, and gives one up, by its points (rule 26 of the points design, `a_film_with_no_slot_gets_one_on_a_copy_above_the_cap_by_its_points`, `a_copy_above_the_ceiling_takes_and_gives_a_slot_by_its_points`).
 For a day after a language setting or the points changed (`DecidedTables::settling`) the executor moves no slot and makes none for a film, so a mistaken setting can be put back (rule 14, `no_slot_moves_for_a_day_after_a_language_setting_changed`; rule 27 of the points design, `for_a_day_after_the_points_changed_nothing_moves_and_nothing_goes`).
 After a change of language a pick's mark also holds for that day whatever its file's sound; a change of the points leaves a mark on a file with the wrong sound void (`a_change_of_the_points_is_no_change_of_a_language`).
 It still gives an episode that several copies hold its missing slot meanwhile.
@@ -75,9 +76,9 @@ Where the languages, a pick and a turned-away copy decide nothing, the points do
 Until then the slot stays, and so it does between two copies of equal rank.
 An `Upgrade` always ranks above the copy it replaced, so the repoint never moves its slot back (`points.md`).
 A pack that gathers a season may rank lower than a single by less than the step, and there consolidation leaves the slot of an episode whose better copy stays in the account, so the repoint has nothing to move back (ruling 38 of the points plan, `upgrade.md`).
-Two exceptions keep the repoint from undoing the upgrade engine: a slot serving a checked copy moves onto an unchecked one only when the unchecked one's resolution has more points or the checked one alone is of a ruled-out kind, and with `ALLOW_RESOLUTION_DOWNGRADE` on no slot moves onto a copy above `MAX_RESOLUTION`.
+One exception keeps the repoint from undoing the upgrade engine: a slot serving a checked copy moves onto an unchecked one only when the unchecked one's resolution has more points or the checked one alone is of a ruled-out kind.
 Every repoint raises the slot's per-file rank, or moves it off a copy turned away for it, off the wrong sound or onto a kept file, and none goes back, so it converges.
-A slot served by a turned-away copy moves onto an unchecked copy at any resolution; the ceiling rule still holds for it.
+A slot served by a turned-away copy moves onto an unchecked copy at any resolution.
 A slot whose title has no other copy is skipped before any file lookup.
 Every other candidate file is ranked by what its path shows, however low its recorded quality ranks: `served_quality` never gives a higher resolution or source than it is given, but an admin can have given the lower one more points (`a_file_that_shows_less_than_its_pack_takes_a_slot_when_the_points_say_so`).
 A candidate's files are indexed once per plan, on its first lookup (`FileIndex`: a film's copy, or a show's largest file per first placed episode and per later one, among the files the listing shows), so a pack offered for many slots is not looked through again for each one.

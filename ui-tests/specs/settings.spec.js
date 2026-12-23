@@ -55,16 +55,29 @@ function contrast(a, b) {
   return (hi + 0.05) / (lo + 0.05);
 }
 
+/**
+ * Turn "Remove duplicates" off in a household of the test's own, whose Settings page then draws the
+ * tick to turn it on again. Leaves the page there, and gives the tick.
+ */
+async function stopRemovingDuplicates(page, context) {
+  const h = await start('household');
+  await signIn(context, h, 'admin');
+  await page.goto(at(h, '/ui/settings'));
+  await page.getByLabel('Remove duplicates').uncheck();
+  await page.getByRole('button', { name: 'Save upgrades and clean-up' }).click();
+  const tick = page.getByLabel('I have read what removing duplicates deletes.');
+  await tick.waitFor();
+  return tick;
+}
+
 // Fix round 1 of task 11 (F-I1): the stylesheet draws the box, so the rule that edges a refused
 // field in the problem colour reaches a refused tick too, and its box is marked as a refused text
 // box is, at 3 to 1 or more against the page.
 test("a refused tick's words and its box's edge are in the problem colour, with the keyboard's focus and without it", async ({ page, context }, testInfo) => {
-  await signIn(context, s, 'admin');
-  await page.goto(at(s, '/ui/settings'));
-  // A switch that deletes, turned on without the tick that says what it deletes was read.
-  await page.getByLabel('Replace copies above the highest resolution').check();
+  // A switch that deletes, turned on again without the tick that says what it deletes was read.
+  const tick = await stopRemovingDuplicates(page, context);
+  await page.getByLabel('Remove duplicates').check();
   await page.getByRole('button', { name: 'Save upgrades and clean-up' }).click();
-  const tick = page.getByLabel('I have read what replacing copies above the highest resolution deletes.');
   await expect(tick).toHaveAttribute('aria-invalid', 'true');
   const label = page.locator('label.check').filter({ has: tick });
   const other = page.locator('label.check').filter({ has: page.getByLabel('Clear the release search address') });
@@ -188,9 +201,8 @@ test('the four tables of the points can be used on a window of 320 pixels', asyn
 });
 
 test("a switch's box is level with the first line of its label, on a phone too", async ({ page, context }) => {
-  await signIn(context, s, 'admin');
   await page.setViewportSize({ width: 360, height: 800 });
-  await page.goto(at(s, '/ui/settings'));
+  await stopRemovingDuplicates(page, context);
   const placed = await page.locator('.setting-fields label.check').evaluateAll((labels) =>
     labels.map((label) => {
       const box = label.querySelector('input').getBoundingClientRect();
