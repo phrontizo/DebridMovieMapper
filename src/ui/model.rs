@@ -1465,11 +1465,7 @@ async fn read_library(
             let place = by_hash
                 .get(hash)
                 .map(|rec| order.place(hash, rec, MediaKind::from(&key.0), key.1));
-            (
-                *standing != CopyStanding::Gone,
-                place,
-                std::cmp::Reverse(hash.clone()),
-            )
+            (*standing != CopyStanding::Gone, place)
         };
         let best = match copies {
             [only] => Some(only),
@@ -4848,6 +4844,35 @@ mod tests {
             };
             assert_eq!(by_id(&cards, 1).detail.as_deref(), Some(plays), "{case:?}");
         }
+    }
+
+    /// Of two copies of a show with equal points the card names the one of the earlier episode, as
+    /// its title's page lists first, and only then the one of the smaller hash.
+    #[tokio::test]
+    async fn a_card_names_the_copy_its_page_lists_first_where_two_are_equal() {
+        use crate::torrents::fixtures::{added_directly, episode_file, show};
+        let l = lib().await;
+        let sam = person(&l.store, "Sam").await;
+        let mut config = (*l.app.config.get()).clone();
+        let points = &mut config.acquisition.prefs.points;
+        points.hdtv.points = points.web.points;
+        l.app.config.set(config);
+        for (n, season, source_tier) in [(1, 2, 1_000), (2, 1, 3_000)] {
+            let quality = QualitySummary {
+                cached: true,
+                resolution: 1080,
+                source_tier,
+                ..Default::default()
+            };
+            let file = crate::torrents::FileRecord {
+                quality: Some(quality),
+                ..episode_file(&format!("S0{season}E01.mkv"), 1_000, 9, &[(season, 1)])
+            };
+            let copy = added_directly(vec![show(9, "Long Night", "2020")], vec![file]);
+            hold_torrent(&l.store, &hash(n), copy).await;
+        }
+        let cards = library_for(&l, &sam).await.cards();
+        assert_eq!(by_id(&cards, 9).detail.as_deref(), Some("1080p WEB"));
     }
 
     /// A film whose slot names a copy the instant repair hides plays from the other one, so its

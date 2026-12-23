@@ -5,7 +5,9 @@ PURE `plan_selection_repoints(records, selection, present, prefs, decided)` + id
 Both planners read the torrents' records (`Store::all_torrents`) and take a title's copies from the files each record places on it.
 A record that is only shown counts for nothing and gives no copy.
 Nor does a record whose files are unread, since it has no file a slot could name, and a slot serving such a copy is left alone, as one serving an unsettled copy is.
-A copy supplies an episode with the largest file its record places on that episode as the first one the file carries, if the listing shows that file (`vfs::emittable_video_files`).
+A copy supplies an episode with each file its record places on that episode as the first one the file carries, if the listing shows that file (`vfs::emittable_video_files`).
+A torrent that holds an episode in two files therefore gives two candidates, and a slot can move from one to the other (rulings 113 and 114 of the points plan, `two_files_of_an_episode_are_chosen_between_as_two_torrents_are`).
+Such a move is one like any other: it waits for an idle library and for the day after a changed setting, and nothing is made of the points of either file until every file the torrent holds of the episode was read (`an_episode_a_pack_holds_twice_is_served_by_its_points_and_judged_by_that_file`, `the_file_of_a_doubled_episode_stays_while_no_slot_may_move`).
 That includes a file whose name carries no episode code, which the record places on the episode its name maps to (rule 12).
 Such a file now supplies a created slot and takes a slot by rank like a coded file, where version 9 read episodes from file names alone and gave it neither.
 So a multi-episode file is a repoint target for its later episodes only when the file a slot serves has the wrong sound (ruling Y of the unread-files plan): then the largest file of the copy that carries the episode after another, and does not have the wrong sound, is a candidate too (`a_file_of_two_episodes_takes_its_second_one_s_slot_off_the_wrong_sound`).
@@ -28,11 +30,14 @@ Under the default `AUDIO_LANGUAGE=original` it is inert for a title with no reco
 Besides this pass, slots are written only by `observe` and the upgrade engine.
 A correction of what a copy is clears slots in the transaction that rewrites the record (`Store::apply_correction`, rule 15 of `docs/superpowers/specs/2026-12-13-re-match-design.md`, `correcting.md`).
 It clears an episode's slot that names a file of its release no longer placed on the episode, even when another file of the release now is, and a film's slot that names its release once no file of the release is placed on the film.
-This pass makes a film slot only on a copy that is to serve in place of the one shown (below), so another film whose slot a correction cleared has none until an upgrade or a fetch writes one, and the tree serves the copy that holds most of the film meanwhile; an episode gets a slot again here only when two or more present copies supply it.
+This pass makes a film slot only on a copy that is to serve in place of the one shown (below), so another film whose slot a correction cleared has none until an upgrade or a fetch writes one, and the tree serves the copy that holds most of the film meanwhile; an episode gets a slot again here only when two or more present copies supply it, or one holds it in two files of one name.
 `record_mirror_owned` never writes one, so before this pass a better pre-existing or re-added copy stayed hidden behind a worse engine copy's slot.
 Mirror copies get slots from this repoint, from upgrade swaps that replace them, and from `plan_missing_episode_slots`: a show episode with no slot that two or more present `Verified` copies supply (each with a file placed on it as the file's first episode, which the listing shows) gets a slot on the best of them, by the same ranking and the same wrong-language filter.
 The VFS shows one copy of a film without a slot, so a film gets one from `plan_missing_film_slots` only when another copy is to serve it: when a slot on the copy shown would move, or when another is kept (below).
 The VFS serves a film with no slot from the torrent that holds the most bytes of it (`DebridVfs::build_placed`): a torrent that holds several titles counts with its copy of the film and a torrent of one title with its whole size, so a single copy larger than a set's copy is served over the set.
+An episode that one torrent alone holds gets a slot too when the torrent holds it in two or more files the tree would show under one name (ruling 113 of the points plan, `vfs::share_a_name`).
+That slot is made once all of them were read, on the best of them by the same order and then by size, and it hides no file the tree shows under a name of its own (`no_slot_is_made_where_the_tree_shows_both_files`).
+Which names the tree serves is read from the store (`DecidedTables::names`), and while that cannot be read no such slot is made.
 A chosen multi-episode file gets the slots of the later episodes it is placed on too (as `observe` slots every episode a file carries), and a show whose copies' episodes all have slots is skipped before its files are looked up.
 Without it the VFS listed such an episode once per copy for good: on 2026-11-12, copies that a dedup bug had deleted were re-added by hand and adopted by the mirror with no slots, and two shows listed 28 episodes twice.
 Nothing is deleted; a slot serving an absent/unsettled copy is left to the VFS fallback; repair-hidden torrents aren't candidates, and nor is a copy of a release whose corrections row does not decode, which the tree does not serve (ruling 10, `the_executor_never_repoints_onto_a_copy_whose_corrections_row_does_not_decode`); a pass that cannot read the corrections table at all moves and creates no slot that tick and logs at warn (`the_executor_moves_no_slot_while_the_corrections_table_cannot_be_read`); an empty listing plans nothing; each write is a compare-and-set (`Store::create_selection_if_absent`, `Store::repoint_selection_if`) so a concurrent upgrade swap, `observe` write or dedup clear wins.
@@ -71,7 +76,7 @@ It takes only a copy the repoint may move a slot onto (`Candidate::may_serve`).
 A copy above `MAX_RESOLUTION` gets a slot, and gives one up, by its points (rule 26 of the points design, `a_film_with_no_slot_gets_one_on_a_copy_above_the_cap_by_its_points`, `a_copy_above_the_ceiling_takes_and_gives_a_slot_by_its_points`).
 For a day after a language setting or the points changed (`DecidedTables::settling`) the executor moves no slot and makes none for a film, so a mistaken setting can be put back (rule 14, `no_slot_moves_for_a_day_after_a_language_setting_changed`; rule 27 of the points design, `for_a_day_after_the_points_changed_nothing_moves_and_nothing_goes`).
 After a change of language a pick's mark also holds for that day whatever its file's sound; a change of the points leaves a mark on a file with the wrong sound void (`a_change_of_the_points_is_no_change_of_a_language`).
-It still gives an episode that several copies hold its missing slot meanwhile.
+It still gives an episode that several copies hold its missing slot meanwhile, but not one that a single torrent holds twice, which the tree shows once already.
 Where the languages, a pick and a turned-away copy decide nothing, the points do, once both files were read for their picture (rules 19 and 20 of the points design).
 Until then the slot stays, and so it does between two copies of equal rank.
 An `Upgrade` always ranks above the copy it replaced, so the repoint never moves its slot back (`points.md`).
@@ -79,9 +84,9 @@ A pack that gathers a season may rank lower than a single by less than the step,
 One exception keeps the repoint from undoing the upgrade engine: a slot serving a checked copy moves onto an unchecked one only when the unchecked one's resolution has more points or the checked one alone is of a ruled-out kind.
 Every repoint raises the slot's per-file rank, or moves it off a copy turned away for it, off the wrong sound or onto a kept file, and none goes back, so it converges.
 A slot served by a turned-away copy moves onto an unchecked copy at any resolution.
-A slot whose title has no other copy is skipped before any file lookup.
+A slot whose title has no other copy is skipped before any file lookup, unless its torrent holds the episode in several files.
 Every other candidate file is ranked by what its path shows, however low its recorded quality ranks: `served_quality` never gives a higher resolution or source than it is given, but an admin can have given the lower one more points (`a_file_that_shows_less_than_its_pack_takes_a_slot_when_the_points_say_so`).
-A candidate's files are indexed once per plan, on its first lookup (`FileIndex`: a film's copy, or a show's largest file per first placed episode and per later one, among the files the listing shows), so a pack offered for many slots is not looked through again for each one.
+A candidate's files are indexed once per plan, on its first lookup (`FileIndex`: a film's copy, or a show's files per first placed episode and its largest per later one, among the files the listing shows), so a pack offered for many slots is not looked through again for each one.
 The ranks are compared by `points::takes_slot` (`points.md`), which holds the first of the two exceptions above.
 `CopyOrder` puts the copies of a title in order for the pages, and moves nothing: the card names the first one's quality and the title's page lists them all (`ui.md`).
 A film's first copy is the one the library plays: the one its slot names, or, with no slot or a slot on a torrent no longer there or that does not hold the film any more, the largest one, as the VFS chooses it.
@@ -102,13 +107,18 @@ A copy gives way when, for more than half of the episodes it could serve, its ow
 So a season 1 copy that passed does not put an unread season 2 copy behind it, and one episode that passed does not put the unread pack of its season behind it.
 Those cases are in `a_shows_copies_stand_in_the_order_its_episodes_are_served`, and `the_copies_stand_in_the_order_dmm_ranks_them` checks that the first line is the copy `plan_missing_episode_slots` gives the slot.
 Only the torrents that hold a title another one holds too are read for it, and a read that fails leaves out what it would have said and no more: with the readings unreadable a copy turned away still comes last.
-`OneNameWeights` is what the tree weighs two files of an episode by where both would have one canonical name and no slot names either (`vfs.md`, rule 20 of the points design).
-`OneNameWeights::place` asks what a slot asks: whether the file's torrent was turned away for it, what its languages count as, then the `points::rank` of the file as judged and as served.
-`tasks::update_vfs` reads the weights once before each build that uses canonical names.
-Nothing is read from the store unless an episode is on two files and its slot names neither of them, and the readings are then read of the torrents of those files alone (`the_weights_of_one_name_are_read_only_where_two_files_share_an_episode`).
-A read that fails is logged at warn, and the files are weighed without what it would have said.
-A file with no quality on record is weighed by its names (`tasks::mirror_quality`), and a resolution or a source nothing else gives is taken from its folders' names.
-Unlike a slot, this asks neither whether a file is a dub by its name nor whether it is still due to be read.
+Of two copies equal in all of that the first is the one of the earlier episode, and then the one of the smaller hash, on the card as on the page (`a_card_names_the_copy_its_page_lists_first_where_two_are_equal`).
+
+`episode_file` says which file a torrent serves an episode from, and every planner asks it (ruling 114 of the points plan): the slots, dedup, the upgrade pass and the screen that confirms a change of the points.
+So none judges a torrent by another file than the one its slot names or would name.
+
+- It is the file the slot names, when the slot names this torrent and a file placed on the episode.
+- Otherwise it is the file a slot would be given among those that carry the episode first, or among all when none does: a kept file, else one that is no dub by its path, then by the class of its languages, its `points::rank` and its size (`one_function_says_which_file_a_torrent_serves_an_episode_from`).
+- While one of those files is still due to be read, for its languages or its picture, it is the largest, and the copy counts as due.
+  With a slot the file stays the slot's, and the copy counts as due as well.
+- A copy also counts as due while its slot names a file that the next repoint moves it off, to another of the same torrent, unless a pick holds the slot.
+
+`DecidedTables::read` tells the standings which file each slot names (`Judged::with_slots`), so a planner needs no second read for it, and `know_slots` says it anew for a library a swap is about to leave.
 `served_quality` and `takes_slot_from` are `pub(crate)`: dedup and the upgrade engine use `served_quality`, and `observe`'s pack gate `takes_slot_from`, which asks the repoint's own question of the two files, so the repoint never moves back a slot `observe` wrote.
 So is `episode_slot_quality`, the quality an episode slot's file is ranked at (its own, else the copy's when the record does not place it on the show), which the repoint reads for the file a slot serves and `observe`'s pack gate for the slot's holder, so the two cannot read that side differently.
 So are `title_language_requests`, `title_audio_prefs` and `copy_tags_wrong_audio`, which dedup shares for its audio-language test.

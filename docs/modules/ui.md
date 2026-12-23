@@ -569,6 +569,7 @@ Its counts of titles and duplicates are what the scan's own planners give, on th
 
 The titles and duplicates are all that the new points do, and not only what they do beyond the stored ones (ruling 63 of the points plan).
 While a day of hold runs the stored points have not been acted on, so a second change within it still tells what will move and go (`what_an_earlier_change_still_waits_to_do_is_said`).
+A torrent that holds an episode in several files counts by the one it serves it from (`selection::episode_file`), and a slot that would move from one of them to another counts among the titles (`an_episode_a_pack_holds_twice_counts_by_the_file_its_slot_names`).
 A slot made for an episode that two copies hold and no slot names is not counted: the tree lists such an episode once for each copy until then, so it is played from no other copy for it (`Planned::first_slots`, `an_episode_that_gets_its_first_slot_is_not_played_from_another`).
 
 A file that is not read yet is in the first two rows by its names, and it moves no title and is no duplicate, since the planners leave it where it is until it is read (`a_file_nobody_has_read_is_counted_by_its_name_and_moves_nothing`).

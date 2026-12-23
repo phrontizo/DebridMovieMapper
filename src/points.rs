@@ -517,8 +517,9 @@ impl Points {
 // `observe` and the upgrade engine agree on which is better. They go by the points of a copy's
 // kinds (`QualitySummary::kinds`), what is ruled out, whether its resolution and source are known,
 // and whether its tracks were checked. The languages of a file, a kept file, a pick and a release
-// an admin turned away are asked first, by the callers. The VFS goes by it too where two files would
-// be shown under one name (`selection::OneNameWeights`).
+// an admin turned away are asked first, by the callers. The VFS alone weighs two files itself, by
+// the tags of their names, while both would be shown under one name and no slot names either
+// (`vfs::ShownCopy::beats`); once they are read the repoint gives the episode a slot.
 
 /// A copy's place among the copies of its film or episode; the greater serves (rules 20 and 22).
 /// The derived `Ord` goes field by field. Two copies of equal rank are as good as each other, and

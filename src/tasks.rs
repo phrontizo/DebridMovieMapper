@@ -5,7 +5,6 @@ use crate::placing::Placing;
 use crate::provider::DebridProvider;
 use crate::rd_client::Torrent;
 use crate::scraper::MediaKind;
-use crate::selection::OneNameWeights;
 use crate::short_hash;
 use crate::store::{AcquireRequest, OwnedStatus, Store};
 use crate::tmdb_client::TmdbClient;
@@ -782,7 +781,6 @@ async fn update_tick_vfs(
             app.jellyfin_client.get(),
             names,
             corrections,
-            &config.acquisition.prefs,
         )
         .await
     };
@@ -2126,8 +2124,7 @@ async fn prepopulate_vfs(
             return None;
         }
     };
-    let prefs = &app.config.get().acquisition.prefs;
-    update_vfs(app, persisted_data, None, names, &corrections, prefs)
+    update_vfs(app, persisted_data, None, names, &corrections)
         .await
         .map(|_| names)
 }
@@ -2137,19 +2134,17 @@ async fn prepopulate_vfs(
 /// (`account_move`) does it, so a read between the switch and the next scan finds no file of the
 /// old account. The naming recorded as served is left as it is.
 pub(crate) async fn empty_vfs(app: &AppState) {
-    let config = app.config.get();
     let names = app
         .store
         .served_episode_names()
         .await
-        .unwrap_or(config.episode_file_names);
+        .unwrap_or(app.config.get().episode_file_names);
     update_vfs(
         app,
         &[],
         app.jellyfin_client.get(),
         names,
         &crate::corrections::AllCorrections::default(),
-        &config.acquisition.prefs,
     )
     .await;
 }
@@ -2157,16 +2152,14 @@ pub(crate) async fn empty_vfs(app: &AppState) {
 /// Build the VFS from `current_data`, each torrent with its placements (less the torrents a repair
 /// hides) and with the files `corrections` name ([`corrected_files`]), and swap it in, recording
 /// the episode naming it serves, and, when it changed, tell `jellyfin` (the client the caller took
-/// from the holder, if any) which files did. Two files of an episode that share a canonical name
-/// are weighed under `prefs` ([`OneNameWeights`]). Returns the changes, or `None` when the build
-/// failed and the previous tree was kept.
+/// from the holder, if any) which files did. Returns the changes, or `None` when the build failed
+/// and the previous tree was kept.
 async fn update_vfs(
     app: &AppState,
     current_data: &[ShownTorrent],
     jellyfin: Option<Arc<crate::jellyfin_client::JellyfinClient>>,
     names: crate::vfs::EpisodeNames,
     corrections: &crate::corrections::AllCorrections,
-    prefs: &crate::config::QualityPrefs,
 ) -> Option<Vec<crate::vfs::VfsChange>> {
     let store = &app.store;
     let hidden_ids = app.repair_manager.hidden_torrent_ids().await;
@@ -2174,20 +2167,13 @@ async fn update_vfs(
     let corrected = corrected_files(&filtered, corrections);
     // SP3: resolve the live-selection map so build() shows the managed release per slot.
     let selection: crate::vfs::SelectionMap = store.all_selection().await.into_iter().collect();
-    // Under their own names no two files are weighed.
-    let weights = match names {
-        crate::vfs::EpisodeNames::Original => OneNameWeights::by_names(prefs.clone()),
-        crate::vfs::EpisodeNames::Canonical => {
-            OneNameWeights::read(store, &filtered, &selection, prefs).await
-        }
-    };
     // Build the VFS off the async runtime: `build` is CPU-bound (groups + sorts + regex-matches every
     // file across the whole library), and the scan loop shares its runtime with the WebDAV server, so
     // doing it inline would stall byte-serving for large libraries. (The lock is also not held during
     // the build — only the cheap diff+swap below is.) A panic in the build task is logged and this
     // update is skipped, keeping the previous VFS rather than tearing down the scan.
     let new_vfs = match tokio::task::spawn_blocking(move || {
-        DebridVfs::build_weighed(filtered, &selection, names, &corrected, &weights)
+        DebridVfs::build_corrected(filtered, &selection, names, &corrected)
     })
     .await
     {
@@ -3730,12 +3716,17 @@ pub(crate) fn irreplaceable_torrents(
             (copy, weighed)
         };
         let of_title: HashMap<CopyOf, Vec<WeighedCopy>> = if rec.files_read() {
-            copies_in(rec)
+            let info = after.files.get(hash).copied();
+            let goes = replaced.contains(hash);
+            copies_in(decided.judged, hash, rec, after.prefs)
                 .into_iter()
                 .filter(|(copy, _)| copy.title() == *title)
-                .map(|(copy, file)| {
-                    let weighed = weigh(copy, &file.path, file.quality.as_ref());
-                    (copy, vec![weighed])
+                .map(|(copy, files)| {
+                    let mut weighed =
+                        WeighedCopy::of_each_file((0, hash), copy, &files, info, &audio, decided);
+                    // A copy left is judged by the file it serves, one that goes by each it holds.
+                    weighed.retain(|of_it| goes || of_it.serves);
+                    (copy, weighed)
                 })
                 .collect()
         } else if kind == MediaKind::Movie {
@@ -3889,11 +3880,14 @@ struct WeighedTorrent<'a> {
     uncopied: Vec<crate::keeping::TitleKey>,
 }
 
-/// One torrent's copy of a film or an episode.
+/// One torrent's copy of a film or an episode, by one of its files.
 struct WeighedCopy {
     /// The torrent's index in [`CopyTable::torrents`].
     torrent: usize,
-    /// The weight of the file the torrent serves the film or the episode from.
+    /// The torrent serves the film or the episode from this file, and not from another one it holds
+    /// of the episode, which only counts against a copy that would cost the torrent its place.
+    serves: bool,
+    /// The weight of the file.
     weight: crate::points::Weight,
     /// That file is tagged only with audio languages other than the title's, and its tracks do not
     /// state one of the title's.
@@ -3929,6 +3923,7 @@ impl WeighedCopy {
         let standing = decided.judged.standing(hash, path, &slot);
         WeighedCopy {
             torrent,
+            serves: true,
             weight: crate::points::Weight::of(None, prefs),
             dub: false,
             standing,
@@ -3960,6 +3955,37 @@ impl WeighedCopy {
             dub,
             ..self
         }
+    }
+
+    /// The copy `copy` of the torrent `hash`, at `torrent` in the table, by each of its `files`, each
+    /// [`Self::judged`] and [`Self::weighed`]. The first is the one the torrent serves it from, which
+    /// counts as due while another of them is unread or is about to take its slot
+    /// ([`crate::selection::EpisodeFile`]).
+    fn of_each_file(
+        (torrent, hash): (usize, &str),
+        copy: CopyOf,
+        files: &FilesOfACopy<'_>,
+        info: Option<&crate::rd_client::TorrentInfo>,
+        audio: &crate::config::QualityPrefs,
+        decided: crate::selection::Decided<'_>,
+    ) -> Vec<WeighedCopy> {
+        let weigh = |file: &crate::torrents::FileRecord| {
+            let quality = file.quality.as_ref();
+            WeighedCopy::judged(torrent, hash, copy, &file.path, audio, decided)
+                .weighed(hash, &file.path, quality, info, audio, decided)
+        };
+        let serving = &files.serving;
+        let served = serving.quality();
+        let first = WeighedCopy {
+            standing: serving.standing(decided.judged, hash, &copy.slot()),
+            weight: crate::points::Weight::of(served.as_ref(), audio),
+            ..weigh(serving.file)
+        };
+        let others = files.others.iter().map(|file| WeighedCopy {
+            serves: false,
+            ..weigh(file)
+        });
+        std::iter::once(first).chain(others).collect()
     }
 
     /// Whether this copy serves its film or episode at least as well as `mine` does. A copy
@@ -3997,22 +4023,21 @@ struct CopyTable<'a> {
 }
 
 impl<'a> CopyTable<'a> {
-    /// The table of `records`, with `files` the torrents that can serve, by lowercased hash. Only a
+    /// The table of `records`, with `listed` the torrents that can serve, by lowercased hash. Only a
     /// film or an episode two torrents hold is compared, so only those files are ranked and read
     /// for their language tags; a copy held once gets the lowest rank, which nothing reads.
     /// `decided` is what an admin decided, read into each copy ([`WeighedCopy`]) and torrent
     /// ([`WeighedTorrent`]).
     fn of(
         records: &'a [(String, crate::torrents::TorrentRecord)],
-        files: &HashMap<String, &crate::rd_client::TorrentInfo>,
+        listed: &HashMap<String, &crate::rd_client::TorrentInfo>,
         prefs: &crate::config::QualityPrefs,
         decided: crate::selection::Decided<'_>,
     ) -> CopyTable<'a> {
         use crate::selection::title_audio_prefs;
         let mut torrents = Vec::new();
         let mut unread = Vec::new();
-        let mut holders: HashMap<CopyOf, Vec<(usize, &'a crate::torrents::FileRecord)>> =
-            HashMap::new();
+        let mut holders: HashMap<CopyOf, Vec<(usize, FilesOfACopy<'a>)>> = HashMap::new();
         for (hash, rec) in records {
             if !rec.counts() {
                 continue;
@@ -4023,10 +4048,10 @@ impl<'a> CopyTable<'a> {
                 continue;
             }
             let index = torrents.len();
-            let copies: Vec<CopyOf> = copies_in(rec)
+            let copies: Vec<CopyOf> = copies_in(decided.judged, &hash, rec, prefs)
                 .into_iter()
-                .map(|(copy, file)| {
-                    holders.entry(copy).or_default().push((index, file));
+                .map(|(copy, files)| {
+                    holders.entry(copy).or_default().push((index, files));
                     copy
                 })
                 .collect();
@@ -4038,7 +4063,7 @@ impl<'a> CopyTable<'a> {
                 .filter(|title| !copied.contains(title))
                 .collect();
             let serves = rec.status == OwnedStatus::Verified
-                && files.contains_key(&hash)
+                && listed.contains_key(&hash)
                 && !decided.open(&hash);
             torrents.push(WeighedTorrent {
                 picked: decided.judged.holds_a_kept_file(&hash),
@@ -4064,9 +4089,11 @@ impl<'a> CopyTable<'a> {
         for (copy, held) in holders {
             let (kind, tmdb_id) = copy.kind_and_id();
             let mut weighed = Vec::new();
-            for &(torrent, file) in &held {
+            for (torrent, files) in &held {
+                let torrent = *torrent;
+                let path = &files.serving.file.path;
                 let hash = &torrents[torrent].hash;
-                let judged = WeighedCopy::judged(torrent, hash, copy, &file.path, prefs, decided);
+                let judged = WeighedCopy::judged(torrent, hash, copy, path, prefs, decided);
                 torrents[torrent].turned_away |= judged.turned_away;
                 torrents[torrent].picked |= judged.picked;
                 if held.len() < 2 {
@@ -4084,9 +4111,15 @@ impl<'a> CopyTable<'a> {
                     }
                 });
                 let hash = &torrents[torrent].hash;
-                let info = files.get(hash).copied();
-                let quality = file.quality.as_ref();
-                weighed.push(judged.weighed(hash, &file.path, quality, info, audio, decided));
+                let info = listed.get(hash).copied();
+                weighed.extend(WeighedCopy::of_each_file(
+                    (torrent, hash),
+                    copy,
+                    files,
+                    info,
+                    audio,
+                    decided,
+                ));
             }
             by_copy.insert(copy, weighed);
         }
@@ -4100,7 +4133,7 @@ impl<'a> CopyTable<'a> {
     /// Whether a torrent other than `i` that serves, and that `remains` keeps, serves `copy` at
     /// least as well as `i` does ([`WeighedCopy::serves_at_least_as_well_as`]): at the same or a
     /// better rank, and not as a dub unless `i` serves it as one too, with what an admin decided
-    /// read first.
+    /// read first. Where `i` holds the episode in several files, it has to serve as well as each.
     fn served_as_well_elsewhere(
         &self,
         i: usize,
@@ -4108,16 +4141,17 @@ impl<'a> CopyTable<'a> {
         remains: impl Fn(&WeighedTorrent) -> bool,
     ) -> bool {
         let held = &self.by_copy[&copy];
-        let Some(mine) = held.iter().find(|c| c.torrent == i) else {
-            return false;
-        };
-        held.iter().any(|other| {
-            let torrent = &self.torrents[other.torrent];
-            other.torrent != i
-                && torrent.serves
-                && remains(torrent)
-                && other.serves_at_least_as_well_as(mine)
-        })
+        let mine: Vec<&WeighedCopy> = held.iter().filter(|c| c.torrent == i).collect();
+        !mine.is_empty()
+            && held.iter().filter(|other| other.serves).any(|other| {
+                let torrent = &self.torrents[other.torrent];
+                other.torrent != i
+                    && torrent.serves
+                    && remains(torrent)
+                    && mine
+                        .iter()
+                        .all(|mine| other.serves_at_least_as_well_as(mine))
+            })
     }
 
     /// Whether torrent `i` holds a duplicate: a copy that a serving torrent outside `marked` serves
@@ -4174,9 +4208,24 @@ impl<'a> CopyTable<'a> {
     }
 }
 
-/// The films and episodes `rec` holds a copy of, each with the file it serves it from: a film's
-/// copy (rule 11), and for an episode the largest file placed on it, the first of equal size.
-fn copies_in(rec: &crate::torrents::TorrentRecord) -> Vec<(CopyOf, &crate::torrents::FileRecord)> {
+/// The files of one torrent that hold a film or an episode, as [`copies_in`] gives them.
+struct FilesOfACopy<'a> {
+    /// The one the torrent serves it from: a film's copy (rule 11), and for an episode the one
+    /// [`crate::selection::episode_file`] gives.
+    serving: crate::selection::EpisodeFile<'a>,
+    /// The other files placed on the episode. A copy that would cost the torrent this one has to
+    /// serve as well as each of them too, so nothing goes for a copy its best file ranks above.
+    others: Vec<&'a crate::torrents::FileRecord>,
+}
+
+/// The films and episodes `rec`, the record of the torrent `hash`, holds a copy of, each with the
+/// files that hold it, judged by `judged` under `prefs`.
+fn copies_in<'a>(
+    judged: &crate::languages::Judged,
+    hash: &str,
+    rec: &'a crate::torrents::TorrentRecord,
+    prefs: &crate::config::QualityPrefs,
+) -> Vec<(CopyOf, FilesOfACopy<'a>)> {
     let mut out = Vec::new();
     let mut titles = std::collections::HashSet::new();
     for title in &rec.titles {
@@ -4184,45 +4233,35 @@ fn copies_in(rec: &crate::torrents::TorrentRecord) -> Vec<(CopyOf, &crate::torre
             continue;
         }
         match title.kind {
-            MediaKind::Movie => out.extend(
-                rec.film_copy(title.tmdb_id)
-                    .map(|file| (CopyOf::Film(title.tmdb_id), file)),
-            ),
+            MediaKind::Movie => out.extend(rec.film_copy(title.tmdb_id).map(|file| {
+                let files = FilesOfACopy {
+                    serving: crate::selection::EpisodeFile::alone(file),
+                    others: Vec::new(),
+                };
+                (CopyOf::Film(title.tmdb_id), files)
+            })),
             MediaKind::Series => {
-                let largest = episode_copy_files(rec, title.tmdb_id);
-                out.extend(largest.into_iter().map(|((season, episode), file)| {
-                    let show = title.tmdb_id;
-                    (
-                        CopyOf::Episode {
-                            show,
-                            season,
-                            episode,
-                        },
-                        file,
-                    )
+                let show = title.tmdb_id;
+                let mut others: HashMap<(u32, u32), Vec<&crate::torrents::FileRecord>> =
+                    HashMap::new();
+                for (season, episode, file) in rec.episode_files(show) {
+                    others.entry((season, episode)).or_default().push(file);
+                }
+                let serving = crate::selection::episode_files(judged, hash, rec, show, prefs);
+                out.extend(serving.into_iter().map(|((season, episode), serving)| {
+                    let mut others = others.remove(&(season, episode)).unwrap_or_default();
+                    others.retain(|file| file.path != serving.file.path);
+                    let copy = CopyOf::Episode {
+                        show,
+                        season,
+                        episode,
+                    };
+                    (copy, FilesOfACopy { serving, others })
                 }));
             }
         }
     }
     out
-}
-
-/// Each episode of the show `show` that `rec` places a file on, with the file it serves the
-/// episode from: the largest placed on it, the first of equal size. Dedup ranks an episode's copy
-/// by this file ([`copies_in`]), and so do the upgrade pass's show phases.
-pub(crate) fn episode_copy_files(
-    rec: &crate::torrents::TorrentRecord,
-    show: u64,
-) -> std::collections::BTreeMap<(u32, u32), &crate::torrents::FileRecord> {
-    let mut largest: std::collections::BTreeMap<(u32, u32), &crate::torrents::FileRecord> =
-        std::collections::BTreeMap::new();
-    for (season, episode, file) in rec.episode_files(show) {
-        let held = largest.entry((season, episode)).or_insert(file);
-        if file.bytes > held.bytes {
-            *held = file;
-        }
-    }
-    largest
 }
 
 /// The titles a counting record added within `idle_secs` of `now` holds. Such a title may have an
@@ -21719,14 +21758,12 @@ mod scan_tick_tests {
         let served =
             |vfs: &DebridVfs| crate::vfs::test_support::season_file_names(vfs, "Season 01");
         async fn scan(state: &AppState, data: &[ShownTorrent]) -> Vec<crate::vfs::VfsChange> {
-            let config = state.config.get();
             update_vfs(
                 state,
                 data,
                 None,
-                config.episode_file_names,
+                state.config.get().episode_file_names,
                 &Default::default(),
-                &config.acquisition.prefs,
             )
             .await
             .expect("the tree is built")
@@ -22382,7 +22419,6 @@ mod scan_tick_tests {
             None,
             Canonical,
             &Default::default(),
-            &app.config.get().acquisition.prefs,
         )
         .await;
         assert!(built.is_some());
@@ -26760,7 +26796,6 @@ mod scan_tick_tests {
             None,
             crate::vfs::EpisodeNames::Original,
             &corrections,
-            &app.config.get().acquisition.prefs,
         )
         .await
         .expect("the tree is built");
@@ -26768,16 +26803,297 @@ mod scan_tick_tests {
         assert_eq!(served_hashes(&app).await, ["hplain"]);
     }
 
-    /// Two files of an episode that the season folder would show under one name, in one torrent or
-    /// in two, are chosen between as a slot would be while none names either (rule 20 of the points
-    /// design): by what an admin turned away, by the languages DMM read, then by the points, with
-    /// what was read of the picture and a "Never" counted. The slot's file is shown whatever the
-    /// points, and under their own names two files of one name go by the larger torrent.
+    /// What a tick does with the torrents `data` it shows once they are recorded: dedup, the
+    /// selection repoint and, as the next tick would, the tree. A torrent dedup deletes leaves
+    /// `data`.
+    async fn scan_over(app: &AppState, data: &mut Vec<ShownTorrent>) {
+        let config = app.config.get();
+        let none = std::collections::HashSet::new();
+        let torrents: Vec<Torrent> = data
+            .iter()
+            .map(|shown| Torrent {
+                id: shown.info.id.clone(),
+                hash: shown.info.hash.clone(),
+                status: "downloaded".into(),
+                ..Default::default()
+            })
+            .collect();
+        let listings: Vec<_> = data
+            .iter()
+            .map(|shown| (shown.info.clone(), shown.fallback.clone()))
+            .collect();
+        dedup_owned(app, &config, &torrents, &none, &listings, true).await;
+        let left = app.store.all_torrents().await;
+        data.retain(|shown| left.iter().any(|(hash, _)| *hash == shown.info.hash));
+        crate::selection::repoint_to_better_copies(
+            &app.store,
+            &app.read_activity,
+            Duration::from_secs(config.upgrade.idle_secs),
+            &none,
+            data,
+            &config.acquisition.prefs,
+        )
+        .await;
+        let served = app.store.served_episode_names().await;
+        let names = served.unwrap_or(config.episode_file_names);
+        update_vfs(app, data, None, names, &Default::default())
+            .await
+            .expect("the tree is built");
+    }
+
+    /// The file each name of Season 01 of Some Show leads to, by name.
+    async fn shown_files(app: &AppState) -> Vec<(String, String)> {
+        let vfs = app.vfs.read().await;
+        crate::vfs::test_support::season_file_names(&vfs, "Season 01")
+            .into_iter()
+            .map(|name| {
+                let path = format!("Shows/Some Show [tmdbid-5]/Season 01/{name}");
+                let locator = crate::vfs::test_support::media_file(&vfs.root, &path).1;
+                (name, locator.file_path.clone())
+            })
+            .collect()
+    }
+
+    /// A file of Some Show: its path, its size in GB, its height and its episodes.
+    type ShowFile<'a> = (&'a str, u64, u16, &'a [(u32, u32)]);
+
+    /// Record the torrent `hash`, added by hand, with `files` of Some Show, and add it to `data`.
+    async fn add_some_show(
+        app: &AppState,
+        data: &mut Vec<ShownTorrent>,
+        hash: &str,
+        files: &[ShowFile<'_>],
+    ) {
+        use crate::torrents::fixtures::{added_directly, episode_file, show};
+        let title = crate::languages::fixtures::in_english(show(5, "Some Show", "2020"));
+        let files: Vec<_> = files
+            .iter()
+            .map(
+                |&(path, gb, height, episodes)| crate::torrents::FileRecord {
+                    quality: Some(crate::release::QualitySummary {
+                        cached: true,
+                        resolution: height,
+                        source_tier: 3_000,
+                        ..Default::default()
+                    }),
+                    ..episode_file(path, gb * crate::vfs::test_support::GB, 5, episodes)
+                },
+            )
+            .collect();
+        let record = added_directly(vec![title.clone()], files.clone());
+        app.store.put_torrent(hash.into(), record).await.unwrap();
+        let listed: Vec<_> = files.iter().map(|f| (f.path.as_str(), f.bytes)).collect();
+        let info = crate::vfs::test_support::torrent_of(hash, hash, &listed);
+        data.push(ShownTorrent {
+            fallback: fallback_of(&info, None),
+            info,
+            placed: Placed {
+                titles: vec![title],
+                files,
+            },
+        });
+    }
+
+    /// Store what the reading job read of the file `path` of the torrent `hash`: its sound's
+    /// language and its picture.
+    async fn read_some_show(
+        app: &AppState,
+        hash: &str,
+        path: &str,
+        sound: &str,
+        picture: Option<crate::points::Picture>,
+    ) {
+        let read = crate::probe::Probed {
+            tracks: crate::languages::fixtures::mkv(&[sound], &["eng"]),
+            video: crate::probe::Video {
+                picture,
+                ..Default::default()
+            },
+        };
+        app.store
+            .put_reading(hash.into(), path.into(), 1, read, 1)
+            .await
+            .unwrap();
+    }
+
+    /// An app with "Never" for Dolby Vision without another picture, which changes nothing else.
+    async fn never_dolby_vision() -> AppState {
+        let provider = Arc::new(MockProvider::default());
+        let app = app(Store::in_memory(), provider, None, false).await;
+        let mut config = (*app.config.get()).clone();
+        config.acquisition.prefs.points.dolby_vision_only.never = true;
+        app.config.set(config);
+        app
+    }
+
+    const DOLBY: Option<crate::points::Picture> = Some(crate::points::Picture::DolbyVisionOnly);
+    const SDR: Option<crate::points::Picture> = Some(crate::points::Picture::Sdr);
+    /// Two files of S01E01 in one pack: the larger in Dolby Vision, and the smaller in SDR.
+    const VISION: &str = "Pack/Some.Show.S01E01.1080p.DV.mkv";
+    const PLAIN: &str = "Pack/Some.Show.S01E01.1080p.mkv";
+    const TWICE: [ShowFile<'static>; 2] =
+        [(VISION, 3, 1080, &[(1, 1)]), (PLAIN, 2, 1080, &[(1, 1)])];
+
+    /// The entry of the slot of S01E`episode` of Some Show.
+    async fn slot_of_some_show(app: &AppState, episode: u32) -> Option<(String, String)> {
+        let slot = crate::store::episode_slot(5, 1, episode);
+        let entry = app.store.get_selection(slot).await?;
+        Some((entry.hash, entry.file_path))
+    }
+
+    /// Have the slot of S01E01 of Some Show name the file `path` of the torrent `pack`.
+    async fn put_slot_on_the_pack(app: &AppState, path: &str) {
+        let entry = crate::store::SelectionEntry {
+            hash: "pack".into(),
+            file_path: path.into(),
+        };
+        let slot = crate::store::episode_slot(5, 1, 1);
+        app.store.put_selection(slot, entry).await.unwrap();
+    }
+
+    /// Rule 20 and rulings 113 and 114 of the points plan: an episode one torrent holds twice gets a
+    /// slot on the file with more points once both were read, and moves to it once. The tree shows
+    /// that file, and dedup judges the pack by it, so a worse single that arrives takes nothing.
+    /// While one file is unread nothing is made of the points, and the file shown stays.
     #[tokio::test]
-    async fn an_episode_no_slot_names_is_served_by_its_points_where_two_files_share_its_name() {
+    async fn an_episode_a_pack_holds_twice_is_served_by_its_points_and_judged_by_that_file() {
+        for order in [[VISION, PLAIN], [PLAIN, VISION]] {
+            let app = never_dolby_vision().await;
+            let mut data = Vec::new();
+            add_some_show(&app, &mut data, "pack", &TWICE).await;
+            let mut shown = Vec::new();
+            scan_over(&app, &mut data).await;
+            shown.push(shown_files(&app).await.remove(0).1);
+            for path in order {
+                let picture = if path == VISION { DOLBY } else { SDR };
+                read_some_show(&app, "pack", path, "eng", picture).await;
+                for _ in 0..2 {
+                    scan_over(&app, &mut data).await;
+                    shown.push(shown_files(&app).await.remove(0).1);
+                }
+            }
+            assert_eq!(shown, [VISION, VISION, VISION, PLAIN, PLAIN], "{order:?}");
+            let on_the_plain_one = Some(("pack".to_string(), PLAIN.to_string()));
+            assert_eq!(slot_of_some_show(&app, 1).await, on_the_plain_one);
+
+            const SINGLE: &str = "Single/Some.Show.S01E01.720p.mkv";
+            add_some_show(&app, &mut data, "single", &[(SINGLE, 1, 720, &[(1, 1)])]).await;
+            read_some_show(&app, "single", SINGLE, "eng", SDR).await;
+            for _ in 0..2 {
+                scan_over(&app, &mut data).await;
+            }
+            let left: Vec<&str> = data.iter().map(|shown| shown.info.hash.as_str()).collect();
+            assert_eq!(left, ["pack"], "the single is the duplicate");
+            assert_eq!(slot_of_some_show(&app, 1).await, on_the_plain_one);
+            assert_eq!(shown_files(&app).await[0].1, PLAIN);
+        }
+    }
+
+    /// The single that ranks between the two files of the pack arrives while the pack has no slot
+    /// yet, or while its slot still names the worse file: the pack is not deleted for it.
+    #[tokio::test]
+    async fn a_pack_is_not_deleted_for_a_copy_between_its_two_files_of_an_episode() {
+        const SINGLE: &str = "Single/Some.Show.S01E01.720p.mkv";
+        for named in [None, Some(VISION), Some(PLAIN)] {
+            let app = never_dolby_vision().await;
+            let mut data = Vec::new();
+            add_some_show(&app, &mut data, "pack", &TWICE).await;
+            add_some_show(&app, &mut data, "single", &[(SINGLE, 1, 720, &[(1, 1)])]).await;
+            read_some_show(&app, "pack", VISION, "eng", DOLBY).await;
+            read_some_show(&app, "pack", PLAIN, "eng", SDR).await;
+            read_some_show(&app, "single", SINGLE, "eng", SDR).await;
+            if let Some(path) = named {
+                put_slot_on_the_pack(&app, path).await;
+            }
+            for _ in 0..3 {
+                scan_over(&app, &mut data).await;
+            }
+            let left: Vec<&str> = data.iter().map(|shown| shown.info.hash.as_str()).collect();
+            assert_eq!(left, ["pack"], "{named:?}");
+            assert_eq!(shown_files(&app).await[0].1, PLAIN, "{named:?}");
+        }
+    }
+
+    /// The slot of an episode a pack holds twice waits for the day after a changed setting, for a
+    /// file being played and for a table that can be read, as any move does, and the file shown
+    /// stays until then, whether the slot is still to be made or names the other file.
+    #[tokio::test]
+    async fn the_file_of_a_doubled_episode_stays_while_no_slot_may_move() {
+        for named in [None, Some(VISION)] {
+            for waits_for in ["the day", "a player", "a table"] {
+                let case = format!("{waits_for}, {named:?}");
+                let app = never_dolby_vision().await;
+                let mut data = Vec::new();
+                add_some_show(&app, &mut data, "pack", &TWICE).await;
+                if let Some(path) = named {
+                    put_slot_on_the_pack(&app, path).await;
+                }
+                scan_over(&app, &mut data).await;
+                assert_eq!(shown_files(&app).await[0].1, VISION, "{case}");
+                read_some_show(&app, "pack", VISION, "eng", DOLBY).await;
+                read_some_show(&app, "pack", PLAIN, "eng", SDR).await;
+                match waits_for {
+                    "the day" => {
+                        let changed = (crate::now_unix_secs() - 3600).to_string();
+                        app.store
+                            .set_ui_setting("points_changed_at", changed)
+                            .await
+                            .unwrap();
+                    }
+                    "a player" => app.read_activity.touch("pack").await,
+                    _ => app.store.make_json_table_unreadable("file_languages"),
+                }
+                scan_over(&app, &mut data).await;
+                assert_eq!(shown_files(&app).await[0].1, VISION, "{case}");
+                let entry = slot_of_some_show(&app, 1).await.map(|(_, path)| path);
+                assert_eq!(entry.as_deref(), named, "{case}");
+            }
+        }
+    }
+
+    /// No slot is made for an episode one torrent holds in files the tree shows under names of their
+    /// own: a file of two episodes beside one of the first alone, and any two under their own names.
+    #[tokio::test]
+    async fn no_slot_is_made_where_the_tree_shows_both_files() {
+        use crate::vfs::EpisodeNames::{Canonical, Original};
+        const BOTH: &str = "Pack/Some.Show.S01E01E02.1080p.mkv";
+        let beside_two: [ShowFile<'static>; 2] = [
+            (BOTH, 3, 1080, &[(1, 1), (1, 2)]),
+            (PLAIN, 2, 1080, &[(1, 1)]),
+        ];
+        for (names, files) in [
+            (Canonical, beside_two),
+            (Original, beside_two),
+            (Original, TWICE),
+        ] {
+            let app = never_dolby_vision().await;
+            let mut data = Vec::new();
+            add_some_show(&app, &mut data, "pack", &files).await;
+            for (path, ..) in files {
+                read_some_show(&app, "pack", path, "eng", SDR).await;
+            }
+            update_vfs(&app, &data, None, names, &Default::default())
+                .await
+                .expect("the tree is built");
+            for _ in 0..2 {
+                scan_over(&app, &mut data).await;
+            }
+            let case = format!("{names:?}, {files:?}");
+            assert_eq!(shown_files(&app).await.len(), 2, "{case}");
+            for episode in [1, 2] {
+                assert_eq!(slot_of_some_show(&app, episode).await, None, "{case}");
+            }
+        }
+    }
+
+    /// Two files of an episode that would share its name are chosen between as two torrents are,
+    /// in one torrent or in two: by what an admin decided, by the languages DMM read, then by the
+    /// points (rule 20 of the points design).
+    #[tokio::test]
+    async fn two_files_of_an_episode_are_chosen_between_as_two_torrents_are() {
         use crate::points::{Picture, Points};
         use crate::probe::Video;
-        use crate::selection::fixtures::whole;
+        use crate::selection::fixtures::{mark, whole};
         use crate::store::{episode_slot, SelectionEntry};
         use crate::torrents::fixtures::{added_directly, episode_file, show};
         use crate::vfs::test_support::GB;
@@ -26794,20 +27110,26 @@ mod scan_tick_tests {
             apart: bool,
             /// The file the episode's slot names.
             slot: Option<usize>,
+            /// The slot's file was picked.
+            picked: bool,
+            /// The file an admin keeps.
+            kept: Option<usize>,
             /// The torrent turned away for the episode, by its file.
             turned_away: Option<usize>,
             names: EpisodeNames,
         }
+        let english = |picture| Some(("eng", Some(picture)));
         let plain = || Case {
             heights: [1080, 1080],
-            read: [None, None],
+            read: [english(Picture::Sdr), english(Picture::Sdr)],
             points: |_| {},
             apart: false,
             slot: None,
+            picked: false,
+            kept: None,
             turned_away: None,
             names: Canonical,
         };
-        let english = |picture| Some(("eng", Some(picture)));
         const DOLBY: Picture = Picture::DolbyVisionOnly;
         let never: fn(&mut Points) = |points| points.dolby_vision_only.never = true;
         // Each case with the file the tree should show, 0 the larger one and 1 the smaller.
@@ -26863,8 +27185,8 @@ mod scan_tick_tests {
                 },
             ),
             (
-                "the slot's file",
-                0,
+                "a slot on the one with fewer points",
+                1,
                 Case {
                     heights: [2160, 1080],
                     points: |points| points.p2160.points = 0,
@@ -26873,12 +27195,33 @@ mod scan_tick_tests {
                 },
             ),
             (
-                "their own names",
+                "a pick of the one with fewer points",
                 0,
                 Case {
                     heights: [2160, 1080],
                     points: |points| points.p2160.points = 0,
-                    apart: true,
+                    slot: Some(0),
+                    picked: true,
+                    ..plain()
+                },
+            ),
+            (
+                "a kept file with fewer points",
+                0,
+                Case {
+                    heights: [2160, 1080],
+                    points: |points| points.p2160.points = 0,
+                    slot: Some(1),
+                    kept: Some(0),
+                    ..plain()
+                },
+            ),
+            (
+                "their own names, which are alike",
+                1,
+                Case {
+                    heights: [2160, 1080],
+                    points: |points| points.p2160.points = 0,
                     names: Original,
                     ..plain()
                 },
@@ -26961,25 +27304,31 @@ mod scan_tick_tests {
                     hash: hash_of(n).into(),
                     file_path: files[n].path.clone(),
                 };
-                store
-                    .put_selection(episode_slot(5, 1, 1), entry)
-                    .await
-                    .unwrap();
+                let slot = episode_slot(5, 1, 1);
+                store.put_selection(slot.clone(), entry).await.unwrap();
+                if case.picked {
+                    let picked = vec![(slot, mark(hash_of(n)))];
+                    store.put_slot_picks(picked).await.unwrap();
+                }
+            }
+            if let Some(n) = case.kept {
+                let keep = crate::languages::fixtures::keep(&[]);
+                let files = vec![(files[n].path.clone(), keep)];
+                store.keep_files(hash_of(n).into(), files).await.unwrap();
             }
             if let Some(n) = case.turned_away {
                 store.turn_away(vec![whole(hash_of(n))]).await.unwrap();
             }
-            let prefs = &app.config.get().acquisition.prefs;
-            update_vfs(&app, &data, None, case.names, &Default::default(), prefs)
+            update_vfs(&app, &data, None, case.names, &Default::default())
                 .await
                 .expect("the tree is built");
-            let vfs = app.vfs.read().await;
-            let names = crate::vfs::test_support::season_file_names(&vfs, "Season 01");
-            assert_eq!(names.len(), 1, "{name}: {names:?}");
-            let served = format!("Shows/Some Show [tmdbid-5]/Season 01/{}", names[0]);
-            let served = &crate::vfs::test_support::media_file(&vfs.root, &served).1;
-            if served.file_path != files[shown].path {
-                wrong.push(format!("{name}: {}", served.file_path));
+            for _ in 0..2 {
+                scan_over(&app, &mut data).await;
+            }
+            let served = shown_files(&app).await;
+            assert_eq!(served.len(), 1, "{name}: {served:?}");
+            if served[0].1 != files[shown].path {
+                wrong.push(format!("{name}: {}", served[0].1));
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));

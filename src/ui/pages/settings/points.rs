@@ -15,15 +15,16 @@ use crate::config::{Config, QualityPrefs};
 use crate::corrections::AllCorrections;
 use crate::error::AppError;
 use crate::keeping::TitleKey;
+use crate::languages::Judged;
 use crate::points::{
     kind_words, revalued, AKind, Codec, Picture, Points, Rank, Resolution, Source, KIND_FIELDS,
 };
 use crate::rd_client::{Torrent, TorrentInfo};
 use crate::scraper::MediaKind;
-use crate::selection::{plan_slots, served_quality, DecidedTables};
+use crate::selection::{episode_files, plan_slots, served_quality, DecidedTables, EpisodeFile};
 use crate::settings::{points_from_form, QualitySettings, Settings, UpgradeSettings};
 use crate::store::{episode_of_slot, movie_slot, OwnedStatus, SelectionEntry};
-use crate::tasks::{episode_copy_files, needed_torrents, plan_dedup, serving_torrents};
+use crate::tasks::{needed_torrents, plan_dedup, serving_torrents};
 use crate::torrents::{FileRecord, TorrentRecord};
 use crate::ui::html::{layout, Nav};
 use crate::ui::http::{page, redirect, Form};
@@ -528,14 +529,17 @@ fn affected(
     let settled =
         (records.iter()).filter(|(_, rec)| rec.counts() && rec.status == OwnedStatus::Verified);
     for (hash, rec) in settled {
-        let judged = library.tables.judged.as_judged(hash, rec);
-        for file in copies_in(&judged) {
+        let judged = &library.tables.judged;
+        let rec_as_judged = judged.as_judged(hash, rec);
+        for played in copies_in(judged, hash, &rec_as_judged, old) {
             copies += 1;
+            let file = played.file;
             let quality = served_quality(file.quality.as_ref(), &file.path);
             let change = revalued(quality.as_ref(), &old.points, &new.points);
             counts.lose += usize::from(change.points == Ordering::Less);
             counts.gain += usize::from(change.points == Ordering::Greater);
-            counts.by_name_only += usize::from(Rank::due(quality.as_ref()));
+            let unread = played.is_unread() || Rank::due(quality.as_ref());
+            counts.by_name_only += usize::from(unread);
             if change.ruled_out {
                 ruled_out.push((hash, rec, file.clone()));
             }
@@ -600,19 +604,26 @@ fn affected(
     }
 }
 
-/// The files of `rec` that a film or an episode is played from, each once.
-fn copies_in(rec: &TorrentRecord) -> Vec<&FileRecord> {
-    let mut files: BTreeMap<&str, &FileRecord> = BTreeMap::new();
+/// The files of the torrent `hash`, whose record `rec` is as `judged` weighs it, that a film or an
+/// episode is played from under `prefs`, each once.
+fn copies_in<'a>(
+    judged: &Judged,
+    hash: &str,
+    rec: &'a TorrentRecord,
+    prefs: &QualityPrefs,
+) -> Vec<EpisodeFile<'a>> {
+    let mut files: BTreeMap<&str, EpisodeFile> = BTreeMap::new();
     for title in &rec.titles {
-        match title.kind {
-            MediaKind::Movie => {
-                files.extend(rec.film_copy(title.tmdb_id).map(|f| (f.path.as_str(), f)));
-            }
-            MediaKind::Series => {
-                let of_it = episode_copy_files(rec, title.tmdb_id).into_values();
-                files.extend(of_it.map(|f| (f.path.as_str(), f)));
-            }
-        }
+        let tmdb_id = title.tmdb_id;
+        let played: Vec<EpisodeFile> = match title.kind {
+            MediaKind::Movie => (rec.film_copy(tmdb_id).map(EpisodeFile::alone))
+                .into_iter()
+                .collect(),
+            MediaKind::Series => episode_files(judged, hash, rec, tmdb_id, prefs)
+                .into_values()
+                .collect(),
+        };
+        files.extend(played.into_iter().map(|p| (p.file.path.as_str(), p)));
     }
     files.into_values().collect()
 }
@@ -1853,6 +1864,58 @@ mod tests {
         f.store.put_selection(slot, entry).await.unwrap();
         let counted = preview_of(&f, |p| p.hevc.points = 100).await;
         assert_eq!(counted.served_from_another, 1);
+    }
+
+    /// A pack that holds an episode in two files counts by the one its slot names, and a change that
+    /// moves the slot to the other file is counted as a title played from another (ruling 114 of
+    /// the points plan).
+    #[tokio::test]
+    async fn an_episode_a_pack_holds_twice_counts_by_the_file_its_slot_names() {
+        let f = fixture_with(&record()).await;
+        let on_the_episode = |path: &str, bytes: u64| episode_file(path, bytes, 4, &[(1, 1)]);
+        // The two files as two torrents, put together in one.
+        for held in [Held { hash: "b1", ..COPY }, HEVC] {
+            let held = Held { hash: "b1", ..held };
+            put(&f, held, show(4, "A Show", "2002"), on_the_episode).await;
+        }
+        let path = |held: Held<'_>| format!("/b1/{}", held.name);
+        let mut rec = f.store.get_torrent("b1".into()).await.unwrap();
+        let crate::torrents::Files::Read(files) = &mut rec.files else {
+            panic!("its files are read");
+        };
+        files.push(FileRecord {
+            quality: Some(QualitySummary {
+                source_tier: COPY.source.tier(),
+                ..files[0].quality.clone().unwrap()
+            }),
+            ..on_the_episode(&path(COPY), COPY.bytes)
+        });
+        f.store.put_torrent("b1".into(), rec).await.unwrap();
+        let mut info = f.store.get_info("id-b1".into()).await.unwrap();
+        info.files.push(TorrentFile {
+            id: 2,
+            path: path(COPY),
+            bytes: COPY.bytes,
+            selected: 1,
+        });
+        let infos = vec![(info.id.clone(), info)];
+        f.store.put_infos(infos).await.unwrap();
+        let entry = SelectionEntry {
+            hash: "b1".into(),
+            file_path: path(COPY),
+        };
+        let slot = crate::store::episode_slot(4, 1, 1);
+        f.store.put_selection(slot, entry).await.unwrap();
+
+        let counted = preview_of(&f, |p| p.hevc.points = 100).await;
+        let of_the_copies = (counted.gain, counted.lose, counted.by_name_only);
+        assert_eq!(
+            of_the_copies,
+            (0, 0, 0),
+            "the BluRay file is the one played"
+        );
+        assert_eq!(counted.served_from_another, 1);
+        assert_eq!(preview_of(&f, |p| p.h264.points = -1).await.lose, 1);
     }
 
     /// A copy that was ruled out already is not counted again, and outside a day of hold a change

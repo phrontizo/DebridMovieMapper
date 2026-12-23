@@ -141,7 +141,7 @@ A ruling named by a number was made while the plan (`docs/superpowers/plans/2026
     At equal points a known copy comes before an unknown one, and then a checked one before an unchecked one.
     A slot leaves a checked copy for an unchecked one only when the unchecked one's resolution has more points, as today.
     Removing duplicates follows the same line: a file no check can pass, such as an AVI, costs a checked copy its place only where a slot would leave that copy for it (ruling 37, which narrows ruling H of part 4).
-    A film no slot names is served by its points too (ruling 39), and so is an episode where two files would be shown under one name and no slot names either.
+    A film no slot names is served by its points too (ruling 39), and an episode that one release holds twice gets a slot, so it is served by its points too.
     A copy that can never serve sets no bar for the release that replaces it, such as an AVI beside a checked copy, or a dub that was read (rulings 43 and 78); the copy that plays always does (ruling 50).
 21. An unchecked copy is replaced by a checked release with at least as many points, and so is a copy whose resolution or source is not known by one with both known.
 22. A copy of a ruled-out kind serves only when no other copy can, except one with the wrong sound or one an admin turned away, which rank below it.

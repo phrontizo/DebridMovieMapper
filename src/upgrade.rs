@@ -442,8 +442,10 @@ impl<'a> RuledOutCopies<'a> {
         let kept = |tmdb_id: u64, episode: Option<(u32, u32)>| match episode {
             Some(episode) => keeps_a_file_of(self.decided, &self.kept, tmdb_id, episode),
             None => self.kept.iter().any(|(hash, rec)| {
-                let of_it = standing_in(self.decided, hash, rec, tmdb_id, None);
-                of_it.is_some_and(|(_, standing)| standing == Standing::Kept)
+                let slot = movie_slot(tmdb_id);
+                rec.film_copy(tmdb_id).is_some_and(|film| {
+                    self.decided.judged.standing(hash, &film.path, &slot) == Standing::Kept
+                })
             }),
         };
         let may_serve = |slot: &String| {
@@ -1154,25 +1156,30 @@ async fn title_copy(
 }
 
 /// The file `rec`, the record of the torrent `hash`, holds the film `tmdb_id` in (`episode`
-/// `None`), or serves the episode `episode` of the show `tmdb_id` from
-/// ([`crate::tasks::episode_copy_files`]), and what it counts as there. `None` when no file is
-/// placed on it.
+/// `None`), or serves the episode `episode` of the show `tmdb_id` from under `prefs`
+/// ([`crate::selection::episode_file`]), and what it counts as there. `None` when no file is placed
+/// on it.
 fn standing_in(
     decided: &crate::selection::DecidedTables,
     hash: &str,
     rec: &TorrentRecord,
     tmdb_id: u64,
     episode: Option<(u32, u32)>,
+    prefs: &crate::config::QualityPrefs,
 ) -> Option<(String, Standing)> {
-    let (file, slot) = match episode {
-        None => (rec.film_copy(tmdb_id)?, movie_slot(tmdb_id)),
+    let judged = &decided.judged;
+    let (serving, slot) = match episode {
+        None => (
+            crate::selection::EpisodeFile::alone(rec.film_copy(tmdb_id)?),
+            movie_slot(tmdb_id),
+        ),
         Some((s, e)) => (
-            crate::tasks::episode_copy_files(rec, tmdb_id).remove(&(s, e))?,
+            crate::selection::episode_file(judged, hash, rec, tmdb_id, (s, e), prefs)?,
             crate::store::episode_slot(tmdb_id, s, e),
         ),
     };
-    let standing = decided.judged.standing(hash, &file.path, &slot);
-    Some((file.path.clone(), standing))
+    let standing = serving.standing(judged, hash, &slot);
+    Some((serving.file.path.clone(), standing))
 }
 
 /// [`standing_in`] of the film `tmdb_id` in the torrent `hash`, as its record is now.
@@ -1183,7 +1190,8 @@ async fn film_standing(
     tmdb_id: u64,
 ) -> Option<(String, Standing)> {
     let rec = app.store.get_torrent(hash.to_string()).await?;
-    standing_in(decided, hash, &rec, tmdb_id, None)
+    let prefs = &app.config.acquisition.prefs;
+    standing_in(decided, hash, &rec, tmdb_id, None, prefs)
 }
 
 /// Whether the file `path` of the torrent `hash`, which has the wrong sound, was read and found
@@ -1289,7 +1297,8 @@ fn keeps_a_file_of(
 
 /// The file of `rec`, the record of the torrent `hash`, that serves the episode `episode` of the
 /// show `tmdb_id`, and what it counts as there: the file `selected`, the entry of the episode's
-/// slot, names when it names a file of this torrent, else the one [`standing_in`] gives.
+/// slot as it is now, names when it names a file of this torrent, else the one [`standing_in`]
+/// gives. The pass can have moved the slot since it read what [`standing_in`] knows of it.
 fn serving_file(
     decided: &crate::selection::DecidedTables,
     hash: &str,
@@ -1297,19 +1306,27 @@ fn serving_file(
     tmdb_id: u64,
     episode: (u32, u32),
     selected: Option<&crate::store::SelectionEntry>,
+    prefs: &crate::config::QualityPrefs,
 ) -> Option<(String, Standing)> {
+    let known = standing_in(decided, hash, rec, tmdb_id, Some(episode), prefs);
     let named = selected.filter(|sel| {
         sel.hash.eq_ignore_ascii_case(hash)
             && rec.read_files().iter().any(|f| f.path == sel.file_path)
+            && known
+                .as_ref()
+                .is_none_or(|(path, _)| *path != sel.file_path)
     });
-    match named {
-        Some(sel) => {
-            let slot = crate::store::episode_slot(tmdb_id, episode.0, episode.1);
-            let standing = decided.judged.standing(hash, &sel.file_path, &slot);
-            Some((sel.file_path.clone(), standing))
-        }
-        None => standing_in(decided, hash, rec, tmdb_id, Some(episode)),
-    }
+    let Some(sel) = named else {
+        return known;
+    };
+    let slot = crate::store::episode_slot(tmdb_id, episode.0, episode.1);
+    // Another file of the torrent that is unread leaves this one due too.
+    let standing = match (decided.judged.standing(hash, &sel.file_path, &slot), known) {
+        (Standing::Kept, _) => Standing::Kept,
+        (_, Some((_, Standing::Due))) => Standing::Due,
+        (standing, _) => standing,
+    };
+    Some((sel.file_path.clone(), standing))
 }
 
 /// The episodes of the show `tmdb_id` whose file the scan's next selection repoint takes the slot
@@ -1484,7 +1501,8 @@ async fn pack_episodes(
             present.iter().any(|h| h.eq_ignore_ascii_case(other))
         });
         let file = pack_record.and_then(|rec| {
-            serving_file(decided, pack_hash, rec, tmdb_id, (s, e), selected.as_ref())
+            let selected = selected.as_ref();
+            serving_file(decided, pack_hash, rec, tmdb_id, (s, e), selected, prefs)
         });
         let served = names_the_pack
             || may_serve
@@ -1494,7 +1512,14 @@ async fn pack_episodes(
                         let only_here = !owned.iter().any(|(h, other)| {
                             !h.eq_ignore_ascii_case(pack_hash) && other.provides.contains(&(s, e))
                         });
-                        let quality = episode_quality(copy, pack_record, tmdb_id, (s, e));
+                        let quality = episode_quality(
+                            &decided.judged,
+                            (pack_hash, copy),
+                            pack_record,
+                            tmdb_id,
+                            (s, e),
+                            prefs,
+                        );
                         let fails =
                             matches!(standing, Standing::Unchecked(Subtitles | AssumedSound));
                         only_here
@@ -1545,19 +1570,23 @@ async fn held_copy(app: &AppState, hash: &str, kind: MediaKind, tmdb_id: u64) ->
         .copy_of(kind, tmdb_id)
 }
 
-/// The quality of the copy of `episode` of the show `tmdb_id` that `record` holds, as dedup judges
-/// an episode (rule 4): the file dedup serves it from ([`crate::tasks::episode_copy_files`]) at the
-/// quality that file is served at ([`served_quality`]). With no file placed on it (the record's
-/// files are unread, or no record is at hand), the quality of the torrent's copy of the show,
-/// `copy` ([`TorrentRecord::copy_of`]).
+/// The quality of the copy of `episode` of the show `tmdb_id` that the torrent `hash` holds, as dedup
+/// judges an episode (rule 4): that of the file the torrent serves it from under `prefs`
+/// ([`crate::selection::episode_file`], [`crate::selection::EpisodeFile::quality`]), given its record
+/// as `judged` weighs it. With no file placed on it (the record's files are unread, or no record is
+/// at hand), the quality of the torrent's copy of the show, `copy` ([`TorrentRecord::copy_of`]).
 fn episode_quality(
-    copy: &TitleCopy,
+    judged: &crate::languages::Judged,
+    (hash, copy): (&str, &TitleCopy),
     record: Option<&TorrentRecord>,
     tmdb_id: u64,
     episode: (u32, u32),
+    prefs: &crate::config::QualityPrefs,
 ) -> Option<QualitySummary> {
-    match record.and_then(|r| crate::tasks::episode_copy_files(r, tmdb_id).remove(&episode)) {
-        Some(file) => served_quality(file.quality.as_ref(), &file.path),
+    let serving = record
+        .and_then(|r| crate::selection::episode_file(judged, hash, r, tmdb_id, episode, prefs));
+    match serving {
+        Some(serving) => serving.quality(),
         None => copy.quality.clone(),
     }
 }
@@ -1626,9 +1655,8 @@ fn staged_show_files(
 
 /// Each episode of the show `title` that the staged torrent `info` supplies, at the quality
 /// [`episode_quality`] will read it at once the scan has placed the torrent: its files as
-/// [`staged_show_files`] places them, and the episode at its file as
-/// [`crate::tasks::episode_copy_files`] picks it, the largest placed on it, with the kinds `read`
-/// holds of it.
+/// [`staged_show_files`] places them, and the episode at the file a slot would be given
+/// ([`crate::selection::episode_file`]), judged by what `read` holds of each under `prefs`.
 fn staged_episode_quality(
     info: &crate::rd_client::TorrentInfo,
     title: crate::torrents::HeldTitle,
@@ -1636,7 +1664,7 @@ fn staged_episode_quality(
     corrections: &[crate::corrections::Correction],
     numbering: Option<&crate::numbering::Numbering>,
     searched: Option<crate::numbering::Ep>,
-    read: &ReadFiles,
+    (read, prefs): (&ReadFiles, &crate::config::QualityPrefs),
 ) -> std::collections::BTreeMap<(u32, u32), QualitySummary> {
     let tmdb_id = title.tmdb_id;
     let files = staged_show_files(info, tmdb_id, quality, corrections, numbering, searched);
@@ -1651,11 +1679,17 @@ fn staged_episode_quality(
         titles: vec![title],
         re_added: None,
     };
-    crate::tasks::episode_copy_files(&placed, tmdb_id)
+    let hash = info.hash.to_ascii_lowercase();
+    let readings = [(hash.clone(), read.clone())].into();
+    let records = [(hash, placed)];
+    let judged = crate::languages::Judged::of(&records, &readings, &Default::default(), prefs);
+    let [(hash, placed)] = &records;
+    crate::selection::episode_files(&judged, hash, placed, tmdb_id, prefs)
         .into_iter()
-        .map(|(episode, file)| {
-            let reading = read.get(&file.path).and_then(Option::as_ref);
-            let served = crate::languages::file_quality(quality, &file.path, reading);
+        .map(|(episode, serving)| {
+            let path = &serving.file.path;
+            let reading = read.get(path).and_then(Option::as_ref);
+            let served = crate::languages::file_quality(quality, path, reading);
             (episode, served)
         })
         .collect()
@@ -1675,7 +1709,19 @@ async fn episode_copy(
 ) -> Option<TitleCopy> {
     let record = weighed_record(app, hash, MediaKind::Series, tmdb_id).await?;
     let mut copy = record.copy_of(MediaKind::Series, tmdb_id)?;
-    copy.quality = episode_quality(&copy, Some(&record), tmdb_id, episode);
+    let nothing_read = crate::languages::Judged::default();
+    let judged = decided_if_read(app)
+        .await
+        .map_or(&nothing_read, |decided| &decided.judged);
+    let prefs = &app.config.acquisition.prefs;
+    copy.quality = episode_quality(
+        judged,
+        (hash, &copy),
+        Some(&record),
+        tmdb_id,
+        episode,
+        prefs,
+    );
     Some(copy)
 }
 
@@ -1768,7 +1814,8 @@ fn may_serve_the_slot(hash: &str, names: Option<&str>, present: impl Fn(&str) ->
 
 /// How soon the copy of the title `kind` `tmdb_id` in `rec`, the record of the torrent `hash`, asks
 /// for a visit. Every file placed on the title counts, not only the one the copy takes its quality
-/// from, but a file with the wrong sound only for a slot it may still serve, as [`pack_episodes`]
+/// from, but a file with the wrong sound only for a slot it may still serve, as the file the torrent
+/// serves the episode from ([`crate::selection::episode_file`]) and as [`pack_episodes`]
 /// asks it: one that names the torrent, names no copy in the account (`present`, the title's
 /// torrents there), or does not exist. `slots` is the `selection` table, `None` when it could not
 /// be read, and then every such file counts. A file of a ruled-out kind counts for such a slot too,
@@ -1800,20 +1847,36 @@ fn attention_of(
             })
         })
     };
+    let prefs = &app.config.acquisition.prefs;
+    // Of the files a torrent holds of one episode, only the one it serves it from.
+    let serves: std::collections::HashMap<String, String> = match (kind, decided) {
+        (MediaKind::Series, Some(decided)) => {
+            crate::selection::episode_files(&decided.judged, hash, &rec, tmdb_id, prefs)
+                .into_iter()
+                .map(|((season, episode), serving)| {
+                    let slot = crate::store::episode_slot(tmdb_id, season, episode);
+                    (slot, serving.file.path.clone())
+                })
+                .collect()
+        }
+        _ => Default::default(),
+    };
+    let may_serve = |f: &FileRecord, slot: &String| {
+        serves.get(slot).is_none_or(|p| *p == f.path) && may_serve(slot)
+    };
     let wrong_sound = |f: &FileRecord| {
         decided.is_some_and(|decided| {
             crate::languages::slots_of(&f.placement).iter().any(|slot| {
-                may_serve(slot)
+                may_serve(f, slot)
                     && decided.judged.standing(hash, &f.path, slot) == Standing::WrongSound
             })
         })
     };
-    let prefs = &app.config.acquisition.prefs;
     let ruled_out = |f: &FileRecord| {
         let quality = served_quality(f.quality.as_ref(), &f.path);
         quality.is_some_and(|q| points::is_ruled_out(&q, prefs))
             && crate::languages::slots_of(&f.placement).iter().any(|slot| {
-                may_serve(slot)
+                may_serve(f, slot)
                     && decided.is_some_and(|decided| {
                         decided.judged.standing(hash, &f.path, slot) != Standing::Kept
                     })
@@ -2884,6 +2947,7 @@ impl LibraryNow {
                 };
                 selection.push((slot.clone(), entry));
             }
+            decided.know_slots(&selection);
         }
         Ok(LibraryNow {
             written,
@@ -3260,32 +3324,35 @@ async fn kept_after_swap(
             Some(decided) => decided.judged.as_judged(hash, &rec),
             None => rec,
         };
-        let episode_files = crate::tasks::episode_copy_files(&rec, tmdb_id);
+        let nothing_read = crate::languages::Judged::default();
+        let judged = decided.map_or(&nothing_read, |decided| &decided.judged);
+        let prefs = &app.config.acquisition.prefs;
+        let episode_files = crate::selection::episode_files(judged, hash, &rec, tmdb_id, prefs);
         for (copy, stay) in copies.iter().zip(stay.iter_mut()) {
             if decided.is_some_and(|decided| {
                 decided.decided().open(hash) || decided.decided().refuses(hash, tmdb_id, *copy)
             }) {
                 continue;
             }
-            let file = match copy {
-                None => rec.film_copy(tmdb_id),
+            let serving = match copy {
+                None => rec
+                    .film_copy(tmdb_id)
+                    .map(crate::selection::EpisodeFile::alone),
                 Some(episode) => episode_files.get(episode).copied(),
             };
-            if let Some(file) = file {
+            if let Some(serving) = serving {
                 let slot = match copy {
                     None => movie_slot(tmdb_id),
                     Some((s, e)) => crate::store::episode_slot(tmdb_id, *s, *e),
                 };
-                let standing =
-                    decided.map(|decided| decided.judged.standing(hash, &file.path, &slot));
                 if matches!(
-                    standing,
-                    Some(Standing::WrongSound | Standing::Unchecked(_))
+                    serving.standing(judged, hash, &slot),
+                    Standing::WrongSound | Standing::Unchecked(_)
                 ) {
                     continue;
                 }
-                let served = served_quality(file.quality.as_ref(), &file.path);
-                let kept = points::Weight::of(served.as_ref(), &app.config.acquisition.prefs);
+                let served = serving.quality();
+                let kept = points::Weight::of(served.as_ref(), prefs);
                 let due = points::Rank::due(served.as_ref());
                 stay.push(StayingCopy {
                     // Dedup waits for a file that is due a read, and then removes the new copy.
@@ -5596,12 +5663,20 @@ fn season_owned_quality(
                 continue;
             }
             let standing = record
-                .and_then(|record| standing_in(decided, hash, record, tmdb_id, Some((s, e))))
+                .and_then(|record| standing_in(decided, hash, record, tmdb_id, Some((s, e)), prefs))
                 .map_or(Standing::Unjudged, |(_, standing)| standing);
             if standing == Standing::WrongSound {
                 continue;
             }
-            let quality = or_unread(episode_quality(rec, record, tmdb_id, (s, e)));
+            let of_it = (hash.as_str(), rec);
+            let quality = or_unread(episode_quality(
+                &decided.judged,
+                of_it,
+                record,
+                tmdb_id,
+                (s, e),
+                prefs,
+            ));
             let slot = crate::store::episode_slot(tmdb_id, s, e);
             let file = ServedFile::held_for(decided, (&slot, hash), quality, standing, prefs);
             out.push((e, file));
@@ -7363,7 +7438,8 @@ async fn replace_wrong_sound_packs(
         let prefs = &app.config.acquisition.prefs;
         let ruled_out = |ep: &(u32, u32)| {
             let refuses = &decided.turned_away;
-            let quality = episode_quality(rec, record, tmdb_id, *ep);
+            let of_it = (pack_hash.as_str(), rec);
+            let quality = episode_quality(&decided.judged, of_it, record, tmdb_id, *ep, prefs);
             !refuses.refuses(pack_hash, MediaKind::Series, tmdb_id, &[*ep])
                 && quality.is_some_and(|q| points::is_ruled_out(&q, prefs))
         };
@@ -7373,7 +7449,8 @@ async fn replace_wrong_sound_packs(
             continue;
         }
         let ruled_out_due = served.iter().any(|&ep| {
-            let file = record.and_then(|r| standing_in(decided, pack_hash, r, tmdb_id, Some(ep)));
+            let file =
+                record.and_then(|r| standing_in(decided, pack_hash, r, tmdb_id, Some(ep), prefs));
             file.is_some_and(|(path, _)| due_a_search(app, decided, pack_hash, &path, true))
         });
         let wrong_due = (wrong_files.iter())
@@ -7573,7 +7650,8 @@ async fn pack_bars(
         let ep = (season, episode);
         let standing = record
             .and_then(|record| {
-                serving_file(decided, pack_hash, record, tmdb_id, ep, selected.as_ref())
+                let selected = selected.as_ref();
+                serving_file(decided, pack_hash, record, tmdb_id, ep, selected, prefs)
             })
             .map_or(Standing::Unjudged, |(_, standing)| standing);
         let refused = decided
@@ -7582,7 +7660,9 @@ async fn pack_bars(
         let file = if refused || standing == Standing::WrongSound {
             ServedFile::with_no_bar()
         } else {
-            let quality = or_unread(episode_quality(rec, record, tmdb_id, ep));
+            let of_it = (pack_hash, rec);
+            let quality = episode_quality(&decided.judged, of_it, record, tmdb_id, ep, prefs);
+            let quality = or_unread(quality);
             ServedFile::held_for(decided, (&slot, pack_hash), quality, standing, prefs)
         };
         if selected.is_none_or(|sel| sel.hash.eq_ignore_ascii_case(pack_hash)) {
@@ -8133,11 +8213,14 @@ async fn upgrade_show_episodes_and_packs(
         }
         // The singleton at its file's quality for the episode (`episode_quality`). No recorded
         // quality → unknown and due a read, so it waits (rule 19 of the points design).
+        let prefs = &app.config.acquisition.prefs;
         let q = episode_quality(
-            rec,
+            &decided.judged,
+            (hash, rec),
             records.get(&hash.to_ascii_lowercase()),
             tmdb_id,
             (season, episode),
+            prefs,
         );
         let q = or_unread(q);
         // The swap repoints the episode slot, so judge candidates against what the slot SERVES too:
@@ -8168,6 +8251,7 @@ async fn upgrade_show_episodes_and_packs(
                 tmdb_id,
                 (season, episode),
                 selected.as_ref(),
+                prefs,
             )
         });
         let standing = singleton.as_ref().map_or(Standing::Unjudged, |(_, s)| *s);
@@ -8223,7 +8307,6 @@ async fn upgrade_show_episodes_and_packs(
                 baseline.push((copy.quality, of_the_singleton.clone()));
             }
         }
-        let prefs = &app.config.acquisition.prefs;
         let mut beside_a_stopgap = false;
         if let Some((other, path)) = &served_other {
             if let Some(copy) = slot_copy(app, other, tmdb_id, path).await {
@@ -8579,11 +8662,14 @@ async fn upgrade_show_episodes_and_packs(
                 );
                 continue;
             }
+            let prefs = &app.config.acquisition.prefs;
             let q = or_unread(episode_quality(
-                rec,
+                &decided.judged,
+                (pack_hash, rec),
                 pack_record,
                 tmdb_id,
                 (season, episode),
+                prefs,
             ));
             let slot = crate::store::episode_slot(tmdb_id, season, episode);
             if is_stopgap(decided, &slot, pack_hash, &q, &app.config.acquisition.prefs) {
@@ -8620,7 +8706,8 @@ async fn upgrade_show_episodes_and_packs(
             // waits a week (ruling AK of the unread-files plan, ruling 3 of the points plan).
             let (path, standing) = pack_record
                 .and_then(|record| {
-                    standing_in(decided, pack_hash, record, tmdb_id, Some((season, episode)))
+                    let ep = Some((season, episode));
+                    standing_in(decided, pack_hash, record, tmdb_id, ep, prefs)
                 })
                 .unwrap_or((String::new(), Standing::Unjudged));
             // One nothing can read, such as an AVI, waits so too (ruling 52).
@@ -9167,12 +9254,13 @@ async fn left_to_better_copies(
             }
             let record = copies.records.get(&hash.to_ascii_lowercase());
             let standing = record
-                .and_then(|record| standing_in(decided, hash, record, tmdb_id, Some(ep)))
+                .and_then(|record| standing_in(decided, hash, record, tmdb_id, Some(ep), prefs))
                 .map_or(Standing::Unjudged, |(_, standing)| standing);
             // Each file of the pack passes its check before its slot moves.
             let passed = Standing::Passed { stated: true };
             crate::languages::takes_slot(standing, passed).unwrap_or_else(|| {
-                let quality = episode_quality(copy, record, tmdb_id, ep);
+                let of_it = (hash.as_str(), copy);
+                let quality = episode_quality(&decided.judged, of_it, record, tmdb_id, ep, prefs);
                 points::takes_slot(quality.as_ref(), Some(file), prefs)
             })
         };
@@ -9335,7 +9423,10 @@ async fn consolidate_show_seasons(
             {
                 Some((hash, copy)) => {
                     let record = records.get(&hash.to_ascii_lowercase());
-                    let quality = or_unread(episode_quality(copy, record, tmdb_id, (s, e)));
+                    let of_it = (hash.as_str(), copy);
+                    let quality =
+                        episode_quality(&decided.judged, of_it, record, tmdb_id, (s, e), prefs);
+                    let quality = or_unread(quality);
                     let standing = Standing::Unjudged;
                     let pick =
                         ServedFile::held_for(decided, (&slot, hash), quality, standing, prefs);
@@ -9616,14 +9707,13 @@ async fn consolidate_show_seasons(
             // Each episode at two files, each at its served quality, against the owned copies of
             // that episode: a release can tag more than its files do, and an episode can be listed
             // twice. One is the file its slot will name, its first in `eps`, which the library
-            // plays: nothing later moves a slot between two files of one torrent. The other is the
-            // file phase (a2) and dedup will read once the pack is placed, the largest on it
-            // ([`staged_episode_quality`]). A pack judged by its release alone, or by one of the
-            // two, would play a worse file than the copy it replaces, or be adopted here and split
-            // again by phase (a2), visit after visit. Asked by the names before the files are read,
-            // and once more by what was read (rule 17 of the points design). A pack that fails is
-            // remembered for the season under the points in force ([`LESSER_PACKS`]), since its
-            // files never change.
+            // plays at first. The other is the one the repoint may then move the slot to, which
+            // phase (a2) and dedup judge the pack by ([`staged_episode_quality`]). A pack judged by
+            // its release alone, or by one of the two, would play a worse file than the copy it
+            // replaces, or be adopted here and split again by phase (a2), visit after visit. Asked
+            // by the names before the files are read, and once more by what was read (rule 17 of
+            // the points design). A pack that fails is remembered for the season under the points
+            // in force ([`LESSER_PACKS`]), since its files never change.
             let title = crate::torrents::HeldTitle {
                 kind: MediaKind::Series,
                 tmdb_id,
@@ -9640,18 +9730,18 @@ async fn consolidate_show_seasons(
                         (*e, file)
                     });
                 // A file in no slot that could not be read costs the pack nothing.
-                let largest = staged_episode_quality(
+                let serving = staged_episode_quality(
                     &fresh,
                     title.clone(),
                     &pack_quality,
                     &corrections,
                     numbering,
                     searched,
-                    read,
+                    (read, prefs),
                 );
-                let largest = largest.into_iter().filter(|((s, _), _)| *s == season);
+                let serving = serving.into_iter().filter(|((s, _), _)| *s == season);
                 slot_files
-                    .chain(largest.map(|((_, e), mut file)| {
+                    .chain(serving.map(|((_, e), mut file)| {
                         file.kinds_due = false;
                         (e, file)
                     }))
@@ -30938,40 +31028,39 @@ mod tests {
             (1..=2u32)
                 .map(|e| (e, format!("P/S.S01E{e:02}.1080p.WEB-DL.mkv"), 2_000_000_000))
                 .collect(),
-            false,
+            true,
         )
         .await;
     }
 
-    /// Consolidation judges each episode at the file phase (a2) and dedup will read it from, the
-    /// largest placed on it. This pack lists each episode twice: first a smaller file named BluRay,
-    /// then a larger one named WEB-DL. Phase (a2) reads the WEB-DL files and splits the pack into
-    /// BluRay singles; consolidation must read the same files, and so drops the pack again.
+    /// A pack that lists each episode twice is judged at the file it serves the episode from: here
+    /// the smaller one named BluRay, though a larger one is named WEB-DL. The BluRay singles to be
+    /// had are no better than that, so phase (a2) leaves the pack as it is. With both files named
+    /// WEB-DL it splits it, and consolidation does not fold it back (ruling 114 of the points
+    /// plan).
     #[tokio::test]
-    async fn a_pack_holding_an_episode_twice_is_judged_at_the_file_phase_two_reads() {
-        let mut files = Vec::new();
-        for (folder, tag, bytes) in [
-            ("BluRay", "BluRay", 1_500_000_000),
-            ("WEB", "WEB-DL", 2_000_000_000),
-        ] {
-            for e in 1..=2u32 {
-                files.push((e, format!("P/{folder}/S.S01E{e:02}.1080p.{tag}.mkv"), bytes));
+    async fn a_pack_holding_an_episode_twice_is_judged_at_the_file_it_serves() {
+        for (smaller, splits) in [("BluRay", false), ("WEB-DL", true)] {
+            let mut files = Vec::new();
+            for (folder, tag, bytes) in [
+                ("A", smaller, 1_500_000_000),
+                ("B", "WEB-DL", 2_000_000_000),
+            ] {
+                for e in 1..=2u32 {
+                    files.push((e, format!("P/{folder}/S.S01E{e:02}.1080p.{tag}.mkv"), bytes));
+                }
             }
+            assert_a_split_pack_is_not_folded_back(files, splits).await;
         }
-        assert_a_split_pack_is_not_folded_back(files, true).await;
     }
 
     /// Two visits of the show pass (`try_upgrade_show`) over PACK, a pack DMM fetched for the show,
     /// released 1080p BluRay and holding `files` (episode, path, bytes), each placed on its episode
     /// at the release's quality, as the scan places it. 1080p BluRay singles of E01 and E02 are to
-    /// be had, and the pack is a cached candidate under E01's query. The first visit's phase (a2)
-    /// splits the pack and prunes it, and its consolidation, when `staged_again`, stages it once
-    /// more and drops it. The second visit stages and deletes nothing.
-    async fn assert_a_split_pack_is_not_folded_back(
-        files: Vec<(u32, String, u64)>,
-        staged_again: bool,
-    ) {
-        let again: &[&str] = if staged_again { &[PACK] } else { &[] };
+    /// be had, and the pack is a cached candidate under E01's query. When it `splits`, the first
+    /// visit's phase (a2) splits the pack and prunes it, and else it leaves the pack. The second
+    /// visit stages and deletes nothing.
+    async fn assert_a_split_pack_is_not_folded_back(files: Vec<(u32, String, u64)>, splits: bool) {
         let placed = show_torrent(
             Origin::Fetched,
             files
@@ -31039,20 +31128,18 @@ mod tests {
             &aired,
         )
         .await;
-        assert_eq!(
-            *f.deleted.lock().unwrap(),
-            [&[format!("t{PACK}").as_str()][..], again].concat(),
-            "visit 1 prunes the pack, and drops it again when staged"
-        );
-        assert_eq!(
-            *f.added.lock().unwrap(),
-            [&["hb1", "hb2"][..], again].concat(),
-            "visit 1 stages the two singles, and the pack when its files differ"
-        );
-        for (e, single) in [(1, "hb1"), (2, "hb2")] {
-            assert_eq!(slot_hash(&f.store, e).await, single, "visit 1: E{e}");
+        let (pruned, staged, serve) = if splits {
+            (vec![format!("t{PACK}")], vec!["hb1", "hb2"], ["hb1", "hb2"])
+        } else {
+            (vec![], vec![], [PACK, PACK])
+        };
+        assert_eq!(*f.deleted.lock().unwrap(), pruned, "visit 1 prunes");
+        assert_eq!(*f.added.lock().unwrap(), staged, "visit 1 stages");
+        for (e, serves) in (1..).zip(serve) {
+            assert_eq!(slot_hash(&f.store, e).await, serves, "visit 1: E{e}");
         }
-        assert!(f.store.get_torrent(PACK.into()).await.is_none());
+        let left = f.store.get_torrent(PACK.into()).await;
+        assert_eq!(left.is_none(), splits);
 
         // A pack adopted again would be placed by the scan before the next visit.
         if f.store.get_torrent(PACK.into()).await.is_some() {
@@ -31076,8 +31163,8 @@ mod tests {
             deleted,
             "visit 2 deletes nothing"
         );
-        for (e, single) in [(1, "hb1"), (2, "hb2")] {
-            assert_eq!(slot_hash(&f.store, e).await, single, "visit 2: E{e}");
+        for (e, serves) in (1..).zip(serve) {
+            assert_eq!(slot_hash(&f.store, e).await, serves, "visit 2: E{e}");
         }
     }
 
@@ -31719,7 +31806,16 @@ mod tests {
             (1u32, &pack_files[0], (1080, 8_000, false)),
             (2, &pack_files[1], (480, 0, true)),
         ] {
-            let read = episode_quality(&copy, Some(&pack), SHOW_TMDB, (1, episode)).unwrap();
+            let nothing_read = crate::languages::Judged::default();
+            let read = episode_quality(
+                &nothing_read,
+                ("pack", &copy),
+                Some(&pack),
+                SHOW_TMDB,
+                (1, episode),
+                &default_prefs(),
+            )
+            .unwrap();
             let served = served_quality(file.quality.as_ref(), &file.path).unwrap();
             // The whole quality, and what each file reads as: two that are both unknown would share
             // a rank whatever they hold.
@@ -39205,7 +39301,10 @@ mod tests {
                 &[],
                 numbering,
                 searched,
-                &Default::default(),
+                (
+                    &Default::default(),
+                    &crate::config::AcquisitionConfig::default().prefs,
+                ),
             )
             .into_keys()
             .collect::<Vec<_>>()
@@ -39257,7 +39356,10 @@ mod tests {
             &[],
             Some(&numbering),
             Some((3, 2)),
-            &Default::default(),
+            (
+                &Default::default(),
+                &crate::config::AcquisitionConfig::default().prefs,
+            ),
         )
         .into_keys()
         .collect();

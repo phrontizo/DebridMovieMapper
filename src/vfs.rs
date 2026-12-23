@@ -2,7 +2,6 @@ use crate::numbering::FileNumbering;
 use crate::provider::FileLocator;
 use crate::rd_client::TorrentInfo;
 use crate::scraper::MediaKind;
-use crate::selection::OneNameWeights;
 use crate::torrents::{Placed, Placement, TitleRef};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -799,20 +798,6 @@ impl DebridVfs {
         names: EpisodeNames,
         corrected: &std::collections::HashSet<(String, String)>,
     ) -> Self {
-        let weights = OneNameWeights::by_names(crate::config::AcquisitionConfig::default().prefs);
-        Self::build_weighed(torrents, selection, names, corrected, &weights)
-    }
-
-    /// [`DebridVfs::build_corrected`], with `weights` choosing between two files of an episode that
-    /// would be shown under one canonical name and that no slot names. The other builders weigh
-    /// them by the points of their names, with the points DMM starts with.
-    pub(crate) fn build_weighed(
-        torrents: Vec<ShownTorrent>,
-        selection: &SelectionMap,
-        names: EpisodeNames,
-        corrected: &std::collections::HashSet<(String, String)>,
-        weights: &OneNameWeights,
-    ) -> Self {
         let mut movies_nodes = BTreeMap::new();
         let mut shows_nodes = BTreeMap::new();
         let mut timestamps: HashMap<String, SystemTime> = HashMap::new();
@@ -1153,7 +1138,6 @@ impl DebridVfs {
                                     (codes, mapped)
                                 }
                             };
-                            let se = codes.first().copied();
                             // SP3 selection gate: a file is skipped only when EVERY episode it
                             // carries has a managed selection naming another present (hash,
                             // file_path). A multi-episode file (`S01E01E02`) is therefore kept
@@ -1200,53 +1184,17 @@ impl DebridVfs {
                                     continue;
                                 }
                             }
-                            // Prefer the FIRST episode code for the folder season: it handles
-                            // SxxExx, NxM AND the dash-concatenated "Show - 409 - Title"
-                            // absolute-code form, so such a pack's episodes land in the right
-                            // Season folder (a double-episode file goes under its first episode's
-                            // season). Otherwise SEASON_RE covers the patterns `parse_se_all`
-                            // doesn't ("Season 4", "Part 2", a range it leaves undecoded such as
-                            // "1x01-10") in the file name and then its directories, nearest first,
-                            // with a `Part N` in the file name as the weakest signal
-                            // (`season_of_codeless_file`), then season 1.
-                            let season = se
-                                .map(|(s, _)| s)
-                                .unwrap_or_else(|| season_of_codeless_file(&file.path, filename));
-
-                            // The name the file is served under: its own, or, under canonical names
-                            // and for a renumbered file, one built from the episodes it is placed
-                            // under (a code-less file's mapped episode counts only in the season
-                            // folder it lands in).
-                            let naming = if renumbered {
-                                EpisodeNames::Canonical
-                            } else {
-                                names
-                            };
-                            let canonical = match naming {
-                                EpisodeNames::Original => None,
-                                EpisodeNames::Canonical => {
-                                    let mapped_here: Vec<(u32, u32)> =
-                                        mapped.filter(|&(s, _)| s == season).into_iter().collect();
-                                    let episodes = if codes.is_empty() {
-                                        &mapped_here[..]
-                                    } else {
-                                        &codes[..]
-                                    };
-                                    canonical_episode_name(
-                                        &base_name,
-                                        metadata.year.as_deref(),
-                                        episodes,
-                                        filename,
-                                    )
-                                    // A translated file is never served under its own name,
-                                    // whose numbers a player would read as TMDB's.
-                                    .or_else(|| {
-                                        (renumbered && translated)
-                                            .then(|| listed_episode_name(&codes, filename))
-                                            .flatten()
-                                    })
-                                }
-                            };
+                            let (season, canonical) = season_and_name(
+                                (&base_name, metadata.year.as_deref()),
+                                (&codes, mapped),
+                                if renumbered {
+                                    EpisodeNames::Canonical
+                                } else {
+                                    names
+                                },
+                                renumbered && translated,
+                                &file.path,
+                            );
                             let served_name = canonical.as_deref().unwrap_or(filename);
                             // Whether a slot selects this file for an episode it carries: it then
                             // wins any name collision.
@@ -1281,23 +1229,19 @@ impl DebridVfs {
                                 // torrent) is kept unless this copy beats it. Under canonical names
                                 // every copy of an episode has the same name, whatever its
                                 // container, so one shows.
-                                let key = match &canonical {
-                                    Some(name) => format!(
-                                        "{season_name}/{}",
-                                        name.rsplit_once('.')
-                                            .map_or(name.as_str(), |(stem, _)| stem)
-                                    ),
-                                    None => format!("{season_name}/{served_name}"),
-                                };
+                                let key = format!(
+                                    "{season_name}/{}",
+                                    told_apart_by(canonical.as_deref(), filename)
+                                );
                                 let incoming = ShownCopy {
                                     name: String::new(),
                                     selected,
                                     coded: !codes.is_empty(),
-                                    member,
-                                    file,
+                                    path: file.path.clone(),
+                                    bytes: file.bytes,
                                 };
                                 if let Some(existing) = shown.get(&key) {
-                                    if !incoming.beats(existing, names, weights) {
+                                    if !incoming.beats(existing, names) {
                                         continue;
                                     }
                                     season_children.remove(&existing.name);
@@ -1542,25 +1486,24 @@ impl DebridVfs {
 }
 
 /// A file a show's season folder shows, as a name collision weighs it ([`ShownCopy::beats`]).
-struct ShownCopy<'a> {
+struct ShownCopy {
     /// The name it is shown under.
     name: String,
     /// A slot selects it for an episode it carries.
     selected: bool,
     /// Its name carries an episode code (a code-less file is shown by the episode it maps to).
     coded: bool,
-    /// Its torrent.
-    member: GroupMember<'a>,
-    file: &'a crate::rd_client::TorrentFile,
+    path: String,
+    bytes: u64,
 }
 
-impl ShownCopy<'_> {
+impl ShownCopy {
     /// Whether this copy replaces `other` when the two collide on a name: the slot's file always
     /// wins (a double-episode file's second episode may have no slot, so the other copy's file isn't
-    /// hidden). Under canonical names a coded file then beats a code-less one, then the greater
-    /// place as a slot would have it ([`OneNameWeights::place`]), then the larger file. Anything
+    /// hidden). Under canonical names a coded file then beats a code-less one, then the better
+    /// resolution and source tier the names tag ([`tagged_quality`]), then the larger file. Anything
     /// else keeps the copy already shown, the larger torrent's under original names.
-    fn beats(&self, other: &ShownCopy, names: EpisodeNames, weights: &OneNameWeights) -> bool {
+    fn beats(&self, other: &ShownCopy, names: EpisodeNames) -> bool {
         if self.selected != other.selected {
             return self.selected;
         }
@@ -1570,18 +1513,11 @@ impl ShownCopy<'_> {
         if self.coded != other.coded {
             return self.coded;
         }
-        let (mine, theirs) = (self.place(weights), other.place(weights));
+        let (mine, theirs) = (tagged_quality(&self.path), tagged_quality(&other.path));
         if mine != theirs {
             return mine > theirs;
         }
-        self.file.bytes > other.file.bytes
-    }
-
-    /// Its place among the files of its name.
-    fn place(&self, weights: &OneNameWeights) -> crate::selection::FilePlace {
-        let mut placed = self.member.torrent.shown.placed.files.iter();
-        let record = placed.find(|record| record.path == self.file.path);
-        weights.place(self.member.info(), self.file, record)
+        self.bytes > other.bytes
     }
 }
 
@@ -1771,7 +1707,7 @@ fn title_of(placement: &Placement) -> Option<TitleRef> {
 
 /// The resolution and source tier a file's name tags, else its nearest directory that tags one, 0
 /// for an axis tagged nowhere. A directory's cam word is read as a title word.
-pub(crate) fn tagged_quality(path: &str) -> (u16, i64) {
+fn tagged_quality(path: &str) -> (u16, i64) {
     use crate::release::Source;
     let (mut resolution, mut tier) = (None, None);
     for (i, component) in path.rsplit('/').filter(|c| !c.is_empty()).enumerate() {
@@ -1793,6 +1729,90 @@ pub(crate) fn tagged_quality(path: &str) -> (u16, i64) {
         }
     }
     (resolution.unwrap_or(0), tier.unwrap_or(0))
+}
+
+/// The episodes a show's file goes by, and the one a code-less file maps to where there are none.
+type GoesBy<'e> = (&'e [(u32, u32)], Option<(u32, u32)>);
+
+/// The season a show's file at `path` is shown in, and the canonical name it is served under, `None`
+/// for its own name. `codes` are the episodes it goes by, else `mapped` is the one a code-less file
+/// maps to. `show` is the show's sanitised title and its year. A `translated` file is never served
+/// under its own name, whose numbers a player would read as TMDB's.
+///
+/// The first of `codes` gives the season, so a double-episode file goes under its first episode's,
+/// and a pack whose names read "Show - 409 - Title" lands in the right folder. Without one the season
+/// comes from what the names say otherwise ([`season_of_codeless_file`]), and the mapped episode
+/// names the file only in the season folder it lands in.
+fn season_and_name(
+    (title, year): (&str, Option<&str>),
+    (codes, mapped): GoesBy<'_>,
+    names: EpisodeNames,
+    translated: bool,
+    path: &str,
+) -> (u32, Option<String>) {
+    let filename = path.rsplit('/').next().unwrap_or(path);
+    let season = match codes.first() {
+        Some(&(season, _)) => season,
+        None => season_of_codeless_file(path, filename),
+    };
+    if names == EpisodeNames::Original {
+        return (season, None);
+    }
+    let mapped_here = mapped.filter(|&(s, _)| s == season);
+    let episodes = if codes.is_empty() {
+        mapped_here.as_slice()
+    } else {
+        codes
+    };
+    let name = canonical_episode_name(title, year, episodes, filename).or_else(|| {
+        translated
+            .then(|| listed_episode_name(codes, filename))
+            .flatten()
+    });
+    (season, name)
+}
+
+/// What tells the names of a season folder apart: a canonical name without its extension, so that
+/// copies of an episode in other containers (`.avi` beside `.mkv`) are one, or the file's own name.
+fn told_apart_by<'n>(canonical: Option<&'n str>, filename: &'n str) -> &'n str {
+    match canonical {
+        Some(name) => name.rsplit_once('.').map_or(name, |(stem, _)| stem),
+        None => filename,
+    }
+}
+
+/// Whether the tree would show the files `a` and `b` of a show under one name while no slot names
+/// either, so that it shows one of them. A file a person corrected is taken to be named as any
+/// other: one with no episode code then has the name of its first episode.
+pub(crate) fn share_a_name(
+    names: EpisodeNames,
+    a: &crate::torrents::FileRecord,
+    b: &crate::torrents::FileRecord,
+) -> bool {
+    let shown = |file: &crate::torrents::FileRecord| {
+        let filename = file.path.rsplit('/').next().unwrap_or(&file.path);
+        let Placement::Episodes { episodes, .. } = &file.placement else {
+            return None;
+        };
+        let given = parse_se_all(filename);
+        let translated =
+            file.numbering == FileNumbering::Translated && !same_episodes(&given, episodes);
+        let by_code = !given.is_empty() || translated;
+        let goes_by = if by_code {
+            (episodes.as_slice(), None)
+        } else {
+            (&[][..], episodes.first().copied())
+        };
+        let names = if translated {
+            EpisodeNames::Canonical
+        } else {
+            names
+        };
+        let (season, name) = season_and_name(("", None), goes_by, names, translated, &file.path);
+        let told_apart = told_apart_by(name.as_deref(), filename).to_string();
+        Some((season, name.is_some(), told_apart))
+    };
+    shown(a).is_some_and(|of_a| Some(of_a) == shown(b))
 }
 
 /// Whether the episode codes a file's name gives, `given`, are the episodes it is placed on,
@@ -6629,6 +6649,65 @@ mod tests {
         let vfs = DebridVfs::build_with(data, &SelectionMap::new(), EpisodeNames::Canonical);
         let path = "Shows/Some Show [tmdbid-5]/Season 01/Some Show (2020) - S01E01.mkv";
         assert_eq!(media_file(&vfs.root, path).1.file_path, HIGH);
+    }
+
+    /// [`share_a_name`] tells of two files of one torrent whether the tree, with no slot, shows one
+    /// of them alone.
+    #[test]
+    fn two_files_share_a_name_where_the_tree_shows_one_of_them() {
+        use EpisodeNames::{Canonical, Original};
+        let one = |path: &str| episode_file(path, GB, 5, &[(1, 1)]);
+        let two = |path: &str| episode_file(path, GB, 5, &[(1, 1), (1, 2)]);
+        for (a, b, canonical, original) in [
+            (
+                one("P/A.S01E01.1080p.mkv"),
+                one("P/A.S01E01.720p.avi"),
+                true,
+                false,
+            ),
+            (
+                one("P/1080p/A.S01E01.mkv"),
+                one("P/720p/A.S01E01.mkv"),
+                true,
+                true,
+            ),
+            (
+                one("P/A.S01E01.mkv"),
+                two("P/A.S01E01E02.mkv"),
+                false,
+                false,
+            ),
+            (
+                two("P/A.S01E01E02.mkv"),
+                two("P/A.S01E01-E02.x.mkv"),
+                true,
+                false,
+            ),
+            // A code-less file goes by the episode it maps to, in the folder its names give it.
+            (
+                one("P/A.S01E01.mkv"),
+                one("P/Season 1/01 - Pilot.mkv"),
+                true,
+                false,
+            ),
+        ] {
+            for (names, expected) in [(Canonical, canonical), (Original, original)] {
+                let case = format!("{} and {}, {names:?}", a.path, b.path);
+                assert_eq!(share_a_name(names, &a, &b), expected, "{case}");
+                let files = [(a.path.as_str(), a.bytes), (b.path.as_str(), b.bytes)];
+                let shown = ShownTorrent {
+                    info: torrent_of("1", "pack", &files),
+                    placed: Placed {
+                        titles: vec![show(5, "Some Show", "2020")],
+                        files: vec![a.clone(), b.clone()],
+                    },
+                    fallback: some_show(),
+                };
+                let vfs = DebridVfs::build_placed(vec![shown], &SelectionMap::new(), names);
+                let listed = super::test_support::season_file_names(&vfs, "Season 01").len();
+                assert_eq!(listed == 1, expected, "{case}");
+            }
+        }
     }
 
     /// Kodi's reading of an episode file name under its default `tvshowmatching` rules

@@ -247,6 +247,17 @@ struct JudgedTorrent {
     keeps: bool,
     /// Somebody added the torrent to the debrid account by hand ([`Origin::AddedDirectly`]).
     added_directly: bool,
+    /// The slots of the episodes it holds in several files, each with the file its slot names once
+    /// [`Judged::with_slots`] has said it.
+    doubled: HashMap<String, Option<SlotFile>>,
+}
+
+/// The file of a torrent that an episode's slot names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SlotFile {
+    pub(crate) path: String,
+    /// A live pick's mark holds the slot, so it moves to no other file but a kept one.
+    pub(crate) picked: bool,
 }
 
 /// One file, as [`Judged`] holds it.
@@ -264,6 +275,9 @@ struct JudgedFile {
     kept_but_for: Option<Vec<String>>,
     /// Its wrong sound does not make its copy redundant yet ([`Judged::settled_at`]).
     newly_wrong: bool,
+    /// Its names give only other languages than the title's, and its tracks do not state a wanted
+    /// one. Asked only of a file of an episode the torrent holds in several.
+    dub: bool,
     /// What its own name and its folders' say of its codec and picture.
     named: NamedKinds,
     /// What was read of its picture, all of it `None` when it was not read for that.
@@ -411,6 +425,11 @@ impl JudgedFile {
         quality.kinds_due = self.kinds_due;
     }
 
+    /// Whether its tracks state a wanted language ([`Judged::states_the_language`]).
+    fn states_the_language(&self) -> bool {
+        self.read && self.standing == Standing::Passed { stated: true }
+    }
+
     /// Whether a decision to keep it holds `slot`.
     fn kept_for(&self, slot: &str) -> bool {
         self.kept_but_for
@@ -486,6 +505,7 @@ impl Stored<'_> {
             searched_at: reading.and_then(|r| r.searched_at),
             kept_but_for: self.kept_but_for(path),
             newly_wrong: false,
+            dub: false,
             named: NamedKinds::of_path(path),
             video: video.unwrap_or_default(),
             kinds_due: is_due_for_its_picture(path, video),
@@ -535,6 +555,22 @@ fn requests_by_title(records: &[(String, TorrentRecord)]) -> HashMap<TitleId, Ac
     out
 }
 
+/// The episodes `rec` places several of its files on, each as its show and its season and number,
+/// with the paths of those files.
+fn held_in_several(rec: &TorrentRecord) -> HashMap<(u64, (u32, u32)), Vec<&str>> {
+    let mut held: HashMap<(u64, (u32, u32)), Vec<&str>> = HashMap::new();
+    for file in rec.read_files() {
+        if let Placement::Episodes { tmdb_id, episodes } = &file.placement {
+            for &episode in episodes {
+                let paths = held.entry((*tmdb_id, episode)).or_default();
+                paths.push(&file.path);
+            }
+        }
+    }
+    held.retain(|_, paths| paths.len() > 1);
+    held
+}
+
 /// The slots of the film or the episodes a file is placed on.
 pub(crate) fn slots_of(placement: &Placement) -> Vec<String> {
     match placement {
@@ -577,7 +613,7 @@ impl Judged {
                     readings: readings.get(&hash),
                     keeps: keeps.get(&hash),
                 };
-                let (files, unplaced) = match &rec.files {
+                let (mut files, unplaced) = match &rec.files {
                     Files::Read(files) => (placed_files(rec, files, &stored, judge), None),
                     Files::Unread { episodes, quality } => {
                         let single = episodes.len() < 2 && rec.titles.len() == 1;
@@ -589,17 +625,75 @@ impl Judged {
                         (unplaced_files(rec, &stored, unread, judge), Some(unread))
                     }
                 };
+                let mut doubled = HashMap::new();
+                for ((show, (season, episode)), paths) in held_in_several(rec) {
+                    doubled.insert(episode_slot(show, season, episode), None);
+                    let Some(request) = requests.get(&(false, show)) else {
+                        continue;
+                    };
+                    let audio = crate::selection::title_audio_prefs(prefs, request, None);
+                    for path in paths {
+                        if let Some(file) = files.get_mut(path) {
+                            file.dub = !file.states_the_language()
+                                && crate::selection::copy_tags_wrong_audio(
+                                    &Default::default(),
+                                    path,
+                                    &audio,
+                                );
+                        }
+                    }
+                }
                 let keeps = stored.keep_one_of(rec);
                 let judged = JudgedTorrent {
                     files,
                     unplaced,
                     keeps,
                     added_directly: rec.origin == Origin::AddedDirectly,
+                    doubled,
                 };
                 (hash, judged)
             })
             .collect();
         Judged { torrents }
+    }
+
+    /// These standings with the file each slot of `selection` names, for the episodes a torrent
+    /// holds in several files ([`crate::selection::episode_file`]). `picked` says whether a live
+    /// pick's mark holds a slot. Called again, it says it anew.
+    pub(crate) fn with_slots(
+        mut self,
+        selection: &[(String, SelectionEntry)],
+        picked: impl Fn(&str, &str) -> bool,
+    ) -> Judged {
+        for torrent in self.torrents.values_mut() {
+            torrent.doubled.values_mut().for_each(|named| *named = None);
+        }
+        for (slot, entry) in selection {
+            let torrent = self.torrents.get_mut(&entry.hash.to_ascii_lowercase());
+            if let Some(named) = torrent.and_then(|torrent| torrent.doubled.get_mut(slot)) {
+                *named = Some(SlotFile {
+                    path: entry.file_path.clone(),
+                    picked: picked(slot, &entry.hash),
+                });
+            }
+        }
+        self
+    }
+
+    /// The file of the torrent `hash` that `slot` names, when it is one of an episode the torrent
+    /// holds in several files and [`Self::with_slots`] was told of it.
+    pub(crate) fn named_by_its_slot(&self, hash: &str, slot: &str) -> Option<&SlotFile> {
+        let torrent = self.torrents.get(&hash.to_ascii_lowercase())?;
+        torrent.doubled.get(slot)?.as_ref()
+    }
+
+    /// Whether the names of the file `path` of the torrent `hash` give only other languages than the
+    /// title's, for a file of an episode the torrent holds in several.
+    pub(crate) fn is_a_dub_by_its_path(&self, hash: &str, path: &str) -> bool {
+        self.torrents
+            .get(&hash.to_ascii_lowercase())
+            .and_then(|torrent| torrent.files.get(path))
+            .is_some_and(|file| file.dub)
     }
 
     /// What the file `path` of the torrent `hash` counts as for `slot`. A kept file whose keep has
@@ -666,7 +760,7 @@ impl Judged {
         self.torrents
             .get(&hash.to_ascii_lowercase())
             .and_then(|torrent| torrent.files.get(path))
-            .is_some_and(|file| file.read && file.standing == Standing::Passed { stated: true })
+            .is_some_and(JudgedFile::states_the_language)
     }
 
     /// Whether the reading job is still going through the torrent `hash` at `now`: one of its files

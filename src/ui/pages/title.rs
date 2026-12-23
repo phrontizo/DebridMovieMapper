@@ -1214,11 +1214,8 @@ fn holds_lines(
         .filter_map(|c| by_hash.get(&c.hash).map(|rec| (c, *rec)))
         .collect();
     // A place is worked out from the names of the copy's files, so once for each copy.
-    copies.sort_by_cached_key(|(c, rec)| {
-        let place = order.place(&c.hash, rec, kind, title.1);
-        let first_episode = c.episodes.iter().min().copied();
-        (std::cmp::Reverse(place), first_episode, c.hash.clone())
-    });
+    copies
+        .sort_by_cached_key(|(c, rec)| std::cmp::Reverse(order.place(&c.hash, rec, kind, title.1)));
     Some(
         copies
             .into_iter()
