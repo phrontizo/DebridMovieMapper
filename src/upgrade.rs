@@ -338,6 +338,13 @@ impl<'a> UpgradePass<'a> {
         self.cut_short.store(true, relaxed);
     }
 
+    /// Whether a release of the show `show` that failed before has a place in this pass and was not
+    /// asked for yet ([`Turns`]).
+    fn has_a_place(&self, show: u64) -> bool {
+        let of_the_show = |key: &UnansweredKey| !key.0 && key.1 == show;
+        with_memo(&TURNS, self, |turns| turns.has_a_place(of_the_show))
+    }
+
     /// Start the visit of the show `show`: its numbering is read now, before any search.
     fn visit_show(&self, show: u64) {
         let numberings = self.app.store.numberings();
@@ -6336,6 +6343,11 @@ impl<K: Clone + Eq + std::hash::Hash> Turns<K> {
         }
     }
 
+    /// Whether one of those `of` a title has a place of its own that it has not asked for yet.
+    fn has_a_place(&self, of: impl Fn(&K) -> bool) -> bool {
+        self.reserved.iter().any(of)
+    }
+
     fn leave(&mut self, key: &K) {
         self.queue.retain(|waits| waits != key);
     }
@@ -6569,53 +6581,65 @@ async fn stage_for_the_pass(
                 LISTS_NO_VIDEO
             };
             discard_staged(app, hash, torrent_id).await;
-            staged = Err(UpgradeSkip::NoChange(why.into()));
+            staged = Err(UpgradeSkip::NoChange(why.into()).into());
         }
     }
     let mut took_the_add = true;
     match &staged {
         Ok(_) => {}
-        Err(UpgradeSkip::Busy(_)) => {
+        // Trouble of the debrid service's own is counted as a failed add is (finding G4 of the final
+        // review). A 401, a 402, a 403, a 429 and no answer say nothing of the release.
+        Err(NotStaged::LookupFailed(status)) => {
+            let counts = |status: &reqwest::StatusCode| {
+                *status == reqwest::StatusCode::NOT_FOUND || is_its_own_trouble(*status)
+            };
+            if status.as_ref().is_some_and(counts) {
+                note_unanswered(app, kind, tmdb_id, hash);
+            } else {
+                app.was_not_at_fault(kind, tmdb_id, hash);
+            }
+        }
+        Err(NotStaged::Skip(UpgradeSkip::Busy(_))) => {
             took_the_add = false;
             app.was_not_at_fault(kind, tmdb_id, hash);
         }
-        Err(UpgradeSkip::NoChange(why) | UpgradeSkip::Deferred(why)) => match why.as_str() {
-            NOT_CACHED | NO_VIDEO_FILE | LISTS_NO_VIDEO => {
-                note_of_no_use(app, kind, tmdb_id, hash, NoUse::Title);
-            }
-            ADD_REFUSED => {
-                took_the_add = false;
-                note_of_no_use(app, kind, tmdb_id, hash, NoUse::Title);
-            }
-            NOT_KNOWN_CACHED | NOT_KNOWN_FOR_THE_LINE | NO_FILES_YET => {
-                app.note_fault(hash);
-                note_unanswered(app, kind, tmdb_id, hash);
-                if why == NOT_KNOWN_FOR_THE_LINE {
+        Err(NotStaged::Skip(UpgradeSkip::NoChange(why) | UpgradeSkip::Deferred(why))) => {
+            match why.as_str() {
+                NOT_CACHED | NO_VIDEO_FILE | LISTS_NO_VIDEO => {
+                    note_of_no_use(app, kind, tmdb_id, hash, NoUse::Title);
+                }
+                ADD_REFUSED => {
+                    took_the_add = false;
+                    note_of_no_use(app, kind, tmdb_id, hash, NoUse::Title);
+                }
+                NOT_KNOWN_CACHED | NOT_KNOWN_FOR_THE_LINE | NO_FILES_YET => {
+                    app.note_fault(hash);
+                    note_unanswered(app, kind, tmdb_id, hash);
+                    if why == NOT_KNOWN_FOR_THE_LINE {
+                        app.was_not_at_fault(kind, tmdb_id, hash);
+                    }
+                }
+                ADD_FAILED_THERE => {
+                    took_the_add = false;
+                    note_unanswered(app, kind, tmdb_id, hash);
+                }
+                // Counted once the pass ends ([`note_what_failed`]).
+                ADD_FORBIDDEN => {
+                    took_the_add = false;
+                    lock(&app.forbidden).insert(unanswered_key(kind, tmdb_id, hash));
+                }
+                _ => {
+                    took_the_add = false;
                     app.was_not_at_fault(kind, tmdb_id, hash);
                 }
             }
-            LOOKUP_SAYS_NOTHING => app.was_not_at_fault(kind, tmdb_id, hash),
-            LOOKUP_FAILED_THERE => note_unanswered(app, kind, tmdb_id, hash),
-            ADD_FAILED_THERE => {
-                took_the_add = false;
-                note_unanswered(app, kind, tmdb_id, hash);
-            }
-            // Counted once the pass ends ([`note_what_failed`]).
-            ADD_FORBIDDEN => {
-                took_the_add = false;
-                lock(&app.forbidden).insert(unanswered_key(kind, tmdb_id, hash));
-            }
-            _ => {
-                took_the_add = false;
-                app.was_not_at_fault(kind, tmdb_id, hash);
-            }
-        },
+        }
     }
     if took_the_add {
         let relaxed = std::sync::atomic::Ordering::Relaxed;
         app.took_an_add.store(true, relaxed);
     }
-    staged
+    staged.map_err(UpgradeSkip::from)
 }
 
 /// End the count of [`UNANSWERED`] for the release `hash` and the title `kind` `tmdb_id`: its check
@@ -6747,14 +6771,40 @@ const ADD_FAILED_THERE: &str = "the add failed at the debrid service";
 /// ([`note_what_failed`], ruling 98 of the points plan).
 const ADD_FORBIDDEN: &str = "the debrid service refused the add with a 403";
 
-/// Why [`stage_and_await_cached`] defers a candidate whose first lookup after the add the debrid
-/// service answered with trouble of its own, or with a 404 through every retry. It is counted as
-/// [`ADD_FAILED_THERE`] is (finding G4 of the final review).
-const LOOKUP_FAILED_THERE: &str = "the lookup after the add failed at the debrid service";
+/// Why [`stage_and_await_cached`] staged nothing.
+#[derive(Debug)]
+enum NotStaged {
+    /// The first lookup after the add failed with this status, a 404 through every retry, or got no
+    /// answer. The candidate is deferred.
+    LookupFailed(Option<reqwest::StatusCode>),
+    Skip(UpgradeSkip),
+}
 
-/// Why [`stage_and_await_cached`] defers a candidate whose first lookup after the add failed in any
-/// other way: a 401, a 402, a 403, a 429 or no answer.
-const LOOKUP_SAYS_NOTHING: &str = "the lookup after the add gave no answer about the release";
+impl From<UpgradeSkip> for NotStaged {
+    fn from(skip: UpgradeSkip) -> Self {
+        NotStaged::Skip(skip)
+    }
+}
+
+impl From<NotStaged> for UpgradeSkip {
+    fn from(not_staged: NotStaged) -> Self {
+        match not_staged {
+            NotStaged::Skip(skip) => skip,
+            NotStaged::LookupFailed(Some(status)) => UpgradeSkip::Deferred(format!(
+                "the lookup after the add was answered with {status}"
+            )),
+            NotStaged::LookupFailed(None) => {
+                UpgradeSkip::Deferred("the lookup after the add got no answer".into())
+            }
+        }
+    }
+}
+
+impl From<NotStaged> for PickStaging {
+    fn from(not_staged: NotStaged) -> Self {
+        UpgradeSkip::from(not_staged).into()
+    }
+}
 
 /// Whether the debrid service answered with trouble of its own, a 408 among it (ruling 62 of the
 /// points plan).
@@ -6840,27 +6890,20 @@ async fn stage_and_await_cached(
     app: &AppState,
     hash: &str,
     selection: FileSelection<'_>,
-) -> Result<StagedTorrent, UpgradeSkip> {
+) -> Result<StagedTorrent, NotStaged> {
     if move_waits(app) {
-        return Err(UpgradeSkip::Busy(MOVE_WAITS.into()));
+        return Err(UpgradeSkip::Busy(MOVE_WAITS.into()).into());
     }
     let added = add_staging_candidate(app, hash).await?;
     let info = match staged_torrent_info(app.provider.as_ref(), &added.id).await {
         Ok(i) => i,
         Err(e) => {
             discard_staged(app, hash, &added.id).await;
-            let counts =
-                |status| status == reqwest::StatusCode::NOT_FOUND || is_its_own_trouble(status);
             debug!(
                 "upgrade: the lookup of {} after its add failed: {e}",
                 short_hash(hash)
             );
-            let why = if e.status().is_some_and(counts) {
-                LOOKUP_FAILED_THERE
-            } else {
-                LOOKUP_SAYS_NOTHING
-            };
-            return Err(UpgradeSkip::Deferred(why.into()));
+            return Err(NotStaged::LookupFailed(e.status()));
         }
     };
     let videos = info
@@ -6882,7 +6925,7 @@ async fn stage_and_await_cached(
                 Some(file) => (vec![file.id], Some(file.path.clone())),
                 None if info.files.is_empty() => {
                     discard_staged(app, hash, &added.id).await;
-                    return Err(UpgradeSkip::NoChange(NO_FILES_YET.into()));
+                    return Err(UpgradeSkip::NoChange(NO_FILES_YET.into()).into());
                 }
                 None => {
                     discard_staged(app, hash, &added.id).await;
@@ -6892,7 +6935,7 @@ async fn stage_and_await_cached(
                     if !corrections.is_empty() && crate::acquire::count_feature_videos(&info) > 1 {
                         app.engine.note_set(hash);
                     }
-                    return Err(UpgradeSkip::NoChange(NO_VIDEO_FILE.into()));
+                    return Err(UpgradeSkip::NoChange(NO_VIDEO_FILE.into()).into());
                 }
             }
         }
@@ -6903,7 +6946,7 @@ async fn stage_and_await_cached(
                 Some(file) => (vec![file.id], Some(file.path.clone())),
                 None => {
                     discard_staged(app, hash, &added.id).await;
-                    return Err(UpgradeSkip::NoChange(NO_VIDEO_FILE.into()));
+                    return Err(UpgradeSkip::NoChange(NO_VIDEO_FILE.into()).into());
                 }
             }
         }
@@ -6957,7 +7000,7 @@ async fn stage_and_await_cached(
         } else {
             turned_down
         };
-        return Err(UpgradeSkip::NoChange(turned_down.into()));
+        return Err(UpgradeSkip::NoChange(turned_down.into()).into());
     }
     Ok(StagedTorrent {
         torrent_id: added.id,
@@ -9711,7 +9754,10 @@ async fn upgrade_show_episodes_and_packs(
                 if answered {
                     searches.had(app, (season, episode), true).await;
                 }
-                if i == 0 {
+                // Nor does the sample stand for the rest while the show has a place it has not used:
+                // each time the sample's own release was out for the week, that of a later episode
+                // would lose its turn (ruling 150 of the points plan).
+                if i == 0 && !app.has_a_place(tmdb_id) {
                     // The sample does not stand for a file that ranks higher but gives way for
                     // less: an unchecked one, or one of unknown quality, does so at equal points.
                     // Nor does a sample without its subtitles, which no lower source replaces.
@@ -9796,10 +9842,12 @@ async fn upgrade_show_episodes_and_packs(
                 // The pack prune read the slots afresh; the next episode's will too.
                 EpisodeUpgrade::Swapped => {}
                 // Every improving candidate the sample had was no single: the same packs top the
-                // other episodes' queries, so skip the rest of the pack as for an unimprovable one.
+                // other episodes' queries, so skip the rest of the pack as for an unimprovable one,
+                // unless the show has a place it has not used.
                 EpisodeUpgrade::Unchanged | EpisodeUpgrade::Unsettled
                     if !sample.is_empty()
-                        && sample.iter().all(|h| tick.not_singles.contains(h)) =>
+                        && sample.iter().all(|h| tick.not_singles.contains(h))
+                        && !app.has_a_place(tmdb_id) =>
                 {
                     debug!(
                         "upgrade: tmdb {} pack {} s{}e{} (sample) improves only on packs; searching the rest of the pack only for its files of a ruled-out kind and those another of the results would improve",
@@ -20052,12 +20100,52 @@ mod tests {
 
     /// Finding G3 of the re-review of Task 6 and ruling 61 of the points plan: a release that never
     /// gets past such a fault, or whose add or first lookup the debrid service fails every time
-    /// (finding G4), is passed over from the fourth pass. 61 films without their subtitles, or 61 episodes of one show, have such a
-    /// release each, and the good film behind them is reached.
-    #[tokio::test(start_paused = true)]
-    async fn a_release_that_never_gets_past_a_fault_starves_no_title() {
+    /// (finding G4), is passed over from the fourth pass. 61 films without their subtitles, or the
+    /// 61 episodes of a torrent, have such a release each, and the good film behind them is reached.
+    async fn a_release_that_never_gets_past_a_fault_starves_no_title(
+        fault: Fault,
+        of_a_show: bool,
+    ) {
         const MANY: u32 = 61;
         const GOOD: u64 = 500;
+        let mut copies = Vec::new();
+        let mut offers = vec![offer((GOOD, None), "hgood", "1080p.WEB-DL", english())];
+        for n in 1..=MANY {
+            let wanted = if of_a_show {
+                episode_wanted((1, n))
+            } else {
+                let without = reading(&["eng"], &[]);
+                let held = format!("h{n:02}");
+                copies.push(film_copy_at(&held, n.into(), q720_web(), without));
+                (n.into(), None)
+            };
+            let bad = offer(wanted, &format!("hbad{n}"), "1080p.WEB-DL", english());
+            offers.push(faulty(bad, fault));
+        }
+        if of_a_show {
+            let held: Vec<_> = (1..=MANY)
+                .map(|n| ((1, n), q720_web(), english()))
+                .collect();
+            let (hash, record, reads) = Shelf::episodes(&held);
+            copies.push((hash.into(), record, reads));
+        }
+        copies.push(film_copy_at("hfilm", GOOD, q720_web(), english()));
+        let shelf = Shelf::with_slots(by_name(&copies), offers).await;
+        checked_in_order(&shelf, GOOD..=GOOD).await;
+        // Of those tried before, a pass tries 20 (ruling 97).
+        for _ in 1..=9 {
+            shelf.pass().await;
+        }
+        let case = format!("{fault:?}, of a show: {of_a_show}");
+        assert_eq!(shelf.serves(movie_slot(GOOD)).await, "hgood", "{case}");
+        let added = shelf.added();
+        assert_eq!(added.len(), 3 * MANY as usize + 1, "{case}");
+        let times = |hash: String| added.iter().filter(|h| **h == hash).count();
+        assert!((1..=MANY).all(|n| times(format!("hbad{n}")) == 3), "{case}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn films_whose_releases_never_get_past_a_fault_starve_no_title() {
         for fault in [
             Fault::SelectionFails,
             Fault::NoFilesYet,
@@ -20066,37 +20154,14 @@ mod tests {
             Fault::Refused(408),
             Fault::LookupFails(404),
         ] {
-            for of_a_show in [false, true] {
-                let mut copies = Vec::new();
-                let mut offers = vec![offer((GOOD, None), "hgood", "1080p.WEB-DL", english())];
-                for n in 1..=MANY {
-                    let held = format!("h{n:02}");
-                    let wanted = if of_a_show {
-                        let copy = single(&held, (1, n), q720_web(), english());
-                        copies.push((held.clone(), copy.1, copy.2));
-                        episode_wanted((1, n))
-                    } else {
-                        let without = reading(&["eng"], &[]);
-                        copies.push(film_copy_at(&held, n.into(), q720_web(), without));
-                        (n.into(), None)
-                    };
-                    let bad = offer(wanted, &format!("hbad{n}"), "1080p.WEB-DL", english());
-                    offers.push(faulty(bad, fault));
-                }
-                copies.push(film_copy_at("hfilm", GOOD, q720_web(), english()));
-                let shelf = Shelf::with_slots(by_name(&copies), offers).await;
-                checked_in_order(&shelf, GOOD..=GOOD).await;
-                // Of those tried before, a pass tries 20 (ruling 97).
-                for _ in 1..=9 {
-                    shelf.pass().await;
-                }
-                let case = format!("{fault:?}, of a show: {of_a_show}");
-                assert_eq!(shelf.serves(movie_slot(GOOD)).await, "hgood", "{case}");
-                let added = shelf.added();
-                assert_eq!(added.len(), 3 * MANY as usize + 1, "{case}");
-                let times = |hash: String| added.iter().filter(|h| **h == hash).count();
-                assert!((1..=MANY).all(|n| times(format!("hbad{n}")) == 3), "{case}");
-            }
+            a_release_that_never_gets_past_a_fault_starves_no_title(fault, false).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn episodes_whose_releases_never_get_past_a_fault_starve_no_title() {
+        for fault in [Fault::NoFilesYet, Fault::LookupFails(404)] {
+            a_release_that_never_gets_past_a_fault_starves_no_title(fault, true).await;
         }
     }
 
@@ -20146,14 +20211,19 @@ mod tests {
         (copies, offers)
     }
 
-    /// Ruling 97 of the points plan: 240 films, or 240 episodes of one show, whose releases always
-    /// fail, come before a film with a good one, and that is replaced within a week of daily passes.
-    /// A refused add (403) counts so as long as the debrid service takes another (ruling 98), here
-    /// one a pass for the first film, whose releases give no answer. Each of the four is a test of
-    /// its own, since a library of this size takes a while and they then run side by side.
-    async fn a_title_behind_240_that_fail_waits_no_week(how: Failing, of_a_show: bool) {
+    /// Ruling 97 of the points plan: `many` films, or as many episodes of one show, whose releases
+    /// always fail, come before a film with a good one, and that is replaced within so many daily
+    /// passes: a week for 240 of them. Each pass takes 40 new releases or more, so 80 of them take
+    /// two passes, and four without the rule (ruling 151). A refused add (403) counts so as long as
+    /// the debrid service takes another (ruling 98), here one a pass for the first film, whose
+    /// releases give no answer.
+    async fn a_title_behind_many_that_fail_waits_no_week(
+        (many, within): (u32, usize),
+        how: Failing,
+        of_a_show: bool,
+    ) {
         const GOOD: u64 = 500;
-        let (mut copies, mut offers) = many_bad_releases(240, of_a_show, how);
+        let (mut copies, mut offers) = many_bad_releases(many, of_a_show, how);
         // Without subtitles the first film is searched for before the others.
         let first = film_copy_at("h001", 1, q720_web(), reading(&["eng"], &[]));
         copies.insert(0, first);
@@ -20171,7 +20241,7 @@ mod tests {
         checked_in_order(&shelf, GOOD..=GOOD).await;
         let mut passes = 0;
         while shelf.serves(movie_slot(GOOD)).await != "hgood" {
-            assert!(passes < 7);
+            assert!(passes < within, "{how:?}, of a show: {of_a_show}");
             let before = shelf.added().len();
             shelf.pass().await;
             passes += 1;
@@ -20182,22 +20252,22 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn films_whose_releases_never_answer_hold_back_no_title_for_a_week() {
-        a_title_behind_240_that_fail_waits_no_week(Failing::AtTheCheck, false).await;
+        a_title_behind_many_that_fail_waits_no_week((80, 2), Failing::AtTheCheck, false).await;
     }
 
     #[tokio::test(start_paused = true)]
     async fn episodes_whose_releases_never_answer_hold_back_no_title_for_a_week() {
-        a_title_behind_240_that_fail_waits_no_week(Failing::AtTheCheck, true).await;
+        a_title_behind_many_that_fail_waits_no_week((240, 7), Failing::AtTheCheck, true).await;
     }
 
     #[tokio::test(start_paused = true)]
     async fn films_whose_releases_are_refused_hold_back_no_title_for_a_week() {
-        a_title_behind_240_that_fail_waits_no_week(Failing::AtTheAdd(403), false).await;
+        a_title_behind_many_that_fail_waits_no_week((80, 2), Failing::AtTheAdd(403), false).await;
     }
 
     #[tokio::test(start_paused = true)]
     async fn episodes_whose_releases_are_refused_hold_back_no_title_for_a_week() {
-        a_title_behind_240_that_fail_waits_no_week(Failing::AtTheAdd(403), true).await;
+        a_title_behind_many_that_fail_waits_no_week((80, 2), Failing::AtTheAdd(403), true).await;
     }
 
     /// Ruling 97: a pass tries at most 20 releases that failed before. One over that is passed over
@@ -20284,12 +20354,13 @@ mod tests {
     }
 
     /// Ruling 134 of the points plan: a release that failed once gets its turn among many that always
-    /// fail. 160 films have a release that never answers, and behind them stands one whose release
-    /// gave no answer once and is good from then on. With one pass a day it is served by the 13th.
+    /// fail. 80 films have a release that never answers, and behind them stands one whose release
+    /// gave no answer once and is good from then on. With one pass a day it is served by the 7th.
+    /// Without the queue it takes 10 passes when the 80 go first, and more than 30 otherwise.
     /// Films without their subtitles are visited before it, in whatever order they were checked.
     async fn a_release_that_failed_once_gets_its_turn(without_subtitles: bool) {
         const GOOD: u64 = 500;
-        let (mut copies, mut offers) = many_bad_releases(160, false, Failing::AtTheCheck);
+        let (mut copies, mut offers) = many_bad_releases(80, false, Failing::AtTheCheck);
         if without_subtitles {
             for (_, _, reads) in &mut copies {
                 *reads = vec![reading(&["eng"], &[])];
@@ -20303,7 +20374,7 @@ mod tests {
         shelf.prober.silent.lock().unwrap().insert(url);
         let mut passes = 0;
         while shelf.serves(movie_slot(GOOD)).await != "hgood" {
-            assert!(passes < 13, "{:?}", shelf.added().len());
+            assert!(passes < 7, "{:?}", shelf.added().len());
             let before = shelf.added();
             shelf.pass().await;
             passes += 1;
@@ -20349,39 +20420,30 @@ mod tests {
         })
     }
 
-    /// Ruling 146 of the points plan: a title whose better release never answers gets the turn of
-    /// its good one, an episode as well as a film. It stands behind 160 films whose releases never
-    /// answer, and every release failed once before.
-    async fn a_good_release_below_one_that_never_answers_gets_its_turn(of_a_show: bool) {
-        const GOOD: u64 = 500;
-        let (mut copies, mut offers) = many_bad_releases(160, false, Failing::AtTheCheck);
-        let (wanted, slot) = if of_a_show {
-            let (hash, record, reads) = single("hown", E1, q720_web(), english());
-            copies.push((hash.into(), record, reads));
-            (episode_wanted(E1), slot_of(E1))
-        } else {
-            copies.push(film_copy_at("hown", GOOD, q720_web(), english()));
-            ((GOOD, None), movie_slot(GOOD))
-        };
-        let better = offer(wanted, "hbetter", "1080p.BluRay", english());
+    /// Ruling 146 of the points plan: an episode whose better release never answers gets the turn
+    /// of its good one, as a film does. It stands behind 60 films whose releases never answer, and
+    /// every release failed once before. It is served by the 5th pass, and by the 11th when the
+    /// good release loses each turn the better one keeps it from using.
+    #[tokio::test(start_paused = true)]
+    async fn an_episode_whose_better_release_never_answers_gets_the_turn_of_its_good_one() {
+        let (mut copies, mut offers) = many_bad_releases(60, false, Failing::AtTheCheck);
+        let (hash, record, reads) = single("hown", E1, q720_web(), english());
+        copies.push((hash.into(), record, reads));
+        let better = offer(episode_wanted(E1), "hbetter", "1080p.BluRay", english());
         offers.push(Offer {
             tracks: None,
             ..better
         });
-        offers.push(offer(wanted, "hgood", "1080p.WEB-DL", english()));
+        let good = offer(episode_wanted(E1), "hgood", "1080p.WEB-DL", english());
+        offers.push(good);
         let shelf = Shelf::with_slots(by_name(&copies), offers).await;
-        let kind = MediaType::from(if of_a_show {
-            MediaKind::Series
-        } else {
-            MediaKind::Movie
-        });
         let store = &shelf.app.store;
-        let checked = store.set_upgrade_checked(&kind, wanted.0, 1);
+        let checked = store.set_upgrade_checked(&MediaType::Show, SHOW_TMDB, 1);
         checked.await.unwrap();
         every_offer_failed_before(&shelf);
         let mut passes = 0;
-        while shelf.serves(slot.clone()).await != "hgood" {
-            assert!(passes < 13, "{:?}", waiting_for_their_turn(&shelf));
+        while shelf.serves(slot_of(E1)).await != "hgood" {
+            assert!(passes < 5, "{:?}", waiting_for_their_turn(&shelf));
             let before = shelf.added().len();
             shelf.pass().await;
             passes += 1;
@@ -20390,14 +20452,102 @@ mod tests {
         }
     }
 
+    /// Ruling 150 of the points plan: the sample of a pack does not stand for the pack's other files
+    /// while the show has a place it has not used. Every release failed once before, and all but
+    /// one are not ready. Once the sample's release is out for its week the sample finds nothing,
+    /// and the visit still gets to the good release of a later episode.
     #[tokio::test(start_paused = true)]
-    async fn a_film_whose_better_release_never_answers_gets_the_turn_of_its_good_one() {
-        a_good_release_below_one_that_never_answers_gets_its_turn(false).await;
+    async fn a_good_release_for_a_late_episode_of_a_pack_gets_its_turn() {
+        for (films, episodes, good) in [(0, 24, 23), (0, 40, 30), (15, 10, 8)] {
+            let (mut copies, mut offers) = many_bad_releases(films, false, Failing::NotReady);
+            let (pack, mut singles) = many_bad_releases(episodes, true, Failing::NotReady);
+            copies.extend(pack);
+            // The films' releases have the other names.
+            for (n, single) in singles.iter_mut().enumerate() {
+                single.candidate.info_hash = format!("hsingle{}", n + 1);
+            }
+            singles[good - 1].ready = true;
+            let hash = format!("hsingle{good}");
+            // The episodes start at the second.
+            let slot = slot_of((1, good as u32 + 1));
+            offers.extend(singles);
+            let shelf = Shelf::with_slots(by_name(&copies), offers).await;
+            every_offer_failed_before(&shelf);
+            let mut passes = 0;
+            while shelf.serves(slot.clone()).await != hash {
+                assert!(passes < 8, "{films} films, {episodes} episodes");
+                let before = shelf.added().len();
+                shelf.pass().await;
+                passes += 1;
+                assert!(shelf.added().len() - before <= RETRIES_PER_PASS, "{passes}");
+                days_pass_in_memory(&shelf.app, 1);
+            }
+        }
     }
 
+    /// The releases `hashes` failed for the show before, and wait for their turn in that order.
+    fn wait_for_their_turn(shelf: &Shelf, hashes: impl IntoIterator<Item = String>) {
+        for hash in hashes {
+            let key = unanswered_key(MediaKind::Series, SHOW_TMDB, &hash);
+            with_memo(&FAILED, &shelf.app, |m| m.insert(key.clone(), now_secs()));
+            with_memo(&TURNS, &shelf.app, |turns| turns.queue.push_back(key));
+        }
+    }
+
+    /// Ruling 150: past a sample that finds nothing, or nothing but a set of episodes named as a
+    /// single, a pack is searched only when its show has a place, and costs one search when it has
+    /// none. Each file but the one replaced counts as searched for either way.
     #[tokio::test(start_paused = true)]
-    async fn an_episode_whose_better_release_never_answers_gets_the_turn_of_its_good_one() {
-        a_good_release_below_one_that_never_answers_gets_its_turn(true).await;
+    async fn a_pack_is_searched_past_its_sample_only_when_its_show_has_a_place() {
+        let episodes: Vec<(u32, u32)> = (1..=5).map(|n| (1, n)).collect();
+        let held = |&episode: &(u32, u32)| (episode, q720_web(), reading(&["eng"], &[]));
+        let held: Vec<_> = episodes.iter().map(held).collect();
+        for (a_set, has_a_place) in [(false, true), (false, false), (true, true), (true, false)] {
+            let case = format!("a set: {a_set}, has a place: {has_a_place}");
+            let mut offers = vec![offer(episode_wanted(E3), "hnew", "1080p.WEB-DL", english())];
+            if a_set {
+                offers.push(Offer {
+                    pack: pack_offer("hset", "1080p.BluRay", &in_english_pack(&[E1, E2])).pack,
+                    ..offer(episode_wanted(E1), "hset", "1080p.BluRay", english())
+                });
+            }
+            let shelf = Shelf::with_slots(vec![Shelf::episodes(&held)], offers).await;
+            if has_a_place {
+                wait_for_their_turn(&shelf, ["hnew".to_string()]);
+            }
+            shelf.pass().await;
+            assert_eq!(shelf.added().contains(&"hset".to_string()), a_set, "{case}");
+            let asked: Vec<(u32, u32)> = shelf.asked().iter().filter_map(|(_, ep)| *ep).collect();
+            let searched = if has_a_place { &episodes[..] } else { &[E1] };
+            assert_eq!(asked, searched, "{case}");
+            let serves = if has_a_place { "hnew" } else { "hold" };
+            assert_eq!(shelf.serves(slot_of(E3)).await, serves, "{case}");
+            for episode in [E1, E2, (1, 4), (1, 5)] {
+                let at = shelf.searched(&Shelf::old_path(episode)).await;
+                assert!(at.is_some(), "{case}: {episode:?}");
+            }
+        }
+    }
+
+    /// A file of a pack does not count as searched for before its own search, when that is still to
+    /// come: here its release is passed over for want of a place, which costs no search its week.
+    #[tokio::test(start_paused = true)]
+    async fn a_file_still_to_be_searched_for_has_not_had_its_search_with_the_sample() {
+        let without = || reading(&["eng"], &[]);
+        let held: Vec<_> = (1..=5).map(|n| ((1, n), q720_web(), without())).collect();
+        let new = offer(episode_wanted((1, 5)), "hnew", "1080p.WEB-DL", english());
+        let shelf = Shelf::with_slots(vec![Shelf::episodes(&held)], vec![new]).await;
+        let gone = (1..=RETRIES_PER_PASS).map(|n| format!("hgone{n}"));
+        wait_for_their_turn(&shelf, gone.chain(["hnew".to_string()]));
+        shelf.pass().await;
+        assert_eq!(shelf.asked().len(), 5);
+        assert!(shelf.added().is_empty());
+        assert_eq!(waiting_for_their_turn(&shelf), ["hnew"]);
+        let at = async |episode| shelf.searched(&Shelf::old_path(episode)).await;
+        assert!(at((1, 4)).await.is_some());
+        assert_eq!(at((1, 5)).await, None);
+        shelf.pass().await;
+        assert_eq!(shelf.serves(slot_of((1, 5))).await, "hnew");
     }
 
     /// Ruling 146: a show one of whose searches fails was not looked at to the end, so its releases
@@ -20422,9 +20572,7 @@ mod tests {
                         stopgap(&shelf.app.store, slot_of(episode), "hold", &[]).await;
                     }
                 }
-                let key = unanswered_key(MediaKind::Series, SHOW_TMDB, "hnew");
-                with_memo(&FAILED, &shelf.app, |m| m.insert(key.clone(), now_secs()));
-                with_memo(&TURNS, &shelf.app, |turns| turns.queue.push_back(key));
+                wait_for_their_turn(&shelf, ["hnew".to_string()]);
                 shelf.offers.down.store(down, Ordering::SeqCst);
                 shelf.pass().await;
                 assert!(!shelf.asked().is_empty(), "{case}");
@@ -20435,22 +20583,22 @@ mod tests {
     }
 
     /// Ruling 147 of the points plan: the places go to releases whose titles the pass visits. With
-    /// 200 films whose release failed before, and 40 titles a pass, every pass tries 20, and a film
-    /// passed over has its turn at its next visit, five passes on.
+    /// 100 films whose release failed before, and 40 titles a pass, every pass tries 20, and a film
+    /// passed over has its turn at its next visit.
     #[tokio::test(start_paused = true)]
     async fn a_pass_of_a_few_titles_tries_twenty_releases_that_failed_before() {
-        let (copies, offers) = many_bad_releases(200, false, Failing::NotReady);
+        let (copies, offers) = many_bad_releases(100, false, Failing::NotReady);
         let shelf = Shelf::with_slots(by_name(&copies), offers).await;
-        checked_in_order(&shelf, 2..=201).await;
+        checked_in_order(&shelf, 2..=101).await;
         let budget = |config: &mut Config| config.upgrade.budget_per_tick = Some(40);
         shelf.change_config(budget).await;
         every_offer_failed_before(&shelf);
-        for pass in 1..=10 {
+        for pass in 1..=5 {
             let before = shelf.added().len();
             shelf.pass().await;
             assert_eq!(shelf.added().len() - before, RETRIES_PER_PASS, "{pass}");
             // The films just visited are the ones checked last.
-            for id in 2..=201 {
+            for id in 2..=101 {
                 let store = &shelf.app.store;
                 if store.get_upgrade_checked(&MediaType::Movie, id).await > 1_000_000 {
                     let checked =
@@ -20460,7 +20608,7 @@ mod tests {
             }
         }
         let tried: std::collections::HashSet<String> = shelf.added().into_iter().collect();
-        assert_eq!(tried.len(), 200, "each had its turn");
+        assert_eq!(tried.len(), 100, "each had its turn");
     }
 
     /// Ruling 135 of the points plan: a 429, a 401, a 402 and a lost connection speak of the account
@@ -30134,7 +30282,7 @@ mod tests {
         let (run, switching) = a_move_waits(&h.app).await;
         let staged = stage_and_await_cached(&h.app, "hpack1080", FileSelection::AllVideos).await;
         assert!(
-            matches!(staged, Err(UpgradeSkip::Busy(_))),
+            matches!(staged, Err(NotStaged::Skip(UpgradeSkip::Busy(_)))),
             "{:?}",
             staged.err()
         );

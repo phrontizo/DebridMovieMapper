@@ -2927,6 +2927,48 @@ mod job_tests {
         assert!(store.get_torrent("hpick".into()).await.is_none());
     }
 
+    /// The log of a pick put off for a day says what the debrid service answered to the first lookup
+    /// after its add, by the status alone.
+    #[tokio::test]
+    async fn the_log_of_a_pick_put_off_for_a_day_says_what_the_lookup_answered() {
+        for (status, said) in [(Some(502), "502"), (Some(401), "401"), (None, "no answer")] {
+            let store = mem_store().await;
+            hold_film(&store).await;
+            let added = Arc::new(Mutex::new(Vec::new()));
+            let provider = MockProvider {
+                info_status: status
+                    .map(|s| ("tpick".to_string(), s))
+                    .into_iter()
+                    .collect(),
+                fail_info_ids: (status.is_none().then(|| "tpick".to_string()).into_iter())
+                    .collect(),
+                ..service(
+                    vec![listed("told", "hold")],
+                    pick_info("downloaded", &["M.2020.720p.WEB-DL.mkv"]),
+                    &Arc::default(),
+                    &added,
+                )
+            };
+            let found = scraper(vec![film_release(true)]);
+            let app = app_with(found, provider, store.clone(), audio("eng")).await;
+            store
+                .put_pick_request(PickRequest {
+                    check_put_off_at: Some(now_secs() - CHECK_PUT_OFF_LIMIT_SECS - 1),
+                    ..film_pick()
+                })
+                .await
+                .unwrap();
+            let run = run_once(&app);
+            let ((), logs) = crate::test_log::capture_async(tracing::Level::INFO, run).await;
+            assert_eq!(added.lock().unwrap().len(), 1);
+            let line = logs.lines().find(|line| line.contains("put off for a day"));
+            assert!(
+                line.is_some_and(|line| line.contains(said)),
+                "{said}: {logs}"
+            );
+        }
+    }
+
     /// Ruling 29: a request whose copy went is fetched again with its put-off time cleared, so a
     /// put-off of the copy it had does not count against the new one.
     #[tokio::test]
