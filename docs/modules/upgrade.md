@@ -463,11 +463,14 @@ An add counts as taken once the service answered it with an id, even if the look
 The releases that failed before take turns for the 20 places (`Turns`, `TURNS`, ruling 134 of the points plan).
 One that asks for a place and finds none joins a queue, and is passed over for the visit while the title's other releases are tried.
 The visit then notes no search as one that found nothing (`a_release_passed_over_for_having_failed_costs_no_search_its_week`).
-At the start of a pass the first 20 of the queue have a place each, and the others share what is left of the 20.
+Once a pass has chosen the titles it visits, the first 20 of the queue that belong to one of them have a place each, and the other releases of those titles share what is left of the 20.
+Those of titles left out by `UPGRADE_BUDGET_PER_TICK` wait where they are (ruling 147 of the points plan, `a_pass_of_a_few_titles_tries_twenty_releases_that_failed_before`).
 A release that is tried leaves the queue, and if it fails again it joins at the back when it is next passed over.
 One that had a place and did not ask for it leaves the queue too, provided the pass visited its title to the end.
 If the pass ended before that title or put it off, the release keeps its turn (`one_whose_title_was_not_looked_at_keeps_its_place`).
-An entry also goes when its release no longer counts as failed or its title is not among those the pass could visit.
+A show is not visited to the end when one of its searches failed, or when an episode was given up with releases left to try, as after a check that gave no answer (`UpgradePass::cut_short`, ruling 146 of the points plan, `an_episode_whose_better_release_never_answers_gets_the_turn_of_its_good_one`, `a_show_whose_search_fails_keeps_the_turns_of_its_releases`).
+Its cursor is stamped all the same.
+An entry also goes when its release no longer counts as failed or no copy of its title is left in the library.
 The queue is kept in memory, so a restart empties it together with what is known of failures.
 Without the turns the same releases took the 20 places on every pass, and a good release behind 160 bad ones that had failed once was not tried again before its 30 days were over.
 With them and one pass a day it is served by the 13th (`a_release_that_failed_once_gets_its_turn_behind_many_that_never_answer`, `a_release_that_failed_once_gets_its_turn_behind_films_without_subtitles`).

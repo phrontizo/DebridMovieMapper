@@ -1271,7 +1271,7 @@ fn parse_mdhd_language(buf: &[u8], start: usize, end: usize) -> Option<String> {
 // --- HTTP orchestration ---
 
 /// Fetch the container header(s) over ranged GETs and extract the tracks and, from the same bytes,
-/// the video. `Transient`, `Busy` or
+/// the video. `Transient`, `NotReached`, `Busy` or
 /// `Refused` on any fetch failure (caller re-resolves/retries), except that of the read of an MP4's
 /// trailing `moov`, after which the suffix is read and gives the answer. Reuses the Range-header
 /// pattern from `dav_fs`.

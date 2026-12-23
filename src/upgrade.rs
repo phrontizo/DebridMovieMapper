@@ -156,6 +156,10 @@ struct UpgradePass<'a> {
     /// them again and notes no search as one that found nothing ([`note_searched`]); the next pass
     /// tries both again.
     faulted: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// A search of the show being visited failed, or one of its episodes was given up before every
+    /// release found for it was asked for, so its releases keep their turn ([`Turns`], ruling 146 of
+    /// the points plan). What ends the visit of a film so defers the film.
+    cut_short: std::sync::atomic::AtomicBool,
     /// The cached file lists were read once in this pass, so [`may_stage`] does not read them again.
     infos_readable: std::sync::atomic::AtomicBool,
     /// The show being visited, with the translations in force its searches and readings go by
@@ -192,6 +196,7 @@ impl<'a> UpgradePass<'a> {
             unanswered: std::sync::Mutex::new(std::collections::HashSet::new()),
             counts_unanswered: false,
             faulted: std::sync::Mutex::new(std::collections::HashSet::new()),
+            cut_short: std::sync::atomic::AtomicBool::new(false),
             infos_readable: std::sync::atomic::AtomicBool::new(false),
             show_numberings: std::sync::Mutex::new(None),
             show_readings: std::sync::Mutex::new(None),
@@ -325,6 +330,12 @@ impl<'a> UpgradePass<'a> {
         *self.show_readings.lock().unwrap_or_else(|e| e.into_inner()) =
             Some((show, readings.clone()));
         readings
+    }
+
+    /// Note that the show being visited is not looked at to the end ([`UpgradePass::cut_short`]).
+    fn cuts_short(&self) {
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        self.cut_short.store(true, relaxed);
     }
 
     /// Start the visit of the show `show`: its numbering is read now, before any search.
@@ -837,24 +848,36 @@ where
         queue.push((last, attention, (attention, title)));
     }
     let queued = queue.len();
-    // A release that waits for its turn holds no place once its title is not among these.
-    let titles: std::collections::HashSet<(bool, u64)> = (queue.iter())
-        .map(|(.., (_, title))| (title.media_type == MediaType::Movie, title.tmdb_id))
-        .collect();
-    with_memo(&TURNS, app, |turns| {
-        turns.start(RETRIES_PER_PASS, |key| {
-            titles.contains(&(key.0, key.1)) && has_failed(app, key)
-        });
-    });
-    // The titles visited to the end, whose releases waiting for their turn were asked for or never
-    // will be.
-    let mut looked_at = std::collections::HashSet::new();
     let waiting = |wanted: Attention| queue.iter().filter(|(_, a, _)| *a == wanted).count();
     let wrong_sound = waiting(Attention::WrongSound);
     let ruled_out = waiting(Attention::RuledOut);
     let attention = wrong_sound + ruled_out + waiting(Attention::Unchecked);
     let batch = upgrade_batch(queue, budget);
     let visiting = batch.len();
+    // The places for releases that failed before go to those whose titles are visited now (ruling
+    // 147 of the points plan). One whose title left the library waits no longer.
+    let in_library = |key: &UnansweredKey| {
+        let media_type = if key.0 {
+            MediaType::Movie
+        } else {
+            MediaType::Show
+        };
+        groups.contains_key(&(media_type, key.1))
+    };
+    let visits: std::collections::HashSet<(bool, u64)> = batch
+        .iter()
+        .map(|(_, title)| (title.media_type == MediaType::Movie, title.tmdb_id))
+        .collect();
+    with_memo(&TURNS, app, |turns| {
+        turns.start(
+            RETRIES_PER_PASS,
+            |key| in_library(key) && has_failed(app, key),
+            |key| visits.contains(&(key.0, key.1)),
+        );
+    });
+    // The titles visited to the end: a release of one of them that has a place and was not asked
+    // for gives it up.
+    let mut looked_at = std::collections::HashSet::new();
     info!(
         "upgrade: visiting {} of {} title(s); {} of the {} holding a copy with the wrong sound ({}), of a ruled-out kind ({}), or of unknown or unchecked quality, go first",
         visiting,
@@ -889,6 +912,8 @@ where
             languages,
         } = title;
         app.faults().clear();
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        app.cut_short.store(false, relaxed);
         // Skip a title a player is reading, BEFORE stamping the cursor (and before scraping): its
         // swap would only defer, and stamping `upgrade_checked` for it would push it to the back of
         // the queue. The pass carries on with the next title. Only this title's copies count, so a
@@ -921,7 +946,8 @@ where
                 }
             },
         };
-        if matches!(outcome, Ok(()) | Err(UpgradeSkip::NoChange(_))) {
+        let to_the_end = !app.cut_short.load(relaxed);
+        if to_the_end && matches!(outcome, Ok(()) | Err(UpgradeSkip::NoChange(_))) {
             looked_at.insert((media_type == MediaType::Movie, tmdb_id));
         }
         match outcome {
@@ -6270,11 +6296,13 @@ impl<K> Default for Turns<K> {
 }
 
 impl<K: Clone + Eq + std::hash::Hash> Turns<K> {
-    /// Start a pass with so many `places`. Whoever does not `count` any more leaves the queue, and
-    /// the first of the rest have a place each.
-    fn start(&mut self, places: usize, counts: impl Fn(&K) -> bool) {
+    /// Start a pass with so many `places`. Whoever does not `count` any more leaves the queue. The
+    /// first of those whose title the pass `visits` have a place each, and the others wait where
+    /// they are.
+    fn start(&mut self, places: usize, counts: impl Fn(&K) -> bool, visits: impl Fn(&K) -> bool) {
         self.queue.retain(counts);
-        self.reserved = self.queue.iter().take(places).cloned().collect();
+        let visited = self.queue.iter().filter(|key| visits(key));
+        self.reserved = visited.take(places).cloned().collect();
         self.free = places - self.reserved.len();
     }
 
@@ -6297,8 +6325,9 @@ impl<K: Clone + Eq + std::hash::Hash> Turns<K> {
     }
 
     /// End the pass. One that had a place and did not ask for it leaves the queue when the pass
-    /// `looked_at` its title, since no search offers it any more, or it is passed over for another
-    /// reason. One whose title the pass did not get to keeps its turn.
+    /// `looked_at` its title to the end, since no search offers it any more, or it is passed over
+    /// for another reason. One whose title the pass did not get to, or not to the end of, keeps its
+    /// turn.
     fn end(&mut self, looked_at: impl Fn(&K) -> bool) {
         for key in std::mem::take(&mut self.reserved) {
             if looked_at(&key) {
@@ -6565,9 +6594,7 @@ async fn stage_for_the_pass(
                     app.was_not_at_fault(kind, tmdb_id, hash);
                 }
             }
-            why if why.starts_with(LOOKUP_SAYS_NOTHING) => {
-                app.was_not_at_fault(kind, tmdb_id, hash);
-            }
+            LOOKUP_SAYS_NOTHING => app.was_not_at_fault(kind, tmdb_id, hash),
             LOOKUP_FAILED_THERE => note_unanswered(app, kind, tmdb_id, hash),
             ADD_FAILED_THERE => {
                 took_the_add = false;
@@ -6725,9 +6752,9 @@ const ADD_FORBIDDEN: &str = "the debrid service refused the add with a 403";
 /// [`ADD_FAILED_THERE`] is (finding G4 of the final review).
 const LOOKUP_FAILED_THERE: &str = "the lookup after the add failed at the debrid service";
 
-/// How the reason begins for which [`stage_and_await_cached`] defers a candidate whose first lookup
-/// after the add failed in any other way: a 401, a 402, a 403, a 429 or no answer.
-const LOOKUP_SAYS_NOTHING: &str = "info failed";
+/// Why [`stage_and_await_cached`] defers a candidate whose first lookup after the add failed in any
+/// other way: a 401, a 402, a 403, a 429 or no answer.
+const LOOKUP_SAYS_NOTHING: &str = "the lookup after the add gave no answer about the release";
 
 /// Whether the debrid service answered with trouble of its own, a 408 among it (ruling 62 of the
 /// points plan).
@@ -6824,15 +6851,16 @@ async fn stage_and_await_cached(
             discard_staged(app, hash, &added.id).await;
             let counts =
                 |status| status == reqwest::StatusCode::NOT_FOUND || is_its_own_trouble(status);
-            if e.status().is_some_and(counts) {
-                debug!(
-                    "upgrade: the lookup of {} after its add failed at the debrid service ({:?})",
-                    short_hash(hash),
-                    e.status()
-                );
-                return Err(UpgradeSkip::Deferred(LOOKUP_FAILED_THERE.into()));
-            }
-            return Err(UpgradeSkip::Deferred(format!("{LOOKUP_SAYS_NOTHING}: {e}")));
+            debug!(
+                "upgrade: the lookup of {} after its add failed: {e}",
+                short_hash(hash)
+            );
+            let why = if e.status().is_some_and(counts) {
+                LOOKUP_FAILED_THERE
+            } else {
+                LOOKUP_SAYS_NOTHING
+            };
+            return Err(UpgradeSkip::Deferred(why.into()));
         }
     };
     let videos = info
@@ -7309,6 +7337,9 @@ impl SingleSearch<'_> {
             .find(self.imdb_id, MediaKind::Series, Some(season), Some(episode))
             .await;
         let answered = found.is_ok();
+        if !answered {
+            app.cuts_short();
+        }
         let mut raws = found.unwrap_or_default();
         let packs = raws.iter().filter(|c| !is_single_episode_stream(c));
         let packs = packs.cloned().collect();
@@ -7704,6 +7735,7 @@ async fn upgrade_episode_slot(
                             "upgrade: tmdb {} s{}e{} no change: {}",
                             tmdb_id, season, episode, reason
                         );
+                        app.cuts_short();
                         return EpisodeUpgrade::Unsettled;
                     }
                     Err(SwapSkip::Undone(reason)) => {
@@ -7734,6 +7766,7 @@ async fn upgrade_episode_slot(
                     "upgrade: tmdb {} s{}e{} deferred: {}",
                     tmdb_id, season, episode, reason
                 );
+                app.cuts_short();
                 return EpisodeUpgrade::Unsettled;
             }
             // The provider queued the add: the next episode's would be queued too.
@@ -8517,6 +8550,7 @@ async fn replace_pack(
                 .find(imdb_id, MediaKind::Series, Some(season), Some(1))
                 .await;
             let Ok(raws) = found else {
+                app.cuts_short();
                 return PackReplaced::Searched;
             };
             if app.numbers_moved(tmdb_id, imdb_id) {
@@ -9221,7 +9255,11 @@ async fn upgrade_show_episodes_and_packs(
             .await
         {
             Ok(r) => r,
-            Err(_) => continue, // transient; other episodes/packs/consolidation still run this tick
+            // Transient; other episodes/packs/consolidation still run this tick.
+            Err(_) => {
+                app.cuts_short();
+                continue;
+            }
         };
         if app.numbers_moved(tmdb_id, &imdb_id) {
             debug!("upgrade: tmdb {tmdb_id} s{season}e{episode}: {NUMBERS_MOVED}; deferring");
@@ -20289,6 +20327,142 @@ mod tests {
         a_release_that_failed_once_gets_its_turn(true).await;
     }
 
+    /// Every release on offer failed for its title a day ago.
+    fn every_offer_failed_before(shelf: &Shelf) {
+        with_memo(&FAILED, &shelf.app, |failed| {
+            for ((id, episode), candidate) in &shelf.offers.found {
+                let kind = if episode.is_some() {
+                    MediaKind::Series
+                } else {
+                    MediaKind::Movie
+                };
+                let key = unanswered_key(kind, *id, &candidate.info_hash);
+                failed.insert(key, now_secs() - DAY);
+            }
+        });
+    }
+
+    /// The releases that wait for their turn, the first to have it first.
+    fn waiting_for_their_turn(shelf: &Shelf) -> Vec<String> {
+        with_memo(&TURNS, &shelf.app, |turns| {
+            turns.queue.iter().map(|(.., hash)| hash.clone()).collect()
+        })
+    }
+
+    /// Ruling 146 of the points plan: a title whose better release never answers gets the turn of
+    /// its good one, an episode as well as a film. It stands behind 160 films whose releases never
+    /// answer, and every release failed once before.
+    async fn a_good_release_below_one_that_never_answers_gets_its_turn(of_a_show: bool) {
+        const GOOD: u64 = 500;
+        let (mut copies, mut offers) = many_bad_releases(160, false, Failing::AtTheCheck);
+        let (wanted, slot) = if of_a_show {
+            let (hash, record, reads) = single("hown", E1, q720_web(), english());
+            copies.push((hash.into(), record, reads));
+            (episode_wanted(E1), slot_of(E1))
+        } else {
+            copies.push(film_copy_at("hown", GOOD, q720_web(), english()));
+            ((GOOD, None), movie_slot(GOOD))
+        };
+        let better = offer(wanted, "hbetter", "1080p.BluRay", english());
+        offers.push(Offer {
+            tracks: None,
+            ..better
+        });
+        offers.push(offer(wanted, "hgood", "1080p.WEB-DL", english()));
+        let shelf = Shelf::with_slots(by_name(&copies), offers).await;
+        let kind = MediaType::from(if of_a_show {
+            MediaKind::Series
+        } else {
+            MediaKind::Movie
+        });
+        let store = &shelf.app.store;
+        let checked = store.set_upgrade_checked(&kind, wanted.0, 1);
+        checked.await.unwrap();
+        every_offer_failed_before(&shelf);
+        let mut passes = 0;
+        while shelf.serves(slot.clone()).await != "hgood" {
+            assert!(passes < 13, "{:?}", waiting_for_their_turn(&shelf));
+            let before = shelf.added().len();
+            shelf.pass().await;
+            passes += 1;
+            assert!(shelf.added().len() - before <= RETRIES_PER_PASS, "{passes}");
+            days_pass_in_memory(&shelf.app, 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_film_whose_better_release_never_answers_gets_the_turn_of_its_good_one() {
+        a_good_release_below_one_that_never_answers_gets_its_turn(false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_episode_whose_better_release_never_answers_gets_the_turn_of_its_good_one() {
+        a_good_release_below_one_that_never_answers_gets_its_turn(true).await;
+    }
+
+    /// Ruling 146: a show one of whose searches fails was not looked at to the end, so its releases
+    /// keep their turn: a single for an episode alone, one for an episode of a pack, and a pack in
+    /// place of one whose every file has the wrong sound, or of one picked above the highest
+    /// resolution. Once a search is answered without the release, it gives its turn up.
+    #[tokio::test(start_paused = true)]
+    async fn a_show_whose_search_fails_keeps_the_turns_of_its_releases() {
+        let pack = |quality: QualitySummary, read: Reading| {
+            Shelf::episodes(&[E1, E2].map(|episode| (episode, quality.clone(), read.clone())))
+        };
+        for (case, held) in [
+            ("alone", single("hold", E1, q720_web(), english())),
+            ("of a pack", pack(q720_web(), english())),
+            ("a whole pack", pack(q720_web(), russian())),
+            ("a picked pack", pack(q2160_remux(), english())),
+        ] {
+            for down in [true, false] {
+                let shelf = Shelf::with_slots(vec![held.clone()], vec![]).await;
+                if case == "a picked pack" {
+                    for episode in [E1, E2] {
+                        stopgap(&shelf.app.store, slot_of(episode), "hold", &[]).await;
+                    }
+                }
+                let key = unanswered_key(MediaKind::Series, SHOW_TMDB, "hnew");
+                with_memo(&FAILED, &shelf.app, |m| m.insert(key.clone(), now_secs()));
+                with_memo(&TURNS, &shelf.app, |turns| turns.queue.push_back(key));
+                shelf.offers.down.store(down, Ordering::SeqCst);
+                shelf.pass().await;
+                assert!(!shelf.asked().is_empty(), "{case}");
+                let waits = waiting_for_their_turn(&shelf);
+                assert_eq!(waits.len(), usize::from(down), "{case}, down: {down}");
+            }
+        }
+    }
+
+    /// Ruling 147 of the points plan: the places go to releases whose titles the pass visits. With
+    /// 200 films whose release failed before, and 40 titles a pass, every pass tries 20, and a film
+    /// passed over has its turn at its next visit, five passes on.
+    #[tokio::test(start_paused = true)]
+    async fn a_pass_of_a_few_titles_tries_twenty_releases_that_failed_before() {
+        let (copies, offers) = many_bad_releases(200, false, Failing::NotReady);
+        let shelf = Shelf::with_slots(by_name(&copies), offers).await;
+        checked_in_order(&shelf, 2..=201).await;
+        let budget = |config: &mut Config| config.upgrade.budget_per_tick = Some(40);
+        shelf.change_config(budget).await;
+        every_offer_failed_before(&shelf);
+        for pass in 1..=10 {
+            let before = shelf.added().len();
+            shelf.pass().await;
+            assert_eq!(shelf.added().len() - before, RETRIES_PER_PASS, "{pass}");
+            // The films just visited are the ones checked last.
+            for id in 2..=201 {
+                let store = &shelf.app.store;
+                if store.get_upgrade_checked(&MediaType::Movie, id).await > 1_000_000 {
+                    let checked =
+                        store.set_upgrade_checked(&MediaType::Movie, id, pass * 1000 + id);
+                    checked.await.unwrap();
+                }
+            }
+        }
+        let tried: std::collections::HashSet<String> = shelf.added().into_iter().collect();
+        assert_eq!(tried.len(), 200, "each had its turn");
+    }
+
     /// Ruling 135 of the points plan: a 429, a 401, a 402 and a lost connection speak of the account
     /// or the line, so wherever they come after an add, the release does not count as one that
     /// failed. It is counted as one that gave no answer as before. Any other failure there counts.
@@ -20414,18 +20588,18 @@ mod tests {
         #[test]
         fn the_first_who_ask_take_the_places_while_nobody_waits() {
             let mut turns = Turns::default();
-            turns.start(3, all);
+            turns.start(3, all, all);
             assert_eq!(ask(&mut turns, 1..=5), [1, 2, 3]);
         }
 
         #[test]
         fn those_who_wait_longest_have_the_places_of_the_next_pass() {
             let mut turns = Turns::default();
-            turns.start(3, all);
+            turns.start(3, all, all);
             ask(&mut turns, 1..=8);
             for expected in [[4, 5, 6], [7, 8, 1], [2, 3, 4]] {
                 turns.end(all);
-                turns.start(3, all);
+                turns.start(3, all, all);
                 let got = ask(&mut turns, 1..=8);
                 let mut expected = expected.to_vec();
                 expected.sort();
@@ -20436,57 +20610,80 @@ mod tests {
         #[test]
         fn what_is_left_of_the_places_goes_to_whoever_asks() {
             let mut turns = Turns::default();
-            turns.start(3, all);
+            turns.start(3, all, all);
             ask(&mut turns, 1..=4);
             turns.end(all);
-            turns.start(3, all);
+            turns.start(3, all, all);
             assert_eq!(ask(&mut turns, [1, 2, 3, 4]), [1, 2, 4]);
         }
 
         #[test]
         fn a_place_nobody_asked_for_is_given_up() {
             let mut turns = Turns::default();
-            turns.start(2, all);
+            turns.start(2, all, all);
             ask(&mut turns, 1..=6);
             turns.end(all);
             // 3 and 4 have the places, and no search offers them any more.
-            turns.start(2, all);
+            turns.start(2, all, all);
             assert!(ask(&mut turns, [1, 2]).is_empty());
             turns.end(all);
-            turns.start(2, all);
+            turns.start(2, all, all);
             assert_eq!(ask(&mut turns, 1..=6), [5, 6]);
         }
 
         #[test]
         fn one_whose_title_was_not_looked_at_keeps_its_place() {
             let mut turns = Turns::default();
-            turns.start(2, all);
+            turns.start(2, all, all);
             ask(&mut turns, 1..=4);
             turns.end(all);
-            turns.start(2, all);
+            turns.start(2, all, all);
             turns.end(|key| *key != 3);
-            turns.start(2, all);
+            turns.start(2, all, all);
             assert_eq!(ask(&mut turns, 1..=4), [1, 3]);
+        }
+
+        #[test]
+        fn those_not_visited_wait_where_they_are_and_leave_their_places_to_others() {
+            let mut turns = Turns::default();
+            turns.start(2, all, all);
+            ask(&mut turns, 1..=7);
+            turns.end(all);
+            // 3 to 7 wait, and the pass visits the titles of 5, 6 and 1.
+            let visited = [5, 6, 1];
+            turns.start(2, all, |key| visited.contains(key));
+            assert_eq!(ask(&mut turns, visited), [5, 6]);
+            turns.end(|key| visited.contains(key));
+            turns.start(4, all, |key| *key == 7);
+            assert_eq!(ask(&mut turns, [7, 8, 9, 10, 11]), [7, 8, 9, 10]);
+            turns.end(all);
+            for expected in [[3, 4], [1, 11]] {
+                turns.start(2, all, all);
+                let mut got = ask(&mut turns, expected);
+                got.sort();
+                assert_eq!(got, expected);
+                turns.end(all);
+            }
         }
 
         #[test]
         fn one_that_no_longer_counts_as_failed_leaves_the_queue() {
             let mut turns = Turns::default();
-            turns.start(1, all);
+            turns.start(1, all, all);
             ask(&mut turns, 1..=4);
             turns.end(all);
-            turns.start(1, |key| *key != 2);
+            turns.start(1, |key| *key != 2, all);
             assert_eq!(ask(&mut turns, [1, 3, 4]), [3]);
         }
 
         #[test]
         fn one_that_asks_twice_in_a_pass_has_one_place_in_the_queue() {
             let mut turns = Turns::default();
-            turns.start(1, all);
+            turns.start(1, all, all);
             ask(&mut turns, [1, 2, 2, 1, 3]);
             turns.end(all);
             for expected in [2, 1, 3] {
-                turns.start(1, all);
+                turns.start(1, all, all);
                 assert_eq!(ask(&mut turns, [1, 2, 3]), [expected]);
                 turns.end(all);
             }
