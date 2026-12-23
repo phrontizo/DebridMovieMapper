@@ -2897,6 +2897,8 @@ struct LibraryNow {
     /// an open pick's copy serves nothing (decision 20).
     decided: crate::selection::DecidedTables,
     selection: Vec<(String, crate::store::SelectionEntry)>,
+    /// What the slots the copy about to be swapped in takes name now.
+    taken_from: Vec<(String, crate::store::SelectionEntry)>,
     /// The ids of the torrents the instant repair hides.
     hidden: std::collections::HashSet<String>,
     /// The cached file lists, or why they could not be read.
@@ -2937,12 +2939,13 @@ impl LibraryNow {
                 .map_err(|e| unread("what an admin decided", e))?;
         let mut selection =
             (app.store.try_all_selection().await).map_err(|e| unread("the slots", e))?;
+        let mut taken_from = Vec::new();
         if let Some(staged) = staged {
             // The swap ends the pick of a slot it moves.
             for (slot, file_path) in &staged.slot_files {
                 decided.picks.remove(slot);
                 decided.void_picks.remove(slot);
-                selection.retain(|(taken, _)| taken != slot);
+                taken_from.extend(selection.extract_if(.., |(taken, _)| taken == slot));
                 let entry = crate::store::SelectionEntry {
                     hash: staged.hash.clone(),
                     file_path: file_path.clone(),
@@ -2958,6 +2961,7 @@ impl LibraryNow {
             corrections,
             decided,
             selection,
+            taken_from,
             hidden: app.repair_manager.hidden_torrent_ids().await,
             infos: (app.store.try_all_infos().await)
                 .map_err(|e| unread("the cached file lists", e)),
@@ -3032,6 +3036,7 @@ impl LibraryNow {
             crate::tasks::AfterTheSwap {
                 records: &self.records,
                 selection: &self.selection,
+                taken_from: &self.taken_from,
                 staged,
                 present: &present,
                 files: &files,
@@ -21041,6 +21046,32 @@ mod tests {
         let file = episode_file_of(&path, &[episode], quality);
         let record = crate::torrents::fixtures::added_directly(vec![the_show()], vec![file]);
         (hash, record, vec![read])
+    }
+
+    /// Ruling 119 of the points plan: a pack that holds a clip about an episode beside it is judged
+    /// by the episode, so a release is looked for when that is of a ruled-out kind or has the wrong
+    /// sound, though the clip is neither.
+    #[tokio::test]
+    async fn an_episode_beside_a_clip_about_it_is_replaced_for_what_it_is_itself() {
+        for (case, quality, read) in [
+            ("never", q2160_bluray(), english()),
+            ("the wrong sound", q1080_web(), russian()),
+        ] {
+            let path = Shelf::old_path(E1);
+            let clip = crate::torrents::FileRecord {
+                bytes: 120_000_000,
+                ..episode_file_of("S.S01E01.Inside.the.Episode.mkv", &[E1], q1080_web())
+            };
+            let files = vec![episode_file_of(&path, &[E1], quality), clip];
+            let record = crate::torrents::fixtures::added_directly(vec![the_show()], files);
+            let held = ("hold", record, vec![read, english()]);
+            let new = offer(episode_wanted(E1), "hnew", "1080p.WEB-DL", english());
+            let shelf = Shelf::with_slots(vec![held], vec![new]).await;
+            rule_out(&shelf, |p| p.p2160.never = true).await;
+            shelf.day().await;
+            assert_eq!(shelf.added(), ["hnew"], "{case}");
+            assert_eq!(shelf.serves(slot_of(E1)).await, "hnew", "{case}");
+        }
     }
 
     /// The episodes 1 to `count` of season 1.

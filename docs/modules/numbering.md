@@ -84,7 +84,8 @@ Step 3 needs a file that translating would move.
 A pack of another cut that only has more episodes than TMDB's puts no file in a wrong slot when it is read as named, and the owner chose to accept such packs (`a_pack_of_a_longer_cut_stays_as_named`).
 Nor does a pack of a season numbered alike lose the episode it was fetched for because Cinemeta has a stale id for it (`a_stale_id_does_not_take_an_episode_from_its_pack`).
 
-With no translation, `episode_files()` gives what `vfs::show_episode_files` gives (`with_no_numbering_a_release_reads_as_before`).
+With no translation, `episode_files()` gives what `vfs::show_episode_files` gives (`with_no_numbering_a_release_reads_as_before`), except for a clip about an episode that is listed before it.
+A file less than a quarter as large as the largest one of the episode does not have it (`selection::is_far_smaller`, ruling 119 of the points plan, `a_clip_listed_first_does_not_have_the_episode`), so no fetch or upgrade checks a release by a clip or puts a slot on one.
 
 A special keeps its number and does not decide the numbering, and neither does a search for one.
 A file that names no episode does not decide it either.

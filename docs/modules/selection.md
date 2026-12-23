@@ -8,9 +8,20 @@ Nor does a record whose files are unread, since it has no file a slot could name
 A copy supplies an episode with each file its record places on that episode as the first one the file carries, if the listing shows that file (`vfs::emittable_video_files`).
 A torrent that holds an episode in two files therefore gives two candidates, and a slot can move from one to the other (rulings 113 and 114 of the points plan, `two_files_of_an_episode_are_chosen_between_as_two_torrents_are`).
 Such a move is one like any other: it waits for an idle library and for the day after a changed setting, and nothing is made of the points of either file until every file the torrent holds of the episode was read (`an_episode_a_pack_holds_twice_is_served_by_its_points_and_judged_by_that_file`, `the_file_of_a_doubled_episode_stays_while_no_slot_may_move`).
-That includes a file whose name carries no episode code, which the record places on the episode its name maps to (rule 12).
+A file less than a quarter as large as the largest one the torrent places on the episode is no candidate, unless an admin keeps it (`files_by_episode`, ruling 119 of the points plan).
+Such a file is mostly a clip about the episode that carries its code, and by its points or its sound it could otherwise hide the episode (`a_clip_never_takes_the_place_of_its_episode`).
+Nothing waits for a clip to be read, and a slot that names one goes back to the episode's own file, also where a pick holds the slot on that torrent.
+A smaller version left out by this rule leaves the largest one serving.
+Two versions of a double episode (`S01E01E02`) in one torrent both start at the same episode, and either may take the slot of each episode from the other.
+Every slot that names the one version and an episode the other carries too moves in one step, or none does (`FileChoice::moves_to`, `the_slots_of_a_double_episode_move_to_its_better_version_together`).
+None moves while one of them is held by a pick or the torrent is turned away for one of the episodes, since the tree would then show both versions; the one shown stays.
+A slot that names another torrent plays no part, and one that another torrent's copy serves better goes there in the same step.
+A slot that comes to a double file, from another torrent or from another file of its own, comes to the version its neighbour's slot names (`a_torrent_serves_a_double_episode_from_one_version`, `a_slot_comes_to_the_version_its_neighbour_names`).
+`episode_file` says that a slot is about to move only where the repoint would move it, so a copy never counts as due for a move that does not come.
+Between two files of one torrent only their own paths are asked whether they are a dub, as the release's name speaks for both.
+A file whose name carries no episode code supplies the episode the record places it on, the one its name maps to (rule 12).
 Such a file now supplies a created slot and takes a slot by rank like a coded file, where version 9 read episodes from file names alone and gave it neither.
-So a multi-episode file is a repoint target for its later episodes only when the file a slot serves has the wrong sound (ruling Y of the unread-files plan): then the largest file of the copy that carries the episode after another, and does not have the wrong sound, is a candidate too (`a_file_of_two_episodes_takes_its_second_one_s_slot_off_the_wrong_sound`).
+Apart from two versions in one torrent, a multi-episode file is a repoint target for its later episodes only when the file a slot serves has the wrong sound (ruling Y of the unread-files plan): then the largest file of the copy that carries the episode after another, and does not have the wrong sound, is a candidate too (`a_file_of_two_episodes_takes_its_second_one_s_slot_off_the_wrong_sound`).
 The VFS keeps such a file visible while any slot selects it, so it then shows the file beside the copy that serves the file's first episode, and that episode is listed twice.
 In a torrent that holds two shows, the other show's file with the same episode code is no copy of the episode.
 A copy supplies a film with the film's copy in its torrent (`TorrentRecord::film_copy`), if the listing shows that file, and the slot then names it.
@@ -36,7 +47,11 @@ Mirror copies get slots from this repoint, from upgrade swaps that replace them,
 The VFS shows one copy of a film without a slot, so a film gets one from `plan_missing_film_slots` only when another copy is to serve it: when a slot on the copy shown would move, or when another is kept (below).
 The VFS serves a film with no slot from the torrent that holds the most bytes of it (`DebridVfs::build_placed`): a torrent that holds several titles counts with its copy of the film and a torrent of one title with its whole size, so a single copy larger than a set's copy is served over the set.
 An episode that one torrent alone holds gets a slot too when the torrent holds it in two or more files the tree would show under one name (ruling 113 of the points plan, `vfs::share_a_name`).
-That slot is made once all of them were read, on the best of them by the same order and then by size, and it hides no file the tree shows under a name of its own (`no_slot_is_made_where_the_tree_shows_both_files`).
+That slot is made once all of them were read, on the best of them by the same order and then by size, and none is made that would hide a file the tree shows under another name (`no_slot_is_made_where_the_tree_shows_both_files`, `no_slot_hides_a_third_file_under_a_name_of_its_own`).
+Once the episode has a slot it moves to the best file the torrent holds of it, whatever that is named.
+A clip that shares the episode's name counts as one of these files here, so the episode gets a slot on its own file.
+An episode that comes after another in each of its torrent's files, as the second one of two versions of a double episode whose first one another copy serves, gets its slot the same way.
+A slot made while the tree served canonical names stays when an admin turns to the torrents' own names, so an episode held in two files then shows one, where a library that never used canonical names shows both.
 Which names the tree serves is read from the store (`DecidedTables::names`), and while that cannot be read no such slot is made.
 A chosen multi-episode file gets the slots of the later episodes it is placed on too (as `observe` slots every episode a file carries), and a show whose copies' episodes all have slots is skipped before its files are looked up.
 Without it the VFS listed such an episode once per copy for good: on 2026-11-12, copies that a dedup bug had deleted were re-added by hand and adopted by the mirror with no slots, and two shows listed 28 episodes twice.
@@ -46,7 +61,7 @@ What an admin decided comes before rank (rules 18, 25 and 29 of the releases des
 The planners take a `Decided`: the turned-away releases, the live pick marks by slot, the hashes of the open picks, and what the languages of each file count as (`languages::Judged`, which holds the files an admin keeps).
 The executor reads them once per tick through `DecidedTables::read`, which judges the records it is given, and dedup reads them the same way.
 A slot whose live mark names the copy it serves is not moved, however much better another copy is (`a_picked_slot_is_never_moved`, `the_executor_keeps_a_picked_slot`), except onto a file kept for the slot, or when the picked file has the wrong sound (below).
-The executor writes each repoint with `Store::repoint_selection_unless_picked`, so a pick swapped in on the very copy a repoint was planned from, after the tick read the marks, still holds its slot; a pick the plan saw on a copy turned away for the slot is named as one the write may replace (`a_repoint_planned_before_a_pick_leaves_the_slot_to_it`).
+The executor writes each repoint with `Store::repoint_selections_unless_picked`, those that leave one file for another of its torrent in one transaction, so a pick swapped in on the very copy a repoint was planned from, after the tick read the marks, still holds its slot; a pick the plan saw on a copy turned away for the slot is named as one the write may replace (`a_repoint_planned_before_a_pick_leaves_the_slot_to_it`).
 The planner checks that the mark names the slot's own hash, so a mark left on another hash holds nothing (`a_slot_whose_mark_is_dead_moves_as_today`).
 A copy turned away for a slot ranks below every other copy of it.
 No slot moves onto such a copy and none is made on one, and a copy turned away for one episode is still a copy of the others (`no_slot_moves_onto_a_turned_away_copy`).
@@ -116,7 +131,9 @@ So none judges a torrent by another file than the one its slot names or would na
 - Otherwise it is the file a slot would be given among those that carry the episode first, or among all when none does: a kept file, else one that is no dub by its path, then by the class of its languages, its `points::rank` and its size (`one_function_says_which_file_a_torrent_serves_an_episode_from`).
 - While one of those files is still due to be read, for its languages or its picture, it is the largest, and the copy counts as due.
   With a slot the file stays the slot's, and the copy counts as due as well.
-- A copy also counts as due while its slot names a file that the next repoint moves it off, to another of the same torrent, unless a pick holds the slot.
+- With no slot of its own on the torrent, an episode of a double file is served by the version its neighbour's slot names.
+- A copy also counts as due while its slot names a file that the next repoint moves it off, to another of the same torrent.
+  It does not where a pick holds the slot, an admin turned the torrent away for the episode, or a slot that would have to move with it may not.
 
 `DecidedTables::read` tells the standings which file each slot names (`Judged::with_slots`), so a planner needs no second read for it, and `know_slots` says it anew for a library a swap is about to leave.
 `served_quality` and `takes_slot_from` are `pub(crate)`: dedup and the upgrade engine use `served_quality`, and `observe`'s pack gate `takes_slot_from`, which asks the repoint's own question of the two files, so the repoint never moves back a slot `observe` wrote.

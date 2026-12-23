@@ -256,8 +256,18 @@ struct JudgedTorrent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SlotFile {
     pub(crate) path: String,
+    pub(crate) hold: SlotHold,
+}
+
+/// What an admin decided that keeps a slot from moving to another file of the torrent it names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SlotHold {
+    /// Nothing does.
+    Free,
     /// A live pick's mark holds the slot, so it moves to no other file but a kept one.
-    pub(crate) picked: bool,
+    Picked,
+    /// The torrent is turned away for the episode, or a pick of it is still open. It moves to none.
+    Stays,
 }
 
 /// One file, as [`Judged`] holds it.
@@ -658,12 +668,12 @@ impl Judged {
     }
 
     /// These standings with the file each slot of `selection` names, for the episodes a torrent
-    /// holds in several files ([`crate::selection::episode_file`]). `picked` says whether a live
-    /// pick's mark holds a slot. Called again, it says it anew.
+    /// holds in several files ([`crate::selection::episode_file`]). `hold` says what an admin decided
+    /// of a slot and the torrent it names. Called again, it says it anew.
     pub(crate) fn with_slots(
         mut self,
         selection: &[(String, SelectionEntry)],
-        picked: impl Fn(&str, &str) -> bool,
+        hold: impl Fn(&str, &str) -> SlotHold,
     ) -> Judged {
         for torrent in self.torrents.values_mut() {
             torrent.doubled.values_mut().for_each(|named| *named = None);
@@ -673,7 +683,7 @@ impl Judged {
             if let Some(named) = torrent.and_then(|torrent| torrent.doubled.get_mut(slot)) {
                 *named = Some(SlotFile {
                     path: entry.file_path.clone(),
-                    picked: picked(slot, &entry.hash),
+                    hold: hold(slot, &entry.hash),
                 });
             }
         }

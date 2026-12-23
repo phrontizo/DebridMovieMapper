@@ -464,6 +464,26 @@ enum OverPick {
     Refused { unless: Option<String> },
 }
 
+/// One slot of a [`Store::repoint_selections_unless_picked`].
+#[derive(Debug, Clone)]
+pub struct SlotMove {
+    pub slot: String,
+    /// The entry it moves from. It moves only while it holds it.
+    pub expected: SelectionEntry,
+    pub new: SelectionEntry,
+    /// The pick the plan saw on the slot and found it may replace.
+    pub unless: Option<String>,
+}
+
+/// One write of [`Store::write_selections_guarded`].
+struct SlotWrite {
+    slot: String,
+    /// Its entry must be this one: `None`, whatever it is, and `Some(None)`, no entry.
+    expected: Option<Option<SelectionEntry>>,
+    new: SelectionEntry,
+    over: OverPick,
+}
+
 /// Whether `slot`, whose entry is `current`, holds a live pick of a release other than `new_hash`
 /// and `unless`, read in `txn`: its entry names that release and its mark, which decodes, names it
 /// too.
@@ -7305,28 +7325,30 @@ impl Store {
         entry: SelectionEntry,
         unless: Option<String>,
     ) -> Result<bool, AppError> {
-        self.write_selection_guarded(slot, None, entry, OverPick::Refused { unless })
-            .await
+        self.write_selections_guarded(vec![SlotWrite {
+            slot,
+            expected: None,
+            new: entry,
+            over: OverPick::Refused { unless },
+        }])
+        .await
     }
 
-    /// [`Store::repoint_selection_if`] that also gives way to a live pick of another release, as
-    /// [`Store::put_selection_unless_picked`] does: the selection repoint plans from a read of the
-    /// marks, and a pick swapped in on the very entry it planned from since then holds the slot.
-    /// `unless` names the pick the plan saw and found it may replace.
-    pub async fn repoint_selection_unless_picked(
+    /// [`Store::repoint_selection_if`] of each of `moves` in one transaction, which also gives way
+    /// to a live pick of another release, as [`Store::put_selection_unless_picked`] does: the
+    /// selection repoint plans from a read of the marks, and a pick swapped in on the very entry it
+    /// planned from since then holds the slot. Nothing is written unless every one of them can be.
+    pub async fn repoint_selections_unless_picked(
         &self,
-        slot: String,
-        expected: SelectionEntry,
-        new: SelectionEntry,
-        unless: Option<String>,
+        moves: Vec<SlotMove>,
     ) -> Result<bool, AppError> {
-        self.write_selection_guarded(
-            slot,
-            Some(Some(expected)),
-            new,
-            OverPick::Refused { unless },
-        )
-        .await
+        let writes = moves.into_iter().map(|m| SlotWrite {
+            slot: m.slot,
+            expected: Some(Some(m.expected)),
+            new: m.new,
+            over: OverPick::Refused { unless: m.unless },
+        });
+        self.write_selections_guarded(writes.collect()).await
     }
 
     /// The compare-and-set behind [`Store::repoint_selection_if`] and
@@ -7339,55 +7361,66 @@ impl Store {
         expected: Option<SelectionEntry>,
         new: SelectionEntry,
     ) -> Result<bool, AppError> {
-        self.write_selection_guarded(slot, Some(expected), new, OverPick::Allowed)
-            .await
+        self.write_selections_guarded(vec![SlotWrite {
+            slot,
+            expected: Some(expected),
+            new,
+            over: OverPick::Allowed,
+        }])
+        .await
     }
 
-    /// Write `new` to `slot` in one write transaction, only while its current entry is `expected`
-    /// (`None`: whatever it is; `Some(None)`: no entry) and `over` lets the write past a live pick
-    /// the slot holds. Returns whether it wrote.
-    async fn write_selection_guarded(
-        &self,
-        slot: String,
-        expected: Option<Option<SelectionEntry>>,
-        new: SelectionEntry,
-        over: OverPick,
-    ) -> Result<bool, AppError> {
-        let bytes = serde_json::to_vec(&new)
-            .map_err(|e| AppError::Task(format!("serialise SelectionEntry for {slot}: {e}")))?;
+    /// Make every one of `writes` in one write transaction, or none when one of them may not be
+    /// made ([`SlotWrite`]). Returns whether it wrote.
+    async fn write_selections_guarded(&self, writes: Vec<SlotWrite>) -> Result<bool, AppError> {
+        let mut rows = Vec::new();
+        for write in writes {
+            let bytes = serde_json::to_vec(&write.new).map_err(|e| {
+                AppError::Task(format!("serialise SelectionEntry for {}: {e}", write.slot))
+            })?;
+            rows.push((write, bytes));
+        }
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<bool, AppError> {
             let txn = db.begin_write().map_err(|e| AppError::Db(e.into()))?;
-            let wrote = {
+            {
                 let mut table = txn
                     .open_table(SELECTION_TABLE)
                     .map_err(|e| AppError::Db(e.into()))?;
-                let current: Option<SelectionEntry> = table
-                    .get(slot.as_str())
-                    .map_err(|e| AppError::Db(e.into()))?
-                    .and_then(|v| serde_json::from_slice(v.value()).ok());
-                let as_expected = expected.as_ref().is_none_or(|e| current == *e);
-                let held = match &over {
-                    OverPick::Allowed => false,
-                    OverPick::Refused { unless } => {
-                        held_by_another_pick(&txn, &slot, current.as_ref(), &new.hash, unless)
-                            .map_err(AppError::Db)?
+                for (write, bytes) in &rows {
+                    let SlotWrite {
+                        slot,
+                        expected,
+                        new,
+                        over,
+                    } = write;
+                    let current: Option<SelectionEntry> = table
+                        .get(slot.as_str())
+                        .map_err(|e| AppError::Db(e.into()))?
+                        .and_then(|v| serde_json::from_slice(v.value()).ok());
+                    let as_expected = expected.as_ref().is_none_or(|e| current == *e);
+                    let held = match over {
+                        OverPick::Allowed => false,
+                        OverPick::Refused { unless } => {
+                            held_by_another_pick(&txn, slot, current.as_ref(), &new.hash, unless)
+                                .map_err(AppError::Db)?
+                        }
+                    };
+                    if !as_expected || held {
+                        // The transaction is dropped uncommitted, with what was written before.
+                        return Ok(false);
                     }
-                };
-                if as_expected && !held {
                     table
                         .insert(slot.as_str(), bytes.as_slice())
                         .map_err(|e| AppError::Db(e.into()))?;
-                    true
-                } else {
-                    false
                 }
-            };
-            if wrote {
-                keep_mark_only_for(&txn, &slot, Some(&new.hash)).map_err(AppError::Db)?;
+            }
+            for (write, _) in &rows {
+                keep_mark_only_for(&txn, &write.slot, Some(&write.new.hash))
+                    .map_err(AppError::Db)?;
             }
             txn.commit().map_err(|e| AppError::Db(e.into()))?;
-            Ok(wrote)
+            Ok(true)
         })
         .await;
         Self::flatten_join_app(result)
@@ -19319,22 +19352,33 @@ mod tests {
             .put_selection_unless_picked(movie_slot(7), serving("other"), None)
             .await
             .unwrap());
+        let to = |film, from, to, unless: Option<&str>| SlotMove {
+            slot: movie_slot(film),
+            expected: serving(from),
+            new: serving(to),
+            unless: unless.map(str::to_string),
+        };
         assert!(!st
-            .repoint_selection_unless_picked(movie_slot(7), serving("pick"), serving("other"), None)
+            .repoint_selections_unless_picked(vec![to(7, "pick", "other", None)])
             .await
             .unwrap());
+        // One of several that may not be written leaves all of them.
+        st.put_selection(movie_slot(8), serving("pick"))
+            .await
+            .unwrap();
+        let both = vec![to(8, "pick", "other", None), to(7, "pick", "other", None)];
+        assert!(!st.repoint_selections_unless_picked(both).await.unwrap());
+        for film in [7, 8] {
+            let entry = st.get_selection(movie_slot(film)).await;
+            assert_eq!(entry, Some(serving("pick")), "{film}");
+        }
         assert_eq!(stored_marks(&st).await.len(), 1, "the pick holds");
         assert!(st
             .put_selection_unless_picked(movie_slot(7), serving("pick"), None)
             .await
             .unwrap());
         assert!(st
-            .repoint_selection_unless_picked(
-                movie_slot(7),
-                serving("pick"),
-                serving("other"),
-                Some("PICK".into())
-            )
+            .repoint_selections_unless_picked(vec![to(7, "pick", "other", Some("PICK"))])
             .await
             .unwrap());
         assert!(
@@ -19343,7 +19387,7 @@ mod tests {
         );
         // A slot with no live mark takes the write; the compare-and-set still holds.
         assert!(!st
-            .repoint_selection_unless_picked(movie_slot(7), serving("pick"), serving("third"), None)
+            .repoint_selections_unless_picked(vec![to(7, "pick", "third", None)])
             .await
             .unwrap());
         assert!(st

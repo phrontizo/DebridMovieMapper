@@ -382,6 +382,7 @@ pub struct Reading {
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct FileReading {
     path: String,
+    bytes: u64,
     /// The file's episodes, in TMDB's numbers and in its name's order.
     episodes: Vec<Ep>,
     /// The number the name gives for each of `episodes`.
@@ -410,15 +411,15 @@ pub fn read(
         .into_iter()
         .map(|(season, episode, path)| (path, (season, episode)))
         .collect();
-    let named: Vec<(&str, Vec<Ep>)> = videos
+    let named: Vec<(&TorrentFile, Vec<Ep>)> = videos
         .iter()
-        .map(|f| {
+        .map(|&f| {
             let name = f.path.rsplit('/').next().unwrap_or(&f.path);
             let mut numbers = vfs::parse_se_all(name);
             if numbers.is_empty() {
                 numbers.extend(codeless.get(&f.path));
             }
-            (f.path.as_str(), numbers)
+            (f, numbers)
         })
         .collect();
     let translation = numbering.and_then(|n| {
@@ -439,7 +440,7 @@ pub fn read(
     };
     let files = named
         .into_iter()
-        .map(|(path, numbers)| {
+        .map(|(file, numbers)| {
             let (episodes, written): (Vec<Ep>, Vec<Ep>) = numbers
                 .iter()
                 .filter_map(|&ep| Some((at_tmdb(ep)?, ep)))
@@ -452,7 +453,8 @@ pub fn read(
                 FileNumbering::Translated
             };
             FileReading {
-                path: path.to_string(),
+                path: file.path.clone(),
+                bytes: file.bytes,
                 episodes,
                 written,
                 numbering,
@@ -518,15 +520,24 @@ impl Reading {
     }
 
     /// Every episode the files hold, as `(season, episode, file_path)` in their order, each once,
-    /// from the first file that has it. Without a translation this is what
-    /// [`vfs::show_episode_files`] gives.
+    /// from the first file that has it and is no clip beside a far larger one
+    /// ([`crate::selection::is_far_smaller`]). Without a translation, and with files of about one
+    /// size, this is what [`vfs::show_episode_files`] gives.
     pub fn episode_files(&self) -> Vec<(u32, u32, String)> {
+        let each = || {
+            let files = self.files.iter();
+            files.flat_map(|f| f.episodes.iter().map(move |&ep| (ep, f)))
+        };
+        let mut largest: HashMap<Ep, u64> = HashMap::new();
+        for (ep, f) in each() {
+            let bytes = largest.entry(ep).or_default();
+            *bytes = f.bytes.max(*bytes);
+        }
         let mut seen = HashSet::new();
-        self.files
-            .iter()
-            .flat_map(|f| f.episodes.iter().map(move |&ep| (ep, &f.path)))
+        each()
+            .filter(|(ep, f)| !crate::selection::is_far_smaller(f.bytes, largest[ep]))
             .filter(|(ep, _)| seen.insert(*ep))
-            .map(|((season, episode), path)| (season, episode, path.clone()))
+            .map(|((season, episode), f)| (season, episode, f.path.clone()))
             .collect()
     }
 
@@ -1273,6 +1284,21 @@ mod tests {
         let reading = read_all(&release(&[a, b]), Some(&money_heist()), None);
         assert_eq!(reading.episode_files(), vec![(3, 1, a.to_string())]);
         assert_eq!(reading.episodes_of(b), [(3, 1)]);
+    }
+
+    /// Ruling 119 of the points plan: a clip listed before the episode it is about is not the file
+    /// that has it, so no fetch or upgrade checks a release by the clip or puts a slot on it.
+    #[test]
+    fn a_clip_listed_first_does_not_have_the_episode() {
+        let (clip, episode) = ("S01E01.Inside.the.Episode.mkv", "S01E01.mkv");
+        for (bytes, has_it) in [(120_000_000, episode), (500_000_000, clip)] {
+            let mut info = release(&[clip, episode, "S01E02.mkv"]);
+            info.files[0].bytes = bytes;
+            assert_eq!(
+                read_all(&info, None, None).episode_files(),
+                [(1, 1, has_it.to_string()), (1, 2, "S01E02.mkv".to_string())]
+            );
+        }
     }
 
     /// The listings are those the tests of `vfs.rs` and `placing.rs` map to episodes.

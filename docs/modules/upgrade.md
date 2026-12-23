@@ -274,6 +274,7 @@ When the turned-away releases, the marks, the pick requests, the files an admin 
 A torrent with a file an admin keeps is never pruned (`a_swap_never_deletes_the_torrent_of_a_kept_file`).
 A replaced torrent also stays when it holds a copy of the swapped title whose place no copy left may take (`tasks::irreplaceable_copies`).
 For a film or an episode whose slot the new copy takes, the new copy may when `languages::may_replace` lets it, since the visit has compared their quality (`a_swap_deletes_only_a_copy_the_new_one_may_replace`).
+The visit compared the file the slot named, so for another file the torrent holds of the episode the new copy must also serve at least as well, or the torrent stays (`a_swap_keeps_a_pack_for_its_other_file_of_the_episode`).
 A pack replaced whole can also hold a file of an episode whose slot names another copy, and no visit has compared that file with anything.
 There the new copy counts as any other copy left (below), so the old pack stays while that file still has to be read, or is better than the copies left (ruling 76 of the points plan, `a_replaced_pack_stays_for_its_better_file_of_an_episode_another_copy_serves`).
 The pack then serves nothing, and the next scan moves the episode's slot onto the better file once it was read, or dedup deletes the pack.
@@ -486,6 +487,7 @@ Only selection-served episodes are considered, and those of a pack DMM fetched t
 Every phase reads the show's copies from the torrent records (`show_copies`, `TorrentRecord::copy_of`): a copy's `provides` is the episodes its torrent places a file on for this show, whatever else the torrent holds, so the other show of a torrent that holds two is left alone (`consolidation_counts_only_the_files_placed_on_this_show`).
 Each episode is judged as dedup judges it (`episode_quality`): at the file the torrent serves it from (`selection::episode_file`, ruling 114 of the points plan), at the quality that file is served at (`selection::served_quality`: the recorded quality lowered to what the file's name or folders tag).
 A pack that holds an episode in two files is therefore judged by the one its slot names or would name, and waits while either is unread (`a_pack_holding_an_episode_twice_is_judged_at_the_file_it_serves`).
+A clip beside the episode counts for nothing, so an episode of a ruled-out kind or with the wrong sound is replaced though the clip is neither (`an_episode_beside_a_clip_about_it_is_replaced_for_what_it_is_itself`).
 Since such an episode gets a slot in a pack added by hand too, it is upgraded there like any episode with a slot (ruling 115).
 Phase (2) reads the pack this way too.
 Phase (1) reads the copy the singleton's slot serves at the file the slot names, whatever that file is placed on (`selection::episode_slot_quality`), as the selection repoint reads it.

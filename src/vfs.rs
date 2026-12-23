@@ -1782,33 +1782,34 @@ fn told_apart_by<'n>(canonical: Option<&'n str>, filename: &'n str) -> &'n str {
 }
 
 /// Whether the tree would show the files `a` and `b` of a show under one name while no slot names
-/// either, so that it shows one of them. A file a person corrected is taken to be named as any
-/// other: one with no episode code then has the name of its first episode.
+/// either, so that it shows one of them. Each comes with whether a person corrected it, which has
+/// it named by what it is placed on.
 pub(crate) fn share_a_name(
     names: EpisodeNames,
-    a: &crate::torrents::FileRecord,
-    b: &crate::torrents::FileRecord,
+    a: (&crate::torrents::FileRecord, bool),
+    b: (&crate::torrents::FileRecord, bool),
 ) -> bool {
-    let shown = |file: &crate::torrents::FileRecord| {
+    let shown = |(file, corrected): (&crate::torrents::FileRecord, bool)| {
         let filename = file.path.rsplit('/').next().unwrap_or(&file.path);
         let Placement::Episodes { episodes, .. } = &file.placement else {
             return None;
         };
         let given = parse_se_all(filename);
-        let translated =
-            file.numbering == FileNumbering::Translated && !same_episodes(&given, episodes);
-        let by_code = !given.is_empty() || translated;
+        let translated = file.numbering == FileNumbering::Translated;
+        let renumbered = (translated || corrected) && !same_episodes(&given, episodes);
+        let by_code = !given.is_empty() || renumbered;
         let goes_by = if by_code {
             (episodes.as_slice(), None)
         } else {
             (&[][..], episodes.first().copied())
         };
-        let names = if translated {
+        let names = if renumbered {
             EpisodeNames::Canonical
         } else {
             names
         };
-        let (season, name) = season_and_name(("", None), goes_by, names, translated, &file.path);
+        let listed = renumbered && translated;
+        let (season, name) = season_and_name(("", None), goes_by, names, listed, &file.path);
         let told_apart = told_apart_by(name.as_deref(), filename).to_string();
         Some((season, name.is_some(), told_apart))
     };
@@ -6690,10 +6691,29 @@ mod tests {
                 true,
                 false,
             ),
+            // One a person corrected goes by every episode it is placed on.
+            (
+                one("P/A.S01E01.mkv"),
+                two("P/Season 1/corrected.mkv"),
+                false,
+                false,
+            ),
+            (
+                two("P/A.S01E01E02.mkv"),
+                two("P/Season 1/corrected.mkv"),
+                true,
+                false,
+            ),
         ] {
+            let is_corrected = b.path.contains("corrected");
+            let corrected: std::collections::HashSet<(String, String)> = is_corrected
+                .then(|| ("pack".to_string(), b.path.clone()))
+                .into_iter()
+                .collect();
             for (names, expected) in [(Canonical, canonical), (Original, original)] {
                 let case = format!("{} and {}, {names:?}", a.path, b.path);
-                assert_eq!(share_a_name(names, &a, &b), expected, "{case}");
+                let told = share_a_name(names, (&a, false), (&b, is_corrected));
+                assert_eq!(told, expected, "{case}");
                 let files = [(a.path.as_str(), a.bytes), (b.path.as_str(), b.bytes)];
                 let shown = ShownTorrent {
                     info: torrent_of("1", "pack", &files),
@@ -6703,7 +6723,8 @@ mod tests {
                     },
                     fallback: some_show(),
                 };
-                let vfs = DebridVfs::build_placed(vec![shown], &SelectionMap::new(), names);
+                let none = SelectionMap::new();
+                let vfs = DebridVfs::build_corrected(vec![shown], &none, names, &corrected);
                 let listed = super::test_support::season_file_names(&vfs, "Season 01").len();
                 assert_eq!(listed == 1, expected, "{case}");
             }
