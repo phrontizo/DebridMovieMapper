@@ -95,7 +95,7 @@ When the record then names another provider or account than it did, the save is 
 
 ## Bringing the releases over
 
-The move's state, a `MoveState` of the releases still waiting with how many were brought over and how many given up, is one JSON value under the `ui_settings` key `MOVE_KEY` (`load_state`, `save_state`), every field of it and of `MoveItem` read with its default when it is missing.
+The move's state, a `MoveState` of the releases still waiting with how many were brought over and how many given up, is one JSON value under the `ui_settings` key `MOVE_KEY` (`load_state`, `save_state`, and `Store::put_move_state` at the end of a run), every field of it and of `MoveItem` read with its default when it is missing.
 A state an earlier build stored with a count of copies of several films left in the old account reads without it (rule 43).
 A move therefore goes on after a restart: a new `AppState` over the same store goes on with the releases still waiting (rule 36).
 A row that is read but does not decode counts as no move, so it stops neither watchlist job nor the page, and the next move writes over it; each reading logs one error that names no value of it (`a_move_state_that_does_not_decode_counts_as_no_move`).
@@ -187,6 +187,10 @@ What the rule gives:
 - A move ends, except in one case: three or more releases are left and every add is refused.
   Then it waits, as it must for an account whose subscription lapsed.
 
+While a release waits, the marks of its picks wait with it (ruling 159 of the points plan).
+When another copy of the film or episode reaches the new account first and takes the slot, only a pick made above the highest resolution is kept, and it is a pick again once its release is there and the slot goes back to it (`a_pick_above_the_limit_waits_for_its_release_in_another_account`).
+A pick within the limit ends then, as it does whenever another release takes its slot.
+The picks of a release that is given up end in the write that notes it (`Store::put_move_state`, `the_pick_of_a_release_the_move_gives_up_ends`).
 A release is given up once and leaves the state; its title, if still on a list, is then fetched by the list rules as any listed title the library lacks.
 While a release waits, it counts as a copy coming in for every title its torrent holds (rule 45): the reconcile run fetches none of them and the episode monitor none of its shows (`waiting_titles`, `tasks.md`, `the_reconcile_run_fetches_a_given_up_title_and_not_a_waiting_one`, `while_it_comes_in_it_counts_for_every_title_it_holds`).
 Once it is added, its `Pending` record holds them all, so a fetch for any of them finds it and adds nothing.

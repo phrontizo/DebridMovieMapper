@@ -103,7 +103,7 @@ It stores `state` under `MOVE_KEY` and `settings` as the settings record (its te
 It keeps `users`, `sessions`, `watchlist`, `list_left`, `leaving`, `watch_state` and `titles`, which are the users' and no account's, and the other `ui_settings` rows.
 It keeps `episode_plans` too: a plan names the episodes of a listed show the monitor planned to fetch, which depends on the lists and TMDB, not on the account, and the monitor's next run writes it again.
 It keeps `corrections` too: what a person said a release's files are holds in any account (`a_move_keeps_the_corrections`).
-It keeps `turned_away`, `pick_requests` and the live marks of `slot_picks` as well: a release an admin turned away or picked is the same release in any account (`a_move_keeps_the_turned_away_releases_the_pick_requests_and_the_marks`).
+It keeps `turned_away`, `pick_requests` and `slot_picks` as well, but for the marks named below: a release an admin turned away or picked is the same release in any account (`a_move_keeps_the_turned_away_releases_the_pick_requests_and_the_marks`).
 A mark is not live while the move has emptied its slot, and is live again once the slot names its release in the new account.
 It keeps `numbering`: how a show's episodes are numbered does not depend on the account (`a_move_keeps_the_numberings`).
 It keeps `file_languages` and `kept_files`: a file holds the same languages in any account, and stays kept (`a_move_keeps_the_readings_and_the_kept_files`).
@@ -220,13 +220,17 @@ So a job that read a request, and then finds that a new pick replaced it, neithe
 A mark is live while the slot's `selection` row names its hash, in any case; `try_live_slot_picks` reads the marks with the selection in one read transaction and gives the live ones (`a_mark_is_live_while_its_slot_holds_its_hash`).
 A mark or a slot that does not decode is not live.
 `put_slot_picks(marks)` writes marks in one transaction, and a mark is live once its slot names its hash; only tests call it, since a pick's swap writes each slot with its mark through `swap_in_pick_slots`.
-A mark whose slot names another release, or whose slot is gone, sleeps: it holds nothing, and it is live again once the slot names its release (rule 20 as changed on 23 December 2026, ruling 141 of the points plan).
+A mark of a pick made above the highest resolution (`over_the_cap`) whose slot names another release, or whose slot is gone, sleeps: it holds nothing, and it is live again once the slot names its release (rule 20 as changed on 23 December 2026, rulings 141 and 158 of the points plan).
+Any other mark goes when its slot is given another release (`only_the_mark_of_a_pick_above_the_limit_sleeps`).
 Every write of a slot settles the slot's mark in its own transaction:
 
-- `put_selection`, `repoint_selection_if`, `create_selection_if_absent`, `put_selection_unless_picked` and `repoint_selections_unless_picked` leave the mark of another release asleep while that release has a record, and remove it when it has none (`settle_the_mark_of_a_written_slot`, `a_mark_sleeps_while_its_release_has_a_record`, `a_slot_written_with_another_hash_drops_the_mark_of_a_release_with_no_record`).
-- `forget_torrent` and `mark_removed_and_forget` remove every mark of the release they forget, and leave the marks of other releases on the slots that go with it asleep (`settle_the_mark_of_a_removed_slot`, `forgetting_a_release_drops_every_mark_that_names_it`).
+- `put_selection`, `repoint_selection_if`, `create_selection_if_absent`, `put_selection_unless_picked` and `repoint_selections_unless_picked` leave such a mark of another release asleep while that release has a record or a move to another debrid account waits for it, and remove any other (`settle_the_mark_of_a_written_slot`, `a_mark_sleeps_while_its_release_has_a_record`, `a_slot_written_with_another_hash_drops_the_mark_of_a_release_with_no_record`).
+- `forget_torrent` and `mark_removed_and_forget` remove every mark of the release they forget, and leave the marks of other releases that can sleep asleep on the slots that go with it (`settle_the_mark_of_a_removed_slot`, `forgetting_a_release_drops_every_mark_that_names_it`).
+  While a move waits for the release and its record was not `Verified`, its own marks stay, since the add was taken back and is made again.
 - `apply_correction` removes the mark of the release it corrects from each slot it clears, and from each slot whose film or episode it takes that release's files off, though the slot names another release by then (`is_taken_off`, `a_correction_of_the_picked_release_s_own_file_ends_a_sleeping_pick`).
-- `begin_account_move` removes each mark that is not live (`a_move_drops_the_marks_that_sleep`). In the new account the release could reach its empty slot first, and the woken pick would cost the copy that had the slot its place.
+- `begin_account_move` removes the mark of a release the library holds whose slot names another one (`a_move_drops_the_marks_whose_slot_names_another_release`). In the new account the release could reach its empty slot first, and the woken pick would cost the copy that had the slot its place.
+  The mark of a release that has not arrived from a move before this one stays while the new move waits for it too (`a_second_move_keeps_the_mark_of_a_release_the_first_still_waits_for`, `a_mark_waits_beside_a_copy_that_reaches_the_new_account_first`, rulings 153 and 159 of the points plan).
+- `put_move_state` stores how far a move has got and removes every mark of the releases it gave up (`the_pick_of_a_release_the_move_gives_up_ends`).
 
 `try_slot_picks` gives the live marks with the release each mark names whose slot is gone.
 Only the selection repoint asks for the second, to make that slot again (`selection.md`).

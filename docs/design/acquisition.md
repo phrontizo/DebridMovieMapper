@@ -103,8 +103,8 @@ A mark on a copy since turned away for its slot holds nothing, nor does one on a
 A copy of a pick still open, requested and not failed, is left alone: the repoint gives it no slot and keeps a slot it serves, and dedup neither removes it nor lets it make another copy redundant, until the pick job swaps it in.
 The upgrade engine defers a title with such a copy, as it defers a film with a `Pending` copy.
 The upgrade engine still upgrades a pick, judged against the picked copy's own quality, and never moves a slot to a release the admin passed over for it while the mark is live: the film path, the per-episode phases, pack correction and consolidation all leave such a release out.
-A release that is new, or that was ranked below the pick and is better now, replaces it, and the pick ends with the copy the swap deletes.
-Where the picked copy stays in the account, for another episode or because its delete failed, the mark sleeps and holds nothing until the slot comes back to that copy (rule 20 as changed on 23 December 2026).
+A release that is new, or that was ranked below the pick and is better now, replaces it, and the swap's write to the slot ends the pick.
+A pick made above `MAX_RESOLUTION` ends only with its copy: where that stays in the account, for another episode or because its delete failed, the mark sleeps and holds nothing until the slot comes back to the copy (rule 20 as changed on 23 December 2026).
 When the slot went with the release that had it, the repoint makes it again on the picked copy where the library plays that one (`docs/modules/selection.md`).
 It is not staged when a copy above the pick stays beside it and dedup would rank that copy at least as high once the pick ended, since the new copy would then be removed and the film would end on a copy nobody picked.
 Consolidation takes a pack over a season with a picked episode only when the pack beats each pick.

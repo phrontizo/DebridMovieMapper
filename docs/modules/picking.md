@@ -32,8 +32,10 @@ The upgrade engine replaces it with a release within the cap of no ruled-out kin
 Dedup and the repoint keep either in its slot as any pick (rule 21 of the numbering design, `dedup_keeps_a_stopgap_in_its_slot`, `the_repoint_keeps_a_stopgap_in_its_slot`).
 `slot_picks` keeps it under the slot's key.
 It is live while the slot's `selection` row names its hash.
-When DMM gives the slot another release and the picked copy stays in the account, the mark sleeps: it holds nothing, and it is live again once the slot comes back to the copy (rule 20 as changed on 23 December 2026).
-A pick ends when its release's record goes, when another release is picked for the slot, when a correction takes the release's own file off the film or episode, or, while it sleeps, when a move to another debrid account begins (`store.md`).
+A mark without `over_the_cap` goes when DMM gives the slot another release.
+One with it sleeps when that happens and the picked copy stays in the account: it holds nothing, and it is live again once the slot comes back to the copy (rule 20 as changed on 23 December 2026, ruling 158 of the points plan).
+Either goes when its release's record goes, when another release is picked for the slot, or when a correction takes the release's own file off the film or episode.
+What a move to another debrid account does to it is in `store.md`.
 
 ## Asking for a pick
 

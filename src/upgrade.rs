@@ -19709,6 +19709,120 @@ mod tests {
         }
     }
 
+    /// `hold` is picked within the limit for each of `slots`.
+    async fn picked_within(shelf: &Shelf, slots: &[String]) {
+        for slot in slots {
+            let mark = crate::selection::fixtures::mark("hold");
+            let marks = vec![(slot.clone(), mark)];
+            shelf.app.store.put_slot_picks(marks).await.unwrap();
+        }
+    }
+
+    /// Ruling 158: a pick within the limit is over once DMM upgraded its episode, also when the
+    /// upgrade leaves the account and the picked pack plays the episode again. A better copy somebody
+    /// adds by hand then stays and plays.
+    #[tokio::test]
+    async fn a_pick_within_the_limit_costs_no_copy_added_after_its_upgrade_is_gone() {
+        let copies = vec![
+            Shelf::episodes(&[E1, E2].map(|e| (e, q1080_web(), english()))),
+            single("hremux", E1, q1080_remux(), english()),
+        ];
+        let new = offer(episode_wanted(E1), "hnew", "1080p.BluRay", english());
+        let picked = [E1, E2].map(slot_of);
+        let shelf = Shelf::new(copies, vec![new]).await;
+        let store = &shelf.app.store;
+        // Its torrent is known to the mock account from the start and comes later.
+        let remux = store.get_torrent("hremux".into()).await.unwrap();
+        store.forget_torrent("hremux".into()).await.unwrap();
+        let hold = store.get_torrent("hold".into()).await.unwrap();
+        arrives(store, "hold", &hold).await;
+        picked_within(&shelf, &picked).await;
+        let mut days = DaysOfAPick::new(&shelf, "upgraded", &picked[1..]);
+        let on = [(&picked[0], "hnew"), (&picked[1], "hold")];
+        days.until(2, &on, &["hnew", "hold"]).await;
+
+        shelf.deleted.lock().unwrap().push("hnew".into());
+        store.forget_torrent("hnew".into()).await.unwrap();
+        shelf.scan().await;
+        assert_eq!(shelf.holds().await, ["hold"]);
+        store.put_torrent("hremux".into(), remux).await.unwrap();
+        for scan in 1..=3 {
+            shelf.scan().await;
+            assert_eq!(shelf.holds().await, ["hold", "hremux"], "scan {scan}");
+            assert_eq!(shelf.serves(slot_of(E1)).await, "hremux", "scan {scan}");
+        }
+    }
+
+    /// Ruling 158: the same pick, whose episode plays from a better file of a torrent that stays for
+    /// another one. An admin gives WEB more points for three days, in which the picked file plays,
+    /// and then the old number back: the better file plays again that day.
+    #[tokio::test]
+    async fn a_pick_within_the_limit_does_not_hold_what_other_points_gave_it_back() {
+        let (_, other, reads) = Shelf::episodes(&[E1, E3].map(|e| (e, q1080_bluray(), english())));
+        let copies = vec![
+            Shelf::episodes(&[E1, E2].map(|e| (e, q1080_web(), english()))),
+            ("hother", other, reads),
+        ];
+        let picked = [E1, E2].map(slot_of);
+        let shelf = Shelf::with_slots(copies, vec![]).await;
+        picked_within(&shelf, &picked).await;
+        let of_the_other = SelectionEntry {
+            hash: "hother".into(),
+            file_path: Shelf::old_path(E1),
+        };
+        let store = &shelf.app.store;
+        store
+            .put_selection(slot_of(E1), of_the_other)
+            .await
+            .unwrap();
+        for (web, days, plays) in [(30, 2, "hother"), (90, 3, "hold"), (30, 3, "hother")] {
+            rule_out(&shelf, |p| p.web.points = web).await;
+            for day in 1..=days {
+                shelf.day().await;
+                let case = format!("WEB at {web}, day {day}");
+                assert_eq!(shelf.serves(slot_of(E1)).await, plays, "{case}");
+                assert_eq!(shelf.holds().await, ["hold", "hother"], "{case}");
+            }
+        }
+    }
+
+    /// Ruling 159: in another debrid account a copy within the limit arrives before the picked pack
+    /// above it and takes its slots. The pick waits with the move, and is live again once the pack
+    /// is there and the scan gives the slots back.
+    #[tokio::test]
+    async fn a_pick_above_the_limit_waits_for_its_release_in_another_account() {
+        let copies = vec![
+            Shelf::episodes(&[E1, E2].map(|e| (e, q2160_bluray(), english()))),
+            single("hother", E1, q1080_web(), english()),
+        ];
+        let picked = [E1, E2].map(slot_of);
+        let shelf = picked_shelf(copies, vec![], &picked).await;
+        let store = &shelf.app.store;
+        let records = store.all_torrents().await;
+        let waiting = ["hold", "hother"].map(|hash| crate::account_move::MoveItem {
+            hash: hash.into(),
+            ..Default::default()
+        });
+        let state = crate::account_move::MoveState {
+            waiting: waiting.to_vec(),
+            ..Default::default()
+        };
+        store
+            .begin_account_move(state, &Default::default())
+            .await
+            .unwrap();
+        for hash in ["hother", "hold"] {
+            let (_, record) = records.iter().find(|(h, _)| h == hash).unwrap();
+            arrives(store, hash, record).await;
+            shelf.scan().await;
+        }
+        for slot in &picked {
+            assert_eq!(shelf.serves(slot.clone()).await, "hold", "{slot}");
+        }
+        let live = store.try_live_slot_picks().await.unwrap();
+        assert_eq!(live.len(), 2, "{live:?}");
+    }
+
     /// Ruling 132: a picked pack whose file of the picked episode would not take the slot back, at
     /// "Never" or with fewer points than 1080p, is replaced though it then stays for another
     /// episode, which a copy without subtitles plays and the file of the pack found cannot. An

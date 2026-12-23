@@ -1036,7 +1036,8 @@ fn count_refused(refused: &mut Vec<RefusedHere>, state: &mut MoveState) {
 ///
 /// It first reads the move's state, the records, the lists and the new account's listing; when one
 /// cannot be read, or the listing is a suspect empty one, it handles nothing and the next run tries
-/// again. The state is written back only when the run handled something; a write that fails leaves
+/// again. The state is written back only when the run handled something, and with it the picks of
+/// each release given up end (`Store::put_move_state`); a write that fails leaves
 /// the next run to find the same outcomes again in the store, except that a release the account
 /// refused is asked for once more and a failed add is not counted.
 pub async fn run_once(app: &AppState) -> usize {
@@ -1115,6 +1116,10 @@ pub async fn run_once(app: &AppState) -> usize {
     // Whether the run stopped before it walked the whole list, and whether another release still
     // needs an add: either leaves a refusal with nothing to compare it with uncounted.
     let (mut cut_short, mut another_needs_an_add) = (false, false);
+    // Those the run leaves neither waiting nor brought over are given up, with their picks.
+    let mut given_up: HashSet<String> = (state.waiting.iter())
+        .map(|item| item.hash.to_ascii_lowercase())
+        .collect();
     let mut items = std::mem::take(&mut state.waiting).into_iter();
     for mut item in items.by_ref() {
         if app.run_gate.switch_waiting() {
@@ -1129,6 +1134,7 @@ pub async fn run_once(app: &AppState) -> usize {
             Handled::BroughtOver => {
                 state.brought_over += 1;
                 handled += 1;
+                given_up.remove(&item.hash.to_ascii_lowercase());
             }
             Handled::GivenUp => {
                 state.given_up += 1;
@@ -1210,8 +1216,12 @@ pub async fn run_once(app: &AppState) -> usize {
     kept.extend(items);
     kept.extend(refused.into_iter().map(|r| r.item));
     state.waiting = kept;
+    for item in &state.waiting {
+        given_up.remove(&item.hash.to_ascii_lowercase());
+    }
     if handled > 0 {
-        if let Err(e) = save_state(&app.store, &state).await {
+        let given_up = given_up.into_iter().collect();
+        if let Err(e) = app.store.put_move_state(&state, given_up).await {
             warn!("move: the state of the account move could not be saved ({e})");
         }
         info!(
@@ -4759,6 +4769,29 @@ mod tests {
         let state = load_state(&store).await.unwrap().unwrap();
         assert_eq!((state.brought_over, state.given_up), (0, 2));
         assert!(store.all_staging_intents().await.is_empty());
+    }
+
+    /// Ruling 159 of the points plan: the pick of a release ends when the move gives the release up,
+    /// refused by the new account here, and not when it was brought over or still waits.
+    #[tokio::test]
+    async fn the_pick_of_a_release_the_move_gives_up_ends() {
+        let items = [("refused", 1), ("here", 2), ("busy", 3)];
+        let (store, app, _) = moving(&[], &[("refused", 404), ("busy", 503)], &items).await;
+        let here = owned(MediaKind::Movie, 2, None, &[]);
+        store.put_owned("here".into(), here).await.unwrap();
+        let above = |hash: &str| crate::picking::SlotPick {
+            over_the_cap: true,
+            ..crate::selection::fixtures::mark(hash)
+        };
+        let marks = items.map(|(hash, id)| (crate::store::movie_slot(id), above(hash)));
+        store.put_slot_picks(marks.to_vec()).await.unwrap();
+        run_once(&app).await;
+        let state = load_state(&store).await.unwrap().unwrap();
+        assert_eq!((state.brought_over, state.given_up), (1, 1));
+        assert_eq!(waiting(&store).await, ["busy"]);
+        let mut left: Vec<String> = store.stored_slot_picks().await.into_keys().collect();
+        left.sort();
+        assert_eq!(left, [2, 3].map(crate::store::movie_slot));
     }
 
     /// Only an answer that refuses the release, a 4xx other than 408 and 429, gives it up at once
