@@ -133,14 +133,13 @@ struct UpgradePass<'a> {
     swaps: std::sync::atomic::AtomicUsize,
     /// How many releases the pass has staged, adopted or not ([`ADDS_PER_PASS`]).
     adds: std::sync::atomic::AtomicUsize,
-    /// How many of those had failed before ([`RETRIES_PER_PASS`]).
-    retries: std::sync::atomic::AtomicUsize,
     /// The debrid service took one of those adds.
     took_an_add: std::sync::atomic::AtomicBool,
     /// The releases the pass staged for a title that have not passed there, but for those something
     /// else than the release stopped ([`UpgradePass::was_not_at_fault`]): what [`note_what_failed`]
-    /// notes.
-    not_passed: std::sync::Mutex<std::collections::HashSet<UnansweredKey>>,
+    /// notes. True for one that failed for itself in an earlier add of the pass: something else that
+    /// stops it later does not undo that.
+    not_passed: std::sync::Mutex<std::collections::HashMap<UnansweredKey, bool>>,
     /// Those among them whose add was answered with a 403.
     forbidden: std::sync::Mutex<std::collections::HashSet<UnansweredKey>>,
     /// The files of a ruled-out kind, by lowercased hash and path, whose last search found nothing
@@ -186,9 +185,8 @@ impl<'a> UpgradePass<'a> {
             decided_failed: std::sync::atomic::AtomicBool::new(false),
             swaps: std::sync::atomic::AtomicUsize::new(0),
             adds: std::sync::atomic::AtomicUsize::new(0),
-            retries: std::sync::atomic::AtomicUsize::new(0),
             took_an_add: std::sync::atomic::AtomicBool::new(false),
-            not_passed: std::sync::Mutex::new(std::collections::HashSet::new()),
+            not_passed: std::sync::Mutex::new(std::collections::HashMap::new()),
             forbidden: std::sync::Mutex::new(std::collections::HashSet::new()),
             nothing_replaces: std::sync::Mutex::new(std::collections::HashSet::new()),
             unanswered: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -211,10 +209,9 @@ impl<'a> UpgradePass<'a> {
     /// Count the release `hash`, about to be staged for the title `kind` `tmdb_id`. Nothing is
     /// counted once the pass has staged as many as it may ([`ADDS_PER_PASS`]): the title then waits
     /// for the next pass, as at [`SWAPS_PER_PASS`]. Nor is anything for a release that failed before
-    /// once the pass has tried as many of those as it may ([`RETRIES_PER_PASS`]). That one is passed
-    /// over for the visit, which then notes no search as one that found nothing
-    /// ([`UpgradePass::faulted`]), and the title's next release is tried. Asked right after
-    /// [`may_stage`].
+    /// and has no place among the [`RETRIES_PER_PASS`] ([`Turns`]). That one is passed over for the
+    /// visit, which then notes no search as one that found nothing ([`UpgradePass::faulted`]), and
+    /// the title's next release is tried. Asked right after [`may_stage`].
     fn may_add(&self, kind: MediaKind, tmdb_id: u64, hash: &str) -> MayAdd {
         use std::sync::atomic::Ordering::Relaxed;
         // A pass visits one title at a time, so nothing counts between the load and the add.
@@ -222,16 +219,13 @@ impl<'a> UpgradePass<'a> {
             return MayAdd::NoMore;
         }
         let key = unanswered_key(kind, tmdb_id, hash);
-        if has_failed(self, &key) {
-            if self.retries.load(Relaxed) >= RETRIES_PER_PASS {
-                debug!(
-                    "upgrade: tmdb {tmdb_id} {} failed before, and the pass has tried {RETRIES_PER_PASS} such releases; passing it over",
-                    short_hash(hash)
-                );
-                self.note_fault(hash);
-                return MayAdd::NotThisOne;
-            }
-            self.retries.fetch_add(1, Relaxed);
+        if has_failed(self, &key) && !with_memo(&TURNS, self, |turns| turns.takes(&key)) {
+            debug!(
+                "upgrade: tmdb {tmdb_id} {} failed before, and the {RETRIES_PER_PASS} places for such releases are taken; it waits for its turn",
+                short_hash(hash)
+            );
+            self.note_fault(hash);
+            return MayAdd::NotThisOne;
         }
         self.adds.fetch_add(1, Relaxed);
         MayAdd::Yes
@@ -250,13 +244,14 @@ impl<'a> UpgradePass<'a> {
     /// Note that the release `hash`, which passed, was dropped before its swap after all, since that
     /// would not have lasted ([`SwapSkip::Undone`]).
     fn was_undone(&self, kind: MediaKind, tmdb_id: u64, hash: &str) {
-        lock(&self.not_passed).insert(unanswered_key(kind, tmdb_id, hash));
+        lock(&self.not_passed).insert(unanswered_key(kind, tmdb_id, hash), true);
     }
 
-    /// Note that something other than the release `hash` kept it from passing, such as TMDB or the
-    /// store, or that nothing was added at all.
+    /// Note that something other than the release `hash` kept it from passing this time: TMDB, the
+    /// store, the account or the line, or that nothing was added at all.
     fn was_not_at_fault(&self, kind: MediaKind, tmdb_id: u64, hash: &str) {
-        lock(&self.not_passed).remove(&unanswered_key(kind, tmdb_id, hash));
+        let key = unanswered_key(kind, tmdb_id, hash);
+        lock(&self.not_passed).retain(|noted, failed_before| *noted != key || *failed_before);
     }
 
     /// Count a release adopted, as its slots are written. One staged and dropped is not counted.
@@ -365,7 +360,7 @@ impl<'a> UpgradePass<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MayAdd {
     Yes,
-    /// It failed before, and the pass has tried enough such releases: try the next one.
+    /// It failed before, and has no place among those the pass tries again: try the next one.
     NotThisOne,
     /// The pass has staged as many releases as it may: stop.
     NoMore,
@@ -842,6 +837,18 @@ where
         queue.push((last, attention, (attention, title)));
     }
     let queued = queue.len();
+    // A release that waits for its turn holds no place once its title is not among these.
+    let titles: std::collections::HashSet<(bool, u64)> = (queue.iter())
+        .map(|(.., (_, title))| (title.media_type == MediaType::Movie, title.tmdb_id))
+        .collect();
+    with_memo(&TURNS, app, |turns| {
+        turns.start(RETRIES_PER_PASS, |key| {
+            titles.contains(&(key.0, key.1)) && has_failed(app, key)
+        });
+    });
+    // The titles visited to the end, whose releases waiting for their turn were asked for or never
+    // will be.
+    let mut looked_at = std::collections::HashSet::new();
     let waiting = |wanted: Attention| queue.iter().filter(|(_, a, _)| *a == wanted).count();
     let wrong_sound = waiting(Attention::WrongSound);
     let ruled_out = waiting(Attention::RuledOut);
@@ -914,6 +921,9 @@ where
                 }
             },
         };
+        if matches!(outcome, Ok(()) | Err(UpgradeSkip::NoChange(_))) {
+            looked_at.insert((media_type == MediaType::Movie, tmdb_id));
+        }
         match outcome {
             // Evaluated to completion (success or a genuine no-upgrade): advance the cursor.
             Ok(()) => {
@@ -966,6 +976,9 @@ where
             }
         }
     }
+    with_memo(&TURNS, app, |turns| {
+        turns.end(|key| looked_at.contains(&(key.0, key.1)));
+    });
     note_what_failed(app);
     log_never(app);
 }
@@ -2134,7 +2147,8 @@ async fn audio_unchecked_in_group(
 /// ([`crate::acquire::AcquisitionEngine::audio_unchecked`]: no language known for the title under
 /// `AUDIO_LANGUAGE=original`) counts as `Accept`. Nothing checked its audio, so the upgrade must not
 /// adopt it as a checked copy and prune the one it replaces; like any `Accept` it is discarded
-/// without blacklisting.
+/// without blacklisting. A read that failed for the account or the line leaves the release out of
+/// those that failed ([`UpgradePass::was_not_at_fault`]).
 async fn staging_probe(
     app: &UpgradePass<'_>,
     info: &crate::rd_client::TorrentInfo,
@@ -2153,6 +2167,12 @@ async fn staging_probe(
                 .audio_unchecked(&app.config.acquisition.prefs, req) =>
         {
             crate::acquire::VerifyResult::Accept
+        }
+        verdict @ crate::acquire::VerifyResult::Defer {
+            of_the_release: false,
+        } => {
+            app.was_not_at_fault(req.kind, req.tmdb_id, hash);
+            verdict
         }
         verdict => verdict,
     }
@@ -2415,7 +2435,7 @@ fn probe_verdict(verdict: crate::acquire::VerifyResult) -> Result<(), FileFail> 
         crate::acquire::VerifyResult::Pass => Ok(()),
         crate::acquire::VerifyResult::Accept => Err(FileFail::Unverifiable),
         crate::acquire::VerifyResult::Reject(reason) => Err(FileFail::ProbeRejected(reason)),
-        crate::acquire::VerifyResult::Defer => Err(FileFail::ProbeDeferred),
+        crate::acquire::VerifyResult::Defer { .. } => Err(FileFail::ProbeDeferred),
     }
 }
 
@@ -4143,7 +4163,13 @@ impl From<UpgradeSkip> for PickStaging {
     fn from(skip: UpgradeSkip) -> Self {
         match skip {
             UpgradeSkip::NoChange(reason)
-                if [NOT_CACHED, NOT_KNOWN_CACHED, LISTS_NO_VIDEO].contains(&reason.as_str()) =>
+                if [
+                    NOT_CACHED,
+                    NOT_KNOWN_CACHED,
+                    NOT_KNOWN_FOR_THE_LINE,
+                    LISTS_NO_VIDEO,
+                ]
+                .contains(&reason.as_str()) =>
             {
                 PickStaging::NotReady
             }
@@ -5342,27 +5368,33 @@ async fn try_upgrade_movie(
 /// `downloaded` a moment after the selection registers. So an upgrade stage must select FIRST, then
 /// poll for the cached verdict — gating on `status == "downloaded"` before selection would reject
 /// every candidate on RD (this is exactly how the `observe` path is ordered). Returns the latest
-/// `TorrentInfo` seen so the caller can inspect `status`/`files` against the post-selection state.
+/// `TorrentInfo` seen so the caller can inspect `status`/`files` against the post-selection state,
+/// and whether a lookup that failed can say anything of the release
+/// ([`crate::provider::speaks_of_the_release`]).
 async fn await_downloaded(
     provider: &dyn crate::provider::DebridProvider,
     id: &str,
-) -> Option<crate::rd_client::TorrentInfo> {
+) -> (Option<crate::rd_client::TorrentInfo>, bool) {
     const ATTEMPTS: u32 = 10;
     const SETTLE: Duration = Duration::from_secs(1);
     let mut last = None;
+    let mut spoke_of_the_release = false;
     for i in 0..ATTEMPTS {
         if i > 0 {
             tokio::time::sleep(SETTLE).await;
         }
-        if let Ok(info) = provider.get_torrent_info(id).await {
-            let done = info.status == "downloaded";
-            last = Some(info);
-            if done {
-                break;
+        match provider.get_torrent_info(id).await {
+            Ok(info) => {
+                let done = info.status == "downloaded";
+                last = Some(info);
+                if done {
+                    break;
+                }
             }
+            Err(e) => spoke_of_the_release |= crate::provider::speaks_of_the_release(e.status()),
         }
     }
-    last
+    (last, spoke_of_the_release)
 }
 
 /// The waits before each retry of a 404 on the lookup of a torrent staging has just added.
@@ -6212,6 +6244,78 @@ static FAILED: std::sync::Mutex<Memo<std::collections::HashMap<UnansweredKey, u6
 /// For how many seconds after it last failed a release counts as one that failed ([`FAILED`]).
 const FAILS_FOR: u64 = 30 * 86_400;
 
+/// How the releases that failed before share the places a pass has for them ([`RETRIES_PER_PASS`]):
+/// one that finds no place joins a queue, and those that have waited longest have the places of the
+/// next pass (ruling 134 of the points plan). Without it the places went to whichever were visited
+/// first, which are nearly the same on every pass, and a good release behind them waited until its
+/// entry in [`FAILED`] lapsed.
+#[derive(Debug)]
+struct Turns<K> {
+    /// Those that wait, the one that has waited longest first.
+    queue: std::collections::VecDeque<K>,
+    /// Those of the queue that have a place in this pass and have not asked for it yet.
+    reserved: std::collections::HashSet<K>,
+    /// How many places of this pass are left for the others.
+    free: usize,
+}
+
+impl<K> Default for Turns<K> {
+    fn default() -> Self {
+        Turns {
+            queue: Default::default(),
+            reserved: Default::default(),
+            free: 0,
+        }
+    }
+}
+
+impl<K: Clone + Eq + std::hash::Hash> Turns<K> {
+    /// Start a pass with so many `places`. Whoever does not `count` any more leaves the queue, and
+    /// the first of the rest have a place each.
+    fn start(&mut self, places: usize, counts: impl Fn(&K) -> bool) {
+        self.queue.retain(counts);
+        self.reserved = self.queue.iter().take(places).cloned().collect();
+        self.free = places - self.reserved.len();
+    }
+
+    /// Whether `key`, which is about to be tried, has a place: its own, and it leaves the queue, or
+    /// one of those left for the others. With neither it is not tried, and joins the queue at the
+    /// back unless it waits there already.
+    fn takes(&mut self, key: &K) -> bool {
+        if self.reserved.remove(key) {
+            self.leave(key);
+            return true;
+        }
+        if self.free > 0 {
+            self.free -= 1;
+            return true;
+        }
+        if !self.queue.contains(key) {
+            self.queue.push_back(key.clone());
+        }
+        false
+    }
+
+    /// End the pass. One that had a place and did not ask for it leaves the queue when the pass
+    /// `looked_at` its title, since no search offers it any more, or it is passed over for another
+    /// reason. One whose title the pass did not get to keeps its turn.
+    fn end(&mut self, looked_at: impl Fn(&K) -> bool) {
+        for key in std::mem::take(&mut self.reserved) {
+            if looked_at(&key) {
+                self.leave(&key);
+            }
+        }
+    }
+
+    fn leave(&mut self, key: &K) {
+        self.queue.retain(|waits| waits != key);
+    }
+}
+
+/// The [`Turns`] of the releases in [`FAILED`], which last from pass to pass. Scoped as
+/// [`NOT_SEASON_PACKS`] is.
+static TURNS: std::sync::Mutex<Memo<Turns<UnansweredKey>>> = std::sync::Mutex::new(Vec::new());
+
 /// What a release in [`OF_NO_USE`] is of no use for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum NoUse {
@@ -6420,7 +6524,10 @@ async fn stage_for_the_pass(
     hash: &str,
     selection: FileSelection<'_>,
 ) -> Result<StagedTorrent, UpgradeSkip> {
-    lock(&app.not_passed).insert(unanswered_key(kind, tmdb_id, hash));
+    lock(&app.not_passed)
+        .entry(unanswered_key(kind, tmdb_id, hash))
+        .and_modify(|failed_before| *failed_before = true)
+        .or_insert(false);
     let mut staged = stage_and_await_cached(app, hash, selection).await;
     if let Ok(StagedTorrent {
         torrent_id, fresh, ..
@@ -6451,9 +6558,15 @@ async fn stage_for_the_pass(
                 took_the_add = false;
                 note_of_no_use(app, kind, tmdb_id, hash, NoUse::Title);
             }
-            NOT_KNOWN_CACHED | NO_FILES_YET => {
+            NOT_KNOWN_CACHED | NOT_KNOWN_FOR_THE_LINE | NO_FILES_YET => {
                 app.note_fault(hash);
                 note_unanswered(app, kind, tmdb_id, hash);
+                if why == NOT_KNOWN_FOR_THE_LINE {
+                    app.was_not_at_fault(kind, tmdb_id, hash);
+                }
+            }
+            why if why.starts_with(LOOKUP_SAYS_NOTHING) => {
+                app.was_not_at_fault(kind, tmdb_id, hash);
             }
             LOOKUP_FAILED_THERE => note_unanswered(app, kind, tmdb_id, hash),
             ADD_FAILED_THERE => {
@@ -6545,7 +6658,7 @@ fn note_what_failed(app: &UpgradePass<'_>) {
     let failed = std::mem::take(&mut *lock(&app.not_passed));
     with_memo(&FAILED, app, |m| {
         m.retain(|_, at| still_fails(*at));
-        m.extend(failed.into_iter().map(|key| (key, now_secs())));
+        m.extend(failed.into_keys().map(|key| (key, now_secs())));
     });
 }
 
@@ -6583,6 +6696,12 @@ const NOT_CACHED: &str = "candidate not cached";
 /// not ready, but it says nothing of the release ([`UpgradePass::faulted`]).
 const NOT_KNOWN_CACHED: &str = "candidate not known to be cached";
 
+/// The same when the selection or every lookup after it failed for the account or the line alone
+/// ([`crate::provider::speaks_of_the_release`]), so the release does not count as one that failed
+/// ([`FAILED`]).
+const NOT_KNOWN_FOR_THE_LINE: &str =
+    "candidate not known to be cached: the debrid service gave no answer about it";
+
 /// Why a candidate that lists no files at all is turned down. The debrid service can answer so for
 /// a moment after an add, so it says nothing of the release either ([`UpgradePass::faulted`]).
 const NO_FILES_YET: &str = "candidate lists no files yet";
@@ -6605,6 +6724,10 @@ const ADD_FORBIDDEN: &str = "the debrid service refused the add with a 403";
 /// service answered with trouble of its own, or with a 404 through every retry. It is counted as
 /// [`ADD_FAILED_THERE`] is (finding G4 of the final review).
 const LOOKUP_FAILED_THERE: &str = "the lookup after the add failed at the debrid service";
+
+/// How the reason begins for which [`stage_and_await_cached`] defers a candidate whose first lookup
+/// after the add failed in any other way: a 401, a 402, a 403, a 429 or no answer.
+const LOOKUP_SAYS_NOTHING: &str = "info failed";
 
 /// Whether the debrid service answered with trouble of its own, a 408 among it (ruling 62 of the
 /// points plan).
@@ -6709,7 +6832,7 @@ async fn stage_and_await_cached(
                 );
                 return Err(UpgradeSkip::Deferred(LOOKUP_FAILED_THERE.into()));
             }
-            return Err(UpgradeSkip::Deferred(format!("info failed: {e}")));
+            return Err(UpgradeSkip::Deferred(format!("{LOOKUP_SAYS_NOTHING}: {e}")));
         }
     };
     let videos = info
@@ -6761,6 +6884,7 @@ async fn stage_and_await_cached(
     // A select_files error is caught by the `downloaded` gate below, but it is logged so a real
     // provider failure isn't invisible.
     let mut selected = true;
+    let mut only_the_line_failed = false;
     if !ids.is_empty() {
         if let Err(e) = app
             .provider
@@ -6774,6 +6898,7 @@ async fn stage_and_await_cached(
             .await
         {
             selected = false;
+            only_the_line_failed = !crate::provider::speaks_of_the_release(e.status());
             warn!(
                 "upgrade: select_files for staged candidate {} failed: {}",
                 short_hash(hash),
@@ -6781,7 +6906,10 @@ async fn stage_and_await_cached(
             );
         }
     }
-    let polled = await_downloaded(app.provider.as_ref(), &added.id).await;
+    let (polled, spoke_of_the_release) = await_downloaded(app.provider.as_ref(), &added.id).await;
+    if polled.is_none() && selected {
+        only_the_line_failed = !spoke_of_the_release;
+    }
     let looked_up = |info: &crate::rd_client::TorrentInfo| {
         !matches!(
             info.status.as_str(),
@@ -6790,6 +6918,7 @@ async fn stage_and_await_cached(
     };
     let turned_down = match &polled {
         Some(info) if selected && looked_up(info) => NOT_CACHED,
+        _ if only_the_line_failed => NOT_KNOWN_FOR_THE_LINE,
         _ => NOT_KNOWN_CACHED,
     };
     let fresh = polled.unwrap_or(info);
@@ -16034,6 +16163,8 @@ mod tests {
         probed: std::sync::Mutex<Vec<String>>,
         /// Addresses that give no answer for now, whatever `sounds` holds for them.
         silent: std::sync::Mutex<std::collections::HashSet<String>>,
+        /// Addresses whose read fails so.
+        fails: std::sync::Mutex<std::collections::HashMap<String, ProbeError>>,
         /// Addresses whose tracks cannot be parsed.
         corrupt: std::sync::Mutex<std::collections::HashSet<String>>,
         /// The codec of the files whose tracks state one.
@@ -16095,6 +16226,9 @@ mod tests {
             self.probed.lock().unwrap().push(url.to_string());
             if self.silent.lock().unwrap().contains(url) {
                 return Err(ProbeError::Transient);
+            }
+            if let Some(&error) = self.fails.lock().unwrap().get(url) {
+                return Err(error);
             }
             if self.corrupt.lock().unwrap().contains(url) {
                 return Err(ProbeError::Corrupt);
@@ -16564,6 +16698,12 @@ mod tests {
         NeverSent,
         /// The add is taken, and every lookup of the torrent is answered with this HTTP status.
         LookupFails(u16),
+        /// The selection of its files is answered with this HTTP status, so it waits for that.
+        SelectionAnswers(u16),
+        /// Every lookup after the first is answered with this HTTP status, or finds no connection.
+        LaterLookupsFail(Option<u16>),
+        /// The address of its file is asked for and answered with this HTTP status.
+        DoesNotResolve(u16),
     }
 
     /// `offer`, which `fault` befalls when it is staged.
@@ -16830,6 +16970,9 @@ mod tests {
             let mut fail_select_ids = std::collections::HashSet::new();
             let mut never_sent = std::collections::HashSet::new();
             let mut lookups_fail = std::collections::HashMap::new();
+            let mut select_status = std::collections::HashMap::new();
+            let mut later_info_status = std::collections::HashMap::new();
+            let mut resolve_status = std::collections::HashMap::new();
             for (hash, fault) in faults {
                 let info = infos.get_mut(&hash).unwrap();
                 match fault {
@@ -16851,6 +16994,17 @@ mod tests {
                     Fault::LookupFails(status) => {
                         lookups_fail.insert(hash, status);
                     }
+                    Fault::SelectionAnswers(status) => {
+                        info.status = "waiting_files_selection".into();
+                        select_status.insert(hash, status);
+                    }
+                    Fault::LaterLookupsFail(status) => {
+                        info.status = "waiting_files_selection".into();
+                        later_info_status.insert(hash, status);
+                    }
+                    Fault::DoesNotResolve(status) => {
+                        resolve_status.insert(hash, status);
+                    }
                 }
             }
             let added = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -16871,6 +17025,9 @@ mod tests {
                 fail_add_magnet_hashes: never_sent,
                 fail_select_ids,
                 info_status: lookups_fail,
+                select_status,
+                later_info_status,
+                resolve_status,
                 ..Default::default()
             };
             let offers = Arc::new(Offers {
@@ -19916,16 +20073,14 @@ mod tests {
         AtTheAdd(u16),
     }
 
-    /// Films 2 to `many` + 1, or as many episodes of the show, each at 720p with one release on
-    /// offer, `hbad` and its number, that fails so.
+    /// Films 2 to `many` + 1, or as many episodes of the show in torrents of 60 files, each at 720p
+    /// with one release on offer, `hbad` and its number, that fails so.
     fn many_bad_releases(many: u32, of_a_show: bool, how: Failing) -> (Vec<HeldCopy>, Vec<Offer>) {
         let mut copies = Vec::new();
         let mut offers = Vec::new();
         for n in 2..=many + 1 {
             let held = format!("h{n:03}");
             let wanted = if of_a_show {
-                let copy = single(&held, (1, n), q720_web(), english());
-                copies.push((held.clone(), copy.1, copy.2));
                 episode_wanted((1, n))
             } else {
                 copies.push(film_copy_at(&held, n.into(), q720_web(), english()));
@@ -19940,6 +20095,15 @@ mod tests {
                 Failing::NotReady => not_ready(bad),
                 Failing::AtTheAdd(status) => faulty(bad, Fault::Refused(status)),
             });
+        }
+        if of_a_show {
+            let episodes: Vec<_> = (2..=many + 1)
+                .map(|n| ((1, n), q720_web(), english()))
+                .collect();
+            for (at, held) in episodes.chunks(60).enumerate() {
+                let (_, record, reads) = Shelf::episodes(held);
+                copies.push((format!("hset{at}"), record, reads));
+            }
         }
         (copies, offers)
     }
@@ -20078,6 +20242,254 @@ mod tests {
             }
             let failed = with_memo(&FAILED, &shelf.app, |m| m.len());
             assert_eq!(failed, 0, "{status}");
+        }
+    }
+
+    /// Ruling 134 of the points plan: a release that failed once gets its turn among many that always
+    /// fail. 160 films have a release that never answers, and behind them stands one whose release
+    /// gave no answer once and is good from then on. With one pass a day it is served by the 13th.
+    /// Films without their subtitles are visited before it, in whatever order they were checked.
+    async fn a_release_that_failed_once_gets_its_turn(without_subtitles: bool) {
+        const GOOD: u64 = 500;
+        let (mut copies, mut offers) = many_bad_releases(160, false, Failing::AtTheCheck);
+        if without_subtitles {
+            for (_, _, reads) in &mut copies {
+                *reads = vec![reading(&["eng"], &[])];
+            }
+        }
+        copies.push(film_copy_at("hfilm", GOOD, q720_web(), english()));
+        offers.push(offer((GOOD, None), "hgood", "1080p.WEB-DL", english()));
+        let shelf = Shelf::with_slots(by_name(&copies), offers).await;
+        checked_in_order(&shelf, GOOD..=GOOD).await;
+        let url = "https://cdn/hgood".to_string();
+        shelf.prober.silent.lock().unwrap().insert(url);
+        let mut passes = 0;
+        while shelf.serves(movie_slot(GOOD)).await != "hgood" {
+            assert!(passes < 13, "{:?}", shelf.added().len());
+            let before = shelf.added();
+            shelf.pass().await;
+            passes += 1;
+            let added = shelf.added();
+            let again = added[before.len()..].iter().filter(|h| before.contains(h));
+            assert!(again.count() <= RETRIES_PER_PASS, "pass {passes}");
+            if added.contains(&"hgood".to_string()) {
+                shelf.prober.silent.lock().unwrap().clear();
+            }
+            days_pass_in_memory(&shelf.app, 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_release_that_failed_once_gets_its_turn_behind_many_that_never_answer() {
+        a_release_that_failed_once_gets_its_turn(false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_release_that_failed_once_gets_its_turn_behind_films_without_subtitles() {
+        a_release_that_failed_once_gets_its_turn(true).await;
+    }
+
+    /// Ruling 135 of the points plan: a 429, a 401, a 402 and a lost connection speak of the account
+    /// or the line, so wherever they come after an add, the release does not count as one that
+    /// failed. It is counted as one that gave no answer as before. Any other failure there counts.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_about_the_account_or_the_line_makes_no_release_one_that_failed() {
+        #[derive(Debug, Clone, Copy)]
+        enum At {
+            Service(Fault),
+            TheCdn(ProbeError),
+        }
+        let mut cases = vec![
+            (At::Service(Fault::SelectionFails), false),
+            (At::Service(Fault::LaterLookupsFail(None)), false),
+            (At::TheCdn(ProbeError::Busy), false),
+            (At::TheCdn(ProbeError::NotReached), false),
+            (At::TheCdn(ProbeError::Transient), true),
+            (At::TheCdn(ProbeError::Refused), true),
+        ];
+        for (status, counts) in [(429, false), (401, false), (402, false), (502, true)] {
+            cases.extend([
+                (At::Service(Fault::SelectionAnswers(status)), counts),
+                (At::Service(Fault::LaterLookupsFail(Some(status))), counts),
+                (At::Service(Fault::DoesNotResolve(status)), counts),
+            ]);
+        }
+        for (at, counts) in cases {
+            for whole in [false, true] {
+                let case = format!("{at:?}, a pack: {whole}");
+                let bad = if whole {
+                    pack_offer("hbad", "1080p.BluRay", &in_english_pack(&[E1, E2]))
+                } else {
+                    offer(FILM_WANTED, "hbad", "1080p.BluRay", english())
+                };
+                let bad = match at {
+                    At::Service(fault) => faulty(bad, fault),
+                    At::TheCdn(_) => bad,
+                };
+                let shelf = if whole {
+                    let held = [E1, E2].map(|ep| (ep, q720_web(), english()));
+                    Shelf::with_slots(vec![Shelf::episodes(&held)], vec![bad]).await
+                } else {
+                    Shelf::film(q720_web(), english(), vec![bad]).await
+                };
+                if let At::TheCdn(error) = at {
+                    let url = if whole {
+                        pack_file_url("hbad", 0)
+                    } else {
+                        "https://cdn/hbad".into()
+                    };
+                    shelf.prober.fails.lock().unwrap().insert(url, error);
+                }
+                shelf.pass().await;
+                assert_eq!(shelf.added(), ["hbad"], "{case}");
+                let failed = with_memo(&FAILED, &shelf.app, |m| m.len());
+                assert_eq!(failed, usize::from(counts), "{case}");
+                let unanswered = with_memo(&UNANSWERED, &shelf.app, |m| m.len());
+                assert_eq!(unanswered, 1, "{case}");
+            }
+        }
+    }
+
+    /// A release that failed for one episode counts so, though a 429 kept it from being judged for
+    /// the next one in the same pass.
+    #[tokio::test(start_paused = true)]
+    async fn a_release_that_failed_stays_so_when_the_line_fails_for_it_later_in_the_pass() {
+        let copies = vec![
+            single("h1", E1, q720_web(), english()),
+            single("h2", E2, q720_web(), english()),
+        ];
+        let of_the_second = || offer(episode_wanted(E2), "hnew", "1080p.WEB-DL", english());
+        let misfiled = Offer {
+            wanted: episode_wanted(E1),
+            ..of_the_second()
+        };
+        let shelf = Shelf::with_slots(copies, vec![misfiled, of_the_second()]).await;
+        let url = "https://cdn/hnew".to_string();
+        let busy = ProbeError::Busy;
+        shelf.prober.fails.lock().unwrap().insert(url, busy);
+        shelf.pass().await;
+        assert_eq!(shelf.added(), ["hnew", "hnew"]);
+        assert_eq!(with_memo(&FAILED, &shelf.app, |m| m.len()), 1);
+    }
+
+    /// Ruling 98: an add counts as taken once the debrid service answered it with an id, whatever it
+    /// says to the lookup after it.
+    #[tokio::test(start_paused = true)]
+    async fn an_add_whose_lookup_fails_counts_as_one_the_debrid_service_took() {
+        for status in [401, 402, 403, 429] {
+            let refused = offer(FILM_WANTED, "hbad", "1080p.BluRay", english());
+            let taken = offer((1, None), "htaken", "1080p.BluRay", english());
+            let offers = vec![
+                faulty(refused, Fault::Refused(403)),
+                faulty(taken, Fault::LookupFails(status)),
+            ];
+            let copies = [
+                film_copy_at("hold", SET_FILM, q720_web(), english()),
+                film_copy_at("hother", 1, q720_web(), english()),
+            ];
+            let shelf = Shelf::with_slots(by_name(&copies), offers).await;
+            for _ in 1..=5 {
+                shelf.pass().await;
+            }
+            let tries = |hash: &str| shelf.added().iter().filter(|h| *h == hash).count();
+            assert_eq!((tries("hbad"), tries("htaken")), (3, 5), "{status}");
+            let failed = with_memo(&FAILED, &shelf.app, |m| m.len());
+            assert_eq!(failed, 1, "{status}: the refused one");
+        }
+    }
+
+    /// Ruling 134: who has a place, who joins the queue and who leaves it.
+    mod turns {
+        use super::super::Turns;
+
+        fn all(_: &u32) -> bool {
+            true
+        }
+
+        /// Ask for each of `keys` in turn, and give those that got a place.
+        fn ask(turns: &mut Turns<u32>, keys: impl IntoIterator<Item = u32>) -> Vec<u32> {
+            keys.into_iter().filter(|key| turns.takes(key)).collect()
+        }
+
+        #[test]
+        fn the_first_who_ask_take_the_places_while_nobody_waits() {
+            let mut turns = Turns::default();
+            turns.start(3, all);
+            assert_eq!(ask(&mut turns, 1..=5), [1, 2, 3]);
+        }
+
+        #[test]
+        fn those_who_wait_longest_have_the_places_of_the_next_pass() {
+            let mut turns = Turns::default();
+            turns.start(3, all);
+            ask(&mut turns, 1..=8);
+            for expected in [[4, 5, 6], [7, 8, 1], [2, 3, 4]] {
+                turns.end(all);
+                turns.start(3, all);
+                let got = ask(&mut turns, 1..=8);
+                let mut expected = expected.to_vec();
+                expected.sort();
+                assert_eq!(got, expected);
+            }
+        }
+
+        #[test]
+        fn what_is_left_of_the_places_goes_to_whoever_asks() {
+            let mut turns = Turns::default();
+            turns.start(3, all);
+            ask(&mut turns, 1..=4);
+            turns.end(all);
+            turns.start(3, all);
+            assert_eq!(ask(&mut turns, [1, 2, 3, 4]), [1, 2, 4]);
+        }
+
+        #[test]
+        fn a_place_nobody_asked_for_is_given_up() {
+            let mut turns = Turns::default();
+            turns.start(2, all);
+            ask(&mut turns, 1..=6);
+            turns.end(all);
+            // 3 and 4 have the places, and no search offers them any more.
+            turns.start(2, all);
+            assert!(ask(&mut turns, [1, 2]).is_empty());
+            turns.end(all);
+            turns.start(2, all);
+            assert_eq!(ask(&mut turns, 1..=6), [5, 6]);
+        }
+
+        #[test]
+        fn one_whose_title_was_not_looked_at_keeps_its_place() {
+            let mut turns = Turns::default();
+            turns.start(2, all);
+            ask(&mut turns, 1..=4);
+            turns.end(all);
+            turns.start(2, all);
+            turns.end(|key| *key != 3);
+            turns.start(2, all);
+            assert_eq!(ask(&mut turns, 1..=4), [1, 3]);
+        }
+
+        #[test]
+        fn one_that_no_longer_counts_as_failed_leaves_the_queue() {
+            let mut turns = Turns::default();
+            turns.start(1, all);
+            ask(&mut turns, 1..=4);
+            turns.end(all);
+            turns.start(1, |key| *key != 2);
+            assert_eq!(ask(&mut turns, [1, 3, 4]), [3]);
+        }
+
+        #[test]
+        fn one_that_asks_twice_in_a_pass_has_one_place_in_the_queue() {
+            let mut turns = Turns::default();
+            turns.start(1, all);
+            ask(&mut turns, [1, 2, 2, 1, 3]);
+            turns.end(all);
+            for expected in [2, 1, 3] {
+                turns.start(1, all);
+                assert_eq!(ask(&mut turns, [1, 2, 3]), [expected]);
+                turns.end(all);
+            }
         }
     }
 

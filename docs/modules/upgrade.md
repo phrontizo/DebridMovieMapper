@@ -452,10 +452,25 @@ Without that limit, 240 titles whose releases always fail would use up the adds 
 A release fails when it is staged and does not pass: the debrid service refuses it or does not hold it, its check rejects it or gives no answer, its file is worth less than its name, or it is dropped before its swap because dedup would delete it or a picked pack would stay.
 One dropped before its swap met no fault at all, but it too uses up an add each time it is tried, which is what the limit is about.
 One that TMDB, the store or a player's read stopped has not failed.
-It counts so for 30 days after it last failed, or until it passes (`a_release_that_failed_counts_so_for_thirty_days_or_until_it_passes`), in memory and beside the week for which it may be passed over altogether.
+Nor has one for which the debrid service or its CDN answered a 401, a 402 or a 429, or could not be reached, at a lookup after the add, at the selection of its files or at its check, since that is about the account or the line (ruling 135 of the points plan, `UpgradePass::was_not_at_fault`, `an_answer_about_the_account_or_the_line_makes_no_release_one_that_failed`).
+It is still counted as one that gave no answer where it was before (`UNANSWERED`, above).
+A resolve that lost its connection or was answered with a 402 does count as failed, because the clients give it as `AppError::Unavailable`, as they do a 404 or a 5xx.
+A release that failed for itself in an earlier add of the pass stays noted, whatever stops it later in the pass (`a_release_that_failed_stays_so_when_the_line_fails_for_it_later_in_the_pass`).
+A release that failed counts so for 30 days after it last failed, or until it passes (`a_release_that_failed_counts_so_for_thirty_days_or_until_it_passes`), in memory and beside the week for which it may be passed over altogether.
 The failures of a pass are noted when it ends, and only when the debrid service took one of its adds: when it refused every one, that says nothing of the releases (`a_pass_whose_every_add_is_refused_remembers_no_release_as_failing`).
-One over the 20 is passed over for the visit, and the title's other releases are tried.
+An add counts as taken once the service answered it with an id, even if the lookup after it fails (`an_add_whose_lookup_fails_counts_as_one_the_debrid_service_took`).
+
+The releases that failed before take turns for the 20 places (`Turns`, `TURNS`, ruling 134 of the points plan).
+One that asks for a place and finds none joins a queue, and is passed over for the visit while the title's other releases are tried.
 The visit then notes no search as one that found nothing (`a_release_passed_over_for_having_failed_costs_no_search_its_week`).
+At the start of a pass the first 20 of the queue have a place each, and the others share what is left of the 20.
+A release that is tried leaves the queue, and if it fails again it joins at the back when it is next passed over.
+One that had a place and did not ask for it leaves the queue too, provided the pass visited its title to the end.
+If the pass ended before that title or put it off, the release keeps its turn (`one_whose_title_was_not_looked_at_keeps_its_place`).
+An entry also goes when its release no longer counts as failed or its title is not among those the pass could visit.
+The queue is kept in memory, so a restart empties it together with what is known of failures.
+Without the turns the same releases took the 20 places on every pass, and a good release behind 160 bad ones that had failed once was not tried again before its 30 days were over.
+With them and one pass a day it is served by the 13th (`a_release_that_failed_once_gets_its_turn_behind_many_that_never_answer`, `a_release_that_failed_once_gets_its_turn_behind_films_without_subtitles`).
 
 One pass also stages at most 60 releases, adopted or not (`ADDS_PER_PASS`, three times the swaps, ruling 1 of the points plan), since a release that fails its check is added and deleted without counting as a swap.
 Each site asks `UpgradePass::may_add` right after `may_stage`, and once the 60 are used up the title waits for the next pass (`a_pass_adds_at_most_60_releases`, `a_pass_adds_at_most_60_releases_for_ordinary_upgrades`).

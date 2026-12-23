@@ -138,6 +138,9 @@ pub enum Verify {
 pub enum ProbeError {
     /// Fetch failed (network / non-success HTTP) — retry/defer, never a verdict.
     Transient,
+    /// The CDN could not be reached, or its answer is about the account (a 401 or a 402). A fetch
+    /// and the reading job take it as `Transient`; the upgrade pass holds it against no release.
+    NotReached,
     /// The CDN is throttling (429). A fetch defers on it as on `Transient`; the reading job ends
     /// its run.
     Busy,
@@ -1412,14 +1415,25 @@ fn failed_status(status: reqwest::StatusCode) -> ProbeError {
     match status {
         StatusCode::TOO_MANY_REQUESTS => ProbeError::Busy,
         StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::GONE => ProbeError::Refused,
+        StatusCode::UNAUTHORIZED | StatusCode::PAYMENT_REQUIRED => ProbeError::NotReached,
         _ => ProbeError::Transient,
+    }
+}
+
+/// What a request that got no answer, or lost its connection halfway, says. A CDN that was reached
+/// and took too long may do so for this file alone, so that is `Transient`.
+fn failed_request(e: &reqwest::Error) -> ProbeError {
+    if e.is_timeout() && !e.is_connect() {
+        ProbeError::Transient
+    } else {
+        ProbeError::NotReached
     }
 }
 
 /// Read up to `want` bytes of a ranged response body for the probe. On a `200` (Range-ignoring CDN
 /// streaming the whole multi-GB object) we stop and drop the connection as soon as we have `want`
 /// bytes, so we never download more than a window. A status mismatch → [`failed_status`], and a read
-/// error → `Transient`: each is a failed fetch (defer + retry; we never blacklist a release merely
+/// error → [`failed_request`]: each is a failed fetch (defer + retry; we never blacklist a release merely
 /// because a probe window couldn't be fetched).
 /// The `MAX_PROBE_FETCH` cap is a defensive backstop on total allocation: every current caller
 /// requests `want <= MAX_PROBE_FETCH` (4 MB front/suffix reads, up-to-8 MB recovery and
@@ -1441,8 +1455,9 @@ async fn read_body(
     let mut resp = resp;
     let mut buf = Vec::new();
     while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        let failed = failed_request(&e);
         debug!("probe: body read error: {}", e.without_url());
-        ProbeError::Transient
+        failed
     })? {
         buf.extend_from_slice(&chunk);
         if buf.len() >= want {
@@ -1470,11 +1485,12 @@ async fn fetch_range(
         .send()
         .await
         .map_err(|e| {
+            let failed = failed_request(&e);
             debug!(
                 "probe: fetch send error (range {start}-{end}): {}",
                 e.without_url()
             );
-            ProbeError::Transient
+            failed
         })?;
     // Saturating: all current callers pass start <= end (start = 0, or the trailing-moov read's
     // `off..=off + MAX_PROBE_FETCH - 1`, itself saturating), but harden against a future caller so
@@ -1491,8 +1507,9 @@ async fn fetch_suffix(http: &reqwest::Client, url: &str, len: u64) -> Result<Vec
         .send()
         .await
         .map_err(|e| {
+            let failed = failed_request(&e);
             debug!("probe: suffix fetch send error: {}", e.without_url());
-            ProbeError::Transient
+            failed
         })?;
     // A suffix read needs the TAIL; a Range-ignoring 200 gives the head → reject (206 only).
     read_body(resp, len as usize, false).await
@@ -2545,7 +2562,9 @@ mod tests {
             (403, ProbeError::Refused),
             (404, ProbeError::Refused),
             (410, ProbeError::Refused),
-            (401, ProbeError::Transient),
+            // Ruling 135 of the points plan: these are about the account.
+            (401, ProbeError::NotReached),
+            (402, ProbeError::NotReached),
             (416, ProbeError::Transient),
             (500, ProbeError::Transient),
             (503, ProbeError::Transient),
@@ -2556,6 +2575,14 @@ mod tests {
             let url = serve_ranges_failing(mkv_with("eng", None), 0, status).await;
             assert_eq!(fetch_suffix(&http, &url, 64).await, Err(want), "{status}");
         }
+        let nobody = crate::test_loopback::closed_port().base;
+        let http = reqwest::Client::new();
+        let unreached = Err(ProbeError::NotReached);
+        assert_eq!(probe_tracks(&http, &nobody).await, unreached);
+        assert_eq!(
+            fetch_suffix(&http, &nobody, 64).await.map(|_| ()),
+            Err(ProbeError::NotReached)
+        );
     }
 
     /// An MP4 whose read of the `moov` at the end is refused is still read by its last bytes, and

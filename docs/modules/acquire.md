@@ -283,7 +283,8 @@ A pass also drops the figure of a copy whose record another job removed, and aft
 A probe that keeps coming back **`Transient`** (CDN momentarily unavailable) is re-probed every tick for the first `MAX_VERIFY_ATTEMPTS`, then on a `VERIFY_BACKOFF` (1h) cadence — it is **never accepted unverified** (so a wrong-language release can't freeze into the library); it is treated as effectively broken and replaced (blacklist + re-acquire) only by a re-probe that still defers once it is past `VERIFY_DEADLINE_SECS` (24h, anchored on the persisted `added_at`) and has itself been deferring for at least `VERIFY_DEADLINE_MIN_DEFER` (2 h; in memory, so a restart starts it over).
 So a download that took longer than a day gets at least one back-off re-probe after the fast burst, and a release is never replaced without a fresh failed probe.
 A Transient probe also drops the provider's cached CDN URL (`invalidate`).
-`Busy` (a 429) and `Refused` (a 403, 404 or 410) count as `Transient` in all of this (`a_fetch_check_defers_on_a_busy_cdn_and_a_refused_address_as_on_a_cut_read`).
+`Busy` (a 429), `Refused` (a 403, 404 or 410) and `NotReached` (a 401, a 402 or a lost connection) count as `Transient` in all of this (`a_fetch_check_defers_on_a_busy_cdn_and_a_refused_address_as_on_a_cut_read`).
+`VerifyResult::Defer` says with `of_the_release` whether the answer can say anything of the release, which only the upgrade pass asks (`upgrade.md`).
 
 `set_fetching_enabled` turns the engine's fetching on or off, and it is on when the engine is built.
 `tasks::scan_tick` sets it right before `observe` on every tick whose listing comes back, from whether first-start setup is finished (`Store::setup_finished_at`).

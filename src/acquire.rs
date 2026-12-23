@@ -983,7 +983,11 @@ pub enum VerifyResult {
     Pass,
     Accept,
     Reject(&'static str),
-    Defer,
+    /// No verdict: the file did not resolve, or its read failed. `of_the_release` is false when the
+    /// answer spoke of the account or the line alone, and so says nothing against the release.
+    Defer {
+        of_the_release: bool,
+    },
 }
 
 /// What a read of a library file's tracks and video gave ([`AcquisitionEngine::read_tracks`]).
@@ -1008,6 +1012,17 @@ fn says_busy(e: &AppError) -> bool {
         AppError::RateLimited => true,
         AppError::Http(e) => crate::provider::is_provider_busy(e),
         _ => false,
+    }
+}
+
+/// Whether a failed resolve can say anything of the release
+/// ([`crate::provider::speaks_of_the_release`]). The clients give a lost connection and a 402 as
+/// [`AppError::Unavailable`], as they do a 404 or a 5xx, so those two count as if they could.
+fn resolve_speaks_of_the_release(e: &AppError) -> bool {
+    match e {
+        AppError::RateLimited => false,
+        AppError::Http(e) => crate::provider::speaks_of_the_release(e.status()),
+        _ => true,
     }
 }
 
@@ -2381,7 +2396,9 @@ impl AcquisitionEngine {
                     "verify: resolve_url failed for tmdb {} hash {} (torrent_id={} file_id={}): {} — defer",
                     req.tmdb_id, short_hash(&locator.hash), locator.torrent_id, locator.file_id, e
                 );
-                return VerifyResult::Defer;
+                return VerifyResult::Defer {
+                    of_the_release: resolve_speaks_of_the_release(&e),
+                };
             }
         };
         let langreq = lang_req(prefs, req);
@@ -2402,7 +2419,12 @@ impl AcquisitionEngine {
             }
             Err(ProbeError::Corrupt) => VerifyResult::Reject("Corrupt"),
             Err(ProbeError::Unsupported) | Err(ProbeError::TracksNotFound) => VerifyResult::Accept,
-            Err(ProbeError::Transient | ProbeError::Busy | ProbeError::Refused) => {
+            Err(
+                failed @ (ProbeError::Transient
+                | ProbeError::NotReached
+                | ProbeError::Busy
+                | ProbeError::Refused),
+            ) => {
                 debug!(
                     "verify: probe transient for tmdb {} hash {} (file_id={}) — fetched url ok but the probe window read failed; defer",
                     req.tmdb_id, short_hash(&locator.hash), locator.file_id
@@ -2411,7 +2433,9 @@ impl AcquisitionEngine {
                 // resolution so the next attempt resolves a fresh one instead of re-fetching the same
                 // URL for the hours the provider caches it.
                 self.provider.invalidate(locator).await;
-                VerifyResult::Defer
+                VerifyResult::Defer {
+                    of_the_release: !matches!(failed, ProbeError::Busy | ProbeError::NotReached),
+                }
             }
         }
     }
@@ -2441,7 +2465,7 @@ impl AcquisitionEngine {
                 Self::read_if_stored(locator, probed, stored)
             }
             Err(ProbeError::Busy) => TrackRead::Busy,
-            Err(ProbeError::Transient) => TrackRead::NoAnswer,
+            Err(ProbeError::Transient | ProbeError::NotReached) => TrackRead::NoAnswer,
             Err(ProbeError::Refused) => {
                 self.provider.invalidate(locator).await;
                 TrackRead::NoAnswer
@@ -3846,7 +3870,7 @@ impl AcquisitionEngine {
                         self.verify_attempts.lock().await.remove(hash);
                     }
                 }
-                VerifyResult::Defer => {
+                VerifyResult::Defer { .. } => {
                     // Record the deferred attempt + when we probed (drives the back-off gate above).
                     // Crucially we do NOT accept-unverified: the record stays Pending (so the upgrade
                     // engine's Verified gate skips it and the VFS keeps the prior selection), is
@@ -12579,7 +12603,12 @@ mod tests {
     /// the address, as one that was cut short does.
     #[tokio::test]
     async fn a_fetch_check_defers_on_a_busy_cdn_and_a_refused_address_as_on_a_cut_read() {
-        for failed in [ProbeError::Transient, ProbeError::Busy, ProbeError::Refused] {
+        for failed in [
+            ProbeError::Transient,
+            ProbeError::NotReached,
+            ProbeError::Busy,
+            ProbeError::Refused,
+        ] {
             let st = store();
             let info = provider_returning("downloaded", "h1")
                 .get_torrent_info("tid_h1")
@@ -12599,7 +12628,7 @@ mod tests {
             let verdict = eng
                 .probe_file(&prefs(), &info, "h1", "Movie.2023.1080p.x265.mkv", &req())
                 .await;
-            assert!(matches!(verdict, VerifyResult::Defer), "{failed:?}");
+            assert!(matches!(verdict, VerifyResult::Defer { .. }), "{failed:?}");
             assert_eq!(
                 provider
                     .invalidate_calls

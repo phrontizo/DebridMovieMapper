@@ -256,6 +256,8 @@ Consolidation takes no bar from a file with the wrong sound, leaves an episode w
 An episode is not searched for when the selection repoint would move its slot to, or make it on, a file without the wrong sound, a file that carries it after another episode included; otherwise it is, though another copy holds it.
 One pass adopts at most 20 releases, whatever for, a pack or a gathered season counting as one, and stages at most 60, whether it adopts them or not.
 At most 20 of the 60 are releases that failed for the title within the last 30 days, so titles whose releases always fail do not hold back the others.
+Those releases take turns for the 20 places, the one that has waited longest first.
+A 401, a 402, a 429 or a lost connection after the add makes no release one that failed.
 A search for a wrong-sound file, for one of a ruled-out kind, or for one read and found unchecked, that finds nothing is made again after a week.
 A release whose check gives no answer on three passes is passed over for the title for a week, and the releases below it are tried.
 So is one whose add, or the first lookup after it, the debrid service fails with a 408 or a 5xx on three passes, one it cannot find after the add, and one it goes on looking up without listing its files.

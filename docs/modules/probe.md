@@ -15,8 +15,10 @@ Previously only the 4 MB suffix was tried, which rarely starts on a box boundary
 Any failure of the targeted read/parse (a `moov` larger than the 8 MB cap, a size-0 "to EOF" `mdat`, a `416` because the `mdat`'s size lies, garbage) falls back to the old suffix attempt unchanged — it can never introduce a new defer-forever (`Transient`) loop.
 The front (offset-0) fetch accepts a **`200 OK`** as well as `206` — a CDN that ignores the `Range` header and streams from byte 0 (**TorBox** does this; Real-Debrid replies `206`) still yields the first window; we read up to `FRONT` bytes then drop the connection.
 Requiring `206` made every TorBox probe defer forever even though playback worked (`dav_fs::fetch_cdn_range` already accepted the offset-0 `200`).
-A failed fetch is `Transient`, except that a 429 is `Busy` and a 403, 404 or 410 is `Refused` (`a_failed_fetch_tells_a_busy_cdn_and_a_refused_address_from_the_rest`).
-A fetch's check treats all three alike, and the reading job does not (`acquire.md`, `language_check.md`).
+A failed fetch is `Transient`, except that a 429 is `Busy`, a 403, 404 or 410 is `Refused`, and a 401, a 402 or a lost connection is `NotReached` (`a_failed_fetch_tells_a_busy_cdn_and_a_refused_address_from_the_rest`).
+A CDN that was reached and took too long is `Transient`.
+A fetch's check treats all four alike, and the reading job takes `NotReached` as `Transient` and tells the others apart (`acquire.md`, `language_check.md`).
+The upgrade pass holds `Busy` and `NotReached` against no release (`upgrade.md`).
 A failed read of a trailing `moov` gives none of them, whatever its status, since the suffix read that follows gives the answer (`a_refused_read_of_a_trailing_moov_leaves_the_answer_to_the_suffix`).
 The suffix/tail fetch and the targeted trailing-`moov` read still require `206` (a `200` returns the head, not the requested offset).
 
