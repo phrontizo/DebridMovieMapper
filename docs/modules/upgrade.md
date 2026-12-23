@@ -508,7 +508,7 @@ Only selection-served episodes are considered, and those of a pack DMM fetched t
 Every phase reads the show's copies from the torrent records (`show_copies`, `TorrentRecord::copy_of`): a copy's `provides` is the episodes its torrent places a file on for this show, whatever else the torrent holds, so the other show of a torrent that holds two is left alone (`consolidation_counts_only_the_files_placed_on_this_show`).
 Each episode is judged as dedup judges it (`episode_quality`): at the file the torrent serves it from (`selection::episode_file`, ruling 114 of the points plan), at the quality that file is served at (`selection::served_quality`: the recorded quality lowered to what the file's name or folders tag).
 A pack that holds an episode in two files is therefore judged by the one its slot names or would name, and waits while either is unread (`a_pack_holding_an_episode_twice_is_judged_at_the_file_it_serves`).
-A clip beside the episode counts for nothing, so an episode of a ruled-out kind or with the wrong sound is replaced though the clip is neither (`an_episode_beside_a_clip_about_it_is_replaced_for_what_it_is_itself`).
+A clip beside the episode serves nothing, so an episode of a ruled-out kind or with the wrong sound is replaced though the clip is neither (`an_episode_beside_a_clip_about_it_is_replaced_for_what_it_is_itself`).
 Since such an episode gets a slot in a pack added by hand too, it is upgraded there like any episode with a slot (ruling 115).
 Phase (2) reads the pack this way too.
 Phase (1) reads the copy the singleton's slot serves at the file the slot names, whatever that file is placed on (`selection::episode_slot_quality`), as the selection repoint reads it.

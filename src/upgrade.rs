@@ -1742,8 +1742,9 @@ fn staged_episode_quality(
 ) -> std::collections::BTreeMap<(u32, u32), QualitySummary> {
     let tmdb_id = title.tmdb_id;
     let files = staged_show_files(info, tmdb_id, quality, corrections, numbering, searched);
-    let ([(hash, placed)], judged) = staged_as_judged(&info.hash, title, files, read, prefs);
-    crate::selection::episode_files(&judged, &hash, &placed, tmdb_id, prefs)
+    let ([(hash, placed)], judged) =
+        staged_as_judged(&info.hash, title, files, corrections, (read, prefs));
+    crate::selection::episode_files(&judged, &hash, &placed, tmdb_id, None, prefs)
         .into_iter()
         .map(|(episode, serving)| {
             let path = &serving.file.path;
@@ -1754,14 +1755,17 @@ fn staged_episode_quality(
         .collect()
 }
 
-/// The staged torrent `hash` of the show `title` as its record will be with `files`, and what each
-/// of them counts as under `prefs` by what `read` holds.
+/// The staged torrent `hash` of the show `title` as its record will be with `files`, some of them
+/// placed by its `corrections`, and what each of them counts as under `prefs` by what `read` holds.
+/// The files are those the debrid service lists, and nobody keeps one of a release that is not in
+/// the account yet, so nothing more is known that says which is a clip
+/// ([`crate::selection::is_a_clip`]).
 fn staged_as_judged(
     hash: &str,
     title: crate::torrents::HeldTitle,
     files: Vec<FileRecord>,
-    read: &ReadFiles,
-    prefs: &crate::config::QualityPrefs,
+    corrections: &[crate::corrections::Correction],
+    (read, prefs): (&ReadFiles, &crate::config::QualityPrefs),
 ) -> ([(String, TorrentRecord); 1], crate::languages::Judged) {
     let placed = TorrentRecord {
         origin: Origin::Fetched,
@@ -1776,8 +1780,13 @@ fn staged_as_judged(
     };
     let hash = hash.to_ascii_lowercase();
     let readings = [(hash.clone(), read.clone())].into();
+    let corrections = crate::corrections::AllCorrections {
+        by_hash: [(hash.clone(), corrections.to_vec())].into(),
+        ..Default::default()
+    };
     let records = [(hash, placed)];
-    let judged = crate::languages::Judged::of(&records, &readings, &Default::default(), prefs);
+    let judged = crate::languages::Judged::of(&records, &readings, &Default::default(), prefs)
+        .with_corrections(&records, &corrections);
     (records, judged)
 }
 
@@ -1937,7 +1946,7 @@ fn attention_of(
     // Of the files a torrent holds of one episode, only the one it serves it from.
     let serves: std::collections::HashMap<String, String> = match (kind, decided) {
         (MediaKind::Series, Some(decided)) => {
-            crate::selection::episode_files(&decided.judged, hash, &rec, tmdb_id, prefs)
+            crate::selection::episode_files(&decided.judged, hash, &rec, tmdb_id, None, prefs)
                 .into_iter()
                 .map(|((season, episode), serving)| {
                     let slot = crate::store::episode_slot(tmdb_id, season, episode);
@@ -3433,7 +3442,8 @@ async fn kept_after_swap(
         let nothing_read = crate::languages::Judged::default();
         let judged = decided.map_or(&nothing_read, |decided| &decided.judged);
         let prefs = &app.config.acquisition.prefs;
-        let episode_files = crate::selection::episode_files(judged, hash, &rec, tmdb_id, prefs);
+        let episode_files =
+            crate::selection::episode_files(judged, hash, &rec, tmdb_id, None, prefs);
         for (copy, stay) in copies.iter().zip(stay.iter_mut()) {
             if decided.is_some_and(|decided| {
                 decided.decided().open(hash) || decided.decided().refuses(hash, tmdb_id, *copy)
@@ -7636,11 +7646,17 @@ impl FoundPack<'_> {
             self.searched,
         );
         let hash = &self.info.hash;
-        let ([(hash, placed)], judged) =
-            staged_as_judged(hash, self.title.clone(), files, read, prefs);
+        let ([(hash, placed)], judged) = staged_as_judged(
+            hash,
+            self.title.clone(),
+            files,
+            self.corrections,
+            (read, prefs),
+        );
         let placed = judged.as_judged(&hash, &placed);
-        let held = crate::selection::files_by_episode(&judged, &hash, &placed, show);
-        let serving = crate::selection::episode_files(&judged, &hash, &placed, show, prefs);
+        let held = crate::selection::files_by_episode(&judged, &hash, &placed, show, None);
+        let serving = crate::selection::episode_files(&judged, &hash, &placed, show, None, prefs);
+        let size_of = |file: &FileRecord| Some(crate::selection::SizePerEpisode::of(file));
         !must_cover.iter().all(|copy| {
             let Some(episode) = copy.episode() else {
                 return false;
@@ -7649,14 +7665,15 @@ impl FoundPack<'_> {
             if checked {
                 return serving.get(&episode).is_some_and(|file| {
                     let standing = file.standing(&judged, &hash, &slot);
-                    (file.quality()).is_some_and(|q| copy.gives_way_to(&q, standing, prefs))
+                    let size = size_of(file.file);
+                    (file.quality()).is_some_and(|q| copy.gives_way_to(&q, size, standing, prefs))
                 });
             }
             let Some(files) = held.get(&episode) else {
                 let named = self.unlisted;
-                return named.is_some_and(|q| copy.gives_way_to(q, NOT_YET_READ, prefs));
+                return named.is_some_and(|q| copy.gives_way_to(q, None, NOT_YET_READ, prefs));
             };
-            files.iter().any(|file| {
+            files.may_serve.iter().any(|file| {
                 let standing = match judged.standing(&hash, &file.path, &slot) {
                     Standing::Due => NOT_YET_READ,
                     standing => standing,
@@ -7666,7 +7683,7 @@ impl FoundPack<'_> {
                         kinds_due: false,
                         ..quality
                     };
-                    copy.gives_way_to(&named, standing, prefs)
+                    copy.gives_way_to(&named, size_of(file), standing, prefs)
                 })
             })
         })
@@ -8075,7 +8092,7 @@ async fn replace_pack(
         // search finds one that does.
         let best = points::best_to_be_had(prefs);
         let goes_for_the_best = |copies: &Vec<crate::tasks::Irreplaceable>| {
-            (copies.iter()).all(|copy| copy.gives_way_to(&best, NOT_YET_READ, prefs))
+            (copies.iter()).all(|copy| copy.gives_way_to(&best, None, NOT_YET_READ, prefs))
         };
         let Some(copies) = copies.filter(goes_for_the_best) else {
             debug!(
@@ -18677,6 +18694,41 @@ mod tests {
         stopgap(&shelf.app.store, slot_of(E1), "hold", &[]).await;
         let added = the_picked_pack_stays(&shelf, 3, "two versions").await;
         assert!(added.is_empty(), "{added:?}");
+    }
+
+    /// A clip about the picked episode protects the pack from nothing, since it is far smaller than
+    /// the file of the pack found too (ruling 126 of the points plan), though its name puts it
+    /// above every release within the limit. A small version of 3 GB would keep the pack.
+    #[tokio::test]
+    async fn a_picked_pack_does_not_stay_for_a_clip() {
+        for (bytes, goes) in [(120_000_000, true), (3_000_000_000, false)] {
+            let (hash, mut record, mut reads) = Shelf::episodes(&[
+                (E1, q2160_bluray(), english()),
+                (E2, q1080_web(), english()),
+            ]);
+            if let Files::Read(files) = &mut record.files {
+                files[0].bytes = 40_000_000_000;
+                let other = "other/S.S01E01.Inside.the.Episode.mkv";
+                files.push(crate::torrents::FileRecord {
+                    bytes,
+                    ..episode_file_of(other, &[E1], q2160_bluray())
+                });
+            }
+            reads.push(english());
+            let copy = single("hsingle", E2, q1080_remux(), reading(&["eng"], &[]));
+            let pack = pack_offer("hpack", "1080p.BluRay", &in_english_pack(&[E1, E2]));
+            let shelf = Shelf::with_slots(vec![copy, (hash, record, reads)], vec![pack]).await;
+            stopgap(&shelf.app.store, slot_of(E1), "hold", &[]).await;
+            for _ in 0..2 {
+                shelf.day().await;
+            }
+            let left: &[&str] = if goes {
+                &["hpack", "hsingle"]
+            } else {
+                &["hold", "hsingle"]
+            };
+            assert_eq!(shelf.holds().await, left, "{bytes}");
+        }
     }
 
     /// A pack found that holds the episode another copy plays in two files is not passed over for

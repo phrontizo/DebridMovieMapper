@@ -8,13 +8,24 @@ Nor does a record whose files are unread, since it has no file a slot could name
 A copy supplies an episode with each file its record places on that episode as the first one the file carries, if the listing shows that file (`vfs::emittable_video_files`).
 A torrent that holds an episode in two files therefore gives two candidates, and a slot can move from one to the other (rulings 113 and 114 of the points plan, `two_files_of_an_episode_are_chosen_between_as_two_torrents_are`).
 Such a move is one like any other: it waits for an idle library and for the day after a changed setting, and nothing is made of the points of either file until every file the torrent holds of the episode was read (`an_episode_a_pack_holds_twice_is_served_by_its_points_and_judged_by_that_file`, `the_file_of_a_doubled_episode_stays_while_no_slot_may_move`).
-A file less than a quarter as large as the largest one the torrent places on the episode is no candidate, unless an admin keeps it (`files_by_episode`, ruling 119 of the points plan).
+A file less than a quarter as large as another one its torrent holds of the episode is too small to serve it (`is_a_clip`, rulings 119 and 125 of the points plan).
 Such a file is mostly a clip about the episode that carries its code, and by its points or its sound it could otherwise hide the episode (`a_clip_never_takes_the_place_of_its_episode`).
-Nothing waits for a clip to be read, and a slot that names one goes back to the episode's own file, also where a pick holds the slot on that torrent.
-A smaller version left out by this rule leaves the largest one serving.
+A smaller version left out by this rule leaves a larger one serving.
+Every planner takes the torrent's files from `files_by_episode`, which asks `is_a_clip`, and that measures them as follows:
+
+- The size compared is what a file holds of each episode it carries, so a file of five episodes makes no clip of the single episodes beside it (`a_file_of_five_episodes_makes_a_clip_of_no_single_one`, `a_clip_beside_a_double_episode_is_a_clip`).
+- A size of 0 is one the debrid service does not know yet, and such a file is neither far smaller nor far larger than any (`an_episode_of_unknown_size_is_no_clip`).
+- Only a file the listing still shows makes another one a clip, for the slots, dedup and the prune after a swap, which have the listing at hand (`a_file_no_longer_listed_makes_no_clip`).
+  The upgrade pass and the pages go by the record.
+- A file an admin keeps is spared, and so is one a person placed on the episode by a correction (`a_file_a_person_placed_on_the_episode_is_no_clip`).
+
+Whether such a file still keeps its torrent from being deleted is another question, which dedup answers (`tasks.md`, ruling 126).
+Nothing waits for a file too small to serve to be read.
+Every slot that names one goes in one step to the file that serves its episode, whatever holds the slot (ruling 127, `the_slots_of_a_small_version_of_a_double_episode_leave_it_together`).
+That includes a pick, and a torrent turned away for the episode where no other copy has it.
 Two versions of a double episode (`S01E01E02`) in one torrent both start at the same episode, and either may take the slot of each episode from the other.
 Every slot that names the one version and an episode the other carries too moves in one step, or none does (`FileChoice::moves_to`, `the_slots_of_a_double_episode_move_to_its_better_version_together`).
-None moves while one of them is held by a pick or the torrent is turned away for one of the episodes, since the tree would then show both versions; the one shown stays.
+None moves while the torrent is turned away for one of the episodes, since the tree would then show both versions; the one shown stays.
 A slot that names another torrent plays no part, and one that another torrent's copy serves better goes there in the same step.
 A slot that comes to a double file, from another torrent or from another file of its own, comes to the version its neighbour's slot names (`a_torrent_serves_a_double_episode_from_one_version`, `a_slot_comes_to_the_version_its_neighbour_names`).
 `episode_file` says that a slot is about to move only where the repoint would move it, so a copy never counts as due for a move that does not come.
@@ -61,6 +72,8 @@ What an admin decided comes before rank (rules 18, 25 and 29 of the releases des
 The planners take a `Decided`: the turned-away releases, the live pick marks by slot, the hashes of the open picks, and what the languages of each file count as (`languages::Judged`, which holds the files an admin keeps).
 The executor reads them once per tick through `DecidedTables::read`, which judges the records it is given, and dedup reads them the same way.
 A slot whose live mark names the copy it serves is not moved, however much better another copy is (`a_picked_slot_is_never_moved`, `the_executor_keeps_a_picked_slot`), except onto a file kept for the slot, or when the picked file has the wrong sound (below).
+A pick names a release and not one of its files, so within the picked release the slot moves to a better file as it would without the pick (ruling 123 of the points plan, `two_files_of_an_episode_are_chosen_between_as_two_torrents_are`).
+The mark stays, since it names the hash.
 The executor writes each repoint with `Store::repoint_selections_unless_picked`, those that leave one file for another of its torrent in one transaction, so a pick swapped in on the very copy a repoint was planned from, after the tick read the marks, still holds its slot; a pick the plan saw on a copy turned away for the slot is named as one the write may replace (`a_repoint_planned_before_a_pick_leaves_the_slot_to_it`).
 The planner checks that the mark names the slot's own hash, so a mark left on another hash holds nothing (`a_slot_whose_mark_is_dead_moves_as_today`).
 A copy turned away for a slot ranks below every other copy of it.
@@ -133,7 +146,7 @@ So none judges a torrent by another file than the one its slot names or would na
   With a slot the file stays the slot's, and the copy counts as due as well.
 - With no slot of its own on the torrent, an episode of a double file is served by the version its neighbour's slot names.
 - A copy also counts as due while its slot names a file that the next repoint moves it off, to another of the same torrent.
-  It does not where a pick holds the slot, an admin turned the torrent away for the episode, or a slot that would have to move with it may not.
+  It does not where an admin turned the torrent away for the episode, or a slot that would have to move with it may not.
 
 `DecidedTables::read` tells the standings which file each slot names (`Judged::with_slots`), so a planner needs no second read for it, and `know_slots` says it anew for a library a swap is about to leave.
 `served_quality` and `takes_slot_from` are `pub(crate)`: dedup and the upgrade engine use `served_quality`, and `observe`'s pack gate `takes_slot_from`, which asks the repoint's own question of the two files, so the repoint never moves back a slot `observe` wrote.

@@ -3634,18 +3634,23 @@ impl Irreplaceable {
         self.copy.tmdb_and_episode().1
     }
 
-    /// Whether a checked file of quality `quality` and standing `standing`, in a release that is not
-    /// in the account yet, would serve it at least as well under `prefs`, as dedup compares the two
-    /// once it is ([`WeighedCopy::serves_at_least_as_well_as`]).
+    /// Whether none of its files would protect the torrent from a checked file of quality `quality`
+    /// and standing `standing`, in a release that is not in the account yet, under `prefs`, as dedup
+    /// compares the two once it is ([`WeighedCopy::protects_its_torrent_from`]). `size` is the size
+    /// of that file, `None` while no file of the release is known. One too small to serve beside a
+    /// larger file of its own torrent is then taken for a clip beside the release's file too.
     pub(crate) fn gives_way_to(
         &self,
         quality: &crate::release::QualitySummary,
+        size: Option<crate::selection::SizePerEpisode>,
         standing: crate::languages::Standing,
         prefs: &crate::config::QualityPrefs,
     ) -> bool {
         let found = WeighedCopy {
             torrent: 0,
             serves: true,
+            too_small_to_serve: false,
+            size: size.unwrap_or(UNKNOWN_SIZE),
             weight: crate::points::Weight::of(Some(quality), prefs),
             dub: false,
             standing,
@@ -3653,8 +3658,9 @@ impl Irreplaceable {
             turned_away: false,
             picked: false,
         };
-        let mut files = self.files.iter();
-        files.all(|file| found.serves_at_least_as_well_as(file))
+        let mut files =
+            (self.files.iter()).filter(|file| size.is_some() || !file.too_small_to_serve);
+        files.all(|file| !file.protects_its_torrent_from(&found))
     }
 }
 
@@ -3764,7 +3770,7 @@ pub(crate) fn irreplaceable_copies(
         let of_title: HashMap<CopyOf, Vec<WeighedCopy>> = if rec.files_read() {
             let info = after.files.get(hash).copied();
             let goes = replaced.contains(hash);
-            copies_in(decided.judged, hash, rec, after.prefs)
+            copies_in(decided.judged, hash, rec, info, after.prefs)
                 .into_iter()
                 .filter(|(copy, _)| copy.title() == *title)
                 .map(|(copy, files)| {
@@ -3833,7 +3839,7 @@ pub(crate) fn irreplaceable_copies(
                         && !old.newly_wrong
                         && crate::languages::may_replace(new.standing, old.standing)
                 } else {
-                    new.serves_at_least_as_well_as(old)
+                    !old.protects_its_torrent_from(new)
                 }
             };
             copies.get(copy).is_some_and(|new| {
@@ -3959,6 +3965,11 @@ struct WeighedCopy {
     /// of the episode, which only counts against a copy that would cost the torrent its place. In a
     /// torrent a swap replaces, the file the slot named before the swap.
     serves: bool,
+    /// The file is too small to serve beside a larger one of the torrent
+    /// ([`crate::selection::is_a_clip`]), so all it can do is protect the torrent.
+    too_small_to_serve: bool,
+    /// The size of the file, 0 where it is not known.
+    size: crate::selection::SizePerEpisode,
     /// The weight of the file.
     weight: crate::points::Weight,
     /// That file is tagged only with audio languages other than the title's, and its tracks do not
@@ -3976,6 +3987,9 @@ struct WeighedCopy {
     /// away for it: it serves it better than any other copy (rule 18).
     picked: bool,
 }
+
+/// What [`WeighedCopy::size`] is until its file is known. Nothing is far smaller than it.
+const UNKNOWN_SIZE: crate::selection::SizePerEpisode = crate::selection::SizePerEpisode::new(0, 1);
 
 impl WeighedCopy {
     /// The copy `copy` that the torrent `hash`, at `torrent` in the table, serves from its file
@@ -3996,6 +4010,8 @@ impl WeighedCopy {
         WeighedCopy {
             torrent,
             serves: true,
+            too_small_to_serve: false,
+            size: UNKNOWN_SIZE,
             weight: crate::points::Weight::of(None, prefs),
             dub: false,
             standing,
@@ -4043,8 +4059,12 @@ impl WeighedCopy {
     ) -> Vec<WeighedCopy> {
         let weigh = |file: &crate::torrents::FileRecord| {
             let quality = file.quality.as_ref();
-            WeighedCopy::judged(torrent, hash, copy, &file.path, audio, decided)
-                .weighed(hash, &file.path, quality, info, audio, decided)
+            let weighed = WeighedCopy::judged(torrent, hash, copy, &file.path, audio, decided)
+                .weighed(hash, &file.path, quality, info, audio, decided);
+            WeighedCopy {
+                size: crate::selection::SizePerEpisode::of(file),
+                ..weighed
+            }
         };
         let serving = &files.serving;
         let served = serving.quality();
@@ -4057,7 +4077,22 @@ impl WeighedCopy {
             serves: false,
             ..weigh(file)
         });
-        std::iter::once(first).chain(others).collect()
+        let clips = files.too_small_to_serve.iter().map(|file| WeighedCopy {
+            serves: false,
+            too_small_to_serve: true,
+            ..weigh(file)
+        });
+        std::iter::once(first).chain(others).chain(clips).collect()
+    }
+
+    /// Whether this file keeps its torrent from being deleted for `other`, the file another copy
+    /// serves the film or the episode from. It does unless `other` serves at least as well. That is
+    /// another question than which file serves: a file too small to serve beside a larger one of its
+    /// torrent may be a small version, better than `other`. It is taken for a clip, which protects
+    /// nothing, only where it is far smaller than `other` too (ruling 126 of the points plan).
+    fn protects_its_torrent_from(&self, other: &WeighedCopy) -> bool {
+        let is_a_clip = self.too_small_to_serve && self.size.is_far_smaller_than(other.size);
+        !is_a_clip && !other.serves_at_least_as_well_as(self)
     }
 
     /// Whether this copy serves its film or episode at least as well as `mine` does. A copy
@@ -4120,7 +4155,8 @@ impl<'a> CopyTable<'a> {
                 continue;
             }
             let index = torrents.len();
-            let copies: Vec<CopyOf> = copies_in(decided.judged, &hash, rec, prefs)
+            let info = listed.get(&hash).copied();
+            let copies: Vec<CopyOf> = copies_in(decided.judged, &hash, rec, info, prefs)
                 .into_iter()
                 .map(|(copy, files)| {
                     holders.entry(copy).or_default().push((index, files));
@@ -4205,7 +4241,8 @@ impl<'a> CopyTable<'a> {
     /// Whether a torrent other than `i` that serves, and that `remains` keeps, serves `copy` at
     /// least as well as `i` does ([`WeighedCopy::serves_at_least_as_well_as`]): at the same or a
     /// better rank, and not as a dub unless `i` serves it as one too, with what an admin decided
-    /// read first. Where `i` holds the episode in several files, it has to serve as well as each.
+    /// read first. Where `i` holds the episode in several files, none of them may protect it
+    /// ([`WeighedCopy::protects_its_torrent_from`]).
     fn served_as_well_elsewhere(
         &self,
         i: usize,
@@ -4222,7 +4259,7 @@ impl<'a> CopyTable<'a> {
                     && remains(torrent)
                     && mine
                         .iter()
-                        .all(|mine| other.serves_at_least_as_well_as(mine))
+                        .all(|mine| !mine.protects_its_torrent_from(other))
             })
     }
 
@@ -4285,19 +4322,28 @@ struct FilesOfACopy<'a> {
     /// The one the torrent serves it from: a film's copy (rule 11), and for an episode the one
     /// [`crate::selection::episode_file`] gives.
     serving: crate::selection::EpisodeFile<'a>,
-    /// The other files placed on the episode. A copy that would cost the torrent this one has to
-    /// serve as well as each of them too, so nothing goes for a copy its best file ranks above.
+    /// The other files the episode may be served from. A copy that would cost the torrent this one
+    /// has to serve as well as each of them too, so nothing goes for a copy its best file ranks
+    /// above.
     others: Vec<&'a crate::torrents::FileRecord>,
+    /// The files on the episode that are too small to serve it
+    /// ([`crate::selection::FilesOfAnEpisode`]). Each protects the torrent all the same, unless it
+    /// is a clip beside the other copy too ([`WeighedCopy::protects_its_torrent_from`]).
+    too_small_to_serve: Vec<&'a crate::torrents::FileRecord>,
 }
 
 /// The films and episodes `rec`, the record of the torrent `hash`, holds a copy of, each with the
-/// files that hold it, judged by `judged` under `prefs`.
+/// files that hold it, judged by `judged` under `prefs`. `info` is the torrent's file list, where
+/// one is at hand.
 fn copies_in<'a>(
     judged: &crate::languages::Judged,
     hash: &str,
     rec: &'a crate::torrents::TorrentRecord,
+    info: Option<&crate::rd_client::TorrentInfo>,
     prefs: &crate::config::QualityPrefs,
 ) -> Vec<(CopyOf, FilesOfACopy<'a>)> {
+    let listed = info.map(crate::selection::listed_paths);
+    let listed = listed.as_ref();
     let mut out = Vec::new();
     let mut titles = std::collections::HashSet::new();
     for title in &rec.titles {
@@ -4309,22 +4355,30 @@ fn copies_in<'a>(
                 let files = FilesOfACopy {
                     serving: crate::selection::EpisodeFile::alone(file),
                     others: Vec::new(),
+                    too_small_to_serve: Vec::new(),
                 };
                 (CopyOf::Film(title.tmdb_id), files)
             })),
             MediaKind::Series => {
                 let show = title.tmdb_id;
-                let mut others = crate::selection::files_by_episode(judged, hash, rec, show);
-                let serving = crate::selection::episode_files(judged, hash, rec, show, prefs);
+                let mut held = crate::selection::files_by_episode(judged, hash, rec, show, listed);
+                let serving =
+                    crate::selection::episode_files(judged, hash, rec, show, listed, prefs);
                 out.extend(serving.into_iter().map(|((season, episode), serving)| {
-                    let mut others = others.remove(&(season, episode)).unwrap_or_default();
+                    let of_it = held.remove(&(season, episode)).unwrap_or_default();
+                    let mut others = of_it.may_serve;
                     others.retain(|file| file.path != serving.file.path);
                     let copy = CopyOf::Episode {
                         show,
                         season,
                         episode,
                     };
-                    (copy, FilesOfACopy { serving, others })
+                    let files = FilesOfACopy {
+                        serving,
+                        others,
+                        too_small_to_serve: of_it.too_small_to_serve,
+                    };
+                    (copy, files)
                 }));
             }
         }
@@ -13381,19 +13435,52 @@ mod tests {
         use crate::torrents::fixtures::{added_directly, episode_file, show};
         const PICKED: &str = "P/S.S01E01.2160p.mkv";
         const NEW: &str = "S.S01E01.1080p.mkv";
-        for (case, other, stays) in [
-            ("a better one", ("P/S.S01E01.1080p.mkv", 1080, 6_000), true),
-            ("a worse one", ("P/S.S01E01.720p.mkv", 720, 3_000), false),
+        // Each with the size in GB of the picked file and in MB of the other one. The new copy has
+        // 1.5 GB. A file too small to serve beside the picked one stays the torrent's own, unless
+        // it is far smaller than the new copy too (ruling 126).
+        for (case, picked_gb, other_mb, other, stays) in [
+            (
+                "a better one",
+                1,
+                1_000,
+                ("P/S.S01E01.1080p.mkv", 1080, 6_000),
+                true,
+            ),
+            (
+                "a worse one",
+                1,
+                1_000,
+                ("P/S.S01E01.720p.mkv", 720, 3_000),
+                false,
+            ),
+            (
+                "a better one, too small to serve",
+                40,
+                3_000,
+                ("P/S.S01E01.1080p.mkv", 1080, 6_000),
+                true,
+            ),
+            (
+                "a clip",
+                40,
+                120,
+                ("P/S.S01E01.1080p.mkv", 1080, 6_000),
+                false,
+            ),
         ] {
-            let of = |(path, resolution, tier): (&str, u16, i64)| {
-                let file = episode_file(path, GB, BREAKING_BAD, &[(1, 1)]);
+            let of = |(path, resolution, tier): (&str, u16, i64), mb: u64| {
+                let file = episode_file(path, mb * 1_000_000, BREAKING_BAD, &[(1, 1)]);
                 with_quality(file, qs(resolution, tier))
             };
             let show = || vec![in_english(show(BREAKING_BAD, "Breaking Bad", "2008"))];
-            let picked = of((PICKED, 2160, 3_000));
+            let picked = of((PICKED, 2160, 3_000), picked_gb * 1_000);
+            let new = of((NEW, 1080, 3_000), 1_500);
             let records = recs(vec![
-                ("pack", added_directly(show(), vec![picked, of(other)])),
-                ("new", added_directly(show(), vec![of((NEW, 1080, 3_000))])),
+                (
+                    "pack",
+                    added_directly(show(), vec![picked, of(other, other_mb)]),
+                ),
+                ("new", added_directly(show(), vec![new])),
             ]);
             let prefs = crate::languages::fixtures::prefs();
             let read = readings(vec![
@@ -27269,6 +27356,8 @@ mod scan_tick_tests {
             Slot,
             /// It does by a pick.
             Pick,
+            /// It does, and the torrent is turned away for the episode.
+            TurnedAway,
         }
         use Before::*;
         const DUB: &str = "Pack.RUS";
@@ -27277,6 +27366,14 @@ mod scan_tick_tests {
             ("the wrong sound", "Pack", ("rus", SDR), 120, Nothing, false),
             ("a slot on it", "Pack", ("eng", DOLBY), 120, Slot, false),
             ("a pick on it", "Pack", ("eng", DOLBY), 120, Pick, false),
+            (
+                "turned away",
+                "Pack",
+                ("eng", DOLBY),
+                120,
+                TurnedAway,
+                false,
+            ),
             // Nothing says what either file is in, so both are dubs by their folder.
             ("a slot on a dub", DUB, ("?", DOLBY), 120, Slot, false),
             ("just under", "Pack", ("eng", DOLBY), 2_249, Nothing, false),
@@ -27296,8 +27393,12 @@ mod scan_tick_tests {
             read_some_show(&app, "pack", &episode, sound, picture).await;
             let of_the_clip = if folder == DUB { "?" } else { "eng" };
             read_some_show(&app, "pack", &clip, of_the_clip, SDR).await;
-            if before == Slot || before == Pick {
+            if [Slot, Pick, TurnedAway].contains(&before) {
                 put_slot_on_the_pack(&app, &clip).await;
+            }
+            if before == TurnedAway {
+                let row = crate::selection::fixtures::whole("pack");
+                app.store.turn_away(vec![row]).await.unwrap();
             }
             if before == Pick {
                 let mark = crate::selection::fixtures::mark("pack");
@@ -27324,6 +27425,212 @@ mod scan_tick_tests {
         }
     }
 
+    /// A file of Some Show in English, and its picture.
+    type Seen<'a> = (ShowFile<'a>, Option<crate::points::Picture>);
+
+    /// An app of [`never_dolby_vision`] that holds `torrents`, each by its hash with its files, all
+    /// read, with the tree built once. `slots` are the slots of season 1 of Some Show, each by its
+    /// episode with the torrent and the file it names.
+    async fn holding(
+        torrents: &[(&str, &[Seen<'_>])],
+        slots: &[(u32, &str, &str)],
+    ) -> (AppState, Vec<ShownTorrent>) {
+        let app = never_dolby_vision().await;
+        let mut data = Vec::new();
+        for (hash, seen) in torrents {
+            let files: Vec<ShowFile<'_>> = seen.iter().map(|(file, _)| *file).collect();
+            add_some_show(&app, &mut data, hash, &files).await;
+            for ((path, ..), picture) in *seen {
+                read_some_show(&app, hash, path, "eng", *picture).await;
+            }
+        }
+        for (episode, hash, path) in slots {
+            let entry = crate::store::SelectionEntry {
+                hash: hash.to_string(),
+                file_path: path.to_string(),
+            };
+            let slot = crate::store::episode_slot(5, 1, *episode);
+            app.store.put_selection(slot, entry).await.unwrap();
+        }
+        let names = crate::vfs::EpisodeNames::Canonical;
+        let built = update_vfs(&app, &data, None, names, &Default::default()).await;
+        assert!(built.is_some());
+        (app, data)
+    }
+
+    /// The torrent `pack` turned away for S01E`episode` of Some Show.
+    fn pack_for(episode: u32) -> crate::turned_away::TurnedAwayRow {
+        let scope = crate::turned_away::Scope::Episode {
+            show: 5,
+            season: 1,
+            episode,
+        };
+        crate::turned_away::fixtures::row("pack", scope, vec![], 1)
+    }
+
+    /// The hashes of the torrents `app` holds, sorted.
+    async fn hashes_in(app: &AppState) -> Vec<String> {
+        let records = app.store.all_torrents().await;
+        let mut hashes: Vec<String> = records.into_iter().map(|(hash, _)| hash).collect();
+        hashes.sort();
+        hashes
+    }
+
+    /// Ruling 125 of the points plan: a file is measured by what it holds of each episode, so a file
+    /// of five episodes does not make a clip of the single episodes beside it. These serve, and
+    /// lesser copies of them cost the torrent nothing.
+    #[tokio::test]
+    async fn a_file_of_five_episodes_makes_a_clip_of_no_single_one() {
+        const ALL: &str = "Pack/Some.Show.S01E01E02E03E04E05.480p.mkv";
+        const FIVE: [(u32, u32); 5] = [(1, 1), (1, 2), (1, 3), (1, 4), (1, 5)];
+        let named = |folder: &str, height: u16| -> Vec<String> {
+            let name =
+                |(s, e): &(u32, u32)| format!("{folder}/Some.Show.S{s:02}E{e:02}.{height}p.mkv");
+            FIVE.iter().map(name).collect()
+        };
+        let (singles, lesser) = (named("Pack", 1080), named("Less", 720));
+        let alone = |paths: &'static [(u32, u32); 5], n: usize| std::slice::from_ref(&paths[n]);
+        let mut pack: Vec<Seen<'_>> = vec![((ALL, 4_000, 480, &FIVE), SDR)];
+        let hashes = ["less1", "less2", "less3", "less4", "less5"];
+        let mut others: Vec<Vec<Seen<'_>>> = Vec::new();
+        for n in 0..5 {
+            pack.push(((&singles[n], 900, 1080, alone(&FIVE, n)), SDR));
+            others.push(vec![((&lesser[n], 600, 720, alone(&FIVE, n)), SDR)]);
+        }
+        let mut torrents: Vec<(&str, &[Seen<'_>])> = vec![("pack", &pack)];
+        torrents.extend(
+            hashes
+                .iter()
+                .zip(&others)
+                .map(|(hash, of_it)| (*hash, &of_it[..])),
+        );
+        let slots: Vec<(u32, &str, &str)> = (1..=5).map(|e| (e, "pack", ALL)).collect();
+        let (app, mut data) = holding(&torrents, &slots).await;
+        for _ in 0..3 {
+            scan_over(&app, &mut data).await;
+        }
+        for (episode, path) in (1..).zip(&singles) {
+            let slot = slot_of_some_show(&app, episode).await;
+            assert_eq!(slot, Some(("pack".into(), path.clone())), "E0{episode}");
+        }
+        assert_eq!(hashes_in(&app).await, ["pack"]);
+    }
+
+    /// The same measure for a clip beside a double episode, which is half as large for each of its
+    /// two, and still far larger than the clip.
+    #[tokio::test]
+    async fn a_clip_beside_a_double_episode_is_a_clip() {
+        const BOTH: &str = "Pack/Some.Show.S01E01E02.1080p.DV.mkv";
+        const CLIP: &str = "Pack/Some.Show.S01E01.Inside.the.Episode.1080p.mkv";
+        let files: [Seen<'_>; 2] = [
+            ((CLIP, 120, 1080, &[(1, 1)]), SDR),
+            ((BOTH, 5_000, 1080, &[(1, 1), (1, 2)]), DOLBY),
+        ];
+        let slots = [(1, "pack", CLIP), (2, "pack", BOTH)];
+        let (app, mut data) = holding(&[("pack", &files)], &slots).await;
+        scan_over(&app, &mut data).await;
+        let slot = slot_of_some_show(&app, 1).await;
+        assert_eq!(slot, Some(("pack".into(), BOTH.into())));
+    }
+
+    /// A size of 0 is one the debrid service does not know yet, so nothing is far larger or far
+    /// smaller than such a file: an episode of 0 bytes beside a clip keeps its torrent.
+    #[tokio::test]
+    async fn an_episode_of_unknown_size_is_no_clip() {
+        const EPISODE: &str = "Pack/Some.Show.S01E01.1080p.mkv";
+        const CLIP: &str = "Pack/Some.Show.S01E01.Inside.the.Episode.480p.mkv";
+        const SINGLE: &str = "Single/Some.Show.S01E01.720p.mkv";
+        let pack: [Seen<'_>; 2] = [
+            ((CLIP, 120, 480, &[(1, 1)]), SDR),
+            ((EPISODE, 0, 1080, &[(1, 1)]), SDR),
+        ];
+        let single: [Seen<'_>; 1] = [((SINGLE, 1_500, 720, &[(1, 1)]), SDR)];
+        let torrents: [(&str, &[Seen<'_>]); 2] = [("pack", &pack), ("single", &single)];
+        let (app, mut data) = holding(&torrents, &[(1, "pack", EPISODE)]).await;
+        for _ in 0..2 {
+            scan_over(&app, &mut data).await;
+        }
+        assert_eq!(hashes_in(&app).await, ["pack"]);
+        let slot = slot_of_some_show(&app, 1).await;
+        assert_eq!(slot, Some(("pack".into(), EPISODE.into())));
+    }
+
+    /// A small file a person placed on the episode is no clip: they said it is the episode.
+    #[tokio::test]
+    async fn a_file_a_person_placed_on_the_episode_is_no_clip() {
+        const LARGE: &str = "Pack/Some.Show.S01E01.2160p.DV.mkv";
+        const SMALL: &str = "Pack/Other.Name.1080p.mkv";
+        for corrected in [true, false] {
+            let files: [Seen<'_>; 2] = [
+                ((LARGE, 9_000, 2160, &[(1, 1)]), DOLBY),
+                ((SMALL, 1_000, 1080, &[(1, 1)]), SDR),
+            ];
+            let (app, mut data) = holding(&[("pack", &files)], &[(1, "pack", LARGE)]).await;
+            if corrected {
+                let on = crate::torrents::Placement::Episodes {
+                    tmdb_id: 5,
+                    episodes: vec![(1, 1)],
+                };
+                let was = crate::torrents::Placement::Nothing { beside: None };
+                let correction =
+                    crate::corrections::fixtures::correction(SMALL, 1_000_000_000, was, on);
+                let corrections = vec![correction];
+                (app.store.put_corrections("pack".into(), corrections).await).unwrap();
+            }
+            scan_over(&app, &mut data).await;
+            let expected = if corrected { SMALL } else { LARGE };
+            let slot = slot_of_some_show(&app, 1).await;
+            assert_eq!(slot, Some(("pack".into(), expected.into())), "{corrected}");
+        }
+    }
+
+    /// Ruling 126 of the points plan: a file too small to serve beside its torrent's largest one
+    /// still protects the torrent, unless it is far smaller than the other copy's file too.
+    #[tokio::test]
+    async fn a_file_too_small_to_serve_still_protects_its_torrent() {
+        const LARGE: &str = "Pack/Some.Show.S01E01.2160p.DV.mkv";
+        const SMALL: &str = "Pack/Some.Show.S01E01.1080p.mkv";
+        const SINGLE: &str = "Single/Some.Show.S01E01.720p.mkv";
+        let single: [Seen<'_>; 1] = [((SINGLE, 1_500, 720, &[(1, 1)]), SDR)];
+        for (mb, left) in [(3_000, vec!["pack", "single"]), (120, vec!["single"])] {
+            let pack: [Seen<'_>; 2] = [
+                ((LARGE, 40_000, 2160, &[(1, 1)]), DOLBY),
+                ((SMALL, mb, 1080, &[(1, 1)]), SDR),
+            ];
+            let torrents: [(&str, &[Seen<'_>]); 2] = [("pack", &pack), ("single", &single)];
+            let (app, mut data) = holding(&torrents, &[(1, "pack", LARGE)]).await;
+            for _ in 0..3 {
+                scan_over(&app, &mut data).await;
+            }
+            assert_eq!(hashes_in(&app).await, left, "{mb} MB");
+        }
+    }
+
+    /// Ruling 127 of the points plan: where one of two versions of a double episode is too small to
+    /// serve, every slot that names it goes to the other in one step.
+    #[tokio::test]
+    async fn the_slots_of_a_small_version_of_a_double_episode_leave_it_together() {
+        const SMALL: &str = "Pack/Some.Show.S01E01E02.1080p.BluRay.mkv";
+        const LARGE: &str = "Pack/Some.Show.S01E01E02.1080p.WEB-DL.mkv";
+        let files: [Seen<'_>; 2] = [
+            ((SMALL, 1_000, 1080, &[(1, 1), (1, 2)]), SDR),
+            ((LARGE, 5_000, 1080, &[(1, 1), (1, 2)]), SDR),
+        ];
+        let slots = [(1, "pack", SMALL), (2, "pack", SMALL)];
+        let (app, mut data) = holding(&[("pack", &files)], &slots).await;
+        for scan in 1..=2 {
+            scan_over(&app, &mut data).await;
+            for episode in [1, 2] {
+                let slot = slot_of_some_show(&app, episode).await;
+                let expected = Some(("pack".to_string(), LARGE.to_string()));
+                assert_eq!(slot, expected, "E0{episode} after scan {scan}");
+            }
+            let shown = shown_files(&app).await;
+            let shown: Vec<&str> = shown.iter().map(|(_, path)| path.as_str()).collect();
+            assert_eq!(shown, [LARGE], "after scan {scan}");
+        }
+    }
+
     /// Two versions of a double episode in one torrent: the slots of both episodes leave the lesser
     /// version in one step, or not at all where one of them may not, so the tree shows the file the
     /// slots name and the next scan changes nothing. A slot another torrent serves, or may serve
@@ -27341,7 +27648,8 @@ mod scan_tick_tests {
             ("both on the lesser", [on(LESSER); 2], [on(BETTER); 2]),
             // As a build before this one left them.
             ("half way", [on(BETTER), on(LESSER)], [on(BETTER); 2]),
-            ("a pick of E02", [on(LESSER); 2], [on(LESSER); 2]),
+            // A pick names the release, and either version is of it (ruling 123).
+            ("a pick of E02", [on(LESSER); 2], [on(BETTER); 2]),
             ("E02 turned away", [on(LESSER); 2], [on(LESSER); 2]),
             (
                 "another serves E02",
@@ -27383,15 +27691,7 @@ mod scan_tick_tests {
                     let picked = vec![(crate::store::episode_slot(5, 1, 2), mark)];
                     app.store.put_slot_picks(picked).await.unwrap();
                 }
-                "E02 turned away" => {
-                    let scope = crate::turned_away::Scope::Episode {
-                        show: 5,
-                        season: 1,
-                        episode: 2,
-                    };
-                    let row = crate::turned_away::fixtures::row("pack", scope, vec![], 1);
-                    app.store.turn_away(vec![row]).await.unwrap();
-                }
+                "E02 turned away" => app.store.turn_away(vec![pack_for(2)]).await.unwrap(),
                 _ => {}
             }
             for scan in 1..=2 {
@@ -27409,6 +27709,10 @@ mod scan_tick_tests {
                 expected.dedup();
                 assert_eq!(shown, expected, "{case} after scan {scan}");
             }
+            if case == "a pick of E02" {
+                let marks = app.store.try_live_slot_picks().await.unwrap();
+                assert_eq!(marks.len(), 1, "the mark goes with the slot");
+            }
             // Nothing is left waiting for a move that never comes.
             let records = app.store.all_torrents().await;
             let prefs = &app.config.get().acquisition.prefs;
@@ -27418,7 +27722,7 @@ mod scan_tick_tests {
             let judged = &tables.judged;
             let (_, rec) = records.iter().find(|(hash, _)| hash == "pack").unwrap();
             let rec = judged.as_judged("pack", rec);
-            for serving in crate::selection::episode_files(judged, "pack", &rec, 5, prefs) {
+            for serving in crate::selection::episode_files(judged, "pack", &rec, 5, None, prefs) {
                 let quality = serving.1.quality();
                 assert!(!crate::points::Rank::due(quality.as_ref()), "{case}");
             }
@@ -27438,14 +27742,14 @@ mod scan_tick_tests {
         let (lesser, better) = (Some(("pack", LESSER)), Some(("pack", BETTER)));
         let first = Some(("single", FIRST));
         let second = Some(("single", SECOND));
-        // Whether a pick holds E01 on the pack, what E01 and E02 name before, and what E02 names
-        // after.
+        // Whether the pack is turned away for E01, which keeps that slot where it is, what E01 and
+        // E02 name before, and what E02 names after.
         let cases: [(&str, bool, [Named; 2], Named); 3] = [
-            ("no slot beside a pick", true, [lesser, None], lesser),
+            ("no slot beside one held", true, [lesser, None], lesser),
             ("no slot beside a single", false, [first, None], better),
             ("a worse single", true, [lesser, second], second),
         ];
-        for (case, picked, before, after) in cases {
+        for (case, turned_away, before, after) in cases {
             let app = never_dolby_vision().await;
             let mut data = Vec::new();
             let files: [ShowFile<'_>; 2] = [
@@ -27475,10 +27779,8 @@ mod scan_tick_tests {
                 let slot = crate::store::episode_slot(5, 1, episode);
                 app.store.put_selection(slot, entry).await.unwrap();
             }
-            if picked {
-                let mark = crate::selection::fixtures::mark("pack");
-                let picks = vec![(crate::store::episode_slot(5, 1, 1), mark)];
-                app.store.put_slot_picks(picks).await.unwrap();
+            if turned_away {
+                app.store.turn_away(vec![pack_for(1)]).await.unwrap();
             }
             let names = crate::vfs::EpisodeNames::Canonical;
             let built = update_vfs(&app, &data, None, names, &Default::default()).await;
@@ -27525,12 +27827,9 @@ mod scan_tick_tests {
                 hash: "pack".into(),
                 file_path: neighbour.into(),
             };
-            app.store
-                .put_selection(second.clone(), entry)
-                .await
-                .unwrap();
-            let picks = vec![(second, crate::selection::fixtures::mark("pack"))];
-            app.store.put_slot_picks(picks).await.unwrap();
+            app.store.put_selection(second, entry).await.unwrap();
+            // Turned away for E02, the pack keeps that slot where it is.
+            app.store.turn_away(vec![pack_for(2)]).await.unwrap();
             for scan in 1..=2 {
                 scan_over(&app, &mut data).await;
                 let slots = (
@@ -27651,9 +27950,10 @@ mod scan_tick_tests {
                     ..plain()
                 },
             ),
+            // The other one is of the picked release too (ruling 123).
             (
                 "a pick of the one with fewer points",
-                0,
+                1,
                 Case {
                     heights: [2160, 1080],
                     points: |points| points.p2160.points = 0,

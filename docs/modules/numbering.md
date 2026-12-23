@@ -85,7 +85,10 @@ A pack of another cut that only has more episodes than TMDB's puts no file in a 
 Nor does a pack of a season numbered alike lose the episode it was fetched for because Cinemeta has a stale id for it (`a_stale_id_does_not_take_an_episode_from_its_pack`).
 
 With no translation, `episode_files()` gives what `vfs::show_episode_files` gives (`with_no_numbering_a_release_reads_as_before`), except for a clip about an episode that is listed before it.
-A file less than a quarter as large as the largest one of the episode does not have it (`selection::is_far_smaller`, ruling 119 of the points plan, `a_clip_listed_first_does_not_have_the_episode`), so no fetch or upgrade checks a release by a clip or puts a slot on one.
+A file `selection::is_a_clip` takes for one does not have the episode (rulings 119 and 125 of the points plan, `a_clip_listed_first_does_not_have_the_episode`, `a_file_is_measured_by_what_it_holds_of_an_episode`), so no fetch or upgrade checks a release by a clip or puts a slot on one.
+The slots ask the same function, but they also know which files an admin keeps or placed by a correction, and this module does not.
+The caller sets a corrected file's episodes beside these (`acquire::episode_files_as_corrected`), and nobody keeps a file of a release that is still being fetched.
+Where a kept file is left out all the same, a larger file of the episode is checked and gets the slot, and the next scan moves the slot to the kept one.
 
 A special keeps its number and does not decide the numbering, and neither does a search for one.
 A file that names no episode does not decide it either.

@@ -256,18 +256,10 @@ struct JudgedTorrent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SlotFile {
     pub(crate) path: String,
-    pub(crate) hold: SlotHold,
-}
-
-/// What an admin decided that keeps a slot from moving to another file of the torrent it names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SlotHold {
-    /// Nothing does.
-    Free,
-    /// A live pick's mark holds the slot, so it moves to no other file but a kept one.
-    Picked,
-    /// The torrent is turned away for the episode, or a pick of it is still open. It moves to none.
-    Stays,
+    /// The slot moves to no better file of the torrent: that is turned away for the episode, or a
+    /// pick of it is still open. A live pick's mark does not hold the slot to one file, since a pick
+    /// names the release (ruling 123 of the points plan).
+    pub(crate) stays: bool,
 }
 
 /// One file, as [`Judged`] holds it.
@@ -295,6 +287,8 @@ struct JudgedFile {
     /// It still has to be read for its picture ([`is_due_for_its_picture`]): by the reading job
     /// ([`files_to_see`]), or by the check of a copy that has not settled.
     kinds_due: bool,
+    /// A person placed it on its episodes by a correction ([`Judged::with_corrections`]).
+    placed_by_a_person: bool,
 }
 
 /// Put the kinds of a file on `quality`, the file's own or its release's: for the codec and the
@@ -519,6 +513,7 @@ impl Stored<'_> {
             named: NamedKinds::of_path(path),
             video: video.unwrap_or_default(),
             kinds_due: is_due_for_its_picture(path, video),
+            placed_by_a_person: false,
         }
     }
 
@@ -668,12 +663,13 @@ impl Judged {
     }
 
     /// These standings with the file each slot of `selection` names, for the episodes a torrent
-    /// holds in several files ([`crate::selection::episode_file`]). `hold` says what an admin decided
-    /// of a slot and the torrent it names. Called again, it says it anew.
+    /// holds in several files ([`crate::selection::episode_file`]). `stays` says of a slot and the
+    /// torrent it names whether it may move to another file of that ([`SlotFile::stays`]). Called
+    /// again, it says it anew.
     pub(crate) fn with_slots(
         mut self,
         selection: &[(String, SelectionEntry)],
-        hold: impl Fn(&str, &str) -> SlotHold,
+        stays: impl Fn(&str, &str) -> bool,
     ) -> Judged {
         for torrent in self.torrents.values_mut() {
             torrent.doubled.values_mut().for_each(|named| *named = None);
@@ -683,11 +679,54 @@ impl Judged {
             if let Some(named) = torrent.and_then(|torrent| torrent.doubled.get_mut(slot)) {
                 *named = Some(SlotFile {
                     path: entry.file_path.clone(),
-                    hold: hold(slot, &entry.hash),
+                    stays: stays(slot, &entry.hash),
                 });
             }
         }
         self
+    }
+
+    /// These standings with the files of `records`, those they were judged from, that a person
+    /// placed on an episode by one of `corrections`. No size makes a clip of such a file
+    /// ([`crate::selection::is_a_clip`]).
+    pub(crate) fn with_corrections(
+        mut self,
+        records: &[(String, TorrentRecord)],
+        corrections: &crate::corrections::AllCorrections,
+    ) -> Judged {
+        for (hash, rec) in records {
+            let of_it = corrections.of(hash);
+            let torrent = self.torrents.get_mut(&hash.to_ascii_lowercase());
+            let Some(torrent) = torrent.filter(|_| !of_it.is_empty()) else {
+                continue;
+            };
+            let files = rec.read_files().iter();
+            let as_listed = crate::rd_client::TorrentInfo {
+                files: files
+                    .map(|file| crate::rd_client::TorrentFile {
+                        id: 0,
+                        path: file.path.clone(),
+                        bytes: file.bytes,
+                        selected: 1,
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            for (path, correction) in crate::corrections::by_listed_path(of_it, &as_listed) {
+                if let Some(file) = torrent.files.get_mut(&path) {
+                    file.placed_by_a_person = matches!(correction.to, Placement::Episodes { .. });
+                }
+            }
+        }
+        self
+    }
+
+    /// Whether a person placed the file `path` of the torrent `hash` on its episodes.
+    pub(crate) fn is_placed_by_a_person(&self, hash: &str, path: &str) -> bool {
+        self.torrents
+            .get(&hash.to_ascii_lowercase())
+            .and_then(|torrent| torrent.files.get(path))
+            .is_some_and(|file| file.placed_by_a_person)
     }
 
     /// The file of the torrent `hash` that `slot` names, when it is one of an episode the torrent

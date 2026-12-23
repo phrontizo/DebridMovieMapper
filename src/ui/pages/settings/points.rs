@@ -619,7 +619,7 @@ fn copies_in<'a>(
             MediaKind::Movie => (rec.film_copy(tmdb_id).map(EpisodeFile::alone))
                 .into_iter()
                 .collect(),
-            MediaKind::Series => episode_files(judged, hash, rec, tmdb_id, prefs)
+            MediaKind::Series => episode_files(judged, hash, rec, tmdb_id, None, prefs)
                 .into_values()
                 .collect(),
         };
