@@ -1,6 +1,6 @@
 # `app_state.rs`
 
-`AppState` — `Clone` bundle of shared handles (provider, tmdb, cinemeta, vfs, store, repair, config, connections, env, jellyfin, http, scraper, engine, read_activity, reconcile_nudge, pick_nudge, scan_nudge, run_gate, jellyfin_gate, redundant_removal, jellyfin_events, first_scan, env_moved) carried by the scheduler's jobs.
+`AppState` — `Clone` bundle of shared handles (provider, tmdb, cinemeta, vfs, store, repair, config, connections, env, jellyfin, http, scraper, engine, read_activity, reconcile_nudge, pick_nudge, scan_nudge, run_gate, jellyfin_gate, redundant_removal, jellyfin_events, dedup_wait_said, first_scan, env_moved) carried by the scheduler's jobs.
 `config` is a `config::ConfigHandle`: each job reads it once at the start of a run (`ConfigHandle::get`), and the web UI once per request (`ui.md`), so every clone of the `AppState` sees a change from its next read (`config.md`).
 `connections` holds the four connections (`connections.md`), and `provider`, `tmdb_client`, `scraper` and `jellyfin_client` are its holders: `provider` is the `SwitchProvider` and `scraper` the `SwitchScraper`, under the types they always had, `tmdb_client` is its one TMDB client, and `jellyfin_client` is the `JellyfinHolder`, whose `get` gives the client at that moment.
 `AppState::build` puts the `SwitchScraper` inside one `NumberedScraper` (`scraper.md`), which is both `AppState::scraper` and the engine's, so every search names an episode by TMDB's number (`every_search_of_the_app_is_translated`).
@@ -19,6 +19,7 @@ A test `AppState` built by hand makes a channel of its own, so a test that wants
 Each prune reads what it judges on inside it: the records (`upgrade::prunable_after_swap`), and for a show's pack also the pack's slots and the show's other copies (`upgrade::PackSwap::coverage`).
 So no holder deletes a torrent another's judgement rests on, and each reads after the other's deletes.
 Each takes it while it holds `run_gate` for reading, never before.
+`dedup_wait_said` is the end of the day after a changed setting that dedup last wrote to the log, so it writes each one once (`tasks.md`).
 `jellyfin_events` is an `Arc<AtomicU64>` holding the unix time of the last event from Jellyfin's Webhook plugin that `jellyfin_sync::apply_event` applied, or 0 for none.
 A move to another Jellyfin server sets it back to 0, since those events were the old server's.
 The webhook route sets it, and the Jellyfin job reads it to back its full read off to hourly (`scheduler.md`).

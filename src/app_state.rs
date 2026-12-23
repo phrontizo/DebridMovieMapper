@@ -157,6 +157,10 @@ pub struct AppState {
     /// read off to hourly while events arrive (`jellyfin_sync::full_read_due`). Kept in memory, so
     /// a restart starts with none.
     pub jellyfin_events: Arc<std::sync::atomic::AtomicU64>,
+    /// The end of the day after a changed setting that dedup last said it waits for
+    /// (`tasks::dedup_owned`), in Unix time, 0 for none: it says each one once and not on every
+    /// scan. Kept in memory, so a restart says it again.
+    pub dedup_wait_said: Arc<std::sync::atomic::AtomicU64>,
     /// How far the first read of the library has got ([`FirstScan`]).
     pub first_scan: Arc<FirstScan>,
     /// The moved variables the environment sets (`settings::env_set`), read once at start-up, which
@@ -255,6 +259,7 @@ impl AppState {
             jellyfin_gate: Arc::new(crate::account_move::RunGate::default()),
             redundant_removal: Arc::new(tokio::sync::Mutex::new(())),
             jellyfin_events: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            dedup_wait_said: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             first_scan: Arc::new(FirstScan::default()),
             env_moved: crate::settings::env_set(&|name| std::env::var(name).ok()).into(),
         })

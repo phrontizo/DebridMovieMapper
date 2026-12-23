@@ -154,6 +154,7 @@ A ruling named by a letter was made while the plan (`docs/superpowers/plans/2026
     So a 1080p file in Russian is replaced by a 720p release in the right language when that is the best one ready.
 21. A copy above the resolution cap with the wrong sound is replaced whatever `ALLOW_RESOLUTION_DOWNGRADE` says, as a stopgap is.
     That setting protects a copy that is only too large (my call).
+    Superseded on 23 December 2026 by rule 26 of the points design (`2026-12-21-points-design.md`): the setting is gone, and such a copy is compared by its points.
 22. An admin's pick does not protect a file with the wrong sound: its mark holds nothing for that slot, as a mark on a turned-away copy holds nothing.
     A pick was checked by one file of its release, so this arises only for the other files of a picked pack (my call).
 23. A film with no slot that several copies hold is served from the one with the most bytes.

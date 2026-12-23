@@ -81,6 +81,7 @@ DMM chose those releases by its score, and nothing on a page shows what else the
 17. The upgrade engine still upgrades a pick, judged against the pick's own score, but never to a release that was passed over for that slot. A release that is new, or that was ranked below the pick and is better now, can replace it.
 18. Dedup and the selection repoint never move a slot away from a picked release while it holds the slot.
 19. A pick above `MAX_RESOLUTION` stays while `ALLOW_RESOLUTION_DOWNGRADE` is off, and takes part in upgrades again when the limit is raised to cover it or downgrades are allowed (watchlists design, "Stages").
+    Superseded on 23 December 2026 by rules 12 and 26 of the points design (`2026-12-21-points-design.md`).
 20. A pick ends when it is replaced, by an upgrade or another pick, or when its copy is removed. A pick does not put the title on a list and does not keep it.
     Changed on 23 December 2026 for a pick made above the resolution limit: when DMM gives the slot to another release and the picked copy stays in the account, the pick only sleeps, and it holds the slot again once DMM gives the slot back.
     Until then its mark holds nothing.

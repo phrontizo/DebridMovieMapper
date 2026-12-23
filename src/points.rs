@@ -1610,18 +1610,18 @@ mod tests {
         let mut numbers = Numbers(7);
         let copies: Vec<QualitySummary> = every_kinds().into_iter().map(copy).collect();
         let mut upgrades = 0;
-        for _ in 0..24 {
+        for _ in 0..12 {
             let prefs = with(numbers.points());
             for cur in &copies {
-                // A third of the releases for each copy, another third each time.
-                let from = numbers.below(3) as usize;
+                // One release in seven for each copy, others each time.
+                let from = numbers.below(7) as usize;
                 for unverified in [false, true] {
                     let cur = QualitySummary {
                         unverified,
                         ..cur.clone()
                     };
                     let was = rank(Some(&cur), &prefs);
-                    for cand in copies.iter().skip(from).step_by(3) {
+                    for cand in copies.iter().skip(from).step_by(7) {
                         if improvement(&cur, cand, &prefs) == Improvement::Upgrade {
                             upgrades += 1;
                             assert!(

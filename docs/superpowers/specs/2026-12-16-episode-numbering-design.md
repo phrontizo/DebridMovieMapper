@@ -134,6 +134,7 @@ For the pick above the cap the owner chose between keeping the copy until an adm
 20. A picked copy above the cap is a stopgap.
     The upgrade engine replaces it with the best ready release within the cap that passes its checks, staged as the engine stages any upgrade, whether or not `ALLOW_RESOLUTION_DOWNGRADE` is on, and never with a release the pick passed over (ready only: my call, after the builder's check).
     This replaces rule 19 of the part 3 design for picks made with "Pick anyway"; a pick that went over the cap because the cap was lowered later keeps rule 19.
+    Superseded where it names `ALLOW_RESOLUTION_DOWNGRADE` on 23 December 2026 by rule 26 of the points design (`2026-12-21-points-design.md`): that setting is gone.
 21. Dedup and the repoint treat the copy as any pick (part 3, rule 18).
 
 ### Pages

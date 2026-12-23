@@ -116,6 +116,7 @@ The first line that applies decides:
 | Any other | `Upgrade` for at least the step more points |
 
 The first line alone is `may_be_taken`: a release it lets through replaces a pick made above the highest resolution, whatever the points (rule 12, `upgrade.md`).
+One whose resolution is not known does not, unless the size of its file's image is known and within the limit (ruling 102 of the points plan).
 `best_to_be_had` gives the quality none of those releases ranks above, which spares a search that could find nothing (`no_release_that_may_be_taken_ranks_above_the_best_to_be_had`).
 No line asks whether the copy is above the highest resolution (rule 26, `a_copy_above_the_highest_resolution_is_compared_by_its_points`).
 

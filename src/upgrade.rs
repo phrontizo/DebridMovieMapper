@@ -267,7 +267,7 @@ impl<'a> UpgradePass<'a> {
 
     /// [`UpgradePass::faulted`], for a moment's read or write.
     fn faults(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<String>> {
-        self.faulted.lock().unwrap_or_else(|e| e.into_inner())
+        lock(&self.faulted)
     }
 
     /// Note that a passing fault kept the release `hash` from being judged.
@@ -288,10 +288,7 @@ impl<'a> UpgradePass<'a> {
     /// Note that nothing was found that could take the place of the file `path` of the torrent
     /// `hash`, which is of a ruled-out kind ([`log_never`]).
     fn note_nothing_replaces(&self, hash: &str, path: &str) {
-        self.nothing_replaces
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert((hash.to_ascii_lowercase(), path.to_string()));
+        lock(&self.nothing_replaces).insert((hash.to_ascii_lowercase(), path.to_string()));
     }
 
     /// The translations in force that the visit of the show `show` searches and reads by: read
@@ -299,10 +296,7 @@ impl<'a> UpgradePass<'a> {
     /// A release is then read in the numbering it was found by, even when another translation of
     /// the show comes into force while the visit runs ([`UpgradePass::numbers_moved`]).
     fn numberings_of(&self, show: u64) -> std::sync::Arc<crate::numbering::Numberings> {
-        let mut held = self
-            .show_numberings
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut held = lock(&self.show_numberings);
         match &*held {
             Some((visited, numberings)) if *visited == show => numberings.clone(),
             _ => {
@@ -318,17 +312,14 @@ impl<'a> UpgradePass<'a> {
     /// another show is visited. A table that cannot be read holds no reading (rule 11 of the
     /// unread-files design), and each file is then read.
     async fn readings_of(&self, show: u64) -> std::sync::Arc<crate::languages::Readings> {
-        if let Some((visited, readings)) =
-            &*self.show_readings.lock().unwrap_or_else(|e| e.into_inner())
-        {
+        if let Some((visited, readings)) = &*lock(&self.show_readings) {
             if *visited == show {
                 return readings.clone();
             }
         }
         let read = self.app.store.try_all_readings().await.unwrap_or_default();
         let readings = std::sync::Arc::new(read);
-        *self.show_readings.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some((show, readings.clone()));
+        *lock(&self.show_readings) = Some((show, readings.clone()));
         readings
     }
 
@@ -348,10 +339,7 @@ impl<'a> UpgradePass<'a> {
     /// Start the visit of the show `show`: its numbering is read now, before any search.
     fn visit_show(&self, show: u64) {
         let numberings = self.app.store.numberings();
-        *self
-            .show_numberings
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some((show, numberings));
+        *lock(&self.show_numberings) = Some((show, numberings));
     }
 
     /// The IMDb id to search the show `show` by: the one its translation in force was read under,
@@ -1020,10 +1008,7 @@ where
 /// titles it visited: the last search for each found nothing that could take its place, and it stays
 /// until one does (rule 22 of the points design).
 fn log_never(app: &UpgradePass<'_>) {
-    let nothing_replaces = app
-        .nothing_replaces
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let nothing_replaces = lock(&app.nothing_replaces);
     if !nothing_replaces.is_empty() {
         info!(
             "upgrade: {} copies of a kind an admin ruled out have nothing to replace them; they stay until a release turns up",
@@ -6396,9 +6381,7 @@ fn with_memo<T: Default, R>(
     app: &AppState,
     f: impl FnOnce(&mut T) -> R,
 ) -> R {
-    let mut memo = memo
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut memo = lock(memo);
     memo.retain(|(w, _)| w.strong_count() > 0);
     let me = std::sync::Arc::as_ptr(&app.engine);
     let i = match memo.iter().position(|(w, _)| std::ptr::eq(w.as_ptr(), me)) {
@@ -6658,7 +6641,7 @@ fn note_unanswered(app: &UpgradePass<'_>, kind: MediaKind, tmdb_id: u64, hash: &
     if !app.counts_unanswered {
         return;
     }
-    let mut seen = app.unanswered.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seen = lock(&app.unanswered);
     if !seen.insert(key.clone()) {
         return;
     }
@@ -11461,6 +11444,7 @@ mod tests {
             jellyfin_gate: Arc::new(crate::account_move::RunGate::default()),
             redundant_removal: Arc::new(tokio::sync::Mutex::new(())),
             jellyfin_events: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            dedup_wait_said: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             first_scan: Arc::new(crate::app_state::FirstScan::default()),
             env_moved: Arc::from([]),
         }
@@ -20215,16 +20199,17 @@ mod tests {
     /// Finding G3 of the re-review of Task 6 and ruling 61 of the points plan: a release that never
     /// gets past such a fault, or whose add or first lookup the debrid service fails every time
     /// (finding G4), is passed over from the fourth pass. 61 films without their subtitles, or the
-    /// 61 episodes of a torrent, have such a release each, and the good film behind them is reached.
+    /// 61 episodes of a torrent, have such a release each, one after another of `faults`, and the good
+    /// film behind them is reached.
     async fn a_release_that_never_gets_past_a_fault_starves_no_title(
-        fault: Fault,
+        faults: &[Fault],
         of_a_show: bool,
     ) {
         const MANY: u32 = 61;
         const GOOD: u64 = 500;
         let mut copies = Vec::new();
         let mut offers = vec![offer((GOOD, None), "hgood", "1080p.WEB-DL", english())];
-        for n in 1..=MANY {
+        for (n, &fault) in (1..=MANY).zip(faults.iter().cycle()) {
             let wanted = if of_a_show {
                 episode_wanted((1, n))
             } else {
@@ -20250,32 +20235,33 @@ mod tests {
         for _ in 1..=9 {
             shelf.pass().await;
         }
-        let case = format!("{fault:?}, of a show: {of_a_show}");
+        let case = format!("{faults:?}, of a show: {of_a_show}");
         assert_eq!(shelf.serves(movie_slot(GOOD)).await, "hgood", "{case}");
         let added = shelf.added();
         assert_eq!(added.len(), 3 * MANY as usize + 1, "{case}");
         let times = |hash: String| added.iter().filter(|h| **h == hash).count();
-        assert!((1..=MANY).all(|n| times(format!("hbad{n}")) == 3), "{case}");
+        for (n, fault) in (1..=MANY).zip(faults.iter().cycle()) {
+            assert_eq!(times(format!("hbad{n}")), 3, "{fault:?} in {case}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
     async fn films_whose_releases_never_get_past_a_fault_starve_no_title() {
-        for fault in [
+        let faults = [
             Fault::SelectionFails,
             Fault::NoFilesYet,
             Fault::ReadyWithNoFiles,
             Fault::Refused(502),
             Fault::Refused(408),
             Fault::LookupFails(404),
-        ] {
-            a_release_that_never_gets_past_a_fault_starves_no_title(fault, false).await;
-        }
+        ];
+        a_release_that_never_gets_past_a_fault_starves_no_title(&faults, false).await;
     }
 
     #[tokio::test(start_paused = true)]
     async fn episodes_whose_releases_never_get_past_a_fault_starve_no_title() {
         for fault in [Fault::NoFilesYet, Fault::LookupFails(404)] {
-            a_release_that_never_gets_past_a_fault_starves_no_title(fault, true).await;
+            a_release_that_never_gets_past_a_fault_starves_no_title(&[fault], true).await;
         }
     }
 
@@ -23509,6 +23495,35 @@ mod tests {
             assert_eq!(shelf.added(), ["hnew"], "{case}");
             assert_eq!(shelf.serves(slot_of(E1)).await, "hnew", "{case}");
         }
+    }
+
+    /// Ruling 114 of the points plan: a pack holds episodes 1 to 3 in one file and episodes 2 and 3
+    /// in a better one that starts inside it. The slots of both go to the better file together, and
+    /// episode 1 stays. The 720p single on offer is worth less than that file, so it is not fetched.
+    #[tokio::test]
+    async fn episodes_go_together_to_a_better_file_that_starts_inside_the_one_they_play() {
+        let q480 = QualitySummary {
+            resolution: 480,
+            ..q1080_web()
+        };
+        let (all, two) = ("S.S01E01E02E03.480p.mkv", "S.S01E02E03.1080p.mkv");
+        let files = vec![
+            episode_file_of(all, &[E1, E2, E3], q480),
+            episode_file_of(two, &[E2, E3], q1080_web()),
+        ];
+        let record = crate::torrents::fixtures::added_directly(vec![the_show()], files);
+        let held = ("hold", record, vec![english(), english()]);
+        let single = offer(episode_wanted(E2), "hsingle", "720p.WEB-DL", english());
+        let shelf = Shelf::with_slots(vec![held], vec![single]).await;
+        for day in 1..=3 {
+            shelf.day().await;
+            for (episode, path) in [(E1, all), (E2, two), (E3, two)] {
+                let entry = shelf.app.store.get_selection(slot_of(episode)).await;
+                let named = entry.map(|entry| entry.file_path);
+                assert_eq!(named.as_deref(), Some(path), "{episode:?} on day {day}");
+            }
+        }
+        assert!(shelf.added().is_empty(), "{:?}", shelf.added());
     }
 
     /// The episodes 1 to `count` of season 1.

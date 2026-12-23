@@ -6,7 +6,7 @@ The design is `docs/superpowers/specs/2026-11-29-settings-page-design.md`, whose
 
 ## The record
 
-`Settings` has eight groups: `debrid` (the provider, its token, `SCRAPER_ADDON_URL`, `SCRAPER_PROXY_URL` and `SCRAPER_MIN_INTERVAL_MS`), `tmdb` (`TMDB_API_KEY`), `jellyfin` (the three Jellyfin values), `quality` (`MAX_RESOLUTION`, the two languages, `PREFER_HEVC` and `PREFER_HDR`), `library` (`REMOVAL_DELAY_SECS`, `FETCH_BUDGET_PER_RUN` and `EPISODE_FILE_NAMES`), `upgrades` (the three upgrade values and the two removal switches), `advanced` (the four intervals, the two acquisition timeouts, `MAX_ACQUIRE_ATTEMPTS` and `CDN_FIRST_READ_MB`) and `identity`.
+`Settings` has eight groups: `debrid` (the provider, its token, `SCRAPER_ADDON_URL`, `SCRAPER_PROXY_URL` and `SCRAPER_MIN_INTERVAL_MS`), `tmdb` (`TMDB_API_KEY`), `jellyfin` (the three Jellyfin values), `quality` (`MAX_RESOLUTION`, the two languages, `PREFER_HEVC` and `PREFER_HDR`), `library` (`REMOVAL_DELAY_SECS`, `FETCH_BUDGET_PER_RUN` and `EPISODE_FILE_NAMES`), `upgrades` (the three upgrade values and the switch that removes duplicates), `advanced` (the four intervals, the two acquisition timeouts, `MAX_ACQUIRE_ATTEMPTS` and `CDN_FIRST_READ_MB`) and `identity`.
 `debrid.provider` is `"realdebrid"` or `"torbox"`, and `debrid.token` is that provider's token, so the two token variables share one field.
 `identity` holds the debrid account and the Jellyfin server the record's values belong to, each as the id the provider or the server gives it, kept as text exactly as it was sent (`DebridProvider::account_id`, `JellyfinClient::server_id`).
 A seeded record has neither, and the first scan tick whose connection answers fills in the one that is missing (`AppState::record_identity`, `tasks.md`).

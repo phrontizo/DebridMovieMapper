@@ -65,6 +65,7 @@ The Settings page groups the rest:
 7. A field accepts what the environment variable accepted, with the same limits. A value outside them is refused with the reason beside the field, and nothing in that form is saved.
 8. A secret is never shown back: the provider token, the TMDB key, the Jellyfin key, the proxy address, and the release search address, which can hold the provider token. The page says whether each is set. Leaving the field empty keeps the stored one, and an optional one has a separate control to clear it.
 9. Three switches delete: `DEDUP_REMOVE_DUPLICATES`, `ALLOW_RESOLUTION_DOWNGRADE` and the upgrade engine. Each carries a sentence saying what it deletes, and a save that turns one on needs a tick that says the admin has read it.
+   Superseded for `ALLOW_RESOLUTION_DOWNGRADE` on 23 December 2026 by rule 26 of the points design (`2026-12-21-points-design.md`): that setting is gone, and two switches are left.
 10. Fields that can bring a removal forward carry a sentence saying so, with no tick: the removal delay, the resolution limit, the two languages and the stall timeout (the stall timeout's added with the build of 12 December 2026, which also says that a copy added at the debrid service can be deleted).
 11. `EPISODE_FILE_NAMES` carries a sentence saying that a change renames every episode file and that a media server reads the library again.
 
@@ -161,6 +162,7 @@ Decided by the owner after the first draft:
 
 - Removing duplicates is on by default.
 - A copy above `MAX_RESOLUTION` stays as it is while `ALLOW_RESOLUTION_DOWNGRADE` is off, which remains the default. It may be a release the admin picked on purpose (stage 2 of the watchlists design). It takes part in upgrades again once the limit is raised to cover it, or once downgrades are allowed.
+  Superseded on 23 December 2026 by rule 26 of the points design (`2026-12-21-points-design.md`).
 - Rule 3 and the constraint on `compose.yml`: the warning names only a variable whose value differs, so the two Jellyfin lines compose sets do not warn on every start.
 
 ## Left to the builder

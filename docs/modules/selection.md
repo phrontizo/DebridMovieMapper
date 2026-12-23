@@ -25,6 +25,8 @@ Every slot that names one goes in one step to the file that serves its episode, 
 That includes a pick, and a torrent turned away for the episode where no other copy has it.
 Two versions of a double episode (`S01E01E02`) in one torrent both start at the same episode, and either may take the slot of each episode from the other.
 Every slot that names the one version and an episode the other carries too moves in one step, or none does (`FileChoice::moves_to`, `the_slots_of_a_double_episode_move_to_its_better_version_together`).
+A file that starts at a later episode of the one the slots name is such a version too.
+Of episodes 1 to 3 in one file, 2 and 3 move together to a better file of those two, and 1 stays (`episodes_go_together_to_a_better_file_that_starts_inside_the_one_they_play`).
 None moves while the torrent is turned away for one of the episodes, since the tree would then show both versions; the one shown stays.
 A slot that names another torrent plays no part, and one that another torrent's copy serves better goes there in the same step.
 A slot that comes to a double file, from another torrent or from another file of its own, comes to the version its neighbour's slot names (`a_torrent_serves_a_double_episode_from_one_version`, `a_slot_comes_to_the_version_its_neighbour_names`).
@@ -121,7 +123,7 @@ A slot served by a turned-away copy moves onto an unchecked copy at any resoluti
 A slot whose title has no other copy is skipped before any file lookup, unless its torrent holds the episode in several files.
 Every other candidate file is ranked by what its path shows, however low its recorded quality ranks: `served_quality` never gives a higher resolution or source than it is given, but an admin can have given the lower one more points (`a_file_that_shows_less_than_its_pack_takes_a_slot_when_the_points_say_so`).
 A candidate's files are indexed once per plan, on its first lookup (`FileIndex`: a film's copy, or a show's files per first placed episode and its largest per later one, among the files the listing shows), so a pack offered for many slots is not looked through again for each one.
-The ranks are compared by `points::takes_slot` (`points.md`), which holds the first of the two exceptions above.
+The ranks are compared by `points::takes_slot` (`points.md`), which holds the exception above.
 `CopyOrder` puts the copies of a title in order for the pages, and moves nothing: the card names the first one's quality and the title's page lists them all (`ui.md`).
 A film's first copy is the one the library plays: the one its slot names, or, with no slot or a slot on a torrent no longer there or that does not hold the film any more, the largest one, as the VFS chooses it.
 It is told from the torrents the tree serves (`servable_torrents`), so a copy the instant repair hides, or whose corrections row does not decode, is never named as the one that plays (`a_card_names_no_copy_the_repair_hides`).

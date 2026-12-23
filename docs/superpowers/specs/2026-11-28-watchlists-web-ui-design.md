@@ -66,6 +66,7 @@ Agreed so far for the later stages:
   It lets an admin give points to each resolution, source, codec and kind of picture, and those points decide what DMM fetches, serves, replaces and removes.
 - A release picked above `MAX_RESOLUTION` stays while `ALLOW_RESOLUTION_DOWNGRADE` is off, which remains the default.
   It takes part in upgrades again when the limit is raised to cover it, or when downgrades are allowed.
+  Superseded on 23 December 2026 by rules 12 and 26 of the points design (`2026-12-21-points-design.md`): the setting is gone.
 - Stage 3 uses Kodi's built-in JSON-RPC interface, with no add-on.
   The service keeps a TCP connection to each box (port 9090), receives `Player.OnStop` and `VideoLibrary.OnUpdate`, reads the one item that changed, and does one full read on every connect.
   Kodi items are matched by file path.

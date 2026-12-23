@@ -1048,6 +1048,11 @@ struct FileChoice<'j, 'a> {
 impl<'a> FileChoice<'_, 'a> {
     /// The file the torrent serves `episode` from ([`episode_file`]).
     fn serving(&self, episode: (u32, u32)) -> Option<EpisodeFile<'a>> {
+        // Nearly every episode is held in one file. There is nothing to weigh then, so its names are
+        // not read.
+        if let [only] = self.placed.get(&episode)?.may_serve[..] {
+            return self.is_shown(only).then(|| EpisodeFile::alone(only));
+        }
         let choice = self.candidates(episode);
         let named = self.slots_file(episode);
         let named = named.filter(|named| !named.too_small_to_serve && self.is_shown(named.file));
@@ -1179,19 +1184,29 @@ impl<'a> FileChoice<'_, 'a> {
     }
 
     /// The files chosen between for `episode`: those that carry it first and any kept one, with the
-    /// file the slot names and the other versions of that, which start at the same episode. All of
+    /// file the slot names and the other versions of that. Such a version starts at the same episode
+    /// as the slot's file, or at a later one whose slot names that file too, as a file of episodes 2
+    /// and 3 beside one of 1 to 3: the two slots can then move together ([`Self::moves_to`]). All of
     /// them when that gives none. With no slot on the torrent, a version it does not serve is none
     /// ([`Self::is_the_version_served`]).
     fn candidates(&self, episode: (u32, u32)) -> Vec<FileOfAnEpisode<'a>> {
         let named = self.slots_file(episode);
         let starts_at = named.and_then(|named| episodes_of(named.file).first());
+        let is_played_from_the_same = |first: &(u32, u32)| {
+            let of_the_first = self.slots_file(*first);
+            let paths = named.zip(of_the_first);
+            paths.is_some_and(|(this, first)| this.file.path == first.file.path)
+        };
         let mut weighed = self.weighed(episode);
         if named.is_none_or(|named| named.too_small_to_serve) {
             weighed.retain(|w| self.is_the_version_served(episode, w.file));
         }
         let is_one = |w: &FileOfAnEpisode| {
             let first = episodes_of(w.file).first();
-            w.standing == Standing::Kept || first == Some(&episode) || first == starts_at
+            w.standing == Standing::Kept
+                || first == Some(&episode)
+                || first == starts_at
+                || first.is_some_and(is_played_from_the_same)
         };
         if weighed.iter().any(is_one) {
             weighed.into_iter().filter(is_one).collect()

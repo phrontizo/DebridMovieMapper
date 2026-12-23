@@ -97,6 +97,7 @@ A ruling named by a number was made while the plan (`docs/superpowers/plans/2026
     That sum never decides a replacement.
 12. A pick is replaced as today: only by a release that was not passed over when it was picked, and then under rule 18.
     A pick above the highest resolution, or of a kind ruled out, is replaced by any such release that is within the limit and not ruled out, whatever the points.
+    A release whose resolution is not known does not replace a pick above the highest resolution, since nothing says that it is within the limit (ruling 102).
     The owner chose that for picks above the highest resolution, and I have applied it to ruled-out kinds (my call).
 
 ### Finding out the kind

@@ -1290,10 +1290,11 @@ async fn refused(ctx: &Ctx, group: Group, form: &Form, refusal: GroupRefusal) ->
 }
 
 /// Above a value group's form that was drawn before another save of the group (B-M7 of the final
-/// review), drawn again as the group is now.
-pub(crate) const STALE_FORM: &str = "These settings were changed after this form was drawn, \
-     from another tab or by another admin, so nothing was saved. They are shown as they are now: \
-     look at them again and save once more.";
+/// review), drawn again as the group is now. A form drawn by a build whose group was made up
+/// otherwise looks the same, so the sentence names both causes.
+pub(crate) const STALE_FORM: &str = "After this form was drawn, these settings were changed in \
+     another tab or by another admin, or DMM was updated, so nothing was saved. The settings are \
+     shown as they are now: look at them again and save once more.";
 
 /// Above a value group's form that carried no fingerprint (M5 of round 1), drawn again as the
 /// group is now.
@@ -2467,6 +2468,26 @@ mod tests {
         }
         let (_, page) = fixture().await.get("/ui/settings").await;
         assert!(!page.contains("allow_resolution_downgrade"));
+    }
+
+    /// A quality form the build before drew carries a fingerprint that counts the two switches for
+    /// HEVC and HDR. It saves nothing, since it may carry a tick this build cannot store, and the
+    /// sentence above it is true though nobody changed the settings.
+    #[tokio::test]
+    async fn a_quality_form_drawn_before_an_update_is_told_of_the_update() {
+        let f = fixture().await;
+        let stored = f.stored().await.quality;
+        // As that build hashed it.
+        let drawn = fingerprint_of(&serde_json::to_string(&stored).unwrap());
+        let (_, page) = f.get("/ui/settings").await;
+        let form = sent_by(&page, "/ui/settings/quality");
+        let form = with_value(&form, "quality_drawn", &drawn);
+        let resp = f.post("/ui/settings/quality", &form).await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body = body_text(resp).await;
+        assert!(body.contains(STALE_FORM), "{body}");
+        assert!(STALE_FORM.contains("or DMM was updated"), "{STALE_FORM}");
+        assert_eq!(f.stored().await.quality, stored);
     }
 
     /// The sentences of rules 9, 10 and 11 are on the page, each beside its field.

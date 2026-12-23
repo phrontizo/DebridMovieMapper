@@ -210,7 +210,7 @@ A staged copy the scan placed as a set that holds the title still stands.
 
 **Upgrades adopt only checked releases:** every staging site (movie `stage_and_verify`, per-episode `stage_episode_candidate`, pack correction, consolidation) adopts only a probe `VerifyResult::Pass` — an `Accept` (tracks couldn't be checked) deletes the staged torrent and moves on (`NoChange("unverifiable release")` / next candidate) **without** blacklisting it, and `rank_changes` / `rank_cached_pack_candidates` skip a candidate whose addon-reported file name is known and isn't MKV/MP4 (`known_unverifiable` — it could never pass), so an upgrade never swaps a checked copy for an unchecked one; an owned copy flagged `quality.unverified` is replaced by a checked cached release of at least as many points (see `points::improvement`), and every staged record's `QualitySummary::of` snapshot is `unverified: false`.
 All four share one staging head, `stage_and_await_cached` (add, select, cached poll; `FileSelection::Film` for a film, `AllVideos` otherwise).
-The movie and per-episode paths then check the staged copy with `check_staged` (the title check, then `staging_probe`), and pack correction, rule 26 and consolidation with `check_staged_pack`, which runs the same two checks on the files of a pack (see "A pack is read before its swap" below).
+The movie and per-episode paths then check the staged copy with `check_staged` (the title check, then `staging_probe`), and pack correction, rule 26 of the unread-files design and consolidation with `check_staged_pack`, which runs the same two checks on the files of a pack (see "A pack is read before its swap" below).
 Staging chooses files as the fetch does (ruling 8 of the re-match design).
 Every staging site reads the release's corrections before it adds it (`staging_corrections`); when they cannot be read nothing is added and the site defers as for a failed lookup (`staging_defers_when_the_release_s_corrections_cannot_be_read`).
 The film path checks the file the corrections place on the film (`corrections::checked_file`), else the file a fetch checks by its name among those no correction places (`acquire::named_target`): in a release of several features, the one named for the film (`FileSelection::Film`, `a_corrected_film_release_is_checked_on_the_file_named_for_the_film`).
@@ -218,7 +218,7 @@ A release with no correction takes its largest video, and one of several feature
 The per-episode path, pack correction and consolidation map the staged release's episodes with `acquire::episode_files_as_corrected`: a file a correction places gives the episodes it names, and any other file the episodes its name gives.
 So the file checked for the sample episode is the one the person said is that episode, and each slot a swap moves names the file corrected to its episode (`consolidation_maps_a_staged_pack_s_episodes_as_its_corrections_do`).
 The title check reads those corrections first (rule 16): when they place the checked file on the title and episode being checked, it matches without asking TMDB, and the release is neither discarded nor blacklisted for its name (`a_staged_release_corrected_to_the_film_passes_the_title_check`).
-A deferred probe defers the movie title, moves the per-episode path on to the next episode, moves consolidation on to the next candidate pack, and puts off a pack replaced whole (pack correction, and rule 26 below) until a later visit while the rest of the visit goes on (ruling AC of the unread-files plan).
+A deferred probe defers the movie title, moves the per-episode path on to the next episode, moves consolidation on to the next candidate pack, and puts off a pack replaced whole (pack correction, and rule 26 of the unread-files design below) until a later visit while the rest of the visit goes on (ruling AC of the unread-files plan).
 Every staging site records the adopted copy through `record_staged`: if the write of its record fails, the staged torrent is deleted and nothing is swapped or pruned.
 The movie path then defers the title, consolidation defers for the rest of the show (like any consolidation deferral) and pack correction the show visit, while on the per-episode path (phases (1) and (2)) `upgrade_episode_slot` maps the `Deferred` to `EpisodeUpgrade::Unsettled`: that episode is skipped for this pass and the visit carries on, its cursor stamped unless something else defers.
 A title check with no verdict (`TitleCheck::Unavailable`, TMDB unreachable) is a deferral too: the staged torrent is deleted and not blacklisted.
@@ -355,7 +355,7 @@ At its end a pass says once how many ruled-out copies it found nothing for, amon
 
 **A release whose check never answers is passed over** (ruling AL of the unread-files plan).
 A check that gives no answer ends a film's visit, and an episode's search, so the releases below it would never be tried and the release would be added and deleted on every pass.
-`turn_down` counts it for the title, once a pass, in `UNANSWERED`; from the third pass on, the film path, the episode searches, rule 26, pack correction and consolidation skip it for the title for a week, and try the releases below it (`a_release_whose_check_never_answers_is_passed_over_from_the_fourth_pass`).
+`turn_down` counts it for the title, once a pass, in `UNANSWERED`; from the third pass on, the film path, the episode searches, rule 26 of the unread-files design, pack correction and consolidation skip it for the title for a week, and try the releases below it (`a_release_whose_check_never_answers_is_passed_over_from_the_fourth_pass`).
 A week after the third pass it is tried again and its count starts from nothing, and passes a week or more apart do not add up (ruling 62 of the points plan, `a_release_that_gave_no_answer_is_tried_again_after_a_week`, `passes_with_no_answer_a_week_apart_do_not_add_up`).
 A passing fault (below) and an add the debrid service answers with a 408 or a 5xx, which is how TorBox's `success: false` arrives, count in the same way, since a release that never gets past one would use up an add of every pass (ruling 61 of the points plan, `films_whose_releases_never_get_past_a_fault_starve_no_title`, `episodes_whose_releases_never_get_past_a_fault_starve_no_title`).
 So does the first lookup after the add when it is answered with a 404 through every retry, a 408 or a 5xx (`NotStaged::LookupFailed`).
@@ -384,7 +384,7 @@ A release that lists files and no video among them is no such fault, whatever it
 The visit then notes no search as one that found nothing, so no file waits its week for it (`a_fault_that_passes_costs_neither_a_release_nor_a_search_its_week`).
 A fetch and a pick neither note nor ask (`a_pick_and_a_fetch_do_not_ask_what_was_of_no_use`).
 
-**A pack whose every copy has the wrong sound is replaced by one pack** before phase (1) (`replace_wrong_sound_packs`, rule 26).
+**A pack whose every copy has the wrong sound is replaced by one pack** before phase (1) (`replace_wrong_sound_packs`, rule 26 of the unread-files design).
 It takes a pack that is `Verified`, holds one season and could be deleted by the swap (`may_replace_whole`), whose every episode it serves, by its slot or with no slot as in rule 27, has a file with the wrong sound, one of them due a search.
 Files of a ruled-out kind may stand beside those with the wrong sound, since neither is worth keeping (`a_pack_of_wrong_sound_and_ruled_out_files_is_replaced_by_one_pack`).
 It searches as pack correction does and shares its body (`replace_pack`), against a bar of unknown quality for the wrong sound (`a_russian_season_is_replaced_by_one_english_pack`, `a_russian_season_is_replaced_by_one_english_pack_at_a_lower_resolution`).
@@ -408,13 +408,13 @@ Unchecked files alone, at as many points, still go one at a time.
 A pack above the ceiling is judged at each file as well (`a_pack_above_the_limit_is_judged_at_each_file`), and pack correction asks each file that is no stopgap to gain the step.
 
 **A pack still being read waits** (planning decision 3 of the unread-files plan, `languages::Judged::still_being_read`).
-While one of a pack's files is due a read and its newest reading is under a day old, neither rule 26 nor phase (2) replaces any of its files for their sound or for a ruled-out kind, and pack correction leaves it alone too.
+While one of a pack's files is due a read and its newest reading is under a day old, neither rule 26 of the unread-files design nor phase (2) replaces any of its files for their sound or for a ruled-out kind, and pack correction leaves it alone too.
 Once the rest is read and has the wrong sound, one pack replaces it; when the rest is still unread a day later, phase (2) replaces the files read (`a_pack_half_read_waits_a_day_for_the_rest`, `a_ruled_out_file_of_a_pack_half_read_waits_a_day_for_the_rest`, and for pack correction `a_pack_above_the_cap_half_read_waits_a_day_for_the_rest`).
 For a file of a ruled-out kind, those due for their picture alone count as well, so a pack read before DMM read pictures waits up to a day for the rest (`still_being_read_for_its_kinds`, ruling 54 of the points plan, `a_ruled_out_file_waits_a_day_for_the_pictures_of_its_pack`).
 A file an admin keeps is not waited for.
 
 **A pack is read before its swap** (rule 28 and ruling Z of the unread-files plan).
-Pack correction, rule 26 and consolidation read every file the swap puts in a slot and every other file the scan will place on an episode of the show (`pack_files_to_read`, `check_staged_pack`), so none of the pack's files is left due a read.
+Pack correction, rule 26 of the unread-files design and consolidation read every file the swap puts in a slot and every other file the scan will place on an episode of the show (`pack_files_to_read`, `check_staged_pack`), so none of the pack's files is left due a read.
 Only the files in a slot must pass.
 A file in no slot that fails has its reading stored and costs the pack nothing (`a_good_pack_with_a_russian_file_outside_its_slots_is_taken`).
 When the scan gives such a file the slot of an episode it alone holds, the next visit searches for that file by itself, and nothing else changes.
@@ -544,7 +544,7 @@ Since such an episode gets a slot in a pack added by hand too, it is upgraded th
 Phase (2) reads the pack this way too.
 Phase (1) reads the copy the singleton's slot serves at the file the slot names, whatever that file is placed on (`selection::episode_slot_quality`), as the selection repoint reads it.
 While the copy's files are unread, its own quality stands in.
-Pack correction and rule 26 read each episode's own file too, whatever the pack's largest file is (`pack_bars`, `each_show_phase_judges_an_episode_at_the_rank_dedup_gives_its_file`).
+Pack correction and rule 26 of the unread-files design read each episode's own file too, whatever the pack's largest file is (`pack_bars`, `each_show_phase_judges_an_episode_at_the_rank_dedup_gives_its_file`).
 A pack whose largest file has no quality still counts an episode file above the ceiling by that file's points, in phases (1) and (2) and in consolidation (`phase_two_judges_each_episode_by_its_own_file_and_keeps_one_above_the_ceiling`, `a_singleton_upgrade_never_moves_a_slot_off_a_pack_file_above_the_ceiling`, `consolidation_judges_each_episode_by_its_own_file_and_keeps_one_above_the_ceiling`).
 Consolidation judges a season pack by its release before staging it and, once it is staged, each episode at two files against the owned copies of that episode, at each file's `served_quality` (`consolidation_adopts_a_pack_only_when_its_files_read_as_well_as_the_owned_episodes`).
 One is the file its slot will name, the episode's first in `acquire::episode_files_as_corrected`, which the library plays at first.

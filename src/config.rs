@@ -1230,8 +1230,8 @@ impl std::fmt::Debug for Config {
 impl Config {
     /// Pure construction from raw optional values, for the tests that build a `Config`: the
     /// provider and TMDB key must be set, `db_path` and `port` are read as [`EnvOnly`] reads them,
-    /// and every other setting is at its parser's default. Both removal switches are off and there
-    /// is no Jellyfin.
+    /// and every other setting is at its parser's default. The removal of duplicates is off and
+    /// there is no Jellyfin.
     pub fn from_parts(
         rd_token: Option<String>,
         torbox_token: Option<String>,

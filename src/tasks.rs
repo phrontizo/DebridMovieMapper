@@ -4330,6 +4330,16 @@ impl<'a> CopyTable<'a> {
     }
 }
 
+/// The Unix time `at` to the minute, for a log line.
+fn utc_minute(at: u64) -> String {
+    let time = i64::try_from(at).ok();
+    time.and_then(|at| chrono::DateTime::from_timestamp(at, 0))
+        .map_or_else(
+            || format!("Unix time {at}"),
+            |time| time.format("%Y-%m-%d %H:%M UTC").to_string(),
+        )
+}
+
 /// The files of one torrent that hold a film or an episode, as [`copies_in`] gives them.
 struct FilesOfACopy<'a> {
     /// The one the torrent serves it from: a film's copy (rule 11), and for an episode the one
@@ -4565,10 +4575,18 @@ pub(crate) async fn dedup_owned(
     // A mistaken language setting, or mistaken points, can be put back for a day before it costs a
     // copy (rule 14 of the unread-files design, rule 27 of the points design).
     if decided.settling {
-        debug!(
-            "dedup: {}; nothing is planned this pass",
-            crate::selection::SETTLING
-        );
+        let last = decided.languages_changed_at.max(decided.points_changed_at);
+        let until = last
+            .unwrap_or(now)
+            .saturating_add(crate::languages::SETTLE_SECS);
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        if app.dedup_wait_said.swap(until, relaxed) != until {
+            info!(
+                "dedup: {}, so no duplicate is deleted before {}",
+                crate::selection::SETTLING,
+                utc_minute(until)
+            );
+        }
         return;
     }
     let (listed, leaving) = crate::keeping::listed_and_leaving(&lists);
@@ -6644,6 +6662,7 @@ pub(crate) mod test_support {
             jellyfin_gate: Arc::new(crate::account_move::RunGate::default()),
             redundant_removal: Arc::new(tokio::sync::Mutex::new(())),
             jellyfin_events: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            dedup_wait_said: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             first_scan: Arc::new(crate::app_state::FirstScan::default()),
             env_moved: Arc::from([]),
         }
@@ -20591,6 +20610,48 @@ mod dedup_owned_tests {
             dedup_now(&app, &torrents).await;
             assert_eq!(!deleted.lock().unwrap().is_empty(), removes, "{ago}");
         }
+    }
+
+    /// The log says once, at info level, until when dedup waits after a changed setting. A change
+    /// made meanwhile puts the end off, and is said again.
+    #[tokio::test]
+    async fn dedup_says_once_until_when_it_waits_after_a_changed_setting() {
+        let day = crate::languages::SETTLE_SECS;
+        let now = crate::now_unix_secs();
+        let (store, _, torrents, provider) = fixture().await;
+        let app = build_app(store.clone(), provider, true).await;
+        let scan_twice = async || {
+            let scans = async {
+                dedup_now(&app, &torrents).await;
+                dedup_now(&app, &torrents).await;
+            };
+            let ((), logs) = crate::test_log::capture_async(tracing::Level::INFO, scans).await;
+            logs
+        };
+        for (key, ago) in [
+            ("points_changed_at", 6 * 3600),
+            ("languages_changed_at", 60),
+        ] {
+            let changed = now - ago;
+            store
+                .set_ui_setting(key, changed.to_string())
+                .await
+                .unwrap();
+            let logs = scan_twice().await;
+            let until = utc_minute(changed + day);
+            assert_eq!(
+                logs.matches("no duplicate is deleted before").count(),
+                1,
+                "{logs}"
+            );
+            assert!(logs.contains(&until), "{until}: {logs}");
+        }
+        for key in ["points_changed_at", "languages_changed_at"] {
+            let long_ago = (now - 2 * day).to_string();
+            store.set_ui_setting(key, long_ago).await.unwrap();
+        }
+        let logs = scan_twice().await;
+        assert!(!logs.contains("is deleted before"), "{logs}");
     }
 
     /// [`dedup_owned`] over `torrents`, each one the tick can serve ([`servable`]), as the setting

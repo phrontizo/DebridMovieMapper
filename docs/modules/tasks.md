@@ -107,6 +107,7 @@ The copy of an open pick (a request that has not failed, decision 20 of the rele
 When any of those tables cannot be read, nothing is planned that pass and a warning says so (`dedup_removes_nothing_while_a_decided_table_cannot_be_read`, `keeps_that_cannot_be_read_delete_nothing`).
 The stored readings are one of those tables, since a dub DMM fetched counts as passed without its reading; one that does not decode leaves its file unread, which makes nothing redundant (`a_reading_that_cannot_be_read_deletes_nothing`).
 Nothing is planned, and no dry run logged, for a day after a language setting or the points changed (rule 14 of that design, `dedup_removes_nothing_for_a_day_after_a_language_setting_changed`; rule 27 of the points design, `for_a_day_after_the_points_changed_nothing_moves_and_nothing_goes`).
+One line at info level then says until when, and again only after a restart or when another change puts the end off (`dedup_says_once_until_when_it_waits_after_a_changed_setting`).
 A torrent that holds a title with a record added within `UPGRADE_IDLE_SECS` (`fresh_dedup_groups`: an upgrade swap may be in flight) is left out of the plan, dry-run log included, until the window passes.
 Where dedup prefers the old copy it would otherwise delete the just-staged one while the swap prunes the old one, losing both: a release in place of a pick made above the cap, or a consolidation pack that loses less than the step for an episode.
 The swap also re-checks that the staged copy is still owned before it prunes (`upgrade::prune_behind_staged`).
