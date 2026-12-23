@@ -70,6 +70,7 @@ The files are compared one by one, so a pack with one file in the wrong language
 The test is inert under `AUDIO_LANGUAGE=original` for a title with no recorded language.
 Dedup never consults `MAX_RESOLUTION`: a copy above it is never ranked down for it, since a corrective downgrade is the upgrade engine's job under `ALLOW_RESOLUTION_DOWNGRADE`.
 Known limit: with `ALLOW_RESOLUTION_DOWNGRADE` on, dedup ranks a copy above `MAX_RESOLUTION` by its points, so it can delete a copy within the limit, and the upgrade pass then replaces the copy above when a release within the limit is on offer.
+Two more things follow from the switch, since no slot moves onto a copy above the limit and none leaves one for a copy that ranks lower: a copy with the wrong sound can go on playing beside a right one above the limit, and a copy above the limit beside a lesser one within it.
 With the starting points it never deletes the copy of a higher resolution, and it does where an admin gives the lower one more points.
 A copy of a ruled-out kind costs no allowed copy, whatever its points, and goes once an allowed copy that was read is there (`dedup_keeps_a_ruled_out_copy_only_until_an_allowed_one_was_read`).
 A torrent is a candidate when it holds a duplicate, a copy that another torrent taking part serves at least as well, and is not protected (`keeping::protected`, rule 31 and ruling 23 of the plan, and a torrent holding a file TMDB has no episode for while it places no episode of that file's show).

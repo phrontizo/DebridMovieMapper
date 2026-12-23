@@ -500,6 +500,9 @@ pub(crate) struct CopyOrder {
     records: HashMap<String, TorrentRecord>,
     /// The torrent each film among them plays from, by lowercased hash.
     plays: HashMap<u64, String>,
+    /// The titles, as `(is_movie, tmdb_id)`, with a copy that can take a slot and whose file passed.
+    /// Only in one of these does a copy nobody has read go behind the others, as in [`best_of`].
+    one_passed: HashSet<(bool, u64)>,
     judged: Judged,
     turned_away: crate::turned_away::TurnedAway,
     prefs: crate::config::QualityPrefs,
@@ -507,14 +510,14 @@ pub(crate) struct CopyOrder {
 
 /// A copy's place in a [`CopyOrder`], the greater first: the film plays from it, it can serve a slot
 /// ([`gives_servable_copies`]), it was not turned away, the class of its file's languages, its file
-/// is not still to be read for them (as in [`best_of`]), and its rank.
+/// is not still to be read for them where a copy that passed is there ([`best_of`]), and its rank.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(crate) struct CopyPlace {
     plays: bool,
     servable: bool,
     not_turned_away: bool,
     class: u8,
-    read: bool,
+    not_behind_one_that_passed: bool,
     rank: points::Rank,
 }
 
@@ -542,6 +545,7 @@ impl CopyOrder {
         let mut order = CopyOrder {
             records: HashMap::new(),
             plays: HashMap::new(),
+            one_passed: HashSet::new(),
             judged: Judged::default(),
             turned_away: Default::default(),
             prefs: prefs.clone(),
@@ -598,6 +602,18 @@ impl CopyOrder {
             }
         }
         order.records = order.judged.all_as_judged(&compared).into_iter().collect();
+        let mut one_passed = HashSet::new();
+        for (hash, rec) in compared.iter().filter(|(hash, _)| there.contains_key(hash)) {
+            for title in &rec.titles {
+                let (place, standing) = order.judged_place(hash, rec, title.kind, title.tmdb_id);
+                let passed = matches!(standing, Standing::Passed { .. });
+                if passed && place.servable && place.not_turned_away {
+                    let film = title.kind == crate::scraper::MediaKind::Movie;
+                    one_passed.insert((film, title.tmdb_id));
+                }
+            }
+        }
+        order.one_passed = one_passed;
         order
     }
 
@@ -611,6 +627,17 @@ impl CopyOrder {
         kind: crate::scraper::MediaKind,
         tmdb: u64,
     ) -> CopyPlace {
+        self.judged_place(hash, rec, kind, tmdb).0
+    }
+
+    /// [`Self::place`], with what the file that speaks for the copy counts as.
+    fn judged_place(
+        &self,
+        hash: &str,
+        rec: &TorrentRecord,
+        kind: crate::scraper::MediaKind,
+        tmdb: u64,
+    ) -> (CopyPlace, Standing) {
         let hash = hash.to_ascii_lowercase();
         let rec = self.records.get(&hash).unwrap_or(rec);
         let film = kind == crate::scraper::MediaKind::Movie;
@@ -641,14 +668,16 @@ impl CopyOrder {
         };
         let turned_away =
             refuses(&[]) || (!episodes.is_empty() && episodes.iter().all(|e| refuses(&[*e])));
-        CopyPlace {
+        let behind = standing == Standing::Due && self.one_passed.contains(&(film, tmdb));
+        let place = CopyPlace {
             plays: film && self.plays.get(&tmdb) == Some(&hash),
             servable: gives_servable_copies(rec),
             not_turned_away: !turned_away,
             class: class_of(standing),
-            read: standing != Standing::Due,
+            not_behind_one_that_passed: !behind,
             rank: points::rank(quality.as_ref(), &self.prefs),
-        }
+        };
+        (place, standing)
     }
 }
 

@@ -850,7 +850,9 @@ fn scope_value(
 
 /// What a line holds and is: for a show, what the release holds; then its resolution, its source,
 /// its codec, its picture unless that is SDR, its size and its sound's languages, each that it has.
-/// The codec and the picture are those its points are counted from, in the same words.
+/// The four kinds are those its points are counted from, in the same words, and one DMM does not know
+/// is left out. A camera recording is of none of the sources that have points, and says that it is
+/// one.
 fn facts_text(line: &Line, show: bool, counts: &HashMap<u32, usize>) -> String {
     let info = &line.info;
     let mut parts = Vec::new();
@@ -860,20 +862,18 @@ fn facts_text(line: &Line, show: bool, counts: &HashMap<u32, usize>) -> String {
             None => holds_words(line.holds, counts),
         });
     }
-    if let Some(res) = info.resolution {
-        parts.push(format!("{res}p"));
-    }
-    if let Some(source) = source_words(info.source) {
-        parts.push(source.to_string());
-    }
     let kinds = info.kinds();
+    let words = |kind: Option<AKind>| kind.map(kind_words);
     let codec = kinds.codec.filter(|codec| *codec != Codec::Another);
     let picture = kinds.picture.filter(|picture| *picture != Picture::Sdr);
-    let named = codec
-        .map(AKind::Codec)
-        .into_iter()
-        .chain(picture.map(AKind::Picture));
-    parts.extend(named.map(|kind| kind_words(kind).to_string()));
+    let named = [
+        words(kinds.resolution.map(AKind::Resolution)),
+        words(kinds.source.map(AKind::Source))
+            .or_else(|| (info.source == Source::Cam).then_some("Camera")),
+        words(codec.map(AKind::Codec)),
+        words(picture.map(AKind::Picture)),
+    ];
+    parts.extend(named.into_iter().flatten().map(str::to_string));
     if let Some(bytes) = info.size_bytes {
         parts.push(size_text(bytes));
     }
@@ -895,18 +895,6 @@ fn holds_words(holds: Holds, counts: &HashMap<u32, usize>) -> String {
         },
         Holds::Seasons(first, last) => format!("Seasons {first} to {last}"),
         Holds::Unknown => "Episodes not known".to_string(),
-    }
-}
-
-/// A source as a line names it; none for a source the name does not say.
-fn source_words(source: Source) -> Option<&'static str> {
-    match source {
-        Source::Remux => Some("Remux"),
-        Source::BluRay => Some("BluRay"),
-        Source::Web => Some("WEB"),
-        Source::Hdtv => Some("HDTV"),
-        Source::Cam => Some("Camera"),
-        Source::Other => None,
     }
 }
 

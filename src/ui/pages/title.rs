@@ -2608,7 +2608,8 @@ mod tests {
 
     /// "What the library holds" lists the copy the library plays first, as the film's card names it,
     /// and a show's copies as the planners rank them: a season in Russian that is larger and has
-    /// more points comes after one in English, and so does one DMM has not read for its languages.
+    /// more points comes after one in English, and so does one DMM has not read for its languages, as
+    /// `plan_missing_episode_slots` has it.
     #[tokio::test]
     async fn the_copies_stand_in_the_order_dmm_ranks_them() {
         use crate::torrents::fixtures::{added_directly, episode_file, show};
@@ -2634,10 +2635,29 @@ mod tests {
             assert_eq!(items(&body, "holds"), order, "{case:?}");
         }
 
-        for of_the_larger in [Some("rus"), None] {
+        /// What DMM read of a copy's sound: `None` for a file it has not read, and no language for
+        /// one whose tracks tell nothing, which is unchecked.
+        type Sound = Option<&'static [&'static str]>;
+        const ENGLISH: Sound = Some(&["eng"]);
+        const RUSSIAN: Sound = Some(&["rus"]);
+        const UNCHECKED: Sound = Some(&[]);
+        const UNREAD: Sound = None;
+        /// The copies, each its resolution and its sound, and their resolutions in the order listed.
+        type Listed = (&'static [(u16, Sound)], &'static [u16]);
+        let cases: [Listed; 4] = [
+            (&[(1080, RUSSIAN), (720, ENGLISH)], &[720, 1080]),
+            (&[(1080, UNREAD), (720, ENGLISH)], &[720, 1080]),
+            // With none that passed, an unread copy goes by its points as any other does.
+            (&[(1080, UNREAD), (720, UNCHECKED)], &[1080, 720]),
+            (
+                &[(1080, UNREAD), (720, UNCHECKED), (576, ENGLISH)],
+                &[720, 576, 1080],
+            ),
+        ];
+        for (copies, order) in cases {
             let r = rig(Arc::new(MockScraper::default())).await;
             known(&r.store, MediaType::Show, 2, "Bravo", Some("tt0000002")).await;
-            for (n, resolution, sound) in [(41, 1080, of_the_larger), (42, 720, Some("eng"))] {
+            for (n, &(resolution, sound)) in (41..).zip(copies) {
                 let path = format!("Bravo.S01.{resolution}p/Bravo.S01E01.mkv");
                 let file = crate::torrents::FileRecord {
                     quality: Some(QualitySummary {
@@ -2655,22 +2675,56 @@ mod tests {
                     added_directly(vec![bravo], vec![file.clone()]),
                 )
                 .await;
+                let listed = crate::rd_client::TorrentInfo {
+                    bytes: file.bytes,
+                    files: vec![crate::rd_client::TorrentFile {
+                        id: 1,
+                        path: path.clone(),
+                        bytes: file.bytes,
+                        selected: 1,
+                    }],
+                    ..crate::ui::model::test_support::info(&hash(n), "Bravo")
+                };
+                let row = vec![(listed.id.clone(), listed)];
+                r.store.put_infos(row).await.unwrap();
                 let Some(sound) = sound else { continue };
-                let read = crate::languages::fixtures::mkv(&[sound], &["eng"]).into();
+                let subtitles: &[&str] = if sound.is_empty() { &[] } else { &["eng"] };
+                let read = crate::languages::fixtures::mkv(sound, subtitles).into();
                 r.store
                     .put_reading(hash(n), path, file.bytes, read, 1)
                     .await
                     .unwrap();
             }
             let (_, body) = r.page("/ui/title/s/2").await;
-            assert_eq!(
-                items(&body, "holds"),
-                [
-                    "1 episode, season 1 · 720p BluRay · added directly",
-                    "1 episode, season 1 · 1080p BluRay · added directly",
-                ],
-                "{of_the_larger:?}"
+            let lines: Vec<String> = order
+                .iter()
+                .map(|p| match p {
+                    576 => "SD".to_string(),
+                    p => format!("{p}p"),
+                })
+                .map(|p| format!("1 episode, season 1 · {p} BluRay · added directly"))
+                .collect();
+            assert_eq!(items(&body, "holds"), lines, "{copies:?}");
+
+            // The copy the planner gives the episode's slot is the one listed first.
+            let prefs = r.app.config.get().acquisition.prefs.clone();
+            let records = r.store.try_all_torrents().await.unwrap();
+            let infos = r.store.load_all_infos().await;
+            let present: Vec<_> = infos.values().collect();
+            let tables = crate::selection::DecidedTables::read(&r.store, &records, &prefs, 5)
+                .await
+                .unwrap();
+            let made = crate::selection::plan_missing_episode_slots(
+                &records,
+                &[],
+                &present,
+                crate::selection::RepointRules::of(&r.app.config.get()),
+                &prefs,
+                tables.decided(),
             );
+            let slots: Vec<&str> = made.iter().map(|m| m.to.file_path.as_str()).collect();
+            let first = format!("Bravo.S01.{}p/Bravo.S01E01.mkv", order[0]);
+            assert_eq!(slots, [first], "{copies:?}");
         }
     }
 
@@ -8022,7 +8076,7 @@ mod tests {
                 ),
                 (
                     names[6],
-                    "WEB · H.264 · HDR10 · 12 GB",
+                    "1080p · WEB · H.264 · HDR10 · 12 GB",
                     [
                         "1080p +1,080",
                         "WEB +30",
@@ -8083,6 +8137,59 @@ mod tests {
                     ["Never fetched: Dolby Vision only"]
                 );
             }
+        }
+
+        /// Ruling 86 of the points plan: the line above the points gives the resolution and the
+        /// source they are counted from too. The file of one release is named 720p WEB inside a
+        /// release named 1080p BluRay, and another file is named a DVD rip, whose source is none DMM
+        /// knows, so the line gives none. A camera recording goes on saying that it is one.
+        #[tokio::test]
+        async fn the_line_above_the_points_never_says_another_kind() {
+            let results = vec![
+                RawCandidate {
+                    file_name: Some("Alpha.720p.WEB.mkv".into()),
+                    ..result(91, "Alpha.2010.1080p.BluRay.x265", "👤 5 💾 2 GB\nRD+")
+                },
+                RawCandidate {
+                    file_name: Some("Alpha.DVDRip.mkv".into()),
+                    ..result(92, "Alpha.2010.1080p.WEB.x265", "👤 5 💾 2 GB\nRD+")
+                },
+                result(93, "Alpha.2010.HDCAM.x264", "👤 5 💾 2 GB"),
+            ];
+            let (r, token, _) = film_list(results, |_| {}).await;
+            for (n, path) in [(91, "Set/Alpha.720p.WEB.mkv"), (92, "Set/Alpha.DVDRip.mkv")] {
+                let video = crate::probe::Video {
+                    codec: Some(crate::points::Codec::Hevc),
+                    ..Default::default()
+                };
+                let probed = crate::probe::Probed {
+                    tracks: crate::languages::fixtures::mkv(&["eng"], &["eng"]),
+                    video,
+                };
+                r.store
+                    .put_reading(hash(n), path.into(), 1, probed, 1)
+                    .await
+                    .unwrap();
+            }
+            let body = page_as(&r, &token, "/ui/title/m/1?releases=1").await;
+            for (name, facts, parts) in [
+                (
+                    "Alpha.2010.1080p.BluRay.x265",
+                    "720p · WEB · HEVC · 2 GB",
+                    ["720p +720", "WEB +30"],
+                ),
+                (
+                    "Alpha.2010.1080p.WEB.x265",
+                    "576p · HEVC · 2 GB",
+                    ["576p +576", "Source not known +10"],
+                ),
+            ] {
+                let line = line_of(&body, name);
+                assert_eq!(parts_of(line)[..2], parts, "{name}");
+                assert_eq!(facts_of(line), facts, "{name}");
+            }
+            let camera = line_of(&body, "Alpha.2010.HDCAM.x264");
+            assert_eq!(facts_of(camera), "Camera · H.264 · 2 GB");
         }
 
         /// Rules 31 and 32 of the points design: a release of a ruled-out kind comes last and

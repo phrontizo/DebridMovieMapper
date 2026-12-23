@@ -87,8 +87,10 @@ A film's first copy is the one the library plays: the one its slot names, or, wi
 It is told from the torrents the tree serves (`servable_torrents`), so a copy the instant repair hides, or whose corrections row does not decode, is never named as the one that plays (`a_card_names_no_copy_the_repair_hides`).
 A torrent that is only shown can be the largest one: no page lists it as a copy, and then none of the listed ones counts as played (`a_card_names_the_copy_the_library_plays`).
 So the page and the player agree while a slot waits, as in the day after a change of the points.
-After that come the copies that can serve a slot, those not turned away before those that are, a kept file first and the wrong sound last, a file nobody has read for its languages after the others of its class, then by `points::rank` of the file as judged and as served.
+After that come the copies that can serve a slot, those not turned away before those that are, a kept file first and the wrong sound last, a file nobody has read for its languages after the others where one of them passed, as `best_of` has it for a slot, then by `points::rank` of the file as judged and as served.
 A show's copy is ordered by its largest episode file, and counts as turned away only when each of its episodes is.
+`the_copies_stand_in_the_order_dmm_ranks_them` checks that the first line is the copy `plan_missing_episode_slots` gives the slot.
+The order does not ask `Candidate::may_serve`, so a dub by its name can still come first.
 Only the torrents that hold a title another one holds too are read for it, and a read that fails leaves out what it would have said and no more: with the readings unreadable a copy turned away still comes last.
 `served_quality` and `takes_slot_from` are `pub(crate)`: dedup and the upgrade engine use `served_quality`, and `observe`'s pack gate `takes_slot_from`, which asks the repoint's own question of the two files, so the repoint never moves back a slot `observe` wrote.
 So is `episode_slot_quality`, the quality an episode slot's file is ranked at (its own, else the copy's when the record does not place it on the show), which the repoint reads for the file a slot serves and `observe`'s pack gate for the slot's holder, so the two cannot read that side differently.

@@ -495,22 +495,34 @@ fn languages_line(reading: &Reading) -> String {
     )
 }
 
+/// What a copy's page says of a file that is still to be read for its languages.
+const NOT_CHECKED_YET: &str = "DMM has not checked its languages yet.";
+
 /// The sentence a copy's page adds under a file of `standing` (rules 39 and 40): what is wrong with
 /// a file with the wrong sound or without the wanted subtitles, and, when the upgrade pass would
 /// replace it, what DMM does about it; that a file due a read is not checked yet. None for any
-/// other, a kept file's included.
-fn standing_line(standing: Standing, would_be_replaced: bool) -> Option<&'static str> {
+/// other, a kept file's included. A file that is `ruled_out` gives way to any allowed release, so
+/// nothing more is asked of the one that replaces it.
+fn standing_line(
+    standing: Standing,
+    would_be_replaced: bool,
+    ruled_out: bool,
+) -> Option<&'static str> {
     Some(match (standing, would_be_replaced) {
         (Standing::WrongSound, true) => {
             "Its sound is not in the language set. DMM replaces it when it finds a better release."
         }
         (Standing::WrongSound, false) => "Its sound is not in the language set.",
+        (Standing::Unchecked(Why::Subtitles), true) if ruled_out => {
+            "It has no subtitles in the language set. DMM replaces it when it finds a release you \
+             allow."
+        }
         (Standing::Unchecked(Why::Subtitles), true) => {
             "It has no subtitles in the language set. DMM replaces it when it finds one that has \
              them, with as many points and no worse a source."
         }
         (Standing::Unchecked(Why::Subtitles), false) => "It has no subtitles in the language set.",
-        (Standing::Due, _) => "DMM has not checked its languages yet.",
+        (Standing::Due, _) => NOT_CHECKED_YET,
         _ => return None,
     })
 }
@@ -712,6 +724,15 @@ impl FileLanguages {
         Some(line)
     }
 
+    /// Whether `file` is of a kind marked "Never" and was read for its picture, so that the upgrade
+    /// pass takes any allowed release in its place (`points::improvement`).
+    fn rules_out(&self, file: &FileRecord) -> bool {
+        self.weighed.get(&file.path).is_some_and(|quality| {
+            let (_, ruled_out) = points::shown_parts(quality, &self.points);
+            !quality.kinds_due && ruled_out.is_some()
+        })
+    }
+
     /// Whether the upgrade pass would replace a failing file placed on `title`.
     fn replaces(&self, title: TitleRef) -> bool {
         self.replaced
@@ -740,7 +761,7 @@ impl FileLanguages {
         // failing file offers a keep, which writes a decision in place of the damaged one; any other
         // offers the end, which deletes it.
         if matches!(self.keeps.get(&file.path), Some(None)) {
-            let line = standing_line(standing, self.replaces(title));
+            let line = standing_line(standing, self.replaces(title), self.rules_out(file));
             let said = match line {
                 Some(line) => format!("{line} {KEEP_UNREADABLE}"),
                 None => KEEP_UNREADABLE.to_string(),
@@ -789,7 +810,8 @@ impl FileLanguages {
         };
         LanguageLines {
             read,
-            said: standing_line(standing, self.replaces(title)).map(str::to_string),
+            said: standing_line(standing, self.replaces(title), self.rules_out(file))
+                .map(str::to_string),
             offer,
         }
     }
@@ -2385,6 +2407,11 @@ const FILES_CHANGED_UNSENT: &str = "The copy's files have changed.";
 /// The same of a file marked as bad, before the keep or while it waited (rule 37).
 const MARKED_MEANWHILE: &str = "Nothing was changed: the file is marked as bad.";
 const MARKED_UNSENT: &str = "The file is marked as bad.";
+/// The same of a file whose release was turned away with "Never fetch this", which is no mark as bad.
+const NEVER_FETCHED: &str = "Nothing was changed: DMM never fetches this release again.";
+const NEVER_FETCHED_UNSENT: &str = "DMM never fetches this release again.";
+/// The same of a file still to be read for its languages, whose screen says [`NOT_CHECKED_YET`].
+const NOT_CHECKED_SENT: &str = "Nothing was changed: DMM has not checked its languages yet.";
 
 /// What a keep screen, or its post, says while the marks of the copy cannot be read.
 const MARKS_UNREAD: &str = "Whether this copy is marked as bad could not be read.";
@@ -2419,19 +2446,44 @@ fn nothing_to_keep(
     copy: &Held,
     asked: Option<(usize, &FileRecord)>,
     languages: &FileLanguages,
+    marks: &Marks,
 ) -> [&'static str; 2] {
     if copy.listing.is_none() {
         return [NO_LONGER_LISTED_UNSENT, NO_LONGER_LISTED];
     }
-    let still_fails = match asked {
-        Some((_, file)) => languages.fails(&copy.hash, file),
-        None => (copy.record.read_files().iter()).any(|f| languages.fails(&copy.hash, f)),
-    };
-    // Of a copy that is listed, only a mark as bad leaves out a file that fails.
-    if still_fails {
-        [MARKED_UNSENT, MARKED_MEANWHILE]
+    let failing: Vec<&FileRecord> = match asked {
+        Some((_, file)) => vec![file],
+        None => copy.record.read_files().iter().collect(),
+    }
+    .into_iter()
+    .filter(|file| languages.fails(&copy.hash, file))
+    .collect();
+    if !failing.is_empty() {
+        // Of a copy that is listed, only a row that turns it away leaves out a file that fails.
+        return turned_away_for(marks, &failing);
+    }
+    let due = |(_, file)| languages.shown_standing(&copy.hash, file) == Some(Standing::Due);
+    if asked.is_some_and(due) {
+        [NOT_CHECKED_YET, NOT_CHECKED_SENT]
     } else {
         [NO_LONGER_FAILS_UNSENT, NO_LONGER_FAILS]
+    }
+}
+
+/// The sentences of [`nothing_to_keep`] for `files`, which `marks` turn the copy away for: that they
+/// are marked as bad, or, where every row that covers them came from "Never fetch this", that.
+fn turned_away_for(marks: &Marks, files: &[&FileRecord]) -> [&'static str; 2] {
+    let of_episodes = || files.iter().flat_map(|file| episode_marks(marks, file));
+    let marked_as_bad = match marks.whole() {
+        Some(row) => row.reason != Reason::TurnedAway,
+        None => of_episodes()
+            .filter_map(|(_, row)| row)
+            .any(|row| row.reason != Reason::TurnedAway),
+    };
+    if marked_as_bad {
+        [MARKED_UNSENT, MARKED_MEANWHILE]
+    } else {
+        [NEVER_FETCHED_UNSENT, NEVER_FETCHED]
     }
 }
 
@@ -2660,7 +2712,7 @@ async fn keep_screen(ctx: &Ctx, copy: &Held, form: &Form) -> Response<Body> {
         if kept {
             return steps.done_already(KEPT);
         }
-        let [unsent, _] = nothing_to_keep(copy, asked, &languages);
+        let [unsent, _] = nothing_to_keep(copy, asked, &languages, &marks);
         return steps.stopped(StatusCode::CONFLICT, unsent);
     }
     let paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
@@ -2783,7 +2835,7 @@ async fn keep_files(ctx: &Ctx, copy: &Held, form: &Form) -> Response<Body> {
         if kept {
             return redirect(&back);
         }
-        let [_, sent] = nothing_to_keep(copy, asked, &languages);
+        let [_, sent] = nothing_to_keep(copy, asked, &languages, &marks);
         return nothing_changed(ctx, copy, sent).await;
     }
     match crate::languages::keep(&ctx.app, &copy.hash, &paths, &ctx.user, ctx.now).await {
@@ -2792,7 +2844,13 @@ async fn keep_files(ctx: &Ctx, copy: &Held, form: &Form) -> Response<Body> {
             nothing_changed(ctx, copy, NO_LONGER_LISTED).await
         }
         Ok(crate::languages::KeepAnswer::Marked) => {
-            nothing_changed(ctx, copy, MARKED_MEANWHILE).await
+            // The row was written after the marks above were read.
+            let marks = Marks::read(&ctx.app.store, &copy.hash).await;
+            let files: Vec<&FileRecord> = (copy.record.read_files().iter())
+                .filter(|file| paths.contains(&file.path))
+                .collect();
+            let [_, sent] = turned_away_for(&marks, &files);
+            nothing_changed(ctx, copy, sent).await
         }
         Err(e) => {
             warn!(
@@ -4141,7 +4199,11 @@ mod tests {
                 (Standing::Kept, None),
                 (Standing::Unjudged, None),
             ] {
-                assert_eq!(standing_line(standing, true), said, "{standing:?}");
+                assert_eq!(standing_line(standing, true, false), said, "{standing:?}");
+                // That it is ruled out changes only what is asked of a release with the subtitles.
+                if said != Some(NO_SUBTITLES) {
+                    assert_eq!(standing_line(standing, true, true), said, "{standing:?}");
+                }
             }
         }
 
@@ -4162,7 +4224,10 @@ mod tests {
                 (Standing::Passed { stated: true }, None),
                 (Standing::Kept, None),
             ] {
-                assert_eq!(standing_line(standing, false), said, "{standing:?}");
+                for ruled_out in [false, true] {
+                    let line = standing_line(standing, false, ruled_out);
+                    assert_eq!(line, said, "{standing:?} {ruled_out}");
+                }
             }
 
             let r = rig().await;
@@ -5209,12 +5274,21 @@ mod tests {
                 MAKING_OF.into(),
             ];
             for file in [0, 3, 4] {
+                // The file at 3 is still to be read, so it passes nothing yet.
+                let (unsent, answer) = if file == 3 {
+                    (
+                        NOT_CHECKED,
+                        "Nothing was changed: DMM has not checked its languages yet.",
+                    )
+                } else {
+                    (
+                        "The file no longer fails the language check.",
+                        NO_LONGER_FAILS,
+                    )
+                };
                 assert!(!offered.contains(&keep(file)), "{file}: {offered:?}");
                 let (_, screen) = r.page(&keep(file)).await;
-                assert!(
-                    readable(&screen).contains("The file no longer fails the language check."),
-                    "{file}: {screen}"
-                );
+                assert!(readable(&screen).contains(unsent), "{file}: {screen}");
                 assert!(filled_buttons(&screen).is_empty(), "{screen}");
                 let resp = r
                     .post_as(
@@ -5227,7 +5301,7 @@ mod tests {
                 let body = body_text(resp).await;
                 // The copy's page, with its files.
                 assert!(body.contains("<h2>Files</h2>"), "{body}");
-                assert!(readable(&body).contains(NO_LONGER_FAILS), "{file}: {body}");
+                assert!(readable(&body).contains(answer), "{file}: {body}");
                 assert!(pack_keeps(&r).await.is_empty(), "{file}");
             }
             // A copy none of whose files fails any more.
@@ -5655,6 +5729,80 @@ mod tests {
             assert!(text.contains(MARKED_MEANWHILE), "{text}");
             assert!(!text.contains(NO_LONGER_FAILS), "{text}");
             assert!(r.store.try_all_keeps().await.unwrap().is_empty());
+        }
+
+        /// A release turned away with "Never fetch this" was not marked as bad, so a keep of a file
+        /// of it says what was done, whether the row was there before or was written while the keep
+        /// waited.
+        #[tokio::test]
+        async fn a_keep_of_a_release_never_fetched_does_not_say_it_is_marked() {
+            const NEVER: &str = "DMM never fetches this release again.";
+            const NEVER_SENT: &str = "Nothing was changed: DMM never fetches this release again.";
+            let r = rig().await;
+            set_languages(&r, true);
+            pack_held(&r.store).await;
+            let keep = format!("/ui/copy/{PACK_ID}/keep");
+            let form = sent(1, 2);
+            let held = r.app.redundant_removal.clone().lock_owned().await;
+            let keeping = r.post_as(&r.admin_token, &keep, &form);
+            tokio::pin!(keeping);
+            let wait = Duration::from_millis(300);
+            assert!(tokio::time::timeout(wait, &mut keeping).await.is_err());
+            let row = TurnedAwayRow {
+                reason: Reason::TurnedAway,
+                ..crate::turned_away::fixtures::row(PACK, Scope::Everything, vec![], 1)
+            };
+            r.store.turn_away_unless_there(vec![row]).await.unwrap();
+            drop(held);
+            let meanwhile = body_text(keeping.await).await;
+            let before = body_text(r.post_as(&r.admin_token, &keep, &form).await).await;
+            for body in [&meanwhile, &before] {
+                assert!(readable(body).contains(NEVER_SENT), "{body}");
+                assert!(!body.contains("marked as bad"), "{body}");
+                assert_wording(body);
+            }
+            for query in ["?file=1", ""] {
+                let (status, screen) = r.page(&format!("{keep}{query}")).await;
+                assert_eq!(status, StatusCode::CONFLICT);
+                assert!(readable(&screen).contains(NEVER), "{screen}");
+                assert!(!screen.contains("marked as bad"), "{screen}");
+            }
+            assert!(pack_keeps(&r).await.is_empty());
+        }
+
+        /// A file without the wanted subtitles that is of a kind marked "Never" is replaced by any
+        /// allowed release, whatever its points and its source (`points::improvement`), so its line
+        /// asks for no more. Its neighbour of an allowed kind keeps the longer sentence.
+        #[tokio::test]
+        async fn a_ruled_out_file_without_subtitles_waits_for_any_allowed_release() {
+            use crate::points::Codec;
+            let r = rig().await;
+            set_languages(&r, true);
+            let mut config = (*r.app.config.get()).clone();
+            config.acquisition.prefs.points.hevc.never = true;
+            r.app.config.set(config);
+            pack_held(&r.store).await;
+            for (e, codec) in [(3, Codec::Hevc), (4, Codec::H264)] {
+                let read = crate::probe::Probed {
+                    tracks: crate::languages::fixtures::mkv(&["eng"], &[]),
+                    video: crate::probe::Video {
+                        codec: Some(codec),
+                        ..Default::default()
+                    },
+                };
+                r.store
+                    .put_reading(PACK.into(), pack_file(e), GB, read, 2)
+                    .await
+                    .unwrap();
+            }
+            let body = copy_page_of(&r, PACK_ID).await;
+            let said = "It has no subtitles in the language set. DMM replaces it when it finds a \
+                release you allow.";
+            let ruled_out = file_block(&body, &pack_file(3));
+            assert!(ruled_out.contains("You ruled out this kind: HEVC."));
+            assert!(ruled_out.contains(said), "{ruled_out}");
+            let allowed = file_block(&body, &pack_file(4));
+            assert!(allowed.contains(NO_SUBTITLES), "{allowed}");
         }
 
         /// A keep of a file the copy is already marked as bad for, by an old link or an old form,
