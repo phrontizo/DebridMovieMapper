@@ -58,6 +58,14 @@ impl Resolution {
             Self::P480 => 480,
         }
     }
+
+    /// `named`, the height a name gives, where [`Self::of`] calls it this resolution, as it calls
+    /// 1200p 1080p, and else its own.
+    pub(crate) fn height_as_named(self, named: Option<u16>) -> u16 {
+        named
+            .filter(|height| Self::of(*height) == Some(self))
+            .unwrap_or(self.height())
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]

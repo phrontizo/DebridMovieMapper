@@ -8191,6 +8191,123 @@ mod tests {
             assert_eq!(facts_of(camera), "Camera · H.264 · 2 GB");
         }
 
+        /// A release named with a height between two of the resolutions that have points is called
+        /// by one of them everywhere: in its line, in "How it scored" and in the filter's words,
+        /// whether DMM read it before or not. The words leave the resolution out where that
+        /// would call the release no higher than the limit.
+        #[tokio::test]
+        async fn a_release_of_an_odd_height_is_called_by_one_resolution() {
+            use crate::config::MaxResolution::{self, P1080, P2160, P720};
+            use crate::points::Codec;
+            const HD: &str = "Alpha.2010.1200p.WEB.x265";
+            const UHD: &str = "Alpha.2010.4320p.WEB.x265";
+            let filter_of = |line: &str| {
+                let words = line.split(r#"<p class="filter">"#).nth(1)?;
+                words.split("</p>").next().map(str::to_string)
+            };
+            for read in [false, true] {
+                let results = vec![
+                    result(91, HD, "👤 5 💾 9 GB\nRD+"),
+                    result(92, UHD, "👤 5 💾 9 GB\nRD+"),
+                ];
+                let (r, token, _) = film_list(results, |_| {}).await;
+                if read {
+                    let video = crate::probe::Video {
+                        codec: Some(Codec::Hevc),
+                        ..Default::default()
+                    };
+                    read_before(&r.store, 91, HD, video).await;
+                    read_before(&r.store, 92, UHD, video).await;
+                }
+                let cases: [(&str, &str, MaxResolution, Result<&str, &str>); 5] = [
+                    (HD, "1080p", P2160, Ok("1080p +1,080")),
+                    (
+                        HD,
+                        "1080p",
+                        P720,
+                        Err("1080p, above the 720p limit set in Settings"),
+                    ),
+                    (
+                        UHD,
+                        "2160p",
+                        P1080,
+                        Err("2160p, above the 1080p limit set in Settings"),
+                    ),
+                    (
+                        UHD,
+                        "2160p",
+                        P2160,
+                        Err("Above the 2160p limit set in Settings"),
+                    ),
+                    (
+                        HD,
+                        "1080p",
+                        P1080,
+                        Err("Above the 1080p limit set in Settings"),
+                    ),
+                ];
+                for (name, resolution, limit, says) in cases {
+                    let mut config = (*r.app.config.get()).clone();
+                    config.acquisition.prefs.max_resolution = limit;
+                    r.app.config.set(config);
+                    let body = page_as(&r, &token, "/ui/title/m/1?releases=1").await;
+                    let line = line_of(&body, name);
+                    let case = format!("{name} under {limit:?}, read: {read}");
+                    let facts = format!("{resolution} · WEB · HEVC · 9 GB");
+                    assert_eq!(facts_of(line), facts, "{case}");
+                    match says {
+                        Ok(row) => {
+                            assert_eq!(filter_of(line), None, "{case}");
+                            assert_eq!(parts_of(line)[0], row, "{case}");
+                        }
+                        Err(words) => {
+                            assert_eq!(filter_of(line).as_deref(), Some(words), "{case}");
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Rule 14 of the points design: DMM cannot read the plus of HDR10+ from a file, so a
+        /// release read as HDR10 and named HDR10+ says that the plus is its name's, and its codec
+        /// too where the file left that out.
+        #[tokio::test]
+        async fn a_release_read_as_hdr10_and_named_hdr10_plus_says_where_the_plus_is_from() {
+            use crate::points::{Codec, Picture};
+            let names = [
+                "Alpha.2010.1080p.WEB.HDR10+.x265",
+                "Alpha.2010.720p.WEB.HDR10+.x265",
+            ];
+            let results = (91..)
+                .zip(names)
+                .map(|(n, name)| result(n, name, "👤 30 💾 12 GB\nRD+"))
+                .collect();
+            let (r, token, _) = film_list(results, |_| {}).await;
+            for (n, name, codec) in [(91, names[0], Some(Codec::Hevc)), (92, names[1], None)] {
+                let video = crate::probe::Video {
+                    codec,
+                    picture: Some(Picture::Hdr10),
+                    ..Default::default()
+                };
+                read_before(&r.store, n, name, video).await;
+            }
+            let body = page_as(&r, &token, "/ui/title/m/1?releases=1").await;
+            for (name, says) in [
+                (
+                    names[0],
+                    "From the file itself, but the plus of HDR10+ from its name only.",
+                ),
+                (
+                    names[1],
+                    "From the file itself, but its codec and the plus of HDR10+ from its name only.",
+                ),
+            ] {
+                let line = line_of(&body, name);
+                assert_eq!(parts_of(line)[3], "HDR10+ +0", "{name}");
+                assert_eq!(notes_of(line), [says, "Ready now"], "{name}");
+            }
+        }
+
         /// Rules 31 and 32 of the points design: a release of a ruled-out kind comes last and
         /// greyed, says the kind among its marks and in "How it scored", and offers "Pick anyway"
         /// beside what DMM does with the copy later (ruling 69 of the points plan). One above the

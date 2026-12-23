@@ -13,7 +13,7 @@ use super::{form_error, message, thousands};
 use crate::corrections::Away;
 use crate::languages::KindsFrom;
 use crate::picking::{self, NotPickable, PickRequest, PickScope, PickState, Requested};
-use crate::points::{kind_words, part_words, AKind, Codec, Picture, Points};
+use crate::points::{kind_words, part_words, AKind, Codec, Picture, Points, Resolution};
 use crate::release::{HardFilter, Holds, Source};
 use crate::releases::{self, Facts, Line, Mark, Pick, ReleaseList, Unpickable, MOST_PASSED_OVER};
 use crate::scraper::MediaKind;
@@ -1016,14 +1016,21 @@ fn sources(n: u32) -> String {
     }
 }
 
-/// The filter that dropped a line (decision 17), a release above the cap naming its resolution and
-/// `limit`, the cap's (rule 18 of the episode numbering design). None for a ruled-out kind, which
-/// stands among the line's marks.
+/// The filter that dropped a line (decision 17), a release above the cap naming its resolution, as
+/// the facts and the points do, and `limit`, the cap's (rule 18 of the episode numbering design).
+/// One named with a height just above the limit, such as 1200p, has the limit's own resolution, so
+/// it names none. None for a ruled-out kind, which stands among the line's marks.
 fn filter_words(filter: HardFilter, limit: u16) -> Option<String> {
     match filter {
         HardFilter::Cam => Some("A camera recording".to_string()),
-        HardFilter::AboveMaxResolution(res) => {
-            Some(format!("{res}p, above the {limit}p limit set in Settings"))
+        HardFilter::AboveMaxResolution(height) => {
+            let above = Resolution::of(height).filter(|of_it| of_it.height() > limit);
+            Some(
+                match above.map(|of_it| kind_words(AKind::Resolution(of_it))) {
+                    Some(of_it) => format!("{of_it}, above the {limit}p limit set in Settings"),
+                    None => format!("Above the {limit}p limit set in Settings"),
+                },
+            )
         }
         HardFilter::RuledOut(_) => None,
         HardFilter::NotReadyNoSeeders => Some("Not ready and no one shares it".to_string()),
@@ -1040,6 +1047,16 @@ fn replaced_when(pick: Pick, ruled_out: bool, engine_on: bool) -> Option<&'stati
         Pick::OverTheCap if ruled_out => Some(WITHIN_THE_LIMIT_AND_ALLOWED),
         Pick::OverTheCap => Some(WITHIN_THE_LIMIT),
         Pick::RuledOut(_) => Some(OF_AN_ALLOWED_KIND),
+    }
+}
+
+/// What of a file read as HDR10 only its name says, where that says HDR10+ (rule 14 of the points
+/// design): the plus, and, `with_its_codec`, the codec too.
+pub(super) fn plus_by_name(with_its_codec: bool) -> &'static str {
+    if with_its_codec {
+        "From the file itself, but its codec and the plus of HDR10+ from its name only."
+    } else {
+        "From the file itself, but the plus of HDR10+ from its name only."
     }
 }
 
@@ -1066,6 +1083,8 @@ fn notes(line: &Line) -> Vec<String> {
         KindsFrom::ButBoth => {
             Some("From the file itself, but its codec and picture from its name only.")
         }
+        KindsFrom::ButThePlus => Some(plus_by_name(false)),
+        KindsFrom::ButTheCodecAndThePlus => Some(plus_by_name(true)),
         KindsFrom::TheName => None,
     };
     [

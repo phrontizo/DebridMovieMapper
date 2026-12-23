@@ -371,6 +371,10 @@ pub(crate) enum KindsFrom {
     ButThePicture,
     /// The size of its image from the file, its codec and its picture from its names.
     ButBoth,
+    /// From the file, but the plus of HDR10+ from its names, since the probe reads only HDR10.
+    ButThePlus,
+    /// Its picture from the file as HDR10, and its codec and the plus from its names.
+    ButTheCodecAndThePlus,
     /// All from its names: the file was not read for them, or states nothing.
     TheName,
 }
@@ -385,7 +389,11 @@ impl KindsFrom {
         }
         let codec_by_name = quality.codec.is_some() && video.codec.is_none();
         let picture_by_name = quality.picture.is_some() && video.picture.is_none();
+        let plus_by_name =
+            quality.picture == Some(Picture::Hdr10Plus) && video.picture == Some(Picture::Hdr10);
         match (codec_by_name, picture_by_name) {
+            (false, false) if plus_by_name => KindsFrom::ButThePlus,
+            (true, false) if plus_by_name => KindsFrom::ButTheCodecAndThePlus,
             (false, false) => KindsFrom::TheFile,
             (true, false) => KindsFrom::ButTheCodec,
             (false, true) => KindsFrom::ButThePicture,
@@ -1884,6 +1892,53 @@ mod tests {
         ] {
             let read = as_read(path, named(release, None, None), None);
             assert_eq!(read.picture, Some(picture), "{path} in {release}");
+        }
+    }
+
+    /// Rule 13: the source of the file decides, though a farther name says both Dolby Vision and
+    /// BluRay, and a mention of HDR in any name comes before it. The farther name is the file's
+    /// folder, or the release it was fetched as, whose stored quality must say as much.
+    #[test]
+    fn a_web_file_in_a_dolby_vision_disc_release_is_dolby_vision_only() {
+        use Picture::{DolbyVisionOnly, DolbyVisionWithHdr10};
+        let with = DolbyVisionWithHdr10;
+        for (release, file, picture) in [
+            (
+                "Show.S01.DV.BluRay",
+                "Show.S01E01.WEB-DL.mkv",
+                DolbyVisionOnly,
+            ),
+            (
+                "Show.S01.DV.BluRay",
+                "Show.S01E01.WEB-DL.DV.mkv",
+                DolbyVisionOnly,
+            ),
+            (
+                "Show.S01.DV.BluRay",
+                "Show.S01E01.HDTV.mkv",
+                DolbyVisionOnly,
+            ),
+            ("Show.S01.DV.HDR.BluRay", "Show.S01E01.WEB-DL.mkv", with),
+            ("Show.S01.DV.BluRay", "Show.S01E01.WEB-DL.DV.HDR.mkv", with),
+            ("Show.S01.DV.BluRay", "Show.S01E01.mkv", with),
+            ("Show.S01.DV.BluRay", "Show.S01E01.REMUX.mkv", with),
+            ("Show.S01.DV.WEB-DL", "Show.S01E01.BluRay.mkv", with),
+            // A bare word of a title is no source, in the name of the file as in a folder's.
+            ("Charlottes.Web.2006.DV.BluRay", "Charlotte's Web.mkv", with),
+        ] {
+            let in_a_folder = as_read(&format!("{release}/{file}"), named(0, None, None), None);
+            assert_eq!(in_a_folder.picture, Some(picture), "{release}/{file}");
+
+            let fetched = crate::release::parse(&crate::release::RawCandidate {
+                name: "Torrentio".into(),
+                description: release.into(),
+                info_hash: "abc".into(),
+                file_idx: None,
+                file_name: None,
+            });
+            let stored = serde_json::to_string(&QualitySummary::of(&fetched)).unwrap();
+            let in_the_release = as_read(file, serde_json::from_str(&stored).unwrap(), None);
+            assert_eq!(in_the_release.picture, Some(picture), "{file} of {release}");
         }
     }
 

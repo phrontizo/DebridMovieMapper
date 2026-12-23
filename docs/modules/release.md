@@ -24,8 +24,8 @@ The first line that applies decides (`a_name_gives_its_codec_and_picture`):
 | The name says | Picture |
 |---|---|
 | Dolby Vision and any of the pictures below | `DolbyVisionWithHdr10` |
-| Dolby Vision alone, from a BluRay or a Remux, whose discs always carry an HDR10 picture (rule 13 of the points design) | `DolbyVisionWithHdr10` |
-| Dolby Vision alone, from any other source or from none the name gives | `DolbyVisionOnly` |
+| Dolby Vision alone, and the file is from a BluRay or a Remux, whose discs always carry an HDR10 picture (rule 13 of the points design) | `DolbyVisionWithHdr10` |
+| Dolby Vision alone, and the file is from any other source or from none its names give | `DolbyVisionOnly` |
 | `hdr10+`, `hdr10plus` or `hdr10p` | `Hdr10Plus` |
 | `hlg` as a token | `Hlg` |
 | `hdr`, also glued to another tag (`2160pHDR`) but not in `HDRip`, in `HDRezka` or in any word with `hdrem` (`HDRemux`, `UHDRemux`, `HDRemastered`) | `Hdr10` |
@@ -36,9 +36,12 @@ A name says Dolby Vision with `dv` as a token, with `dovi` at the start of a wor
 
 `NamedKinds` reads the codec and the picture from several names: the file's own, then its folders', the nearest first, then the release's (rule 15).
 Each comes from the nearest name that states it.
-Dolby Vision alone in a name that gives no source is asked about by the nearest source any of the names gives, so a file named only `DV` in a BluRay release is `DolbyVisionWithHdr10` (`dolby_vision_alone_is_what_the_nearest_source_makes_it`).
-A mention of HDR in a farther name, HDR10+ and HLG included, makes it that too, so `Film.DV.mkv` in a WEB release named `DV HDR` is no `DolbyVisionOnly` (ruling 13 of the points plan, `dolby_vision_alone_takes_the_mention_of_hdr_of_a_farther_name`).
-A folder's bare `web` word is a title there, and no source.
+What Dolby Vision alone is depends on the nearest source any of the names gives, whichever of them says Dolby Vision (`dolby_vision`).
+A file named only `DV` in a BluRay release is `DolbyVisionWithHdr10` (`dolby_vision_alone_is_what_the_nearest_source_makes_it`), and `Show.S01E01.WEB-DL.mkv` in a release named `Show.S01.DV.BluRay` is `DolbyVisionOnly` (`a_web_file_in_a_dolby_vision_disc_release_is_dolby_vision_only`).
+A mention of HDR in any of the names, HDR10+ and HLG included, comes before the source, so `Film.DV.mkv` in a WEB release named `DV HDR` is no `DolbyVisionOnly` (ruling 13 of the points plan, `dolby_vision_alone_takes_the_mention_of_hdr_of_a_farther_name`).
+A bare `web` word in a name with no other tag, such as `Charlotte's Web.mkv`, is a title there, and no source.
+`parse` asks the same of a search result: the source nearest to its file is that of the file's name and its folders, and only then that of all the names together (`a_search_result_has_the_picture_the_source_of_its_file_decides`).
+`ReleaseInfo::source` stays the one all the names give, so such a result is a BluRay in Dolby Vision only.
 `NamedKinds` also says whether any of the names says HDR10+, which decides what a file that reads as HDR10 is (`languages.md`).
 
 `QualitySummary` holds the codec and the picture of a copy's names.
@@ -46,6 +49,9 @@ A folder's bare `web` word is a title there, and no source.
 `QualitySummary::of_candidate` is the quality a search result is compared at: that of `of`, or of the file when DMM read the release before.
 A record never holds it, so what a record says stays what the names say.
 A quality written before they were read has neither, and the quality backfill fills it (`tasks.md`).
+`hdr10_from_disc` says that the picture is `DolbyVisionWithHdr10` for the disc of the release alone, with no name that mentions HDR.
+The record keeps it, since a file of that release whose own name says WEB is `DolbyVisionOnly`.
+A record without it counts as one whose name mentions HDR, and the build before ignores it.
 `image_resolution` and `kinds_due` are set only on the qualities `languages::Judged::as_judged` hands out, and are never stored (`a_stored_quality_may_lack_its_kinds_and_never_holds_what_is_read_for_a_pass`).
 `QualitySummary::kinds` gives the four kinds, with `image_resolution` where no name gives a resolution.
 Points are never stored.
@@ -55,6 +61,8 @@ With 0 there, going back to that build would let it replace a good copy with a w
 This build does not read a stored score.
 
 `hard_filter` drops the releases that are never fetched, in this order: a camera recording (`Cam`: cam, telesync and screener sources), one above the highest resolution (`AboveMaxResolution`), one that states a ruled-out kind (`RuledOut`), and one that is neither ready nor shared (`NotReadyNoSeeders`).
+The second compares the height the name gives with the limit, so 1200p is above a limit of 1080p though it has the points of 1080p, and it does so for a release DMM read before too.
+Where the file has another resolution than the name, that one is compared.
 A release that states no resolution, source, codec or picture is not dropped for it (`a_release_of_unknown_kind_is_not`).
 For the first of them, the bare cam markers (`cam`/`tc`/`scr`/`screener`/`r5`/`ts`) and the bare `WEB` source token count only in a line's tag part (after its first year, SxxEyy or `Season N` token, or the whole line when it has none; the bare `WEB` token also counts only when the text names no other source (`hdtv`/`pdtv`/`sdtv`/`tvrip`/`dvdrip`, `NON_WEB_SOURCE_TAGS`), since a show line's tag part and a pack's file line hold the episode title, so `S01E05.Web.of.Lies.720p.HDTV` stays HDTV; for the bare cam markers on a show line, i.e. one with an episode code, only from the first resolution/source/codec tag after the code, or, when no such tag follows (a pack's file line such as `S02E03 - Hidden Cam.mkv`), only in the token right after the code and only when it is the line's last token bar a container extension (`S01E01.CAM`, `S01E01.CAM.mkv`, but not `S01E05 - Cam Girl.mkv`), so an episode title such as `S02E03.Nanny.Cam.720p` isn't cam-rejected) or inside a bracket group, so a title word (`Cam (2018)`, `Body Cam`, an episode titled `Hidden Cam`, `Charlotte's Web`) doesn't cam-reject every release or make an HDTV release WEB; the unambiguous tags (`HDCAM`, `CAMRip`, `HDTS`, `TELESYNC`, `TELECINE`, `DVDScr`, `WORKPRINT`, …) count anywhere.
 

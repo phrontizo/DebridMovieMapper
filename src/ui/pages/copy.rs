@@ -711,13 +711,18 @@ impl FileLanguages {
             kinds.join(", "),
             super::releases::signed(total, false)
         );
-        line.push_str(match self.judged.kinds_from(hash, &file.path, quality) {
-            KindsFrom::TheFile => "",
-            KindsFrom::ButTheCodec => " Its codec by its name only.",
-            KindsFrom::ButThePicture => " Its picture by its name only.",
-            KindsFrom::ButBoth => " Its codec and picture by its name only.",
-            KindsFrom::TheName => " By its name only.",
-        });
+        let by_name = match self.judged.kinds_from(hash, &file.path, quality) {
+            KindsFrom::TheFile => None,
+            KindsFrom::ButTheCodec => Some("Its codec by its name only."),
+            KindsFrom::ButThePicture => Some("Its picture by its name only."),
+            KindsFrom::ButBoth => Some("Its codec and picture by its name only."),
+            KindsFrom::ButThePlus => Some(super::releases::plus_by_name(false)),
+            KindsFrom::ButTheCodecAndThePlus => Some(super::releases::plus_by_name(true)),
+            KindsFrom::TheName => Some("By its name only."),
+        };
+        if let Some(by_name) = by_name {
+            line += &format!(" {by_name}");
+        }
         if let Some(kind) = ruled_out {
             line += &format!(" You ruled out this kind: {}.", points::kind_words(kind));
         }
@@ -4561,6 +4566,52 @@ mod tests {
                 ),
             ] {
                 assert_eq!(kinds_of(&body, path), Some(said), "{path}");
+            }
+        }
+
+        /// Rule 14 of the points design: a file read as HDR10 whose name says HDR10+ counts as
+        /// HDR10+, and says that the plus is its name's, in the words of a title's releases. One
+        /// that left its codec out as well says both.
+        #[tokio::test]
+        async fn a_file_read_as_hdr10_and_named_hdr10_plus_says_where_the_plus_is_from() {
+            use crate::points::{Codec, Picture};
+            let hdr10 = |codec| crate::probe::Video {
+                codec,
+                picture: Some(Picture::Hdr10),
+                ..Default::default()
+            };
+            let body = scored_pack(
+                &[
+                    (
+                        "Pack/One.S01E01.HDR10+.mkv",
+                        bluray(),
+                        Some(hdr10(Some(Codec::H264))),
+                    ),
+                    ("Pack/Two.S01E02.HDR10+.mkv", bluray(), Some(hdr10(None))),
+                    (
+                        "Pack/Three.S01E03.HDR.mkv",
+                        bluray(),
+                        Some(hdr10(Some(Codec::H264))),
+                    ),
+                ],
+                |_| {},
+            )
+            .await;
+            for (path, said) in [
+                (
+                    "Pack/One.S01E01.HDR10+.mkv",
+                    "1080p, BluRay, H.264, HDR10+: 1,140 points. From the file itself, but the plus of HDR10+ from its name only.",
+                ),
+                (
+                    "Pack/Two.S01E02.HDR10+.mkv",
+                    "1080p, BluRay, H.264, HDR10+: 1,140 points. From the file itself, but its codec and the plus of HDR10+ from its name only.",
+                ),
+                (
+                    "Pack/Three.S01E03.HDR.mkv",
+                    "1080p, BluRay, H.264, HDR10: 1,140 points.",
+                ),
+            ] {
+                assert_eq!(kinds_of(&body, path).as_deref(), Some(said), "{path}");
             }
         }
 

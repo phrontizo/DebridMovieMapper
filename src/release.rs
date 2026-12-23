@@ -99,6 +99,8 @@ pub struct ReleaseInfo {
     pub codec: Option<Codec>,
     /// `None` when the name says nothing of the picture.
     pub picture: Option<Picture>,
+    /// The picture is "with an HDR10 picture" for its disc alone: no name mentions HDR.
+    pub hdr10_from_disc: bool,
     pub languages: Vec<String>,
     pub size_bytes: Option<u64>,
     pub seeders: Option<u32>,
@@ -354,11 +356,10 @@ fn says_hdr10_plus(lower: &str) -> bool {
     lower.contains("hdr10+") || lower.contains("hdr10p")
 }
 
-/// The picture the (lowercased) name/description of a release from `source` states.
-///
-/// Dolby Vision with no other picture beside it is "with an HDR10 picture" on a BluRay or Remux,
-/// whose discs always carry one, and "only" for any other source (rule 13 of the points design).
-fn detect_picture(lower: &str, source: Source) -> Option<Picture> {
+/// The picture the (lowercased) name/description states, and whether it mentions HDR. Dolby Vision
+/// is "only" here, with another picture beside it as the mention: [`dolby_vision`] says which of the
+/// two it is, once every name has been read.
+fn detect_picture(lower: &str) -> (Option<Picture>, bool) {
     // `hdr` is a substring test, so a glued `2160pHDR` still counts, run with the common tokens that
     // contain it and say nothing of HDR removed first: `HDRip` (a plain HD rip), `HDRezka` (a
     // Russian voice-over studio label) and `HDRemux` (a glued "HD Remux").
@@ -366,7 +367,7 @@ fn detect_picture(lower: &str, source: Source) -> Option<Picture> {
         .replace("hdrip", " ")
         .replace("hdrezka", " ")
         .replace("hdrem", " ");
-    let beside_dolby_vision = if says_hdr10_plus(&text) {
+    let picture = if says_hdr10_plus(&text) {
         Some(Picture::Hdr10Plus)
     } else if HLG_RE.is_match(&text) {
         Some(Picture::Hlg)
@@ -377,13 +378,31 @@ fn detect_picture(lower: &str, source: Source) -> Option<Picture> {
     } else {
         None
     };
-    if !DOLBY_VISION_RE.is_match(&text) && !DV_RE.is_match(&text) {
-        return beside_dolby_vision;
-    }
-    if beside_dolby_vision.is_some() || matches!(source, Source::BluRay | Source::Remux) {
-        Some(Picture::DolbyVisionWithHdr10)
+    if DOLBY_VISION_RE.is_match(&text) || DV_RE.is_match(&text) {
+        (Some(Picture::DolbyVisionOnly), picture.is_some())
     } else {
-        Some(Picture::DolbyVisionOnly)
+        (picture, !matches!(picture, None | Some(Picture::Sdr)))
+    }
+}
+
+/// `picture`, with Dolby Vision as what the file holds: "with an HDR10 picture" when a name
+/// mentions HDR, or when `source`, the nearest one its names give, is a BluRay or a Remux, whose
+/// discs always carry one, and "only" for any other (rule 13 of the points design).
+fn dolby_vision(
+    picture: Option<Picture>,
+    source: Option<crate::points::Source>,
+    mentions_hdr: bool,
+) -> Option<Picture> {
+    use crate::points::Source::{BluRay, Remux};
+    match picture? {
+        Picture::DolbyVisionOnly | Picture::DolbyVisionWithHdr10 => {
+            Some(if mentions_hdr || matches!(source, Some(BluRay | Remux)) {
+                Picture::DolbyVisionWithHdr10
+            } else {
+                Picture::DolbyVisionOnly
+            })
+        }
+        other => Some(other),
     }
 }
 
@@ -484,7 +503,21 @@ pub fn parse(c: &RawCandidate) -> ReleaseInfo {
 
     let source = detect_source(&lower);
     let codec = detect_codec(&lower);
-    let picture = detect_picture(&lower, source);
+    // The source of the file decides what its Dolby Vision is, and `source` is that of all the names
+    // together.
+    let (picture, mentions_hdr) = detect_picture(&lower);
+    let file = c
+        .file_name
+        .as_deref()
+        .map_or_else(NamedKinds::default, |name| {
+            NamedKinds::of_path(file_line(c).unwrap_or(name))
+        });
+    let mentions_hdr = mentions_hdr || file.mentions_hdr;
+    let nearest = file
+        .source
+        .or(crate::points::Source::of_tier(source.tier_score()));
+    let picture = dolby_vision(picture, nearest, mentions_hdr);
+    let hdr10_from_disc = picture == Some(Picture::DolbyVisionWithHdr10) && !mentions_hdr;
 
     let cached = CACHED_RE.is_match(&text) || text.contains('\u{26a1}');
 
@@ -618,6 +651,7 @@ pub fn parse(c: &RawCandidate) -> ReleaseInfo {
         resolution,
         codec,
         picture,
+        hdr10_from_disc,
         languages,
         size_bytes,
         seeders,
@@ -628,29 +662,33 @@ pub fn parse(c: &RawCandidate) -> ReleaseInfo {
     }
 }
 
+/// The path of the file the search result `c` plays, when that is only a part of the torrent.
+///
+/// Torrentio's description starts with the torrent's name. The path is then the next line, which
+/// ends in the file's name (`behaviorHints.filename`); otherwise the line of seeders and size
+/// follows.
+fn file_line(c: &RawCandidate) -> Option<&str> {
+    let line = c.description.lines().nth(1)?;
+    (line.rsplit('/').next() == c.file_name.as_deref()).then_some(line)
+}
+
 /// Whether the search result `c` shows that its torrent holds several films (rule 35): it names a
 /// file inside the torrent whose name and the torrent's name clean to different titles.
 ///
-/// Torrentio's description starts with the torrent's name. When the file the result plays is only
-/// a part of the torrent, the next line is that file's path, which ends in the file's name
-/// (`behaviorHints.filename`); otherwise the line of seeders and size follows. A result with no
-/// such line names no file inside the torrent and shows no set, whatever its file is called: a
-/// single film's file is often named in another language than its torrent, or shorter. The file's
-/// own name is cleaned, not its folder's or the torrent's, so a numbered film of a collection
-/// (`22 - Quantum of solace.mkv`) is read as itself. A file smaller than a feature
+/// A result with no [`file_line`] names no file inside the torrent and shows no set, whatever its
+/// file is called: a single film's file is often named in another language than its torrent, or
+/// shorter. The file's own name is cleaned, not its folder's or the torrent's, so a numbered film
+/// of a collection (`22 - Quantum of solace.mkv`) is read as itself. A file smaller than a feature
 /// (`acquire::FEATURE_MIN_BYTES`, by the result's `💾` size, which is the file's own on such a
 /// line) is an extra Torrentio lists apart, such as `The Making of …`, and shows nothing.
 pub fn search_result_shows_a_set(c: &RawCandidate) -> bool {
     let Some(file_name) = c.file_name.as_deref() else {
         return false;
     };
-    let mut lines = c.description.lines();
-    let (Some(torrent_name), Some(file_path)) = (lines.next(), lines.next()) else {
-        return false;
-    };
-    if file_path.rsplit('/').next() != Some(file_name) {
+    if file_line(c).is_none() {
         return false;
     }
+    let torrent_name = c.description.lines().next().unwrap_or_default();
     if parse(c)
         .size_bytes
         .is_some_and(|bytes| bytes < crate::acquire::FEATURE_MIN_BYTES)
@@ -838,8 +876,13 @@ pub(crate) enum HardFilter {
 /// The first hard filter that drops `r` under `prefs`, or `None`. A name that gives no resolution,
 /// or says nothing of a kind, is not dropped for it: many good releases leave it out.
 pub(crate) fn hard_filter(r: &ReleaseInfo, prefs: &QualityPrefs) -> Option<HardFilter> {
+    // A height the names give is told apart from the limit as it is, also once the file was read:
+    // 1200p has the points of 1080p, and is above a limit of 1080p.
     let height = match r.read {
-        Some(read) => read.resolution.map(Resolution::height),
+        Some(read) => {
+            let of_it = read.resolution;
+            of_it.map(|of_it| of_it.height_as_named(r.resolution))
+        }
         None => r.resolution,
     };
     let above = height.filter(|height| *height > prefs.max_resolution.height());
@@ -1040,6 +1083,8 @@ pub(crate) struct NamedKinds {
     pub picture: Option<Picture>,
     /// One of the names says HDR10+, whatever the picture is.
     pub hdr10_plus: bool,
+    /// One of the names mentions HDR, Dolby Vision aside.
+    mentions_hdr: bool,
     /// The source the nearest name that gives one gives.
     source: Option<crate::points::Source>,
 }
@@ -1048,73 +1093,66 @@ impl NamedKinds {
     /// What the names on the path of a file say: its own, then those of its folders, the nearest
     /// first (rule 15 of the points design).
     pub fn of_path(path: &str) -> Self {
-        let mut names = path.rsplit('/').filter(|name| !name.is_empty());
-        let own = names.next().map(Self::of_name).unwrap_or_default();
-        names.fold(own, |nearer, folder| {
-            let mut says = Self::of_name(folder);
-            // `Web of Lies` is a title.
-            if web_source_is_a_title_word(folder) {
-                says.source = None;
-            }
-            nearer.or(says)
-        })
+        path.rsplit('/')
+            .filter(|name| !name.is_empty())
+            .map(Self::of_name)
+            .reduce(Self::or)
+            .unwrap_or_default()
     }
 
     fn of_name(name: &str) -> Self {
         let lower = name.replace('_', ".").to_ascii_lowercase();
-        let source = detect_source(&lower);
+        let (picture, mentions_hdr) = detect_picture(&lower);
+        // `Web of Lies` is a title.
+        let source = (!web_source_is_a_title_word(name))
+            .then(|| crate::points::Source::of_tier(detect_source(&lower).tier_score()))
+            .flatten();
         NamedKinds {
             codec: detect_codec(&lower),
-            picture: detect_picture(&lower, source),
+            picture: dolby_vision(picture, source, mentions_hdr),
             hdr10_plus: says_hdr10_plus(&lower),
-            source: crate::points::Source::of_tier(source.tier_score()),
+            mentions_hdr,
+            source,
         }
     }
 
     /// What the name of the release `r` says.
     pub fn of_release(r: &ReleaseInfo) -> Self {
-        Self::of_kinds(r.named_kinds())
+        Self::of_kinds(r.named_kinds(), r.hdr10_from_disc)
     }
 
     /// What the quality `q`, which holds what the names of its release said, says.
     pub fn of_quality(q: &QualitySummary) -> Self {
-        Self::of_kinds(q.kinds())
+        Self::of_kinds(q.kinds(), q.hdr10_from_disc)
     }
 
-    fn of_kinds(kinds: Kinds) -> Self {
-        let says = NamedKinds {
+    fn of_kinds(kinds: Kinds, hdr10_from_disc: bool) -> Self {
+        NamedKinds {
             codec: kinds.codec,
             picture: kinds.picture,
             hdr10_plus: kinds.picture == Some(Picture::Hdr10Plus),
+            mentions_hdr: !hdr10_from_disc
+                && !matches!(
+                    kinds.picture,
+                    None | Some(Picture::Sdr | Picture::DolbyVisionOnly)
+                ),
             source: kinds.source,
-        };
-        says.or(Self::default())
+        }
     }
 
     /// These names, and `farther` for what they leave out.
     ///
-    /// The nearest name that says anything of the picture gives it. Dolby Vision alone is "with an
-    /// HDR10 picture" when a farther name mentions HDR (ruling 13 of the points plan), or when the
-    /// nearest source any name gives is a BluRay or a Remux, which always carries one (rule 13 of
-    /// the points design): both are facts about the release and not about one name.
+    /// The nearest name that says anything of the picture gives it. What Dolby Vision is comes from
+    /// all of them ([`dolby_vision`]): from a mention of HDR in any (ruling 13 of the points plan),
+    /// and else from the nearest source, so a farther BluRay says nothing of a WEB file.
     pub fn or(self, farther: Self) -> Self {
-        use crate::points::Source as Kind;
         let source = self.source.or(farther.source);
-        let on_a_disc = matches!(source, Some(Kind::BluRay | Kind::Remux));
-        let mentions_hdr = !matches!(
-            farther.picture,
-            None | Some(Picture::Sdr | Picture::DolbyVisionOnly)
-        );
-        let picture = match self.picture.or(farther.picture) {
-            Some(Picture::DolbyVisionOnly) if on_a_disc || mentions_hdr => {
-                Some(Picture::DolbyVisionWithHdr10)
-            }
-            picture => picture,
-        };
+        let mentions_hdr = self.mentions_hdr || farther.mentions_hdr;
         NamedKinds {
             codec: self.codec.or(farther.codec),
-            picture,
+            picture: dolby_vision(self.picture.or(farther.picture), source, mentions_hdr),
             hdr10_plus: self.hdr10_plus || farther.hdr10_plus,
+            mentions_hdr,
             source,
         }
     }
@@ -1152,6 +1190,10 @@ pub struct QualitySummary {
     /// The picture, found as the codec is.
     #[serde(default)]
     pub picture: Option<Picture>,
+    /// [`ReleaseInfo::hdr10_from_disc`] of the release's name: a file of it whose own name gives
+    /// another source is then in Dolby Vision only. `false` on a record written before.
+    #[serde(default)]
+    pub hdr10_from_disc: bool,
     /// The resolution the size of the image gives where no name gives one (rule 15), on a quality
     /// `languages.rs` judged. Apart from `resolution`, which holds what a name gives.
     #[serde(skip)]
@@ -1174,6 +1216,8 @@ struct Stored {
     codec: Option<Codec>,
     #[serde(skip_serializing_if = "Option::is_none")]
     picture: Option<Picture>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    hdr10_from_disc: bool,
 }
 
 /// The score the build before the points works out from what a record holds of `q`: 1,000,000 when
@@ -1203,6 +1247,7 @@ impl From<QualitySummary> for Stored {
             unverified: q.unverified,
             codec: q.codec,
             picture: q.picture,
+            hdr10_from_disc: q.hdr10_from_disc,
         }
     }
 }
@@ -1257,6 +1302,7 @@ impl QualitySummary {
             resolution: r.resolution.unwrap_or(0),
             codec: named.codec,
             picture: named.picture,
+            hdr10_from_disc: r.hdr10_from_disc,
             ..Self::default()
         }
     }
@@ -3042,6 +3088,71 @@ mod tests {
         let r = found("Movie 2020 UHD BluRay 2160p x265\nMovie.DV.mkv\n👤 5 💾 9 GB");
         let quality = QualitySummary::of(&r);
         assert_eq!(quality.picture, Some(Picture::DolbyVisionWithHdr10));
+    }
+
+    /// Rule 13: a search result that names its file has the picture that file's nearest source
+    /// decides, and its points and what is recorded of it say the same. The source stays the one
+    /// found in all the names, as rule 15 has it.
+    #[test]
+    fn a_search_result_has_the_picture_the_source_of_its_file_decides() {
+        use Picture::{DolbyVisionOnly, DolbyVisionWithHdr10};
+        let with = DolbyVisionWithHdr10;
+        for (torrent, line, file, picture) in [
+            (
+                "Show.S01.DV.BluRay",
+                "Show.S01.DV.BluRay/Show.S01E01.WEB-DL.mkv\n",
+                "Show.S01E01.WEB-DL.mkv",
+                DolbyVisionOnly,
+            ),
+            (
+                "Show.S01.DV.BluRay",
+                "Season 1 [WEB-DL]/Show.S01E01.mkv\n",
+                "Show.S01E01.mkv",
+                DolbyVisionOnly,
+            ),
+            // Its file is named by the player's hint alone.
+            (
+                "Show.S01E01.DV.BluRay",
+                "",
+                "Show.S01E01.WEB-DL.mkv",
+                DolbyVisionOnly,
+            ),
+            (
+                "Show.S01E01.DV.BluRay",
+                "",
+                "Show.S01E01.WEB-DL.HDR.mkv",
+                with,
+            ),
+            (
+                "Show.S01.DV.HDR.BluRay",
+                "Show.S01E01.WEB-DL.mkv\n",
+                "Show.S01E01.WEB-DL.mkv",
+                with,
+            ),
+            (
+                "Show.S01.DV.BluRay",
+                "Show.S01E01.mkv\n",
+                "Show.S01E01.mkv",
+                with,
+            ),
+            (
+                "Charlottes.Web.2006.DV.BluRay",
+                "",
+                "Charlotte's Web.mkv",
+                with,
+            ),
+        ] {
+            let r = parse(&raw(
+                "Torrentio",
+                &format!("{torrent}\n{line}👤 5 💾 9 GB"),
+                "h",
+                Some(file),
+            ));
+            let case = format!("{line}{file} in {torrent}");
+            assert_eq!(r.source, Source::BluRay, "{case}");
+            assert_eq!(r.kinds().picture, Some(picture), "{case}");
+            assert_eq!(QualitySummary::of(&r).picture, Some(picture), "{case}");
+        }
     }
 
     /// A quality of the build before this one decodes with no codec and no picture, and what

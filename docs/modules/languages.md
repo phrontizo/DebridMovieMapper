@@ -160,6 +160,7 @@ Its answer, a `KindsFrom`, says where those kinds come from, and `kinds_from` sa
 
 - `TheFile`: DMM read something of the file, and the codec and the picture it counts as are not from a name. The size of the image counts as read where no name gives a resolution.
 - `ButTheCodec`, `ButThePicture` and `ButBoth`: the file left out the codec, the picture or both, and a name gives them. An MKV can state its codec and nothing of its picture, and "Dolby Vision only" is then what its name says.
+- `ButThePlus` and `ButTheCodecAndThePlus`: the file reads as HDR10, and a name makes it HDR10+ (rule 14 of the points design). The probe does not reach the part of a file that says HDR10+, so the plus always comes from a name.
 - `TheName`: nothing was read, or the file states nothing.
 
 Of several files that are all alike, what one of them leaves out counts as from its name.
