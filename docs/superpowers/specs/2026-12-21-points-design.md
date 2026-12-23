@@ -104,9 +104,10 @@ A ruling named by a number was made while the plan (`docs/superpowers/plans/2026
 13. Before DMM has a file, the kinds come from the release's name.
     Dolby Vision without a mention of HDR counts as "only" for a WEB release, and as "with an HDR10 picture" for a BluRay or Remux, whose discs always carry one (my call).
     A file whose own name gives no source or no mention of HDR takes them from its folder, then from its release (rulings 5 and 13).
+    The source that decides it is the file's: a WEB file in a release named `DV BluRay` counts as "only", unless a name mentions HDR.
 14. When DMM reads a file's tracks (part 4), it also reads the codec, the picture and the size of the image from the same bytes, at no extra request, and stores them with the languages.
     For Dolby Vision that is its profile and whether another picture is in the file.
-    HDR10+ is not in the part DMM reads, so a file that reads as HDR10 is HDR10+ when its name says so.
+    HDR10+ is not in the part DMM reads, so a file that reads as HDR10 is HDR10+ when its name says so, and its page then says that the plus came from the name.
 15. What the file says wins over its name for the codec and the picture.
     A file that says nothing about them is judged by its own name, then its folders', then the release's.
     Resolution and source are found as today, from the release and the file's own name, whichever is lower. The size of the image is used only when no name gives a resolution (my call).
@@ -123,6 +124,7 @@ A ruling named by a number was made while the plan (`docs/superpowers/plans/2026
     The upgrade engine passes over a release it could not use for the title for a week: one that was not ready, could not be read, was refused by the debrid service, or did not hold what was wanted (rulings 51, 55 and 57).
     A momentary fault counts only from the third time (rulings 61 and 62).
     A release dropped because removing duplicates would delete it again is tried again after a week too (ruling 78).
+    A refusal of the release itself (403) counts as such a fault in a pass in which the debrid service took another release.
     These are kept in memory, so a restart clears them, and neither a pick nor the fetch of a missing title asks them.
 
 ### In the library
@@ -139,13 +141,13 @@ A ruling named by a number was made while the plan (`docs/superpowers/plans/2026
     At equal points a known copy comes before an unknown one, and then a checked one before an unchecked one.
     A slot leaves a checked copy for an unchecked one only when the unchecked one's resolution has more points, as today.
     Removing duplicates follows the same line: a file no check can pass, such as an AVI, costs a checked copy its place only where a slot would leave that copy for it (ruling 37, which narrows ruling H of part 4).
-    A film no slot names is served by its points too (ruling 39).
+    A film no slot names is served by its points too (ruling 39), and so is an episode where two files would be shown under one name and no slot names either.
     A copy that can never serve sets no bar for the release that replaces it, such as an AVI beside a checked copy, or a dub that was read (rulings 43 and 78); the copy that plays always does (ruling 50).
 21. An unchecked copy is replaced by a checked release with at least as many points, and so is a copy whose resolution or source is not known by one with both known.
 22. A copy of a ruled-out kind serves only when no other copy can, except one with the wrong sound or one an admin turned away, which rank below it.
     It sets no bar for the release that replaces it: any checked release that is not ruled out will do, and the copy stays until there is one.
     It still counts as owned, so its title is not fetched as missing.
-    One above the highest resolution is replaced only under the switch of rule 26, unless an admin picked it (ruling 47).
+    That holds above the highest resolution too (rule 26, which ends ruling 47).
 23. Single episodes are gathered into a pack when no episode loses as much as the step, episodes of a ruled-out kind left aside.
     Splitting an episode off again needs the whole step, so a pack is not gathered and split in turn.
     An episode whose other copy ranks above the pack keeps its slot (ruling 38), and no episode goes to a worse source (ruling 41).
@@ -158,12 +160,15 @@ A ruling named by a number was made while the plan (`docs/superpowers/plans/2026
 25. In a pack that was added by hand and whose episodes have no slot, only episodes of a ruled-out kind are replaced, as part 4 does for the wrong sound.
     More points alone do not open such a pack, as today (my call).
     In a pack DMM fetched, an episode with no slot and no other copy counts as served by the pack, and is upgraded like the others (ruling 77).
-26. A copy above the highest resolution is replaced under the switch it is under today, by the release with the most points.
-    Known limit, older than this part: with that switch on, removing duplicates ranks a copy above the limit by its points and can delete a copy within it.
-    The upgrade engine then replaces the copy above when a release within the limit is ready.
-    A slot moves neither way between the two, so a copy with the wrong sound can go on playing beside a right one above the limit, and a copy above the limit beside a lesser one within it.
-    A new pack within the limit can also be deleted again for a better file of the old pack.
-    A first fix opened worse cases and was taken out again; how such a copy ranks needs a design of its own (rulings 89 and 96).
+26. A copy above the highest resolution is compared by its points, like any other copy (the owner, 23 December 2026).
+    The switch "Replace copies above the highest resolution" goes, with `ALLOW_RESOLUTION_DOWNGRADE`; a value still set or stored is ignored.
+    The highest resolution limits only what DMM fetches: no release above it is taken, except by a pick.
+    So such a copy is replaced by a release within the limit that scores the step more, or by any allowed one when "Never" rules the copy out.
+    Which copy plays and which one goes as a duplicate follow rule 20 whatever the limit is.
+    With the points DMM starts with, a 2160p copy therefore stays beside a limit of 1080p, and a 1080p copy of the same film can go as its duplicate.
+    An admin who wants the 1080p one sets 2160p to "Never", or gives it fewer points than 1080p.
+    A pick above the limit is still replaced as rule 12 says (the owner confirmed it the same day).
+    This ends the fault of rulings 89 and 96, where the switch made the slot, the upgrade engine and dedup rank such a copy in different ways.
 
 ### Changing the points
 
@@ -176,6 +181,7 @@ A ruling named by a number was made while the plan (`docs/superpowers/plans/2026
     Files with the wrong sound go first, then ruled-out kinds, then the other titles in the order of today, the one checked longest ago first.
     Part 4 limits only its own replacements. `UPGRADE_BUDGET_PER_TICK`, which limits how many titles a pass looks at, stays.
     A pass also stages at most 60 releases for any reason, adopted or not (ruling 1).
+    At most 20 of them are releases that failed before, so that failing ones cannot hold back titles whose releases were never tried.
     A file of a ruled-out kind whose search found nothing waits a week, which a change of the points ends (ruling 3).
     Ordinary upgrades wait while there are 20 copies of the wrong sound or a ruled-out kind to replace each day (ruling 48).
 29. Saving a change that affects copies in the library opens a confirming screen first. It says:
