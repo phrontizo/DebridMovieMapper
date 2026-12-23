@@ -63,7 +63,11 @@ A mark on a copy turned away for its slot holds nothing here either (`live_pick`
 `rank_changes` leaves out every release passed over for the slot its request names, the film's or the episode's, while that slot's mark is live (`an_upgrade_never_takes_a_release_passed_over_for_the_slot`, `an_episode_s_upgrade_never_takes_a_release_passed_over_for_its_slot`).
 Pack correction leaves out a pack passed over for an episode whose slot holds the pack it corrects as a pick, and consolidation one passed over for any episode of the season (`pack_correction_does_not_take_a_pack_passed_over_for_a_picked_episode`, `consolidation_does_not_take_a_pack_passed_over_for_a_picked_episode`).
 Any other release better than the pick replaces it, whether it is new or was ranked below the pick when it was picked (`a_new_release_better_than_the_pick_replaces_it`, `a_release_ranked_below_the_pick_that_is_better_now_replaces_it`).
-The swap writes the slot, and that write removes the mark, so the pick has ended.
+The swap writes the slot, and the pick's mark sleeps from then on (`store.md`).
+It goes with the picked copy when the swap prunes that, and holds nothing where the copy stays, such as a pack that is needed for another episode (`an_episode_upgraded_out_of_a_picked_pack_keeps_its_upgrade`).
+If the scan gives the slot back to that copy, it is a pick again, with the releases it passed over (`a_picked_pack_gets_its_picks_back_from_a_consolidation`, `a_picked_pack_gets_its_pick_back_from_a_single`).
+The debrid service can fail to delete the picked copy, or a correction written meanwhile can put the delete off (`note_a_pick_left_behind`, ruling 142 of the points plan).
+The next scan then deletes the release found if it has fewer points and gives the slots back, and the release found is not added again for that copy for a week (`a_pick_whose_delete_fails_once_is_a_pick_again_and_goes_a_week_later`, `a_pick_that_can_never_be_deleted_costs_one_add_a_week`, `a_consolidation_whose_deletes_fail_is_made_again_after_a_week`).
 On the film path the picked copy alone sets the bar, and the swap replaces the pick and every copy that is no upgrade on it.
 A better copy, such as one in a set that rule 40 keeps for another film, does not set the bar and is not replaced.
 It stays beside the new copy, though, and once the swap has ended the pick, dedup would remove the new copy if the better one ranks at least as high.
@@ -85,13 +89,15 @@ A stopgap is a copy whose live mark says it was picked above the cap, while it s
 Above the cap is the height its names give, so a pick named 1200p under 1080p is one, though it has the points of 1080p (`a_pick_of_an_odd_height_above_the_limit_is_a_stopgap`).
 It sets no bar: a ready release within the cap, of no ruled-out kind and not passed over, replaces it whatever the points of the two (`points::may_be_taken`), and it does not wait for its file to be read.
 A release that names no resolution does not replace it, before staging or once its file is read, unless the size of the file's image is known and within the cap (`a_release_of_unknown_resolution_takes_no_place_of_a_pick_above_the_limit`).
-The swap prunes the stopgap and ends the mark, for a film, a single episode and a season pack (`the_upgrade_replaces_a_stopgap_whatever_its_points`, `a_pick_above_the_limit_goes_once_beside_a_copy_within_it`).
+The swap prunes the stopgap, and its mark goes with it, for a film, a single episode and a season pack (`the_upgrade_replaces_a_stopgap_whatever_its_points`, `a_pick_above_the_limit_goes_once_beside_a_copy_within_it`).
 A stopgap in a pack is replaced only with the whole pack, by pack correction, so a pack one of whose other files does not give way stays (`a_pack_with_a_slot_not_marked_as_a_stopgap_stays`).
 Such a pack can also hold a file it does not serve: of an episode that another copy plays, or a second version of one it plays itself.
-A swap keeps the pack when no copy left may take that file's place (`tasks::irreplaceable_copies`), and the next scan would then move the slots back onto it without their marks.
+A swap keeps the pack when no copy left may take that file's place (`tasks::irreplaceable_copies`), and where its files have more points the next scan would then move the slots back onto it.
 So where none of the copies there now may (`only_its_own_replacement`, ruling 109 of the points plan), the file a pack found has of that episode must.
-`replace_pack` sees to that for every pack with a live mark made above the cap (`picked_above_the_limit`), so also for one replaced because its kind is at "Never" by now.
-One function asks the question, `FoundPack::leaves_any_of`, at each point where more is known of the pack found (ruling 120 of the points plan):
+That is asked only where the picked pack would take back a slot it serves from the file of the pack found (`ServedFile::takes_its_slot_back_from`, ruling 132).
+With 2160p at "Never", or worth less than 1080p, it would not, so the pack is replaced and stays beside its replacement for the other file alone (`a_picked_pack_that_would_not_take_its_slot_back_is_replaced_all_the_same`).
+`replace_pack` sees to that for every pack with a live mark made above the cap (`picked_above_the_limit`).
+One function asks the question, `FoundPack::leaves_the_pick`, at each point where more is known of the pack found (ruling 120 of the points plan):
 
 1. Before the add, by the files it was found to list when it was staged before, else by the readings stored of it, else by the name of its release (`a_picked_pack_goes_for_one_whose_own_file_may_take_the_place_of_its_file`, `a_picked_pack_stays_when_the_file_read_of_the_pack_found_has_the_wrong_sound`).
 2. Right after the add, by the names of its files and before any of them is read.
@@ -100,11 +106,12 @@ One function asks the question, `FoundPack::leaves_any_of`, at each point where 
 Until a file is read it is taken to pass, and of several files of an episode any may turn out to serve it (`a_pack_found_that_holds_the_episode_twice_is_not_passed_over_for_half_a_reading`).
 A pack found that falls short after the add is deleted and remembered, so it is added once and not every day (`a_pack_found_that_falls_short_once_it_is_added_costs_the_picked_pack_nothing`).
 The swap then judges the library afresh, since that may have changed while the pack was read, and is not made when it would keep the picked pack (`PrunePlan::PickedPack`, `a_picked_pack_a_swap_would_keep_after_all_is_not_swapped_out`).
-The picked pack, its marks and its slots stay as they are in these cases:
+What is remembered of such a pack holds for the picked pack alone: it can still replace another pack of the season, or gather its singles (`a_pack_found_that_falls_short_beside_a_picked_one_is_still_taken_for_another`).
+Where the picked pack would take a slot back, it keeps its marks and its slots in these cases:
 
 - A file it does not serve ranks above every release within the cap (`points::best_to_be_had`), so nothing is searched for (`a_picked_pack_with_a_better_file_of_an_episode_another_copy_plays_is_left_alone`, `a_picked_pack_with_a_second_version_above_the_limit_is_left_alone`).
 - That file is still to be read for its languages or its picture, or was read with the wrong sound less than a day ago in a torrent added by hand. Nothing is searched for until that is over.
-- Every pack found has a worse file of the episode, or one read with the wrong sound or without a check. An episode of a kind at "Never" is then still searched for on its own.
+- Every pack found has a worse file of the episode, or one read with the wrong sound or without a check.
 - The library cannot be read before the search. The next visit asks again.
 
 An unchecked copy that plays the episode holds nothing up by itself: it may not take the place of a checked file, but the file of a pack found may.
@@ -471,7 +478,10 @@ A visit knows the languages of a release only once it is staged, so `apply_upgra
 `undone_by_dedup` runs dedup's own planner on the library as the swap would leave it, with the new copy's files placed as the scan will place them (`LibraryNow`).
 When dedup would delete the new copy for one that stays, the release is rolled back and the next one is tried (`a_release_dedup_would_remove_again_is_dropped_before_the_swap_and_remembered`, `the_release_after_a_dropped_one_is_tried`).
 So a stopgap that states its language waits for a release that states one too.
-The engine remembers the dropped release for its title for a week, or until DMM restarts or the points change (`AcquisitionEngine::upgrade_was_undone`; so it does a pack found beside which a picked pack would stay), and does not blacklist it, since a title with no copy may take it.
+The engine remembers the dropped release for a week, or until DMM restarts or the points change (`AcquisitionEngine::upgrade_was_undone`; so it does a pack found beside which a picked pack would stay), and does not blacklist it, since a title with no copy may take it.
+It is remembered for what it was found for: the film, the single of an episode, the pack in place of one pack, or the pack that gathers a season (`acquire::FoundFor`).
+Where every copy that stays does so for a reason that is over within a day, the release is remembered for a day (ruling 133 of the points plan, `Stays`).
+Such a reason is the day an admin has to keep a file added by hand that was read with the wrong sound (`a_reason_that_passes_keeps_a_picked_pack_for_a_day`), or, for a picked pack, lists that could not be read (`lists_that_cannot_be_read_keep_a_picked_pack_for_a_day`).
 After the week it is tried again, since the copy it lost to may have gone (ruling 78 of the points plan, `a_release_dropped_for_dedup_is_tried_again_after_a_week`).
 A release that ranks higher than each copy that stays is adopted beside them, and the next visit adds nothing (`a_better_release_with_no_stated_language_is_adopted_beside_the_old_copy`).
 A release dropped because a language setting or the points changed while it was staged is not remembered (`no_pick_above_the_cap_is_replaced_in_the_day_after_a_language_setting_changed`, `no_pick_above_the_cap_is_replaced_in_the_day_after_the_points_changed`).

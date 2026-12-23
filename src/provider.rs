@@ -341,6 +341,9 @@ pub struct MockProvider {
     /// When `true`, `delete_torrent` returns a `reqwest::Error` (still recording the attempted id)
     /// so tests can exercise the keep-the-owned-record-for-retry path in `execute_remove`.
     pub fail_delete: bool,
+    /// How many times yet `delete_torrent` returns a `reqwest::Error` for each of these ids. A
+    /// delete that fails so is not in `deleted`, so the account goes on listing the torrent.
+    pub fail_deletes: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
     /// Per-torrent-id `TorrentInfo` responses. When non-empty, `add_magnet` derives the returned id
     /// from the magnet's infohash and `get_torrent_info` looks the id up here (falling back to the
     /// single `torrent_info`). Lets a test stage several candidates that each resolve differently —
@@ -415,8 +418,19 @@ impl DebridProvider for MockProvider {
                 status: "downloaded".into(),
                 ..Default::default()
             });
-            let all = self.torrents.iter().cloned().chain(added);
-            return Ok(all.filter(|t| !deleted.contains(&t.id)).collect());
+            let came: Vec<Torrent> = self.torrents.iter().cloned().chain(added).collect();
+            // One added again after it was deleted is there again.
+            let is_there = |id: &str| {
+                came.iter().filter(|t| t.id == id).count()
+                    > deleted.iter().filter(|gone| *gone == id).count()
+            };
+            let mut listed: Vec<Torrent> = Vec::new();
+            for torrent in &came {
+                if is_there(&torrent.id) && !listed.iter().any(|t| t.id == torrent.id) {
+                    listed.push(torrent.clone());
+                }
+            }
+            return Ok(listed);
         }
         Ok(self.torrents.clone())
     }
@@ -484,6 +498,16 @@ impl DebridProvider for MockProvider {
         Ok(())
     }
     async fn delete_torrent(&self, torrent_id: &str) -> Result<(), reqwest::Error> {
+        let fails = match self.fail_deletes.lock().unwrap().get_mut(torrent_id) {
+            Some(times) if *times > 0 => {
+                *times -= 1;
+                true
+            }
+            _ => false,
+        };
+        if fails {
+            return reqwest::Client::new().get("").send().await.map(|_| ());
+        }
         self.deleted.lock().unwrap().push(torrent_id.to_string());
         if self.fail_delete {
             // Drive an immediate URL-parse failure to produce a reqwest::Error without any I/O.

@@ -103,7 +103,7 @@ It stores `state` under `MOVE_KEY` and `settings` as the settings record (its te
 It keeps `users`, `sessions`, `watchlist`, `list_left`, `leaving`, `watch_state` and `titles`, which are the users' and no account's, and the other `ui_settings` rows.
 It keeps `episode_plans` too: a plan names the episodes of a listed show the monitor planned to fetch, which depends on the lists and TMDB, not on the account, and the monitor's next run writes it again.
 It keeps `corrections` too: what a person said a release's files are holds in any account (`a_move_keeps_the_corrections`).
-It keeps `turned_away`, `pick_requests` and `slot_picks` as well: a release an admin turned away or picked is the same release in any account (`a_move_keeps_the_turned_away_releases_the_pick_requests_and_the_marks`).
+It keeps `turned_away`, `pick_requests` and the live marks of `slot_picks` as well: a release an admin turned away or picked is the same release in any account (`a_move_keeps_the_turned_away_releases_the_pick_requests_and_the_marks`).
 A mark is not live while the move has emptied its slot, and is live again once the slot names its release in the new account.
 It keeps `numbering`: how a show's episodes are numbered does not depend on the account (`a_move_keeps_the_numberings`).
 It keeps `file_languages` and `kept_files`: a file holds the same languages in any account, and stays kept (`a_move_keeps_the_readings_and_the_kept_files`).
@@ -220,12 +220,19 @@ So a job that read a request, and then finds that a new pick replaced it, neithe
 A mark is live while the slot's `selection` row names its hash, in any case; `try_live_slot_picks` reads the marks with the selection in one read transaction and gives the live ones (`a_mark_is_live_while_its_slot_holds_its_hash`).
 A mark or a slot that does not decode is not live.
 `put_slot_picks(marks)` writes marks in one transaction, and a mark is live once its slot names its hash; only tests call it, since a pick's swap writes each slot with its mark through `swap_in_pick_slots`.
-Every write that puts another hash in a slot or removes the slot removes the slot's mark in the same transaction (`keep_mark_only_for`): `put_selection`, `repoint_selection_if` and `create_selection_if_absent` when they write, `forget_torrent` and `mark_removed_and_forget` for each slot they remove, `apply_correction` for each slot it clears, and the test-only `remove_selection`.
-A write of the mark's own hash keeps it.
-`forget_torrent` and `mark_removed_and_forget` also remove every mark that names the forgotten hash, whatever its slot holds, so a mark a swap wrote for a slot it never repointed cannot come alive later (`forgetting_a_release_drops_every_mark_that_names_it`).
-So a pick ends when its slot is given another release or its copy goes, and the mark does not come back with the hash (`a_slot_written_with_another_hash_drops_its_mark`).
+A mark whose slot names another release, or whose slot is gone, sleeps: it holds nothing, and it is live again once the slot names its release (rule 20 as changed on 23 December 2026, ruling 141 of the points plan).
+Every write of a slot settles the slot's mark in its own transaction:
+
+- `put_selection`, `repoint_selection_if`, `create_selection_if_absent`, `put_selection_unless_picked` and `repoint_selections_unless_picked` leave the mark of another release asleep while that release has a record, and remove it when it has none (`settle_the_mark_of_a_written_slot`, `a_mark_sleeps_while_its_release_has_a_record`, `a_slot_written_with_another_hash_drops_the_mark_of_a_release_with_no_record`).
+- `forget_torrent` and `mark_removed_and_forget` remove every mark of the release they forget, and leave the marks of other releases on the slots that go with it asleep (`settle_the_mark_of_a_removed_slot`, `forgetting_a_release_drops_every_mark_that_names_it`).
+- `apply_correction` removes the mark of the release it corrects from each slot it clears, and from each slot whose film or episode it takes that release's files off, though the slot names another release by then (`is_taken_off`, `a_correction_of_the_picked_release_s_own_file_ends_a_sleeping_pick`).
+- `begin_account_move` removes each mark that is not live (`a_move_drops_the_marks_that_sleep`). In the new account the release could reach its empty slot first, and the woken pick would cost the copy that had the slot its place.
+
+`try_slot_picks` gives the live marks with the release each mark names whose slot is gone.
+Only the selection repoint asks for the second, to make that slot again (`selection.md`).
+A write of the mark's own hash keeps it, and one that does not decode goes with the next write or removal of its slot.
 `put_selection_unless_picked(slot, entry, unless)` and `repoint_selections_unless_picked(moves)`, which writes every `SlotMove` (a slot, the entry it must hold, the new entry and `unless`) in one transaction or none, are the guarded writes: in the write's own transaction they give way to a live mark on the slot of a release other than the one written, unless that release is `unless`, and answer whether they wrote (`a_guarded_slot_write_gives_way_to_a_live_pick`).
-`observe` and the selection repoint write through them, so neither puts `put_selection`'s silent drop of a mark on a pick.
+`observe` and the selection repoint write through them, so neither takes a slot from a live pick, as `put_selection` would.
 `swap_in_pick_slots(writes, ends)` is the pick job's swap: one transaction that writes every `PickSlotWrite` (a slot, the entry it held when read, the new entry and the mark), and writes nothing, answering `false`, when any slot no longer holds what was read, so a swap that does not land leaves no mark behind (`a_pick_is_swapped_into_its_slots_with_its_marks_or_not_at_all`).
 When it writes, each `KeepEnd` whose slot it writes names that slot in the decision's `ended_for`; one whose slot it does not write, one whose row is gone or does not decode, and one already ended for the slot change nothing. It answers `None` when a slot changed, and otherwise the ends it wrote (`a_pick_ends_keeps_only_with_the_slots_it_writes`).
 `stored_slot_picks` and `make_json_table_unreadable` are `#[cfg(test)]` helpers; `make_corrections_table_unreadable` and `make_selection_table_unreadable` call the second.

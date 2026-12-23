@@ -3626,6 +3626,9 @@ pub(crate) struct Irreplaceable {
     copy: CopyOf,
     /// Each file the torrent holds of it that was asked about.
     files: Vec<WeighedCopy>,
+    /// A copy left may take its place once the day is over that a file of a torrent added by hand has
+    /// after it was read with the wrong sound ([`WeighedCopy::newly_wrong`]).
+    pub passes: bool,
 }
 
 impl Irreplaceable {
@@ -3871,10 +3874,19 @@ pub(crate) fn irreplaceable_copies(
             .into_iter()
             .filter_map(asked_of)
             .filter(|(copy, old)| !replaceable(copy, old));
-        out.extend(stay.map(|(copy, files)| Irreplaceable {
-            hash: hash.clone(),
-            copy,
-            files,
+        out.extend(stay.map(|(copy, files)| {
+            let a_day_later: Vec<WeighedCopy> = (files.iter())
+                .map(|file| WeighedCopy {
+                    newly_wrong: false,
+                    ..file.clone()
+                })
+                .collect();
+            Irreplaceable {
+                hash: hash.clone(),
+                passes: replaceable(&copy, &a_day_later),
+                copy,
+                files,
+            }
         }));
     }
     out
@@ -3958,6 +3970,7 @@ struct WeighedTorrent<'a> {
 }
 
 /// One torrent's copy of a film or an episode, by one of its files.
+#[derive(Clone)]
 struct WeighedCopy {
     /// The torrent's index in [`CopyTable::torrents`].
     torrent: usize,
