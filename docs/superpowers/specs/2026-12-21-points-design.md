@@ -105,6 +105,8 @@ A ruling named by a number was made while the plan (`docs/superpowers/plans/2026
     The swap that brings a pick in removes the copies it replaces, as before.
     Afterwards neither dedup nor an upgrade deletes, on the ground that the pick holds the film or episode, a copy that would serve before the pick if there were no pick.
     When a release turns up that may replace the pick, and such a better copy is there already, DMM fetches nothing: the better copy takes the slot, the pick ends, and the picked copy can go as its duplicate.
+    A better copy that the pick passed over stays as well, and it never takes the slot (my call).
+    A copy that nobody has read yet is kept until it is read, and then judged (my call).
 
 ### Finding out the kind
 

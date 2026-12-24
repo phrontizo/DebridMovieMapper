@@ -642,6 +642,11 @@ impl Weight {
         Weight { due: false, ..self }
     }
 
+    /// Whether the copy still has to be read for its picture ([`Rank::due`]).
+    pub fn is_due(&self) -> bool {
+        self.due
+    }
+
     /// Whether a slot may leave the copy `cur` for this one: for a greater [`Rank`], once both were
     /// read (rule 19), and off a checked copy only as [`Self::may_displace`] says.
     pub fn takes_slot_from(&self, cur: &Weight) -> bool {

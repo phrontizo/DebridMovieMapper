@@ -866,15 +866,17 @@ impl Judged {
     }
 
     /// These standings with the torrent `hash`, which is not in the library yet, and its files at
-    /// `paths`: each passed its check by a track that states a wanted language, and has the kinds
-    /// its record gives it. For asking what dedup would do to a release before it is staged.
+    /// `paths`: each passed its check, by a track that states a wanted language where `stated`, and
+    /// has the kinds its record gives it. For asking what dedup would do to a release before it is
+    /// staged.
     pub(crate) fn with_a_passed_release(
         mut self,
         hash: &str,
         paths: impl Iterator<Item = String>,
+        stated: bool,
     ) -> Judged {
         let passed = JudgedFile {
-            standing: Standing::Passed { stated: true },
+            standing: Standing::Passed { stated },
             read: true,
             read_at: None,
             searched_at: None,
@@ -895,6 +897,11 @@ impl Judged {
         };
         self.torrents.insert(hash.to_ascii_lowercase(), release);
         self
+    }
+
+    /// Forget every torrent but those of `hashes`, which are lowercased.
+    pub(crate) fn keep_only(&mut self, hashes: &HashSet<String>) {
+        self.torrents.retain(|hash, _| hashes.contains(hash));
     }
 
     /// These standings as they are if every file that waits to be read turns out to be what its
@@ -1029,6 +1036,27 @@ fn judge_as(tracks: &[Track], req: &AcquireRequest, prefs: &QualityPrefs) -> Sta
         }
         standing => standing,
     }
+}
+
+/// Whether the sound of a release may state a wanted language of the title `req` names, going by
+/// `files`, what DMM read of the release before. It may until a read shows that it passes without
+/// stating one: the file `named` where the search result names one, and else every file that was
+/// read.
+pub(crate) fn may_state_the_language(
+    files: &HashMap<String, Option<Reading>>,
+    named: Option<&str>,
+    req: &AcquireRequest,
+    prefs: &QualityPrefs,
+) -> bool {
+    let base = |path: &str| path.rsplit('/').next().unwrap_or_default().to_string();
+    let named = named.map(base);
+    let asked = |path: &str| named.as_ref().is_none_or(|named| base(path) == *named);
+    let mut read = (files.iter())
+        .filter(|(path, _)| asked(path))
+        .filter_map(|(_, reading)| reading.as_ref())
+        .map(|reading| judge_as(&reading.tracks, req, prefs))
+        .peekable();
+    read.peek().is_none() || read.any(|standing| standing != Standing::Passed { stated: false })
 }
 
 /// What the one copy of a torrent DMM fetched counts as without a reading, in a container the probe

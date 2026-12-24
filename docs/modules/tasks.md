@@ -61,7 +61,7 @@ The rank (`points.md`) orders by a kind an admin ruled out, then the points, the
 A copy serves a film or an episode at least as well as another when its rank is the same or better and it is no dub unless the other is one too.
 Neither of the two may still have to be read for its picture (rule 19 of the points design): such a file makes no copy redundant and is made redundant by none (`dedup_waits_for_both_files_to_be_read`).
 A copy with no recorded quality counts as such a file.
-Only the points wait so: a copy with the wrong sound, one turned away and one beside a picked copy are redundant at once, as far as the languages allow (`a_copy_with_the_wrong_sound_does_not_wait`).
+Only the points wait so: a copy with the wrong sound and one turned away are redundant at once, as far as the languages allow (`a_copy_with_the_wrong_sound_does_not_wait`).
 A dub is a file tagged only with audio languages other than the title's, by the selection repoint's audio-language test (`selection::copy_tags_wrong_audio` under `selection::title_audio_prefs`, i.e. `AUDIO_LANGUAGE` resolved from any record of the title that records its languages).
 So a right-language copy is never deleted in favour of a better-ranked dub.
 A file whose stored tracks state a wanted language is no dub, whatever its name says (`tracks_that_state_the_language_outweigh_a_name_that_says_rus`).
@@ -105,7 +105,11 @@ A copy turned away for its film or episode serves it worse than any other copy, 
 It stays beside a copy nobody has read, and when it passed also beside one that did not, or that states no wanted language where it does.
 A torrent turned away for something it holds is still no candidate while a `selection` slot names it, so it serves until the repoint has moved its slots to replacements that passed their checks (`a_copy_marked_bad_stays_until_a_replacement_serves_its_slot`).
 It stays while it holds the only copy of another kept episode or title, as any torrent does (`a_pack_bad_for_one_episode_stays_while_it_is_the_only_copy_of_another_kept_episode`, `a_set_turned_away_stays_while_another_kept_title_needs_it`).
-The copy a live mark names for a slot serves that film or episode better than any other copy, so every other copy of it is redundant, and the marked torrent is never a candidate (`a_picked_copy_is_kept_over_a_better_one`, `dedup_keeps_the_picked_copy_and_deletes_the_better_one`).
+The copy a live mark names for a slot holds it, and the marked torrent is never a candidate.
+It makes every other copy redundant that would not serve before it if there were no pick (rule 12 of the points design, `WeighedCopy::would_serve_before_the_pick`).
+That is asked as the selection repoint asks it: a dub, a copy with the wrong sound, one turned away and one with no more points go, and a better one stays (`dedup_deletes_no_copy_that_is_better_than_the_pick_beside_it`).
+A copy nobody has read may still turn out to be better, so it stays until it is read, and so does every copy beside a pick whose own file is still to be read.
+A better copy stays also when the pick passed it over (`dedup_keeps_the_picked_copy_and_the_better_one`).
 A mark on a copy turned away for its slot, or on a file with the wrong sound, counts for nothing.
 A torrent with a file an admin keeps is never a candidate, and the kept file makes no other copy redundant (rules 34 and 35 of the unread-files design, `the_torrent_of_a_kept_file_is_never_removed_nor_makes_another_redundant`).
 The copy of an open pick (a request that has not failed, decision 20 of the releases plan) serves nothing in dedup, as a `Pending` copy does, so it is neither removed nor makes the copy it is to replace redundant before the pick job swaps it in (`a_copy_of_an_open_pick_is_never_removed`).

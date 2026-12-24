@@ -98,13 +98,16 @@ The upgrade engine chooses files the same way (ruling 8): the film it stages is 
 Consolidation's check that no file of the pack plays below an owned copy reads the files as corrected too, and a staged film release with any correction is not set aside as a set by its files' names, as at the fetch.
 
 **Picks** (rules 17 to 20 of the releases design): a pick's mark on a slot is live while the slot names the picked hash (`Store::try_live_slot_picks`).
-The selection repoint never moves a slot a live mark holds, and dedup counts the marked copy as serving its film or episode better than any other, so it never removes it and removes a better copy that only duplicates it.
+The selection repoint never moves a slot a live mark holds, and dedup never removes the marked copy.
+For a pick dedup removes only the copies that would not serve before it if there were no pick: a better one stays beside it, and so does one nobody has read, until it is read (rule 12 of the points design).
+The swap that brings a pick in still removes the copies it replaces.
 A mark on a copy since turned away for its slot holds nothing, nor does one on a file with the wrong sound, and a file an admin keeps takes the slot from a pick ("Copies with the wrong languages" below).
 A copy of a pick still open, requested and not failed, is left alone: the repoint gives it no slot and keeps a slot it serves, and dedup neither removes it nor lets it make another copy redundant, until the pick job swaps it in.
 The upgrade engine defers a title with such a copy, as it defers a film with a `Pending` copy.
 The upgrade engine still upgrades a pick, judged against the picked copy's own quality, and never moves a slot to a release the admin passed over for it while the mark is live: the film path, the per-episode phases, pack correction and consolidation all leave such a release out.
 A release that is new, or that was ranked below the pick and is better now, replaces it, and the swap's write to the slot ends the pick.
-It is not staged when a copy above the pick stays beside it and dedup would rank that copy at least as high once the pick ended, since the new copy would then be removed and the film would end on a copy nobody picked.
+When a better copy is in the library already, nothing is fetched: that copy takes the slot, the pick ends, and the picked copy can go as its duplicate (rule 12 of the points design, `give_to_a_better_copy`).
+The copy must be one the repoint would choose without the pick, checked, of no ruled-out kind and not passed over.
 Consolidation takes a pack over a season with a picked episode only when the pack beats each pick.
 A pick made while the pass runs holds its slot: before a swap writes a slot, it reads the marks afresh and defers when the slot holds one the pass did not read or one that passes over the staged release.
 The same fresh read defers the swap when the staged release was turned away for the slot while the pass ran.
@@ -113,6 +116,7 @@ The pick job's swap writes no slot onto a torrent the account's listing does not
 The release list lets an admin pick a release that only a ruled-out kind drops, a resolution on "Never" among them, with "Pick anyway" (rule 32 of the points design); a camera recording, a release neither ready nor shared and one of several seasons stay unpickable.
 The pick job takes it only while the search drops it for nothing else, and records its copy at its own resolution.
 For as long as the kind of the picked copy is ruled out, the upgrade engine replaces it with the best ready release of no ruled-out kind that passes its probe and that the pick did not pass over, whatever its points, and prunes it (rule 12).
+Where an allowed copy is in the library already, that one takes the slot instead.
 The pick passed over every release the list ranked, so only a release found later can replace it.
 Until then dedup and the repoint keep it in its slot as any pick.
 An upgrade swap's prune compares copies as dedup does, so it keeps a torrent that holds another title's live pick while that title is kept.
@@ -257,6 +261,7 @@ A search for a wrong-sound file, for one of a ruled-out kind, or for one read an
 A release whose check gives no answer on three passes is passed over for the title for a week, and the releases below it are tried.
 So is one whose add, or the first lookup after it, the debrid service fails with a 408 or a 5xx on three passes, one it cannot find after the add, and one it goes on looking up without listing its files.
 One the debrid service refuses to add, that turned out not to be ready, whose tracks cannot be read, or that has no file for the film or the episode wanted, is passed over for a week for what it was staged for, or the same ones would use up the 60 adds of every pass.
+One whose add is refused with a 403 in place of a copy on "Never" is not asked for in its place again for a week.
 
 For a day after a language setting changed, no slot moves for it, dedup plans nothing, the upgrade pass stages nothing and a swap prunes nothing, so a mistaken setting can be put back (rule 14).
 The same holds for a day after an admin's points, a "Never" or the step changed (rule 27 of `docs/superpowers/specs/2026-12-21-points-design.md`).
