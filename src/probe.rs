@@ -29,6 +29,10 @@ pub struct Track {
     /// How many channels a sound track has, the one for low sounds counted, and `None` as `format`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channels: Option<u32>,
+    /// The container says that the DTS of a sound track is neither DTS-HD MA nor DTS:X, but HRA or
+    /// Express, so a name that says one of the two does not speak of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plain_dts: bool,
 }
 
 impl Track {
@@ -771,6 +775,8 @@ fn mkv_video(entry: &[u8]) -> Result<Option<Video>, ProbeError> {
 struct TrackSound {
     format: Option<Sound>,
     channels: Option<u32>,
+    /// [`Track::plain_dts`].
+    plain_dts: bool,
 }
 
 /// What the sound TrackEntry with the payload `entry` says of its sound. An error when any part of
@@ -779,7 +785,11 @@ fn mkv_sound(entry: &[u8]) -> Result<TrackSound, ProbeError> {
     let mut sound = TrackSound::default();
     for element in ebml_children(entry) {
         match element? {
-            (0x86, id) => sound.format = mkv_sound_format(ebml_string(id).unwrap_or_default()),
+            (0x86, id) => {
+                let id = ebml_string(id).unwrap_or_default();
+                sound.format = mkv_sound_format(id);
+                sound.plain_dts = id == "A_DTS/EXPRESS";
+            }
             (0xE1, audio) => {
                 // An `Audio` element that leaves its `Channels` out has one.
                 sound.channels = Some(1);
@@ -1040,6 +1050,7 @@ fn parse_mkv_track_entry(buf: &[u8], start: usize, end: usize) -> Result<Track, 
         assumed,
         format: sound.format,
         channels: sound.channels,
+        plain_dts: sound.plain_dts,
     })
 }
 
@@ -1244,7 +1255,11 @@ fn mp4_sound(trak: &[u8]) -> Result<TrackSound, ProbeError> {
     let Some((kind, entry)) = first_sample_entry(trak)? else {
         return Ok(TrackSound::default());
     };
-    let mut format = match &kind {
+    let mut sound = TrackSound {
+        plain_dts: &kind == b"dtse",
+        ..TrackSound::default()
+    };
+    sound.format = match &kind {
         b"ac-3" => Some(Sound::Dd),
         b"ec-3" => Some(Sound::DdPlus),
         b"mp4a" => Some(Sound::Aac),
@@ -1258,7 +1273,6 @@ fn mp4_sound(trak: &[u8]) -> Result<TrackSound, ProbeError> {
         _ => None,
     };
     let version = be_u16(entry, 8)?;
-    let mut channels = None;
     // QuickTime puts more numbers before the boxes of an entry of version 1 or 2.
     if version == 0 {
         let children = entry
@@ -1266,25 +1280,25 @@ fn mp4_sound(trak: &[u8]) -> Result<TrackSound, ProbeError> {
             .ok_or(ProbeError::Corrupt)?;
         for child in mp4_children(children) {
             match child? {
-                (kind, config) if &kind == b"dac3" => channels = Some(dd_channels(config)?),
+                (kind, config) if &kind == b"dac3" => sound.channels = Some(dd_channels(config)?),
                 (kind, config) if &kind == b"dec3" => {
                     let (count, atmos) = dd_plus_channels(config)?;
-                    channels = Some(count);
+                    sound.channels = Some(count);
                     if atmos {
-                        format = Some(Sound::DdPlusAtmos);
+                        sound.format = Some(Sound::DdPlusAtmos);
                     }
                 }
-                (kind, config) if &kind == b"esds" => (format, channels) = mpeg4_sound(config)?,
+                (kind, config) if &kind == b"esds" => sound = mpeg4_sound(config)?,
                 _ => {}
             }
         }
     }
-    if channels.is_none() && version < 2 {
+    if sound.channels.is_none() && version < 2 {
         let count = be_u16(entry, 16)?;
-        let is_kept = matches!(format, Some(Sound::Lossless | Sound::Another));
-        channels = (is_kept || count > 2).then_some(count.into());
+        let is_kept = matches!(sound.format, Some(Sound::Lossless | Sound::Another));
+        sound.channels = (is_kept || count > 2).then_some(count.into());
     }
-    Ok(TrackSound { format, channels })
+    Ok(sound)
 }
 
 /// The channels of a coding mode of DD and DD+ (its `acmod`), with the one for low sounds when it
@@ -1325,9 +1339,9 @@ fn dd_plus_channels(config: &[u8]) -> Result<(u32, bool), ProbeError> {
     Ok((first.ok_or(ProbeError::Corrupt)?, atmos))
 }
 
-/// The format and the channels an `esds` box with the payload `config` says: MPEG-4's description of
-/// a stream, which can hold more formats than AAC.
-fn mpeg4_sound(config: &[u8]) -> Result<(Option<Sound>, Option<u32>), ProbeError> {
+/// What an `esds` box with the payload `config` says of the sound: MPEG-4's description of a stream,
+/// which can hold more formats than AAC.
+fn mpeg4_sound(config: &[u8]) -> Result<TrackSound, ProbeError> {
     let broken = ProbeError::Corrupt;
     let stream = descriptor(3, config.get(4..).ok_or(broken)?)?;
     // The stream's id and its flags, which say which of three more fields follow.
@@ -1343,7 +1357,8 @@ fn mpeg4_sound(config: &[u8]) -> Result<(Option<Sound>, Option<u32>), ProbeError
         at += 2;
     }
     let decoder = descriptor(4, stream.get(at..).ok_or(broken)?)?;
-    let format = match decoder.first().ok_or(broken)? {
+    let object = decoder.first().ok_or(broken)?;
+    let format = match object {
         0x40 | 0x66..=0x68 => Some(Sound::Aac),
         0xA5 => Some(Sound::Dd),
         0xA6 => Some(Sound::DdPlus),
@@ -1360,7 +1375,11 @@ fn mpeg4_sound(config: &[u8]) -> Result<(Option<Sound>, Option<u32>), ProbeError
     } else {
         None
     };
-    Ok((format, channels))
+    Ok(TrackSound {
+        format,
+        channels,
+        plain_dts: matches!(object, 0xAA | 0xAC),
+    })
 }
 
 /// The payload of the MPEG-4 descriptor `data` starts with, which must be of the type `tag`. Its
@@ -1483,6 +1502,7 @@ fn parse_mp4_trak(buf: &[u8], start: usize, end: usize) -> Result<Track, ProbeEr
         assumed: false,
         format: sound.format,
         channels: sound.channels,
+        plain_dts: sound.plain_dts,
     })
 }
 
@@ -3822,6 +3842,36 @@ mod tests {
         // A file with no sample table says nothing.
         let probed = parse_mp4_tracks(&mp4_with_sounds(&[vec![]])).expect("parse");
         assert_eq!(sounds(&probed), [(None, None)]);
+    }
+
+    /// Only DTS whose container says it is HRA or Express is no other kind for certain. The core of
+    /// DTS-HD MA is written as plain DTS.
+    #[test]
+    fn dts_express_and_hra_say_which_dts_they_are() {
+        for (id, plain) in [
+            ("A_DTS/EXPRESS", true),
+            ("A_DTS/EXPRESS\0", true),
+            ("A_DTS", false),
+            ("A_DTS/LOSSLESS", false),
+            ("A_AC3", false),
+        ] {
+            let probed = parse_mkv_tracks(&mkv_with_sounds(&[(id, None)])).expect("parse");
+            assert_eq!(probed.tracks[0].plain_dts, plain, "{id}");
+        }
+        for (kind, children, plain) in [
+            (b"dtse", vec![], true),
+            (b"dtsc", vec![], false),
+            (b"dtsh", vec![], false),
+            (b"dtsl", vec![], false),
+            (b"mp4a", esds(0xA9, &[]), false),
+            (b"mp4a", esds(0xAA, &[]), true),
+            (b"mp4a", esds(0xAB, &[]), false),
+            (b"mp4a", esds(0xAC, &[]), true),
+        ] {
+            let file = mp4_with_sounds(&[stsd(&mp4_sound_entry(kind, 6, &children))]);
+            let probed = parse_mp4_tracks(&file).expect("parse");
+            assert_eq!(probed.tracks[0].plain_dts, plain, "{kind:?} {children:?}");
+        }
     }
 
     /// Whatever is wrong inside the description of a sound track, the languages of the file and the

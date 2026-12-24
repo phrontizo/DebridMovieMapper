@@ -32,8 +32,10 @@ Comparisons wait for the files due for their sound alone only while the points o
 
 Within each group a file with fewer busy answers and tries with no answer comes first (below).
 A file due for its languages with `TRIES_BEFORE_A_WAIT` (3) of them goes behind the files due for their picture, also once it has waited out its day.
-Neither ever goes behind the files due for their sound alone for tries with no answer, so it is tried once a day whatever is left of those (`a_file_that_waited_out_its_day_comes_before_those_due_for_their_sound_alone`).
-One that was busy more than three times goes among them, since nothing makes it wait and it would end every run before they are reached.
+Neither ever goes behind the files due for their sound alone for tries with no answer, however many of those are left (`a_file_that_waited_out_its_day_comes_before_those_due_for_their_sound_alone`).
+One that was busy more than three times goes among them for `BUSY_SECS` (an hour) after its last busy answer, since it would end every run before they are reached.
+Then it is tried before them again, and each further busy answer doubles the time, up to a day.
+So one that was asked for while the service was throttling waits an hour, and several files that are always busy soon end few runs.
 A file that never answers, or is always busy, can therefore end a few runs early and not keep the pictures unread (ruling 16 of the points plan, `a_file_that_is_always_busy_does_not_keep_the_pictures_unread`).
 
 ## A run
@@ -65,6 +67,8 @@ A file whose address does not resolve, whose read is cut short or whose tracks c
 It is asked for once in a run and counts as one of the thirty.
 `Tries` counts such tries for each file (rule 6).
 A file with fewer of them is read first, so one bad file does not hold up the rest, and after three a file waits a day between tries.
+A run asks for at most `RETRIES_PER_RUN` (2) of the files that have waited so, and leaves the rest to the next runs (`a_run_asks_for_two_files_that_never_answer`).
+That is one fewer than ends a run, so files that never answer cannot keep the others unread, however many they are.
 The counts are kept in memory, and a restart forgets them.
 
 A file that never answers stays due for good.

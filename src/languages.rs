@@ -232,7 +232,10 @@ pub fn counted_track<'a>(
         CountedTrack {
             track,
             sound: match track.format {
-                Some(format) => Some(as_named(format, of_the_name, named.dts)),
+                Some(format) => {
+                    let dts = named.dts.filter(|_| !track.plain_dts);
+                    Some(as_named(format, of_the_name, dts))
+                }
                 None => of_the_name,
             },
             channels: track.channels.and_then(Channels::of).or(its_channels),
@@ -3110,6 +3113,15 @@ mod tests {
             let stored: QualitySummary = serde_json::from_str(&json).unwrap();
             let named = NamedKinds::of_quality(&stored).sound;
             assert_eq!(of(&named).sound, Some(counts_as), "{path}, stored");
+        }
+
+        // A track that says it is DTS Express or HRA is not the one the name speaks of.
+        let mut tracks = sound_tracks(&[("eng", Some(Dts), 6)]);
+        tracks[0].plain_dts = true;
+        for path in [fgt, "Film.2020.1080p.BluRay.DTS-HD.MA.mkv"] {
+            let named = NamedKinds::of_path(path).sound;
+            let counted = counted_track(&tracks, &title_in("en"), &named, |_, _| (true, 0));
+            assert_eq!(counted.unwrap().sound, Some(Dts), "{path}");
         }
     }
 
