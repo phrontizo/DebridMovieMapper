@@ -54,27 +54,33 @@ Each is `None` when the name does not say it (`a_name_gives_its_sound_and_channe
 | Atmos with one of the spellings of DD+, or `DDPA` | `DdPlusAtmos` |
 | Atmos with neither, `DD Atmos` among them | `TrueHdAtmos` from a BluRay or a Remux, `DdPlusAtmos` from any other source |
 | `DTS:X`, `DTS-X`, `DTSX` | `DtsX` |
-| `TrueHD` | `TrueHd` |
+| `TrueHD`, or `THD` with Atmos or channels after it | `TrueHd` |
 | `DTS-HD MA`, `DTS-MA`, or `DTS-HD` alone | `DtsHdMa` |
 | `FLAC`, `ALAC`, `PCM`, `LPCM` | `Lossless` |
-| `DDP`, `DD+`, `EAC3`, `E-AC-3`, `Dolby Digital Plus` | `DdPlus` |
+| `DDP`, `DD+`, `DD-Plus`, `EAC3`, `E-AC-3`, `EC3`, `Dolby Digital Plus` | `DdPlus` |
 | `DTS`, `DTS-ES`, `DTS-HD HRA` | `Dts` |
 | `AC3`, `AC-3`, `Dolby Digital`, or `DD` with channels after it | `Dd` |
 | `AAC`, `HE-AAC` | `Aac` |
 | `MP3`, `MP2`, `Vorbis`, `WMA`, `AC-4`, or `Opus` among the tags of its line or with channels after it | `Another` |
 
 A tag starts a word, and no letter follows it, so `HDTS` is no DTS and `DTS-HDChina` is DTS from a group.
+The `X` of a codec written apart, as in `DTS.X.264`, makes no DTS:X.
+A format can also be a word of the title, as in `The.DTS.Story.2019` or `Atmos.2020`.
+It counts only after a year, an episode, or a resolution, source or codec tag of its line, or in brackets, or with channels right after it.
+
 A name that gives several formats counts as the first in the order of `points::Sound`, which is that of the Settings page.
+`ReleaseInfo::dts` keeps which kind of DTS it gives, whichever format comes first: `DTS-HD.MA.TrueHD.7.1.Atmos` counts as `TrueHdAtmos` until its file is read, and a DTS track of the file is then `DtsHdMa` (rule 37, `languages.md`).
 
 The channels are two numbers right after a format (`DDP5.1`, `DDP5 1`, `TrueHD Atmos 7.1`), a number with `ch` (`6CH`, `5.1ch`), or two numbers on their own.
-Those on their own count only after the first resolution, source or codec tag of their line, with no letter or digit glued to them and no year beside them, so `Area 5.1`, `Show.S05.1of6` and `5.1.2024` give none.
-Neither do two numbers in front of a unit, such as the `5.1 GB` of a search result (`the_size_of_a_search_result_is_no_channel_count`).
+Those on their own count only after the first resolution, source or codec tag of their line, with no letter or digit glued to them, no year beside them and no two more digits after them, so `Area 5.1`, `Show.S05.1of6`, `5.1.2024` and `5.1.24` give none.
+Nor do they after a word that says they are another number, such as `IMDb 7.1` or `Part.2.1`.
+Neither do two numbers in front of a unit, such as the `5.1 GB` or the `5.1 ГБ` of a search result (`the_size_of_a_search_result_is_no_channel_count`).
 Of several counts the one after the format that counts is taken, and where that has none, the greatest in the name.
 
-The file's own name comes first, then its folders' and the release's, for the format and the channels each on its own (`the_sound_comes_from_the_nearest_name_that_gives_it`).
+The file's own name comes first, then its folders' and the release's, for the format, the kind of DTS and the channels each on its own (`the_sound_comes_from_the_nearest_name_that_gives_it`).
 `NamedSound::or` joins them: Atmos alone is of the format a farther name gives, and else the nearest source decides, as for Dolby Vision.
 
-`QualitySummary` holds the codec, the picture, the sound and the channels of a copy's names.
+`QualitySummary` holds the codec, the picture, the sound, the kind of DTS and the channels of a copy's names.
 `QualitySummary::of` takes them from the release's name, and `tasks::mirror_quality` from the file's, its folders' and the torrent's, all through `NamedKinds`.
 `QualitySummary::of_candidate` is the quality a search result is compared at: that of `of`, or of the file when DMM read the release before.
 A record never holds it, so what a record says stays what the names say.

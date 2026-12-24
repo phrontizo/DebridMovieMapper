@@ -13,7 +13,7 @@ use crate::probe::{
     is_known_language_code, lang_eq, to_iso639_2, verify, wanted_sound, LangReq, Track, TrackKind,
     Verify, Video,
 };
-use crate::release::{Container, NamedKinds, QualitySummary, ReleaseInfo};
+use crate::release::{Container, NamedKinds, NamedSound, QualitySummary, ReleaseInfo};
 use crate::scraper::MediaKind;
 use crate::store::{episode_slot, movie_slot, AcquireRequest, OwnedStatus, SelectionEntry};
 use crate::torrents::{FileRecord, Files, Origin, Placement, TitleRef, TorrentRecord};
@@ -195,35 +195,37 @@ pub struct CountedTrack<'a> {
 /// The sound track of `tracks` that counts for the file on the title `req` is for (rule 38 of the
 /// points design), or `None` when there is no sound track: the one with the most points of those
 /// that state a wanted language, and where none does, of those that state no language, and else of
-/// all. `named` is the format and the channels the file's names give, and `worth` says of a format
-/// and a channel count whether neither is on "Never" and how many points they have together. One
-/// that is allowed comes before any that is not, and the first of equal ones counts.
+/// all. `named` is what the file's names say, and `worth` says of a format and a channel count
+/// whether neither is on "Never" and how many points they have together. One that is allowed comes
+/// before any that is not, and the first of equal ones counts.
 ///
 /// A track counts as what it says itself, and the names add what it leaves out (rule 37): its
 /// format or its channels where the file does not say them, and that TrueHD or DD+ is Atmos and DTS
-/// is DTS:X or DTS-HD MA. Where a track of the file has the format the names give, they speak of
-/// that one and say nothing of a track of another format.
+/// is DTS:X or DTS-HD MA. Where a track of the file has the format the names count as, they say
+/// nothing of a track of another format but which kind of DTS it is ([`NamedSound::dts`]).
 pub fn counted_track<'a>(
     tracks: &'a [Track],
     req: &LangReq,
-    named: (Option<Sound>, Option<Channels>),
+    named: &NamedSound,
     worth: impl Fn(Option<Sound>, Option<Channels>) -> (bool, i64),
 ) -> Option<CountedTrack<'a>> {
-    let (named_sound, named_channels) = named;
     let of_the_named_format =
-        |t: &Track| t.format.is_some() && t.format.map(basic) == named_sound.map(basic);
+        |t: &Track| t.format.is_some() && t.format.map(basic) == named.format.map(basic);
     let named_is_there = sound(tracks).any(of_the_named_format);
     let counted = |track: &'a Track| {
-        let says_it = of_the_named_format(track) || !named_is_there;
-        let (sound, channels) = match track.format {
-            _ if !says_it => (track.format, None),
-            None => (named_sound, named_channels),
-            Some(format) => (Some(as_named(format, named_sound)), named_channels),
+        // What the names say of the one format they count as, where this can be its track.
+        let (of_the_name, its_channels) = if of_the_named_format(track) || !named_is_there {
+            (named.format, named.channels)
+        } else {
+            (None, None)
         };
         CountedTrack {
             track,
-            sound,
-            channels: track.channels.and_then(Channels::of).or(channels),
+            sound: match track.format {
+                Some(format) => Some(as_named(format, of_the_name, named.dts)),
+                None => of_the_name,
+            },
+            channels: track.channels.and_then(Channels::of).or(its_channels),
         }
     };
     let wants = wanted_sound(req);
@@ -258,16 +260,16 @@ fn basic(sound: Sound) -> Sound {
     }
 }
 
-/// What a track of `format`, as the file says it, counts as when its names say `named`: a kind of
-/// the same basic format, and never another. A name that says Atmos may mean either format that
-/// has it, since one that gives no format is read by its source.
-fn as_named(format: Sound, named: Option<Sound>) -> Sound {
+/// What a track of `format`, as the file says it, counts as when its names say `named` of it and
+/// give the kind of DTS `dts`: a kind of the same basic format, and never another. A name that says
+/// Atmos may mean either format that has it, since one that gives no format is read by its source.
+fn as_named(format: Sound, named: Option<Sound>, dts: Option<Sound>) -> Sound {
     let is_atmos = matches!(named, Some(Sound::TrueHdAtmos | Sound::DdPlusAtmos));
-    match (basic(format), named) {
+    match basic(format) {
         // The kinds of DTS stand in the order in which one says more than the next.
-        (Sound::Dts, Some(named)) if basic(named) == Sound::Dts => format.min(named),
-        (Sound::TrueHd, _) if is_atmos => Sound::TrueHdAtmos,
-        (Sound::DdPlus, _) if is_atmos => Sound::DdPlusAtmos,
+        Sound::Dts => dts.map_or(format, |dts| format.min(dts)),
+        Sound::TrueHd if is_atmos => Sound::TrueHdAtmos,
+        Sound::DdPlus if is_atmos => Sound::DdPlusAtmos,
         _ => format,
     }
 }
@@ -399,6 +401,7 @@ fn put_kinds(quality: &mut QualitySummary, named: NamedKinds, video: Video) {
         read => read.or(named.picture),
     };
     quality.sound = named.sound.format;
+    quality.dts = named.sound.dts;
     quality.channels = named.sound.channels;
     if quality.resolution == 0 {
         quality.image_resolution = video.resolution();
@@ -2712,7 +2715,10 @@ mod tests {
         };
         let mut tracks = sound_tracks(tracks);
         tracks.extend(mkv(&[], &["eng"]));
-        counted_track(&tracks, &title_in("en"), named, worth).map(|t| (t.sound, t.channels))
+        // A name that counts as one kind of DTS gives that one.
+        let dts = named.0.filter(|sound| basic(*sound) == Sound::Dts);
+        let named = NamedSound::stated(named.0, dts, named.1);
+        counted_track(&tracks, &title_in("en"), &named, worth).map(|t| (t.sound, t.channels))
     }
 
     /// Rule 38 of the points design.
@@ -2760,8 +2766,53 @@ mod tests {
         // A title that asks for no language takes every track.
         let tracks = sound_tracks(&[("eng", Some(Dd), 2), russian]);
         let worth = |s: Option<Sound>, _| (true, i64::from(s == Some(TrueHd)));
-        let counted = counted_track(&tracks, &title_in("xx"), no_name, worth).unwrap();
+        let no_name = NamedSound::default();
+        let counted = counted_track(&tracks, &title_in("xx"), &no_name, worth).unwrap();
         assert_eq!(counted.track, &tracks[1]);
+    }
+
+    /// Rule 37 of the points design holds for each track: a release counts as the first of the
+    /// formats its name gives until it is read, and a DTS track of its file is of the kind the name
+    /// gives beside that. Of several names the nearest that says DTS gives the kind.
+    #[test]
+    fn a_dts_track_is_of_the_kind_the_name_gives_beside_another_format() {
+        use Sound::{Dts, DtsHdMa, DtsX, TrueHd, TrueHdAtmos};
+        let both = [("rus", Some(TrueHd), 8), ("eng", Some(Dts), 8)];
+        let swapped = [("eng", Some(TrueHd), 8), ("rus", Some(Dts), 8)];
+        let fgt = "Film.2020.2160p.BluRay.REMUX.HEVC.DTS-HD.MA.TrueHD.7.1.Atmos-FGT.mkv";
+        for (path, tracks, counts_as) in [
+            (fgt, &both[..], DtsHdMa),
+            (fgt, &swapped[..], TrueHdAtmos),
+            // The file has the DTS track alone.
+            (fgt, &both[1..], DtsHdMa),
+            ("Film.2020.1080p.BluRay.TrueHD.7.1.DTS-X.mkv", &both, DtsX),
+            ("Film.2020.1080p.BluRay.TrueHD.7.1.DTS.mkv", &both, Dts),
+            ("Film.2020.1080p.BluRay.TrueHD.7.1.mkv", &both, Dts),
+            (
+                "Film.2020.TrueHD.DTS-HD.MA/Film.2020.1080p.AAC.mkv",
+                &both,
+                DtsHdMa,
+            ),
+            (
+                "Film.2020.TrueHD.DTS-HD.MA/Film.2020.1080p.DTS.mkv",
+                &both,
+                Dts,
+            ),
+        ] {
+            let tracks = sound_tracks(tracks);
+            let named = NamedKinds::of_path(path).sound;
+            let of = |named: &NamedSound| {
+                counted_track(&tracks, &title_in("en"), named, |_, _| (true, 0)).unwrap()
+            };
+            assert_eq!(of(&named).sound, Some(counts_as), "{path}");
+
+            // And as a record keeps what the names said.
+            let quality = super::file_quality(&quality(false).unwrap(), path, None);
+            let json = serde_json::to_string(&quality).unwrap();
+            let stored: QualitySummary = serde_json::from_str(&json).unwrap();
+            let named = NamedKinds::of_quality(&stored).sound;
+            assert_eq!(of(&named).sound, Some(counts_as), "{path}, stored");
+        }
     }
 
     /// Rule 37 of the points design: a name says of which kind of its format a track is, and

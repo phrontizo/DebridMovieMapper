@@ -213,9 +213,9 @@ pub(crate) fn due_files(
 /// with fewer such tries comes first ([`Tries::place`]), then, of those due for their languages, the
 /// ones of torrents added by hand, and then those of the torrent that came to the library last.
 ///
-/// One due for its sound alone holds no comparison back, so it is placed as if it had been tried
-/// [`TRIES_BEFORE_A_WAIT`] times already: after every file due for its picture but one that was
-/// tried more often than that and may never answer.
+/// The ones due for their sound alone come after all these, also after one that waited out the day
+/// after its last try. Only a file that was busy more than [`TRIES_BEFORE_A_WAIT`] times goes among
+/// them, by its tries: nothing makes it wait, and it would end every run before it reached them.
 fn unread<'a>(
     records: &'a [(String, TorrentRecord)],
     readings: &Readings,
@@ -237,14 +237,18 @@ fn unread<'a>(
         if tries.waits(&hash, path, now) {
             continue;
         }
-        let mut place = tries.place(&hash, path);
-        if sound_alone {
-            place = place.saturating_add(TRIES_BEFORE_A_WAIT);
-        }
+        let place = tries.place(&hash, path);
+        let group = if sound_alone || tries.of(&hash, path).busy > TRIES_BEFORE_A_WAIT {
+            Group::Sound
+        } else if picture_alone || place >= TRIES_BEFORE_A_WAIT {
+            Group::Picture
+        } else {
+            Group::Languages
+        };
         let order = (
-            picture_alone || place >= TRIES_BEFORE_A_WAIT,
+            group,
             place,
-            sound_alone,
+            !sound_alone,
             picture_alone,
             !picture_alone && record.origin == Origin::Fetched,
             Reverse(record.in_library_since()),
@@ -253,6 +257,15 @@ fn unread<'a>(
     }
     unread.sort_by_key(|(order, _)| *order);
     unread.into_iter().map(|(_, file)| file).collect()
+}
+
+/// What a file is read for, in the order of [`unread`]. One that was tried in vain stands in a later
+/// group than its own.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Group {
+    Languages,
+    Picture,
+    Sound,
 }
 
 /// A file the job still has to read, by what the records alone say.
@@ -528,16 +541,18 @@ where
         }
     }
     // A file that never answers keeps the comparisons of its film or episode waiting (ruling 72 of
-    // the points plan), so the log counts them all, those that wait for their next try too.
+    // the points plan), so the log counts them all, those that wait for their next try too. No
+    // comparison waits for a file that is due for its sound alone.
     let silent = || {
         still_to_read(&records, &readings, &leaving, &unreadable)
             .iter()
-            .filter(|file| serving.contains_key(&file.hash))
+            .filter(|file| !file.sound_alone && serving.contains_key(&file.hash))
             .filter(|file| tries.silent_for_a_week(&file.hash, file.path, now))
             .count()
     };
+    let silent = if read > 0 || long_silent { silent() } else { 0 };
     if read > 0 {
-        let silent = match silent() {
+        let silent = match silent {
             0 => String::new(),
             silent => format!("; {silent} gave no answer for a week"),
         };
@@ -549,8 +564,8 @@ where
             no_picture,
             due.len() - read
         );
-    } else if long_silent {
-        info!("languages: {} file(s) gave no answer for a week", silent());
+    } else if silent > 0 {
+        info!("languages: {silent} file(s) gave no answer for a week");
     }
     read
 }
@@ -888,6 +903,47 @@ mod tests {
 
         given.read("aa", &aa);
         assert_eq!(given.due(), [&dd, &cc, &bb].map(String::as_str));
+    }
+
+    /// A file due for its languages or its picture that never answers is tried once a day, before
+    /// the files due for their sound alone, however often it was tried: else its title would wait
+    /// for days longer than before the sound was read. A busy one still goes behind them, since
+    /// nothing makes it wait and it ends every run.
+    #[test]
+    fn a_file_that_waited_out_its_day_comes_before_those_due_for_their_sound_alone() {
+        let mut given = Given::of(vec![
+            ("aa", by_hand(1)),
+            ("bb", by_hand(2)),
+            ("cc", by_hand(3)),
+        ]);
+        for (hash, id) in [("aa", 1), ("bb", 2)] {
+            given.read(hash, &path_of(id));
+            let rows = given.readings.get_mut(hash).unwrap();
+            let reading = rows.get_mut(&path_of(id)).unwrap().as_mut().unwrap();
+            reading.sound_read = false;
+            if id == 2 {
+                reading.video = None;
+            }
+        }
+        let [sound, picture, languages] = [1, 2, 3].map(path_of);
+        for day in 0..6 {
+            given.now = NOW + day * DAY;
+            for (hash, path) in [("bb", &picture), ("cc", &languages)] {
+                given.tries.note(hash, path, given.now);
+            }
+        }
+        assert_eq!(given.due(), [sound.as_str()], "they wait their day");
+        given.now += DAY;
+        let in_order = [&languages, &picture, &sound].map(String::as_str);
+        let mut due = given.due();
+        due[..2].sort_by_key(|path| *path == picture);
+        assert_eq!(due, in_order);
+
+        for busy in 1..=4 {
+            given.tries.note_busy("cc", &languages);
+            let due = given.due();
+            assert_eq!(due[2] == languages, busy == 4, "busy {busy} times: {due:?}");
+        }
     }
 
     /// A film that came along in the torrent of another counts as a file of a pack.
@@ -2117,6 +2173,31 @@ mod tests {
         assert_eq!(run().await, (0, String::new()), "it answered");
         reader.fail("Film.1.mkv", Some(ProbeError::Transient));
         assert_eq!(run().await, (0, String::new()), "the week starts again");
+    }
+
+    /// The line counts the files a comparison waits for, and none waits for one that is due for
+    /// its sound alone.
+    #[tokio::test]
+    async fn the_run_does_not_count_a_silent_file_due_for_its_sound_alone() {
+        let reader = Arc::new(Reader::default());
+        reader.fail("Film.1.mkv", Some(ProbeError::Transient));
+        let (app, _) = app_with(films(1..=1), unchanged, reader.clone()).await;
+        let before = Reading {
+            sound_read: false,
+            ..reading(&["eng"], &["eng"])
+        };
+        let row = serde_json::to_vec(&before).unwrap();
+        let key = format!("h001|{}", path_of(1));
+        app.store.put_raw_row("file_languages", &key, &row);
+        let tries = Tries::default();
+        let run = || capture_async(tracing::Level::INFO, run_once(&app, &tries));
+        assert_eq!(run().await, (0, String::new()));
+        for tried in tries.all().values_mut() {
+            tried.at -= 8 * DAY;
+            tried.since = tried.since.map(|since| since - 8 * DAY);
+        }
+        assert_eq!(run().await, (0, String::new()));
+        assert_eq!(reader.read().len(), 2);
     }
 
     #[tokio::test]

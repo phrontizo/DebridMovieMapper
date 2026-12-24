@@ -27,12 +27,12 @@ The files due for their picture alone follow, the torrent that came last first (
 They are the files read before DMM read the picture, and the single copies DMM fetched that have no reading (`a_mirrored_mkv_is_due_and_a_fetched_single_comes_after_it`).
 A torrent an account move wrote again keeps the time it first came (`TorrentRecord::in_library_since`).
 Last come the files that were read for their picture and not for their sound, by a build that did not read it (rule 39 of the points design, `files_due_for_their_sound_alone_come_after_those_due_for_their_picture`).
-A comparison waits for a file that is due for its picture and for none that is due for its sound, so the pictures come first.
 One read settles all three, so a file due for its picture is never read again for its sound (`one_read_settles_the_picture_and_the_sound`).
 
 Within each group a file with fewer busy answers and tries with no answer comes first (below).
 A file due for its languages with `TRIES_BEFORE_A_WAIT` (3) of them goes behind the files due for their picture, also once it has waited out its day.
-One due for its picture goes behind the files due for their sound alone once it has more than three.
+Neither ever goes behind the files due for their sound alone for tries with no answer, so it is tried once a day whatever is left of those (`a_file_that_waited_out_its_day_comes_before_those_due_for_their_sound_alone`).
+One that was busy more than three times goes among them, since nothing makes it wait and it would end every run before they are reached.
 A file that never answers, or is always busy, can therefore end a few runs early and not keep the pictures unread (ruling 16 of the points plan, `a_file_that_is_always_busy_does_not_keep_the_pictures_unread`).
 
 ## A run
@@ -69,6 +69,7 @@ The counts are kept in memory, and a restart forgets them.
 A file that never answers stays due for good.
 Until it is read no copy of its film or episode is replaced or deleted for its points, so one such copy beside a good one stops the film's upgrades.
 The log line counts the files whose every try has given no answer for a week, those that wait for their next try among them.
+It leaves out those due for their sound alone, which no comparison waits for (`the_run_does_not_count_a_silent_file_due_for_its_sound_alone`).
 The week starts with the first such try, and starts again after a read that found nothing to parse, or after a restart.
 A file whose title TMDB has refused for that long is counted too, since nothing reads it either.
 

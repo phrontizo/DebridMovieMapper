@@ -241,6 +241,7 @@ The owner asked for these on 24 December 2026 and approved rules 35 to 37, 39 an
     The file decides the basic format and the channels.
     It seldom says Atmos, DTS:X or DTS-HD MA, so a track of TrueHD, DD+ or DTS is one of these when the name says so.
     A name never turns one basic format into another.
+    This holds for each track: a name counts as the first of its formats only until the file is read (rule 36), so with `DTS-HD.MA.TrueHD.7.1.Atmos` in the name the file's DTS track is DTS-HD MA (ruling 3 of the plan for sound and channels).
 38. One track counts for the file, and both rows are taken from that track.
     Only the tracks in a language the settings want are looked at, by the test part 4 uses. Where none states such a language, the tracks that state none are looked at, and where there are none of those either, all of them.
     Of these the track with the most points for the two rows together counts, one with no kind on "Never" before any that has one.

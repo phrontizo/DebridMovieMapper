@@ -82,16 +82,18 @@ In an MP4 the format is the type of the first sample entry of `stsd`:
 |---|---|---|
 | `ac-3` | `Dd` | the coding mode in `dac3` |
 | `ec-3` | `DdPlus`, or `DdPlusAtmos` when `dec3` has the flag for it | the coding mode in `dec3`, with the further channels it names |
-| `mp4a` | `Aac`, or what the object type in `esds` says: `Dd`, `DdPlus`, `Dts`, or `Another` for MP3 | the AAC configuration in `esds` |
+| `mp4a` | `Aac`, or what the object type in `esds` says: `Dd`, `DdPlus`, `Dts`, `DtsHdMa`, or `Another` for MP3 and the like | the AAC configuration in `esds` |
 | `dtsc`, `dtse`, `dtsh` | `Dts` | the entry |
 | `dtsl` | `DtsHdMa` | the entry |
 | `dtsx`, `dtsy` | `DtsX` | the entry |
 | `mlpa` | `TrueHd` | the entry |
 | `alac`, `fLaC` and those of PCM | `Lossless` | the entry |
-| any other, such as `Opus` | `Another` | the entry |
+| `Opus`, `.mp3`, `ac-4` and a few more | `Another` | the entry |
+| `enca`, whose format is in another box, and any type not listed | not said, so a name can still say it | the entry |
 
 Where such a box is missing or does not say them, the channels are the entry's own.
-A count of 2 there says nothing for a track of any format but `Lossless` and `Another`, because many programs write 2 for all of them.
+A count of 1 or 2 there says nothing for a track of any format but `Lossless` and `Another`, because many programs write 2 for all of them.
+HE-AAC with one channel can be played as two, which only the stream shows, so its channels are not said.
 An entry of QuickTime's second layout is read without its boxes, and one of the third without channels either.
 
 Whatever is wrong inside the description of a sound track costs only its format and its channels, and never a language or another track (`a_cut_or_broken_sound_track_leaves_the_languages_and_the_others_read`).

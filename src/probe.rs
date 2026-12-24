@@ -1236,22 +1236,26 @@ const MP4_SOUND_ENTRY_HEAD: usize = 28;
 /// entry. An error when any part of that is broken.
 ///
 /// The channel count of an entry is often 2 whatever the track has, so a box of the format's own
-/// comes before it, and a 2 with no such box says nothing for a format that has more as a rule.
+/// comes before it. Where that does not say them, a count of 1 or 2 says nothing for a format that
+/// has more as a rule. The format is not stated for an encrypted track (`enca`), whose own is in
+/// another box, nor for a type that is not known here: a name can still say it, and could not
+/// correct a wrong one.
 fn mp4_sound(trak: &[u8]) -> Result<TrackSound, ProbeError> {
     let Some((kind, entry)) = first_sample_entry(trak)? else {
         return Ok(TrackSound::default());
     };
     let mut format = match &kind {
-        b"ac-3" => Sound::Dd,
-        b"ec-3" => Sound::DdPlus,
-        b"mp4a" => Sound::Aac,
-        b"mlpa" => Sound::TrueHd,
-        b"dtsc" | b"dtse" | b"dtsh" => Sound::Dts,
-        b"dtsl" => Sound::DtsHdMa,
-        b"dtsx" | b"dtsy" => Sound::DtsX,
+        b"ac-3" => Some(Sound::Dd),
+        b"ec-3" => Some(Sound::DdPlus),
+        b"mp4a" => Some(Sound::Aac),
+        b"mlpa" => Some(Sound::TrueHd),
+        b"dtsc" | b"dtse" | b"dtsh" => Some(Sound::Dts),
+        b"dtsl" => Some(Sound::DtsHdMa),
+        b"dtsx" | b"dtsy" => Some(Sound::DtsX),
         b"alac" | b"fLaC" | b"lpcm" | b"ipcm" | b"fpcm" | b"sowt" | b"twos" | b"in24" | b"in32"
-        | b"fl32" | b"fl64" => Sound::Lossless,
-        _ => Sound::Another,
+        | b"fl32" | b"fl64" | b"raw " | b"NONE" => Some(Sound::Lossless),
+        b"Opus" | b".mp3" | b"ac-4" | b"mha1" | b"mhm1" | b"samr" | b"sawb" => Some(Sound::Another),
+        _ => None,
     };
     let version = be_u16(entry, 8)?;
     let mut channels = None;
@@ -1267,7 +1271,7 @@ fn mp4_sound(trak: &[u8]) -> Result<TrackSound, ProbeError> {
                     let (count, atmos) = dd_plus_channels(config)?;
                     channels = Some(count);
                     if atmos {
-                        format = Sound::DdPlusAtmos;
+                        format = Some(Sound::DdPlusAtmos);
                     }
                 }
                 (kind, config) if &kind == b"esds" => (format, channels) = mpeg4_sound(config)?,
@@ -1277,13 +1281,10 @@ fn mp4_sound(trak: &[u8]) -> Result<TrackSound, ProbeError> {
     }
     if channels.is_none() && version < 2 {
         let count = be_u16(entry, 16)?;
-        let is_a_default = count == 2 && !matches!(format, Sound::Lossless | Sound::Another);
-        channels = (!is_a_default).then_some(count.into());
+        let is_kept = matches!(format, Some(Sound::Lossless | Sound::Another));
+        channels = (is_kept || count > 2).then_some(count.into());
     }
-    Ok(TrackSound {
-        format: Some(format),
-        channels,
-    })
+    Ok(TrackSound { format, channels })
 }
 
 /// The channels of a coding mode of DD and DD+ (its `acmod`), with the one for low sounds when it
@@ -1326,7 +1327,7 @@ fn dd_plus_channels(config: &[u8]) -> Result<(u32, bool), ProbeError> {
 
 /// The format and the channels an `esds` box with the payload `config` says: MPEG-4's description of
 /// a stream, which can hold more formats than AAC.
-fn mpeg4_sound(config: &[u8]) -> Result<(Sound, Option<u32>), ProbeError> {
+fn mpeg4_sound(config: &[u8]) -> Result<(Option<Sound>, Option<u32>), ProbeError> {
     let broken = ProbeError::Corrupt;
     let stream = descriptor(3, config.get(4..).ok_or(broken)?)?;
     // The stream's id and its flags, which say which of three more fields follow.
@@ -1343,14 +1344,18 @@ fn mpeg4_sound(config: &[u8]) -> Result<(Sound, Option<u32>), ProbeError> {
     }
     let decoder = descriptor(4, stream.get(at..).ok_or(broken)?)?;
     let format = match decoder.first().ok_or(broken)? {
-        0x40 | 0x66..=0x68 => Sound::Aac,
-        0xA5 => Sound::Dd,
-        0xA6 => Sound::DdPlus,
-        0xA9 => Sound::Dts,
-        _ => Sound::Another,
+        0x40 | 0x66..=0x68 => Some(Sound::Aac),
+        0xA5 => Some(Sound::Dd),
+        0xA6 => Some(Sound::DdPlus),
+        // DTS, DTS-HD HRA and DTS Express; then DTS-HD MA.
+        0xA9 | 0xAA | 0xAC => Some(Sound::Dts),
+        0xAB => Some(Sound::DtsHdMa),
+        // MP3, Opus, AC-4 and Vorbis.
+        0x69 | 0x6B | 0xAD | 0xAE | 0xDD => Some(Sound::Another),
+        _ => None,
     };
     let own = decoder.get(13..).ok_or(broken)?;
-    let channels = if format == Sound::Aac && !own.is_empty() {
+    let channels = if format == Some(Sound::Aac) && !own.is_empty() {
         aac_channels(descriptor(5, own)?)
     } else {
         None
@@ -1393,8 +1398,10 @@ fn aac_channels(config: &[u8]) -> Option<u32> {
         take(24)?;
     }
     match take(4)? {
-        // Parametric stereo: one channel that is played as two.
+        // Parametric stereo: one channel that is played as two. HE-AAC (5) with one channel can
+        // hold it too, and only the stream shows whether it does.
         1 if kind == 29 => Some(2),
+        1 if kind == 5 => None,
         count @ 1..=6 => Some(count),
         7 | 12 | 14 => Some(8),
         11 => Some(7),
@@ -3760,7 +3767,16 @@ mod tests {
             // MP3 and DD in the same entry.
             (b"mp4a", 6, esds(0x6B, &[]), Another, Some(6)),
             (b"mp4a", 6, esds(0xA5, &[]), Dd, Some(6)),
-            // Without the box a count of 2 says nothing, and any other does.
+            // DTS, and its HD kinds: HRA, MA and Express.
+            (b"mp4a", 6, esds(0xA9, &[]), Dts, Some(6)),
+            (b"mp4a", 8, esds(0xAA, &[]), Dts, Some(8)),
+            (b"mp4a", 8, esds(0xAB, &[]), DtsHdMa, Some(8)),
+            (b"mp4a", 6, esds(0xAC, &[]), Dts, Some(6)),
+            // HE-AAC with one channel: only the stream shows whether it is played as two.
+            (b"mp4a", 1, esds(0x40, &aac(5, 1)), Aac, None),
+            (b"mp4a", 2, esds(0x40, &aac(5, 1)), Aac, None),
+            (b"mp4a", 2, esds(0x40, &aac(5, 2)), Aac, Some(2)),
+            // Without the box a count of 2 says nothing, and any greater one does.
             (b"mp4a", 2, vec![], Aac, None),
             (b"mp4a", 6, vec![], Aac, Some(6)),
             (b"mp4a", 6, aac_of(0), Aac, Some(6)),
@@ -3774,6 +3790,9 @@ mod tests {
             (b"alac", 2, vec![], Lossless, Some(2)),
             (b"fLaC", 6, vec![], Lossless, Some(6)),
             (b"lpcm", 2, vec![], Lossless, Some(2)),
+            (b"raw ", 2, vec![], Lossless, Some(2)),
+            (b"NONE", 1, vec![], Lossless, Some(1)),
+            (b"ac-4", 6, vec![], Another, Some(6)),
             (b"Opus", 2, vec![], Another, Some(2)),
             (b"Opus", 6, vec![], Another, Some(6)),
             (b".mp3", 2, vec![], Another, Some(2)),
@@ -3785,6 +3804,12 @@ mod tests {
             let case = format!("{case} {count} {children:?}");
             assert_eq!(sounds(&probed), [(Some(format), channels)], "{case}");
             assert_eq!(probed.tracks[0].language.as_deref(), Some("jpn"), "{case}");
+        }
+        // An encrypted track names its format in another box, and a type nobody knows says none.
+        for kind in [b"enca", b"zzzz"] {
+            let entry = |count| stsd(&mp4_sound_entry(kind, count, &[]));
+            let probed = parse_mp4_tracks(&mp4_with_sounds(&[entry(6), entry(2)])).expect("parse");
+            assert_eq!(sounds(&probed), [(None, Some(6)), (None, None)], "{kind:?}");
         }
         // QuickTime's second layout of an entry puts its boxes, and in the third the channels too,
         // elsewhere.

@@ -2327,6 +2327,7 @@ pub(crate) fn mirror_quality(
         picture: named.picture,
         hdr10_from_disc: named.hdr10_from_disc(),
         sound: named.sound.format,
+        dts: named.sound.dts,
         channels: named.sound.channels,
         ..crate::release::QualitySummary::of(&r)
     }
@@ -2456,8 +2457,8 @@ pub(crate) async fn backfill_owned_quality(
                     let Some(listed_file) = info.files.iter().find(|f| f.path == file.path) else {
                         continue;
                     };
-                    let reading = mirror_quality(info, listed_file);
-                    if let Some(new) = backfilled_quality(file.quality.as_ref(), reading, heals) {
+                    let stored = file.quality.as_ref();
+                    if let Some(new) = quality_by_its_names(info, listed_file, stored, heals) {
                         writes.push((file.path.clone(), file.quality.clone(), new));
                     }
                 }
@@ -2484,6 +2485,74 @@ pub(crate) async fn backfill_owned_quality(
     }
 }
 
+/// The names [`backfill_owned_quality`] read for a quality and that gave it nothing, by the hash of
+/// both. Many names say nothing of the sound, and to read 10,000 of them at each scan and each
+/// upgrade pass took 0.44 s in a release build. What names say changes only with the build, so
+/// nothing here grows old, and a restart reads each once more.
+#[derive(Default)]
+struct NothingNew(std::sync::Mutex<std::collections::HashSet<u64>>);
+
+static NOTHING_NEW: std::sync::LazyLock<NothingNew> = std::sync::LazyLock::new(NothingNew::default);
+
+/// How many names [`NothingNew`] holds before it starts again, so that it stays small whatever
+/// comes and goes in the library.
+const NAMES_REMEMBERED: usize = 200_000;
+
+impl NothingNew {
+    /// What `ask` gives for `file` of `info`, whose copy has the quality `stored` and, in a torrent
+    /// added directly, `heals`; `None` without asking when that was the answer before. `ask` must
+    /// go by nothing but the names and what [`backfilled_quality`] looks at.
+    fn or_ask<T>(
+        &self,
+        info: &crate::rd_client::TorrentInfo,
+        file: &crate::rd_client::TorrentFile,
+        stored: Option<&crate::release::QualitySummary>,
+        heals: bool,
+        ask: impl FnOnce() -> Option<T>,
+    ) -> Option<T> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        (&info.filename, &info.original_filename, &file.path, heals).hash(&mut hasher);
+        stored
+            .map(|q| {
+                let kinds = (q.codec, q.picture, q.sound, q.channels);
+                (q.resolution, q.source_tier, kinds)
+            })
+            .hash(&mut hasher);
+        let key = hasher.finish();
+        let known = || {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        if known().contains(&key) {
+            return None;
+        }
+        let answer = ask();
+        if answer.is_none() {
+            let mut known = known();
+            if known.len() >= NAMES_REMEMBERED {
+                known.clear();
+            }
+            known.insert(key);
+        }
+        answer
+    }
+}
+
+/// What [`backfill_owned_quality`] writes over `stored`, the quality of the copy at `file` of
+/// `info` ([`backfilled_quality`]).
+fn quality_by_its_names(
+    info: &crate::rd_client::TorrentInfo,
+    file: &crate::rd_client::TorrentFile,
+    stored: Option<&crate::release::QualitySummary>,
+    heals: bool,
+) -> Option<crate::release::QualitySummary> {
+    NOTHING_NEW.or_ask(info, file, stored, heals, || {
+        backfilled_quality(stored, mirror_quality(info, file), heals)
+    })
+}
+
 /// Whether [`backfill_owned_quality`] reads a copy whose quality is `stored` at all: one with
 /// none, whatever its torrent's origin, one with neither a codec nor a picture ([`lacks_kinds`]) or
 /// nothing of its sound ([`lacks_sound`]), and, in a torrent added directly (`heals`), one whose
@@ -2495,8 +2564,8 @@ fn may_backfill(stored: Option<&crate::release::QualitySummary>, heals: bool) ->
 }
 
 /// Whether `q` holds neither a codec nor a picture: every quality written before they were read
-/// does, and so does one of names that state neither, whose names are then read again at each
-/// backfill.
+/// does, and so does one of names that state neither ([`NothingNew`] keeps those from being read at
+/// each backfill).
 fn lacks_kinds(q: &crate::release::QualitySummary) -> bool {
     q.codec.is_none() && q.picture.is_none()
 }
@@ -2539,6 +2608,7 @@ fn backfilled_quality(
     }
     if lacks_sound(old) {
         new.sound = reading.sound;
+        new.dts = reading.dts;
         new.channels = reading.channels;
     }
     (new != *old).then_some(new)
@@ -7396,6 +7466,29 @@ mod tests {
         }
     }
 
+    /// Names that gave nothing for a quality are not read for it again, and are once either differs.
+    #[test]
+    fn names_that_gave_nothing_are_read_once() {
+        let memo = NothingNew::default();
+        let reads = std::cell::Cell::new(0);
+        let info = listing_with("h", "Show S01", &[("Show/E01.mkv", 1), ("Show/E02.mkv", 1)]);
+        let ask = |file: usize, stored: &crate::release::QualitySummary, answer: Option<u8>| {
+            memo.or_ask(&info, &info.files[file], Some(stored), true, || {
+                reads.set(reads.get() + 1);
+                answer
+            })
+        };
+        let web = qs(1080, 3_000);
+        assert_eq!(ask(0, &web, None), None);
+        assert_eq!(ask(0, &web, Some(1)), None);
+        assert_eq!(reads.get(), 1);
+        // Another file, another quality, and an answer that was given.
+        assert_eq!(ask(1, &web, Some(1)), Some(1));
+        assert_eq!(ask(0, &qs(720, 3_000), Some(2)), Some(2));
+        assert_eq!(ask(1, &web, Some(3)), Some(3));
+        assert_eq!(reads.get(), 4);
+    }
+
     /// A quality 99f926c wrote has a codec and a picture and no sound: it takes the sound and the
     /// channels from the names, once, and keeps the codec and the picture it has. One with neither
     /// pair takes both.
@@ -7418,7 +7511,7 @@ mod tests {
             channels: Some(Channels::Stereo),
             ..before.clone()
         };
-        let name = "Film.2019.2160p.BluRay.HDR.x265.DTS-HD.MA.5.1.mkv";
+        let name = "Film.2019.2160p.BluRay.HDR.x265.DTS-HD.MA.TrueHD.5.1.mkv";
         let added = film_added_directly(603, name, Some(before.clone()));
         let fetched = crate::torrents::fixtures::fetched(
             &added.titles[0],
@@ -7458,7 +7551,8 @@ mod tests {
         }
         let infos: Vec<&crate::rd_client::TorrentInfo> = infos.iter().collect();
         let filled = crate::release::QualitySummary {
-            sound: Some(Sound::DtsHdMa),
+            sound: Some(Sound::TrueHd),
+            dts: Some(Sound::DtsHdMa),
             channels: Some(Channels::FiveOne),
             ..before.clone()
         };

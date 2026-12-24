@@ -106,6 +106,7 @@ A track counts as what the file says, with what the names add (rule 37, `a_name_
 A track of TrueHD, DD+ or DTS is Atmos, DTS:X or DTS-HD MA when the names say so, and a track whose format or channels the file does not say has those of the names.
 A name never turns one basic format into another.
 Where a track of the file has the basic format the names give, they speak of that track, and add nothing to one of another format: with `TrueHD Atmos` in the name, a DD+ track beside the TrueHD one is DD+.
+DTS is the exception, since names often give it beside TrueHD: `NamedSound::dts` keeps which kind of DTS they give, and every DTS track of the file is of that kind (`a_dts_track_is_of_the_kind_the_name_gives_beside_another_format`).
 The answer holds the track as it was read too, which says what came from a name.
 
 ## Which copy may replace which
@@ -166,7 +167,7 @@ It also puts the kinds of `points.md` on each file's quality, a kept file's too 
 
 - `codec` and `picture` are what was read from the file, and where the file says nothing what its own name, its folders' and the release's say, in that order (`the_file_wins_over_its_name`).
   A file that reads as HDR10 is HDR10+ when one of those names says so (`hdr10_is_hdr10_plus_when_the_name_says_so`).
-- `sound` and `channels` are what those names say, the nearest first (`a_quality_holds_the_sound_of_the_nearest_name`).
+- `sound`, `dts` and `channels` are what those names say, the nearest first (`a_quality_holds_the_sound_of_the_nearest_name`).
   What was read of the sound tracks is not put there yet.
 - `image_resolution` is the resolution the size of the image stands for, only where the quality has none from a name.
   `QualitySummary::kinds` counts it, and so every comparison does, while `resolution` stays 0, which is what a name gave (`the_size_of_the_picture_counts_only_where_no_name_gives_a_resolution`).

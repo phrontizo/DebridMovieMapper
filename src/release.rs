@@ -103,6 +103,9 @@ pub struct ReleaseInfo {
     pub hdr10_from_disc: bool,
     /// The format of its sound, and `None` when the name says none.
     pub sound: Option<Sound>,
+    /// Which kind of DTS its names give, also beside a format that comes before it
+    /// ([`NamedSound::dts`]).
+    pub dts: Option<Sound>,
     /// How many channels its sound has, and `None` when the name does not say.
     pub channels: Option<Channels>,
     pub languages: Vec<String>,
@@ -412,8 +415,13 @@ fn dolby_vision(
 
 /// What names say of the sound: one name, or several read together ([`NamedSound::or`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) struct NamedSound {
+pub struct NamedSound {
     pub format: Option<Sound>,
+    /// Which kind of DTS the names give, whatever `format` is: a name that gives TrueHD and DTS-HD
+    /// MA counts as TrueHD, and a DTS track of the file is DTS-HD MA all the same (rule 37 of the
+    /// points design).
+    pub dts: Option<Sound>,
+    /// How many channels the track of `format` has.
     pub channels: Option<Channels>,
     /// The format is Atmos, and no name says of which: the source decides it.
     atmos_alone: bool,
@@ -421,9 +429,10 @@ pub(crate) struct NamedSound {
 
 impl NamedSound {
     /// What a release's quality or its search result keeps of the names.
-    fn stated(format: Option<Sound>, channels: Option<Channels>) -> Self {
+    pub fn stated(format: Option<Sound>, dts: Option<Sound>, channels: Option<Channels>) -> Self {
         NamedSound {
             format,
+            dts,
             channels,
             atmos_alone: false,
         }
@@ -455,6 +464,7 @@ impl NamedSound {
         }
         NamedSound {
             format,
+            dts: self.dts.or(farther.dts),
             channels: self.channels.or(farther.channels),
             atmos_alone,
         }
@@ -471,10 +481,12 @@ static SOUND_TAGS: LazyLock<Vec<(Sound, Regex)>> = LazyLock::new(|| {
             r"(\bdts[ .:-]?x)(?:[^a-z0-9]|[1-9][ .][0-2]|$)",
         ),
         (Sound::TrueHd, r"(true-?hd)"),
+        // `THD` is also the name of a group, so it needs Atmos or channels after it.
+        (Sound::TrueHd, r"(\bthd)[ .-]*(?:atmos|[1-9][ .][0-2])"),
         (Sound::Lossless, r"(\b(?:flac|alac|l?pcm))(?:[^a-z]|$)"),
         (
             Sound::DdPlus,
-            r"(\b(?:ddp(?:a|lus)?|dd\+a?|e-?ac-?3|dolby[ .-]?digital[ .-]?plus))(?:[^a-z]|atmos|$)",
+            r"(\b(?:dd(?:p|\+|[ .-]?plus)a?|e-?ac-?3|ec-?3|dolby[ .-]?digital[ .-]?plus))(?:[^a-z]|atmos|$)",
         ),
         (Sound::Dd, r"(\b(?:ac-?3|dolby[ .-]?digital))(?:[^a-z]|$)"),
         (Sound::Dd, r"(\bdd)[ .-]*[1-9][ .][0-2]"),
@@ -495,11 +507,14 @@ static DTS_RE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .unwrap()
 });
-// Opus is a title word too (`Mr. Hollands Opus`), see `sound_tags`.
+// What follows the `x` of a codec written apart (`DTS.X.264`), which is none of DTS:X.
+static CODEC_NUMBER_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[ .-]?26[45]").unwrap());
+// Opus is a word of titles and of episodes' names (`Mr. Hollands Opus`), so it counts only among
+// the tags, see `sound_tags`.
 static OPUS_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\bopus)(?:[^a-z]|$)").unwrap());
 // `DDPA` is DD+ with Atmos. `Atmosphere` is a word.
 static ATMOS_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?:atmos|\bdd[p+]a)(?:[^a-z]|$)").unwrap());
+    LazyLock::new(|| Regex::new(r"(?:atmos|\bdd(?:p|\+|[ .-]?plus)a)(?:[^a-z]|$)").unwrap());
 
 // The channels right after a format's tag, however the two numbers are joined (`DDP5 1`).
 static CHANNELS_AFTER_RE: LazyLock<Regex> =
@@ -511,14 +526,22 @@ static CH_RE: LazyLock<Regex> = LazyLock::new(|| {
 // The channels with nothing beside them that says what they are, see `lone_channels`.
 static LONE_CHANNELS_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:^|[^a-z0-9])([2567])[ .]([01])").unwrap());
-// What makes two such numbers the start of a size (`5.1 GB`) or of a rate (`5.1 Mbps`).
-static UNIT_AFTER_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^ ?[kmgt]i?b(?:[^a-z]|ps|it|$)").unwrap());
-// A year on either side of them makes them a day and a month.
-static YEAR_AFTER_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[ .-](?:19|20)\d{2}(?:[^0-9p]|$)").unwrap());
-static YEAR_BEFORE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b(?:19|20)\d{2}$").unwrap());
+// What makes two such numbers the start of a size (`5.1 GB`) or of a rate (`5.1 Mbps`). The text is
+// in lower case only as far as it is ASCII, so `ГБ` is matched in either case.
+static UNIT_AFTER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^ ?(?:[kmgt]i?b(?:ps|it)?|[кмгт]б(?:ит)?)(?:\P{L}|$)").unwrap()
+});
+// A year on either side of them makes them a day and a month, and so do two digits after them.
+static YEAR_AFTER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[ .-](?:(?:19|20)\d{2}(?:[^0-9p]|$)|\d{2}(?:[^0-9a-z]|$))").unwrap()
+});
+// What makes them another number than the channels: a year, or the word before them.
+static ANOTHER_NUMBER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:(?:19|20)\d{2}|(?:imdb|kinopoisk|кинопоиск|кп|part|vol|volume|season|episode|ep)[ .:_-]*)$",
+    )
+    .unwrap()
+});
 
 /// Whether the byte `at` of the (lowercased) name/description comes after the first resolution,
 /// source or codec tag of its line, where a title is over.
@@ -527,25 +550,46 @@ fn is_among_tags(lower: &str, at: usize) -> bool {
     QUALITY_TAG_RE.is_match(&lower[line..at])
 }
 
+/// Whether the byte `at` of the (lowercased) name/description comes after a year, an episode or a
+/// tag of its line, or stands in brackets, so that a format there is no word of the title, as it is
+/// in `The.DTS.Story.2019` and `Atmos.2020`.
+fn is_past_the_title(lower: &str, at: usize) -> bool {
+    let line = lower[..at].rfind('\n').map_or(0, |end| end + 1);
+    let before = &lower[line..at];
+    let in_brackets = before.rfind(['[', '(']) > before.rfind([']', ')']);
+    in_brackets || TAGS_START_RE.is_match(before) || is_among_tags(lower, at)
+}
+
 /// Each format of sound the (lowercased) name/description states, without a mention of Atmos, and
-/// where its tag ends.
+/// where its tag ends. One counts only past the title of its line, or with channels after it.
 fn sound_tags(lower: &str) -> Vec<(Sound, usize)> {
     let mut tags = Vec::new();
+    let mut found = |sound: Sound, tag: Option<regex::Match>, in_place: fn(&str, usize) -> bool| {
+        let Some(tag) = tag else {
+            return;
+        };
+        if in_place(lower, tag.start()) || channels_after(&lower[tag.end()..]).is_some() {
+            tags.push((sound, tag.end()));
+        }
+    };
     for (sound, tag) in SOUND_TAGS.iter() {
-        let found = tag.captures_iter(lower).filter_map(|cap| cap.get(1));
-        tags.extend(found.map(|m| (*sound, m.end())));
+        for cap in tag.captures_iter(lower) {
+            let named = cap
+                .get(1)
+                .filter(|m| *sound != Sound::DtsX || !CODEC_NUMBER_RE.is_match(&lower[m.end()..]));
+            found(*sound, named, is_past_the_title);
+        }
     }
     for cap in DTS_RE.captures_iter(lower) {
         let sound = match cap.get(2) {
             Some(_) => Sound::DtsHdMa,
             None => Sound::Dts,
         };
-        tags.extend(cap.get(1).map(|m| (sound, m.end())));
+        found(sound, cap.get(1), is_past_the_title);
     }
-    let opus = OPUS_RE.captures_iter(lower).filter_map(|cap| cap.get(1));
-    let opus = opus
-        .filter(|m| is_among_tags(lower, m.start()) || channels_after(&lower[m.end()..]).is_some());
-    tags.extend(opus.map(|m| (Sound::Another, m.end())));
+    for cap in OPUS_RE.captures_iter(lower) {
+        found(Sound::Another, cap.get(1), is_among_tags);
+    }
     tags
 }
 
@@ -564,8 +608,9 @@ fn channels_after(rest: &str) -> Option<u32> {
 }
 
 /// The channel counts the (lowercased) name/description gives by themselves. A number such as `5.1`
-/// also stands in a title (`Area 5.1`) or a date (`5.1.2024`), so it counts only among the tags of
-/// its line, with nothing glued to it and no year beside it.
+/// also stands in a title (`Area 5.1`), a date (`5.1.2024`) or a mark (`IMDb 7.1`), so it counts
+/// only among the tags of its line, with nothing glued to it, no year beside it and no word before
+/// it that says it is another number.
 fn lone_channels(lower: &str) -> impl Iterator<Item = u32> + '_ {
     let with_ch = CH_RE.captures_iter(lower).filter_map(|cap| {
         let number = |group: usize| cap.get(group)?.as_str().parse::<u32>().ok();
@@ -573,11 +618,10 @@ fn lone_channels(lower: &str) -> impl Iterator<Item = u32> + '_ {
     });
     let alone = LONE_CHANNELS_RE.captures_iter(lower).filter_map(|cap| {
         let (whole, digit) = (cap.get(0)?, cap.get(1)?);
-        let rest = &lower[whole.end()..];
+        let (before, rest) = (&lower[..whole.start()], &lower[whole.end()..]);
         let glued = rest.starts_with(|c: char| c.is_alphanumeric());
-        let is_date =
-            YEAR_AFTER_RE.is_match(rest) || YEAR_BEFORE_RE.is_match(&lower[..whole.start()]);
-        if glued || is_date || !is_among_tags(lower, digit.start()) {
+        let is_another = YEAR_AFTER_RE.is_match(rest) || ANOTHER_NUMBER_RE.is_match(before);
+        if glued || is_another || !is_among_tags(lower, digit.start()) {
             return None;
         }
         channel_count(&cap, lower)
@@ -592,7 +636,8 @@ fn detect_sound(lower: &str) -> NamedSound {
     let tags = sound_tags(lower);
     let says = |sound: Sound| tags.iter().any(|(of, _)| *of == sound);
     let first = tags.iter().map(|(sound, _)| *sound).min();
-    let (format, tag, atmos_alone) = if !ATMOS_RE.is_match(lower) {
+    let mut atmos = ATMOS_RE.find_iter(lower);
+    let (format, tag, atmos_alone) = if !atmos.any(|m| is_past_the_title(lower, m.start())) {
         (first, first, false)
     } else if says(Sound::TrueHd) {
         (Some(Sound::TrueHdAtmos), Some(Sound::TrueHd), false)
@@ -611,8 +656,10 @@ fn detect_sound(lower: &str) -> NamedSound {
         let of_others = counts.iter().map(|(_, count)| *count);
         of_others.chain(lone_channels(lower)).max()
     });
+    let of_dts = |sound: &Sound| matches!(sound, Sound::DtsX | Sound::DtsHdMa | Sound::Dts);
     NamedSound {
         format,
+        dts: tags.iter().map(|(sound, _)| *sound).filter(of_dts).min(),
         channels: count.and_then(Channels::of),
         atmos_alone,
     }
@@ -867,6 +914,7 @@ pub fn parse(c: &RawCandidate) -> ReleaseInfo {
         picture,
         hdr10_from_disc,
         sound: sound.format,
+        dts: sound.dts,
         channels: sound.channels,
         languages,
         size_bytes,
@@ -1323,7 +1371,7 @@ impl NamedKinds {
         Self::of_kinds(
             r.named_kinds(),
             r.hdr10_from_disc,
-            NamedSound::stated(r.sound, r.channels),
+            NamedSound::stated(r.sound, r.dts, r.channels),
         )
     }
 
@@ -1332,7 +1380,7 @@ impl NamedKinds {
         Self::of_kinds(
             q.kinds(),
             q.hdr10_from_disc,
-            NamedSound::stated(q.sound, q.channels),
+            NamedSound::stated(q.sound, q.dts, q.channels),
         )
     }
 
@@ -1415,6 +1463,10 @@ pub struct QualitySummary {
     /// The format of the sound the names state, found as the codec is.
     #[serde(default)]
     pub sound: Option<Sound>,
+    /// Which kind of DTS the names give, beside a format that comes before it too
+    /// ([`NamedSound::dts`]).
+    #[serde(default)]
+    pub dts: Option<Sound>,
     /// How many channels the names say the sound has.
     #[serde(default)]
     pub channels: Option<Channels>,
@@ -1444,6 +1496,8 @@ struct Stored {
     hdr10_from_disc: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     sound: Option<Sound>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dts: Option<Sound>,
     #[serde(skip_serializing_if = "Option::is_none")]
     channels: Option<Channels>,
 }
@@ -1477,6 +1531,7 @@ impl From<QualitySummary> for Stored {
             picture: q.picture,
             hdr10_from_disc: q.hdr10_from_disc,
             sound: q.sound,
+            dts: q.dts,
             channels: q.channels,
         }
     }
@@ -1534,6 +1589,7 @@ impl QualitySummary {
             picture: named.picture,
             hdr10_from_disc: r.hdr10_from_disc,
             sound: r.sound,
+            dts: r.dts,
             channels: r.channels,
             ..Self::default()
         }
@@ -3449,6 +3505,56 @@ mod tests {
             (film("DTS-HDChina"), (Some(Dts), None)),
             (film("DTS-MaNiAcS"), (Some(Dts), None)),
             (film("DTS.x264"), (Some(Dts), None)),
+            // The codec written apart is no `X` of DTS:X.
+            (
+                "Movie.2020.1080p.BluRay.DTS.X.264-GRP".into(),
+                (Some(Dts), None),
+            ),
+            (
+                "Movie.2020.1080p.BluRay.DTS.x.264-GRP".into(),
+                (Some(Dts), None),
+            ),
+            (
+                "Movie 2020 1080p BluRay DTS X 265 GRP".into(),
+                (Some(Dts), None),
+            ),
+            (
+                "Movie.2020.1080p.BluRay.DTS-X.x264-GRP".into(),
+                (Some(DtsX), None),
+            ),
+            // Spellings that are seldom seen.
+            (web("DD-Plus.5.1"), is(DdPlus, FiveOne)),
+            (web("DD.Plus.5.1"), is(DdPlus, FiveOne)),
+            (web("EC3.5.1"), is(DdPlus, FiveOne)),
+            (web("DDPlusA5.1"), is(DdPlusAtmos, FiveOne)),
+            (film("THD.7.1"), is(TrueHd, SevenOne)),
+            (film("THD.Atmos.7.1"), is(TrueHdAtmos, SevenOne)),
+            ("Movie.2020.1080p.BluRay.x264-THD".into(), none),
+            // A format that is a word of the title, and one after the title.
+            ("Atmos.2020.1080p.WEB.H.264-GRP".into(), none),
+            (
+                "Atmos.2020.1080p.WEB.DDP5.1.H.264-GRP".into(),
+                is(DdPlus, FiveOne),
+            ),
+            ("The.DTS.Story".into(), none),
+            ("The.DTS.Story.2019.1080p.WEB.x264-GRP".into(), none),
+            ("Flac.2019.1080p.WEB.x264-GRP".into(), none),
+            ("PCM.2019.1080p.WEB.x264-GRP".into(), none),
+            ("AAC.Story".into(), none),
+            ("Show.S01E01.AAC.mkv".into(), (Some(Aac), None)),
+            (
+                "[Grp] Show - 01 [FLAC 1080p]".into(),
+                (Some(Lossless), None),
+            ),
+            ("Movie TrueHD 7.1".into(), is(TrueHd, SevenOne)),
+            // Numbers that are a size, a mark, a part or a day.
+            ("Фильм 2020 WEB-DL 720p 5.1 Гб".into(), none),
+            ("Фильм 2020 WEB-DL 1080p 7.0 ГБ".into(), none),
+            ("Movie 2020 WEB-DL 1080p IMDb 7.1".into(), none),
+            ("Movie 2020 WEB-DL 1080p КП: 7.1".into(), none),
+            ("Movie.2020.1080p.WEB.Part.2.1-GRP".into(), none),
+            ("Show 1080p WEB 5.1.24".into(), none),
+            ("Show 1080p WEB 5.1.24 x264".into(), none),
             // The first digit of a resolution or a depth is no count.
             ("Movie 2020 BluRay DTS 5 1080p".into(), (Some(Dts), None)),
             ("Movie 2020 WEB AAC 5 10bit".into(), (Some(Aac), None)),
